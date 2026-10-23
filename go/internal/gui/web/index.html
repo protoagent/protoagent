@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>protoagent</title>
+<link rel="stylesheet" href="/vendor/xterm.min.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="logo" onclick="goHome()">proto<span>agent</span></div>
+  <button class="btn primary" onclick="pickProject()">+ Открыть проект…</button>
+</header>
+<main id="main"></main>
+
+<div id="modal-backdrop" class="hidden" onclick="closeModal(event)">
+  <div id="modal" onclick="event.stopPropagation()"></div>
+</div>
+<div id="toast" class="hidden"></div>
+
+<script src="/vendor/xterm.min.js"></script>
+<script src="/vendor/addon-fit.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

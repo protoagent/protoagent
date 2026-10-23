@@ -1,0 +1,4 @@
+[package]
+name = "protoagent-core"
+version.workspace = true
+edition.workspace = true

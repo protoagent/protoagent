@@ -1,0 +1,4 @@
+[package]
+name = "protoagent-daemon"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "protoagent-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "protoagent"
+path = "src/main.rs"
+
+[dependencies]
