@@ -1,6 +1,5 @@
 /target
 **/target/
 *.log
-/go/protoagent
 .protoagent/
 node_modules/

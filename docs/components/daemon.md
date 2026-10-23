@@ -35,7 +35,7 @@ struct Registry { map: DashMap<SessionId, Arc<Session>>, order: Vec<SessionId> }
 | `per-session reader` | read(pty) → ring + log + hub + tap | чтение 64КБ-чанками; без аллокаций на чанк (Bytes pool) |
 | `reaper` (один на демон) | `waitpid(-1, WNOHANG)` цикл по SIGCHLD | завершённые дети: статус → session, внуки: reap+счёт; ЗОМБИ=0 инвариант |
 | `watchdog` | health: RSS/cgroup/peaks, runaway-детект, oom_kill events | 1 сек тик |
-| `listener` | unix(+TCP M6) accept → codec | — |
+| `listener` | unix(+TCP M6) accept → codec (v2-frame) | — |
 | `idle-рotator` | ротация логов, LRU-вытеснение ring неактивных | 30 сек тик |
 
 ## Жизненный цикл сессии
