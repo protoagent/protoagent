@@ -1,0 +1,21 @@
+[package]
+name = "protoagent-daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "protoagentd"
+path = "src/main.rs"
+
+[dependencies]
+protoagent-protocol = { path = "../protocol" }
+protoagent-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+libc = { workspace = true }
+crossbeam-channel = { workspace = true }
+portable-pty = "0.8"
+nix = { version = "0.29", features = ["signal", "process", "fs"] }
+signal-hook = "0.3"

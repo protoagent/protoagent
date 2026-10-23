@@ -1,0 +1,14 @@
+[package]
+name = "protoagent-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+protoagent-protocol = { path = "../protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
+toml = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"] }

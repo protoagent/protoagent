@@ -1,0 +1,20 @@
+[package]
+name = "protoagent-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "protoagent-ui"
+path = "src/main.rs"
+
+[lib]
+name = "protoagent_ui_lib"
+path = "src/lib.rs"
+
+[dependencies]
+protoagent-protocol = { path = "../protocol" }
+protoagent-core = { path = "../core" }
+anyhow = { workspace = true }
+iced = { version = "0.13", features = ["tokio", "canvas"] }
+alacritty_terminal = "0.25"
+tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }

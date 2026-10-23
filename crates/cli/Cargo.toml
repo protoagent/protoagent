@@ -1,0 +1,16 @@
+[package]
+name = "protoagent-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "protoagent"
+path = "src/main.rs"
+
+[dependencies]
+protoagent-protocol = { path = "../protocol" }
+protoagent-core = { path = "../core" }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"

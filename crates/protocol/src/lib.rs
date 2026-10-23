@@ -1,0 +1,202 @@
+//! protoagent-protocol — wire-протокол v2 (фрейминг + типы).
+//!
+//! Фрейм: `[u32 LE len][u8 flags][payload]`; flags bit0 = binary payload
+//! (сырые данные PTY), иначе payload — JSON. Управляющие сообщения — JSON.
+
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+pub mod client;
+
+pub const PROTO_VERSION: u16 = 2;
+
+pub const FLAG_BINARY: u8 = 0b0000_0001;
+pub const MAX_FRAME: u32 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub proto: u16,
+    pub client: String,
+    #[serde(default)]
+    pub auth: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub proto: u16,
+    pub server: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub name: String,
+    pub cmd: String,
+    pub workdir: String,
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: i32,
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub finished_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Health {
+    pub pid: i32,
+    pub budget_mode: String,
+    pub sessions: usize,
+    pub zombies: usize,
+    pub daemon_rss_kb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Request {
+    List,
+    Health,
+    Create {
+        name: String,
+        profile: String,
+        workdir: String,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    Ensure {
+        name: String,
+        profile: String,
+        workdir: String,
+        session_id: Option<String>,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    Stop {
+        name: String,
+    },
+    Restart {
+        name: String,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    Delete {
+        name: String,
+    },
+    Attach {
+        name: String,
+        #[serde(default)]
+        after_gen: u64,
+        #[serde(default)]
+        after_off: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    #[serde(default)]
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// События на attach-соединении (JSON-фреймы).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AttachEvent {
+    Status { status: String, exit_code: i32 },
+    TailEnd,
+    Gap { dropped: u64 },
+}
+
+// ---------- фрейминг ----------
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("frame too large: {0}")]
+    TooLarge(u32),
+    #[error("connection closed")]
+    Closed,
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<(), FrameError> {
+    let len = payload.len() as u32;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+    let flags = if binary { FLAG_BINARY } else { 0 };
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&[flags])?;
+    w.write_all(payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+pub fn read_frame<R: Read>(r: &mut R) -> Result<(bool, Vec<u8>), FrameError> {
+    let mut hdr = [0u8; 5];
+    r.read_exact(&mut hdr)?;
+    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+    let mut payload = vec![0u8; len as usize];
+    r.read_exact(&mut payload)?;
+    Ok((hdr[4] & FLAG_BINARY != 0, payload))
+}
+
+pub fn write_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<(), FrameError> {
+    let payload = serde_json::to_vec(value)?;
+    write_frame(w, &payload, false)
+}
+
+pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T, FrameError> {
+    let (_bin, payload) = read_frame(r)?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+/// Формат запроса на проводе: {id, ...action}.
+#[derive(Debug, Deserialize)]
+pub struct WireRequest {
+    pub id: u64,
+    #[serde(flatten)]
+    pub action: Request,
+}
+
+// ---------- вспомогательное ----------
+
+pub fn now_rfc3339() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // Лёгкий RFC3339 без внешних крейтов: секунды → ISO
+    format_epoch(d.as_secs())
+}
+
+fn format_epoch(secs: u64) -> String {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // civil_from_days (Howard Hinnant algorithm)
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}+00:00")
+}

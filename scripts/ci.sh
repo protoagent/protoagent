@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # protoagent CI: Rust workspace
 set -euo pipefail
-cd "$(dirname "$0")/../rust"
+cd "$(dirname "$0")/.."
 
 echo "== fmt =="
 cargo fmt --check --all

@@ -1,0 +1,42 @@
+[package]
+name = "protoagent-spike"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+protoagent-protocol = { path = "../protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+nix = { version = "0.29", features = ["signal", "process", "feature"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+alacritty_terminal = "0.25"
+zstd = "0.13"
+libc = "0.2"
+
+[[bin]]
+name = "sp-cgroup"
+path = "src/bin/cgroup.rs"
+
+[[bin]]
+name = "sp-zombies"
+path = "src/bin/zombies.rs"
+
+[[bin]]
+name = "sp-interop"
+path = "src/bin/interop.rs"
+
+[[bin]]
+name = "sp-db"
+path = "src/bin/db.rs"
+
+[[bin]]
+name = "sp-alacritty"
+path = "src/bin/alacritty.rs"
+
+[[bin]]
+name = "sp-zstd"
+path = "src/bin/zstd.rs"
+
+[[bin]]
+name = "sp-input"
+path = "src/bin/sp-input.rs"

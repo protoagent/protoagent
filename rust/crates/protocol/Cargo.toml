@@ -1,4 +1,0 @@
-[package]
-name = "protoagent-protocol"
-version.workspace = true
-edition.workspace = true
