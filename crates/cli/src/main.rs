@@ -162,6 +162,7 @@ fn run(cli: Cli) -> Result<()> {
                 agent_session_id: String::new(),
                 workdir: store.workdir.to_string_lossy().to_string(),
                 status: "created".into(),
+                adhoc: false,
                 created_at: protoagent_protocol::now_rfc3339(),
                 updated_at: String::new(),
                 last_opened_at: String::new(),

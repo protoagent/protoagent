@@ -129,6 +129,7 @@ mod tests {
     fn wrap_prlimit_pids() {
         let b = Budgets {
             memory_max: None,
+            memory_high: None,
             pids_max: Some(64),
         };
         let cmd = wrap_command("echo hi", &b);
@@ -141,6 +142,7 @@ mod tests {
     fn wrap_cgroup_memory() {
         let b = Budgets {
             memory_max: Some("1G".into()),
+            memory_high: None,
             pids_max: Some(100),
         };
         let cmd = wrap_command("echo hi", &b);

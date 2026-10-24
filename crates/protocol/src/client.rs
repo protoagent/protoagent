@@ -124,7 +124,10 @@ impl Connection {
     }
 
     pub fn input(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        self.call(&Request::Input { name: name.into(), data: data.to_vec() })?;
+        self.call(&Request::Input {
+            name: name.into(),
+            data: data.to_vec(),
+        })?;
         Ok(())
     }
 

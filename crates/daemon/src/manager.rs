@@ -383,7 +383,7 @@ impl Manager {
             .unwrap()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
-        child.write(data)
+        Ok(child.write(data)?)
     }
 
     pub fn session_resize(&self, name: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
