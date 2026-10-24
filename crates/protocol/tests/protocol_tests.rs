@@ -1,0 +1,49 @@
+use protoagent_protocol::{read_frame, write_frame, Request, WireRequest, MAX_FRAME};
+
+#[test]
+fn frame_roundtrip_small() {
+    let mut buf = Vec::new();
+    write_frame(&mut buf, b"hello", false).unwrap();
+    let (bin, payload) = read_frame(&mut buf.as_slice()).unwrap();
+    assert!(!bin);
+    assert_eq!(payload, b"hello");
+}
+
+#[test]
+fn frame_roundtrip_binary_large() {
+    let data = vec![0xABu8; 300 * 1024];
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &data, true).unwrap();
+    let (bin, payload) = read_frame(&mut buf.as_slice()).unwrap();
+    assert!(bin);
+    assert_eq!(payload.len(), data.len());
+}
+
+#[test]
+fn frame_too_large_rejected() {
+    let mut buf = Vec::new();
+    let big = vec![0u8; (MAX_FRAME + 1) as usize];
+    assert!(write_frame(&mut buf, &big, false).is_err());
+}
+
+#[test]
+fn wire_request_flatten_parse() {
+    let line = r#"{"id":7,"action":"stop","name":"x"}"#;
+    let wire: WireRequest = serde_json::from_str(line).unwrap();
+    assert_eq!(wire.id, 7);
+    match wire.action {
+        Request::Stop { name } => assert_eq!(name, "x"),
+        _ => panic!("wrong action"),
+    }
+}
+
+#[test]
+fn attach_cursor_params_serialize() {
+    let v = serde_json::to_value(Request::Attach {
+        name: "s".into(),
+        after_gen: 0,
+        after_off: 12345,
+    })
+    .unwrap();
+    assert_eq!(v["after_off"], 12345);
+}

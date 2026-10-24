@@ -135,6 +135,7 @@ impl Manager {
                 )),
                 child: Mutex::new(None),
                 finalizing: std::sync::atomic::AtomicBool::new(false),
+                user_stopped: std::sync::atomic::AtomicBool::new(false),
                 out_bytes: std::sync::atomic::AtomicU64::new(0),
                 peak_mem_kb: std::sync::atomic::AtomicU64::new(0),
                 extracted_path: sdir.join(format!("{assignment_id}.extracted.json")),
@@ -281,6 +282,7 @@ impl Manager {
             )),
             child: Mutex::new(Some(child)),
             finalizing: std::sync::atomic::AtomicBool::new(false),
+            user_stopped: std::sync::atomic::AtomicBool::new(false),
             out_bytes: std::sync::atomic::AtomicU64::new(0),
             peak_mem_kb: std::sync::atomic::AtomicU64::new(0),
             extracted_path: sdir.join(format!("{name}.extracted.json")),
@@ -347,6 +349,8 @@ impl Manager {
             .unwrap()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        s.user_stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         child.terminate();
         wait_done(&child, Duration::from_secs(5));
         if !child.done.load(Ordering::SeqCst) {

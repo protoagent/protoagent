@@ -80,6 +80,11 @@ impl TermShared {
         self.parser.advance(&mut self.term, data);
     }
 
+    pub fn scroll_display(&mut self, lines: i32) {
+        use alacritty_terminal::grid::Scroll;
+        self.term.scroll_display(Scroll::Delta(lines));
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.dim = Dim { cols, rows };
         self.term.resize(Dim { cols, rows });
@@ -96,6 +101,11 @@ impl TermShared {
 
 // ——— Виджет ———
 
+#[derive(Debug, Clone)]
+pub enum TermWidgetMsg {
+    Scroll(i32),
+}
+
 #[derive(Clone)]
 pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
@@ -110,8 +120,31 @@ impl TerminalWidget {
 #[derive(Default)]
 pub struct WidgetState;
 
-impl<M: 'static> canvas::Program<M> for TerminalWidget {
+impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
     type State = WidgetState;
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: canvas::Event,
+        _bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> (canvas::event::Status, Option<M>) {
+        if let canvas::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) = event {
+            let lines = match delta {
+                iced::mouse::ScrollDelta::Lines { y, .. } => y as i32,
+                iced::mouse::ScrollDelta::Pixels { y, .. } => (y / CELL_H) as i32,
+            };
+            if lines != 0 {
+                return (
+                    canvas::event::Status::Captured,
+                    Some(M::from(TermWidgetMsg::Scroll(lines))),
+                );
+            }
+            return (canvas::event::Status::Ignored, None);
+        }
+        (canvas::event::Status::Ignored, None)
+    }
 
     fn draw(
         &self,

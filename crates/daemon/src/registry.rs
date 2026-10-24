@@ -4,7 +4,7 @@ use crate::pty::PtyChild;
 use protoagent_protocol::{Health, SessionInfo};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type Env = BTreeMap<String, String>;
@@ -49,6 +49,7 @@ pub struct Session {
     pub log: Mutex<RotatingLog>,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
+    pub user_stopped: AtomicBool,
     pub out_bytes: AtomicU64,
     pub peak_mem_kb: AtomicU64,
     pub extracted_path: PathBuf,
@@ -90,13 +91,11 @@ impl Session {
 
     /// Финализация (идемпотентна).
     pub fn finalize(&self, exit_code: i32) {
-        if self
-            .finalizing
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.finalizing.swap(true, Ordering::SeqCst) {
             return;
         }
-        let status = if exit_code == 0 {
+        let user_stopped = self.user_stopped.load(Ordering::SeqCst);
+        let status = if user_stopped || exit_code == 0 {
             Status::Stopped
         } else {
             Status::Failed

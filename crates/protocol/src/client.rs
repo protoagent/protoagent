@@ -143,12 +143,17 @@ impl Connection {
 
     /// Attach: ack + хвост истории в очередь; затем reader-поток на сокет.
     pub fn attach(&mut self, name: &str) -> Result<AttachStream> {
+        self.attach_at(name, 0)
+    }
+
+    /// Attach с cursor: daemon пришлёт вывод после after_off (или Gap+tail).
+    pub fn attach_at(&mut self, name: &str, after_off: u64) -> Result<AttachStream> {
         self.next += 1;
         let id = self.next;
         let req = serde_json::to_value(Request::Attach {
             name: name.into(),
             after_gen: 0,
-            after_off: 0,
+            after_off,
         })?;
         let mut v = req;
         v["id"] = serde_json::json!(id);

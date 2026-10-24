@@ -62,6 +62,25 @@ struct TermScreen {
     shared: Arc<Mutex<protoagent_ui_lib::termw::TermShared>>,
     cols: u16,
     rows: u16,
+    cmd_tx: std::sync::mpsc::Sender<TermCmd>,
+}
+
+#[derive(Debug, Clone)]
+enum TermCmd {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+}
+
+static CMD_TX: Mutex<Option<std::collections::HashMap<String, std::sync::mpsc::Sender<TermCmd>>>> =
+    Mutex::new(None);
+static RESTART_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn term_cmd(assignment: &str, cmd: &TermCmd) {
+    if let Some(map) = CMD_TX.lock().unwrap().as_ref() {
+        if let Some(tx) = map.get(assignment) {
+            let _ = tx.send(cmd.clone());
+        }
+    }
 }
 
 // ——— сообщения ———
@@ -91,12 +110,10 @@ enum Msg {
     BackToProject,
     GoHome,
     TermOutput(Vec<u8>),
+    TermTailEnd,
+    TermScrollDelta(i32),
     TermStatus(String, i32),
-    TermKey {
-        text: Option<Vec<u8>>,
-        ctrl: bool,
-        key: iced::keyboard::Key,
-    },
+    TermKey(Vec<u8>),
     WindowResized(f32, f32),
     OpenUrl(String),
     Noop,
@@ -138,20 +155,9 @@ impl App {
         // клавиатура для терминала
         if let Some(t) = &self.term {
             let assignment = t.assignment.clone();
-            subs.push(
-                iced::keyboard::on_key_press(move |key, modifiers| {
-                    let input = key_to_input(&key, modifiers);
-                    input.map(|input| Msg::TermKey {
-                        text: Some(input),
-                        ctrl: false,
-                        key: key.clone(),
-                    })
-                })
-                .map(move |msg| match msg {
-                    Msg::TermKey { text: None, .. } => Msg::Noop,
-                    m => m,
-                }),
-            );
+            subs.push(iced::keyboard::on_key_press(move |key, modifiers| {
+                key_to_input(&key, modifiers).map(Msg::TermKey)
+            }));
             // поток вывода
             let a2 = assignment.clone();
             subs.push(Subscription::run_with_id(
@@ -265,6 +271,12 @@ impl App {
                         assignment: assignment.clone(),
                         workdir: p.path.clone(),
                     };
+                    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<TermCmd>();
+                    if let Some(map) = CMD_TX.lock().unwrap().as_mut() {
+                        map.insert(assignment.clone(), cmd_tx.clone());
+                    }
+                    // cmd_rx уйдёт в worker при его старте
+                    std::thread::spawn(move || while cmd_rx.recv().is_ok() {});
                     self.term = Some(TermScreen {
                         assignment: assignment.clone(),
                         workdir: p.path.clone(),
@@ -273,6 +285,7 @@ impl App {
                         ))),
                         cols: 80,
                         rows: 24,
+                        cmd_tx,
                     });
                     // ensure: агент должен работать
                     let path = p.path.clone();
@@ -480,6 +493,20 @@ impl App {
                 }
                 Task::none()
             }
+            Msg::TermTailEnd => {
+                if let Some(t) = self.term.as_mut() {
+                    let (c, r) = (t.cols, t.rows);
+                    term_cmd(&t.assignment, &TermCmd::Resize(c, r.saturating_sub(1)));
+                    term_cmd(&t.assignment, &TermCmd::Resize(c, r));
+                }
+                Task::none()
+            }
+            Msg::TermScrollDelta(lines) => {
+                if let Some(t) = self.term.as_mut() {
+                    t.shared.lock().unwrap().scroll_display(lines);
+                }
+                Task::none()
+            }
             Msg::TermStatus(status, code) => {
                 if let Some(t) = self.term.as_mut() {
                     t.shared.lock().unwrap().feed(
@@ -488,22 +515,9 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::TermKey { text, .. } => {
-                if let (Some(t), Some(data)) = (self.term.as_mut(), text) {
-                    t.shared.lock().unwrap().feed(&data); // локальное эхо в raw-режиме
-                    let a = t.assignment.clone();
-                    return Task::perform(
-                        async move {
-                            let Ok(mut conn) = Connection::connect() else {
-                                return;
-                            };
-                            let Ok(mut stream) = conn.attach(&a) else {
-                                return;
-                            };
-                            let _ = stream.send_input(&data);
-                        },
-                        |_| Msg::Noop,
-                    );
+            Msg::TermKey(bytes) => {
+                if let Some(t) = self.term.as_mut() {
+                    let _ = t.cmd_tx.send(TermCmd::Input(bytes));
                 }
                 Task::none()
             }
@@ -758,9 +772,16 @@ impl App {
             ]
             .spacing(12)
             .align_y(Alignment::Center),
-            container(iced::widget::canvas(
-                protoagent_ui_lib::termw::TerminalWidget::new(shared)
-            ))
+            container(
+                iced::Element::new(iced::widget::canvas(
+                    protoagent_ui_lib::termw::TerminalWidget::new(shared),
+                ))
+                .map(|m| match m {
+                    protoagent_ui_lib::termw::TermWidgetMsg::Scroll(n) => {
+                        Msg::TermScrollDelta(n)
+                    }
+                }),
+            )
             .width(Length::Fill)
             .height(Length::Fill),
         ]

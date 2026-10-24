@@ -19,3 +19,6 @@ crossbeam-channel = { workspace = true }
 portable-pty = "0.8"
 nix = { version = "0.29", features = ["signal", "process", "fs"] }
 signal-hook = "0.3"
+
+[dev-dependencies]
+protoagent-core = { path = "../core" }

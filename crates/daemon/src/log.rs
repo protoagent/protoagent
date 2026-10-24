@@ -41,14 +41,11 @@ impl RotatingLog {
 
     fn open(&mut self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let path = self
-            .base
-            .with_extension(format!("log.{gen}", gen = self.gen));
         self.file = Some(
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(path)?,
+                .open(self.segment_name(self.gen))?,
         );
         Ok(())
     }
