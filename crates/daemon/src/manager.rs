@@ -375,6 +375,28 @@ impl Manager {
         Ok(())
     }
 
+    pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
+        let s = self.reg.get(name)?;
+        let child = s
+            .child
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        child.write(data)
+    }
+
+    pub fn session_resize(&self, name: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        let s = self.reg.get(name)?;
+        let child = s
+            .child
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        child.resize(cols, rows)
+    }
+
     pub fn artifacts(&self, name: &str) -> anyhow::Result<serde_json::Value> {
         let s = self.reg.get(name)?;
         let data = std::fs::read(&s.extracted_path).unwrap_or_else(|_| b"[]".to_vec());

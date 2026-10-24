@@ -123,6 +123,20 @@ impl Connection {
         Ok(())
     }
 
+    pub fn input(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        self.call(&Request::Input { name: name.into(), data: data.to_vec() })?;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, name: &str, cols: u16, rows: u16) -> Result<()> {
+        self.call(&Request::Resize {
+            name: name.into(),
+            cols,
+            rows,
+        })?;
+        Ok(())
+    }
+
     pub fn call_stop(&mut self, name: &str) -> Result<()> {
         self.call(&Request::Stop { name: name.into() })?;
         Ok(())

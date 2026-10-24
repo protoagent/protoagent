@@ -72,7 +72,11 @@ pub fn wrap_command(cmd: &str, budgets: &Budgets) -> String {
             let mut props: Vec<String> = Vec::new();
             if let Some(mem) = budgets.memory_max.as_deref().and_then(parse_size) {
                 props.push(format!("-p MemoryMax={mem}"));
-                let high = (mem as f64 * 0.8) as u64;
+                let high = budgets
+                    .memory_high
+                    .as_deref()
+                    .and_then(parse_size)
+                    .unwrap_or((mem as f64 * 0.8) as u64);
                 props.push(format!("-p MemoryHigh={high}"));
             }
             if let Some(pids) = budgets.pids_max {

@@ -179,6 +179,26 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             env,
         } => wrap(manager.ensure(&name, &profile, &workdir, session_id, env)),
         Request::Stop { name } => wrap_ok(manager.stop(&name)),
+        Request::Input { name, data } => match manager.session_write(&name, &data) {
+            Ok(()) => Response { id: 0, ok: true, error: None, data: None },
+            Err(e) => Response {
+                id: 0,
+                ok: false,
+                error: Some(e.to_string()),
+                data: None,
+            },
+        },
+        Request::Resize { name, cols, rows } => {
+            match manager.session_resize(&name, cols, rows) {
+                Ok(()) => Response { id: 0, ok: true, error: None, data: None },
+                Err(e) => Response {
+                    id: 0,
+                    ok: false,
+                    error: Some(e.to_string()),
+                    data: None,
+                },
+            }
+        }
         Request::Artifacts { name } => match manager.artifacts(&name) {
             Ok(v) => json_ok(v),
             Err(e) => Response {

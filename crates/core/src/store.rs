@@ -19,6 +19,13 @@ pub struct Assignment {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_opened_at: String,
+    /// Ad-hoc сессия: без роли, авто-имя quick-xxxx; пинится в роль.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adhoc: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_status() -> String {
@@ -330,6 +337,20 @@ pub fn index_reconcile() -> Result<(usize, usize)> {
     )?;
     unsafe { libc::flock(fd, libc::LOCK_UN) };
     Ok((out.len(), dropped))
+}
+
+/// Псевдо-проект General: `~/.protoagent/general/` (SPEC 3.2).
+pub fn general_dir() -> PathBuf {
+    crate::paths::home().join("general")
+}
+
+pub fn general_store() -> Result<Store> {
+    let dir = general_dir();
+    std::fs::create_dir_all(&dir)?;
+    if !project_exists(&dir.to_string_lossy()) {
+        project_init(&dir.to_string_lossy(), "General", "default workspace")?;
+    }
+    Store::open(&dir.to_string_lossy())
 }
 
 pub fn recent_load() -> Recent {

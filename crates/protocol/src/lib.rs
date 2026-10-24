@@ -94,6 +94,15 @@ pub enum Request {
     Delete {
         name: String,
     },
+    Input {
+        name: String,
+        data: Vec<u8>,
+    },
+    Resize {
+        name: String,
+        cols: u16,
+        rows: u16,
+    },
     Attach {
         name: String,
         #[serde(default)]

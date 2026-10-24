@@ -44,6 +44,8 @@ pub struct Budgets {
     #[serde(default)]
     pub memory_max: Option<String>,
     #[serde(default)]
+    pub memory_high: Option<String>,
+    #[serde(default)]
     pub pids_max: Option<u32>,
 }
 
