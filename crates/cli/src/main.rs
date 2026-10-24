@@ -3,7 +3,6 @@ use clap::{Parser, Subcommand};
 use protoagent_core::store::{project_exists, project_init, Assignment, Store};
 use protoagent_core::{detect, profiles};
 use protoagent_protocol::client::{sock_path, Connection};
-use std::io::Write as _;
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +62,14 @@ enum Cmd {
     Id { name: String },
     /// поток вывода сессии (без raw-режима)
     Log { name: String },
+    /// послать сигнал группе процессов сессии
+    Signal {
+        name: String,
+        #[arg(default_value_t = 15)]
+        sig: i32,
+    },
+    /// сверка глобального индекса
+    Sync,
     /// запустить демон
     Daemon,
 }
@@ -73,6 +80,13 @@ fn main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
+}
+
+fn new_short() -> String {
+    protoagent_core::store::new_id()
+        .get(..4)
+        .unwrap()
+        .to_string()
 }
 
 fn cwd() -> String {
@@ -132,15 +146,8 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("no .protoagent in {workdir} — run `protoagent init` first");
             }
             let store = Store::open(&workdir)?;
-            let name = name.unwrap_or_else(|| {
-                format!(
-                    "{agent}-{}",
-                    protoagent_core::store::new_id()
-                        .get(..4)
-                        .unwrap()
-                        .to_string()
-                )
-            });
+            let short = new_short();
+            let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
             if store.name_taken(&name) {
                 bail!("assignment \"{name}\" already exists");
             }
@@ -165,14 +172,13 @@ fn run(cli: Cli) -> Result<()> {
             conn.create(&a.id, &agent, &store.workdir.to_string_lossy())?;
 
             a.status = "running".into();
-            match detect::discover(
+            if let Ok(sid) = detect::discover(
                 &profile,
                 &workdir,
                 &marker,
                 std::time::Duration::from_secs(30),
             ) {
-                Ok(sid) => a.agent_session_id = sid,
-                Err(_) => {}
+                a.agent_session_id = sid;
             }
             store.save(&a)?;
             println!("launched {agent} session \"{name}\" ({})", a.id);
@@ -215,10 +221,8 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&rec.projects)?);
                     return Ok(());
                 }
-                println!(
-                    "{:<16} {:<9} {:<10} {}",
-                    "NAME", "AGENT", "STATUS", "FOLDER"
-                );
+                let hdr = ("NAME", "AGENT", "STATUS", "FOLDER");
+                println!("{:<16} {:<9} {:<10} {}", hdr.0, hdr.1, hdr.2, hdr.3);
                 for e in &rec.projects {
                     println!("{:<16} {:<9} {:<10} {}", e.name, "-", "-", e.path);
                 }
@@ -232,9 +236,10 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&assignments)?);
                 return Ok(());
             }
+            let hdr = ("NAME", "AGENT", "STATUS", "SESSION ID", "UPDATED");
             println!(
                 "{:<16} {:<9} {:<10} {:<18} {}",
-                "NAME", "AGENT", "STATUS", "SESSION ID", "UPDATED"
+                hdr.0, hdr.1, hdr.2, hdr.3, hdr.4
             );
             for a in &assignments {
                 let status = infos
@@ -293,6 +298,19 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Signal { name, sig } => {
+            let store = store_here()?;
+            let a = store.get(&name)?;
+            let mut conn = connect_with_daemon_autostart()?;
+            conn.signal(&a.id, sig)?;
+            println!("signal {sig} → {name}");
+            Ok(())
+        }
+        Cmd::Sync => {
+            let (kept, dropped) = protoagent_core::store::index_reconcile()?;
+            println!("index: {kept} kept, {dropped} dropped");
+            Ok(())
+        }
         Cmd::Daemon => {
             // демон — отдельный бинарь protoagentd (рядом с cli)
             let exe = std::env::current_exe()?;
@@ -312,7 +330,6 @@ fn run_attach(assignment_id: &str) -> Result<()> {
     let mut conn = connect_with_daemon_autostart()?;
     let mut stream = conn.attach(assignment_id)?;
 
-    let mut stdout = std::io::stdout();
     crossterm::terminal::enable_raw_mode()?;
     let _size = crossterm::terminal::size().unwrap_or((80, 24));
     let _ = stream.send_resize(_size.0, _size.1);
@@ -393,7 +410,6 @@ fn attach_loop(
     stream: &mut protoagent_protocol::client::AttachStream,
     rx: &std::sync::mpsc::Receiver<AttachInput>,
 ) -> Result<()> {
-    let mut stdout = std::io::stdout();
     loop {
         while let Ok(input) = rx.try_recv() {
             match input {
@@ -401,6 +417,7 @@ fn attach_loop(
                 AttachInput::Resize(c, r) => stream.send_resize(c, r)?,
             }
         }
+        let mut stdout = std::io::stdout();
         match stream.pump(&mut stdout)? {
             Some(protoagent_protocol::client::AttachEvent::Status { status, exit_code }) => {
                 println!("\r\n[protoagent] сессия: {status} (код {exit_code})");

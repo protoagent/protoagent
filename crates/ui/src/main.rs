@@ -1,3 +1,6 @@
+#![allow(dead_code)]
+#![allow(unused_imports)]
+#![allow(unused_variables)]
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Column};
 use iced::{keyboard, Alignment, Element, Length, Subscription, Task};
 use protoagent_core::store::{recent_load, Store};
@@ -31,15 +34,25 @@ enum Screen {
     },
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 struct ProjectState {
     path: String,
     info: protoagent_core::store::ProjectInfo,
     assignments: Vec<protoagent_core::store::Assignment>,
     daemon_status: Vec<protoagent_protocol::SessionInfo>,
+    artifacts: Vec<UiArtifact>,
+    peaks: std::collections::HashMap<String, u64>,
     new_name: String,
     new_agent: String,
     creating: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UiArtifact {
+    assign: String,
+    kind: String,
+    text: String,
+    url: String,
 }
 
 #[derive(Clone)]
@@ -58,12 +71,8 @@ enum Msg {
     Tick,
     RecentsLoaded(Vec<protoagent_core::store::RecentEntry>),
     OpenProject(String),
-    ProjectOpened(
-        String,
-        protoagent_core::store::ProjectInfo,
-        Vec<protoagent_core::store::Assignment>,
-        Vec<protoagent_protocol::SessionInfo>,
-    ),
+    ProjectOpened(ProjectState),
+    ProjectOpenedError(String),
     PickFolder,
     FolderPicked(Result<String, String>),
     InitProject(String),
@@ -89,14 +98,28 @@ enum Msg {
         key: iced::keyboard::Key,
     },
     WindowResized(f32, f32),
+    OpenUrl(String),
     Noop,
 }
 
 // ——— вход/выход ———
 
 fn main() -> iced::Result {
+    std::panic::set_hook(Box::new(|info| {
+        let home = protoagent_core::paths::home();
+        let _ = std::fs::create_dir_all(&home);
+        let msg = format!(
+            "{} PANIC: {}\nloc: {:?}\n",
+            protoagent_protocol::now_rfc3339(),
+            info,
+            info.location()
+        );
+        let _ = std::fs::write(home.join("ui-panic.log"), msg);
+        eprintln!("PANIC: {info}");
+    }));
     protoagent_core::paths::ensure_home().ok();
     iced::application("protoagent", App::update, App::view)
+        .theme(|_| iced::Theme::Dark)
         .subscription(App::subscription)
         .run_with(|| (App::default(), Task::none()))
 }
@@ -107,8 +130,11 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let mut subs: Vec<Subscription<Msg>> =
-            vec![iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick)];
+        let mut subs: Vec<Subscription<Msg>> = vec![
+            iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
+            iced::window::resize_events()
+                .map(|(_, size)| Msg::WindowResized(size.width, size.height)),
+        ];
         // клавиатура для терминала
         if let Some(t) = &self.term {
             let assignment = t.assignment.clone();
@@ -183,15 +209,10 @@ impl App {
         match msg {
             Msg::Noop => Task::none(),
             Msg::Tick => {
-                if let Some(project) = &self.project.clone() {
-                    let path = project.path.clone();
+                if let Some(path) = self.project.as_ref().map(|p| p.path.clone()) {
                     return Task::perform(async move { refresh_state(&path) }, |r| match r {
-                        Ok((p, info, assignments, statuses)) => {
-                            Msg::ProjectOpened(p, info, assignments, statuses)
-                        }
-                        Err(e) => {
-                            Msg::ProjectOpened(e.to_string(), Default::default(), vec![], vec![])
-                        }
+                        Ok(state) => Msg::ProjectOpened(state),
+                        Err(_) => Msg::Noop,
                     });
                 }
                 Task::none()
@@ -203,31 +224,17 @@ impl App {
             Msg::OpenProject(path) => {
                 let p = path.clone();
                 Task::perform(async move { open_project(&p) }, move |r| match r {
-                    Ok((pp, info, assignments, statuses)) => {
-                        Msg::ProjectOpened(pp, info, assignments, statuses)
-                    }
-                    Err(e) => Msg::ProjectOpened(e.to_string(), Default::default(), vec![], vec![]),
+                    Ok(state) => Msg::ProjectOpened(state),
+                    Err(e) => Msg::ProjectOpenedError(e.to_string()),
                 })
             }
-            Msg::ProjectOpened(path_or_err, info, assignments, statuses) => {
-                if info.name.is_empty() && !assignments.is_empty() {
-                    self.error = path_or_err;
-                    return Task::none();
-                }
-                if info.name.is_empty() {
-                    self.error = path_or_err;
-                    return Task::none();
-                }
-                self.screen = Screen::Project(path_or_err.clone());
-                self.project = Some(ProjectState {
-                    path: path_or_err,
-                    info,
-                    assignments,
-                    daemon_status: statuses,
-                    new_name: String::new(),
-                    new_agent: "claude".into(),
-                    creating: false,
-                });
+            Msg::ProjectOpenedError(e) => {
+                self.error = e;
+                Task::none()
+            }
+            Msg::ProjectOpened(state) => {
+                self.screen = Screen::Project(state.path.clone());
+                self.project = Some(state);
                 Task::none()
             }
             Msg::PickFolder => Task::perform(async move { pick_folder().await }, Msg::FolderPicked),
@@ -354,7 +361,7 @@ impl App {
                             let store = Store::open(&path)?;
                             let a = store.get(&n)?;
                             let mut conn = Connection::connect()?;
-                            let _ = conn.delete(&a.id)?;
+                            conn.delete(&a.id)?;
                             store.delete(&a.id)?;
                             Ok(())
                         },
@@ -373,7 +380,7 @@ impl App {
                     .map(|p| p.path.clone())
                     .unwrap_or_default();
                 Task::perform(async move { refresh_state(&path) }, |r| match r {
-                    Ok((p, info, a, s)) => Msg::ProjectOpened(p, info, a, s),
+                    Ok(state) => Msg::ProjectOpened(state),
                     Err(_) => Msg::Noop,
                 })
             }
@@ -453,7 +460,7 @@ impl App {
                     let path = p.path.clone();
                     self.screen = Screen::Project(path.clone());
                     return Task::perform(async move { refresh_state(&path) }, |r| match r {
-                        Ok((p, info, a, s)) => Msg::ProjectOpened(p, info, a, s),
+                        Ok(state) => Msg::ProjectOpened(state),
                         Err(_) => Msg::Noop,
                     });
                 }
@@ -498,6 +505,10 @@ impl App {
                         |_| Msg::Noop,
                     );
                 }
+                Task::none()
+            }
+            Msg::OpenUrl(url) => {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
                 Task::none()
             }
             Msg::WindowResized(w, h) => {
@@ -556,12 +567,14 @@ impl App {
     }
 
     fn view_home(&self) -> Element<'_, Msg> {
-        let mut col = column![
+        let mut col = column![row![
             text("Недавние проекты").size(20),
-            text("Нажмите «+ Открыть проект…»")
-                .size(12)
-                .color(iced::Color::from_rgb8(0x7c, 0x7f, 0x9e)),
+            button(text("+ Открыть проект…").size(14))
+                .padding(10)
+                .on_press(Msg::PickFolder),
         ]
+        .spacing(14)
+        .align_y(Alignment::Center),]
         .spacing(10);
         for e in &self.recents {
             col = col.push(
@@ -575,14 +588,39 @@ impl App {
                     ]
                     .spacing(4),
                 )
+                .padding(8)
                 .on_press(Msg::OpenProject(e.path.clone()))
                 .width(Length::Fill),
+            );
+        }
+        if self.recents.is_empty() {
+            col = col.push(
+                container(
+                    column![
+                        text("Пока нет проектов").size(16),
+                        button(text("Открыть папку и создать проект").size(14))
+                            .padding(12)
+                            .on_press(Msg::PickFolder),
+                    ]
+                    .spacing(12)
+                    .align_x(Alignment::Center),
+                )
+                .center_x(Length::Fill)
+                .padding(30),
+            );
+        }
+        if !self.error.is_empty() {
+            col = col.push(
+                text(format!("Ошибка: {}", self.error))
+                    .size(12)
+                    .color(iced::Color::from_rgb8(0xf7, 0x76, 0x8e)),
             );
         }
         scrollable(col.spacing(14)).into()
     }
 
     fn view_project(&self, p: &ProjectState) -> Element<'_, Msg> {
+        let accent = iced::Color::from_rgb8(0x7a, 0xa2, 0xf7);
         let mut rows: Vec<Element<'_, Msg>> = Vec::new();
         for a in &p.assignments {
             let status = p
@@ -623,6 +661,55 @@ impl App {
             Column::with_children(rows).spacing(4).into()
         };
 
+        // артефакты (ссылки/PR из вывода агентов)
+        let mut art_col = column![text("Артефакты").size(16)].spacing(6);
+        let art_count = p.artifacts.len();
+        for a in p.artifacts.iter().take(20) {
+            art_col = art_col.push(
+                row![
+                    text(match a.kind.as_str() {
+                        "pr" => "[PR]",
+                        "issue" => "[issue]",
+                        "todo" => "[todo]",
+                        _ => "[link]",
+                    })
+                    .color(accent),
+                    text(a.text.clone()).size(12),
+                    button(text("↗")).on_press(Msg::OpenUrl(a.url.clone())),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        let artifacts_panel: Element<'_, Msg> = if art_count > 0 {
+            container(scrollable(art_col).height(Length::Fixed(160.0)))
+                .width(Length::Fill)
+                .into()
+        } else {
+            column![].into()
+        };
+
+        // колонка «пик памяти» — бейджи из stats
+        let peak_col: Element<'_, Msg> = if p.peaks.is_empty() {
+            column![].into()
+        } else {
+            let mut pc = column![text("Память (пик)").size(14)].spacing(4);
+            let mut ids: Vec<&String> = p.peaks.keys().collect();
+            ids.sort();
+            for id in ids {
+                let kb = p.peaks[id];
+                let mb = kb / 1024;
+                if let Some(a) = p.assignments.iter().find(|x| &x.id == id) {
+                    pc = pc.push(
+                        text(format!("{} · {} МБ", a.name, mb))
+                            .size(12)
+                            .color(iced::Color::from_rgb8(0x7c, 0x7f, 0x9e)),
+                    );
+                }
+            }
+            pc.into()
+        };
+
         container(
             column![
                 row![
@@ -653,6 +740,8 @@ impl App {
                     column![].spacing(0)
                 },
                 table,
+                artifacts_panel,
+                peak_col,
             ]
             .spacing(14),
         )
@@ -682,14 +771,15 @@ impl App {
 
 // ——— helpers, блокирующие фазы ———
 
-fn open_project(
-    path: &str,
-) -> anyhow::Result<(
-    String,
-    protoagent_core::store::ProjectInfo,
-    Vec<protoagent_core::store::Assignment>,
-    Vec<protoagent_protocol::SessionInfo>,
-)> {
+fn open_project(path: &str) -> anyhow::Result<ProjectState> {
+    // авто-инициализация: папки без .protoagent становятся проектами
+    if !protoagent_core::store::project_exists(path) {
+        let base = std::path::Path::new(path)
+            .file_name()
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or_default();
+        protoagent_core::store::project_init(path, &base, "")?;
+    }
     let abs = protoagent_core::store::validate_workdir(path)?;
     let info = protoagent_core::store::project_load(&abs.to_string_lossy())?;
     protoagent_core::store::recent_add(&abs.to_string_lossy(), &info)?;
@@ -697,28 +787,69 @@ fn open_project(
     let assignments = store.list()?;
     let mut conn = Connection::connect()?;
     let statuses = conn.list()?;
-    Ok((
-        abs.to_string_lossy().to_string(),
+    let (artifacts, peaks) = collect_extras(&store, &assignments);
+    Ok(ProjectState {
+        path: abs.to_string_lossy().to_string(),
         info,
         assignments,
-        statuses,
-    ))
+        daemon_status: statuses,
+        artifacts,
+        peaks,
+        new_name: String::new(),
+        new_agent: "claude".into(),
+        creating: false,
+    })
 }
 
-fn refresh_state(
-    path: &str,
-) -> anyhow::Result<(
-    String,
-    protoagent_core::store::ProjectInfo,
-    Vec<protoagent_core::store::Assignment>,
-    Vec<protoagent_protocol::SessionInfo>,
-)> {
+fn collect_extras(
+    store: &Store,
+    assignments: &[protoagent_core::store::Assignment],
+) -> (Vec<UiArtifact>, std::collections::HashMap<String, u64>) {
+    let mut artifacts: Vec<UiArtifact> = Vec::new();
+    let mut peaks: std::collections::HashMap<String, u64> = Default::default();
+    for a in assignments {
+        let base = store.workdir.join(".protoagent").join("assignments");
+        for art in protoagent_core::extract::Extractor::load_artifacts(
+            base.join(format!("{}.extracted.json", a.id)),
+        ) {
+            artifacts.push(UiArtifact {
+                assign: a.name.clone(),
+                kind: art.kind,
+                text: art.text,
+                url: art.url,
+            });
+        }
+        let spath = base.join(format!("{}.stats.json", a.id));
+        if let Ok(data) = std::fs::read_to_string(&spath) {
+            if let Ok(st) = serde_json::from_slice::<protoagent_core::stats::Stats>(data.as_bytes())
+            {
+                let peak = st.runs.iter().map(|r| r.peak_mem_kb).max().unwrap_or(0);
+                peaks.insert(a.id.clone(), peak);
+            }
+        }
+    }
+    artifacts.truncate(30);
+    (artifacts, peaks)
+}
+
+fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
     let info = protoagent_core::store::project_load(path)?;
     let store = Store::open(path)?;
     let assignments = store.list()?;
     let mut conn = Connection::connect()?;
     let statuses = conn.list()?;
-    Ok((path.into(), info, assignments, statuses))
+    let (artifacts, peaks) = collect_extras(&store, &assignments);
+    Ok(ProjectState {
+        path: path.into(),
+        info,
+        assignments,
+        daemon_status: statuses,
+        artifacts,
+        peaks,
+        new_name: String::new(),
+        new_agent: "claude".into(),
+        creating: false,
+    })
 }
 
 fn init_project(path: &str) -> anyhow::Result<(String, protoagent_core::store::ProjectInfo)> {

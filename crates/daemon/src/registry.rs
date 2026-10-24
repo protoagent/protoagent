@@ -27,7 +27,7 @@ impl Status {
         }
     }
 
-    pub fn from_str(s: &str) -> Status {
+    pub fn parse(s: &str) -> Status {
         match s {
             "running" => Status::Running,
             "failed" => Status::Failed,
@@ -57,7 +57,7 @@ pub struct Session {
 
 impl Session {
     pub fn status(&self) -> Status {
-        Status::from_str(&self.info.lock().unwrap().status)
+        Status::parse(&self.info.lock().unwrap().status)
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {

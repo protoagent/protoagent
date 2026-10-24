@@ -14,7 +14,6 @@ use std::time::Duration;
 
 pub struct Manager {
     pub reg: Registry,
-    home: PathBuf,
     pub daemon_pid: i32,
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -23,9 +22,9 @@ impl Manager {
     pub fn new(home: PathBuf, daemon_pid: i32) -> Self {
         std::fs::create_dir_all(home.join("logs")).ok();
         let reg = Registry::new(home.join("logs"));
+        let _ = &home;
         Self {
             reg,
-            home,
             daemon_pid,
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -42,7 +41,7 @@ impl Manager {
                 loop {
                     match nix::sys::wait::waitpid(any, flags) {
                         Ok(nix::sys::wait::WaitStatus::Exited(pid, code)) => {
-                            reg.exits.lock().unwrap().insert(pid.as_raw(), code as i32);
+                            reg.exits.lock().unwrap().insert(pid.as_raw(), code);
                         }
                         Ok(nix::sys::wait::WaitStatus::Signaled(pid, sig, _)) => {
                             reg.exits
@@ -173,12 +172,13 @@ impl Manager {
             .join("assignments")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         name: &str,
         profile_name: &str,
         workdir: &str,
-        session_id: Option<String>,
+        _session_id: Option<String>,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<SessionInfo> {
         if self.reg.get(name).is_ok() {
@@ -236,11 +236,13 @@ impl Manager {
             }
         }
 
-        let cmdline = if session_id.is_empty() {
+        let mut cmdline = if session_id.is_empty() {
             profile.launch_cmd()
         } else {
             profile.resume_cmd(session_id)
         };
+        // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
+        cmdline = protoagent_core::budgets::wrap_command(&cmdline, &profile.budgets);
 
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in &profile.env {
@@ -367,6 +369,51 @@ impl Manager {
         self.reg.sessions.lock().unwrap().remove(name);
         self.persist();
         Ok(())
+    }
+
+    pub fn artifacts(&self, name: &str) -> anyhow::Result<serde_json::Value> {
+        let s = self.reg.get(name)?;
+        let data = std::fs::read(&s.extracted_path).unwrap_or_else(|_| b"[]".to_vec());
+        Ok(serde_json::from_slice(&data).unwrap_or(serde_json::json!([])))
+    }
+
+    pub fn signal(&self, name: &str, sig: i32) -> anyhow::Result<()> {
+        let s = self.reg.get(name)?;
+        let child = s
+            .child
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        if s.status() == Status::Running {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(child.pid),
+                nix::sys::signal::Signal::try_from(sig).unwrap_or(nix::sys::signal::SIGTERM),
+            );
+        }
+        Ok(())
+    }
+
+    /// Хвост лога с cursor-оффсетом: None = оффсет протух (нужен полный tail).
+    pub fn log_since(&self, name: &str, after_off: u64) -> anyhow::Result<(Option<Vec<u8>>, u64)> {
+        let s = self.reg.get(name)?;
+        let log = s.log.lock().unwrap();
+        let total = log.total_len();
+        if after_off == 0 {
+            return Ok((Some(log.tail(512 * 1024)), total));
+        }
+        if after_off > total {
+            // лог ротировался/пересоздан — курсор протух
+            return Ok((None, total));
+        }
+        // читаем активный файл с оффсета
+        let active = self.reg.logs_dir.join(format!("{name}.log"));
+        let mut f = std::fs::File::open(&active)?;
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(after_off))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Ok((Some(buf), total))
     }
 
     pub fn restart(&self, name: &str, profile_override: Option<String>) -> anyhow::Result<()> {

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent`.
@@ -63,7 +64,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
+    std::fs::File::create(&tmp)?.write_all(data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

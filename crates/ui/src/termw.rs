@@ -1,8 +1,11 @@
 //! Встроенный терминал: alacritty_terminal + рендер в iced canvas.
+#![allow(dead_code)]
+#![allow(unused_imports)]
+#![allow(unused_variables)]
+#![allow(non_snake_case)]
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point as TermPoint};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor, Processor};
@@ -27,7 +30,7 @@ const BG: Color = rgb8(0x10, 0x10, 0x18);
 const FG: Color = rgb8(0xc8, 0xca, 0xf5);
 
 #[derive(Default)]
-struct NoListener;
+pub struct NoListener;
 impl EventListener for NoListener {}
 impl alacritty_terminal::vte::ansi::Timeout for NoListener {
     fn set_timeout(&mut self, _duration: std::time::Duration) {}
@@ -123,7 +126,6 @@ impl<M: 'static> canvas::Program<M> for TerminalWidget {
 
         let shared = self.shared.lock().unwrap();
         let rc = shared.term.renderable_content();
-        let cols = shared.cols();
         let rows = shared.rows().min((bounds.height / CELL_H) as usize + 1);
         let display_offset = rc.display_offset;
 
@@ -138,7 +140,6 @@ impl<M: 'static> canvas::Program<M> for TerminalWidget {
         let mut texts: Vec<canvas::Text> = Vec::new();
 
         // Идём строками видимой области через display_iter.
-        let mut row = 0usize;
         let mut cur: Option<(i32, Vec<Run>)> = None; // текущая строка (line.0) и её runs
         let mut flush = |line_no: i32,
                          runs: &mut Vec<Run>,
@@ -168,7 +169,7 @@ impl<M: 'static> canvas::Program<M> for TerminalWidget {
 
         for indexed in rc.display_iter {
             let line = indexed.point.line;
-            let col = indexed.point.column.0 as usize;
+            let col = indexed.point.column.0;
             if line.0 < 0 {
                 continue;
             }
@@ -286,13 +287,9 @@ fn indexed_color(i: u8) -> Color {
 
 fn named_color(n: NamedColor, is_fg: bool) -> Color {
     use NamedColor::*;
-    let is_bg = !is_fg;
     match n {
         Foreground | BrightForeground | DimForeground => FG,
-        Background => BG,
-        DefaultForeground => FG,
-        DefaultBackground => BG,
-        Black if is_bg => Color::from_rgb8(0x16, 0x16, 0x1e),
+        Background | DimBlack if !is_fg => BG,
         Black => Color::from_rgb8(0x41, 0x48, 0x68),
         Red => Color::from_rgb8(0xf7, 0x76, 0x8e),
         Green => Color::from_rgb8(0x9e, 0xce, 0x6a),
@@ -301,8 +298,7 @@ fn named_color(n: NamedColor, is_fg: bool) -> Color {
         Magenta => Color::from_rgb8(0xbb, 0x9a, 0xf7),
         Cyan => Color::from_rgb8(0x0d, 0xbc, 0xc9),
         White => Color::from_rgb8(0xa9, 0xb1, 0xd6),
-        BrightBlack if is_bg => Color::from_rgb8(0x1e, 0x1e, 0x2a),
-        BrightBlack => Color::from_rgb8(0x41, 0x48, 0x68),
+        BrightBlack => Color::from_rgb8(0x1e, 0x1e, 0x2a),
         BrightRed => Color::from_rgb8(0xff, 0x7a, 0x93),
         BrightGreen => Color::from_rgb8(0xb9, 0xf2, 0x7c),
         BrightYellow => Color::from_rgb8(0xff, 0x9e, 0x64),
@@ -310,6 +306,14 @@ fn named_color(n: NamedColor, is_fg: bool) -> Color {
         BrightMagenta => Color::from_rgb8(0xbb, 0x9a, 0xf7),
         BrightCyan => Color::from_rgb8(0x0d, 0xbc, 0xc9),
         BrightWhite => Color::from_rgb8(0xc0, 0xca, 0xf5),
-        _ => FG,
+        Cursor | DimRed | DimGreen | DimYellow | DimBlue | DimMagenta | DimCyan | DimWhite => {
+            if is_fg {
+                FG
+            } else {
+                BG
+            }
+        }
+        BrightBackground if !is_fg => BG,
+        BrightBackground => FG,
     }
 }

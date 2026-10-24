@@ -79,6 +79,13 @@ pub enum Request {
     Stop {
         name: String,
     },
+    Artifacts {
+        name: String,
+    },
+    Signal {
+        name: String,
+        sig: i32,
+    },
     Restart {
         name: String,
         #[serde(default)]

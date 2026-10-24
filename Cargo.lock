@@ -2962,6 +2962,7 @@ dependencies = [
  "iced",
  "protoagent-core",
  "protoagent-protocol",
+ "serde_json",
  "tokio",
 ]
 

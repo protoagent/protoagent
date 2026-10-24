@@ -18,6 +18,18 @@ pub fn run() -> anyhow::Result<()> {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     }
     let manager = Arc::new(Manager::new(protoagent_core::paths::home(), daemon_pid));
+    // миграция логов старого именования (.log.0 → .log)
+    if let Ok(entries) = std::fs::read_dir(protoagent_core::paths::logs_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(base) = name.strip_suffix(".log.0") {
+                let target = protoagent_core::paths::logs_dir().join(format!("{base}.log"));
+                if !target.exists() {
+                    let _ = std::fs::rename(e.path(), target);
+                }
+            }
+        }
+    }
     manager.load_persisted();
     manager.start_background_tasks();
     let listener = UnixListener::bind(&sock)?;
@@ -38,7 +50,7 @@ pub fn run() -> anyhow::Result<()> {
                 signal_hook::consts::SIGINT,
             ])
             .expect("signals");
-            for sig in signals.forever() {
+            if let Some(sig) = signals.forever().next() {
                 eprintln!("protoagentd: signal {sig}, stopping sessions");
                 manager.shutdown.store(true, Ordering::SeqCst);
                 for info in manager.list() {
@@ -113,19 +125,17 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
             }
         };
         let req_id = wire.id;
-        let req_id = wire.id;
         let req = wire.action;
-        let req_id = wire.id;
 
         if let Request::Attach {
             name,
             after_gen: _,
-            after_off: _,
+            after_off,
         } = &req
         {
             let ok = manager.reg.get(name).is_ok();
             let resp = Response {
-                id: req_id,
+                id: 0,
                 ok,
                 error: (!ok).then(|| format!("session \"{name}\" not found")),
                 data: None,
@@ -137,7 +147,7 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
                 continue;
             }
             // attach-коннект становится выделенным
-            attach_stream(&manager, &mut r, &mut w, name);
+            attach_stream(&manager, &mut r, &mut w, name, *after_off);
             return;
         }
 
@@ -169,6 +179,16 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             env,
         } => wrap(manager.ensure(&name, &profile, &workdir, session_id, env)),
         Request::Stop { name } => wrap_ok(manager.stop(&name)),
+        Request::Artifacts { name } => match manager.artifacts(&name) {
+            Ok(v) => json_ok(v),
+            Err(e) => Response {
+                id: 0,
+                ok: false,
+                error: Some(e.to_string()),
+                data: None,
+            },
+        },
+        Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => wrap_ok(manager.restart(&name, profile)),
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
         _ => Response {
@@ -218,7 +238,13 @@ fn json_ok(data: serde_json::Value) -> Response {
 }
 
 /// Потоковая передача сессии: tail → tail_end → live. Ввод от клиента → PTY.
-fn attach_stream(manager: &Arc<Manager>, r: &mut UnixStream, w: &mut UnixStream, name: &str) {
+fn attach_stream(
+    manager: &Arc<Manager>,
+    r: &mut UnixStream,
+    w: &mut UnixStream,
+    name: &str,
+    after_off: u64,
+) {
     let session = match manager.reg.get(name) {
         Ok(s) => s,
         Err(e) => {
@@ -233,14 +259,22 @@ fn attach_stream(manager: &Arc<Manager>, r: &mut UnixStream, w: &mut UnixStream,
         }
     };
 
-    // хвост истории чанками
-    let tail = session.log.lock().unwrap().tail(512 * 1024);
-    for chunk in tail.chunks(32 * 1024) {
-        if write_frame(w, chunk, true).is_err() {
-            return;
+    // история с cursor: оффсет протух → Gap + полный tail
+    let (tail, total) = manager
+        .log_since(name, after_off)
+        .unwrap_or((Some(Vec::new()), 0));
+    if tail.is_none() {
+        let _ = write_json(w, &AttachEvent::Gap { dropped: after_off });
+    }
+    if let Some(tail) = tail {
+        for chunk in tail.chunks(32 * 1024) {
+            if write_frame(w, chunk, true).is_err() {
+                return;
+            }
         }
     }
     let _ = write_json(w, &AttachEvent::TailEnd);
+    let _ = total;
 
     // статус, если сессия уже завершилась
     let status = session.status();

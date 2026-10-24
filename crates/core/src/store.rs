@@ -76,6 +76,7 @@ impl Store {
         let lock_path = home.join("index.lock");
         let lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&lock_path)?;
         let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
@@ -268,6 +269,67 @@ pub struct RecentEntry {
 pub struct Recent {
     #[serde(default)]
     pub projects: Vec<RecentEntry>,
+}
+
+/// Сверка глобального индекса с файлами в папках: битые записи удаляются,
+/// поля обновляются из файлов. Возвращает (kept, dropped).
+pub fn index_reconcile() -> Result<(usize, usize)> {
+    let home = crate::paths::home();
+    let idx_path = home.join("index.json");
+    let lock_path = home.join("index.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
+    unsafe { libc::flock(fd, libc::LOCK_EX) };
+
+    let mut idx: serde_json::Value = match std::fs::read(&idx_path) {
+        Ok(d) => {
+            serde_json::from_slice(&d).unwrap_or(serde_json::json!({"version":1,"assignments":[]}))
+        }
+        Err(_) => serde_json::json!({"version":1,"assignments":[]}),
+    };
+    let empty = serde_json::json!([]);
+    let list = idx["assignments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| empty.as_array().unwrap().clone());
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut dropped = 0usize;
+    for e in &list {
+        let file = e["file"].as_str().unwrap_or("");
+        let data = match std::fs::read(file) {
+            Ok(d) => d,
+            Err(_) => {
+                dropped += 1;
+                continue;
+            }
+        };
+        let a: Assignment = match serde_json::from_slice::<Assignment>(&data) {
+            Ok(a) if !a.id.is_empty() => a,
+            _ => {
+                dropped += 1;
+                continue;
+            }
+        };
+        let mut e = e.clone();
+        e["name"] = serde_json::json!(a.name);
+        e["agent"] = serde_json::json!(a.agent);
+        e["agent_session_id"] = serde_json::json!(a.agent_session_id);
+        e["status"] = serde_json::json!(a.status);
+        e["updated_at"] = serde_json::json!(a.updated_at);
+        out.push(e);
+    }
+    idx["assignments"] = serde_json::json!(out);
+    idx["updated_at"] = serde_json::json!(protoagent_protocol::now_rfc3339());
+    crate::paths::atomic_write(
+        Path::new(&idx_path),
+        serde_json::to_vec_pretty(&idx)?.as_slice(),
+    )?;
+    unsafe { libc::flock(fd, libc::LOCK_UN) };
+    Ok((out.len(), dropped))
 }
 
 pub fn recent_load() -> Recent {

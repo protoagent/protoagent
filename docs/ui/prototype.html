@@ -1,0 +1,913 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>protoagent — UI prototype</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet">
+<style>
+/* ———— tokens (Tokyo Night, same as the app code) ———— */
+:root{
+  --bg:#16161e; --bg-deep:#13131a; --bg-raise:#1e2130; --bg-hover:#24283b;
+  --fg:#c0caf5; --fg-dim:#7c7f9e; --fg-faint:#565f89;
+  --blue:#7aa2f7; --green:#9ece6a; --red:#f7768e; --yellow:#e0af68;
+  --orange:#ff9e64; --cyan:#7dcfff; --magenta:#bb9af7;
+  --border:#292e42; --border-soft:#1f2233;
+  --pad:18px; --gap:10px; --fs:13px; --radius:8px;
+}
+body.compact{ --pad:10px; --gap:6px; --fs:12px; }
+*{box-sizing:border-box; margin:0; padding:0;}
+html,body{height:100%;}
+body{
+  background:var(--bg); color:var(--fg);
+  font-family:'JetBrains Mono', ui-monospace, 'Cascadia Mono', monospace;
+  font-size:var(--fs); overflow:hidden;
+}
+button{
+  font:inherit; color:var(--fg); background:var(--bg-raise);
+  border:1px solid var(--border); border-radius:6px;
+  padding:4px 10px; cursor:pointer;
+}
+button:hover{background:var(--bg-hover); border-color:var(--fg-faint);}
+button.primary{background:var(--blue); border-color:var(--blue); color:#16161e; font-weight:600;}
+button.primary:hover{filter:brightness(1.1);}
+button.danger{color:var(--red); border-color:#5b3242;}
+button.ghost{background:transparent; border-color:transparent; color:var(--fg-dim);}
+button.ghost:hover{color:var(--fg); background:var(--bg-raise);}
+select.agentpick{
+  font:inherit; font-size:12px; color:var(--fg);
+  background:var(--bg-raise); border:1px solid var(--border);
+  border-radius:6px; padding:4px 6px; outline:none;
+}
+select.agentpick:focus{border-color:var(--blue);}
+.chip{
+  display:inline-flex; align-items:center; gap:4px;
+  border:1px solid var(--border); border-radius:999px;
+  padding:1px 8px; font-size:11px; color:var(--fg-dim); cursor:pointer;
+}
+.chip:hover{color:var(--fg); border-color:var(--fg-faint);}
+.chip.pr{color:var(--magenta); border-color:#3d3560;}
+.chip.issue{color:var(--yellow); border-color:#4a4230;}
+.chip.link{color:var(--cyan); border-color:#2c4452;}
+.tag{
+  display:inline-block; font-size:9.5px; letter-spacing:.8px; text-transform:uppercase;
+  border-radius:4px; padding:1px 6px; vertical-align:2px;
+}
+.tag.role{color:var(--blue); border:1px solid #32406a;}
+.tag.adhoc{color:var(--fg-faint); border:1px solid var(--border);}
+.dot{display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; flex:none;}
+.dot.running{background:var(--green); box-shadow:0 0 6px #9ece6a66;}
+.dot.stopped{background:var(--fg-faint);}
+.dot.failed,.dot.oom-killed{background:var(--red); box-shadow:0 0 6px #f7768e66;}
+.dot.restarting{background:var(--yellow);}
+.dot.runaway{background:var(--orange);}
+.muted{color:var(--fg-dim);} .faint{color:var(--fg-faint);}
+.hl-blue{color:var(--blue);} .hl-green{color:var(--green);} .hl-red{color:var(--red);}
+.hl-yellow{color:var(--yellow);} .hl-cyan{color:var(--cyan);} .hl-magenta{color:var(--magenta);} .hl-orange{color:var(--orange);}
+
+/* ———— shell ———— */
+#app{display:flex; flex-direction:column; height:100vh;}
+header#topbar{
+  display:flex; align-items:center; gap:12px;
+  padding:8px var(--pad); background:var(--bg-deep);
+  border-bottom:1px solid var(--border); flex:none;
+}
+#logo{font-weight:700; letter-spacing:.5px; display:flex; align-items:center; gap:8px;}
+#logo .mark{color:var(--blue);}
+#palette-btn{
+  flex:0 1 340px; text-align:left; color:var(--fg-faint);
+  background:var(--bg-raise); border:1px solid var(--border);
+  border-radius:6px; padding:4px 10px; cursor:pointer;
+}
+#palette-btn:hover{border-color:var(--fg-faint);}
+#palette-btn .kbd{float:right;}
+kbd{
+  font:inherit; font-size:10px; color:var(--fg-dim);
+  border:1px solid var(--border); border-bottom-width:2px;
+  border-radius:4px; padding:0 5px; background:var(--bg-raise);
+}
+#topbar .spacer{flex:1;}
+#daemon-status{display:flex; align-items:center; font-size:12px; color:var(--fg-dim);}
+
+#main{display:flex; flex:1; min-height:0;}
+nav#rail{
+  width:224px; flex:none; background:var(--bg-deep);
+  border-right:1px solid var(--border);
+  overflow-y:auto; padding:10px 0;
+  display:flex; flex-direction:column;
+}
+body.rail-hidden nav#rail{display:none;}
+#rail h4{
+  font-size:10px; text-transform:uppercase; letter-spacing:1.2px;
+  color:var(--fg-faint); padding:12px 14px 6px;
+}
+#rail .item{
+  display:flex; align-items:center; gap:8px;
+  padding:5px 14px; cursor:pointer; color:var(--fg-dim);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#rail .item:hover{background:var(--bg-raise); color:var(--fg);}
+#rail .item.active{background:var(--bg-raise); color:var(--fg); box-shadow:inset 2px 0 0 var(--blue);}
+#rail .item .cnt{margin-left:auto; font-size:10px; color:var(--fg-faint);}
+#rail .disabled{opacity:.45; cursor:default;}
+#rail .note{padding:4px 14px 0; font-size:10px; color:var(--fg-faint);}
+
+section#center{flex:1; min-width:0; overflow-y:auto; position:relative;}
+.screen{display:none; padding:var(--pad); height:100%;}
+.screen.active{display:block;}
+body.term-mode #center{overflow:hidden; display:flex; flex-direction:column;}
+body.term-mode .screen.active{display:flex; flex-direction:column; padding:0;}
+
+aside#inspector{
+  width:280px; flex:none; background:var(--bg-deep);
+  border-left:1px solid var(--border); display:flex; flex-direction:column;
+}
+body.inspector-hidden aside#inspector{display:none;}
+#inspector .tabs{display:flex; border-bottom:1px solid var(--border); flex:none;}
+#inspector .tab{
+  flex:1; text-align:center; padding:9px 4px; cursor:pointer;
+  color:var(--fg-faint); border-bottom:2px solid transparent; font-size:12px;
+}
+#inspector .tab:hover{color:var(--fg);}
+#inspector .tab.active{color:var(--fg); border-bottom-color:var(--blue);}
+#inspector .pane{display:none; padding:14px; overflow-y:auto; flex:1;}
+#inspector .pane.active{display:block;}
+#inspector h5{font-size:10px; text-transform:uppercase; letter-spacing:1.2px; color:var(--fg-faint); margin:14px 0 8px;}
+#inspector h5:first-child{margin-top:0;}
+#inspector .ctx{font-size:11px; color:var(--fg-dim); padding:8px 14px; border-bottom:1px solid var(--border-soft); flex:none;}
+.kv{display:flex; justify-content:space-between; padding:3px 0; font-size:12px;}
+.kv .k{color:var(--fg-dim);}
+.meter{height:5px; background:var(--bg-raise); border-radius:3px; margin:4px 0 10px; overflow:hidden;}
+.meter i{display:block; height:100%; background:var(--blue); border-radius:3px;}
+.event{padding:7px 0; border-bottom:1px solid var(--border-soft); font-size:11.5px; line-height:1.5;}
+.event .t{color:var(--fg-faint); font-size:10px;}
+.art-row{display:flex; align-items:center; gap:6px; padding:6px 0; border-bottom:1px solid var(--border-soft);}
+
+footer#statusbar{
+  flex:none; display:flex; align-items:center; gap:14px;
+  padding:5px var(--pad); background:var(--bg-deep);
+  border-top:1px solid var(--border); font-size:11px; color:var(--fg-dim);
+}
+#statusbar .spacer{flex:1;}
+
+/* ———— home ———— */
+h1.screen-title{font-size:20px; font-weight:700; margin-bottom:4px;}
+.sub{color:var(--fg-dim); margin-bottom:var(--gap);}
+#summary{display:flex; gap:8px; margin:14px 0;}
+.sum-chip{
+  display:inline-flex; align-items:center; gap:7px;
+  background:var(--bg-raise); border:1px solid var(--border);
+  border-radius:6px; padding:5px 12px; font-size:12px;
+}
+#home-cards{display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; margin-top:6px;}
+.card{
+  background:var(--bg-raise); border:1px solid var(--border); border-radius:var(--radius);
+  padding:14px; cursor:pointer; transition:border-color .12s; position:relative;
+}
+.card:hover{border-color:var(--blue);}
+.card.default{border-color:#32406a; background:linear-gradient(180deg,#1c2033,#1e2130);}
+.card.default:hover{border-color:var(--blue);}
+.card .name{font-weight:600; font-size:14px; margin-bottom:2px;}
+.card .desc{color:var(--fg-dim); font-size:11.5px; margin-bottom:10px; min-height:16px;}
+.card .path{color:var(--blue); font-size:10.5px; margin-bottom:10px; word-break:break-all;}
+.card .stats{display:flex; gap:10px; font-size:11px; color:var(--fg-dim); align-items:center;}
+.card .ask{margin-top:12px; display:flex; gap:6px;}
+.empty{margin-top:40px; text-align:center; color:var(--fg-dim);}
+.empty .big{font-size:15px; color:var(--fg); margin-bottom:8px;}
+
+/* ———— project ———— */
+.crumbs{font-size:11px; color:var(--fg-faint); margin-bottom:8px;}
+.crumbs b{color:var(--fg-dim); font-weight:400;}
+.proj-head{display:flex; align-items:baseline; gap:12px; margin-bottom:2px;}
+.proj-head h1{font-size:20px;}
+#proj-path{cursor:pointer;}
+#proj-path:hover{text-decoration:underline;}
+.newterm{
+  margin-top:14px; display:flex; align-items:center; gap:8px;
+  background:var(--bg-raise); border:1px solid var(--border); border-radius:var(--radius);
+  padding:10px 12px;
+}
+.newterm .lbl{font-size:12px; color:var(--fg-dim);}
+.newterm .arr{color:var(--fg-faint);}
+table#assign{
+  width:100%; border-collapse:collapse; margin-top:14px;
+  border:1px solid var(--border); border-radius:var(--radius); overflow:hidden;
+}
+#assign th{
+  text-align:left; font-size:10px; text-transform:uppercase; letter-spacing:1px;
+  color:var(--fg-faint); background:var(--bg-deep); padding:8px 12px;
+  border-bottom:1px solid var(--border); font-weight:500;
+}
+#assign td{padding:9px 12px; border-bottom:1px solid var(--border-soft); vertical-align:middle; font-size:12.5px;}
+#assign tr:last-child td{border-bottom:none;}
+#assign tr:hover td{background:#1a1c28;}
+#assign .a-name{font-weight:600; cursor:pointer;}
+#assign .a-name.adhoc{font-weight:400; color:var(--fg-dim); font-style:italic;}
+#assign .a-name:hover{color:var(--blue);}
+#assign .sid{color:var(--fg-faint); cursor:pointer; font-size:11px;}
+#assign .sid:hover{color:var(--blue);}
+#assign .row-actions{display:flex; gap:6px; justify-content:flex-end;}
+#assign button{padding:3px 9px; font-size:11.5px;}
+.badge{
+  display:inline-flex; align-items:center; gap:5px;
+  font-size:10.5px; border-radius:5px; padding:2px 7px;
+  background:var(--bg-raise); border:1px solid var(--border); color:var(--fg-dim);
+}
+.badge.limited{color:var(--green); border-color:#32402a;}
+.badge .bulb{cursor:pointer;} .badge .bulb:hover{color:var(--yellow);}
+.runaway-q{
+  margin-top:10px; display:flex; align-items:center; gap:10px;
+  border:1px solid #57401f; background:#221c10; border-radius:var(--radius);
+  padding:10px 14px; font-size:12.5px;
+}
+
+/* ———— terminal ———— */
+#term-head{
+  flex:none; display:flex; align-items:center; gap:12px;
+  padding:8px 14px; background:var(--bg-deep); border-bottom:1px solid var(--border);
+}
+#term-head .conn{font-size:12px;}
+#term-head .actions{margin-left:auto; display:flex; gap:8px;}
+#term-body{
+  flex:1; min-height:0; padding:12px 16px; overflow-y:auto;
+  background:var(--bg-deep); font-size:12.5px; line-height:1.55;
+}
+#term-body .ln{white-space:pre-wrap; word-break:break-all;}
+#term-foot{
+  flex:none; padding:5px 14px; font-size:10.5px; color:var(--fg-faint);
+  border-top:1px solid var(--border); display:flex; gap:16px;
+}
+.term-panel{
+  margin:12px 16px 0; padding:10px 14px; border-radius:var(--radius);
+  border:1px solid #57303c; background:#241318; font-size:12.5px;
+  display:none; align-items:center; gap:12px;
+}
+.term-panel .spacer{flex:1;}
+
+/* ———— palette ———— */
+.overlay{
+  position:fixed; inset:0; background:#0d0d14cc; display:none;
+  align-items:flex-start; justify-content:center; z-index:50;
+}
+.overlay.open{display:flex;}
+#palette{
+  margin-top:12vh; width:min(560px,90vw); background:var(--bg-raise);
+  border:1px solid var(--border); border-radius:12px; overflow:hidden;
+  box-shadow:0 20px 60px #000000a0;
+}
+#palette input{
+  width:100%; background:transparent; border:none; outline:none;
+  color:var(--fg); font:inherit; padding:14px 16px; border-bottom:1px solid var(--border);
+}
+#palette-list{max-height:320px; overflow-y:auto;}
+#palette-list .p-item{
+  display:flex; align-items:center; gap:10px; padding:9px 16px; cursor:pointer;
+}
+#palette-list .p-item .sec{color:var(--fg-faint); font-size:10px; width:86px; flex:none; text-transform:uppercase; letter-spacing:.8px;}
+#palette-list .p-item.sel{background:var(--bg-hover); box-shadow:inset 2px 0 0 var(--blue);}
+#palette-list .p-item kbd{margin-left:auto;}
+#palette .hint{padding:8px 16px; border-top:1px solid var(--border); font-size:10.5px; color:var(--fg-faint);}
+
+/* ———— modals ———— */
+#modal-wrap{z-index:60; align-items:center;}
+.modal{
+  width:min(440px,92vw); background:var(--bg-raise);
+  border:1px solid var(--border); border-radius:12px; padding:20px;
+  box-shadow:0 20px 60px #000000a0;
+}
+.modal h3{font-size:15px; margin-bottom:6px;}
+.modal p{color:var(--fg-dim); font-size:12.5px; line-height:1.6; margin-bottom:14px;}
+.modal .f{margin-bottom:12px;}
+.modal label{display:block; font-size:11px; color:var(--fg-dim); margin-bottom:5px;}
+.modal input[type=text], .modal select{
+  width:100%; background:var(--bg); color:var(--fg); font:inherit;
+  border:1px solid var(--border); border-radius:6px; padding:7px 10px; outline:none;
+}
+.modal input:focus,.modal select:focus{border-color:var(--blue);}
+.modal .btns{display:flex; justify-content:flex-end; gap:8px; margin-top:18px;}
+.modal .mono{background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:12px; margin:10px 0; color:var(--fg-dim);}
+
+/* ———— prototype controls ———— */
+#proto{
+  position:fixed; right:14px; bottom:40px; z-index:70;
+  background:#0d0d14e6; border:1px solid var(--border); border-radius:10px;
+  padding:8px 10px; font-size:11px; color:var(--fg-faint);
+  display:flex; gap:8px; align-items:center;
+}
+#proto button{padding:2px 8px; font-size:10.5px;}
+#proto button.on{color:var(--blue); border-color:var(--blue);}
+::-webkit-scrollbar{width:10px; height:10px;}
+::-webkit-scrollbar-thumb{background:var(--bg-hover); border-radius:5px; border:2px solid var(--bg);}
+::-webkit-scrollbar-track{background:transparent;}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- ═══ HEADER ═══ -->
+  <header id="topbar">
+    <div id="logo"><span class="mark">▌</span>protoagent</div>
+    <div id="palette-btn" onclick="openPalette()">⌕ type a command… <span class="kbd"><kbd>Ctrl P</kbd></span></div>
+    <button class="primary" onclick="newTerminal('general')">+ New terminal</button>
+    <button onclick="fakePick()">Add project</button>
+    <div class="spacer"></div>
+    <div id="daemon-status"><span class="dot running"></span>daemon · <span class="hl-green">running</span></div>
+  </header>
+
+  <div id="main">
+
+    <!-- ═══ RAIL ═══ -->
+    <nav id="rail">
+      <h4>Nodes</h4>
+      <div class="item disabled"><span class="dot running"></span>local</div>
+      <div class="note">fleet — M6</div>
+      <h4>Projects</h4>
+      <div id="rail-projects"></div>
+      <h4>Sessions · <span id="rail-proj-name">—</span></h4>
+      <div id="rail-assignments"></div>
+    </nav>
+
+    <!-- ═══ CENTER ═══ -->
+    <section id="center">
+
+      <!-- —— HOME —— -->
+      <div class="screen active" id="screen-home">
+        <h1 class="screen-title">Projects</h1>
+        <div class="sub">the folder is the source of truth · General is always there for one-off questions</div>
+        <div id="summary"></div>
+        <div id="home-cards"></div>
+        <div id="home-empty" class="empty" style="display:none">
+          <div class="big">Nothing here yet</div>
+          Open a project folder to see its sessions — or just ask anything in
+          <span class="hl-blue">General</span>, no folder required.
+          <div style="margin-top:16px; display:flex; gap:10px; justify-content:center">
+            <button onclick="fakePick()">+ Add project…</button>
+            <button class="primary" onclick="go('project','general')">Open General</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- —— PROJECT —— -->
+      <div class="screen" id="screen-project">
+        <div class="crumbs">Projects / <b id="crumb-name">protoagent</b></div>
+        <div class="proj-head">
+          <h1 id="proj-name">protoagent</h1>
+          <span class="muted" id="proj-desc">agent session manager</span>
+        </div>
+        <div class="faint" id="proj-path" title="click to copy" onclick="copyText('/home/mike/projects/mike/protoagent','path copied')">/home/mike/projects/mike/protoagent</div>
+
+        <div class="newterm">
+          <span class="lbl">New session</span>
+          <span class="arr">─</span>
+          <select class="agentpick" id="nt-agent">
+            <option value="opencode">opencode</option>
+            <option value="claude">claude</option>
+            <option value="reviewer">reviewer (custom profile)</option>
+          </select>
+          <span class="arr">→</span>
+          <button class="primary" onclick="newTerminal()">Open terminal</button>
+          <span class="faint" style="font-size:11px; margin-left:8px">opens instantly · type your request in the agent TUI · name it later if it matters</span>
+          <div class="spacer" style="flex:1"></div>
+          <button class="ghost" onclick="toast('index synced with project folders')">sync</button>
+          <button class="ghost" onclick="toast('opened in file manager')">folder ⇱</button>
+        </div>
+
+        <table id="assign">
+          <thead><tr>
+            <th style="width:26px"></th><th>Session</th><th>Agent</th>
+            <th>Session id</th><th>Budget</th><th>Artifacts</th><th>Opened</th>
+            <th style="text-align:right">Actions</th>
+          </tr></thead>
+          <tbody id="assign-rows"></tbody>
+        </table>
+        <div id="project-empty" class="empty" style="display:none">
+          <div class="big">No sessions yet</div>
+          Pick an agent above and open a terminal — your first message goes
+          straight into the agent TUI.
+        </div>
+        <div id="runaway-box"></div>
+      </div>
+
+      <!-- —— TERMINAL —— -->
+      <div class="screen" id="screen-terminal">
+        <div id="term-head">
+          <button class="ghost" id="term-back" onclick="go('project','protoagent')">← protoagent</button>
+          <b id="term-name">UI</b>
+          <span id="term-kind"></span>
+          <span class="conn" id="term-conn"><span class="dot running"></span>connected</span>
+          <div class="actions">
+            <button id="term-pin" title="give this session a role" onclick="askPin()">Pin as assignment</button>
+            <button onclick="toast('restart: resume with the same session id')">Restart</button>
+            <button onclick="toast('opened in external window (gnome-terminal)')">⧉ External</button>
+            <button onclick="copyText('ses_9f2ab3c1','session id copied')">⧉ id</button>
+          </div>
+        </div>
+        <div class="term-panel" id="daemon-panel">
+          <span class="hl-red">● daemon is not responding</span>
+          <div class="spacer"></div>
+          <button class="primary" onclick="fixDaemon()">Start daemon</button>
+        </div>
+        <div id="term-body"></div>
+        <div id="term-foot">
+          <span><kbd>Ctrl P</kbd> palette</span>
+          <span><kbd>Ctrl T</kbd> new terminal</span>
+          <span>input → PTY · resize → PTY</span>
+          <span>closed the app? the session lives in the daemon — come back any time</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ INSPECTOR ═══ -->
+    <aside id="inspector">
+      <div class="ctx">Session: <b id="insp-name" class="hl-blue">UI</b> <span class="faint" id="insp-agent">· opencode</span></div>
+      <div class="tabs">
+        <div class="tab active" data-pane="p-art" onclick="inspTab(this)">Artifacts</div>
+        <div class="tab" data-pane="p-res" onclick="inspTab(this)">Resources</div>
+        <div class="tab" data-pane="p-evt" onclick="inspTab(this)">Events</div>
+      </div>
+      <div class="pane active" id="p-art">
+        <div class="muted" style="font-size:11px; margin-bottom:10px">extracted from output · dedup · LRU ≤500</div>
+        <div id="art-list"></div>
+      </div>
+      <div class="pane" id="p-res">
+        <h5>Memory (cgroup)</h5>
+        <div class="kv"><span class="k">RSS now</span><span>412 MB</span></div>
+        <div class="kv"><span class="k">peak per run</span><span class="hl-yellow">812 MB</span></div>
+        <div class="meter"><i style="width:34%"></i></div>
+        <div class="kv"><span class="k">limit</span><span id="res-limit" class="hl-yellow">none · observation mode</span></div>
+        <h5>Processes</h5>
+        <div class="kv"><span class="k">pids</span><span>23 / 512</span></div>
+        <div class="meter"><i style="width:4%"></i></div>
+        <div class="kv"><span class="k">oom-kill</span><span>0</span></div>
+        <div class="kv"><span class="k">zombies</span><span class="hl-green">0</span></div>
+        <h5>Output</h5>
+        <div class="kv"><span class="k">rate</span><span>1.2 MB/s</span></div>
+        <div class="kv"><span class="k">ring 16 MB</span><span>8% used</span></div>
+        <div class="big-cta" style="margin-top:16px; padding:12px" onclick="openModal('m-budget')">
+          💡 observed peak 812 MB —<br>suggest memory.high 1G / max 1.2G?
+        </div>
+      </div>
+      <div class="pane" id="p-evt">
+        <div class="event"><div class="t">10:42:17</div>session started (ensure) · resume <span class="hl-cyan">ses_9f2ab3c1</span></div>
+        <div class="event"><div class="t">10:41:03</div><span class="hl-red">oom-killed</span> → restart offered</div>
+        <div class="event"><div class="t">10:40:58</div>memory.events: oom_kill = 1 (cgroup ui-4f835c97)</div>
+        <div class="event"><div class="t">09:12:44</div>UI reattached: tail 512 KB → tail_end → reset + SIGWINCH</div>
+        <div class="event"><div class="t">09:03:11</div>session created · agent opencode · session id detected in 4.2s</div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ═══ STATUS BAR ═══ -->
+  <footer id="statusbar">
+    <span id="status-msg">ready</span>
+    <span class="spacer"></span>
+    <span><kbd>Ctrl P</kbd> palette</span>
+    <span><kbd>Ctrl T</kbd> new terminal</span>
+    <span><kbd>Ctrl I</kbd> inspector</span>
+    <span><kbd>Ctrl B</kbd> rail</span>
+  </footer>
+</div>
+
+<!-- ═══ PALETTE ═══ -->
+<div class="overlay" id="ov-palette">
+  <div id="palette">
+    <input id="palette-inp" placeholder="Type a command or a session name…" oninput="renderPalette()">
+    <div id="palette-list"></div>
+    <div class="hint">↑↓ select · Enter run · Esc close</div>
+  </div>
+</div>
+
+<!-- ═══ MODALS ═══ -->
+<div class="overlay" id="modal-wrap">
+  <div class="modal" id="m-pin" style="display:none">
+    <h3>Pin as assignment</h3>
+    <p>Give this ad-hoc session a role. It will be saved as
+      <span class="hl-cyan" id="pin-path">.protoagent/assignments/&lt;id&gt;.json</span> and keep its agent session id.</p>
+    <div class="f"><label>Name (unique within the folder)</label><input type="text" id="pin-name" placeholder="refactor-auth"></div>
+    <div class="btns">
+      <button onclick="closeModals()">Cancel</button>
+      <button class="primary" onclick="pinSession()">Pin</button>
+    </div>
+  </div>
+
+  <div class="modal" id="m-delete" style="display:none">
+    <h3>Delete session?</h3>
+    <p><b id="del-name" class="hl-blue">UI</b> will be removed: assignment JSON, log and daemon session.
+       The conversation itself stays in the agent's own store.</p>
+    <div class="btns">
+      <button onclick="closeModals()">Cancel</button>
+      <button class="danger" onclick="deleteSession()">Delete</button>
+    </div>
+  </div>
+
+  <div class="modal" id="m-budget" style="display:none">
+    <h3>Suggest a memory budget</h3>
+    <p>Observed peak over the last 3 runs: <b class="hl-yellow">812 MB</b> (limit: none).</p>
+    <div class="mono">memory.high = "1G"<br>memory.max&nbsp; = "1.2G"&nbsp; <span class="faint"># p95 + headroom</span></div>
+    <p>Will be written to the project profile <span class="hl-cyan">.protoagent/agents.d/opencode.toml</span>. Applies on next start.</p>
+    <div class="btns">
+      <button onclick="closeModals()">Later</button>
+      <button class="primary" onclick="applyBudget()">Apply in one click</button>
+    </div>
+  </div>
+
+  <div class="modal" id="m-init" style="display:none">
+    <h3>Initialize project</h3>
+    <p>No <span class="hl-cyan">.protoagent/</span> marker in this folder. Create it — open a folder, see its sessions.</p>
+    <div class="f"><label>Name (prefilled from the folder name)</label><input type="text" value="ml-pipelines"></div>
+    <div class="f"><label>Description (optional)</label><input type="text" placeholder="…"></div>
+    <div class="btns">
+      <button onclick="closeModals()">Cancel</button>
+      <button class="primary" onclick="closeModals(); toast('project initialized'); go('project','ml-pipelines')">Initialize</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ PROTOTYPE CONTROLS ═══ -->
+<div id="proto">
+  state:
+  <button id="pb-data" class="on" onclick="setEmpty(false)">data</button>
+  <button id="pb-empty" onclick="setEmpty(true)">empty</button>
+  <span style="opacity:.4">|</span>
+  <button id="pb-den" onclick="toggleDensity()">compact</button>
+  <span style="opacity:.4">|</span>
+  <button onclick="toggleDaemonPanel()">scenario: daemon down</button>
+  <span style="opacity:.4">|</span>
+  <button onclick="showRunaway()">scenario: runaway</button>
+</div>
+
+<script>
+'use strict';
+// ———— fake data ————
+const S = {
+  screen:'home', projectId:null, inspector:true, empty:false,
+  selected:'UI',
+  projects:[
+    {id:'general', name:'General', desc:'default workspace — ask anything, no project folder required', path:'~', isDefault:true, opened:'now'},
+    {id:'protoagent', name:'protoagent', desc:'agent session manager', path:'/home/mike/projects/mike/protoagent', opened:'2 min ago'},
+    {id:'website', name:'website', desc:'svelte storefront', path:'/home/mike/projects/website', opened:'yesterday'},
+    {id:'ml-pipelines', name:'ml-pipelines', desc:'', path:'/home/mike/projects/ml-pipelines', opened:'3 days ago', uninit:true},
+  ],
+  sessions:[
+    // role assignments
+    {id:'4f835c97', name:'UI',          adhoc:false, project:'protoagent', agent:'opencode', sid:'ses_9f2ab3c1', status:'running',    budget:'none', peak:812, opened:'2 min ago', tui:'task',
+     artifacts:[{k:'pr',l:'PR #123',n:2},{k:'issue',l:'issue #45',n:1},{k:'link',l:'sentry.io/…',n:3}]},
+    {id:'a1c03e2b', name:'protocol-v2', adhoc:false, project:'protoagent', agent:'claude',   sid:'ses_77d1e009', status:'running',    budget:'1.2G', peak:640, opened:'18 min ago', tui:'task',
+     artifacts:[{k:'pr',l:'PR #98',n:1}]},
+    {id:'b2d94f10', name:'daemon-cg',   adhoc:false, project:'protoagent', agent:'claude',   sid:'ses_5c0f8a2e', status:'oom-killed', budget:'none', peak:2048, opened:'1 h ago', tui:'task',
+     artifacts:[]},
+    {id:'c3ea5021', name:'docs',        adhoc:false, project:'protoagent', agent:'opencode', sid:'ses_1ab7c3d0', status:'stopped',    budget:'512M', peak:230, opened:'yesterday', tui:'task',
+     artifacts:[{k:'link',l:'plausible.io/docs',n:1}]},
+    // ad-hoc, no role
+    {id:'d41f6a02', name:'quick-8f2a',  adhoc:true,  project:'general', agent:'opencode', sid:'ses_2b8e4d17', status:'running', budget:'none', peak:318, opened:'now', tui:'adhoc',
+     prompt:'how do I stream PTY output without blocking the UI thread?',
+     artifacts:[{k:'link',l:'docs.rs/tokio/…/mpsc',n:2}]},
+    {id:'e52a7b13', name:'quick-3b91',  adhoc:true,  project:'general', agent:'claude',   sid:'ses_cd04f826', status:'stopped', budget:'none', peak:120, opened:'yesterday', tui:'adhoc',
+     prompt:'explain memory.events.oom_kill vs system-wide OOM',
+     artifacts:[]},
+    {id:'f63b8c24', name:'website-fix', adhoc:false, project:'website', agent:'claude',   sid:'ses_aa19e5b4', status:'running', budget:'512M', peak:410, opened:'1 h ago', tui:'task',
+     artifacts:[{k:'issue',l:'issue #12',n:1}]},
+  ],
+};
+
+// ———— utils ————
+const $ = s=>document.querySelector(s);
+function toast(t){ $('#status-msg').textContent=t; }
+function copyText(t,m){ try{navigator.clipboard.writeText(t);}catch(e){} toast(m||'copied'); }
+function proj(id){ return S.projects.find(p=>p.id===id); }
+function sess(name){ return S.sessions.find(x=>x.name===name); }
+function statusMeta(st){
+  const map={running:['running'],stopped:['stopped'],failed:['failed'],
+             'oom-killed':['oom-killed'],restarting:['restarting'],runaway:['runaway']};
+  return map[st]||[st];
+}
+function badge(a){
+  if(a.budget==='none')
+    return `<span class="badge">no limit · peak ${a.peak} MB <span class="bulb" title="suggest a limit" onclick="event.stopPropagation();openModal('m-budget')">💡</span></span>`;
+  return `<span class="badge limited">≤${a.budget} · peak ${a.peak} MB</span>`;
+}
+function artChips(arts){
+  if(!arts.length) return '<span class="faint">—</span>';
+  return arts.map(x=>`<span class="chip ${x.k}" onclick="event.stopPropagation();toast('xdg-open ${x.l} (spawned by the daemon)')">${x.l}${x.n>1?' <span class="faint">×'+x.n+'</span>':''}</span>`).join(' ');
+}
+function nameCell(a){
+  const tag = a.adhoc ? '<span class="tag adhoc">ad-hoc</span>' : '<span class="tag role">role</span>';
+  return `<span class="a-name ${a.adhoc?'adhoc':''}" title="open terminal" onclick="go('terminal','${a.name}')">${a.name}</span> ${tag}`;
+}
+
+// ———— render ————
+function renderAll(){ renderRail(); renderHome(); renderProject(); renderInspector(); if(S.screen==='terminal') renderTerminal(); }
+
+function renderRail(){
+  $('#rail-projects').innerHTML = S.projects.map(p=>{
+    const list=S.sessions.filter(x=>x.project===p.id);
+    const r=list.filter(x=>x.status==='running').length, f=list.filter(x=>x.status==='oom-killed'||x.status==='failed').length;
+    const active = S.screen!=='home' && S.projectId===p.id;
+    return `<div class="item ${active?'active':''}" onclick="${p.uninit?`openModal('m-init')`:`go('project','${p.id}')`}">
+      <span class="dot ${f?'failed':(r?'running':'stopped')}"></span>${p.isDefault?'★ ':''}${p.name}
+      ${list.length?`<span class="cnt">${r}/${list.length}</span>`:''}
+    </div>`;
+  }).join('');
+  const inProj = S.screen!=='home' && S.projectId;
+  $('#rail-proj-name').textContent = inProj?proj(S.projectId).name:'—';
+  $('#rail-assignments').innerHTML = inProj ? S.sessions.filter(x=>x.project===S.projectId).map(a=>{
+    const [lbl]=statusMeta(a.status);
+    return `<div class="item ${S.screen==='terminal'&&S.selected===a.name?'active':''}" onclick="go('terminal','${a.name}')">
+      <span class="dot ${a.status}"></span>${a.name}${a.adhoc?' <span class="faint">·ad-hoc</span>':''}<span class="cnt">${lbl}</span></div>`;
+  }).join('') : '<div class="note">open a project</div>';
+}
+
+function renderHome(){
+  const sum=$('#summary');
+  if(S.empty){ sum.innerHTML=''; }
+  else{
+    const r=S.sessions.filter(x=>x.status==='running').length;
+    const f=S.sessions.filter(x=>x.status==='oom-killed'||x.status==='failed').length;
+    sum.innerHTML=`<span class="sum-chip"><span class="dot running"></span>${r} running</span>
+      <span class="sum-chip"><span class="dot failed"></span>${f} failed</span>
+      <span class="sum-chip"><span class="faint">${S.sessions.length} sessions · from the global index</span></span>`;
+  }
+  const cards = S.empty ? '' : S.projects.map(p=>{
+    const list=S.sessions.filter(x=>x.project===p.id);
+    const r=list.filter(x=>x.status==='running').length, f=list.filter(x=>x.status==='oom-killed'||x.status==='failed').length;
+    return `<div class="card ${p.isDefault?'default':''}" onclick="${p.uninit?`openModal('m-init')`:`go('project','${p.id}')`}">
+      ${p.isDefault?'<span class="tag role" style="position:absolute;top:12px;right:12px">default</span>':''}
+      <div class="name">${p.isDefault?'★ ':''}${p.name}${p.uninit?' <span class="faint">· no marker</span>':''}</div>
+      <div class="desc">${p.desc||'<span class="faint">—</span>'}</div>
+      <div class="path">${p.path}</div>
+      ${p.uninit
+        ?'<div class="stats"><span class="faint">will be initialized on open</span></div>'
+        :`<div class="stats">
+            <span><span class="dot running"></span>${r} running</span>
+            ${f?`<span><span class="dot failed"></span>${f} failed</span>`:''}
+            <span><span class="dot stopped"></span>${list.length-r-f} stopped</span>
+            <span style="margin-left:auto">${p.opened}</span>
+          </div>
+          <div class="ask">
+            <button class="primary" onclick="event.stopPropagation();newTerminal('${p.id}')">+ New terminal</button>
+          </div>`}
+    </div>`;
+  }).join('');
+  $('#home-cards').innerHTML = S.empty ? '' : cards+`
+    <div class="card" style="display:flex;align-items:center;justify-content:center;border-style:dashed;color:var(--fg-dim)" onclick="fakePick()">+ Add project…</div>`;
+  $('#home-empty').style.display = S.empty?'block':'none';
+}
+
+function renderProject(){
+  const p = S.projectId?proj(S.projectId):proj('protoagent');
+  $('#crumb-name').textContent=p.name;
+  $('#proj-name').textContent=p.name;
+  $('#proj-desc').textContent=p.desc||'—';
+  const pathEl=$('#proj-path');
+  pathEl.textContent=p.path;
+  pathEl.onclick=()=>copyText(p.path,'path copied');
+  const list=S.sessions.filter(x=>x.project===p.id);
+  $('#project-empty').style.display = S.empty||list.length?'none':'block';
+  $('#assign').style.display = list.length?'table':'none';
+  const rows=list.map(a=>{
+    const stopBtn = a.status==='running' ? `<button onclick="stopS('${a.name}')">Stop</button>` :
+      (a.status==='oom-killed'||a.status==='failed')
+        ? `<button class="primary" onclick="restartS('${a.name}')">⟳ Restart (resume)</button>`
+        : `<button onclick="restartS('${a.name}')">Start</button>`;
+    const pinBtn = a.adhoc ? `<button title="give it a role" onclick="askPin('${a.name}')">Pin</button>`:'';
+    return `<tr>
+      <td><span class="dot ${a.status}"></span></td>
+      <td>${nameCell(a)}</td>
+      <td class="muted">${a.agent}</td>
+      <td><span class="sid" onclick="copyText('${a.sid}','session id copied')">${a.sid}</span></td>
+      <td>${badge(a)}</td>
+      <td>${artChips(a.artifacts)}</td>
+      <td class="muted">${a.opened}</td>
+      <td><div class="row-actions">
+        <button class="primary" onclick="go('terminal','${a.name}')">Terminal</button>
+        <button title="external terminal" onclick="toast('opened in external window')">⧉</button>
+        ${stopBtn}${pinBtn}
+        <button title="delete" onclick="askDelete('${a.name}')">✕</button>
+      </div></td>
+    </tr>`;
+  }).join('');
+  $('#assign-rows').innerHTML=list.length?rows:'';
+}
+
+function renderTerminal(){
+  const a=sess(S.selected)||S.sessions[0];
+  const p=proj(a.project);
+  $('#term-name').textContent=a.name;
+  $('#term-back').textContent='← '+p.name;
+  $('#term-kind').innerHTML=a.adhoc?'<span class="tag adhoc">ad-hoc</span>':'<span class="tag role">role · assignment</span>';
+  $('#term-pin').style.display=a.adhoc?'':'none';
+  $('#insp-name').textContent=a.name;
+  $('#insp-agent').textContent='· '+a.agent+' · '+p.name;
+  const L=[];
+  L.push(`<span class="hl-cyan">◆ ${a.agent}</span> <span class="faint">· ${a.name} · ${a.sid} · ${p.path}</span>`);
+  L.push('');
+  if(a.tui==='adhoc'){
+    L.push(`<span class="hl-blue">◆ you</span>: ${a.prompt||'type your request…'}`);
+    L.push('');
+    L.push('<span class="hl-magenta">◆ agent</span>: The daemon owns the PTY and mirrors output into a <span class="hl-cyan">ring buffer (16 MB)</span>. Clients attach and read the tail in chunks — the producer never waits for a slow UI.');
+    L.push('  On the UI side: batch parsing with a <span class="hl-cyan">frame budget ≤8 ms</span>; the overflow coalesces instead of growing a queue.');
+    L.push('');
+    L.push('<span class="hl-yellow">⚡ bash</span>: rg "ring" crates/daemon/src');
+    L.push('<span class="hl-green">  ✔ 3 matches</span> <span class="faint">ring.rs · fanout.rs · attach.rs</span>');
+    L.push('');
+    L.push('<span class="faint">  want me to sketch the fanout module? (y/n)</span>');
+    L.push('');
+    L.push('<span class="hl-blue">◆ you</span>: _');
+  }else{
+    L.push(`<span class="hl-blue">◆ you</span>: continue: split the termw grid renderer into its own thread, frame budget ≤8 ms`);
+    L.push('');
+    L.push('<span class="hl-magenta">◆ agent</span>: Split termw.rs into <span class="hl-cyan">grid.rs</span> (grid+parser) and <span class="hl-cyan">paint.rs</span> (drawing). Batching via crossbeam, 8 ms/frame, the remainder goes to a bounded queue with coalescing.');
+    L.push('');
+    L.push('<span class="hl-yellow">⚡ bash</span>: cargo test -p protoagent-ui --termw');
+    L.push('<span class="hl-green">  ✔ 24 passed</span> <span class="faint">0 failed · 1.8s</span>');
+    L.push('');
+    L.push('<span class="hl-magenta">◆ agent</span>: PR ready: <span class="hl-magenta">https://github.com/mike/protoagent/pull/123</span> — “termw: offscreen grid + paint budget”');
+    L.push('<span class="faint">  also closes issue #45 (scroll freezes)</span>');
+    L.push('');
+    L.push('<span class="hl-yellow">⚡ bash</span>: cargo clippy --all-targets -- -D warnings');
+    L.push('<span class="hl-green">  ✔ clean</span>');
+    L.push('');
+    L.push('<span class="hl-blue">◆ you</span>: _');
+  }
+  $('#term-body').innerHTML=L.map(l=>`<div class="ln">${l}</div>`).join('');
+}
+
+function renderInspector(){
+  const a=sess(S.selected)||S.sessions[0];
+  $('#art-list').innerHTML=(S.empty?[]:(a.artifacts.length?a.artifacts:[{k:'link',l:'no artifacts yet — the agent has not produced any',n:0}]))
+    .map(x=>`<div class="art-row"><span class="chip ${x.k}" style="cursor:${x.n?'pointer':'default'}" ${x.n?`onclick="toast('xdg-open ${x.l})')"`:''}>${x.l}</span>${x.n?`<span class="faint" style="font-size:10.5px">×${x.n}</span>`:''}</div>`).join('');
+}
+
+// ———— navigation ————
+function go(screen, arg){
+  if(screen==='project'){ S.projectId=arg||'protoagent'; }
+  if(screen==='terminal' && arg){ S.selected=arg; }
+  S.screen=screen;
+  document.querySelectorAll('.screen').forEach(e=>e.classList.remove('active'));
+  $('#screen-'+screen).classList.add('active');
+  document.body.classList.toggle('term-mode', screen==='terminal');
+  if(screen==='terminal'){ renderTerminal(); toast('ensure: session guaranteed running · attached with full history'); }
+  else toast('ready');
+  renderAll();
+}
+
+// ———— actions ————
+function newTerminal(projectId){
+  const pid = projectId || (S.screen==='project'?S.projectId:'general');
+  const agent=$('#nt-agent')?$('#nt-agent').value:'opencode';
+  const name='quick-'+Math.random().toString(16).slice(2,6);
+  S.sessions.unshift({id:Math.random().toString(16).slice(2,10), name, adhoc:true, project:pid, agent,
+    sid:'ses_'+Math.random().toString(16).slice(2,10), status:'running', budget:'none', peak:0, opened:'just now', tui:'adhoc', prompt:'', artifacts:[]});
+  if(S.empty) setEmpty(false);
+  go('terminal', name);
+  toast('session started · type your request in the TUI');
+}
+function fakePick(){
+  const p=S.projects.find(x=>x.uninit);
+  if(p){ openModal('m-init'); } else { go('project','protoagent'); toast('folder opened · recents updated'); }
+}
+function stopS(n){ const a=sess(n); a.status='stopped'; toast('stop: SIGTERM group → 5s → SIGKILL'); renderAll(); }
+function restartS(n){ const a=sess(n); a.status='running'; toast('resume: started with the same agent session id'); renderAll(); }
+let delTarget=null;
+function askDelete(n){ delTarget=n; $('#del-name').textContent=n; openModal('m-delete'); }
+function deleteSession(){ S.sessions=S.sessions.filter(x=>x.name!==delTarget); closeModals(); toast('deleted: JSON + log + daemon session'); renderAll(); }
+let pinTarget=null;
+function askPin(n){
+  pinTarget=n||S.selected;
+  const a=sess(pinTarget);
+  $('#pin-name').value=a?a.name.replace(/^quick-/,''):'';
+  const p=proj(a?a.project:'general');
+  $('#pin-path').textContent=(p.isDefault?'~/.protoagent':p.path+'/.protoagent')+'/assignments/<id>.json';
+  openModal('m-pin');
+}
+function pinSession(){
+  const n=$('#pin-name').value.trim();
+  const a=sess(pinTarget);
+  if(a&&n){ a.name=n; a.adhoc=false; a.tui='task'; S.selected=a.name; }
+  closeModals(); renderAll();
+  toast('pinned: role saved to .protoagent/assignments/');
+}
+function applyBudget(){
+  const a=sess(S.selected)||S.sessions[0];
+  a.budget='1.2G'; closeModals(); renderAll();
+  toast('budget written to .protoagent/agents.d/opencode.toml');
+}
+function fixDaemon(){
+  $('#daemon-panel').style.display='none';
+  $('#term-conn').innerHTML='<span class="dot running"></span>connected';
+  $('#daemon-status').innerHTML='<span class="dot running"></span>daemon · <span class="hl-green">running</span>';
+  toast('daemon started · sessions.json restored · resume-on-start');
+}
+function toggleDaemonPanel(){
+  const p=$('#daemon-panel'); const on=p.style.display!=='flex';
+  p.style.display=on?'flex':'none';
+  $('#term-conn').innerHTML=on?'<span class="dot stopped"></span>disconnected — reconnecting…':'<span class="dot running"></span>connected';
+  $('#daemon-status').innerHTML=on?'<span class="dot failed"></span>daemon · <span class="hl-red">no connection</span>':'<span class="dot running"></span>daemon · <span class="hl-green">running</span>';
+  if(on) go('terminal');
+}
+function showRunaway(){
+  if(S.screen==='home') go('project','protoagent');
+  const box=$('#runaway-box .runaway-q');
+  if(box){ box.style.display='flex'; toast('runaway detected on protocol-v2'); }
+  else{
+    $('#runaway-box').innerHTML=`<div class="runaway-q" id="rb" style="display:flex">
+      <span class="dot runaway"></span><b>protocol-v2</b>: sustained 40 MB/s output &gt; 10s — session marked <b class="hl-orange">runaway</b>, output paused (SIGSTOP).
+      <div class="spacer" style="flex:1"></div>
+      <button class="danger" onclick="document.getElementById('rb').style.display='none';toast('session killed (SIGKILL to the group)')">Kill</button>
+      <button onclick="document.getElementById('rb').style.display='none';toast('session resumed (SIGCONT)')">Continue</button>
+    </div>`;
+  }
+}
+
+// ———— prototype states ————
+function setEmpty(v){
+  S.empty=v;
+  $('#pb-data').classList.toggle('on',!v); $('#pb-empty').classList.toggle('on',v);
+  if(v){ S.screen='home'; S.projectId=null;
+    document.querySelectorAll('.screen').forEach(e=>e.classList.remove('active'));
+    $('#screen-home').classList.add('active'); document.body.classList.remove('term-mode'); }
+  renderAll(); toast(v?'empty states of every screen':'demo data');
+}
+function toggleDensity(){ document.body.classList.toggle('compact'); $('#pb-den').classList.toggle('on'); }
+
+// ———— inspector ————
+function inspTab(el){
+  document.querySelectorAll('#inspector .tab').forEach(t=>t.classList.remove('active'));
+  document.querySelectorAll('#inspector .pane').forEach(p=>p.classList.remove('active'));
+  el.classList.add('active'); $('#'+el.dataset.pane).classList.add('active');
+}
+
+// ———— modals ————
+function openModal(id){
+  closeModals();
+  $('#modal-wrap').classList.add('open'); $('#'+id).style.display='block';
+  const inp=$('#'+id).querySelector('input'); if(inp){ inp.focus(); inp.select(); }
+}
+function closeModals(){
+  $('#modal-wrap').classList.remove('open');
+  document.querySelectorAll('.modal').forEach(m=>m.style.display='none');
+}
+$('#modal-wrap').addEventListener('click',e=>{ if(e.target.id==='modal-wrap') closeModals(); });
+
+// ———— palette ————
+let pSel=0;
+function actions(){
+  const A=[];
+  A.push({sec:'Screens', label:'Home', kbd:'', run:()=>go('home')});
+  A.push({sec:'Screens', label:'Project General (default)', kbd:'', run:()=>go('project','general')});
+  A.push({sec:'Screens', label:'Project protoagent', kbd:'', run:()=>go('project','protoagent')});
+  A.push({sec:'Actions', label:'New terminal (opencode)', kbd:'Ctrl T', run:()=>newTerminal(S.screen==='project'?S.projectId:'general')});
+  A.push({sec:'Actions', label:'New terminal (claude)', kbd:'', run:()=>newTerminal('general')});
+  A.push({sec:'Actions', label:'Add project (system dialog)', kbd:'', run:fakePick});
+  A.push({sec:'Actions', label:'Sync index', kbd:'', run:()=>toast('index synced with project folders')});
+  A.push({sec:'Actions', label:'Copy session id of selected', kbd:'', run:()=>copyText('ses_9f2ab3c1','session id copied')});
+  if(!S.empty){
+    S.sessions.forEach(a=>A.push({sec:'Sessions', label:a.name+(a.adhoc?' · ad-hoc':' · '+proj(a.project).name), kbd:a.status, run:()=>go('terminal',a.name)}));
+    const bad=S.sessions.find(x=>x.status==='oom-killed'||x.status==='failed');
+    if(bad) A.unshift({sec:'Attention', label:'⟳ Restart (resume): '+bad.name+' · '+bad.status, kbd:'', run:()=>restartS(bad.name)});
+  }
+  A.push({sec:'View', label:'Inspector: show / hide', kbd:'Ctrl I', run:()=>document.body.classList.toggle('inspector-hidden')});
+  A.push({sec:'View', label:'Rail: show / hide', kbd:'Ctrl B', run:()=>document.body.classList.toggle('rail-hidden')});
+  A.push({sec:'View', label:'Density: compact / comfortable', kbd:'', run:toggleDensity});
+  return A;
+}
+function openPalette(){ $('#ov-palette').classList.add('open'); const i=$('#palette-inp'); i.value=''; pSel=0; renderPalette(); i.focus(); }
+function closePalette(){ $('#ov-palette').classList.remove('open'); }
+$('#ov-palette').addEventListener('click',e=>{ if(e.target.id==='ov-palette') closePalette(); });
+function paletteFiltered(){
+  const q=$('#palette-inp').value.toLowerCase();
+  return actions().filter(a=>a.label.toLowerCase().includes(q)||a.sec.toLowerCase().includes(q));
+}
+function renderPalette(){
+  const list=paletteFiltered(); if(pSel>=list.length) pSel=Math.max(0,list.length-1);
+  $('#palette-list').innerHTML=list.map((a,i)=>`
+    <div class="p-item ${i===pSel?'sel':''}" onmouseenter="pSel=${i}" onclick="paletteRun(${i})">
+      <span class="sec">${a.sec}</span>${a.label}
+      ${a.kbd?`<kbd>${a.kbd}</kbd>`:''}
+    </div>`).join('')||'<div class="p-item muted">nothing found</div>';
+}
+function paletteRun(i){ const l=paletteFiltered(); if(l[i]){ closePalette(); l[i].run(); } }
+
+// ———— keyboard ————
+document.addEventListener('keydown',e=>{
+  const ctrl=e.ctrlKey||e.metaKey;
+  if(ctrl&&e.key.toLowerCase()==='p'){ e.preventDefault(); $('#ov-palette').classList.contains('open')?closePalette():openPalette(); return; }
+  if(ctrl&&e.key.toLowerCase()==='t'){ e.preventDefault(); newTerminal(S.screen==='project'?S.projectId:'general'); return; }
+  if(e.key==='Escape'){ closeModals(); closePalette(); return; }
+  if($('#ov-palette').classList.contains('open')){
+    const list=paletteFiltered();
+    if(e.key==='ArrowDown'){ e.preventDefault(); pSel=Math.min(pSel+1,list.length-1); renderPalette(); }
+    if(e.key==='ArrowUp'){ e.preventDefault(); pSel=Math.max(pSel-1,0); renderPalette(); }
+    if(e.key==='Enter'){ e.preventDefault(); paletteRun(pSel); }
+    return;
+  }
+  if(ctrl&&e.key.toLowerCase()==='i'){ e.preventDefault(); document.body.classList.toggle('inspector-hidden'); }
+  if(ctrl&&e.key.toLowerCase()==='b'){ e.preventDefault(); document.body.classList.toggle('rail-hidden'); }
+});
+
+// ———— boot ————
+renderAll();
+</script>
+</body>
+</html>

@@ -27,7 +27,7 @@ pub fn peak_rss_kb(pid: i32) -> Option<u64> {
     let data = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in data.lines() {
         if let Some(v) = line.strip_prefix("VmHWM:") {
-            let kb: u64 = v.trim().split_whitespace().next()?.parse().ok()?;
+            let kb: u64 = v.split_whitespace().next()?.parse().ok()?;
             return Some(kb);
         }
     }

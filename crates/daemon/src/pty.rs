@@ -39,7 +39,7 @@ impl PtyChild {
             cmd.env(k, v);
         }
 
-        let mut child = pair.slave.spawn_command(cmd)?;
+        let child = pair.slave.spawn_command(cmd)?;
         let pid = child.process_id().unwrap_or(0) as i32;
         drop(pair.slave);
 
@@ -90,7 +90,7 @@ impl PtyChild {
             .lock()
             .unwrap()
             .try_clone_reader()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            .map_err(std::io::Error::other)
     }
 
     pub fn terminate(&self) {

@@ -128,6 +128,19 @@ impl Connection {
         Ok(())
     }
 
+    pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
+        let resp = self.call(&Request::Artifacts { name: name.into() })?;
+        Ok(resp.data.unwrap_or(serde_json::json!([])))
+    }
+
+    pub fn signal(&mut self, name: &str, sig: i32) -> Result<()> {
+        self.call(&Request::Signal {
+            name: name.into(),
+            sig,
+        })?;
+        Ok(())
+    }
+
     /// Attach: ack + хвост истории в очередь; затем reader-поток на сокет.
     pub fn attach(&mut self, name: &str) -> Result<AttachStream> {
         self.next += 1;
@@ -204,7 +217,7 @@ impl Connection {
         Ok(AttachStream {
             rx,
             stream: self.stream.try_clone()?,
-            cursor: None,
+            cursor: 0,
         })
     }
 }
@@ -230,7 +243,7 @@ pub enum AttachFrame {
 pub struct AttachStream {
     rx: Receiver<AttachFrame>,
     stream: UnixStream,
-    pub cursor: Option<u64>,
+    pub cursor: u64,
 }
 
 impl AttachStream {
@@ -239,6 +252,7 @@ impl AttachStream {
         loop {
             match self.rx.try_recv() {
                 Ok(AttachFrame::Output(data)) => {
+                    self.cursor += data.len() as u64;
                     sink.write_all(&data)?;
                     sink.flush().ok();
                 }

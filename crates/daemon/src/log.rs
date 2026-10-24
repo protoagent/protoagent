@@ -31,6 +31,14 @@ impl RotatingLog {
         }
     }
 
+    fn segment_name(&self, gen: u64) -> PathBuf {
+        if gen == 0 {
+            self.base.with_extension("log")
+        } else {
+            self.base.with_extension(format!("log.{gen}"))
+        }
+    }
+
     fn open(&mut self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let path = self
@@ -84,12 +92,8 @@ impl RotatingLog {
     pub fn tail(&self, limit: usize) -> Vec<u8> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut total = 0usize;
-        for g in (0..=self.keep).rev() {
-            let p = if g == 0 {
-                self.base.with_extension("log")
-            } else {
-                self.base.with_extension(format!("log.{g}"))
-            };
+        for g in (0..=self.keep as u64).rev() {
+            let p = self.segment_name(g);
             if let Ok(data) = std::fs::read(&p) {
                 let take = data.len().min(limit.saturating_sub(total));
                 if take > 0 {
@@ -107,8 +111,8 @@ impl RotatingLog {
     /// Итоговая длина истории (для cursor).
     pub fn total_len(&self) -> u64 {
         let mut n = self.written;
-        for g in 1..=self.keep {
-            if let Ok(md) = std::fs::metadata(self.base.with_extension(format!("log.{g}"))) {
+        for g in 1..=self.keep as u64 {
+            if let Ok(md) = std::fs::metadata(self.segment_name(g)) {
                 n += md.len();
             }
         }

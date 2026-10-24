@@ -137,6 +137,14 @@ impl Extractor {
         self.dirty = true;
     }
 
+    /// Чтение артефактов из файла (для UI/протокола).
+    pub fn load_artifacts(path: PathBuf) -> Vec<Artifact> {
+        std::fs::read(&path)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default()
+    }
+
     /// Без экстракции (экстракция выключена в профиле).
     pub fn disabled(path: PathBuf) -> Self {
         Self {
