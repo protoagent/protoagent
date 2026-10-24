@@ -353,6 +353,15 @@ pub fn general_store() -> Result<Store> {
     Store::open(&dir.to_string_lossy())
 }
 
+/// Предложение бюджета по пику (p95-подобный запас).
+#[allow(clippy::manual_div_ceil)]
+pub fn suggest_budget(peak_mb: u64) -> (String, String) {
+    let step = 256u64;
+    let high_mb = (peak_mb * 125 / 100).div_ceil(step) * step;
+    let max_mb = (high_mb * 125 / 100).div_ceil(step) * step;
+    (format!("{high_mb}M"), format!("{max_mb}M"))
+}
+
 pub fn recent_load() -> Recent {
     let p = crate::paths::home().join("recent.json");
     std::fs::read(&p)
