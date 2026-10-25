@@ -389,9 +389,6 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
             return (Status::Ignored, None);
         };
         let inside = cursor.position_in(bounds);
-        if prof::on() && matches!(ev, mouse::Event::WheelScrolled { .. }) {
-            eprintln!("[wheel-in] {ev:?} inside={inside:?} bounds={bounds:?} cursor={cursor:?}");
-        }
         let mut s = self.shared.lock().unwrap();
         let mode = s.mode();
         // мышь TUI (claude/opencode включают режим) — Shift оставляет выделение нам
@@ -506,18 +503,13 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
                 let (col, row, _) = cell_at(p, &s);
                 // Ctrl: заданное в настройках число строк за щелчок
                 let ctrl = st.mods.control().then(|| lines * self.ctrl_scroll as i32);
-                if prof::on() {
-                    eprintln!(
-                        "[wheel] {delta:?} lines={lines} ctrl={ctrl:?} app_mouse={app_mouse} alt={} offset={}",
-                        mode.contains(TermMode::ALT_SCREEN),
-                        s.term.grid().display_offset()
-                    );
-                }
                 if app_mouse {
                     let code = if lines > 0 { 64 } else { 65 };
                     let n = ctrl.map_or(lines.unsigned_abs().min(5), |c| c.unsigned_abs());
+                    // Ctrl — наш шаг, не модификатор для TUI: Ctrl+колесо Claude Code не прокручивает
+                    let mods = st.mods.difference(keyboard::Modifiers::CTRL);
                     let bytes: Vec<u8> = (0..n)
-                        .flat_map(|_| mouse_report(mode, code, col, row, true, st.mods))
+                        .flat_map(|_| mouse_report(mode, code, col, row, true, mods))
                         .collect();
                     return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
                 }
