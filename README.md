@@ -11,9 +11,11 @@ protoagent/
 │   ├── CORE.md           ← статус ядра: бюджеты, артефакты, cursor, тесты
 │   ├── REPORT.md         ← итоговый отчёт: верификация, аудит, решения
 │   ├── AUDIT.md          ← аудит технологий и узких мест
+│   ├── RESEARCH.md       ← конкуренты, движки, UI: что берём (2026-10)
 │   └── components/       ← детальные планы по каждому компоненту
 │       ├── protocol.md  ├── daemon.md  ├── core.md
 │       ├── cli.md       ├── ui.md      ├── terminal.md  └── fleet.md
+│       └── terminal-render.md  ← план GPU-рендера терминала
 ├── scripts/ci.sh         ← CI: fmt/clippy/build/test
 └── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui, spike)
 ```
