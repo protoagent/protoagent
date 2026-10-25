@@ -15,6 +15,9 @@ pub struct Artifact {
     pub first_seen: String,
     pub last_seen: String,
     pub count: u32,
+    /// ссылка пришла гиперссылкой терминала (OSC 8), а не из текста
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hyper: bool,
 }
 
 #[derive(Debug)]
@@ -22,6 +25,8 @@ pub struct Extractor {
     set: RegexSet,
     kinds: Vec<(String, regex::Regex)>, // (kind, тот же паттерн, что в set)
     buf: String,
+    /// незавершённая OSC-последовательность с конца прошлого куска вывода
+    osc: Vec<u8>,
     artifacts: Vec<Artifact>,
     path: PathBuf,
     dirty: bool,
@@ -31,22 +36,80 @@ const MAX_LINE: usize = 4096;
 const PR_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+"#;
 const ISSUE_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+"#;
 const MAX_ARTIFACTS: usize = 500;
+/// Ссылки из текста (до OSC 8) — мусор: склеенные слова, примеры из вывода.
+/// Остаются только гиперссылки терминала.
+fn tidy(arts: Vec<Artifact>) -> (Vec<Artifact>, bool) {
+    let n = arts.len();
+    let out: Vec<Artifact> = arts
+        .into_iter()
+        .filter(|a| a.hyper || !a.url.starts_with("http"))
+        .collect();
+    let changed = out.len() != n;
+    (out, changed)
+}
+
+/// pr / issue / link — по виду URL.
+fn link_kind(url: &str) -> &'static str {
+    static RE: std::sync::OnceLock<[(&str, regex::Regex); 2]> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        [
+            ("pr", regex::Regex::new(PR_RE).unwrap()),
+            ("issue", regex::Regex::new(ISSUE_RE).unwrap()),
+        ]
+    });
+    re.iter()
+        .find(|(_, r)| r.is_match(url))
+        .map_or("link", |(k, _)| k)
+}
+
+/// URL гиперссылок OSC 8 (`ESC ] 8 ; params ; URL BEL|ST`) в `data`.
+/// Возвращает найденные URL и хвост с незавершённой последовательностью.
+fn osc8_links(data: &[u8]) -> (Vec<String>, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(off) = data[i..].windows(4).position(|w| w == b"\x1b]8;") {
+        let start = i + off;
+        let body = start + 4;
+        let end = data[body..]
+            .iter()
+            .enumerate()
+            .find(|(k, b)| **b == 0x07 || (**b == 0x1b && data.get(body + k + 1) == Some(&b'\\')))
+            .map(|(k, _)| body + k);
+        let Some(end) = end else {
+            // обрыв на границе куска — доберём со следующим (длинное — мусор)
+            let tail = &data[start..];
+            return (
+                out,
+                if tail.len() < 4096 {
+                    tail.to_vec()
+                } else {
+                    Vec::new()
+                },
+            );
+        };
+        let seq = String::from_utf8_lossy(&data[body..end]);
+        if let Some((_, url)) = seq.split_once(';') {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                out.push(url.to_string());
+            }
+        }
+        i = end + 1;
+    }
+    // ESC] мог оборваться на самом конце
+    let keep = data.len().saturating_sub(3).max(i);
+    let tail = &data[keep..];
+    (
+        out,
+        match tail.iter().position(|b| *b == 0x1b) {
+            Some(p) => tail[p..].to_vec(),
+            None => Vec::new(),
+        },
+    )
+}
 
 impl Extractor {
     pub fn load(path: PathBuf, cfg: &ExtractCfg) -> Result<Self> {
         let mut patterns: Vec<(String, String)> = vec![
-            (
-                r#"https?://[^\s"'`)\]}>,]{6,}"#.into(),
-                "link".into(),
-            ),
-            (
-                PR_RE.into(),
-                "pr".into(),
-            ),
-            (
-                ISSUE_RE.into(),
-                "issue".into(),
-            ),
             (
                 r#"(?:^|[\s`])((?:\./|/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+):(\d+):(?:\d+:)?.*(TODO|FIXME)"#.into(),
                 "todo".into(),
@@ -60,18 +123,16 @@ impl Extractor {
             .into_iter()
             .map(|(r, k)| Ok((k, regex::Regex::new(&r)?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut artifacts: Vec<Artifact> = std::fs::read(&path)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
+        let (mut artifacts, mut dirty) = tidy(
+            std::fs::read(&path)
+                .ok()
+                .and_then(|d| serde_json::from_slice(&d).ok())
+                .unwrap_or_default(),
+        );
         // файлы старых версий: PR/issue записаны как link — уточняем вид
-        let mut dirty = false;
         for a in artifacts.iter_mut().filter(|a| a.kind == "link") {
-            if let Some((k, _)) = kinds
-                .iter()
-                .find(|(k, re)| k != "link" && !k.is_empty() && re.is_match(&a.text))
-            {
-                a.kind = k.clone();
+            if link_kind(&a.text) != "link" {
+                a.kind = link_kind(&a.text).to_string();
                 dirty = true;
             }
         }
@@ -79,6 +140,7 @@ impl Extractor {
             set,
             kinds,
             buf: String::new(),
+            osc: Vec::new(),
             artifacts,
             path,
             dirty,
@@ -92,9 +154,23 @@ impl Extractor {
         if self.set.is_empty() {
             return false;
         }
+        let mut raw = std::mem::take(&mut self.osc);
+        raw.extend_from_slice(data);
+        let (links, tail) = osc8_links(&raw);
+        self.osc = tail;
+        let mut added = false;
+        if !links.is_empty() {
+            let found = links
+                .into_iter()
+                .map(|u| {
+                    let kind = link_kind(&u).to_string();
+                    (u, kind)
+                })
+                .collect();
+            added |= self.record(found, true);
+        }
         let text = strip_ansi(data);
         self.buf.push_str(&text);
-        let mut added = false;
         while let Some(pos) = self.buf.find(['\n', '\r']) {
             let line: String = self.buf.drain(..=pos).collect();
             added |= self.scan_line(line.trim_end());
@@ -125,7 +201,10 @@ impl Extractor {
                 kind.as_str()
             };
             for m in re.find_iter(line) {
-                let norm = m.as_str().trim_end_matches(['.', ',', ')']).to_string();
+                let norm = m
+                    .as_str()
+                    .trim_end_matches(['.', ',', ')', ':', ';'])
+                    .to_string();
                 match found.iter_mut().find(|(t, _)| *t == norm) {
                     Some((_, k)) if k == "link" => *k = kind.to_string(),
                     Some(_) => {}
@@ -133,6 +212,11 @@ impl Extractor {
                 }
             }
         }
+        self.record(found, false)
+    }
+
+    fn record(&mut self, mut found: Vec<(String, String)>, hyper: bool) -> bool {
+        found.dedup();
         if found.is_empty() {
             return false;
         }
@@ -161,6 +245,7 @@ impl Extractor {
                         first_seen: now.clone(),
                         last_seen: now.clone(),
                         count: 1,
+                        hyper,
                     });
                 }
             }
@@ -176,22 +261,14 @@ impl Extractor {
     /// Чтение артефактов из файла (для UI/протокола).
     /// Файлы старых версий: PR/issue записаны как link — вид уточняется на чтении.
     pub fn load_artifacts(path: PathBuf) -> Vec<Artifact> {
-        static PR_ISSUE: std::sync::OnceLock<[(&str, regex::Regex); 2]> =
-            std::sync::OnceLock::new();
-        let re = PR_ISSUE.get_or_init(|| {
-            [
-                ("pr", regex::Regex::new(PR_RE).unwrap()),
-                ("issue", regex::Regex::new(ISSUE_RE).unwrap()),
-            ]
-        });
-        let mut arts: Vec<Artifact> = std::fs::read(&path)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
+        let (mut arts, _) = tidy(
+            std::fs::read(&path)
+                .ok()
+                .and_then(|d| serde_json::from_slice(&d).ok())
+                .unwrap_or_default(),
+        );
         for a in arts.iter_mut().filter(|a| a.kind == "link") {
-            if let Some((k, _)) = re.iter().find(|(_, r)| r.is_match(&a.text)) {
-                a.kind = k.to_string();
-            }
+            a.kind = link_kind(&a.text).to_string();
         }
         arts
     }
@@ -202,6 +279,7 @@ impl Extractor {
             set: RegexSet::empty(),
             kinds: Vec::new(),
             buf: String::new(),
+            osc: Vec::new(),
             artifacts: Vec::new(),
             path,
             dirty: false,
