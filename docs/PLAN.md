@@ -518,6 +518,7 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       отключение ноды деградирует только её карточку.
 
 ### Backlog (после M5)
+- Статусы PR/issue в артефактах (GitHub GraphQL) — план в `components/github.md`.
 - Идеи у конкурентов и технологические решения — см. `RESEARCH.md` §1, §4.
 - Web-дашборд на том же протоколе (TCP + токен), мобильный просмотр.
 - Node↔node relay (агрегатор фолта за NAT), p2p (libp2p/tailnet-onion).
