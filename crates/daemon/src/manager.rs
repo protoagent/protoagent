@@ -454,6 +454,15 @@ impl Manager {
             std::thread::Builder::new()
                 .name(format!("out-{name}"))
                 .spawn(move || {
+                    // гиперссылки старой истории: TUI перерисует их, только когда до них
+                    // домотают, — один раз собираем из сохранённого лога сессии
+                    if !extractor.artifacts().iter().any(|a| a.hyper) {
+                        let old = session.log.lock().unwrap().tail(16 << 20);
+                        for chunk in old.chunks(64 << 10) {
+                            extractor.feed(chunk);
+                        }
+                        let _ = extractor.flush();
+                    }
                     let mut buf = [0u8; 8192];
                     let mut since_flush = std::time::Instant::now();
                     loop {
