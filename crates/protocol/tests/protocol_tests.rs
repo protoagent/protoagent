@@ -47,3 +47,27 @@ fn attach_cursor_params_serialize() {
     .unwrap();
     assert_eq!(v["after_off"], 12345);
 }
+
+#[test]
+fn foreign_session_markers() {
+    use protoagent_protocol::is_foreign_session_var as f;
+    for k in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "AI_AGENT",
+    ] {
+        assert!(f(k), "{k}");
+    }
+    for k in [
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "PATH",
+        "HOME",
+    ] {
+        assert!(!f(k), "{k}");
+    }
+}

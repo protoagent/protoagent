@@ -10,8 +10,35 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// Эксклюзивная блокировка «я — демон этого дома» на всё время жизни процесса.
+/// Проверки сокета мало: при рестарте окно и CLI могут поднять демон
+/// одновременно — оба не видят сокета, второй отбирает его у первого, и первый
+/// остаётся сиротой со своими копиями агентов. flock снимается ядром и при падении.
+pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        anyhow::bail!("another daemon holds {}", path.display());
+    }
+    Ok(f)
+}
+
 pub fn run() -> anyhow::Result<()> {
+    // до любых действий с сокетом и sessions.json
+    let _lock = acquire_lock(&protoagent_core::paths::home().join("daemon.lock"))?;
     let sock = protoagent_core::paths::daemon_sock();
+    // живой демон уже слушает — не отбираем у него сокет (его сессии стали бы
+    // недоступны); мёртвый сокет-файл — убираем
+    if UnixStream::connect(&sock).is_ok() {
+        anyhow::bail!("daemon already running on {}", sock.display());
+    }
     let _ = std::fs::remove_file(&sock);
     let daemon_pid = std::process::id() as i32;
     unsafe {
@@ -30,9 +57,14 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
     }
-    manager.load_persisted();
+    let was_running = manager.load_persisted();
     manager.start_background_tasks();
     let listener = UnixListener::bind(&sock)?;
+    {
+        // после bind: клиенты уже могут подключаться, ensure сериализован
+        let manager = Arc::clone(&manager);
+        std::thread::spawn(move || manager.resume_on_start(&was_running));
+    }
     eprintln!(
         "protoagentd {} listening on {}",
         env!("CARGO_PKG_VERSION"),
@@ -52,12 +84,18 @@ pub fn run() -> anyhow::Result<()> {
             .expect("signals");
             if let Some(sig) = signals.forever().next() {
                 eprintln!("protoagentd: signal {sig}, stopping sessions");
+                // снимок с running → следующий старт поднимет их (resume-on-start)
+                manager.reg.persist_now();
                 manager.shutdown.store(true, Ordering::SeqCst);
-                for info in manager.list() {
-                    if info.status == "running" {
-                        let _ = manager.stop(&info.name);
+                std::thread::scope(|scope| {
+                    for info in manager.list() {
+                        if info.status == "running" {
+                            let m = &manager;
+                            scope.spawn(move || m.stop(&info.name));
+                        }
                     }
-                }
+                });
+                let _ = std::fs::remove_file(protoagent_core::paths::daemon_sock());
                 std::process::exit(0);
             }
         });
@@ -177,7 +215,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             workdir,
             session_id,
             env,
-        } => wrap(manager.ensure(&name, &profile, &workdir, session_id, env)),
+            fork_from,
+        } => wrap(match fork_from {
+            Some(from) => manager.fork(&name, &profile, &workdir, &from, env),
+            None => manager.ensure(&name, &profile, &workdir, session_id, env),
+        }),
         Request::Stop { name } => wrap_ok(manager.stop(&name)),
         Request::Input { name, data } => match manager.session_write(&name, &data) {
             Ok(()) => Response {
@@ -287,22 +329,37 @@ fn attach_stream(
         }
     };
 
-    // история с cursor: оффсет протух → Gap + полный tail
-    let (tail, total) = manager
-        .log_since(name, after_off)
-        .unwrap_or((Some(Vec::new()), 0));
-    if tail.is_none() {
+    // Хвост, позиция и подписка — под локом лога: ридер сессии пишет лог и
+    // делает broadcast под ним же, поэтому между хвостом и live нет дыр/дублей.
+    // Cursor = длина сохранённой истории; протух (ротация вытеснила старое,
+    // или отставание больше хвоста) → Gap + полный хвост.
+    const TAIL_MAX: u64 = 512 * 1024;
+    let (tail, stale, total, (sub_id, rx)) = {
+        let log = session.log.lock().unwrap();
+        let total = log.total_len();
+        let stale = after_off > 0 && (after_off > total || total - after_off > TAIL_MAX);
+        let want = if after_off == 0 || stale {
+            TAIL_MAX
+        } else {
+            total - after_off
+        };
+        (
+            log.tail(want as usize),
+            stale,
+            total,
+            session.hub.subscribe(),
+        )
+    };
+    if stale {
         let _ = write_json(w, &AttachEvent::Gap { dropped: after_off });
     }
-    if let Some(tail) = tail {
-        for chunk in tail.chunks(32 * 1024) {
-            if write_frame(w, chunk, true).is_err() {
-                return;
-            }
+    for chunk in tail.chunks(32 * 1024) {
+        if write_frame(w, chunk, true).is_err() {
+            session.hub.unsubscribe(sub_id);
+            return;
         }
     }
-    let _ = write_json(w, &AttachEvent::TailEnd);
-    let _ = total;
+    let _ = write_json(w, &AttachEvent::TailEnd { offset: total });
 
     // статус, если сессия уже завершилась
     let status = session.status();
@@ -315,9 +372,10 @@ fn attach_stream(
                 exit_code: code,
             },
         );
+        // у завершённой сессии live-событий не будет — не держим поток
+        session.hub.unsubscribe(sub_id);
+        return;
     }
-
-    let (sub_id, rx) = session.hub.subscribe();
 
     // читаем ввод/resize клиента
     let session_for_input = Arc::clone(&session);

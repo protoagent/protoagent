@@ -22,6 +22,41 @@ pub struct Stats {
     pub runs: Vec<Run>,
 }
 
+/// Ресурсы деревьев процессов по session id: агент — лидер своей сессии
+/// (setsid), его шеллы/сборки/dev-серверы наследуют sid. sid → (RSS КБ, процессов).
+/// Один проход по /proc на все сессии.
+pub fn usage_by_session() -> std::collections::HashMap<i32, (u64, u64)> {
+    let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
+    let mut out: std::collections::HashMap<i32, (u64, u64)> = Default::default();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // после "(comm)": [0]=state [3]=session … [21]=rss (страницы)
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let (Some(sid), Some(rss)) = (
+            f.get(3).and_then(|x| x.parse::<i32>().ok()),
+            f.get(21).and_then(|x| x.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let slot = out.entry(sid).or_default();
+        slot.0 += rss * page_kb;
+        slot.1 += 1;
+    }
+    out
+}
+
 /// VmHWM из /proc/<pid>/status — пик RSS процесса (КБ).
 pub fn peak_rss_kb(pid: i32) -> Option<u64> {
     let data = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;

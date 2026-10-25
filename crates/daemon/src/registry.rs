@@ -52,6 +52,9 @@ pub struct Session {
     pub user_stopped: AtomicBool,
     pub out_bytes: AtomicU64,
     pub peak_mem_kb: AtomicU64,
+    /// текущие RSS (КБ) и число процессов дерева сессии — пишет watchdog
+    pub rss_kb: AtomicU64,
+    pub pids: AtomicU64,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
 }
@@ -85,8 +88,23 @@ impl Session {
         self.hub.send_status(s.as_str(), code);
     }
 
+    /// Снимок + живые метрики (у остановленной сессии rss/pids = 0).
     pub fn snapshot(&self) -> SessionInfo {
-        self.info.lock().unwrap().clone()
+        let mut info = self.info.lock().unwrap().clone();
+        let running = info.status == "running";
+        info.rss_kb = if running {
+            self.rss_kb.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        info.pids = if running {
+            self.pids.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        info.peak_kb = self.peak_mem_kb.load(Ordering::Relaxed);
+        info.out_bytes = self.out_bytes.load(Ordering::Relaxed);
+        info
     }
 
     /// Финализация (идемпотентна).
@@ -101,7 +119,9 @@ impl Session {
             Status::Failed
         };
         self.set_status(status, exit_code);
-        self.child.lock().unwrap().take();
+        if let Some(c) = self.child.lock().unwrap().take() {
+            c.done.store(true, Ordering::SeqCst); // stop() ждёт именно этого
+        }
     }
 }
 
@@ -112,6 +132,11 @@ pub struct Registry {
     /// pid → exit code. Пишет reaper-поток, читает ридер сессии при EOF.
     pub exits: Arc<Mutex<HashMap<i32, i32>>>,
     pub logs_dir: PathBuf,
+    /// Демон гасится: сессии останавливает он сам — в sessions.json они
+    /// остаются running, чтобы следующий старт их поднял (resume-on-start).
+    pub shutdown: Arc<AtomicBool>,
+    /// снимок+запись sessions.json по одному — поздний снимок не затирается ранним.
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl Registry {
@@ -120,6 +145,31 @@ impl Registry {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             exits: Arc::new(Mutex::new(HashMap::new())),
             logs_dir,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            persist_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// sessions.json (формат v1). Во время shutdown не пишется (см. `shutdown`).
+    pub fn persist(&self) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        self.persist_now();
+    }
+
+    pub fn persist_now(&self) {
+        let _guard = self.persist_lock.lock().unwrap();
+        let mut infos: Vec<SessionInfo> = {
+            let reg = self.sessions.lock().unwrap();
+            reg.values().map(|s| s.snapshot()).collect()
+        };
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Ok(data) = serde_json::to_vec_pretty(&infos) {
+            let _ = protoagent_core::paths::atomic_write(
+                &protoagent_core::paths::sessions_file(),
+                &data,
+            );
         }
     }
 
@@ -144,15 +194,16 @@ impl Registry {
         let daemon_rss_kb = std::fs::read_to_string(format!("/proc/{daemon_pid}/statm"))
             .ok()
             .and_then(|d| {
+                // statm: size resident shared … — RSS это второе поле
                 d.split_whitespace()
-                    .next()
+                    .nth(1)
                     .and_then(|p| p.parse::<u64>().ok())
             })
             .map(|pages| pages * 4096 / 1024)
             .unwrap_or(0);
         Health {
             pid: daemon_pid,
-            budget_mode: "cgroup".into(),
+            budget_mode: protoagent_core::budgets::mode_str().into(),
             sessions,
             zombies,
             daemon_rss_kb,

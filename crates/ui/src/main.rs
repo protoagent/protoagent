@@ -1,188 +1,238 @@
-#![allow(dead_code)]
-#![allow(unused_imports)]
-#![allow(unused_variables)]
-#![allow(non_snake_case)]
+//! protoagent UI (iced): дашборд + встроенный терминал. Вид — docs/ui/prototype.html.
+//! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
-mod inspector;
+mod data;
 mod modal;
 mod palette;
-mod statusbar;
+mod views;
+mod w;
+mod workspace;
 
-use anyhow::Context;
-use iced::widget::{
-    button, canvas, column, container, row, scrollable, text, text_input, Column, Row,
-};
-use iced::{keyboard, Alignment, Element, Length, Subscription, Task};
-use protoagent_core::store::{project_exists, project_init, recent_load, Store};
-use protoagent_core::{detect, profiles};
-use protoagent_protocol::client::Connection;
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-
-use protoagent_ui_lib::termw::TerminalWidget;
+use data::{HomeData, ProjectState, SavedScreen, UiState};
+use iced::widget::pane_grid;
+use iced::{keyboard, Element, Subscription, Task};
+use protoagent_core::profiles;
+use protoagent_core::store::{project_exists, Assignment, Store};
+use protoagent_protocol::client::{self, Connection};
+use protoagent_ui_lib::termw::{TermShared, TermWidgetMsg};
 use protoagent_ui_lib::theme;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+pub use workspace::{TermScreen, Workspace};
 
-// ═══ терминальный worker ═══
+// ═══ терминальный воркер ═══
 
 #[derive(Debug, Clone)]
 enum TermCmd {
     Input(Vec<u8>),
-    Resize(u16, u16),
 }
 
-static CMD_TX: Mutex<Option<std::collections::HashMap<String, std::sync::mpsc::Sender<TermCmd>>>> =
-    Mutex::new(None);
-static RESTART_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Каналы команд в воркеры открытых терминалов: id сессии → отправитель.
+static CMD_TX: Mutex<Option<HashMap<String, std::sync::mpsc::Sender<TermCmd>>>> = Mutex::new(None);
 
-fn term_cmd(assignment: &str, cmd: &TermCmd) {
-    if let Some(map) = CMD_TX.lock().unwrap().as_ref() {
-        if let Some(tx) = map.get(assignment) {
-            let _ = tx.send(cmd.clone());
-        }
+fn term_cmd(id: &str, cmd: TermCmd) {
+    let map = CMD_TX.lock().unwrap();
+    let tx = map.as_ref().and_then(|m| m.get(id));
+    debug(&format!("term_cmd {id}: worker={} {cmd:?}", tx.is_some()));
+    if let Some(tx) = tx {
+        let _ = tx.send(cmd);
     }
 }
 
-fn worker_cmd_rx(assignment: &str) -> std::sync::mpsc::Receiver<TermCmd> {
-    let (tx, rx) = std::sync::mpsc::channel::<TermCmd>();
-    if let Some(map) = CMD_TX.lock().unwrap().as_mut() {
-        map.insert(assignment.to_string(), tx);
+/// PROTOAGENT_UI_DEBUG=1 — трассировка ввода в stderr.
+fn debug(msg: &str) {
+    if std::env::var_os("PROTOAGENT_UI_DEBUG").is_some() {
+        eprintln!("[ui] {msg}");
     }
-    rx
 }
 
+/// Состояние подключения терминала (шапка экрана).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Conn {
+    Connecting,
+    Connected,
+    Exited { status: String, code: i32 },
+    Lost,
+}
+
+/// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
-    assignment: String,
+    id: String,
     workdir: String,
+    shared: Arc<Mutex<TermShared>>,
     cmd_rx: std::sync::mpsc::Receiver<TermCmd>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
 ) {
-    use iced::futures::SinkExt;
+    use protoagent_protocol::client::AttachEvent;
     let mut cursor: u64 = 0;
     let mut restart_ok = false;
-    loop {
+    // подписка снята (ушли с экрана/открыли другую сессию) → tx закрыт → выходим
+    while !tx.is_closed() {
         let Ok(mut conn) = Connection::connect() else {
-            let _ = tx.send(Msg::TermStatus("daemon down — reconnecting".into(), -1));
+            let _ = tx.send(Msg::TermConn(id.clone(), Conn::Lost));
             std::thread::sleep(std::time::Duration::from_millis(1500));
             continue;
         };
         if restart_ok {
-            if let Ok(store) = Store::open(workdir.as_str()) {
-                if let Ok(a) = store.get(assignment.as_str()) {
-                    let _ = conn.ensure(
-                        &a.id,
-                        &a.agent,
-                        &a.workdir,
-                        Some(a.agent_session_id.clone()),
-                    );
-                }
+            if let Ok(store) = Store::open(&workdir) {
+                let _ = ensure_and_record(&store, &id);
             }
         }
-        let Ok(mut stream) = conn.attach_at(assignment.as_str(), cursor) else {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            continue;
+        let mut stream = match conn.attach_at(&id, cursor) {
+            Ok(s) => s,
+            // сессию удалили (из CLI, другим окном) — панель закрывается сама
+            Err(e) if e.to_string().contains("not found") => {
+                let _ = tx.send(Msg::ClosePane(Some(id.clone())));
+                return;
+            }
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                continue;
+            }
         };
-        let _ = tx.send(Msg::TermTailEnd);
-        loop {
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    TermCmd::Input(d) => {
-                        restart_ok = true;
-                        let _ = stream.send_input(&d);
-                    }
-                    TermCmd::Resize(c, r) => {
-                        let _ = stream.send_resize(c, r);
-                    }
-                }
+        // новый коннект — PTY должен узнать актуальный размер
+        if let Some((c, r)) = {
+            let s = shared.lock().unwrap();
+            Some((s.cols() as u16, s.rows() as u16))
+        } {
+            let _ = stream.send_resize(c, r);
+        }
+        let exited = loop {
+            while let Ok(TermCmd::Input(d)) = cmd_rx.try_recv() {
+                restart_ok = true;
+                let _ = stream.send_input(&d);
+            }
+            if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
+                let _ = stream.send_resize(c, r);
             }
             match stream.pump_with(|data| {
-                cursor += data.len() as u64;
-                let _ = tx.send(Msg::TermOutput(data.to_vec()));
+                let _ = tx.send(Msg::TermOutput(id.clone(), data.to_vec()));
             }) {
-                Ok(Some(protoagent_protocol::client::AttachEvent::Status {
-                    status,
-                    exit_code,
-                })) => {
-                    let _ = tx.send(Msg::TermStatus(status, exit_code));
-                    return; // агент завершился сам
+                Ok(Some(AttachEvent::TailEnd { .. })) => {
+                    let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connected));
+                    let _ = tx.send(Msg::TermTailEnd(id.clone()));
                 }
-                Ok(_) => {}
+                Ok(Some(AttachEvent::Gap { .. })) => {
+                    let _ = tx.send(Msg::TermReset(id.clone())); // дальше полный хвост
+                }
+                Ok(Some(AttachEvent::Status { status, exit_code })) => {
+                    let _ = tx.send(Msg::TermConn(
+                        id.clone(),
+                        Conn::Exited {
+                            status,
+                            code: exit_code,
+                        },
+                    ));
+                    break true;
+                }
+                Ok(None) => {}
                 Err(_) => {
-                    let _ = tx.send(Msg::TermStatus("connection lost — reconnecting".into(), -1));
-                    break;
+                    let _ = tx.send(Msg::TermConn(id.clone(), Conn::Lost));
+                    break false;
                 }
             }
+            if tx.is_closed() {
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_millis(8));
+        };
+        cursor = stream.cursor;
+        drop(stream);
+        if !exited {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // агент завершился: клавиша → resume; Restart снаружи → сессия снова running
+        loop {
+            match cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(TermCmd::Input(_)) => {
+                    restart_ok = true;
+                    let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connecting));
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    let running = Connection::connect()
+                        .and_then(|mut c| c.list())
+                        .map(|l| l.iter().any(|i| i.name == id && i.status == "running"))
+                        .unwrap_or(false);
+                    if running {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 
 // ═══ модель ═══
 
-#[derive(Default, Clone, PartialEq)]
-enum Screen {
+#[derive(Default, Clone, Debug, PartialEq)]
+pub enum Screen {
     #[default]
     Home,
     Project(String),
-    Terminal {
-        assignment: String,
-    },
+    /// вкладки и панели — в `App::ws`
+    Terminal,
 }
 
-#[derive(Default, Clone, Debug)]
-struct ProjectState {
-    path: String,
-    info: protoagent_core::store::ProjectInfo,
-    assignments: Vec<protoagent_core::store::Assignment>,
-    daemon_status: Vec<protoagent_protocol::SessionInfo>,
-    artifacts: Vec<UiArtifact>,
-    peaks: std::collections::HashMap<String, u64>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Artifacts,
+    Resources,
+    Events,
 }
 
 #[derive(Debug, Clone)]
-struct UiArtifact {
-    assign: String,
-    kind: String,
-    text: String,
-    url: String,
-    count: u32,
-}
-
-#[derive(Clone)]
-struct TermScreen {
-    assignment: String,
-    project_path: String,
-    shared: Arc<Mutex<protoagent_ui_lib::termw::TermShared>>,
-    cols: u16,
-    rows: u16,
-    status: String,
+pub struct Event {
+    pub time: String,
+    pub text: String,
+    /// задание, к которому относится (None — общее событие окна)
+    pub id: Option<String>,
 }
 
 // ═══ сообщения ═══
 
 #[derive(Debug, Clone)]
-enum Msg {
+pub enum Msg {
     Tick,
+    HomeLoaded(HomeData),
     KeyInput(keyboard::Key, keyboard::Modifiers),
-    OpenProject(String),
-    ProjectOpened(ProjectState),
-    ProjectOpenedError(String),
+    WindowResized(f32),
+    // навигация
+    GoHome,
     OpenGeneral,
+    OpenProject(String),
+    ProjectLoaded(ProjectState, bool),
+    ProjectError(String),
     PickFolder,
     FolderPicked(Result<String, String>),
-    InitProject(String),
-    OpenTerminal {
+    InitProject {
         path: String,
-        id: String,
+        name: String,
+        desc: String,
     },
-    OpenExternal {
+    // сессии
+    OpenTerminal {
         path: String,
         id: String,
     },
     NewAdhoc {
         path: String,
         agent: String,
+    },
+    /// разговор из хранилища агента → задание с этим session id → терминал (resume)
+    AdoptSession {
+        path: String,
+        agent: String,
+        id: String,
+        title: String,
+        /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
+        fork: bool,
     },
     StopAssignment {
         path: String,
@@ -201,19 +251,35 @@ enum Msg {
         id: String,
         name: String,
     },
-    CopyId(String),
-    ToggleAgent,
-    Sync,
-    Select(String),
-    BackToProject,
-    GoHome,
-    WindowResized(f32, f32),
-    OpenUrl(String),
     BudgetApply {
-        id: String,
+        path: String,
+        agent: String,
         high: String,
         max: String,
     },
+    /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
+    Done(Result<String, String>, Option<String>),
+    SetAgent(String),
+    Sync,
+    CopyText(String, &'static str),
+    OpenUrl(String),
+    // демон
+    StartDaemon,
+    RestartDaemon,
+    DaemonReady(Result<String, String>),
+    // вид
+    ToggleRail,
+    ToggleInspector,
+    ToggleDensity,
+    InspectorTab(InspectorTab),
+    // палитра
+    PaletteOpen,
+    PaletteClose,
+    PaletteQuery(String),
+    PaletteMove(i32),
+    PaletteExec,
+    PaletteRun(usize),
+    // модалки
     ModalPin {
         path: String,
         id: String,
@@ -223,435 +289,651 @@ enum Msg {
         id: String,
         name: String,
     },
-    ToggleRail,
-    ToggleInspector,
-    ToggleInspectorTab,
-    ToggleDensity,
-    PaletteOpen,
-    PaletteClose,
-    PaletteQuery(String),
-    PaletteMove(i32),
-    PaletteExec,
+    ModalBudget {
+        path: String,
+        id: String,
+    },
+    ModalName(String),
+    ModalDesc(String),
     CloseModal,
-    ModalText(String),
-    TermOutput(Vec<u8>),
-    TermTailEnd,
-    TermScrollDelta(i32),
-    TermStatus(String, i32),
+    OpenSettings,
+    SetScale(f64),
+    // терминал (id сессии — у событий воркера и виджета)
+    TermOutput(String, Vec<u8>),
+    TermTailEnd(String),
+    TermReset(String),
+    TermConn(String, Conn),
+    Term(String, TermWidgetMsg),
     TermKey(Vec<u8>),
+    TermPaste,
+    TermCopy,
+    /// второй шаг отправки из редактора: Enter отдельной записью
+    TermSendRaw(String, Vec<u8>),
+    Blink,
+    // вкладки и панели
+    ShowTerminals,
+    SelectTab(usize),
+    CloseTab(usize),
+    CycleTab(i32),
+    PaneClicked(pane_grid::Pane),
+    PaneResized(pane_grid::ResizeEvent),
+    PaneDragged(pane_grid::DragEvent),
+    FocusAdjacent(pane_grid::Direction),
+    SplitPane(pane_grid::Axis),
+    ClosePane(Option<String>),
+    // отладка: снимок окна (PROTOAGENT_UI_SHOT)
+    ShotNow,
+    ShotTake,
+    Shot(iced::window::Screenshot),
     Noop,
 }
 
 // ═══ приложение ═══
 
-struct App {
-    screen: Screen,
-    recents: Vec<protoagent_core::store::RecentEntry>,
-    project: Option<ProjectState>,
-    general: Option<ProjectState>,
-    term: Option<TermScreen>,
-    daemon_ok: bool,
-    status_msg: String,
-    events: Vec<(String, String)>,
-    density: theme::Density,
-    rail_open: bool,
-    inspector_open: bool,
-    inspector_tab: inspector::Tab,
-    palette: palette::Palette,
-    modal: Option<modal::Kind>,
-    modal_text: String,
-    new_agent: String,
-    selected: Option<String>,
-    summary: (usize, usize, usize),
+pub struct App {
+    pub screen: Screen,
+    pub home: HomeData,
+    /// загруженные проекты по каноническому пути
+    pub states: HashMap<String, ProjectState>,
+    /// открытые терминалы: вкладки × панели
+    pub ws: Workspace,
+    /// следующий открытый терминал встанет сплитом рядом с активной панелью
+    pending_split: Option<pane_grid::Axis>,
+    pub daemon_ok: bool,
+    pub daemon_stale: bool,
+    pub status_msg: String,
+    pub events: Vec<Event>,
+    pub density: theme::Density,
+    pub rail_open: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub palette: palette::Palette,
+    pub modal: Option<modal::Kind>,
+    pub fields: modal::Fields,
+    pub new_agent: String,
+    /// задание в инспекторе вне экрана терминала: (путь проекта, id)
+    pub selected: Option<(String, String)>,
+    /// скорость вывода: id → (байт на прошлом опросе, когда, байт/с)
+    pub rates: HashMap<String, (u64, std::time::Instant, f64)>,
+    pub window_w: f32,
+    /// масштаб интерфейса (настройки)
+    pub scale: f64,
+    /// экран из ui.json, открывается когда демон готов
+    restore: Option<UiState>,
+    saved: UiState,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self {
             screen: Screen::Home,
-            recents: vec![],
-            project: None,
-            general: None,
-            term: None,
+            home: HomeData::default(),
+            states: HashMap::new(),
+            ws: Workspace::default(),
+            pending_split: None,
             daemon_ok: false,
+            daemon_stale: false,
             status_msg: String::new(),
             events: vec![],
             density: theme::Density::default(),
             rail_open: true,
             inspector_open: true,
-            inspector_tab: Default::default(),
+            inspector_tab: InspectorTab::default(),
             palette: palette::Palette::default(),
             modal: None,
-            modal_text: String::new(),
+            fields: modal::Fields::default(),
             new_agent: "claude".into(),
             selected: None,
-            summary: (0, 0, 0),
+            rates: HashMap::new(),
+            window_w: 1440.0,
+            scale: theme::UI_SCALE,
+            restore: None,
+            saved: UiState::default(),
         }
     }
 }
 
-fn chrono_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!(
-        "{}:{:02}:{:02}",
-        secs / 3600 % 24,
-        secs / 60 % 60,
-        secs % 60
+fn hms() -> String {
+    // локальное время: смещение берём у libc (localtime_r)
+    let now = data::now_secs();
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&(now as libc::time_t), &mut tm) };
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+fn perform<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+    map: impl FnOnce(T) -> Msg + Send + 'static,
+) -> Task<Msg> {
+    // map — FnOnce (захватывает id и т.п.), поэтому вызываем его внутри future
+    Task::perform(
+        async move { map(tokio::task::spawn_blocking(f).await.expect("blocking task")) },
+        |m| m,
     )
 }
 
-// ═══ основная логика ═══
+fn done(r: anyhow::Result<String>, id: Option<String>) -> Msg {
+    Msg::Done(r.map_err(|e| format!("{e:#}")), id)
+}
 
 impl App {
-    fn push_event(&mut self, text: &str) {
-        let t = chrono_hms();
-        self.events.push((t.clone(), text.to_string()));
-        if self.events.len() > 50 {
-            self.events.remove(0);
+    fn boot() -> (Self, Task<Msg>) {
+        let ui = data::load_ui_state();
+        let app = App {
+            density: ui.density,
+            rail_open: ui.rail_open,
+            inspector_open: ui.inspector_open,
+            new_agent: ui.new_agent.clone(),
+            scale: ui.scale.clamp(0.8, 2.0),
+            restore: Some(ui.clone()),
+            saved: ui,
+            ..Default::default()
+        };
+        let mut tasks = vec![
+            perform(bring_up_daemon, Msg::DaemonReady),
+            perform(data::load_home, Msg::HomeLoaded),
+        ];
+        if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
+            let delay = std::env::var("PROTOAGENT_UI_SHOT_DELAY")
+                .ok()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(3000u64);
+            let _ = path;
+            tasks.push(Task::perform(
+                async move { tokio::time::sleep(std::time::Duration::from_millis(delay)).await },
+                |_| Msg::ShotNow,
+            ));
         }
-        self.status_msg = format!("{t} · {text}");
+        (app, Task::batch(tasks))
     }
 
-    fn current_path(&self) -> String {
-        self.project
-            .as_ref()
-            .map(|p| p.path.clone())
-            .unwrap_or_else(|| {
-                protoagent_core::store::general_dir()
-                    .to_string_lossy()
-                    .to_string()
-            })
+    pub fn push_event(&mut self, text: &str, id: Option<String>) {
+        let time = hms();
+        self.status_msg = text.to_string();
+        self.events.push(Event {
+            time,
+            text: text.to_string(),
+            id,
+        });
+        if self.events.len() > 200 {
+            self.events.remove(0);
+        }
+    }
+
+    /// Проект текущего экрана (для терминала — его проект).
+    pub fn current_project_path(&self) -> Option<String> {
+        match &self.screen {
+            Screen::Project(p) => Some(p.clone()),
+            Screen::Terminal => self.ws.focused().map(|t| t.path.clone()),
+            Screen::Home => None,
+        }
+    }
+
+    /// Куда «New terminal»: текущий проект или General.
+    pub fn new_terminal_msg(&self) -> Msg {
+        Msg::NewAdhoc {
+            path: self
+                .current_project_path()
+                .unwrap_or_else(data::general_path),
+            agent: self.new_agent.clone(),
+        }
+    }
+
+    /// Сессия в инспекторе: открытый терминал, иначе выбранная, иначе первая в проекте.
+    pub fn inspected(&self) -> Option<(&ProjectState, &Assignment)> {
+        let (path, id) = match (&self.screen, self.ws.focused(), &self.selected) {
+            (Screen::Terminal, Some(t), _) => (t.path.clone(), Some(t.id.clone())),
+            (_, _, Some((p, i))) => (p.clone(), Some(i.clone())),
+            _ => (self.current_project_path()?, None),
+        };
+        let p = self.states.get(&path)?;
+        let a = match id {
+            Some(id) => p.assignments.iter().find(|a| a.id == id)?,
+            None => p.assignments.first()?,
+        };
+        Some((p, a))
+    }
+
+    fn find(&self, id: &str) -> Option<(&ProjectState, &Assignment)> {
+        self.states
+            .values()
+            .find_map(|p| p.assignments.iter().find(|a| a.id == id).map(|a| (p, a)))
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        self.find(id)
+            .map(|(_, a)| a.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn ui_state(&self) -> UiState {
+        let screen = match &self.screen {
+            Screen::Home => SavedScreen::Home,
+            Screen::Project(p) => SavedScreen::Project { path: p.clone() },
+            Screen::Terminal => SavedScreen::Terminal {
+                path: String::new(),
+                id: String::new(),
+            },
+        };
+        // пока не восстановили экран — не затираем сохранённый
+        if self.restore.is_some() {
+            return UiState {
+                rail_open: self.rail_open,
+                inspector_open: self.inspector_open,
+                density: self.density,
+                new_agent: self.new_agent.clone(),
+                scale: self.scale,
+                ..self.saved.clone()
+            };
+        }
+        UiState {
+            screen,
+            rail_open: self.rail_open,
+            inspector_open: self.inspector_open,
+            density: self.density,
+            new_agent: self.new_agent.clone(),
+            tabs: self.ws.save(),
+            active_tab: self.ws.active,
+            scale: self.scale,
+        }
+    }
+
+    fn refresh(&self, path: String) -> Task<Msg> {
+        perform(
+            move || data::refresh_state(&path),
+            |r| match r {
+                Ok(s) => Msg::ProjectLoaded(s, false),
+                Err(_) => Msg::Noop,
+            },
+        )
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
-            iced::window::resize_events()
-                .map(|(_, size)| Msg::WindowResized(size.width, size.height)),
-            keyboard::on_key_press(|key, modifiers| Some(Msg::KeyInput(key.clone(), modifiers))),
+            iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
+            keyboard::on_key_press(|key, modifiers| Some(Msg::KeyInput(key, modifiers))),
         ];
-        let term_assignment = self.term.as_ref().map(|t| t.assignment.clone());
-        if let Some(a2) = term_assignment {
+        if std::env::var_os("PROTOAGENT_UI_DEBUG").is_some() {
+            subs.push(iced::event::listen_raw(|e, status, _| {
+                if let iced::Event::Keyboard(k) = &e {
+                    debug(&format!("raw {k:?} status={status:?}"));
+                }
+                None
+            }));
+        }
+        if self.screen == Screen::Terminal && !self.ws.is_empty() {
+            subs.push(iced::time::every(std::time::Duration::from_millis(530)).map(|_| Msg::Blink));
+        }
+        for t in self.ws.terms.values() {
+            let (id, path, shared) = (t.id.clone(), t.path.clone(), Arc::clone(&t.shared));
+            // id подписки = сессия: панель закрыли → iced снимает поток (воркер выходит)
             subs.push(Subscription::run_with_id(
-                protoagent_ui_lib::termw::STREAM_CHANNEL_ID,
-                iced::stream::channel(
-                    protoagent_ui_lib::termw::STREAM_CHANNEL_ID,
-                    move |mut out| async move {
-                        use iced::futures::SinkExt;
-                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-                        let cmd_rx = worker_cmd_rx(&a2);
-                        let w2 = protoagent_core::paths::home();
-                        std::thread::spawn(move || {
-                            worker_loop(a2, w2.to_string_lossy().to_string(), cmd_rx, tx);
-                        });
-                        while let Some(msg) = rx.recv().await {
-                            if out.send(msg).await.is_err() {
-                                return;
-                            }
+                ("term", id.clone()),
+                iced::stream::channel(64, move |mut out| async move {
+                    use iced::futures::SinkExt;
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+                    let (ctx, crx) = std::sync::mpsc::channel();
+                    CMD_TX
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(id.clone(), ctx);
+                    std::thread::spawn(move || worker_loop(id, path, shared, crx, tx));
+                    while let Some(msg) = rx.recv().await {
+                        if out.send(msg).await.is_err() {
+                            return;
                         }
-                    },
-                ),
+                    }
+                }),
             ));
         }
         Subscription::batch(subs)
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let task = self.handle(msg);
+        let ui = self.ui_state();
+        if ui != self.saved {
+            data::save_ui_state(&ui);
+            self.saved = ui;
+        }
+        task
+    }
+
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
             Msg::Tick => {
-                self.daemon_ok = Connection::available();
-                let mut tasks: Vec<Task<Msg>> = Vec::new();
-                if let Some(p) = self.project.as_ref().map(|x| x.path.clone()) {
-                    let p2 = p.clone();
-                    tasks.push(Task::perform(
-                        async move { refresh_state(&p2) },
-                        |r| match r {
-                            Ok(state) => Msg::ProjectOpened(state),
-                            Err(_) => Msg::Noop,
-                        },
-                    ));
+                self.daemon_stale = client::daemon_stale();
+                let mut tasks = vec![perform(data::load_home, Msg::HomeLoaded)];
+                if let Some(p) = self.current_project_path() {
+                    tasks.push(self.refresh(p));
                 }
-                if let Some(g) = self.general.as_ref().map(|x| x.path.clone()) {
-                    let g2 = g.clone();
-                    tasks.push(Task::perform(
-                        async move { refresh_state(&g2) },
-                        |r| match r {
-                            Ok(state) => Msg::ProjectOpened(state),
-                            Err(_) => Msg::Noop,
-                        },
-                    ));
+                if let Some((p, _)) = &self.selected {
+                    if Some(p) != self.current_project_path().as_ref() {
+                        tasks.push(self.refresh(p.clone()));
+                    }
                 }
-                if tasks.is_empty() {
-                    Task::none()
-                } else {
-                    Task::batch(tasks)
-                }
+                Task::batch(tasks)
+            }
+            Msg::HomeLoaded(h) => {
+                self.daemon_ok = h.daemon_ok;
+                self.home = h;
+                Task::none()
+            }
+            Msg::WindowResized(w) => {
+                self.window_w = w;
+                Task::none()
             }
             Msg::KeyInput(key, modifiers) => self.handle_key(key, modifiers),
+
+            // ——— навигация ———
+            Msg::GoHome => {
+                self.screen = Screen::Home;
+                Task::none()
+            }
+            Msg::OpenGeneral => Task::done(Msg::OpenProject(data::general_path())),
             Msg::OpenProject(path) => {
-                let p = path.clone();
-                Task::perform(async move { open_project(&p) }, |r| match r {
-                    Ok(state) => Msg::ProjectOpened(state),
-                    Err(e) => Msg::ProjectOpenedError(e.to_string()),
-                })
+                if !project_exists(&path) && path != data::general_path() {
+                    self.fields = modal::Fields {
+                        name: std::path::Path::new(&path)
+                            .file_name()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        desc: String::new(),
+                    };
+                    self.modal = Some(modal::Kind::Init { path });
+                    return modal_focus();
+                }
+                perform(
+                    move || data::open_project(&path),
+                    |r| match r {
+                        Ok(s) => Msg::ProjectLoaded(s, true),
+                        Err(e) => Msg::ProjectError(format!("{e:#}")),
+                    },
+                )
             }
-            Msg::ProjectOpened(state) => {
-                let gd = protoagent_core::store::general_dir()
-                    .to_string_lossy()
-                    .to_string();
-                if state.path == gd {
-                    self.general = Some(state.clone());
-                }
-                let displaying = match &self.screen {
-                    Screen::Project(p) => *p == state.path,
-                    _ => false,
-                };
-                if displaying {
-                    self.project = Some(state);
-                } else if let Some(cur) = self.project.as_mut() {
-                    if cur.path == state.path {
-                        *cur = state;
-                    }
-                }
-                // сбросить selected если задание не найдено
-                if let Some(sid) = &self.selected {
-                    let found = self
-                        .project
-                        .as_ref()
-                        .map(|p| p.assignments.iter().any(|x| &x.id == sid))
-                        .unwrap_or(false)
-                        || self
-                            .general
-                            .as_ref()
-                            .map(|g| g.assignments.iter().any(|x| &x.id == sid))
-                            .unwrap_or(false);
-                    if !found {
-                        self.selected = None;
-                    }
+            Msg::ProjectLoaded(state, navigate) => {
+                let path = state.path.clone();
+                self.track_rates(&state);
+                self.states.insert(path.clone(), state);
+                if navigate {
+                    self.screen = Screen::Project(path);
+                    self.selected = None;
                 }
                 Task::none()
             }
-            Msg::PickFolder => Task::perform(async move { pick_folder().await }, Msg::FolderPicked),
-            Msg::FolderPicked(Ok(path)) => {
-                let p = path.clone();
-                Task::perform(async move { Msg::OpenProject(p) }, |m| m)
+            Msg::ProjectError(e) => {
+                self.push_event(&e, None);
+                Task::none()
             }
+            Msg::PickFolder => Task::perform(pick_folder(), Msg::FolderPicked),
+            Msg::FolderPicked(Ok(path)) => Task::done(Msg::OpenProject(path)),
             Msg::FolderPicked(Err(e)) => {
-                if !e.is_empty() && e != "отменено" && e != "cancelled" {
-                    self.push_event(&e);
+                if e != "cancelled" {
+                    self.push_event(&e, None);
                 }
                 Task::none()
             }
-            Msg::OpenGeneral => {
-                let gd = protoagent_core::store::general_dir()
-                    .to_string_lossy()
-                    .to_string();
-                Task::perform(async move { Msg::OpenProject(gd) }, |m| m)
-            }
-            Msg::InitProject(path) => {
-                let p2 = path.clone();
-                Task::perform(
-                    async move { protoagent_core::store::project_init(&p2, "", "") },
-                    move |r| match r {
-                        Ok(info) => Msg::ProjectOpened(make_state(
-                            &path,
-                            info,
-                            vec![],
-                            vec![],
-                            vec![],
-                            Default::default(),
-                        )),
-                        Err(e) => Msg::ProjectOpenedError(e.to_string()),
+            Msg::InitProject { path, name, desc } => {
+                self.modal = None;
+                perform(
+                    move || {
+                        protoagent_core::store::project_init(&path, name.trim(), desc.trim())
+                            .map(|_| path)
+                    },
+                    |r| match r {
+                        Ok(path) => Msg::OpenProject(path),
+                        Err(e) => Msg::ProjectError(format!("{e:#}")),
                     },
                 )
             }
+
+            // ——— сессии ———
             Msg::OpenTerminal { path, id } => {
-                self.selected = Some(id.clone());
-                self.screen = Screen::Terminal {
-                    assignment: id.clone(),
-                };
-                self.term = Some(TermScreen {
-                    assignment: id.clone(),
-                    project_path: path.clone(),
-                    shared: Arc::new(Mutex::new(protoagent_ui_lib::termw::TermShared::new(
-                        80, 24,
-                    ))),
-                    cols: 80,
-                    rows: 24,
-                    status: "connecting…".into(),
-                });
-                let p2 = path.clone();
-                let id2 = id.clone();
-                Task::perform(
-                    async move {
-                        let store = Store::open(&p2)?;
-                        let a = store.get(&id2)?;
-                        let mut conn = Connection::connect()?;
-                        conn.ensure(
-                            &a.id,
-                            &a.agent,
-                            &a.workdir,
-                            Some(a.agent_session_id.clone()),
-                        )?;
-                        Ok(())
-                    },
-                    |r: anyhow::Result<()>| match r {
-                        Ok(()) => Msg::Noop,
-                        Err(e) => Msg::TermStatus(e.to_string(), -1),
+                let name = self.name_of(&id);
+                self.push_event(
+                    &format!("ensure: {name} guaranteed running · attached with full history"),
+                    Some(id.clone()),
+                );
+                self.selected = Some((path.clone(), id.clone()));
+                self.screen = Screen::Terminal;
+                // уже открыта — переход к панели; иначе новая вкладка или сплит
+                let split = self.pending_split.take();
+                self.ws.open(&path, &id, split);
+                let (p2, i2) = (path.clone(), id.clone());
+                Task::batch([
+                    perform(
+                        move || {
+                            let store = Store::open(&p2)?;
+                            ensure_and_record(&store, &i2).map(|_| String::new())
+                        },
+                        move |r| done(r, Some(id)),
+                    ),
+                    self.refresh(path),
+                ])
+            }
+            Msg::AdoptSession {
+                path,
+                agent,
+                id,
+                title,
+                fork,
+            } => {
+                let verb = if fork { "fork" } else { "resume" };
+                self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
+                perform(
+                    move || adopt_session(&path, &agent, &id, &title, fork),
+                    |r| match r {
+                        Ok((id, path)) => Msg::OpenTerminal { path, id },
+                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
                     },
                 )
-            }
-            Msg::OpenExternal { path, id } => {
-                let exe = std::env::current_exe().unwrap_or_default();
-                for (bin, prefix) in [
-                    ("gnome-terminal", vec!["--"]),
-                    ("konsole", vec!["-e"]),
-                    ("xfce4-terminal", vec!["-x"]),
-                    ("alacritty", vec!["-e"]),
-                    ("xterm", vec!["-e"]),
-                ] {
-                    if std::process::Command::new(bin)
-                        .args(&prefix)
-                        .arg(exe.join("protoagent"))
-                        .arg("attach")
-                        .arg(&id)
-                        .arg("--workdir")
-                        .arg(&path)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                        .is_ok()
-                    {
-                        self.push_event(&format!("opened {id} in external terminal"));
-                        return Task::none();
-                    }
-                }
-                self.push_event("terminal emulator not found");
-                Task::none()
             }
             Msg::NewAdhoc { path, agent } => {
-                let p = path.clone();
-                let a = agent.clone();
-                Task::perform(
-                    async move { new_adhoc_session(&p, &a) },
-                    move |r: anyhow::Result<(String, String)>| match r {
-                        Ok((id, workdir)) => Msg::OpenTerminal {
-                            path: workdir,
-                            id: id.clone(),
-                        },
-                        Err(e) => Msg::TermStatus(e.to_string(), -1),
+                self.push_event(&format!("starting {agent}…"), None);
+                perform(
+                    move || new_adhoc_session(&path, &agent),
+                    |r| match r {
+                        Ok((id, path)) => Msg::OpenTerminal { path, id },
+                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
                     },
                 )
             }
             Msg::StopAssignment { path, id } => {
-                let p = path.clone();
-                let n = id.clone();
-                self.push_event(&format!("stopping {n}…"));
-                Task::perform(
-                    async move {
-                        let store = Store::open(&p)?;
-                        let a = store.get(&n)?;
-                        let mut conn = Connection::connect()?;
-                        conn.call_stop(&a.id)?;
-                        Ok(())
+                let name = self.name_of(&id);
+                self.push_event(
+                    &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
+                    Some(id.clone()),
+                );
+                let refresh = self.refresh(path);
+                let i2 = id.clone();
+                perform(
+                    move || {
+                        client::connect_or_spawn()?.call_stop(&i2)?;
+                        Ok(format!("{i2} stopped"))
                     },
-                    |r: anyhow::Result<()>| match r {
-                        Ok(()) => Msg::Noop,
-                        Err(e) => Msg::TermStatus(e.to_string(), -1),
-                    },
+                    move |r| done(r.map(|_| "stopped".into()), Some(id)),
                 )
+                .chain(refresh)
             }
             Msg::RestartAssignment { path, id } => {
-                let p = path.clone();
-                let n = id.clone();
-                self.push_event(&format!("restart (resume): {n}"));
-                Task::perform(
-                    async move {
-                        let store = Store::open(&p)?;
-                        let a = store.get(&n)?;
-                        let mut conn = Connection::connect()?;
-                        conn.ensure(
-                            &a.id,
-                            &a.agent,
-                            &a.workdir,
-                            Some(a.agent_session_id.clone()),
-                        )?;
-                        Ok(())
+                let name = self.name_of(&id);
+                self.push_event(
+                    &format!("resume {name}: same agent session id"),
+                    Some(id.clone()),
+                );
+                let refresh = self.refresh(path.clone());
+                let i2 = id.clone();
+                perform(
+                    move || {
+                        let store = Store::open(&path)?;
+                        // Restart из терминала работающей сессии = stop + resume
+                        if let Ok(mut c) = Connection::connect() {
+                            if c.list()?
+                                .iter()
+                                .any(|i| i.name == i2 && i.status == "running")
+                            {
+                                c.call_stop(&i2)?;
+                            }
+                        }
+                        ensure_and_record(&store, &i2).map(|_| "running".to_string())
                     },
-                    |r: anyhow::Result<()>| match r {
-                        Ok(()) => Msg::Noop,
-                        Err(e) => Msg::TermStatus(e.to_string(), -1),
-                    },
+                    move |r| done(r, Some(id)),
                 )
+                .chain(refresh)
             }
             Msg::DeleteAssignment { path, id } => {
-                let p = path.clone();
-                let n = id.clone();
-                Task::perform(
-                    async move {
-                        let store = Store::open(&p)?;
-                        let a = store.get(&n)?;
-                        let mut conn = Connection::connect()?;
-                        let _ = conn.delete(&a.id);
+                self.modal = None;
+                let name = self.name_of(&id);
+                self.ws.close_id(&id);
+                if self.screen == Screen::Terminal && self.ws.is_empty() {
+                    self.screen = Screen::Project(path.clone());
+                }
+                if self.selected.as_ref().is_some_and(|(_, i)| *i == id) {
+                    self.selected = None;
+                }
+                let refresh = self.refresh(path.clone());
+                perform(
+                    move || {
+                        let store = Store::open(&path)?;
+                        let a = store.get(&id)?;
+                        if let Ok(mut c) = client::connect_or_spawn() {
+                            let _ = c.delete(&a.id);
+                        }
                         store.delete(&a.id)?;
-                        Ok(())
+                        Ok(format!("deleted {name}: JSON + log + daemon session"))
                     },
-                    |r: anyhow::Result<()>| match r {
-                        Ok(()) => Msg::Noop,
-                        Err(e) => Msg::TermStatus(e.to_string(), -1),
-                    },
+                    |r| done(r, None),
                 )
+                .chain(refresh)
             }
             Msg::PinAssignment { path, id, name } => {
-                let p = path.clone();
-                let n = name.clone();
-                let i = id.clone();
-                Task::perform(
-                    async move {
-                        let store = Store::open(&p)?;
-                        let mut a = store.get(&i)?;
+                let n = name.trim().to_string();
+                if n.is_empty() {
+                    return Task::none();
+                }
+                self.modal = None;
+                let refresh = self.refresh(path.clone());
+                let i2 = id.clone();
+                perform(
+                    move || {
+                        let store = Store::open(&path)?;
+                        let mut a = store.get(&i2)?;
+                        if a.name != n && store.name_taken(&n) {
+                            anyhow::bail!("name \"{n}\" is already taken");
+                        }
                         a.adhoc = false;
                         a.name = n.clone();
                         store.save(&a)?;
-                        Ok(())
+                        Ok(format!("pinned as \"{n}\": role saved, session id kept"))
                     },
-                    |r: anyhow::Result<()>| match r {
-                        Ok(()) => Msg::Noop,
-                        Err(e) => Msg::TermStatus(e.to_string(), -1),
-                    },
+                    move |r| done(r, Some(id)),
                 )
+                .chain(refresh)
             }
-            Msg::CopyId(id) => {
-                let ok = copy_to_clipboard(&id);
-                self.push_event(if ok {
-                    "id copied"
-                } else {
-                    "clipboard unavailable"
-                });
+            Msg::BudgetApply {
+                path,
+                agent,
+                high,
+                max,
+            } => {
+                self.modal = None;
+                match profiles::write_project_budget(&path, &agent, &high, &max) {
+                    Ok(_) => self.push_event(
+                        &format!("budget {agent}: memory.high {high} / memory.max {max} — applies on next start"),
+                        None,
+                    ),
+                    Err(e) => self.push_event(&format!("budget: {e}"), None),
+                }
+                self.refresh(path)
+            }
+            Msg::Done(r, id) => {
+                match r {
+                    Ok(m) if m.is_empty() => {}
+                    Ok(m) => self.push_event(&m, id),
+                    Err(e) => self.push_event(&format!("error: {e}"), id),
+                }
                 Task::none()
             }
-            Msg::Sync => match protoagent_core::store::index_reconcile() {
-                Ok((kept, dropped)) => {
-                    self.push_event(&format!("index: {kept} kept, {dropped} dropped"));
-                    Task::none()
+            Msg::SetAgent(a) => {
+                self.new_agent = a;
+                Task::none()
+            }
+            Msg::Sync => {
+                match protoagent_core::store::index_reconcile() {
+                    Ok((kept, dropped)) => self.push_event(
+                        &format!(
+                            "index synced with project folders: {kept} kept, {dropped} dropped"
+                        ),
+                        None,
+                    ),
+                    Err(e) => self.push_event(&format!("sync: {e}"), None),
                 }
-                Err(e) => {
-                    self.push_event(&e.to_string());
-                    Task::none()
-                }
-            },
-            Msg::Select(id) => {
-                self.selected = Some(id);
+                Task::none()
+            }
+            Msg::CopyText(s, label) => {
+                let ok = arboard::Clipboard::new()
+                    .and_then(|mut c| c.set_text(s))
+                    .is_ok();
+                self.push_event(if ok { label } else { "clipboard unavailable" }, None);
                 Task::none()
             }
             Msg::OpenUrl(url) => {
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                if !url.is_empty() {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&url)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    self.push_event(&format!("xdg-open {url}"), None);
+                }
                 Task::none()
             }
+
+            // ——— демон ———
+            Msg::StartDaemon => perform(
+                || {
+                    client::connect_or_spawn()
+                        .map(|_| "daemon started · sessions resume on start".to_string())
+                },
+                |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
+            ),
+            Msg::RestartDaemon => {
+                self.push_event(
+                    "restarting daemon… running sessions resume with the same id",
+                    None,
+                );
+                perform(
+                    || {
+                        client::restart_daemon()
+                            .map(|_| "daemon updated · sessions resumed".to_string())
+                    },
+                    |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
+                )
+            }
+            Msg::DaemonReady(r) => {
+                match r {
+                    Ok(m) => {
+                        self.daemon_ok = true;
+                        self.push_event(&m, None);
+                    }
+                    Err(e) => {
+                        self.daemon_ok = false;
+                        self.push_event(&format!("daemon: {e}"), None);
+                    }
+                }
+                self.daemon_stale = client::daemon_stale();
+                let mut tasks = vec![perform(data::load_home, Msg::HomeLoaded)];
+                // UI открывается там, где был: вкладки с панелями, затем экран
+                if let Some(ui) = self.restore.take() {
+                    tasks.extend(self.restore_ui(ui));
+                }
+                Task::batch(tasks)
+            }
+
+            // ——— вид ———
             Msg::ToggleRail => {
                 self.rail_open = !self.rail_open;
                 Task::none()
@@ -660,18 +942,19 @@ impl App {
                 self.inspector_open = !self.inspector_open;
                 Task::none()
             }
-            Msg::ToggleInspectorTab => {
-                self.inspector_tab = self.inspector_tab.toggle_next();
-                Task::none()
-            }
             Msg::ToggleDensity => {
                 self.density = self.density.toggle();
-                self.push_event(&format!("density: {:?}", self.density));
                 Task::none()
             }
+            Msg::InspectorTab(t) => {
+                self.inspector_tab = t;
+                Task::none()
+            }
+
+            // ——— палитра ———
             Msg::PaletteOpen => {
                 self.palette.open();
-                Task::none()
+                iced::widget::text_input::focus(palette::INPUT_ID)
             }
             Msg::PaletteClose => {
                 self.palette.close();
@@ -683,190 +966,525 @@ impl App {
                 Task::none()
             }
             Msg::PaletteMove(d) => {
-                if d < 0 {
-                    self.palette.sel = self.palette.sel.saturating_sub((-d) as usize);
-                } else {
-                    self.palette.sel += d as usize;
-                }
+                let n = palette::filtered(&self.palette_items(), &self.palette.query).len();
+                let sel = self.palette.sel as i32 + d;
+                self.palette.sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
                 Task::none()
             }
-            Msg::PaletteExec => self.palette_exec(),
+            Msg::PaletteExec => Task::done(Msg::PaletteRun(self.palette.sel)),
+            Msg::PaletteRun(i) => {
+                let items = self.palette_items();
+                let msg = palette::filtered(&items, &self.palette.query)
+                    .get(i)
+                    .map(|it| it.msg.clone());
+                self.palette.close();
+                msg.map(Task::done).unwrap_or_else(Task::none)
+            }
+
+            // ——— модалки ———
+            Msg::ModalPin { path, id } => {
+                let name = self.name_of(&id);
+                self.fields = modal::Fields {
+                    name: name.trim_start_matches("quick-").to_string(),
+                    desc: String::new(),
+                };
+                let dest = if path == data::general_path() {
+                    "~/.protoagent/assignments/".to_string()
+                } else {
+                    format!("{}/.protoagent/assignments/", path)
+                };
+                self.modal = Some(modal::Kind::Pin {
+                    path,
+                    dest: format!("{dest}{id}.json"),
+                    id,
+                });
+                modal_focus()
+            }
+            Msg::ModalDelete { path, id, name } => {
+                self.modal = Some(modal::Kind::Delete { path, id, name });
+                Task::none()
+            }
+            Msg::ModalBudget { path, id } => {
+                let Some((p, a)) = self.find(&id) else {
+                    return Task::none();
+                };
+                let peak_mb = p.peaks.get(&id).copied().unwrap_or(0) / 1024;
+                let limit = p.mem_max(&a.agent).map(String::from);
+                let (high, max) = protoagent_core::store::suggest_budget(peak_mb);
+                self.modal = Some(modal::Kind::Budget {
+                    path,
+                    agent: a.agent.clone(),
+                    id,
+                    peak_mb,
+                    limit,
+                    high,
+                    max,
+                });
+                Task::none()
+            }
+            Msg::ModalName(v) => {
+                self.fields.name = v;
+                Task::none()
+            }
+            Msg::ModalDesc(v) => {
+                self.fields.desc = v;
+                Task::none()
+            }
+            Msg::OpenSettings => {
+                self.palette.close();
+                self.modal = Some(modal::Kind::Settings);
+                Task::none()
+            }
+            Msg::SetScale(x) => {
+                self.scale = x;
+                Task::none()
+            }
             Msg::CloseModal => {
                 self.modal = None;
                 Task::none()
             }
-            Msg::ModalText(v) => {
-                self.modal_text = v;
-                Task::none()
-            }
-            Msg::TermOutput(data) => {
-                if let Some(t) = self.term.as_mut() {
+
+            // ——— терминал ———
+            Msg::TermOutput(id, data) => {
+                if let Some(t) = self.ws.terms.get(&id) {
                     t.shared.lock().unwrap().feed(&data);
                 }
                 Task::none()
             }
-            Msg::TermTailEnd => {
-                if let Some(t) = self.term.as_mut() {
-                    t.status = "connected".into();
-                    let (c, r) = (t.cols, t.rows);
-                    let a = t.assignment.clone();
-                    // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
-                    return Task::perform(
-                        async move {
-                            if let Ok(mut conn) = Connection::connect() {
-                                let _ = conn.resize(&a, c, r.saturating_sub(1));
-                                let _ = conn.resize(&a, c, r);
-                            }
-                        },
-                        |_| Msg::Noop,
-                    );
+            Msg::TermTailEnd(id) => {
+                let Some(t) = self.ws.terms.get(&id) else {
+                    return Task::none();
+                };
+                let (c, r) = {
+                    let s = t.shared.lock().unwrap();
+                    (s.cols() as u16, s.rows() as u16)
+                };
+                let id = t.id.clone();
+                // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
+                perform(
+                    move || {
+                        if let Ok(mut conn) = Connection::connect() {
+                            let _ = conn.resize(&id, c, r.saturating_sub(1));
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                            let _ = conn.resize(&id, c, r);
+                        }
+                    },
+                    |_| Msg::Noop,
+                )
+            }
+            Msg::TermReset(id) => {
+                if let Some(t) = self.ws.terms.get(&id) {
+                    let mut s = t.shared.lock().unwrap();
+                    let (c, r, focused) = (s.cols(), s.rows(), s.focused);
+                    *s = TermShared::new(c, r);
+                    s.focused = focused;
                 }
                 Task::none()
             }
-            Msg::TermScrollDelta(lines) => {
-                if let Some(t) = self.term.as_mut() {
-                    t.shared.lock().unwrap().scroll_display(lines);
-                }
-                Task::none()
-            }
-            Msg::TermStatus(status, code) => {
-                if let Some(t) = self.term.as_mut() {
-                    t.status = format!("{status} ({code})");
-                    t.shared.lock().unwrap().feed(
-                        format!("\r\n\x1b[38;5;245m[protoagent] {status} (код {code})\x1b[0m\r\n")
-                            .as_bytes(),
-                    );
+            Msg::Term(id, m) => self.on_term_widget(id, m),
+            Msg::TermConn(id, c) => {
+                if let Some(t) = self.ws.terms.get_mut(&id) {
+                    if let Conn::Exited { status, code } = &c {
+                        let text = format!("session {status} (code {code})");
+                        let id = Some(t.id.clone());
+                        t.conn = c.clone();
+                        self.push_event(&text, id);
+                        return Task::none();
+                    }
+                    t.conn = c;
                 }
                 Task::none()
             }
             Msg::TermKey(bytes) => {
-                if let Some(t) = self.term.as_mut() {
-                    term_cmd(&t.assignment, &TermCmd::Input(bytes));
+                if let Some(t) = self.ws.focused() {
+                    // ввод — к живому экрану, а не к прокрученной истории; выделение снимается
+                    let mut s = t.shared.lock().unwrap();
+                    s.scroll_to_bottom();
+                    s.clear_selection();
+                    drop(s);
+                    term_cmd(&t.id, TermCmd::Input(bytes));
                 }
                 Task::none()
             }
-            Msg::WindowResized(w, h) => {
-                if let Some(t) = self.term.as_mut() {
-                    let cols = ((w - 40.0) / protoagent_ui_lib::termw::CELL_W) as u16;
-                    let rows = ((h - 140.0) / protoagent_ui_lib::termw::CELL_H) as u16;
-                    if cols != t.cols && rows != t.rows && cols > 5 && rows > 3 {
-                        t.cols = cols;
-                        t.rows = rows;
-                        t.shared
-                            .lock()
-                            .unwrap()
-                            .resize(cols as usize, rows as usize);
-                        term_cmd(&t.assignment, &TermCmd::Resize(cols, rows));
+            Msg::TermPaste => {
+                if let (Some(t), Ok(text)) = (
+                    self.ws.focused(),
+                    arboard::Clipboard::new().and_then(|mut c| c.get_text()),
+                ) {
+                    let bracketed = t
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .mode()
+                        .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+                    term_cmd(&t.id, TermCmd::Input(paste_bytes(&text, bracketed)));
+                }
+                Task::none()
+            }
+            Msg::TermCopy => {
+                let text = self
+                    .ws
+                    .focused()
+                    .and_then(|t| t.shared.lock().unwrap().selection_text());
+                match text {
+                    Some(s) => {
+                        let ok = arboard::Clipboard::new()
+                            .and_then(|mut c| c.set_text(s))
+                            .is_ok();
+                        self.push_event(
+                            if ok {
+                                "selection copied"
+                            } else {
+                                "clipboard unavailable"
+                            },
+                            None,
+                        );
+                    }
+                    None => {
+                        self.push_event("nothing selected — drag over the terminal to select", None)
                     }
                 }
                 Task::none()
             }
-            _ => Task::none(),
+            Msg::TermSendRaw(id, bytes) => {
+                term_cmd(&id, TermCmd::Input(bytes));
+                Task::none()
+            }
+            Msg::Blink => {
+                for t in self.ws.terms.values() {
+                    let mut s = t.shared.lock().unwrap();
+                    let on = !s.blink_on;
+                    s.set_blink(on);
+                }
+                Task::none()
+            }
+
+            // ——— вкладки и панели ———
+            Msg::ShowTerminals => {
+                if !self.ws.is_empty() {
+                    self.screen = Screen::Terminal;
+                }
+                Task::none()
+            }
+            Msg::SelectTab(i) => {
+                if let Some(t) = self.ws.tabs.get(i) {
+                    let focus = t.focus;
+                    self.ws.focus(i, focus);
+                    self.screen = Screen::Terminal;
+                }
+                Task::none()
+            }
+            Msg::CloseTab(i) => {
+                self.ws.close_tab(i);
+                self.after_close()
+            }
+            Msg::CycleTab(d) => {
+                self.ws.cycle_tab(d);
+                Task::none()
+            }
+            Msg::PaneClicked(pane) => {
+                self.ws.focus(self.ws.active, pane);
+                Task::none()
+            }
+            Msg::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
+                if let Some(t) = self.ws.tabs.get_mut(self.ws.active) {
+                    t.grid.resize(split, ratio);
+                }
+                Task::none()
+            }
+            Msg::PaneDragged(ev) => {
+                if let (pane_grid::DragEvent::Dropped { pane, target }, Some(t)) =
+                    (ev, self.ws.tabs.get_mut(self.ws.active))
+                {
+                    t.grid.drop(pane, target);
+                }
+                Task::none()
+            }
+            Msg::FocusAdjacent(dir) => {
+                if let Some(t) = self.ws.tab() {
+                    if let Some(p) = t.grid.adjacent(t.focus, dir) {
+                        self.ws.focus(self.ws.active, p);
+                    }
+                }
+                Task::none()
+            }
+            Msg::SplitPane(axis) => {
+                // как в Warp: сплит = новый терминал рядом (тот же агент и проект)
+                let Some(t) = self.ws.focused() else {
+                    return Task::done(self.new_terminal_msg());
+                };
+                let agent = self
+                    .find(&t.id)
+                    .map(|(_, a)| a.agent.clone())
+                    .unwrap_or_else(|| self.new_agent.clone());
+                let path = t.path.clone();
+                self.pending_split = Some(axis);
+                Task::done(Msg::NewAdhoc { path, agent })
+            }
+            Msg::ClosePane(id) => {
+                let id = id.or_else(|| self.ws.focused_id().map(String::from));
+                if let Some(id) = id {
+                    let name = self.name_of(&id);
+                    self.ws.close_id(&id);
+                    self.push_event(
+                        &format!("{name}: detached — keeps running in the daemon"),
+                        Some(id),
+                    );
+                }
+                self.after_close()
+            }
+
+            // ——— снимок окна ———
+            Msg::ShotNow => {
+                // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
+                let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
+                    Ok("palette") => Task::done(Msg::PaletteOpen),
+                    Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
+                    Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
+                    Ok("compact") => Task::done(Msg::ToggleDensity),
+                    Ok("settings") => Task::done(Msg::OpenSettings),
+                    Ok("select") => {
+                        // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)
+                        if let Some(t) = self.ws.focused() {
+                            use alacritty_terminal::index::{Column, Line, Point, Side};
+                            use alacritty_terminal::selection::{Selection, SelectionType};
+                            let mut sh = t.shared.lock().unwrap();
+                            let mut sel = Selection::new(
+                                SelectionType::Simple,
+                                Point::new(Line(2), Column(2)),
+                                Side::Left,
+                            );
+                            sel.update(Point::new(Line(2), Column(30)), Side::Right);
+                            sh.term.selection = Some(sel);
+                            sh.hover_link = sh.link_at(4, 30);
+                            sh.gen += 1;
+                        }
+                        Task::none()
+                    }
+                    Ok("delete") => match self.inspected() {
+                        Some((p, a)) => Task::done(Msg::ModalDelete {
+                            path: p.path.clone(),
+                            id: a.id.clone(),
+                            name: a.name.clone(),
+                        }),
+                        None => Task::none(),
+                    },
+                    _ => Task::none(),
+                };
+                // снимок — после перерисовки с новым состоянием
+                pre.chain(Task::perform(
+                    async { tokio::time::sleep(std::time::Duration::from_millis(600)).await },
+                    |_| Msg::ShotTake,
+                ))
+            }
+            Msg::ShotTake => iced::window::get_latest()
+                .and_then(iced::window::screenshot)
+                .map(Msg::Shot),
+            Msg::Shot(s) => {
+                if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
+                    save_ppm(&path, &s);
+                }
+                iced::exit()
+            }
+        }
+    }
+
+    /// События виджета терминала (мышь, ссылки, фокус).
+    fn on_term_widget(&mut self, id: String, m: TermWidgetMsg) -> Task<Msg> {
+        match m {
+            TermWidgetMsg::Focus => {
+                if let Some((tab, pane)) = self.ws.locate(&id) {
+                    self.ws.focus(tab, pane);
+                }
+                Task::none()
+            }
+            TermWidgetMsg::Input(bytes) => {
+                term_cmd(&id, TermCmd::Input(bytes));
+                Task::none()
+            }
+            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::OpenUrl(url)),
+            TermWidgetMsg::Changed => Task::none(),
+        }
+    }
+
+    /// После закрытия панели/вкладки: терминалов не осталось — к проекту.
+    fn after_close(&mut self) -> Task<Msg> {
+        if self.ws.is_empty() && self.screen == Screen::Terminal {
+            self.screen = match self.selected.as_ref() {
+                Some((p, _)) => Screen::Project(p.clone()),
+                None => Screen::Home,
+            };
+        }
+        Task::none()
+    }
+
+    /// Восстановление окна из ui.json: вкладки (каждой сессии — ensure), экран.
+    fn restore_ui(&mut self, ui: UiState) -> Vec<Task<Msg>> {
+        let mut tasks = Vec::new();
+        let mut tabs = ui.tabs.clone();
+        // формат до вкладок: одна сессия на экране терминала
+        if let SavedScreen::Terminal { path, id } = &ui.screen {
+            if tabs.is_empty() && !id.is_empty() {
+                tabs.push(data::SavedTab {
+                    layout: data::SavedNode::Pane {
+                        path: path.clone(),
+                        id: id.clone(),
+                    },
+                    focus: id.clone(),
+                });
+            }
+        }
+        let opened = self.ws.restore(&tabs, ui.active_tab, |path, id| {
+            project_exists(path) && Store::open(path).and_then(|s| s.get(id)).is_ok()
+        });
+        let mut paths: Vec<String> = Vec::new();
+        for (path, id) in opened {
+            if !paths.contains(&path) {
+                paths.push(path.clone());
+            }
+            let i2 = id.clone();
+            tasks.push(perform(
+                move || {
+                    let store = Store::open(&path)?;
+                    ensure_and_record(&store, &i2).map(|_| String::new())
+                },
+                move |r| done(r, Some(id)),
+            ));
+        }
+        for p in paths {
+            tasks.push(self.refresh(p));
+        }
+        match ui.screen {
+            SavedScreen::Project { path } if project_exists(&path) => {
+                tasks.push(Task::done(Msg::OpenProject(path)));
+            }
+            SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
+                self.screen = Screen::Terminal;
+                self.selected = self.ws.focused().map(|t| (t.path.clone(), t.id.clone()));
+            }
+            _ => {}
+        }
+        tasks
+    }
+
+    /// Скорость вывода по разнице out_bytes между опросами.
+    fn track_rates(&mut self, state: &ProjectState) {
+        let now = std::time::Instant::now();
+        for i in &state.daemon_status {
+            let e = self
+                .rates
+                .entry(i.name.clone())
+                .or_insert((i.out_bytes, now, 0.0));
+            let dt = now.duration_since(e.1).as_secs_f64();
+            if dt >= 0.5 {
+                let rate = i.out_bytes.saturating_sub(e.0) as f64 / dt;
+                *e = (i.out_bytes, now, rate);
+            }
         }
     }
 
     // ——— клавиатура ———
 
-    fn handle_key(&mut self, key: keyboard::Key, modifiers: keyboard::Modifiers) -> Task<Msg> {
+    fn handle_key(&mut self, key: keyboard::Key, m: keyboard::Modifiers) -> Task<Msg> {
+        debug(&format!(
+            "key {key:?} {m:?} screen={:?} focused={:?}",
+            self.screen,
+            self.ws.focused_id()
+        ));
         use keyboard::key::Named;
-        let ctrl = modifiers.contains(keyboard::Modifiers::CTRL);
+        use keyboard::Key;
+        let ctrl = m.control();
 
         if self.palette.open {
-            return match (&key, modifiers) {
-                (keyboard::Key::Named(Named::Escape), _) => {
-                    self.palette.close();
-                    Task::none()
-                }
-                (keyboard::Key::Named(Named::ArrowDown), _) => {
-                    self.palette.sel += 1;
-                    Task::none()
-                }
-                (keyboard::Key::Named(Named::ArrowUp), _) => {
-                    self.palette.sel = self.palette.sel.saturating_sub(1);
-                    Task::none()
-                }
-                (keyboard::Key::Named(Named::Enter), _) => self.palette_exec(),
-                (keyboard::Key::Character(ref c), m) if !m.contains(keyboard::Modifiers::CTRL) => {
-                    self.palette.query.push_str(&c.to_string());
-                    self.palette.sel = 0;
-                    Task::none()
-                }
-                (keyboard::Key::Named(Named::Backspace), _) => {
-                    self.palette.query.pop();
-                    self.palette.sel = 0;
-                    Task::none()
-                }
+            return match key {
+                Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
+                Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
+                Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
+                Key::Character(c) if ctrl && c.as_str() == "p" => Task::done(Msg::PaletteClose),
                 _ => Task::none(),
             };
         }
-
         if self.modal.is_some() {
-            if let (keyboard::Key::Named(Named::Escape), _) = (&key, modifiers) {
+            if key == Key::Named(Named::Escape) {
                 self.modal = None;
             }
             return Task::none();
         }
-
-        if ctrl {
-            if let keyboard::Key::Character(ref c) = key {
-                return match c.as_str() {
-                    "p" => {
-                        self.palette.open();
-                        Task::none()
+        if ctrl && !m.shift() {
+            if let Key::Character(c) = &key {
+                match c.as_str() {
+                    "p" => return Task::done(Msg::PaletteOpen),
+                    "," => return Task::done(Msg::OpenSettings),
+                    "t" => return Task::done(self.new_terminal_msg()),
+                    "b" => return Task::done(Msg::ToggleRail),
+                    "i" => return Task::done(Msg::ToggleInspector),
+                    _ => {}
+                }
+            }
+            match key {
+                Key::Named(Named::Tab) => return Task::done(Msg::CycleTab(1)),
+                Key::Named(Named::PageDown) => return Task::done(Msg::CycleTab(1)),
+                Key::Named(Named::PageUp) => return Task::done(Msg::CycleTab(-1)),
+                _ => {}
+            }
+        }
+        if self.screen == Screen::Terminal {
+            if ctrl && m.shift() {
+                // Warp-раскладка (Linux): Ctrl+Shift+D/E — сплиты, W — закрыть панель
+                if let Key::Character(c) = &key {
+                    match c.to_lowercase().as_str() {
+                        "v" => return Task::done(Msg::TermPaste),
+                        "c" => return Task::done(Msg::TermCopy),
+                        "d" => return Task::done(Msg::SplitPane(pane_grid::Axis::Vertical)),
+                        "e" => return Task::done(Msg::SplitPane(pane_grid::Axis::Horizontal)),
+                        "w" => return Task::done(Msg::ClosePane(None)),
+                        _ => {}
                     }
-                    "t" => {
-                        let path = self.current_path();
-                        let agent = self.new_agent.clone();
-                        Task::perform(async move { Msg::NewAdhoc { path, agent } }, |m| m)
-                    }
-                    "b" => {
-                        self.rail_open = !self.rail_open;
-                        Task::none()
-                    }
-                    "i" => {
-                        self.inspector_open = !self.inspector_open;
-                        Task::none()
-                    }
-                    _ => Task::none(),
+                }
+                if key == Key::Named(Named::Tab) {
+                    return Task::done(Msg::CycleTab(-1));
+                }
+                return Task::none(); // прочие Ctrl+Shift — сочетания приложения
+            }
+            if m.alt() && !ctrl {
+                let dir = match key {
+                    Key::Named(Named::ArrowLeft) => Some(pane_grid::Direction::Left),
+                    Key::Named(Named::ArrowRight) => Some(pane_grid::Direction::Right),
+                    Key::Named(Named::ArrowUp) => Some(pane_grid::Direction::Up),
+                    Key::Named(Named::ArrowDown) => Some(pane_grid::Direction::Down),
+                    _ => None,
                 };
+                if let Some(d) = dir {
+                    return Task::done(Msg::FocusAdjacent(d));
+                }
             }
-        }
-
-        if matches!(self.screen, Screen::Terminal { .. }) {
-            if let Some(bytes) = key_to_input(&key, modifiers) {
-                return Task::perform(async move { Msg::TermKey(bytes) }, |m| m);
+            let app_cursor = self.ws.focused().is_some_and(|t| {
+                t.shared
+                    .lock()
+                    .unwrap()
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::APP_CURSOR)
+            });
+            if let Some(bytes) = key_to_input(&key, m) {
+                return Task::done(Msg::TermKey(app_cursor_keys(bytes, app_cursor)));
             }
-        }
-        Task::none()
-    }
-
-    fn palette_exec(&mut self) -> Task<Msg> {
-        let items = self.palette_items();
-        let visible = palette::filtered(&items, &self.palette.query);
-        if let Some(item) = visible.get(self.palette.sel) {
-            let msg = item.msg.clone();
-            self.palette.close();
-            return Task::perform(async move { msg }, |m| m);
         }
         Task::none()
     }
 
     fn palette_items(&self) -> Vec<palette::Item> {
-        let mut items: Vec<palette::Item> = Vec::new();
+        use palette::Item;
+        let mut items = Vec::new();
+        let general = data::general_path();
 
-        // Attention: failed/oom-killed первыми
-        for p in [&self.project, &self.general].into_iter().flatten() {
+        // Attention: failed/oom-killed — первыми
+        for p in self.states.values() {
             for a in &p.assignments {
-                let status = p
-                    .daemon_status
-                    .iter()
-                    .find(|i| i.name == a.id)
-                    .map(|i| i.status.clone())
-                    .unwrap_or_else(|| a.status.clone());
-                if status == "failed" || status == "oom-killed" {
-                    items.push(palette::Item {
-                        section: "attention",
-                        label: format!("Restart (resume): {}", a.name),
+                let st = a.effective_status(&p.daemon_status);
+                if theme::is_failed(&st) {
+                    items.push(Item {
+                        section: "Attention",
+                        label: format!("⟳ Restart (resume): {} · {st}", a.name),
                         msg: Msg::RestartAssignment {
                             path: p.path.clone(),
                             id: a.id.clone(),
@@ -875,744 +1493,295 @@ impl App {
                 }
             }
         }
-
-        items.push(palette::Item {
-            section: "screens",
+        items.push(Item {
+            section: "Screens",
             label: "Home".into(),
             msg: Msg::GoHome,
         });
-        items.push(palette::Item {
-            section: "screens",
-            label: "General (default workspace)".into(),
-            msg: Msg::OpenGeneral,
-        });
-        for e in &self.recents {
-            items.push(palette::Item {
-                section: "screens",
-                label: format!("Project: {}", e.name),
-                msg: Msg::OpenProject(e.path.clone()),
+        for c in &self.home.cards {
+            items.push(Item {
+                section: "Screens",
+                label: if c.general {
+                    "Project General (default)".into()
+                } else {
+                    format!("Project {}", c.name)
+                },
+                msg: Msg::OpenProject(c.path.clone()),
             });
         }
-        items.push(palette::Item {
-            section: "actions",
-            label: "New terminal (claude, General)".into(),
-            msg: Msg::NewAdhoc {
-                path: protoagent_core::store::general_dir()
-                    .to_string_lossy()
-                    .to_string(),
-                agent: "claude".into(),
-            },
-        });
-        items.push(palette::Item {
-            section: "actions",
-            label: "New terminal (opencode, General)".into(),
-            msg: Msg::NewAdhoc {
-                path: protoagent_core::store::general_dir()
-                    .to_string_lossy()
-                    .to_string(),
-                agent: "opencode".into(),
-            },
-        });
-        items.push(palette::Item {
-            section: "actions",
-            label: "Add project…".into(),
+        let here = self
+            .current_project_path()
+            .unwrap_or_else(|| general.clone());
+        let here_name = self
+            .states
+            .get(&here)
+            .map(|p| p.info.name.clone())
+            .unwrap_or_else(|| "General".into());
+        let agents: Vec<String> = self
+            .states
+            .get(&here)
+            .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
+            .unwrap_or_else(|| vec!["claude".into(), "opencode".into()]);
+        for agent in agents {
+            items.push(Item {
+                section: "Actions",
+                label: format!("New terminal ({agent}) · {here_name}"),
+                msg: Msg::NewAdhoc {
+                    path: here.clone(),
+                    agent,
+                },
+            });
+        }
+        items.push(Item {
+            section: "Actions",
+            label: "Add project (system dialog)".into(),
             msg: Msg::PickFolder,
         });
-        items.push(palette::Item {
-            section: "actions",
+        items.push(Item {
+            section: "Actions",
             label: "Sync index".into(),
             msg: Msg::Sync,
         });
-        if let Some(id) = &self.selected {
-            items.push(palette::Item {
-                section: "actions",
-                label: format!("Copy session id ({id})"),
-                msg: Msg::CopyId(id.clone()),
+        if let Some((p, a)) = self.inspected() {
+            if !a.agent_session_id.is_empty() {
+                items.push(Item {
+                    section: "Actions",
+                    label: format!("Copy session id of {}", a.name),
+                    msg: Msg::CopyText(a.agent_session_id.clone(), "session id copied"),
+                });
+            }
+            if a.adhoc {
+                items.push(Item {
+                    section: "Actions",
+                    label: format!("Pin {} as assignment", a.name),
+                    msg: Msg::ModalPin {
+                        path: p.path.clone(),
+                        id: a.id.clone(),
+                    },
+                });
+            }
+        }
+        if self.daemon_stale {
+            items.push(Item {
+                section: "Actions",
+                label: "Restart daemon (new build · sessions resume)".into(),
+                msg: Msg::RestartDaemon,
             });
         }
-        items.push(palette::Item {
-            section: "view",
-            label: "Toggle rail (Ctrl+B)".into(),
-            msg: Msg::ToggleRail,
+        // все сессии загруженных проектов → терминал
+        for p in self.states.values() {
+            for a in &p.assignments {
+                items.push(Item {
+                    section: "Sessions",
+                    label: format!(
+                        "{}{} · {}",
+                        a.name,
+                        if a.adhoc { " · ad-hoc" } else { "" },
+                        p.info.name
+                    ),
+                    msg: Msg::OpenTerminal {
+                        path: p.path.clone(),
+                        id: a.id.clone(),
+                    },
+                });
+            }
+        }
+        // разговоры агентов текущего проекта, ещё без задания
+        if let Some(p) = self.states.get(&here) {
+            for (agent, s) in p.history.iter().filter(|(_, s)| !s.busy) {
+                items.push(Item {
+                    section: "Earlier",
+                    label: format!(
+                        "{} · {agent} · {}",
+                        views::short(&s.title, 60),
+                        data::rel_secs(s.updated)
+                    ),
+                    msg: Msg::AdoptSession {
+                        path: p.path.clone(),
+                        agent: agent.clone(),
+                        id: s.id.clone(),
+                        title: s.title.clone(),
+                        fork: false,
+                    },
+                });
+            }
+        }
+        items.push(Item {
+            section: "View",
+            label: "Settings & keyboard shortcuts".into(),
+            msg: Msg::OpenSettings,
         });
-        items.push(palette::Item {
-            section: "view",
-            label: "Toggle inspector (Ctrl+I)".into(),
+        items.push(Item {
+            section: "View",
+            label: "Inspector: show / hide".into(),
             msg: Msg::ToggleInspector,
         });
-        items.push(palette::Item {
-            section: "view",
-            label: "Toggle density".into(),
+        items.push(Item {
+            section: "View",
+            label: "Rail: show / hide".into(),
+            msg: Msg::ToggleRail,
+        });
+        items.push(Item {
+            section: "View",
+            label: "Density: compact / comfortable".into(),
             msg: Msg::ToggleDensity,
         });
         items
     }
 
-    // ——— view ———
-
     fn view(&self) -> Element<'_, Msg> {
-        let pad = self.density.pad();
-        let font = self.density.font();
-
-        let header = self.view_header(self.density.font());
-        let rail: Element<'_, Msg> = if self.rail_open {
-            self.view_rail()
-        } else {
-            column![].into()
-        };
-        let center: Element<'_, Msg> = match &self.screen {
-            Screen::Home => self.view_home(),
-            Screen::Project(path) => match &self.project {
-                Some(p) if p.path == *path => self.view_project(p),
-                Some(g) if g.path == protoagent_core::store::general_dir().to_string_lossy() => {
-                    self.view_project(g)
-                }
-                _ => container(text("loading…")).into(),
-            },
-            Screen::Terminal { assignment } => match &self.term {
-                Some(t) => self.view_terminal(t, assignment, font),
-                None => container(text("…")).into(),
-            },
-        };
-        let inspector: Element<'_, Msg> = if self.inspector_open {
-            self.view_inspector()
-        } else {
-            column![].into()
-        };
-        let status_msg = self.status_msg.clone();
-        let statusbar = statusbar::view(&status_msg, self.daemon_ok, self.density);
-
-        column![
-            header,
-            row![rail, center, inspector]
-                .width(Length::Fill)
-                .height(Length::Fill),
-            statusbar,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn view_header(&self, font: f32) -> Element<'_, Msg> {
-        row![
-            text("protoagent").size(font + 3.0).color(theme::BLUE),
-            button(text("palette · Ctrl P").size(11)).on_press(Msg::PaletteOpen),
-            iced::widget::horizontal_space(),
-            button(text("+ New terminal").size(12)).on_press(Msg::NewAdhoc {
-                path: self.current_path(),
-                agent: self.new_agent.clone(),
-            }),
-            button(text("Add project").size(12)).on_press(Msg::PickFolder),
-            text(if self.daemon_ok {
-                "● daemon"
-            } else {
-                "● daemon down"
-            })
-            .size(11)
-            .color(if self.daemon_ok {
-                theme::GREEN
-            } else {
-                theme::RED
-            }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn view_rail(&self) -> Element<'_, Msg> {
-        let mut col = column![
-            text("NODES").size(10).color(theme::FG_FAINT),
-            text("local").size(12).color(theme::FG_FAINT),
-            text("").size(6),
-            text("PROJECTS").size(10).color(theme::FG_FAINT),
-            button(
-                row![
-                    text("★ General").size(12).color(theme::YELLOW),
-                    text("default").size(10).color(theme::FG_FAINT),
-                ]
-                .spacing(6),
-            )
-            .on_press(Msg::OpenGeneral)
-            .width(Length::Fill),
-        ]
-        .spacing(4);
-        for e in &self.recents {
-            col = col.push(
-                button(text(e.name.clone()).size(12))
-                    .on_press(Msg::OpenProject(e.path.clone()))
-                    .width(Length::Fill),
-            );
+        let mut layers = vec![views::shell(self)];
+        if self.palette.open {
+            layers.push(palette::view(&self.palette, &self.palette_items()));
         }
-        col = col.push(text("").size(6));
-        col = col.push(text("SESSIONS").size(10).color(theme::FG_FAINT));
-        if let Some(p) = &self.project {
-            for a in &p.assignments {
-                let status = p
-                    .daemon_status
-                    .iter()
-                    .find(|i| i.name == a.id)
-                    .map(|i| i.status.clone())
-                    .unwrap_or_else(|| a.status.clone());
-                let (dot, color) = theme::status_dot(&status);
-                let badge = if a.adhoc {
-                    text("·ad-hoc").size(10).color(theme::FG_FAINT)
-                } else {
-                    text("").size(10)
-                };
-                col = col.push(
-                    button(
-                        row![text(dot).color(color), text(a.name.clone()).size(11), badge,]
-                            .spacing(4),
-                    )
-                    .on_press(Msg::Select(a.id.clone()))
-                    .width(Length::Fill),
-                );
-            }
+        if let Some(kind) = &self.modal {
+            layers.push(modal::view(kind, &self.fields, self.scale, self.density));
         }
-        scrollable(container(col.spacing(6)).padding([8, 8]))
-            .height(Length::Fill)
-            .into()
-    }
-
-    fn view_inspector(&self) -> Element<'_, Msg> {
-        let sel = self.selected.clone();
-        let (name, status, peak, artifacts) = self.selected_context(sel.as_deref());
-
-        let rows: Vec<inspector::Row> = artifacts
-            .iter()
-            .map(|a| inspector::Row {
-                assign: a.assign.clone(),
-                kind: a.kind.clone(),
-                text: a.text.clone(),
-                url: a.url.clone(),
-                count: a.count,
-            })
-            .collect();
-
-        let ctx = inspector::Ctx {
-            name,
-            tab: self.inspector_tab,
-            artifacts: rows,
-            peak_mb: peak,
-            out_kb: 0,
-            status,
-            events: &self.events,
-        };
-
-        let tabs = row![
-            button(text("Artifacts").size(11)).on_press(Msg::ToggleInspectorTab),
-            button(text("Resources").size(11)).on_press(Msg::ToggleInspectorTab),
-            button(text("Events").size(11)).on_press(Msg::ToggleInspectorTab),
-        ]
-        .spacing(4);
-
-        container(
-            column![
-                row![
-                    text("INSPECTOR").size(10).color(theme::FG_FAINT),
-                    iced::widget::horizontal_space(),
-                    button(text("Ctrl+I").size(10)).on_press(Msg::ToggleInspector),
-                ],
-                tabs,
-                inspector::view(&ctx),
-            ]
-            .spacing(8),
-        )
-        .width(Length::Fixed(280.0))
-        .height(Length::Fill)
-        .padding([8, 8])
-        .style(|_| container::Style {
-            background: Some(theme::BG_DEEP.into()),
-            ..Default::default()
-        })
-        .into()
-    }
-
-    fn selected_context(&self, sel_id: Option<&str>) -> (String, String, u64, Vec<UiArtifact>) {
-        let sources: Vec<&ProjectState> = [&self.project, &self.general]
-            .into_iter()
-            .flatten()
-            .collect();
-        for p in sources {
-            if let Some(a) = p.assignments.iter().find(|x| Some(x.id.as_str()) == sel_id) {
-                let status = p
-                    .daemon_status
-                    .iter()
-                    .find(|i| i.name == a.id)
-                    .map(|i| i.status.clone())
-                    .unwrap_or_else(|| a.status.clone());
-                let arts: Vec<UiArtifact> = p
-                    .artifacts
-                    .iter()
-                    .filter(|x| x.assign == a.name)
-                    .cloned()
-                    .collect();
-                return (
-                    a.name.clone(),
-                    status,
-                    p.peaks.get(&a.id).copied().unwrap_or(0),
-                    arts,
-                );
-            }
-        }
-        (String::new(), String::new(), 0, vec![])
-    }
-
-    fn view_statusbar(&self) -> Element<'_, Msg> {
-        row![
-            text(self.status_msg.clone()).size(11).color(theme::FG_DIM),
-            iced::widget::horizontal_space(),
-            text(format!("density: {:?}", self.density))
-                .size(11)
-                .color(theme::FG_FAINT),
-            text(" · Ctrl+P palette · Ctrl+T new terminal · Ctrl+B rail · Ctrl+I inspector")
-                .size(11)
-                .color(theme::FG_FAINT),
-        ]
-        .spacing(10)
-        .padding([6, 14])
-        .width(Length::Fill)
-        .into()
-    }
-
-    // ——— экраны ———
-
-    fn view_home(&self) -> Element<'_, Msg> {
-        let (run, fail, total) = self.summary;
-        let mut col = column![row![
-            text("Sessions").size(20),
-            text(format!("{run} running · {fail} failed · {total} total"))
-                .size(13)
-                .color(theme::FG_DIM),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),]
-        .spacing(12);
-
-        if let Some(g) = &self.general {
-            col = col.push(
-                button(
-                    column![
-                        row![
-                            text("★ General").size(15),
-                            text("default").size(10).color(theme::FG_FAINT),
-                        ]
-                        .spacing(8),
-                        text("default workspace — ask anything, no project folder required")
-                            .size(12)
-                            .color(theme::FG_DIM),
-                        button(text("+ New terminal").size(12)).on_press(Msg::NewAdhoc {
-                            path: g.path.clone(),
-                            agent: self.new_agent.clone(),
-                        }),
-                    ]
-                    .spacing(6)
-                    .align_x(Alignment::Start),
-                )
-                .padding(14)
-                .on_press(Msg::OpenGeneral)
-                .width(Length::Fill),
-            );
-        }
-
-        for e in &self.recents {
-            if e.path == protoagent_core::store::general_dir().to_string_lossy() {
-                continue;
-            }
-            col = col.push(
-                button(
-                    column![
-                        row![
-                            text(e.name.clone()).size(15),
-                            text(e.description.clone()).size(12).color(theme::FG_DIM),
-                        ]
-                        .spacing(8),
-                        text(e.path.clone()).size(11).color(theme::BLUE),
-                        button(text("+ New terminal").size(11)).on_press(Msg::NewAdhoc {
-                            path: e.path.clone(),
-                            agent: self.new_agent.clone(),
-                        }),
-                    ]
-                    .spacing(4)
-                    .align_x(Alignment::Start),
-                )
-                .padding(14)
-                .on_press(Msg::OpenProject(e.path.clone()))
-                .width(Length::Fill),
-            );
-        }
-
-        if self.recents.is_empty() {
-            col = col.push(
-                container(
-                    column![
-                        text("Pick an agent above and open a terminal").size(14),
-                        button(text("Open General").size(13))
-                            .padding(10)
-                            .on_press(Msg::OpenGeneral),
-                    ]
-                    .spacing(8)
-                    .align_x(Alignment::Center),
-                )
-                .center_x(Length::Fill)
-                .padding(30),
-            );
-        }
-        scrollable(col.spacing(14)).into()
-    }
-
-    fn view_project(&self, p: &ProjectState) -> Element<'_, Msg> {
-        let mut rows: Vec<Element<'_, Msg>> = Vec::new();
-        for a in &p.assignments {
-            let status = p
-                .daemon_status
-                .iter()
-                .find(|i| i.name == a.id)
-                .map(|i| i.status.clone())
-                .unwrap_or_else(|| a.status.clone());
-            let (dot, dotc) = theme::status_dot(&status);
-            let peak = p.peaks.get(&a.id).copied().unwrap_or(0) / 1024;
-
-            let chips: Vec<Element<'_, Msg>> = p
-                .artifacts
-                .iter()
-                .filter(|x| x.assign == a.name)
-                .take(3)
-                .map(|x| {
-                    let kind = match x.kind.as_str() {
-                        "pr" => "PR",
-                        "issue" => "issue",
-                        "todo" => "todo",
-                        _ => "link",
-                    };
-                    let xc = if x.count > 1 {
-                        format!(" ×{}", x.count)
-                    } else {
-                        String::new()
-                    };
-                    button(text(format!("[{kind}{xc}]")).size(10).color(theme::BLUE))
-                        .on_press(Msg::OpenUrl(x.url.clone()))
-                        .into()
-                })
-                .collect();
-            let chips_el: Element<'_, Msg> = if chips.is_empty() {
-                text("").size(10).into()
-            } else {
-                Row::with_children(chips).spacing(4).into()
-            };
-
-            let restart_btn: Element<'_, Msg> = if status == "failed" || status == "oom-killed" {
-                button(text("⟳ Restart (resume)").size(11).color(theme::YELLOW))
-                    .on_press(Msg::RestartAssignment {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                    })
-                    .into()
-            } else {
-                text("").size(11).into()
-            };
-
-            let pin_btn: Element<'_, Msg> = if a.adhoc {
-                button(text("Pin").size(11))
-                    .on_press(Msg::ModalPin {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                    })
-                    .into()
-            } else {
-                text("").size(11).into()
-            };
-
-            rows.push(
-                row![
-                    text(dot).color(dotc),
-                    text(a.name.clone()).size(13),
-                    text(a.agent.clone()).size(12).color(theme::FG_DIM),
-                    text(short_str(&a.agent_session_id, 14))
-                        .size(11)
-                        .color(theme::FG_FAINT),
-                    if peak > 0 {
-                        text(format!("peak {peak} MB"))
-                            .size(11)
-                            .color(theme::FG_DIM)
-                    } else {
-                        text("").size(11)
-                    },
-                    chips_el,
-                    button(text("Terminal").size(11)).on_press(Msg::OpenTerminal {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                    }),
-                    button(text("⧉")).on_press(Msg::OpenExternal {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                    }),
-                    restart_btn,
-                    pin_btn,
-                    button(text("✕").color(theme::RED)).on_press(Msg::ModalDelete {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                        name: a.name.clone(),
-                    }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
-
-        let table: Element<'_, Msg> = if p.assignments.is_empty() {
-            container(text("Pick an agent above and open a terminal"))
-                .center_x(Length::Fill)
-                .into()
-        } else {
-            Column::with_children(rows).spacing(4).into()
-        };
-
-        let runaway_row: Element<'_, Msg> = if p.daemon_status.iter().any(|i| i.status == "runaway")
-        {
-            row![
-                text("runaway detected — kill the session?").color(theme::ORANGE),
-                button(text("Kill")).on_press(Msg::Noop),
-                button(text("Continue")).on_press(Msg::Noop),
-            ]
-            .spacing(8)
-            .into()
-        } else {
-            column![].into()
-        };
-
-        container(
-            column![
-                row![
-                    button(text("← Home")).on_press(Msg::GoHome),
-                    text(p.info.name.clone()).size(20),
-                    text(p.info.description.clone())
-                        .size(13)
-                        .color(theme::FG_DIM),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-                text(p.path.clone()).size(11).color(theme::BLUE),
-                row![
-                    text("New session:").size(12).color(theme::FG_DIM),
-                    button(text(format!("agent: {}", self.new_agent))).on_press(Msg::ToggleAgent),
-                    button(text("Open terminal")).on_press(Msg::NewAdhoc {
-                        path: p.path.clone(),
-                        agent: self.new_agent.clone(),
-                    }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                table,
-                runaway_row,
-            ]
-            .spacing(12),
-        )
-        .padding([10, self.density.pad() as u16])
-        .into()
-    }
-
-    fn view_terminal(&self, t: &TermScreen, assignment: &str, font: f32) -> Element<'_, Msg> {
-        let shared = Arc::clone(&t.shared);
-        column![
-            row![
-                button(text("← back")).on_press(Msg::BackToProject),
-                text(assignment.to_string()).size(font),
-                text(t.status.clone()).size(11).color(theme::FG_DIM),
-                iced::widget::horizontal_space(),
-                button(text("⧉ External")).on_press(Msg::OpenExternal {
-                    path: t.project_path.clone(),
-                    id: t.assignment.clone(),
-                }),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            container(
-                iced::Element::new(iced::widget::canvas(TerminalWidget::new(shared))).map(|m| {
-                    match m {
-                        protoagent_ui_lib::termw::TermWidgetMsg::Scroll(n) => {
-                            Msg::TermScrollDelta(n)
-                        }
-                    }
-                }),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        ]
-        .spacing(10)
-        .into()
+        iced::widget::Stack::with_children(layers).into()
     }
 }
 
-fn make_state(
-    path: &str,
-    info: protoagent_core::store::ProjectInfo,
-    assignments: Vec<protoagent_core::store::Assignment>,
-    statuses: Vec<protoagent_protocol::SessionInfo>,
-    artifacts: Vec<UiArtifact>,
-    peaks: std::collections::HashMap<String, u64>,
-) -> ProjectState {
-    ProjectState {
-        path: path.into(),
-        info,
-        assignments,
-        daemon_status: statuses,
-        artifacts,
-        peaks,
-    }
-}
-
-fn short_str(s: &str, n: usize) -> String {
-    if s.chars().count() > n {
-        format!("{}…", s.chars().take(n).collect::<String>())
-    } else if s.is_empty() {
-        "-".into()
-    } else {
-        s.to_string()
-    }
+fn modal_focus() -> Task<Msg> {
+    iced::widget::text_input::focus(modal::INPUT_ID)
 }
 
 // ——— helpers ———
 
+/// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
+/// когда никто не работает (рестарт прервал бы агентов на полуслове).
+fn bring_up_daemon() -> Result<String, String> {
+    let mut conn = client::connect_or_spawn().map_err(|e| format!("{e:#}"))?;
+    if client::daemon_stale() {
+        let busy = conn
+            .list()
+            .map(|l| l.iter().any(|i| i.status == "running"))
+            .unwrap_or(true);
+        if !busy {
+            client::restart_daemon().map_err(|e| format!("{e:#}"))?;
+            return Ok("daemon updated to the new build".into());
+        }
+        return Ok(
+            "daemon runs an old build — restart it from the header (sessions resume)".into(),
+        );
+    }
+    Ok("daemon ready".into())
+}
+
 fn new_adhoc_session(path: &str, agent: &str) -> anyhow::Result<(String, String)> {
     let store = Store::open(path)?;
-    let short = protoagent_core::store::new_id()
-        .get(..4)
-        .unwrap()
-        .to_string();
-    let mut name = format!("quick-{short}");
+    let workdir = store.workdir.to_string_lossy().to_string();
+    profiles::resolve(&profiles::load_all(Some(&store.workdir)).0, agent)?;
+    let mut name = format!("quick-{}", &protoagent_core::store::new_id()[..4]);
     while store.name_taken(&name) {
         name = format!("quick-{}", protoagent_core::store::new_id());
     }
-    let a = protoagent_core::store::Assignment {
+    let now = protoagent_protocol::now_rfc3339();
+    let mut a = Assignment {
         id: protoagent_core::store::new_id(),
-        name: name.clone(),
+        name,
         agent: agent.to_string(),
-        agent_session_id: String::new(),
-        workdir: store.workdir.to_string_lossy().to_string(),
+        workdir: workdir.clone(),
         status: "created".into(),
-        created_at: protoagent_protocol::now_rfc3339(),
-        updated_at: String::new(),
-        last_opened_at: String::new(),
+        created_at: now.clone(),
+        last_opened_at: now,
         adhoc: true,
+        ..Default::default()
     };
     store.save(&a)?;
-    let mut conn = Connection::connect()?;
-    conn.create(&a.id, agent, &store.workdir.to_string_lossy())?;
-    Ok((a.id, store.workdir.to_string_lossy().to_string()))
+    // профиль с {session_id} в launch (claude) — id назначает демон; иначе его
+    // найдёт discovery демона и сам запишет в задание
+    let info = client::connect_or_spawn()?.ensure(&a.id, agent, &workdir, None)?;
+    if !info.agent_session_id.is_empty() {
+        a.agent_session_id = info.agent_session_id;
+        store.save(&a)?;
+    }
+    Ok((a.id, workdir))
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
-    match arboard::Clipboard::new() {
-        Ok(mut cb) => cb.set_text(text.to_string()).is_ok(),
-        Err(_) => false,
-    }
-}
-
-fn connect_or_spawn() -> anyhow::Result<Connection> {
-    if Connection::available() {
-        return Connection::connect();
-    }
-    let exe = std::env::current_exe()?;
-    let daemon_bin = exe
-        .parent()
-        .map(|p| p.join("protoagentd"))
-        .ok_or_else(|| anyhow::anyhow!("protoagentd not found"))?;
-    std::process::Command::new(daemon_bin)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("spawn daemon")?;
-    for _ in 0..40 {
-        if Connection::available() {
-            return Connection::connect();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    anyhow::bail!("daemon did not start")
-}
-
-fn open_project(path: &str) -> anyhow::Result<ProjectState> {
-    if !project_exists(path) {
-        let base = PathBuf::from(path)
-            .file_name()
-            .map(|x| x.to_string_lossy().to_string())
-            .unwrap_or_default();
-        project_init(path, &base, "")?;
-    }
-    let abs = protoagent_core::store::validate_workdir(path)?;
-    let abs_str = abs.to_string_lossy().to_string();
-    let info = protoagent_core::store::project_load(&abs_str)?;
-    protoagent_core::store::recent_add(&abs_str, &info)?;
-    let store = Store::open(&abs_str)?;
-    let assignments = store.list()?;
-    let mut conn = Connection::connect()?;
-    let statuses = conn.list()?;
-    let (artifacts, peaks) = collect_extras(&store, &assignments);
-    Ok(ProjectState {
-        path: abs_str,
-        info,
-        assignments,
-        daemon_status: statuses,
-        artifacts,
-        peaks,
-    })
-}
-
-fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
-    let info = protoagent_core::store::project_load(path)?;
+/// Задание для существующего разговора агента: имя — из его заголовка.
+/// Тот же session id уже привязан → открываем существующее задание.
+/// `fork` — разговор живой в другом приложении: новое задание продолжает его
+/// копией (`claude --resume … --fork-session`), оригинал не трогается.
+fn adopt_session(
+    path: &str,
+    agent: &str,
+    sid: &str,
+    title: &str,
+    fork: bool,
+) -> anyhow::Result<(String, String)> {
     let store = Store::open(path)?;
-    let assignments = store.list()?;
-    let mut conn = Connection::connect()?;
-    let statuses = conn.list()?;
-    let (artifacts, peaks) = collect_extras(&store, &assignments);
-    Ok(ProjectState {
-        path: path.into(),
-        info,
-        assignments,
-        daemon_status: statuses,
-        artifacts,
-        peaks,
-    })
-}
-
-fn collect_extras(
-    store: &Store,
-    assignments: &[protoagent_core::store::Assignment],
-) -> (Vec<UiArtifact>, std::collections::HashMap<String, u64>) {
-    let mut artifacts: Vec<UiArtifact> = Vec::new();
-    let mut peaks: std::collections::HashMap<String, u64> = Default::default();
-    let base = store.workdir.join(".protoagent").join("assignments");
-    for a in assignments {
-        for art in protoagent_core::extract::Extractor::load_artifacts(
-            base.join(format!("{}.extracted.json", a.id)),
-        ) {
-            artifacts.push(UiArtifact {
-                assign: a.name.clone(),
-                kind: art.kind,
-                text: art.text,
-                url: art.url,
-                count: art.count,
-            });
-        }
-        if let Ok(data) = std::fs::read_to_string(base.join(format!("{}.stats.json", a.id))) {
-            if let Ok(st) = serde_json::from_slice::<protoagent_core::stats::Stats>(data.as_bytes())
-            {
-                let peak = st.runs.iter().map(|r| r.peak_mem_kb).max().unwrap_or(0);
-                peaks.insert(a.id.clone(), peak);
-            }
+    let workdir = store.workdir.to_string_lossy().to_string();
+    if !fork {
+        if let Some(a) = store
+            .list()?
+            .into_iter()
+            .find(|a| a.agent_session_id == sid)
+        {
+            return Ok((a.id, workdir));
         }
     }
-    artifacts.truncate(30);
-    (artifacts, peaks)
+    let title = if fork {
+        format!("{} · fork", title.trim())
+    } else {
+        title.to_string()
+    };
+    let title = title.as_str();
+    let base: String = title
+        .trim()
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let base = if base.is_empty() {
+        format!("{agent}-{}", &sid.chars().take(8).collect::<String>())
+    } else {
+        base
+    };
+    let mut name = base.clone();
+    let mut n = 2;
+    while store.name_taken(&name) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    let now = protoagent_protocol::now_rfc3339();
+    let a = Assignment {
+        id: protoagent_core::store::new_id(),
+        name,
+        agent: agent.to_string(),
+        // у форка свой id — его найдёт discovery демона и запишет сюда
+        agent_session_id: if fork { String::new() } else { sid.to_string() },
+        // роль назначает пользователь (Pin), открытый разговор — без роли
+        adhoc: true,
+        workdir: workdir.clone(),
+        status: "created".into(),
+        created_at: now.clone(),
+        last_opened_at: now,
+        ..Default::default()
+    };
+    store.save(&a)?;
+    if fork {
+        client::connect_or_spawn()?.fork(&a.id, agent, &workdir, sid)?;
+    }
+    Ok((a.id, workdir))
 }
 
-fn init_project(path: &str) -> anyhow::Result<(String, protoagent_core::store::ProjectInfo)> {
-    let info = protoagent_core::store::project_init(path, "", "")?;
-    Ok((path.into(), info))
+/// ensure сессии; id, назначенный демоном, записывается в задание.
+fn ensure_and_record(store: &Store, key: &str) -> anyhow::Result<()> {
+    let mut a = store.get(key)?;
+    let info = client::connect_or_spawn()?.ensure(
+        &a.id,
+        &a.agent,
+        &a.workdir,
+        Some(a.agent_session_id.clone()),
+    )?;
+    if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
+        a.agent_session_id = info.agent_session_id;
+    }
+    a.last_opened_at = protoagent_protocol::now_rfc3339();
+    a.status = "running".into();
+    store.save(&a)?;
+    Ok(())
 }
 
 async fn pick_folder() -> Result<String, String> {
@@ -1633,52 +1802,132 @@ async fn pick_folder() -> Result<String, String> {
             }
         }
         Ok(_) => Err("cancelled".into()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("folder dialog (zenity): {e}")),
     }
 }
 
-fn key_to_input(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Vec<u8>> {
+/// Клавиша → байты для PTY (xterm-последовательности).
+fn key_to_input(key: &keyboard::Key, m: keyboard::Modifiers) -> Option<Vec<u8>> {
     use keyboard::key::Named;
-    match key {
-        keyboard::Key::Character(ref c) => {
+    let mut out = match key {
+        keyboard::Key::Character(c) => {
             let s = c.to_string();
-            if modifiers.contains(keyboard::Modifiers::CTRL) {
-                let ch = s.chars().next().unwrap_or(' ');
-                let b = (ch.to_ascii_uppercase() as u8) & 0x1f;
-                Some(vec![b])
+            if m.control() {
+                let ch = s.chars().next()?;
+                match ch {
+                    'a'..='z' | 'A'..='Z' => vec![(ch.to_ascii_uppercase() as u8) & 0x1f],
+                    '[' => vec![0x1b],
+                    '\\' => vec![0x1c],
+                    ']' => vec![0x1d],
+                    ' ' | '@' => vec![0x00],
+                    _ => s.into_bytes(),
+                }
             } else {
-                Some(s.into_bytes())
+                s.into_bytes()
             }
         }
         keyboard::Key::Named(n) => match n {
-            Named::Enter => Some(b"\r".to_vec()),
-            Named::Backspace => Some(b"\x7f".to_vec()),
-            Named::Tab => Some(b"\t".to_vec()),
-            Named::Escape => Some(b"\x1b".to_vec()),
-            Named::ArrowUp => Some(b"\x1b[A".to_vec()),
-            Named::ArrowDown => Some(b"\x1b[B".to_vec()),
-            Named::ArrowRight => Some(b"\x1b[C".to_vec()),
-            Named::ArrowLeft => Some(b"\x1b[D".to_vec()),
-            _ => None,
+            Named::Enter => b"\r".to_vec(),
+            Named::Backspace => b"\x7f".to_vec(),
+            Named::Tab if m.shift() => b"\x1b[Z".to_vec(),
+            Named::Tab => b"\t".to_vec(),
+            Named::Escape => b"\x1b".to_vec(),
+            Named::Space => b" ".to_vec(),
+            Named::ArrowUp => b"\x1b[A".to_vec(),
+            Named::ArrowDown => b"\x1b[B".to_vec(),
+            Named::ArrowRight => b"\x1b[C".to_vec(),
+            Named::ArrowLeft => b"\x1b[D".to_vec(),
+            Named::Home => b"\x1b[H".to_vec(),
+            Named::End => b"\x1b[F".to_vec(),
+            Named::PageUp => b"\x1b[5~".to_vec(),
+            Named::PageDown => b"\x1b[6~".to_vec(),
+            Named::Insert => b"\x1b[2~".to_vec(),
+            Named::Delete => b"\x1b[3~".to_vec(),
+            Named::F1 => b"\x1bOP".to_vec(),
+            Named::F2 => b"\x1bOQ".to_vec(),
+            Named::F3 => b"\x1bOR".to_vec(),
+            Named::F4 => b"\x1bOS".to_vec(),
+            _ => return None,
         },
-        _ => None,
+        _ => return None,
+    };
+    // Alt — ESC-префикс (meta)
+    if m.alt() {
+        out.insert(0, 0x1b);
+    }
+    Some(out)
+}
+
+/// Вставка в PTY: bracketed paste, если TUI его включил (многострочное не исполнится построчно).
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.replace('\n', "\r").into_bytes();
+    }
+    let mut b = b"\x1b[200~".to_vec();
+    b.extend_from_slice(text.as_bytes());
+    b.extend_from_slice(b"\x1b[201~");
+    b
+}
+
+/// Режим APP_CURSOR (DECCKM): стрелки/Home/End — `ESC O x` вместо `ESC [ x`.
+fn app_cursor_keys(bytes: Vec<u8>, app: bool) -> Vec<u8> {
+    match bytes.as_slice() {
+        [0x1b, b'[', k @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F')] if app => vec![0x1b, b'O', *k],
+        _ => bytes,
     }
 }
 
-impl From<protoagent_ui_lib::termw::TermWidgetMsg> for Msg {
-    fn from(m: protoagent_ui_lib::termw::TermWidgetMsg) -> Self {
-        match m {
-            protoagent_ui_lib::termw::TermWidgetMsg::Scroll(n) => Msg::TermScrollDelta(n),
-        }
+/// RGBA-снимок окна → PPM (P6) без зависимостей; конвертируется в PNG снаружи.
+fn save_ppm(path: &str, s: &iced::window::Screenshot) {
+    let (w, h) = (s.size.width as usize, s.size.height as usize);
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for px in s.bytes.chunks_exact(4) {
+        out.extend_from_slice(&px[..3]);
     }
+    let _ = std::fs::write(path, out);
+}
+
+fn main() -> iced::Result {
+    std::panic::set_hook(Box::new(|info| {
+        let home = protoagent_core::paths::home();
+        let _ = std::fs::create_dir_all(&home);
+        let _ = std::fs::write(home.join("ui-panic.log"), format!("PANIC: {info}\n"));
+        eprintln!("PANIC: {info}");
+    }));
+    protoagent_core::paths::ensure_home().ok();
+    iced::application("protoagent", App::update, App::view)
+        .theme(|_| iced::Theme::Dark)
+        .font(theme::FONT_REGULAR)
+        .font(theme::FONT_BOLD)
+        .font(theme::FONT_ITALIC)
+        .default_font(theme::MONO)
+        // весь UI крупнее (читаемость как в Warp); терминал 13px × 1.15 ≈ 15px
+        .scale_factor(|app: &App| app.scale)
+        .window_size((1440.0, 900.0))
+        .subscription(App::subscription)
+        .run_with(App::boot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_app() -> App {
-        App::default()
+    fn state(path: &str, assignments: Vec<Assignment>) -> ProjectState {
+        ProjectState {
+            path: path.into(),
+            assignments,
+            ..Default::default()
+        }
+    }
+
+    fn adhoc(id: &str) -> Assignment {
+        Assignment {
+            id: id.into(),
+            name: format!("quick-{id}"),
+            agent: "claude".into(),
+            adhoc: true,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1689,77 +1938,160 @@ mod tests {
     }
 
     #[test]
-    fn reducer_palette_open_close() {
-        let mut app = test_app();
-        app.palette.open();
+    fn palette_open_query_nav_close() {
+        let mut app = App::default();
+        let _ = app.update(Msg::PaletteOpen);
         assert!(app.palette.open);
+        let _ = app.update(Msg::PaletteQuery("view".into()));
+        let _ = app.update(Msg::PaletteMove(1));
+        assert_eq!(app.palette.sel, 1);
+        let _ = app.update(Msg::PaletteMove(100));
+        let n = palette::filtered(&app.palette_items(), "view").len();
+        assert_eq!(app.palette.sel, n - 1, "не выходит за список");
         let _ = app.update(Msg::PaletteClose);
         assert!(!app.palette.open);
     }
 
     #[test]
-    fn reducer_palette_query_and_nav() {
-        let mut app = test_app();
-        app.palette.open();
-        let _ = app.update(Msg::PaletteQuery("gen".into()));
-        assert_eq!(app.palette.query, "gen");
-        let _ = app.update(Msg::PaletteMove(1));
-        let _ = app.update(Msg::PaletteMove(-1));
-    }
-
-    #[test]
-    fn reducer_density_toggle() {
-        let mut app = test_app();
-        let before = app.density;
-        let _ = app.update(Msg::ToggleDensity);
-        assert_ne!(app.density, before);
-        let _ = app.update(Msg::ToggleDensity);
-        assert_eq!(app.density, before);
-    }
-
-    #[test]
-    fn reducer_rail_inspector_toggle() {
-        let mut app = test_app();
-        let rail = app.rail_open;
-        let insp = app.inspector_open;
+    fn toggles_and_tabs() {
+        let mut app = App::default();
         let _ = app.update(Msg::ToggleRail);
         let _ = app.update(Msg::ToggleInspector);
-        assert_ne!(app.rail_open, rail);
-        assert_ne!(app.inspector_open, insp);
+        let _ = app.update(Msg::ToggleDensity);
+        let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
+        assert!(!app.rail_open && !app.inspector_open);
+        assert_eq!(app.density, theme::Density::Compact);
+        assert_eq!(app.inspector_tab, InspectorTab::Events);
     }
 
     #[test]
-    fn reducer_select_persists() {
-        let mut app = test_app();
-        app.selected = Some("abc".into());
-        // ProjectOpened без этой сессии сбрасывает selected
-        let state = ProjectState {
-            path: "/tmp/x".into(),
-            info: Default::default(),
-            assignments: vec![],
-            daemon_status: vec![],
-            artifacts: vec![],
-            peaks: Default::default(),
-        };
-        let _ = app.update(Msg::ProjectOpened(state));
-        // assignment "abc" не найден в новом состоянии → selected сброшен
-        assert_eq!(app.selected, None, "selected должен сброситься");
-    }
-}
-
-fn main() -> iced::Result {
-    std::panic::set_hook(Box::new(|info| {
-        let home = protoagent_core::paths::home();
-        let _ = std::fs::create_dir_all(&home);
-        let _ = std::fs::write(
-            home.join("ui-panic.log"),
-            format!("PANIC: {info}\nloc: {:?}\n", info.location()),
+    fn navigation_home_project_terminal() {
+        let mut app = App::default();
+        app.restore = None;
+        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
+        assert_eq!(app.screen, Screen::Project("/p".into()));
+        // фоновое обновление не уводит с экрана
+        let _ = app.update(Msg::GoHome);
+        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), false));
+        assert_eq!(app.screen, Screen::Home);
+        let _ = app.update(Msg::OpenTerminal {
+            path: "/p".into(),
+            id: "a1".into(),
+        });
+        assert_eq!(app.screen, Screen::Terminal);
+        assert_eq!(app.current_project_path().as_deref(), Some("/p"));
+        assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
+        assert_eq!(
+            app.ui_state().tabs.len(),
+            1,
+            "вкладка сохраняется в ui.json"
         );
-        eprintln!("PANIC: {info}");
-    }));
-    protoagent_core::paths::ensure_home().ok();
-    iced::application("protoagent", App::update, App::view)
-        .theme(|_| iced::Theme::Dark)
-        .subscription(App::subscription)
-        .run_with(|| (App::default(), Task::none()))
+        let _ = app.update(Msg::GoHome);
+        assert!(!app.ws.is_empty(), "терминалы живут во вкладках");
+        let _ = app.update(Msg::ClosePane(None));
+        assert!(app.ws.is_empty());
+    }
+
+    #[test]
+    fn modals_open_and_close() {
+        let mut app = App::default();
+        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
+        let _ = app.update(Msg::ModalPin {
+            path: "/p".into(),
+            id: "a1".into(),
+        });
+        assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
+        assert_eq!(app.fields.name, "a1", "имя предзаполнено без quick-");
+        // пустое имя — модалка остаётся
+        let _ = app.update(Msg::PinAssignment {
+            path: "/p".into(),
+            id: "a1".into(),
+            name: "  ".into(),
+        });
+        assert!(app.modal.is_some());
+        let _ = app.update(Msg::ModalDelete {
+            path: "/p".into(),
+            id: "a1".into(),
+            name: "x".into(),
+        });
+        assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
+        let _ = app.update(Msg::CloseModal);
+        assert!(app.modal.is_none());
+        // папка без .protoagent → модалка инициализации, имя из папки
+        let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = app.update(Msg::OpenProject(dir.to_string_lossy().to_string()));
+        assert!(matches!(app.modal, Some(modal::Kind::Init { .. })));
+        assert!(app.fields.name.starts_with("pa-ui-init-"));
+    }
+
+    #[test]
+    fn budget_apply_writes_project_layer() {
+        let mut app = App::default();
+        let dir = std::env::temp_dir().join(format!("pa-ui-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = app.update(Msg::BudgetApply {
+            path: dir.to_string_lossy().to_string(),
+            agent: "claude".into(),
+            high: "1024M".into(),
+            max: "1280M".into(),
+        });
+        let f =
+            std::fs::read_to_string(dir.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
+        assert!(f.contains("1280M"), "{f}");
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn adopt_session_names_and_dedupes() {
+        let dir = std::env::temp_dir().join(format!("pa-ui-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.to_string_lossy().to_string();
+        let (id1, _) = adopt_session(&p, "opencode", "ses_1", "Проверка работы", false).unwrap();
+        let (id2, _) = adopt_session(&p, "opencode", "ses_1", "Проверка работы", false).unwrap();
+        assert_eq!(id1, id2, "тот же разговор — то же задание");
+        let (id3, _) = adopt_session(&p, "opencode", "ses_2", "Проверка работы", false).unwrap();
+        let store = Store::open(&p).unwrap();
+        let a1 = store.get(&id1).unwrap();
+        assert_eq!(
+            (a1.name.as_str(), a1.agent_session_id.as_str(), a1.adhoc),
+            ("Проверка работы", "ses_1", true),
+            "открытый разговор — без роли"
+        );
+        assert_eq!(store.get(&id3).unwrap().name, "Проверка работы (2)");
+    }
+
+    #[test]
+    fn app_cursor_and_paste() {
+        assert_eq!(app_cursor_keys(b"\x1b[A".to_vec(), true), b"\x1bOA");
+        assert_eq!(app_cursor_keys(b"\x1b[A".to_vec(), false), b"\x1b[A");
+        assert_eq!(app_cursor_keys(b"\x1b[3~".to_vec(), true), b"\x1b[3~");
+        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_bytes("a\nb", false), b"a\rb");
+    }
+
+    #[test]
+    fn keys_to_pty_bytes() {
+        use keyboard::key::Named;
+        use keyboard::{Key, Modifiers};
+        let ch = |s: &str| Key::Character(s.into());
+        assert_eq!(key_to_input(&ch("c"), Modifiers::CTRL), Some(vec![0x03]));
+        assert_eq!(
+            key_to_input(&ch("x"), Modifiers::ALT),
+            Some(b"\x1bx".to_vec())
+        );
+        assert_eq!(
+            key_to_input(&Key::Named(Named::Tab), Modifiers::SHIFT),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            key_to_input(&Key::Named(Named::Delete), Modifiers::empty()),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            views::chip_label("pr", "https://github.com/o/r/pull/123", 16),
+            "PR #123"
+        );
+    }
 }

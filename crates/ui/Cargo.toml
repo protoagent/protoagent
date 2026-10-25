@@ -15,8 +15,11 @@ path = "src/lib.rs"
 protoagent-protocol = { path = "../protocol" }
 protoagent-core = { path = "../core" }
 anyhow = { workspace = true }
-iced = { version = "0.13", features = ["tokio", "canvas"] }
+iced = { version = "0.13", features = ["tokio", "canvas", "lazy"] }
 alacritty_terminal = "0.25"
 serde_json = { workspace = true }
+serde = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
 arboard = "3"
 tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }

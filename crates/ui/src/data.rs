@@ -1,0 +1,488 @@
+//! Данные экранов (чтение папок проектов + список демона) и состояние окна
+//! между запусками. Всё здесь блокирующее — вызывается из `Task::perform`.
+
+use protoagent_core::store::{project_exists, Assignment, ProjectInfo, Store};
+use protoagent_protocol::SessionInfo;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct UiArtifact {
+    pub assign: String,
+    pub kind: String,
+    pub text: String,
+    pub url: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileInfo {
+    pub name: String,
+    /// memory_max профиля (с проектными наложениями), None = без лимита
+    pub mem_max: Option<String>,
+    /// профиль узнаёт session id (детект или назначение при запуске)
+    pub detects: bool,
+    /// умеет продолжить чужой разговор копией (шаблон `fork`)
+    pub forks: bool,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct ProjectState {
+    pub path: String,
+    pub info: ProjectInfo,
+    pub assignments: Vec<Assignment>,
+    pub daemon_status: Vec<SessionInfo>,
+    pub artifacts: Vec<UiArtifact>,
+    /// пик памяти по заданию (КБ): максимум из stats.json и живого значения демона
+    pub peaks: HashMap<String, u64>,
+    pub profiles: Vec<ProfileInfo>,
+    /// разговоры из хранилищ агентов для этой папки, ещё не привязанные к
+    /// заданию: (профиль, сессия) — их можно открыть (resume)
+    pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
+}
+
+impl ProjectState {
+    pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
+        self.daemon_status.iter().find(|i| i.name == id)
+    }
+    pub fn mem_max(&self, agent: &str) -> Option<&str> {
+        self.profiles
+            .iter()
+            .find(|p| p.name == agent)
+            .and_then(|p| p.mem_max.as_deref())
+    }
+}
+
+/// Карточка проекта на Home / пункт рельса.
+#[derive(Debug, Clone, Default)]
+pub struct HomeCard {
+    pub path: String,
+    pub name: String,
+    pub desc: String,
+    pub general: bool,
+    pub opened: String,
+    pub running: usize,
+    pub failed: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HomeData {
+    pub cards: Vec<HomeCard>,
+    pub daemon_ok: bool,
+    pub health: Option<protoagent_protocol::Health>,
+}
+
+impl HomeData {
+    pub fn running(&self) -> usize {
+        self.cards.iter().map(|c| c.running).sum()
+    }
+    pub fn failed(&self) -> usize {
+        self.cards.iter().map(|c| c.failed).sum()
+    }
+    pub fn total(&self) -> usize {
+        self.cards.iter().map(|c| c.total).sum()
+    }
+}
+
+/// Канонический путь General (ключ проекта в UI такой же, как у validate_workdir).
+pub fn general_path() -> String {
+    let d = protoagent_core::store::general_dir();
+    std::fs::canonicalize(&d)
+        .unwrap_or(d)
+        .to_string_lossy()
+        .to_string()
+}
+
+/// General + недавние проекты со счётчиками статусов (папки — источник правды).
+pub fn load_home() -> HomeData {
+    let (daemon, health) = match protoagent_protocol::client::Connection::connect() {
+        Ok(mut c) => (
+            c.list().ok(),
+            c.call(&protoagent_protocol::Request::Health).ok(),
+        ),
+        Err(_) => (None, None),
+    };
+    let daemon_ok = daemon.is_some();
+    let daemon = daemon.unwrap_or_default();
+    let health = health
+        .and_then(|r| r.data)
+        .and_then(|d| serde_json::from_value(d).ok());
+
+    let mut cards = Vec::new();
+    if let Ok(g) = protoagent_core::store::general_store() {
+        cards.push(card(
+            &general_path(),
+            "General",
+            "default workspace — ask anything, no project folder required",
+            true,
+            "",
+            &g,
+            &daemon,
+        ));
+    }
+    for e in protoagent_core::store::recent_load().projects {
+        // папку удалили/переименовали — не воскрешаем (Store::open создал бы её)
+        if e.path == general_path() || !project_exists(&e.path) {
+            continue;
+        }
+        if let Ok(store) = Store::open(&e.path) {
+            cards.push(card(
+                &e.path,
+                &e.name,
+                &e.description,
+                false,
+                &e.last_opened,
+                &store,
+                &daemon,
+            ));
+        }
+    }
+    HomeData {
+        cards,
+        daemon_ok,
+        health,
+    }
+}
+
+fn card(
+    path: &str,
+    name: &str,
+    desc: &str,
+    general: bool,
+    opened: &str,
+    store: &Store,
+    daemon: &[SessionInfo],
+) -> HomeCard {
+    let list = store.list().unwrap_or_default();
+    let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
+    HomeCard {
+        path: path.into(),
+        name: name.into(),
+        desc: desc.into(),
+        general,
+        opened: if general { "".into() } else { rel_time(opened) },
+        running: statuses.iter().filter(|s| *s == "running").count(),
+        failed: statuses
+            .iter()
+            .filter(|s| protoagent_ui_lib::theme::is_failed(s))
+            .count(),
+        total: list.len(),
+    }
+}
+
+/// Открытие проекта: валидирует, обновляет recents, читает задания и статусы.
+pub fn open_project(path: &str) -> anyhow::Result<ProjectState> {
+    let general = path == general_path();
+    if general {
+        protoagent_core::store::general_store()?;
+    }
+    let abs = protoagent_core::store::validate_workdir(path)?;
+    let abs_str = abs.to_string_lossy().to_string();
+    let info = protoagent_core::store::project_load(&abs_str)?;
+    if !general {
+        protoagent_core::store::recent_add(&abs_str, &info)?;
+    }
+    refresh_state(&abs_str)
+}
+
+pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
+    let info = protoagent_core::store::project_load(path)?;
+    let store = Store::open(path)?;
+    let assignments = store.list()?;
+    let daemon_status = protoagent_protocol::client::Connection::connect()
+        .and_then(|mut c| c.list())
+        .unwrap_or_default();
+    let (artifacts, mut peaks) = collect_extras(&store, &assignments);
+    for i in &daemon_status {
+        let p = peaks.entry(i.name.clone()).or_default();
+        *p = (*p).max(i.peak_kb);
+    }
+    let full = protoagent_core::profiles::load_all(Some(&store.workdir)).0;
+    let history = agent_history(&full, path, &assignments);
+    let profiles = full
+        .into_iter()
+        .map(|p| ProfileInfo {
+            detects: p.detect.kind != "none" || p.launch.contains("{session_id}"),
+            forks: !p.fork.is_empty(),
+            mem_max: p
+                .budgets
+                .memory_max
+                .filter(|m| protoagent_core::budgets::parse_size(m).is_some()),
+            name: p.name,
+        })
+        .collect();
+    Ok(ProjectState {
+        path: path.into(),
+        info,
+        assignments,
+        daemon_status,
+        artifacts,
+        peaks,
+        profiles,
+        history,
+    })
+}
+
+/// Разговоры агентов в этой папке, которых нет среди заданий (свежие первыми).
+fn agent_history(
+    profiles: &[protoagent_core::profiles::Profile],
+    workdir: &str,
+    assignments: &[Assignment],
+) -> Vec<(String, protoagent_core::detect::AgentSession)> {
+    let linked: std::collections::HashSet<&str> = assignments
+        .iter()
+        .map(|a| a.agent_session_id.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<_> = profiles
+        .iter()
+        .filter(|p| p.detect.kind != "none")
+        .flat_map(|p| {
+            protoagent_core::detect::list_sessions(p, workdir)
+                .into_iter()
+                .map(|s| (p.name.clone(), s))
+        })
+        // профили-варианты одного агента смотрят в одно хранилище — без дублей
+        .filter(|(_, s)| !linked.contains(s.id.as_str()) && seen.insert(s.id.clone()))
+        .collect();
+    out.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
+    out.truncate(30);
+    out
+}
+
+fn collect_extras(
+    store: &Store,
+    assignments: &[Assignment],
+) -> (Vec<UiArtifact>, HashMap<String, u64>) {
+    let mut artifacts = Vec::new();
+    let mut peaks = HashMap::new();
+    let base = store.workdir.join(".protoagent").join("assignments");
+    for a in assignments {
+        let mut arts = protoagent_core::extract::Extractor::load_artifacts(
+            base.join(format!("{}.extracted.json", a.id)),
+        );
+        // свежие первыми; на задание — не больше 30
+        arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
+        for art in arts.into_iter().take(30) {
+            artifacts.push(UiArtifact {
+                assign: a.id.clone(),
+                kind: art.kind,
+                text: art.text,
+                url: art.url,
+                count: art.count,
+            });
+        }
+        if let Ok(data) = std::fs::read(base.join(format!("{}.stats.json", a.id))) {
+            if let Ok(st) = serde_json::from_slice::<protoagent_core::stats::Stats>(&data) {
+                let peak = st.runs.iter().map(|r| r.peak_mem_kb).max().unwrap_or(0);
+                peaks.insert(a.id.clone(), peak);
+            }
+        }
+    }
+    (artifacts, peaks)
+}
+
+// ——— время ———
+
+/// RFC3339 (`2026-10-23T17:06:41+02:00`) → unix-секунды.
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // смещение: Z | ±HH:MM (дробные секунды пропускаем)
+    let rest = &s[19..];
+    let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let off = match rest.as_bytes().first() {
+        Some(b'+') | Some(b'-') if rest.len() >= 6 => {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            sign * (rest[1..3].parse::<i64>().ok()? * 3600 + rest[4..6].parse::<i64>().ok()? * 60)
+        }
+        _ => 0,
+    };
+    // days_from_civil (Howard Hinnant)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + se - off)
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// «now» / «5 min ago» / «2 h ago» / «yesterday» / «3 days ago».
+pub fn rel_time(rfc: &str) -> String {
+    match parse_rfc3339(rfc) {
+        Some(t) => rel_secs(t),
+        None => "—".into(),
+    }
+}
+
+pub fn rel_secs(t: i64) -> String {
+    let d = (now_secs() - t).max(0);
+    match d {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+// ——— состояние окна между запусками ———
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedScreen {
+    #[default]
+    Home,
+    Project {
+        path: String,
+    },
+    /// экран терминалов; `path`/`id` — формат до вкладок (одна сессия)
+    Terminal {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        id: String,
+    },
+}
+
+/// Раскладка панелей вкладки (дерево сплитов pane_grid).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedNode {
+    Pane {
+        path: String,
+        id: String,
+    },
+    Split {
+        vertical: bool,
+        ratio: f32,
+        a: Box<SavedNode>,
+        b: Box<SavedNode>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub layout: SavedNode,
+    /// сессия активной панели
+    #[serde(default)]
+    pub focus: String,
+}
+
+/// `~/.protoagent/ui.json`: где был пользователь и вид окна.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiState {
+    #[serde(default)]
+    pub screen: SavedScreen,
+    #[serde(default = "yes")]
+    pub rail_open: bool,
+    #[serde(default = "yes")]
+    pub inspector_open: bool,
+    #[serde(default)]
+    pub density: protoagent_ui_lib::theme::Density,
+    #[serde(default = "default_agent")]
+    pub new_agent: String,
+    /// открытые терминалы: вкладки с панелями
+    #[serde(default)]
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub active_tab: usize,
+    /// масштаб интерфейса (окно настроек)
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+}
+
+fn default_scale() -> f64 {
+    protoagent_ui_lib::theme::UI_SCALE
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            screen: SavedScreen::Home,
+            rail_open: true,
+            inspector_open: true,
+            density: Default::default(),
+            new_agent: default_agent(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            scale: default_scale(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_agent() -> String {
+    "claude".into()
+}
+
+fn ui_state_path() -> std::path::PathBuf {
+    protoagent_core::paths::home().join("ui.json")
+}
+
+pub fn load_ui_state() -> UiState {
+    std::fs::read(ui_state_path())
+        .ok()
+        .and_then(|d| serde_json::from_slice(&d).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ui_state(s: &UiState) {
+    if let Ok(data) = serde_json::to_vec_pretty(s) {
+        let _ = protoagent_core::paths::atomic_write(&ui_state_path(), &data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_offsets() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(parse_rfc3339("1970-01-01T02:00:00+02:00"), Some(0));
+        assert_eq!(
+            parse_rfc3339("2026-10-23T17:06:41Z"),
+            parse_rfc3339("2026-10-23T19:06:41+02:00")
+        );
+        assert_eq!(
+            parse_rfc3339("2000-03-01T00:00:00+00:00"),
+            Some(951_868_800)
+        );
+        assert_eq!(parse_rfc3339("bad"), None);
+    }
+
+    #[test]
+    fn ui_state_roundtrip_and_defaults() {
+        let s = UiState {
+            screen: SavedScreen::Terminal {
+                path: "/p".into(),
+                id: "a1".into(),
+            },
+            ..Default::default()
+        };
+        let back: UiState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        // старый/пустой файл → дефолты, а не ошибка
+        let empty: UiState = serde_json::from_str("{}").unwrap();
+        assert!(empty.rail_open && empty.screen == SavedScreen::Home);
+    }
+}

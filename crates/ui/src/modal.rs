@@ -1,16 +1,22 @@
-//! Модалки (SPEC 4.6): Pin / Delete / Budget / Init. Единый overlay.
+//! Модалки (SPEC 4.6, прототип `.modal`): Pin / Delete / Budget / Init.
+//! Esc или клик мимо — закрыть.
 
-use crate::theme;
-use iced::widget::{button, column, container, row, text, text_input};
+use crate::w::{self, Kind as B};
+use iced::widget::{column, container, mouse_area, opaque, row, text_input};
 use iced::{Alignment, Element, Length};
+use protoagent_ui_lib::theme;
 
 use crate::Msg;
+
+pub const INPUT_ID: &str = "modal-input";
 
 #[derive(Debug, Clone)]
 pub enum Kind {
     Pin {
         path: String,
         id: String,
+        /// куда сохранится роль (показывается пользователю)
+        dest: String,
     },
     Delete {
         path: String,
@@ -18,142 +24,300 @@ pub enum Kind {
         name: String,
     },
     Budget {
+        path: String,
         id: String,
         agent: String,
         peak_mb: u64,
+        limit: Option<String>,
         high: String,
         max: String,
     },
     Init {
         path: String,
     },
+    /// настройки + все горячие клавиши (в интерфейсе подсказок нет)
+    Settings,
 }
 
-pub fn view<'a>(kind: &Kind, text_value: &str) -> Element<'a, Msg> {
-    let frame = |inner: Element<'a, Msg>| -> Element<'a, Msg> {
-        container(inner)
-            .padding(18)
-            .max_width(460)
-            .style(|_| container::Style {
-                background: Some(theme::BG_RAISE.into()),
-                border: iced::Border {
-                    radius: 10.0.into(),
-                    color: theme::BORDER,
-                    width: 1.0,
+/// Горячие клавиши: (сочетание, действие).
+pub const HOTKEYS: &[(&str, &str)] = &[
+    ("Ctrl P", "command palette"),
+    ("Ctrl ,", "settings & shortcuts"),
+    ("Ctrl T", "new terminal (current project)"),
+    ("Ctrl B", "show / hide sessions rail"),
+    ("Ctrl I", "show / hide inspector"),
+    ("Ctrl Shift D", "split pane right"),
+    ("Ctrl Shift E", "split pane down"),
+    ("Ctrl Shift W", "close pane (agent keeps running)"),
+    ("Ctrl Tab · Ctrl PgUp/PgDn", "next / previous tab"),
+    ("Alt ← → ↑ ↓", "focus neighbour pane"),
+    ("Ctrl Shift C", "copy terminal selection"),
+    ("Ctrl Shift V", "paste into terminal"),
+    ("Ctrl click", "open link in terminal"),
+    ("Shift drag", "select text while the TUI uses the mouse"),
+    ("Esc", "close palette / dialog"),
+];
+
+/// Поля ввода модалки: имя (Pin/Init) и описание (Init).
+#[derive(Debug, Clone, Default)]
+pub struct Fields {
+    pub name: String,
+    pub desc: String,
+}
+
+fn input<'a>(
+    placeholder: &str,
+    value: &str,
+    on: fn(String) -> Msg,
+) -> text_input::TextInput<'a, Msg> {
+    text_input(placeholder, value)
+        .on_input(on)
+        .size(13)
+        .padding([7, 10])
+        .style(|_, status| text_input::Style {
+            background: theme::BG.into(),
+            border: iced::Border {
+                color: if matches!(status, text_input::Status::Focused) {
+                    theme::BLUE
+                } else {
+                    theme::BORDER
                 },
-                ..Default::default()
-            })
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            icon: theme::FG_DIM,
+            placeholder: theme::FG_FAINT,
+            value: theme::FG,
+            selection: theme::EDGE_BLUE,
+        })
+}
+
+fn label<'a>(s: &str) -> Element<'a, Msg> {
+    w::t(s, 11.0, theme::FG_DIM).into()
+}
+
+/// Абзац из цветных кусков с переносом по словам.
+fn para<'a>(parts: Vec<(String, iced::Color)>) -> Element<'a, Msg> {
+    let spans: Vec<iced::widget::text::Span<'a, Msg, iced::Font>> = parts
+        .into_iter()
+        .map(|(s, c)| iced::widget::span(s).color(c))
+        .collect();
+    iced::widget::rich_text(spans)
+        .size(12.5)
+        .line_height(1.6)
+        .into()
+}
+
+fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
+    row![
+        iced::widget::horizontal_space(),
+        w::btn_text(cancel, 13.0, B::Normal).on_press(Msg::CloseModal),
+        ok,
+    ]
+    .spacing(8)
+    .into()
+}
+
+pub fn view<'a>(
+    kind: &Kind,
+    f: &Fields,
+    scale: f64,
+    density: protoagent_ui_lib::theme::Density,
+) -> Element<'a, Msg> {
+    let body: Element<'a, Msg> = match kind {
+        Kind::Pin { path, id, dest } => {
+            let submit = Msg::PinAssignment {
+                path: path.clone(),
+                id: id.clone(),
+                name: f.name.clone(),
+            };
+            column![
+                w::bold("Pin as assignment", 15.0, theme::FG),
+                para(vec![
+                    ("Give this ad-hoc session a role. It will be saved as ".into(), theme::FG_DIM),
+                    (dest.clone(), theme::CYAN),
+                    (" and keep its agent session id.".into(), theme::FG_DIM),
+                ]),
+                column![
+                    label("Name (unique within the folder)"),
+                    input("refactor-auth", &f.name, Msg::ModalName)
+                        .id(INPUT_ID)
+                        .on_submit(submit.clone()),
+                ]
+                .spacing(5),
+                buttons(
+                    "Cancel",
+                    w::btn_text("Pin", 13.0, B::Primary).on_press(submit).into()
+                ),
+            ]
+            .spacing(12)
             .into()
-    };
-    match kind {
-        Kind::Pin { path, id } => frame(
-            column![
-                text("Pin as assignment").size(16),
-                text("session keeps its id and history; only the name changes")
-                    .size(12)
-                    .color(theme::FG_DIM),
-                text_input("assignment name", text_value)
-                    .on_input(Msg::ModalText)
-                    .on_submit(Msg::PinAssignment {
+        }
+        Kind::Delete { path, id, name } => column![
+            w::bold("Delete session?", 15.0, theme::FG),
+            para(vec![
+                (name.clone(), theme::BLUE),
+                (
+                    " will be removed: assignment JSON, output log, artifacts, stats and the daemon session. The conversation itself stays in the agent's own store."
+                        .into(),
+                    theme::FG_DIM
+                ),
+            ]),
+            buttons(
+                "Cancel",
+                w::btn_text("Delete", 13.0, B::Danger)
+                    .on_press(Msg::DeleteAssignment {
                         path: path.clone(),
                         id: id.clone(),
-                        name: text_value.to_string(),
                     })
-                    .width(Length::Fill),
-                row![
-                    button(text("Cancel").size(13)).on_press(Msg::CloseModal),
-                    button(text("Pin").size(13)).on_press(Msg::PinAssignment {
-                        path: path.clone(),
-                        id: id.clone(),
-                        name: text_value.to_string(),
-                    }),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10)
-            .into(),
-        ),
-        Kind::Delete { name, .. } => frame(
-            column![
-                text("Delete assignment").size(16),
-                text(format!(
-                    "delete \"{name}\"? history is kept until log rotation"
-                ))
-                .size(12)
-                .color(theme::FG_DIM),
-                row![
-                    button(text("Cancel").size(13)).on_press(Msg::CloseModal),
-                    button(text("Delete").size(13)).on_press(Msg::Noop),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10)
-            .into(),
-        ),
+                    .into()
+            ),
+        ]
+        .spacing(12)
+        .into(),
         Kind::Budget {
+            path,
             agent,
             peak_mb,
+            limit,
             high,
             max,
             ..
-        } => frame(
-            column![
-                text("Suggest budget").size(16),
-                text(format!("agent: {agent} · observed peak: {peak_mb} MB"))
-                    .size(12)
-                    .color(theme::FG_DIM),
-                row![
-                    text("memory.high").size(13).color(theme::FG_DIM),
-                    text(high.clone()).size(13),
-                    text("memory.max").size(13).color(theme::FG_DIM),
-                    text(max.clone()).size(13),
+        } => column![
+            w::bold("Suggest a memory budget", 15.0, theme::FG),
+            para(vec![
+                ("Observed peak over recorded runs: ".into(), theme::FG_DIM),
+                (format!("{peak_mb} MB"), theme::YELLOW),
+                (
+                    format!(" (limit: {}).", limit.as_deref().unwrap_or("none")),
+                    theme::FG_DIM
+                ),
+            ]),
+            w::panel(
+                column![
+                    w::t(format!("memory.high = \"{high}\""), 12.0, theme::FG_DIM),
+                    row![
+                        w::t(format!("memory.max  = \"{max}\""), 12.0, theme::FG_DIM),
+                        w::t("  # peak + headroom", 12.0, theme::FG_FAINT),
+                    ],
                 ]
-                .spacing(12),
-                row![
-                    button(text("Cancel").size(13)).on_press(Msg::CloseModal),
-                    button(text("Apply to project profile").size(13)).on_press(Msg::BudgetApply {
-                        id: String::new(),
+                .spacing(2),
+                theme::BG,
+                theme::BORDER,
+                6.0,
+            )
+            .padding([8, 10])
+            .width(Length::Fill),
+            para(vec![
+                ("Will be written to the project profile ".into(), theme::FG_DIM),
+                (format!(".protoagent/agents.d/budget-{agent}.toml"), theme::CYAN),
+                (". Applies on next start.".into(), theme::FG_DIM),
+            ]),
+            buttons(
+                "Later",
+                w::btn_text("Apply in one click", 13.0, B::Primary)
+                    .on_press(Msg::BudgetApply {
+                        path: path.clone(),
+                        agent: agent.clone(),
                         high: high.clone(),
                         max: max.clone(),
-                    }),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                    })
+                    .into()
+            ),
+        ]
+        .spacing(12)
+        .into(),
+        Kind::Settings => {
+            use protoagent_ui_lib::theme::Density;
+            let mut scales = row![w::t("Interface size", 12.5, theme::FG_DIM), iced::widget::horizontal_space()]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            for (x, label) in [(1.0, "S"), (1.15, "M"), (1.3, "L"), (1.5, "XL")] {
+                let on = (scale - x).abs() < 0.01;
+                scales = scales.push(w::btn_text(label, 12.0, if on { B::Primary } else { B::Normal }).on_press(Msg::SetScale(x)));
+            }
+            let dens = row![
+                w::t("Density", 12.5, theme::FG_DIM),
+                iced::widget::horizontal_space(),
+                w::btn_text(if density == Density::Compact { "compact" } else { "comfortable" }, 12.0, B::Normal)
+                    .on_press(Msg::ToggleDensity),
             ]
-            .spacing(10)
-            .into(),
-        ),
-        Kind::Init { path } => frame(
+            .align_y(Alignment::Center);
+            let mut keys = column![].spacing(6);
+            for (k, what) in HOTKEYS {
+                keys = keys.push(
+                    row![container(w::kbd(k)).width(190), w::t(*what, 12.0, theme::FG)]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                );
+            }
             column![
-                text("Initialize project").size(16),
-                text(format!("no .protoagent in {path} — create one?"))
-                    .size(12)
-                    .color(theme::FG_DIM),
-                row![
-                    button(text("Cancel").size(13)).on_press(Msg::CloseModal),
-                    button(text("Create project").size(13))
-                        .on_press(Msg::InitProject(path.clone())),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                w::bold("Settings", 15.0, theme::FG),
+                scales,
+                dens,
+                w::hline(theme::BORDER),
+                w::h4("Keyboard shortcuts"),
+                keys,
+                buttons("Close", iced::widget::text("").into()),
             ]
-            .spacing(10)
-            .into(),
-        ),
-    }
-}
+            .spacing(12)
+            .into()
+        }
+        Kind::Init { path } => {
+            let submit = Msg::InitProject {
+                path: path.clone(),
+                name: f.name.clone(),
+                desc: f.desc.clone(),
+            };
+            column![
+                w::bold("Initialize project", 15.0, theme::FG),
+                para(vec![
+                    ("No ".into(), theme::FG_DIM),
+                    (".protoagent/".into(), theme::CYAN),
+                    (" marker in ".into(), theme::FG_DIM),
+                    (path.clone(), theme::FG),
+                    (". Create it — open a folder, see its sessions.".into(), theme::FG_DIM),
+                ]),
+                column![
+                    label("Name (prefilled from the folder name)"),
+                    input("name", &f.name, Msg::ModalName).id(INPUT_ID),
+                ]
+                .spacing(5),
+                column![
+                    label("Description (optional)"),
+                    input("…", &f.desc, Msg::ModalDesc).on_submit(submit.clone()),
+                ]
+                .spacing(5),
+                buttons(
+                    "Cancel",
+                    w::btn_text("Initialize", 13.0, B::Primary)
+                        .on_press(submit)
+                        .into()
+                ),
+            ]
+            .spacing(12)
+            .into()
+        }
+    };
 
-pub fn backdrop<'a>(kind: &Kind, text_value: &str) -> Element<'a, Msg> {
-    container(view(kind, text_value))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.55).into()),
-            ..Default::default()
-        })
-        .into()
+    let card = w::panel(body, theme::BG_RAISE, theme::BORDER, 12.0)
+        .padding(20)
+        .width(if matches!(kind, Kind::Settings) {
+            520
+        } else {
+            440
+        });
+    mouse_area(
+        container(opaque(card))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(theme::BACKDROP.into()),
+                ..Default::default()
+            }),
+    )
+    .on_press(Msg::CloseModal)
+    .into()
 }

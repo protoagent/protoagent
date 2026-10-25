@@ -15,7 +15,7 @@ protoagent/
 │       ├── protocol.md  ├── daemon.md  ├── core.md
 │       ├── cli.md       ├── ui.md      ├── terminal.md  └── fleet.md
 ├── scripts/ci.sh         ← CI: fmt/clippy/build/test
-└── rust/                 ← реализация (workspace: protocol, daemon, core, cli, ui)
+└── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui, spike)
 ```
 
 Решение 2026-10-23: разработка полностью на **Rust**; Go-эталон удалён из
@@ -28,10 +28,10 @@ protoagent/
 |---|---|
 | Спецификация, план, аудит, отчёт | ✅ `docs/` (PLAN v1.3, REPORT, AUDIT, 7 компонентов) |
 | Ядро Rust (M1–M2) | ✅ демон+протокол+core+CLI, см. `docs/CORE.md` |
-| Дашборд iced (M3) | ✅ базовый: недавние/проект/создание/статусы |
-| Встроенный терминал (M4) | ◐ базовый: alacritty_terminal + canvas; полировка — backlog |
+| Дашборд iced (M3) | ✅ по прототипу `docs/ui/prototype.html`: рельс, Home/General, таблица сессий, инспектор, палитра Ctrl+P, модалки; открывается там, где был |
+| Встроенный терминал (M4) | ✅ alacritty_terminal + canvas: JetBrains Mono (вшит), 256/truecolor, bold/inverse, запасной шрифт для ⏺ ✻ ✔, реконнект по cursor, paste |
+| Восстановление сессий | ✅ resume-on-start в демоне, авто-обновление устаревшего демона, discovery id в демоне |
 | Go-реализация | 🗄 удалена из дерева, сохранена в git-истории (f8b7913) |
-| Rust workspace | ⏳ M1, старт после верификации сборки GUI (M0) |
 
 ## Быстрые факты
 

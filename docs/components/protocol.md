@@ -20,53 +20,75 @@ Milestone: M1 (фрейминг+handshake+cursor) / M6 (TLS, подписки, �
 кодек один. Механика v1-line (JSON по сокету, Go-клиент читает) подтверждена
 спайком до удаления референса — см. REPORT §3.
 
-Handshake первым фреймом: клиент шлёт `Hello{proto, client, auth, caps[]}`,
-сервер отвечает `HelloAck{proto, caps}`. Неподдерживаемый `proto` → коннект
-закрывается с кодом ошибки.
+Handshake первым фреймом: клиент шлёт `Hello{proto, client, auth}`, сервер
+отвечает `HelloAck{proto, server}`. Неподдерживаемый `proto` → ack с
+`server: "incompatible …"` и закрытие коннекта. `auth` пока игнорируется (M6).
 
-## Типы сообщений (serde, `#[serde(tag)]`)
+## Фактические сообщения (v2, `crates/protocol/src/lib.rs`)
 
-```rust
-enum Request {
-  Hello { proto: u16, client: String, auth: Auth, caps: Vec<Cap> },
-  List, Create{ name, profile, workdir, overrides }, Ensure{ id, profile, workdir },
-  Stop{ id }, Restart{ id, profile: Option<String> }, Delete{ id },
-  Attach{ id, after: Option<Cursor> },            // Cursor = (file_gen, byte_off)
-  Input{ id, data: Bytes }, Resize{ id, cols, rows },
-  Detach{ id }, Signal{ id, sig }, Subscribe{ topics: Vec<Topic> },
-  Ping,
-}
-enum Response { Ok{ id, data: Value }, Err{ id, code: ErrCode, msg } }
-enum Event     { Output{ id, data: Bytes }, TailEnd{ id }, Status{ id, status, exit, reason },
-                 Gap{ id, dropped: u64 }, Stats{ id, mem_peak, mem_cur, pids, out_rate },
-                 Artifact{ id, art }, TopicEvent{ topic, payload } }
+Запрос — JSON-фрейм `{"id": N, "action": "<snake_case>", ...params}`:
+
+```
+list | health
+create  {name, profile, workdir, env}
+ensure  {name, profile, workdir, session_id?, env}   // create-or-resume, лог O_APPEND
+stop | delete | artifacts {name}
+restart {name, profile?} | signal {name, sig}
+input {name, data} | resize {name, cols, rows}
+attach  {name, after_gen (не используется), after_off}
 ```
 
-Ключевые отличия от Go v1: `Ensure`, `Cursor`, `Gap`, `Stats`, `Artifact`,
-`Signal`, `Subscribe`; `reason` у статуса (`exited|oom|killed|daemon`).
+Ответ — `{"id", "ok", "error"?, "data"?}`. `data` для create/ensure —
+`SessionInfo` (в т.ч. `agent_session_id`: id, назначенный профилем при
+запуске, напр. `claude --session-id`). Ошибки — строкой (закрытого `ErrCode`
+пока нет).
+
+### Attach-коннект
+
+После `attach` коннект становится выделенным:
+
+```
+сервер → ack {ok}
+       → [Gap{dropped}]            // если cursor протух
+       → binary-фреймы хвоста (≤32КБ, всего ≤512КБ)
+       → {"type":"tail_end","offset":N}   // N = длина истории; cursor клиента
+       → [{"type":"status",...}; закрытие, если сессия уже не running]
+       → live: binary-фреймы вывода … {"type":"status","status","exit_code"}
+клиент → binary-фреймы = ввод в PTY; JSON {"type":"resize","cols","rows"}
+```
+
+- Cursor = длина сохранённой истории (все сегменты лога). Протух — если
+  `after_off > total` (ротация вытеснила сегмент) или отставание > 512КБ →
+  `Gap` + полный хвост, клиент сбрасывает экран.
+- Хвост, offset и подписка берутся атомарно (под локом лога) — без дыр и дублей.
+- Медленный подписчик (очередь 1024 чанка полна) отключается; клиент (UI и
+  CLI) переподключается с cursor и добирает пропущенное из лога — продюсер
+  никогда не ждёт.
+
+## Запланировано (M6), в коде нет
+
+```rust
+// цель, а не факт:
+enum Event { Stats{..}, Artifact{..}, TopicEvent{topic, payload} }
+Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
+ErrCode { NotFound, AlreadyExists, NotRunning, Denied, BudgetExceeded, DaemonBusy, Internal }
+```
+
+- flags bit1: zstd-сжатие payload; батчинг ≤16КБ/≤30мс; heartbeat.
+- `Bytes = bytes::Bytes` для zero-copy fanout (сейчас `Vec<u8>`, клон на подписчика).
 
 ## Фрейминг v2
 
 ```
 [u32 LE len][u8 flags][payload]
-flags bit0: payload = zstd
+flags bit0: payload — сырые байты (вывод/ввод PTY), иначе JSON
 ```
-- Лимит фрейма: 1 МБ (output-чанки 32КБ); превышение = протокольная ошибка, коннект рвётся.
-- `Bytes` — сырые байты во фреймах (без base64 — переписка локальная/WAN-TLS).
-
-## Ошибки
-
-`ErrCode` — закрытый enum (`NotFound, AlreadyExists, NotRunning, Denied,
-BudgetExceeded, DaemonBusy, Internal`), маппится в HTTP-подобные коды для web.
+- Лимит фрейма: 4 МБ (`MAX_FRAME`); output-чанки ≤32КБ; превышение — ошибка, коннект рвётся.
+- Сырые байты во фреймах, без base64.
 
 ## Тесты
 
-- Roundtrip: каждый тип — serde JSON + framed (property-based, proptest).
-- Fuzz: мусор в сканере — коннект рвётся, демон жив.
-- Perf: 100k output-фреймов серриализация+парс < 1с (release).
-
-## Перф-заметки
-
-- Сырые байты вместо base64: минус 33% объёма и две аллокации на чанк.
-- `Bytes = bytes::Bytes` (Arc-based) — нулевые копии при fanout.
-- Кодек: `tokio_util::codec::Encoder/Decoder` — единый для обоих режимов.
+- `protocol/tests`: roundtrip фрейминга, лимит размера, flatten-парсинг запроса,
+  сериализация cursor-параметров.
+- `daemon/tests/e2e.rs`: attach через настоящий сокет — tail_end{offset},
+  status, реконнект по cursor без повторов.

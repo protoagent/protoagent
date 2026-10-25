@@ -20,12 +20,16 @@ pub enum LogError {
 
 impl RotatingLog {
     pub fn new(base: PathBuf, logs_dir: PathBuf) -> Self {
+        // ensure/рестарт демона дописывают в существующий файл (O_APPEND)
+        let written = std::fs::metadata(base.with_extension("log"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         Self {
             base,
             dir: logs_dir,
             gen: 0,
             file: None,
-            written: 0,
+            written,
             max_size: 64 * 1024 * 1024,
             keep: 3,
         }
@@ -85,23 +89,22 @@ impl RotatingLog {
         let _ = self.open();
     }
 
-    /// Хвост истории: до `limit` байт из всех сегментов (старые → новые).
+    /// Хвост истории: последние `limit` байт по всем сегментам (в порядке записи).
     pub fn tail(&self, limit: usize) -> Vec<u8> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut total = 0usize;
-        for g in (0..=self.keep as u64).rev() {
-            let p = self.segment_name(g);
-            if let Ok(data) = std::fs::read(&p) {
-                let take = data.len().min(limit.saturating_sub(total));
-                if take > 0 {
-                    parts.push(data[data.len() - take..].to_vec());
-                    total += take;
-                }
-            }
+        // от активного (новейшего) к старым, пока не наберём limit
+        for g in 0..=self.keep as u64 {
             if total >= limit {
                 break;
             }
+            if let Ok(data) = std::fs::read(self.segment_name(g)) {
+                let take = data.len().min(limit - total);
+                parts.push(data[data.len() - take..].to_vec());
+                total += take;
+            }
         }
+        parts.reverse();
         parts.concat()
     }
 

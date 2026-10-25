@@ -33,9 +33,59 @@ fn default_status() -> String {
 }
 
 impl Assignment {
+    /// Статус для показа: демон — источник правды о процессе. Демон сессию не
+    /// знает → она не запущена, даже если в файле осталось "running".
+    pub fn effective_status(&self, daemon: &[protoagent_protocol::SessionInfo]) -> String {
+        match daemon.iter().find(|i| i.name == self.id) {
+            Some(i) => i.status.clone(),
+            None if self.status == "running" => "stopped".into(),
+            None => self.status.clone(),
+        }
+    }
+
     pub fn touch_updated(&mut self) {
         self.updated_at = protoagent_protocol::now_rfc3339();
     }
+}
+
+/// UUID v4 (для профилей, назначающих session id сами, напр. claude --session-id).
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_err()
+    {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        b = (t ^ ((std::process::id() as u128) << 64)).to_le_bytes();
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Эксклюзивный flock на index.lock; снимается при drop файла.
+fn lock_index() -> Result<std::fs::File> {
+    let home = crate::paths::home();
+    std::fs::create_dir_all(&home)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join("index.lock"))?;
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
+    unsafe { libc::flock(fd, libc::LOCK_EX) };
+    Ok(lock)
 }
 
 pub fn new_id() -> String {
@@ -72,22 +122,13 @@ impl Store {
         let mut a = a.clone();
         a.touch_updated();
         let data = serde_json::to_vec_pretty(&a)?;
-        std::fs::write(self.path(&a.id), data)?;
+        crate::paths::atomic_write(&self.path(&a.id), &data)?;
         self.sync_index(&a)
     }
 
     fn sync_index(&self, a: &Assignment) -> Result<()> {
-        let home = crate::paths::home();
-        std::fs::create_dir_all(&home)?;
-        let idx_path = home.join("index.json");
-        let lock_path = home.join("index.lock");
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)?;
-        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
-        unsafe { libc::flock(fd, libc::LOCK_EX) };
+        let _lock = lock_index()?;
+        let idx_path = crate::paths::home().join("index.json");
 
         let mut idx = match std::fs::read(&idx_path) {
             Ok(d) => serde_json::from_slice::<serde_json::Value>(&d)
@@ -120,7 +161,6 @@ impl Store {
             Path::new(&idx_path),
             serde_json::to_vec_pretty(&idx)?.as_slice(),
         )?;
-        unsafe { libc::flock(fd, libc::LOCK_UN) };
         Ok(())
     }
 
@@ -166,16 +206,21 @@ impl Store {
             .any(|a| a.name == name)
     }
 
+    /// Удаление задания со всеми его файлами в папке: JSON, артефакты, статистика.
+    /// Разговор в хранилище самого агента не трогается.
     pub fn delete(&self, key: &str) -> Result<Assignment> {
         let a = self.get(key)?;
         std::fs::remove_file(self.path(&a.id))?;
+        for ext in ["extracted.json", "stats.json"] {
+            let _ = std::fs::remove_file(self.dir.join(format!("{}.{ext}", a.id)));
+        }
         self.remove_from_index(&a.id)?;
         Ok(a)
     }
 
     fn remove_from_index(&self, id: &str) -> Result<()> {
-        let home = crate::paths::home();
-        let idx_path = home.join("index.json");
+        let _lock = lock_index()?;
+        let idx_path = crate::paths::home().join("index.json");
         let mut idx = match std::fs::read(&idx_path) {
             Ok(d) => serde_json::from_slice::<serde_json::Value>(&d)
                 .unwrap_or(serde_json::json!({"version": 1, "assignments": []})),
@@ -281,16 +326,8 @@ pub struct Recent {
 /// Сверка глобального индекса с файлами в папках: битые записи удаляются,
 /// поля обновляются из файлов. Возвращает (kept, dropped).
 pub fn index_reconcile() -> Result<(usize, usize)> {
-    let home = crate::paths::home();
-    let idx_path = home.join("index.json");
-    let lock_path = home.join("index.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)?;
-    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
-    unsafe { libc::flock(fd, libc::LOCK_EX) };
+    let _lock = lock_index()?;
+    let idx_path = crate::paths::home().join("index.json");
 
     let mut idx: serde_json::Value = match std::fs::read(&idx_path) {
         Ok(d) => {
@@ -335,13 +372,19 @@ pub fn index_reconcile() -> Result<(usize, usize)> {
         Path::new(&idx_path),
         serde_json::to_vec_pretty(&idx)?.as_slice(),
     )?;
-    unsafe { libc::flock(fd, libc::LOCK_UN) };
     Ok((out.len(), dropped))
 }
 
 /// Псевдо-проект General: `~/.protoagent/general/` (SPEC 3.2).
+/// General — домашняя папка: агенты запускаются в `~`, видна их история оттуда.
+/// Его `.protoagent/` совпадает с домом protoagent (задания — в `~/.protoagent/assignments`).
+/// Нестандартный PROTOAGENT_HOME (тесты, второй дом) — прежнее место, `$HOME` не трогаем.
 pub fn general_dir() -> PathBuf {
-    crate::paths::home().join("general")
+    let home = crate::paths::home();
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && Path::new(&h).join(".protoagent") == home => PathBuf::from(h),
+        _ => home.join("general"),
+    }
 }
 
 pub fn general_store() -> Result<Store> {

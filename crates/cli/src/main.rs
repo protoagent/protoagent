@@ -1,7 +1,7 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, project_init, Assignment, Store};
-use protoagent_core::{detect, profiles};
 use protoagent_protocol::client::{sock_path, Connection};
 
 #[derive(Parser)]
@@ -71,7 +71,11 @@ enum Cmd {
     /// сверка глобального индекса
     Sync,
     /// запустить демон
-    Daemon,
+    Daemon {
+        /// перезапустить работающий демон (сессии поднимутся через resume)
+        #[arg(long)]
+        restart: bool,
+    },
 }
 
 fn main() {
@@ -100,27 +104,19 @@ fn store_here() -> Result<Store> {
 }
 
 fn connect_with_daemon_autostart() -> Result<Connection> {
-    if Connection::available() {
-        return Connection::connect();
-    }
-    let exe = std::env::current_exe()?;
-    std::fs::create_dir_all(protoagent_core::paths::home())?;
-    let daemon_bin = exe
-        .parent()
-        .map(|p| p.join("protoagentd"))
-        .ok_or_else(|| anyhow::anyhow!("protoagentd not found next to cli"))?;
-    std::process::Command::new(daemon_bin)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("spawn daemon")?;
-    for _ in 0..40 {
-        if Connection::available() {
-            return Connection::connect();
+    let mut conn = protoagent_protocol::client::connect_or_spawn()?;
+    if protoagent_protocol::client::daemon_stale() {
+        // рестарт прерывает агентов на полуслове — молча только когда никто не работает
+        if conn.list()?.iter().any(|i| i.status == "running") {
+            eprintln!(
+                "[protoagent] демон запущен со старого бинаря; `protoagent daemon --restart` \
+                 обновит его (сессии поднимутся через resume)"
+            );
+        } else {
+            conn = protoagent_protocol::client::restart_daemon()?;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    bail!("daemon did not start")
+    Ok(conn)
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -152,8 +148,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("assignment \"{name}\" already exists");
             }
             let profiles = profiles::load_all(Some(&std::path::PathBuf::from(&workdir))).0;
-            let profile = profiles::resolve(&profiles, &agent)?;
-            let marker = detect::snapshot(&profile, &workdir);
+            profiles::resolve(&profiles, &agent)?; // неизвестный агент — ошибка до записи
 
             let mut a = Assignment {
                 id: protoagent_core::store::new_id(),
@@ -170,17 +165,12 @@ fn run(cli: Cli) -> Result<()> {
             store.save(&a)?;
 
             let mut conn = connect_with_daemon_autostart()?;
-            conn.create(&a.id, &agent, &store.workdir.to_string_lossy())?;
+            // профиль с {session_id} в launch (claude) — id назначает демон
+            let info = conn.ensure(&a.id, &agent, &store.workdir.to_string_lossy(), None)?;
+            a.agent_session_id = info.agent_session_id;
 
+            // без назначенного id его найдёт демон (discovery в фоне)
             a.status = "running".into();
-            if let Ok(sid) = detect::discover(
-                &profile,
-                &workdir,
-                &marker,
-                std::time::Duration::from_secs(30),
-            ) {
-                a.agent_session_id = sid;
-            }
             store.save(&a)?;
             println!("launched {agent} session \"{name}\" ({})", a.id);
 
@@ -194,12 +184,15 @@ fn run(cli: Cli) -> Result<()> {
             let a = store.get(&name)?;
             let mut conn = connect_with_daemon_autostart()?;
             let mut a = a;
-            conn.ensure(
+            let info = conn.ensure(
                 &a.id,
                 &a.agent,
                 &a.workdir,
                 Some(a.agent_session_id.clone()),
             )?;
+            if a.agent_session_id.is_empty() {
+                a.agent_session_id = info.agent_session_id;
+            }
             a.last_opened_at = protoagent_protocol::now_rfc3339();
             a.status = "running".into();
             store.save(&a)?;
@@ -212,7 +205,12 @@ fn run(cli: Cli) -> Result<()> {
             let wd = workdir.unwrap_or_else(cwd);
             let store = Store::open(&wd)?;
             let a = store.get(&name)?;
-            connect_with_daemon_autostart()?;
+            connect_with_daemon_autostart()?.ensure(
+                &a.id,
+                &a.agent,
+                &a.workdir,
+                Some(a.agent_session_id.clone()),
+            )?;
             run_attach(&a.id)
         }
         Cmd::Ls { all, json } => {
@@ -243,11 +241,7 @@ fn run(cli: Cli) -> Result<()> {
                 hdr.0, hdr.1, hdr.2, hdr.3, hdr.4
             );
             for a in &assignments {
-                let status = infos
-                    .iter()
-                    .find(|i| i.name == a.id)
-                    .map(|i| i.status.clone())
-                    .unwrap_or_else(|| a.status.clone());
+                let status = a.effective_status(&infos);
                 let sid = if a.agent_session_id.len() > 16 {
                     format!("{}…", &a.agent_session_id[..16])
                 } else if a.agent_session_id.is_empty() {
@@ -312,7 +306,12 @@ fn run(cli: Cli) -> Result<()> {
             println!("index: {kept} kept, {dropped} dropped");
             Ok(())
         }
-        Cmd::Daemon => {
+        Cmd::Daemon { restart: true } => {
+            protoagent_protocol::client::restart_daemon()?;
+            println!("daemon restarted; running sessions resume");
+            Ok(())
+        }
+        Cmd::Daemon { restart: false } => {
             // демон — отдельный бинарь protoagentd (рядом с cli)
             let exe = std::env::current_exe()?;
             let daemon_bin = exe
@@ -328,12 +327,11 @@ fn run(cli: Cli) -> Result<()> {
 fn run_attach(assignment_id: &str) -> Result<()> {
     use crossterm::event::{Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
 
-    let mut conn = connect_with_daemon_autostart()?;
-    let mut stream = conn.attach(assignment_id)?;
+    let mut stream = connect_with_daemon_autostart()?.attach(assignment_id)?;
 
     crossterm::terminal::enable_raw_mode()?;
-    let _size = crossterm::terminal::size().unwrap_or((80, 24));
-    let _ = stream.send_resize(_size.0, _size.1);
+    let size = crossterm::terminal::size().unwrap_or((80, 24));
+    let _ = stream.send_resize(size.0, size.1);
 
     let (tx, rx) = std::sync::mpsc::channel::<AttachInput>();
     std::thread::spawn(move || loop {
@@ -395,7 +393,7 @@ fn run_attach(assignment_id: &str) -> Result<()> {
         }
     });
 
-    let result = attach_loop(&mut stream, &rx);
+    let result = attach_loop(assignment_id, stream, &rx);
 
     crossterm::terminal::disable_raw_mode()?;
     println!("\r\n[protoagent] detached — сессия продолжает работать в фоне");
@@ -408,26 +406,67 @@ enum AttachInput {
 }
 
 fn attach_loop(
-    stream: &mut protoagent_protocol::client::AttachStream,
+    assignment_id: &str,
+    mut stream: protoagent_protocol::client::AttachStream,
     rx: &std::sync::mpsc::Receiver<AttachInput>,
 ) -> Result<()> {
+    use protoagent_protocol::client::AttachEvent;
+    let mut stdout = std::io::stdout();
     loop {
-        while let Ok(input) = rx.try_recv() {
-            match input {
-                AttachInput::Data(d) => stream.send_input(&d)?,
-                AttachInput::Resize(c, r) => stream.send_resize(c, r)?,
+        loop {
+            match rx.try_recv() {
+                Ok(AttachInput::Data(d)) => {
+                    let _ = stream.send_input(&d);
+                }
+                Ok(AttachInput::Resize(c, r)) => {
+                    let _ = stream.send_resize(c, r);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                // поток ввода завершился — это Ctrl-]
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        let mut stdout = std::io::stdout();
-        match stream.pump(&mut stdout)? {
-            Some(protoagent_protocol::client::AttachEvent::Status { status, exit_code }) => {
+        match stream.pump(&mut stdout) {
+            Ok(Some(AttachEvent::Status { status, exit_code })) => {
                 println!("\r\n[protoagent] сессия: {status} (код {exit_code})");
                 return Ok(());
             }
-            Some(protoagent_protocol::client::AttachEvent::TailEnd) => {}
-            None => {}
+            // курсор протух — дальше полный хвост: чистим экран
+            Ok(Some(AttachEvent::Gap { .. })) => {
+                let _ = std::io::Write::write_all(&mut stdout, b"\x1b[2J\x1b[H");
+            }
+            Ok(_) => {}
+            // разрыв (отстали от потока / рестарт демона) — реконнект с cursor
+            Err(_) => match reattach(assignment_id, stream.cursor, rx) {
+                Some(s) => stream = s,
+                None => return Ok(()),
+            },
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
+/// Переподключение с того же места; None — Ctrl-] во время ожидания.
+fn reattach(
+    assignment_id: &str,
+    cursor: u64,
+    rx: &std::sync::mpsc::Receiver<AttachInput>,
+) -> Option<protoagent_protocol::client::AttachStream> {
+    print!("\r\n[protoagent] соединение потеряно — переподключаюсь…\r\n");
+    loop {
+        let attached =
+            connect_with_daemon_autostart().and_then(|mut c| c.attach_at(assignment_id, cursor));
+        if let Ok(mut stream) = attached {
+            stream.cursor = cursor;
+            if let Ok((c, r)) = crossterm::terminal::size() {
+                let _ = stream.send_resize(c, r);
+            }
+            return Some(stream);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Err(std::sync::mpsc::TryRecvError::Disconnected) = rx.try_recv() {
+            return None;
+        }
     }
 }
 

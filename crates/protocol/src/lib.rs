@@ -45,6 +45,25 @@ pub struct SessionInfo {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_id: Option<String>,
+    /// Session id агента (claude/opencode) — для resume после рестарта демона.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_session_id: String,
+    /// memory_max профиля при запуске ("" = без лимита, режим наблюдения).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mem_limit: String,
+    /// Живые метрики дерева процессов сессии (только в ответе list).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rss_kb: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub peak_kb: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pids: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub out_bytes: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +94,9 @@ pub enum Request {
         session_id: Option<String>,
         #[serde(default)]
         env: std::collections::BTreeMap<String, String>,
+        /// создать сессию форком чужого разговора (шаблон `fork` профиля)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_from: Option<String>,
     },
     Stop {
         name: String,
@@ -127,9 +149,19 @@ pub struct Response {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AttachEvent {
-    Status { status: String, exit_code: i32 },
-    TailEnd,
-    Gap { dropped: u64 },
+    Status {
+        status: String,
+        exit_code: i32,
+    },
+    /// Конец хвоста истории; offset — позиция в логе для cursor-реконнекта.
+    TailEnd {
+        #[serde(default)]
+        offset: u64,
+    },
+    /// Cursor протух: дальше идёт полный хвост, клиенту надо сбросить экран.
+    Gap {
+        dropped: u64,
+    },
 }
 
 // ---------- фрейминг ----------
@@ -187,6 +219,40 @@ pub struct WireRequest {
     pub id: u64,
     #[serde(flatten)]
     pub action: Request,
+}
+
+// ---------- окружение ----------
+
+/// Маркеры *чужой* сессии агента в окружении: если демон запустили изнутри
+/// Claude Code (или opencode), агенты унаследовали бы их и считали себя её
+/// дочерними — Claude тогда выключает сохранение истории («Transcript saving
+/// is off — inherited CLAUDE_CODE_CHILD_SESSION»). Пользовательская
+/// конфигурация (CLAUDE_CONFIG_DIR, ANTHROPIC_*, CLAUDE_CODE_USE_* …) не трогается.
+pub fn is_foreign_session_var(name: &str) -> bool {
+    matches!(
+        name,
+        "CLAUDECODE" | "AI_AGENT" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "OPENCODE" | "OPENCODE_PID"
+    ) || (name.starts_with("CLAUDE_CODE_")
+        && [
+            "SESSION",
+            "ENTRYPOINT",
+            "MESSAGING",
+            "BRIDGE",
+            "EXECPATH",
+            "VERSION",
+            "SSE_PORT",
+            "CHILD",
+        ]
+        .iter()
+        .any(|m| name.contains(m)))
+}
+
+/// Имена таких переменных в текущем окружении.
+pub fn foreign_session_vars() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| is_foreign_session_var(k))
+        .collect()
 }
 
 // ---------- вспомогательное ----------

@@ -10,6 +10,9 @@ pub struct Marker {
     pub kind: String,
     pub path: String,
     pub time: i64,
+    /// file-glob: файлы, существовавшие до запуска (чужие живые сессии
+    /// тоже меняют mtime — новым считается только новый файл).
+    pub known: Vec<String>,
 }
 
 fn claude_dir(workdir: &str) -> PathBuf {
@@ -32,21 +35,55 @@ fn latest_jsonl(dir: &PathBuf) -> Option<(String, i64)> {
     best
 }
 
+/// (*.jsonl путь, mtime нс) в каталоге.
+fn jsonl_files(dir: &PathBuf) -> Vec<(String, i64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
+        .filter_map(|e| {
+            let mt = e.metadata().ok()?.modified().ok()?;
+            let t = mt.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i64;
+            Some((e.path().to_string_lossy().to_string(), t))
+        })
+        .collect()
+}
+
+/// Есть ли у агента сохранённая сессия с этим id (можно ли resume).
+/// Для назначенного заранее id (claude --session-id) файла нет, пока
+/// пользователь ничего не написал — тогда запускать launch, а не resume.
+pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
+    match profile.detect.kind.as_str() {
+        "file-glob" => claude_dir_for(profile, workdir)
+            .join(format!("{session_id}.jsonl"))
+            .is_file(),
+        "sqlite" => rusqlite::Connection::open_with_flags(
+            paths::opencode_db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|c| {
+            c.query_row("SELECT 1 FROM session WHERE id = ?1", [session_id], |_| {
+                Ok(())
+            })
+        })
+        .is_ok(),
+        _ => true,
+    }
+}
+
 pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     match profile.detect.kind.as_str() {
         "file-glob" => {
             let dir = claude_dir_for(profile, workdir);
-            match latest_jsonl(&dir) {
-                Some((path, t)) => Marker {
-                    kind: "file".into(),
-                    path,
-                    time: t,
-                },
-                None => Marker {
-                    kind: "file".into(),
-                    path: String::new(),
-                    time: 0,
-                },
+            let known = jsonl_files(&dir).into_iter().map(|(p, _)| p).collect();
+            let (path, time) = latest_jsonl(&dir).unwrap_or_default();
+            Marker {
+                kind: "file".into(),
+                path,
+                time,
+                known,
             }
         }
         "sqlite" => {
@@ -55,6 +92,7 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
                 kind: "sqlite".into(),
                 path: db.to_string_lossy().to_string(),
                 time: 0,
+                known: Vec::new(),
             };
             if let Ok(conn) = rusqlite::Connection::open_with_flags(
                 &db,
@@ -129,29 +167,12 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
     match profile.detect.kind.as_str() {
         "file-glob" => {
             let dir = claude_dir_for(profile, workdir);
-            let mut found: Vec<String> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
-                        continue;
-                    }
-                    let mt = match e.metadata().ok().and_then(|m| m.modified().ok()) {
-                        Some(m) => m
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos() as i64)
-                            .unwrap_or(0),
-                        None => continue,
-                    };
-                    let name = p.to_string_lossy().to_string();
-                    if mt > before.time {
-                        found.push(name);
-                    }
-                }
-            }
-            found.sort();
-            Ok(found.last().map(|p| {
-                std::path::Path::new(p)
+            let newest = jsonl_files(&dir)
+                .into_iter()
+                .filter(|(p, _)| !before.known.contains(p))
+                .max_by_key(|(_, t)| *t);
+            Ok(newest.map(|(p, _)| {
+                std::path::Path::new(&p)
                     .file_stem()
                     .unwrap()
                     .to_string_lossy()
@@ -182,4 +203,279 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
         }
         _ => Ok(None),
     }
+}
+
+// ——— история агента: разговоры, уже лежащие в его хранилище для этой папки ———
+
+/// Разговор агента, найденный в его хранилище (не обязательно наш).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSession {
+    pub id: String,
+    pub title: String,
+    /// unix-секунды последней активности
+    pub updated: i64,
+    /// разговор открыт в живом процессе — вторую копию открывать нельзя (только Fork)
+    pub busy: bool,
+    /// где он открыт: «Warp», «VS Code», …
+    pub live_in: Option<String>,
+}
+
+/// Разговоры агента для `workdir`, свежие первыми. Ошибки/дрейф схемы — пустой список.
+pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
+    let mut out = match profile.detect.kind.as_str() {
+        "file-glob" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            jsonl_files(&claude_dir_for(profile, workdir))
+                .into_iter()
+                .filter_map(|(path, mtime_ns)| {
+                    let updated = mtime_ns / 1_000_000_000;
+                    let title = jsonl_title(std::path::Path::new(&path), mtime_ns)?;
+                    Some(AgentSession {
+                        id: std::path::Path::new(&path)
+                            .file_stem()?
+                            .to_string_lossy()
+                            .into(),
+                        title,
+                        updated,
+                        // процесс не найден, но файл только что писали — тоже занят
+                        busy: now - updated < 60,
+                        live_in: None,
+                    })
+                })
+                .collect()
+        }
+        "sqlite" => opencode_sessions(workdir),
+        _ => Vec::new(),
+    };
+    let live = live_sessions();
+    for s in &mut out {
+        if let Some(host) = live.get(&s.id) {
+            s.busy = true;
+            s.live_in = Some(host.clone());
+        }
+    }
+    // живые — первыми, затем свежие
+    out.sort_by(|a, b| (b.live_in.is_some(), b.updated).cmp(&(a.live_in.is_some(), a.updated)));
+    out
+}
+
+fn opencode_sessions(workdir: &str) -> Vec<AgentSession> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        paths::opencode_db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Vec::new();
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout=2000");
+    // дочерние (subagent) и архивные — не разговоры пользователя
+    let q = "SELECT id, COALESCE(title, ''), time_updated FROM session \
+             WHERE directory = ?1 AND parent_id IS NULL AND time_archived IS NULL";
+    let Ok(mut stmt) = conn.prepare(q) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([workdir], |r| {
+        Ok(AgentSession {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            updated: r.get::<_, i64>(2)? / 1000,
+            busy: false,
+            live_in: None,
+        })
+    });
+    rows.map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
+/// Заголовок разговора Claude: customTitle › aiTitle › первый настоящий запрос.
+/// None — в разговоре нет ни одного запроса (только /команды). Кэш по mtime:
+/// файлы бывают по десяткам МБ, а UI спрашивает каждые 2 с.
+fn jsonl_title(path: &std::path::Path, mtime_ns: i64) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    /// путь → (mtime, заголовок)
+    type TitleCache = HashMap<std::path::PathBuf, (i64, Option<String>)>;
+    static CACHE: Mutex<Option<TitleCache>> = Mutex::new(None);
+    if let Some((m, t)) = CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .get(path)
+    {
+        if *m == mtime_ns {
+            return t.clone();
+        }
+    }
+    let t = read_jsonl_title(path);
+    CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(path.to_path_buf(), (mtime_ns, t.clone()));
+    t
+}
+
+fn read_jsonl_title(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const WINDOW: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    // начало — первый запрос; хвост — последний aiTitle/customTitle (переписываются)
+    let mut head = Vec::new();
+    (&mut f).take(WINDOW).read_to_end(&mut head).ok()?;
+    let mut tail = Vec::new();
+    if len > WINDOW {
+        f.seek(SeekFrom::Start(len - WINDOW)).ok()?;
+        f.read_to_end(&mut tail).ok()?;
+    }
+    let mut first_prompt = None;
+    let (mut ai, mut custom) = (None, None);
+    for chunk in [&head, &tail] {
+        for line in String::from_utf8_lossy(chunk).lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue; // обрезанная строка на краю окна
+            };
+            match v["type"].as_str() {
+                Some("custom-title") => custom = v["customTitle"].as_str().map(String::from),
+                Some("ai-title") => ai = v["aiTitle"].as_str().map(String::from),
+                Some("summary") if ai.is_none() => ai = v["summary"].as_str().map(String::from),
+                Some("user") if first_prompt.is_none() && v["isMeta"] != true => {
+                    if let Some(s) = v["message"]["content"].as_str() {
+                        let s = s.trim();
+                        // служебное: <command-name>, <local-command-stdout>…
+                        if !s.is_empty() && !s.starts_with('<') {
+                            first_prompt = Some(s.lines().next().unwrap_or(s).to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    first_prompt.as_ref()?;
+    custom.or(ai).or(first_prompt)
+}
+
+// ——— живые разговоры: открыты сейчас в каком-то процессе ———
+
+/// id разговора → где он открыт («Warp», «VS Code», «protoagent», …).
+/// Claude передаёт `CLAUDE_CODE_SESSION_ID` своим дочерним процессам (хуки,
+/// MCP-серверы живут всю сессию); продолженные разговоры видны и в аргументах
+/// (`--resume <id>`, `--session-id <id>`, opencode `-s/--session <id>`).
+/// Кэш на 2 с: UI спрашивает при каждом обновлении.
+pub fn live_sessions() -> std::collections::HashMap<String, String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Live = std::collections::HashMap<String, String>;
+    static CACHE: Mutex<Option<(Instant, Live)>> = Mutex::new(None);
+    if let Some((t, m)) = CACHE.lock().unwrap().as_ref() {
+        if t.elapsed() < Duration::from_secs(2) {
+            return m.clone();
+        }
+    }
+    let m = scan_live();
+    *CACHE.lock().unwrap() = Some((Instant::now(), m.clone()));
+    m
+}
+
+fn scan_live() -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // узнаваемое приложение важнее «another terminal» (процесс мог унаследовать
+    // id и отвязаться от дерева — например, окно, запущенное из сессии claude)
+    let mut put = |id: String, host: String| {
+        let weak = out.get(&id).is_none_or(|h| h == "another terminal");
+        if weak {
+            out.insert(id, host);
+        }
+    };
+    let me = std::process::id() as i32;
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid == me {
+            continue; // сам читатель (UI/CLI) мог унаследовать id — он не владелец
+        }
+        // аргументы агента
+        if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let args: Vec<String> = cmd
+                .split(|b| *b == 0)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            let prog = args
+                .first()
+                .and_then(|a| a.rsplit('/').next())
+                .unwrap_or("")
+                .to_string();
+            if prog == "claude" || prog == "opencode" || prog.ends_with("/claude") {
+                for w in args.windows(2) {
+                    if matches!(
+                        w[0].as_str(),
+                        "--resume" | "-r" | "--session-id" | "--session" | "-s"
+                    ) && !w[1].starts_with('-')
+                        && !w[1].is_empty()
+                    {
+                        put(w[1].clone(), host_of(pid));
+                    }
+                }
+            }
+        }
+        // дочерние процессы claude: id сессии в окружении
+        if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
+            for kv in env.split(|b| *b == 0) {
+                if let Some(id) = kv.strip_prefix(b"CLAUDE_CODE_SESSION_ID=") {
+                    let id = String::from_utf8_lossy(id).into_owned();
+                    if !id.is_empty() {
+                        put(id, host_of(pid));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Приложение, в котором работает процесс: первый узнаваемый предок.
+fn host_of(pid: i32) -> String {
+    let mut p = pid;
+    for _ in 0..24 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+            break;
+        };
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            break;
+        };
+        let comm = &stat[open + 1..close];
+        let name = match comm {
+            c if c.starts_with("warp") => Some("Warp"),
+            "protoagentd" => Some("protoagent"),
+            "code" | "code-insiders" | "cursor" => Some("VS Code"),
+            c if c.starts_with("gnome-terminal") => Some("GNOME Terminal"),
+            "konsole" => Some("Konsole"),
+            "kitty" => Some("kitty"),
+            "alacritty" => Some("Alacritty"),
+            c if c.starts_with("wezterm") => Some("WezTerm"),
+            c if c.starts_with("tmux") => Some("tmux"),
+            "sshd" => Some("ssh"),
+            _ => None,
+        };
+        if let Some(n) = name {
+            return n.into();
+        }
+        let ppid = stat[close + 1..]
+            .split_whitespace()
+            .nth(1)
+            .and_then(|x| x.parse::<i32>().ok())
+            .unwrap_or(0);
+        if ppid <= 1 {
+            break;
+        }
+        p = ppid;
+    }
+    "another terminal".into()
 }

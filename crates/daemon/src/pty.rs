@@ -35,6 +35,10 @@ impl PtyChild {
         cmd.arg("-c");
         cmd.arg(cmd_line);
         cmd.cwd(workdir);
+        // агент — самостоятельная сессия, не дочерняя той, что запустила демон
+        for k in protoagent_protocol::foreign_session_vars() {
+            cmd.env_remove(k);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }

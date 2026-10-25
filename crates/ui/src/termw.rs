@@ -1,39 +1,46 @@
-//! Встроенный терминал: alacritty_terminal + рендер в iced canvas.
-#![allow(dead_code)]
-#![allow(unused_imports)]
-#![allow(unused_variables)]
-#![allow(non_snake_case)]
+//! Встроенный терминал: alacritty_terminal (VT-парсер + сетка) + рендер в iced canvas.
+//!
+//! «Ощущение Warp»: выделение мышью и копирование, мышь в TUI (SGR/X10),
+//! Ctrl+клик по ссылке, курсор по DECSCUSR с миганием, скроллбар истории.
+//! Сетка рисуется в `canvas::Cache` и перерисовывается только при изменениях
+//! (`gen`), курсор — отдельным слоем, чтобы мигание не сбрасывало кэш.
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, Term};
-use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor, Processor};
-use iced::widget::canvas;
-use iced::{Color, Point, Rectangle, Size};
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor};
+use iced::mouse::{self, Button, Cursor};
+use iced::widget::canvas::{self, event::Status, Event};
+use iced::{keyboard, Color, Point, Rectangle, Size};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-pub const FONT_SIZE: f32 = 14.0;
-pub const STREAM_CHANNEL_ID: usize = 77;
-pub const CELL_W: f32 = 9.0;
-pub const CELL_H: f32 = 19.0;
+pub const FONT_SIZE: f32 = 13.0;
+/// JetBrains Mono: advance = 600/1000 em — ячейка ровно по метрике шрифта
+pub const CELL_W: f32 = FONT_SIZE * 0.6;
+pub const CELL_H: f32 = 17.5;
+/// отступ сетки внутри виджета (прототип #term-body: 12px 16px)
+pub const PAD_X: f32 = 16.0;
+pub const PAD_Y: f32 = 12.0;
+/// строк истории в памяти виджета (полная история — в логе демона)
+pub const SCROLLBACK: usize = 10_000;
 
-const fn rgb8(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-const BG: Color = rgb8(0x10, 0x10, 0x18);
-const FG: Color = rgb8(0xc8, 0xca, 0xf5);
+const BG: Color = crate::theme::TERM_BG;
+const FG: Color = crate::theme::TERM_FG;
+const SELECTION: Color = Color {
+    a: 0.32,
+    ..crate::theme::BLUE
+};
 
 #[derive(Default)]
 pub struct NoListener;
 impl EventListener for NoListener {}
 impl alacritty_terminal::vte::ansi::Timeout for NoListener {
-    fn set_timeout(&mut self, _duration: std::time::Duration) {}
+    fn set_timeout(&mut self, _duration: Duration) {}
     fn clear_timeout(&mut self) {}
     fn pending_timeout(&self) -> bool {
         false
@@ -48,7 +55,7 @@ pub struct Dim {
 
 impl Dimensions for Dim {
     fn total_lines(&self) -> usize {
-        self.rows * 2
+        self.rows
     }
     fn screen_lines(&self) -> usize {
         self.rows
@@ -58,36 +65,88 @@ impl Dimensions for Dim {
     }
 }
 
-/// Общее состояние терминала.
+/// Ссылка под курсором при зажатом Ctrl: куски (строка вьюпорта, [start, end)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub segments: Vec<(usize, usize, usize)>,
+    pub url: String,
+}
+
+/// Общее состояние терминала (UI-поток и view через Arc<Mutex>).
 pub struct TermShared {
     pub term: Term<NoListener>,
     parser: Processor<NoListener>,
     pub dim: Dim,
+    /// размер, который view насчитал по границам виджета; воркер отправляет его в PTY
+    pub pending_pty: Option<(u16, u16)>,
+    /// поколение содержимого: меняется — кэш сетки перерисовывается
+    pub gen: u64,
+    /// панель в фокусе: сплошной курсор (иначе — контур)
+    pub focused: bool,
+    /// фаза мигания курсора (переключает подписка окна)
+    pub blink_on: bool,
+    pub hover_link: Option<Link>,
 }
 
 impl TermShared {
     pub fn new(cols: usize, rows: usize) -> Self {
         let dim = Dim { cols, rows };
-        let term = Term::new(TermConfig::default(), &dim, NoListener);
+        let config = TermConfig {
+            scrolling_history: SCROLLBACK,
+            ..TermConfig::default()
+        };
         Self {
-            term,
+            term: Term::new(config, &dim, NoListener),
             parser: Processor::new(),
             dim,
+            pending_pty: None,
+            gen: 0,
+            focused: true,
+            blink_on: true,
+            hover_link: None,
+        }
+    }
+
+    fn touch(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    /// Подгонка сетки под область виджета (вызывает view через `responsive`).
+    pub fn fit(&mut self, width: f32, height: f32) {
+        // промежуточная раскладка (окно ещё не получило размер) даёт крошки —
+        // сжатие сетки до 10 колонок необратимо обрезало бы историю
+        if width < 240.0 || height < 120.0 {
+            return;
+        }
+        let cols = (((width - 2.0 * PAD_X) / CELL_W) as usize).max(10);
+        let rows = (((height - 2.0 * PAD_Y) / CELL_H) as usize).max(4);
+        if cols != self.dim.cols || rows != self.dim.rows {
+            self.resize(cols, rows);
+            self.pending_pty = Some((cols as u16, rows as u16));
         }
     }
 
     pub fn feed(&mut self, data: &[u8]) {
         self.parser.advance(&mut self.term, data);
+        self.touch();
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if self.term.grid().display_offset() != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            self.touch();
+        }
     }
 
     pub fn scroll_display(&mut self, lines: i32) {
-        use alacritty_terminal::grid::Scroll;
         self.term.scroll_display(Scroll::Delta(lines));
+        self.touch();
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.dim = Dim { cols, rows };
         self.term.resize(Dim { cols, rows });
+        self.touch();
     }
 
     pub fn cols(&self) -> usize {
@@ -97,13 +156,147 @@ impl TermShared {
     pub fn rows(&self) -> usize {
         self.dim.rows
     }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.mode()
+    }
+
+    /// Выделенный текст (Ctrl+Shift+C).
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.term.selection.take().is_some() {
+            self.touch();
+        }
+    }
+
+    pub fn set_blink(&mut self, on: bool) {
+        self.blink_on = on;
+    }
+
+    fn wraps(&self, row: usize) -> bool {
+        let line = Line(row as i32 - self.term.grid().display_offset() as i32);
+        self.dim.cols > 0
+            && self.term.grid()[line][Column(self.dim.cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+    }
+
+    /// Логическая строка вокруг `row` (перенесённые экранные строки склеены):
+    /// текст + (строка, колонка) каждого символа.
+    fn logical_line(&self, row: usize) -> (String, Vec<(usize, usize)>) {
+        let mut first = row;
+        while first > 0 && self.wraps(first - 1) {
+            first -= 1;
+        }
+        let mut s = String::new();
+        let mut pos = Vec::new();
+        let mut r = first;
+        loop {
+            let line = Line(r as i32 - self.term.grid().display_offset() as i32);
+            for c in 0..self.dim.cols {
+                let cell = &self.term.grid()[line][Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+                pos.push((r, c));
+            }
+            if !self.wraps(r) || r + 1 >= self.dim.rows {
+                break;
+            }
+            r += 1;
+        }
+        (s, pos)
+    }
+
+    /// URL под ячейкой (row, col) — целиком, даже если перенесён на следующие строки.
+    pub fn link_at(&self, row: usize, col: usize) -> Option<Link> {
+        if row >= self.dim.rows {
+            return None;
+        }
+        let (s, pos) = self.logical_line(row);
+        url_spans(&s).into_iter().find_map(|(a, b)| {
+            // байтовые границы → индексы символов → (строка, колонка)
+            let ca = s[..a].chars().count();
+            let cb = s[..b].chars().count();
+            let cells = &pos[ca..cb];
+            if !cells.contains(&(row, col)) {
+                return None;
+            }
+            let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+            for &(r, c) in cells {
+                match segments.last_mut() {
+                    Some(seg) if seg.0 == r => seg.2 = c + 1,
+                    _ => segments.push((r, c, c + 1)),
+                }
+            }
+            Some(Link {
+                segments,
+                url: s[a..b].to_string(),
+            })
+        })
+    }
 }
 
-// ——— Виджет ———
+/// Ссылки в строке: (начало, конец) в байтах; хвостовая пунктуация отрезается.
+pub fn url_spans(s: &str) -> Vec<(usize, usize)> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s"'<>`│]+"#).unwrap());
+    re.find_iter(s)
+        .map(|m| {
+            let t = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '!', '?']);
+            (m.start(), m.start() + t.len())
+        })
+        .collect()
+}
+
+/// Кодирование событий мыши для TUI (xterm): SGR `CSI < b;x;y M/m` или X10.
+pub fn mouse_report(
+    mode: TermMode,
+    button: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    mods: keyboard::Modifiers,
+) -> Vec<u8> {
+    let mut b = button;
+    if mods.shift() {
+        b += 4;
+    }
+    if mods.alt() {
+        b += 8;
+    }
+    if mods.control() {
+        b += 16;
+    }
+    let (x, y) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        format!("\x1b[<{b};{x};{y}{}", if pressed { 'M' } else { 'm' }).into_bytes()
+    } else {
+        // X10/normal: отпускание = кнопка 3; координаты ограничены 223
+        let b = if pressed { b } else { 3 + (b & !3) };
+        let enc = |v: usize| (32 + v.min(223)) as u8;
+        vec![0x1b, b'[', b'M', 32 + b, enc(x), enc(y)]
+    }
+}
+
+// ——— виджет ———
 
 #[derive(Debug, Clone)]
 pub enum TermWidgetMsg {
-    Scroll(i32),
+    /// клик в панель — она становится активной
+    Focus,
+    /// байты для PTY (события мыши для TUI, стрелки alternate-scroll)
+    Input(Vec<u8>),
+    /// Ctrl+клик по ссылке
+    OpenUrl(String),
+    /// выделение/скролл изменили картинку — нужна перерисовка
+    Changed,
 }
 
 #[derive(Clone)]
@@ -117,163 +310,568 @@ impl TerminalWidget {
     }
 }
 
-#[derive(Default)]
-pub struct WidgetState;
+pub struct WidgetState {
+    cache: canvas::Cache,
+    drawn_gen: Cell<u64>,
+    drawn_size: Cell<Size>,
+    selecting: bool,
+    /// кнопка, зажатая в режиме мыши TUI (для drag-отчётов)
+    reporting: Option<u8>,
+    last_click: Option<(Instant, usize, usize, u8)>,
+    mods: keyboard::Modifiers,
+}
+
+impl Default for WidgetState {
+    fn default() -> Self {
+        Self {
+            cache: canvas::Cache::new(),
+            drawn_gen: Cell::new(u64::MAX),
+            drawn_size: Cell::new(Size::ZERO),
+            selecting: false,
+            reporting: None,
+            last_click: None,
+            mods: keyboard::Modifiers::empty(),
+        }
+    }
+}
+
+/// Позиция курсора мыши → (колонка, строка вьюпорта, сторона ячейки).
+fn cell_at(p: Point, s: &TermShared) -> (usize, usize, Side) {
+    let fx = ((p.x - PAD_X) / CELL_W).max(0.0);
+    let col = (fx as usize).min(s.dim.cols.saturating_sub(1));
+    let row = (((p.y - PAD_Y) / CELL_H).max(0.0) as usize).min(s.dim.rows.saturating_sub(1));
+    let side = if fx.fract() < 0.5 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    (col, row, side)
+}
+
+fn grid_point(s: &TermShared, col: usize, row: usize) -> GPoint {
+    GPoint::new(
+        Line(row as i32 - s.term.grid().display_offset() as i32),
+        Column(col),
+    )
+}
 
 impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
     type State = WidgetState;
 
     fn update(
         &self,
-        _state: &mut Self::State,
-        event: canvas::Event,
-        _bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> (canvas::event::Status, Option<M>) {
-        if let canvas::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) = event {
-            let lines = match delta {
-                iced::mouse::ScrollDelta::Lines { y, .. } => y as i32,
-                iced::mouse::ScrollDelta::Pixels { y, .. } => (y / CELL_H) as i32,
-            };
-            if lines != 0 {
-                return (
-                    canvas::event::Status::Captured,
-                    Some(M::from(TermWidgetMsg::Scroll(lines))),
-                );
+        st: &mut WidgetState,
+        event: Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> (Status, Option<M>) {
+        let msg = |m: TermWidgetMsg| Some(M::from(m));
+        if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
+            st.mods = m;
+            let mut s = self.shared.lock().unwrap();
+            if !m.control() && s.hover_link.take().is_some() {
+                s.touch();
+                return (Status::Ignored, msg(TermWidgetMsg::Changed));
             }
-            return (canvas::event::Status::Ignored, None);
+            return (Status::Ignored, None);
         }
-        (canvas::event::Status::Ignored, None)
+        let Event::Mouse(ev) = event else {
+            return (Status::Ignored, None);
+        };
+        let inside = cursor.position_in(bounds);
+        let mut s = self.shared.lock().unwrap();
+        let mode = s.mode();
+        // мышь TUI (claude/opencode включают режим) — Shift оставляет выделение нам
+        let app_mouse = mode.intersects(TermMode::MOUSE_MODE) && !st.mods.shift();
+
+        match ev {
+            mouse::Event::ButtonPressed(btn) => {
+                let Some(p) = inside else {
+                    return (Status::Ignored, None);
+                };
+                let (col, row, side) = cell_at(p, &s);
+                let code = match btn {
+                    Button::Left => 0,
+                    Button::Middle => 1,
+                    Button::Right => 2,
+                    _ => return (Status::Ignored, None),
+                };
+                if btn == Button::Left && st.mods.control() {
+                    if let Some(l) = s.link_at(row, col) {
+                        return (Status::Captured, msg(TermWidgetMsg::OpenUrl(l.url)));
+                    }
+                }
+                if app_mouse {
+                    st.reporting = Some(code);
+                    let bytes = mouse_report(mode, code, col, row, true, st.mods);
+                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
+                }
+                if btn != Button::Left {
+                    return (Status::Captured, msg(TermWidgetMsg::Focus));
+                }
+                // двойной клик — слово, тройной — строка (alacritty: Semantic/Lines)
+                let clicks = match st.last_click {
+                    Some((t, c, r, n))
+                        if t.elapsed() < Duration::from_millis(400) && c == col && r == row =>
+                    {
+                        n % 3 + 1
+                    }
+                    _ => 1,
+                };
+                st.last_click = Some((Instant::now(), col, row, clicks));
+                let ty = match clicks {
+                    2 => SelectionType::Semantic,
+                    3 => SelectionType::Lines,
+                    _ => SelectionType::Simple,
+                };
+                let point = grid_point(&s, col, row);
+                s.term.selection = Some(Selection::new(ty, point, side));
+                st.selecting = true;
+                s.touch();
+                (Status::Captured, msg(TermWidgetMsg::Focus))
+            }
+            mouse::Event::CursorMoved { .. } => {
+                let Some(p) = inside else {
+                    return (Status::Ignored, None);
+                };
+                let (col, row, side) = cell_at(p, &s);
+                if st.selecting {
+                    let point = grid_point(&s, col, row);
+                    if let Some(sel) = s.term.selection.as_mut() {
+                        sel.update(point, side);
+                    }
+                    s.touch();
+                    return (Status::Captured, msg(TermWidgetMsg::Changed));
+                }
+                if let Some(b) = st.reporting {
+                    if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                        let bytes = mouse_report(mode, 32 + b, col, row, true, st.mods);
+                        return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
+                    }
+                }
+                // подсветка ссылки под курсором при зажатом Ctrl
+                let link = if st.mods.control() {
+                    s.link_at(row, col)
+                } else {
+                    None
+                };
+                if link != s.hover_link {
+                    s.hover_link = link;
+                    s.touch();
+                    return (Status::Ignored, msg(TermWidgetMsg::Changed));
+                }
+                (Status::Ignored, None)
+            }
+            mouse::Event::ButtonReleased(btn) => {
+                if let Some(b) = st.reporting.take() {
+                    let p = cursor.position_in(bounds).unwrap_or(Point::ORIGIN);
+                    let (col, row, _) = cell_at(p, &s);
+                    let bytes = mouse_report(mode, b, col, row, false, st.mods);
+                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
+                }
+                if btn == Button::Left && st.selecting {
+                    st.selecting = false;
+                    if s.term.selection.as_ref().is_some_and(|x| x.is_empty()) {
+                        s.term.selection = None;
+                        s.touch();
+                    }
+                    return (Status::Captured, msg(TermWidgetMsg::Changed));
+                }
+                (Status::Ignored, None)
+            }
+            mouse::Event::WheelScrolled { delta } => {
+                let Some(p) = inside else {
+                    return (Status::Ignored, None);
+                };
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y.round() as i32,
+                    mouse::ScrollDelta::Pixels { y, .. } => (y / CELL_H).round() as i32,
+                };
+                if lines == 0 {
+                    return (Status::Captured, None);
+                }
+                let (col, row, _) = cell_at(p, &s);
+                if app_mouse {
+                    let code = if lines > 0 { 64 } else { 65 };
+                    let bytes: Vec<u8> = (0..lines.unsigned_abs().min(5))
+                        .flat_map(|_| mouse_report(mode, code, col, row, true, st.mods))
+                        .collect();
+                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
+                }
+                // alternate screen без мыши (less, man): колесо = стрелки
+                if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL)
+                {
+                    let app = mode.contains(TermMode::APP_CURSOR);
+                    let key: &[u8] = match (lines > 0, app) {
+                        (true, true) => b"\x1bOA",
+                        (true, false) => b"\x1b[A",
+                        (false, true) => b"\x1bOB",
+                        (false, false) => b"\x1b[B",
+                    };
+                    let bytes = key.repeat(lines.unsigned_abs().min(10) as usize);
+                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
+                }
+                s.scroll_display(lines * 3);
+                (Status::Captured, msg(TermWidgetMsg::Changed))
+            }
+            _ => (Status::Ignored, None),
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _st: &WidgetState,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> mouse::Interaction {
+        if !cursor.is_over(bounds) {
+            return mouse::Interaction::default();
+        }
+        if self.shared.lock().unwrap().hover_link.is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::Text
+        }
     }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        st: &WidgetState,
         renderer: &iced::Renderer,
         _theme: &iced::Theme,
         bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
+        _cursor: Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), BG);
-
-        let shared = self.shared.lock().unwrap();
-        let rc = shared.term.renderable_content();
-        let rows = shared.rows().min((bounds.height / CELL_H) as usize + 1);
-        let display_offset = rc.display_offset;
-
-        struct Run {
-            col: usize,
-            len: usize,
-            text: String,
-            fg: Color,
-            bg: Color,
+        let s = self.shared.lock().unwrap();
+        if st.drawn_gen.get() != s.gen || st.drawn_size.get() != bounds.size() {
+            st.cache.clear();
+            st.drawn_gen.set(s.gen);
+            st.drawn_size.set(bounds.size());
         }
-        let mut bg_rects: Vec<(Point, Size, Color)> = Vec::new();
-        let mut texts: Vec<canvas::Text> = Vec::new();
+        let grid = st.cache.draw(renderer, bounds.size(), |frame| {
+            draw_grid(frame, &s, bounds.size())
+        });
+        let mut overlay = canvas::Frame::new(renderer, bounds.size());
+        draw_cursor(&mut overlay, &s);
+        vec![grid, overlay.into_geometry()]
+    }
+}
 
-        // Идём строками видимой области через display_iter.
-        let mut cur: Option<(i32, Vec<Run>)> = None; // текущая строка (line.0) и её runs
-        let mut flush = |line_no: i32,
-                         runs: &mut Vec<Run>,
-                         texts: &mut Vec<canvas::Text>,
-                         bg_rects: &mut Vec<(Point, Size, Color)>| {
-            for run in runs.iter() {
-                let pos = Point::new(run.col as f32 * CELL_W, line_no as f32 * CELL_H);
-                if run.bg != BG {
-                    bg_rects.push((pos, Size::new(run.len as f32 * CELL_W, CELL_H), run.bg));
-                }
-                if !run.text.trim().is_empty() {
-                    texts.push(canvas::Text {
-                        content: run.text.clone(),
-                        position: pos,
-                        color: run.fg,
-                        size: iced::Pixels(FONT_SIZE),
-                        font: iced::Font::MONOSPACE,
-                        line_height: iced::widget::text::LineHeight::Absolute(iced::Pixels(CELL_H)),
-                        shaping: iced::widget::text::Shaping::Basic,
-                        ..Default::default()
-                    });
-                }
-            }
-            let _ = line_no;
-        };
-        let _ = &mut flush;
+struct Run {
+    col: usize,
+    len: usize,
+    text: String,
+    fg: Color,
+    bg: Color,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    /// колонка каждого символа `text` (широкий символ занимает две)
+    cols: Vec<usize>,
+}
 
-        for indexed in rc.display_iter {
-            let line = indexed.point.line;
-            let col = indexed.point.column.0;
-            if line.0 < 0 {
-                continue;
-            }
-            let viewport_row = (line.0 + display_offset as i32) as usize;
-            if viewport_row >= rows {
-                continue;
-            }
+fn draw_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
+    frame.fill_rectangle(Point::ORIGIN, size, BG);
+    let rc = s.term.renderable_content();
+    let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+    let display_offset = rc.display_offset as i32;
+    let sel = rc.selection;
 
-            // сброс накопленной строки при смене строки
-            let line_changed = match &cur {
-                Some((l, _)) => *l != line.0,
-                None => false,
-            };
-            if line_changed {
-                if let Some((l, mut runs)) = cur.take() {
-                    flush(l, &mut runs, &mut texts, &mut bg_rects);
-                }
-                cur = Some((line.0, Vec::new()));
-            }
-            if cur.is_none() {
-                cur = Some((line.0, Vec::new()));
-            }
-            let runs = &mut cur.as_mut().unwrap().1;
-
-            let cell = indexed.cell;
-            if cell.flags.contains(Flags::HIDDEN) {
-                continue;
-            }
-            let fg = color_of(&cell.fg, true, cell.flags.contains(Flags::DIM));
-            let bg = color_of(&cell.bg, false, false);
-
-            match runs.last_mut() {
-                Some(run) if run.fg == fg && run.bg == bg && run.col + run.len == col => {
-                    run.text.push(cell.c);
+    let mut lines: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
+    for indexed in rc.display_iter {
+        let point = indexed.point;
+        let vrow = point.line.0 + display_offset;
+        if vrow < 0 || vrow as usize >= rows {
+            continue;
+        }
+        let runs = &mut lines[vrow as usize];
+        let col = point.column.0;
+        let cell = indexed.cell;
+        // широкий символ (CJK/emoji) занимает 2 ячейки — спейсер не рисуем
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if let Some(run) = runs.last_mut() {
+                if run.col + run.len == col {
                     run.len += 1;
                 }
-                _ => {
-                    runs.push(Run {
-                        col,
-                        len: 1,
-                        text: cell.c.to_string(),
-                        fg,
-                        bg,
-                    });
-                }
             }
+            continue;
         }
-        // последняя строка
-        if let Some((l, mut runs)) = cur.take() {
-            flush(l, &mut runs, &mut texts, &mut bg_rects);
+        let (mut fg, mut bg) = (
+            color_of(&cell.fg, true, cell.flags.contains(Flags::DIM)),
+            color_of(&cell.bg, false, false),
+        );
+        if cell.flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
         }
+        if sel.is_some_and(|r| r.contains(point)) {
+            bg = blend(bg, SELECTION);
+        }
+        let c = if cell.flags.contains(Flags::HIDDEN) {
+            ' '
+        } else {
+            cell.c
+        };
+        let (bold, italic) = (
+            cell.flags.contains(Flags::BOLD),
+            cell.flags.contains(Flags::ITALIC),
+        );
+        let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+        let strike = cell.flags.contains(Flags::STRIKEOUT);
+        match runs.last_mut() {
+            Some(r)
+                if r.fg == fg
+                    && r.bg == bg
+                    && r.bold == bold
+                    && r.italic == italic
+                    && r.underline == underline
+                    && r.strike == strike
+                    && r.col + r.len == col =>
+            {
+                r.text.push(c);
+                r.cols.push(col);
+                r.len += 1;
+            }
+            _ => runs.push(Run {
+                col,
+                len: 1,
+                text: c.to_string(),
+                fg,
+                bg,
+                bold,
+                italic,
+                underline,
+                strike,
+                cols: vec![col],
+            }),
+        }
+    }
 
-        for (pos, size, color) in bg_rects {
-            frame.fill_rectangle(pos, size, color);
+    for (row, runs) in lines.iter().enumerate() {
+        let y = PAD_Y + row as f32 * CELL_H;
+        for run in runs {
+            let x = PAD_X + run.col as f32 * CELL_W;
+            let w = run.len as f32 * CELL_W;
+            if run.bg != BG {
+                frame.fill_rectangle(Point::new(x, y), Size::new(w, CELL_H), run.bg);
+            }
+            if run.underline {
+                frame.fill_rectangle(Point::new(x, y + CELL_H - 3.0), Size::new(w, 1.0), run.fg);
+            }
+            if run.strike {
+                frame.fill_rectangle(Point::new(x, y + CELL_H / 2.0), Size::new(w, 1.0), run.fg);
+            }
+            if run.text.trim().is_empty() {
+                continue;
+            }
+            draw_text(frame, run, y);
         }
-        for t in texts {
-            frame.fill_text(t);
-        }
+    }
 
-        // курсор
-        let cp = rc.cursor.point;
-        let cl = cp.line.0 + display_offset as i32;
-        if cl >= 0 && (cl as usize) < rows {
+    // ссылка под курсором (Ctrl): подчёркивание
+    if let Some(l) = &s.hover_link {
+        for &(row, start, end) in &l.segments {
             frame.fill_rectangle(
-                Point::new(cp.column.0 as f32 * CELL_W, cl as f32 * CELL_H),
-                Size::new(CELL_W, CELL_H),
-                Color::from_rgba(0.78, 0.79, 0.96, 0.35),
+                Point::new(
+                    PAD_X + start as f32 * CELL_W,
+                    PAD_Y + row as f32 * CELL_H + CELL_H - 2.0,
+                ),
+                Size::new((end - start) as f32 * CELL_W, 1.0),
+                crate::theme::BLUE,
             );
         }
+    }
 
-        vec![frame.into_geometry()]
+    // скроллбар истории: виден, когда прокручено вверх
+    let history = s.term.grid().history_size();
+    if display_offset > 0 && history > 0 {
+        let total = (history + s.rows()) as f32;
+        let h = (size.height * s.rows() as f32 / total).max(24.0);
+        let top = (size.height - h) * (1.0 - display_offset as f32 / history as f32);
+        frame.fill_rectangle(
+            Point::new(size.width - 6.0, top),
+            Size::new(4.0, h),
+            crate::theme::FG_FAINT,
+        );
+    }
+}
+
+fn draw_text(frame: &mut canvas::Frame, run: &Run, y: f32) {
+    let font = match (run.bold, run.italic) {
+        (true, _) => crate::theme::BOLD,
+        (false, true) => crate::theme::ITALIC,
+        _ => crate::theme::MONO,
+    };
+    let mut push = |content: String, col: usize, shaping| {
+        frame.fill_text(canvas::Text {
+            content,
+            position: Point::new(PAD_X + col as f32 * CELL_W, y),
+            color: run.fg,
+            size: iced::Pixels(FONT_SIZE),
+            font,
+            line_height: iced::widget::text::LineHeight::Absolute(iced::Pixels(CELL_H)),
+            shaping,
+            ..Default::default()
+        });
+    };
+    // ASCII — одним текстом (Basic, быстро); прочее — по символу в своей
+    // ячейке (Advanced: запасной шрифт для ⏺ ✻ ⎿ ★ — другой ширины,
+    // иначе он сдвинул бы остаток строки)
+    let mut ascii = String::new();
+    let mut ascii_col = 0;
+    for (ch, &col) in run.text.chars().zip(&run.cols) {
+        if ch.is_ascii() {
+            if ascii.is_empty() {
+                ascii_col = col;
+            }
+            ascii.push(ch);
+            continue;
+        }
+        if !ascii.trim().is_empty() {
+            push(
+                std::mem::take(&mut ascii),
+                ascii_col,
+                iced::widget::text::Shaping::Basic,
+            );
+        }
+        ascii.clear();
+        if ch != ' ' {
+            push(ch.to_string(), col, iced::widget::text::Shaping::Advanced);
+        }
+    }
+    if !ascii.trim().is_empty() {
+        push(ascii, ascii_col, iced::widget::text::Shaping::Basic);
+    }
+}
+
+/// Курсор по DECSCUSR: блок / балка / подчёркивание; контур — панель не в фокусе.
+fn draw_cursor(frame: &mut canvas::Frame, s: &TermShared) {
+    let rc = s.term.renderable_content();
+    let shape = rc.cursor.shape;
+    if shape == CursorShape::Hidden {
+        return;
+    }
+    let row = rc.cursor.point.line.0 + rc.display_offset as i32;
+    if row < 0 || row as usize >= s.rows() {
+        return;
+    }
+    let blinking = s.term.cursor_style().blinking;
+    if s.focused && blinking && !s.blink_on {
+        return;
+    }
+    let (x, y) = (
+        PAD_X + rc.cursor.point.column.0 as f32 * CELL_W,
+        PAD_Y + row as f32 * CELL_H,
+    );
+    let c = crate::theme::FG;
+    match (shape, s.focused) {
+        (CursorShape::Beam, _) => frame.fill_rectangle(Point::new(x, y), Size::new(2.0, CELL_H), c),
+        (CursorShape::Underline, _) => {
+            frame.fill_rectangle(Point::new(x, y + CELL_H - 2.0), Size::new(CELL_W, 2.0), c)
+        }
+        (CursorShape::HollowBlock, _) | (_, false) => frame.stroke(
+            &canvas::Path::rectangle(
+                Point::new(x + 0.5, y + 0.5),
+                Size::new(CELL_W - 1.0, CELL_H - 1.0),
+            ),
+            canvas::Stroke::default().with_color(c).with_width(1.0),
+        ),
+        _ => {
+            frame.fill_rectangle(
+                Point::new(x, y),
+                Size::new(CELL_W, CELL_H),
+                Color { a: 0.85, ..c },
+            );
+            // символ под блочным курсором — цветом фона
+            let cell = &s.term.grid()[rc.cursor.point];
+            if cell.c != ' ' && cell.c != '\0' {
+                frame.fill_text(canvas::Text {
+                    content: cell.c.to_string(),
+                    position: Point::new(x, y),
+                    color: BG,
+                    size: iced::Pixels(FONT_SIZE),
+                    font: crate::theme::MONO,
+                    line_height: iced::widget::text::LineHeight::Absolute(iced::Pixels(CELL_H)),
+                    shaping: iced::widget::text::Shaping::Advanced,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
+fn blend(under: Color, over: Color) -> Color {
+    let a = over.a;
+    Color {
+        r: under.r * (1.0 - a) + over.r * a,
+        g: under.g * (1.0 - a) + over.g * a,
+        b: under.b * (1.0 - a) + over.b * a,
+        a: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xterm_256_palette() {
+        let rgb = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        assert_eq!(rgb(indexed_color(16)), (0, 0, 0));
+        assert_eq!(rgb(indexed_color(21)), (0, 0, 255));
+        assert_eq!(rgb(indexed_color(196)), (255, 0, 0));
+        assert_eq!(rgb(indexed_color(231)), (255, 255, 255));
+        assert_eq!(rgb(indexed_color(232)), (8, 8, 8));
+    }
+
+    #[test]
+    fn links_in_row_map_to_columns() {
+        let mut t = TermShared::new(80, 5);
+        t.feed("см. https://github.com/o/r/pull/7, ок".as_bytes());
+        let l = t.link_at(0, 10).expect("ссылка под колонкой 10");
+        assert_eq!(l.url, "https://github.com/o/r/pull/7");
+        assert_eq!(l.segments, vec![(0, 4, 4 + l.url.len())]);
+        assert!(t.link_at(0, 1).is_none());
+    }
+
+    #[test]
+    fn wrapped_link_is_whole() {
+        // 20 колонок: ссылка переносится на вторую строку
+        let mut t = TermShared::new(20, 5);
+        t.feed(b"go https://example.com/a/very/long ok");
+        let l = t.link_at(1, 2).expect("клик по второй половине");
+        assert_eq!(l.url, "https://example.com/a/very/long");
+        assert_eq!(l.segments.len(), 2);
+        assert_eq!(t.link_at(0, 5).map(|l| l.url), Some(l.url));
+    }
+
+    #[test]
+    fn selection_copies_text() {
+        let mut t = TermShared::new(40, 5);
+        t.feed(b"hello world");
+        let p = |c| GPoint::new(Line(0), Column(c));
+        let mut sel = Selection::new(SelectionType::Simple, p(0), Side::Left);
+        sel.update(p(4), Side::Right);
+        t.term.selection = Some(sel);
+        assert_eq!(t.selection_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn mouse_reports() {
+        let sgr = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+        let none = keyboard::Modifiers::empty();
+        assert_eq!(mouse_report(sgr, 0, 4, 2, true, none), b"\x1b[<0;5;3M");
+        assert_eq!(mouse_report(sgr, 0, 4, 2, false, none), b"\x1b[<0;5;3m");
+        assert_eq!(
+            mouse_report(TermMode::MOUSE_REPORT_CLICK, 0, 0, 0, true, none),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
     }
 }
 
@@ -291,62 +889,61 @@ fn color_of(c: &VtColor, is_fg: bool, dim: bool) -> Color {
 }
 
 fn indexed_color(i: u8) -> Color {
-    let table: [(u8, u8, u8); 16] = [
-        (0x41, 0x48, 0x68),
-        (0xf7, 0x76, 0x8e),
-        (0x9e, 0xce, 0x6a),
-        (0xe0, 0xaf, 0x68),
-        (0x7a, 0xa2, 0xf7),
-        (0xbb, 0x9a, 0xf7),
-        (0x0d, 0xbc, 0xc9),
-        (0xa9, 0xb1, 0xd6),
-        (0x41, 0x48, 0x68),
-        (0xff, 0x7a, 0x93),
-        (0xb9, 0xf2, 0x7c),
-        (0xff, 0x9e, 0x64),
-        (0x7d, 0xa6, 0xff),
-        (0xbb, 0x9a, 0xf7),
-        (0x0d, 0xbc, 0xc9),
-        (0xc0, 0xca, 0xf5),
-    ];
-    if i < 16 {
-        let (r, g, b) = table[i as usize];
-        Color::from_rgb8(r, g, b)
-    } else {
-        let v = 8 + (i as u32 - 16) * 10;
-        Color::from_rgb8(v as u8, v as u8, v as u8)
+    match i {
+        0..=15 => crate::theme::ANSI[i as usize],
+        // xterm 6×6×6 куб: уровни 0, 95, 135, 175, 215, 255
+        16..=231 => {
+            let n = i - 16;
+            let lvl = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color::from_rgb8(lvl(n / 36), lvl(n / 6 % 6), lvl(n % 6))
+        }
+        // 24 оттенка серого: 8, 18, … 238
+        _ => {
+            let v = 8 + (i - 232) * 10;
+            Color::from_rgb8(v, v, v)
+        }
     }
 }
 
 fn named_color(n: NamedColor, is_fg: bool) -> Color {
+    use crate::theme::ANSI;
     use NamedColor::*;
+    let dim = |c: Color| Color::from_rgba(c.r * 0.66, c.g * 0.66, c.b * 0.66, c.a);
     match n {
-        Foreground | BrightForeground | DimForeground => FG,
-        Background | DimBlack if !is_fg => BG,
-        Black => Color::from_rgb8(0x41, 0x48, 0x68),
-        Red => Color::from_rgb8(0xf7, 0x76, 0x8e),
-        Green => Color::from_rgb8(0x9e, 0xce, 0x6a),
-        Yellow => Color::from_rgb8(0xe0, 0xaf, 0x68),
-        Blue => Color::from_rgb8(0x7a, 0xa2, 0xf7),
-        Magenta => Color::from_rgb8(0xbb, 0x9a, 0xf7),
-        Cyan => Color::from_rgb8(0x0d, 0xbc, 0xc9),
-        White => Color::from_rgb8(0xa9, 0xb1, 0xd6),
-        BrightBlack => Color::from_rgb8(0x1e, 0x1e, 0x2a),
-        BrightRed => Color::from_rgb8(0xff, 0x7a, 0x93),
-        BrightGreen => Color::from_rgb8(0xb9, 0xf2, 0x7c),
-        BrightYellow => Color::from_rgb8(0xff, 0x9e, 0x64),
-        BrightBlue => Color::from_rgb8(0x7d, 0xa6, 0xff),
-        BrightMagenta => Color::from_rgb8(0xbb, 0x9a, 0xf7),
-        BrightCyan => Color::from_rgb8(0x0d, 0xbc, 0xc9),
-        BrightWhite => Color::from_rgb8(0xc0, 0xca, 0xf5),
-        Cursor | DimRed | DimGreen | DimYellow | DimBlue | DimMagenta | DimCyan | DimWhite => {
+        Foreground | BrightForeground => FG,
+        DimForeground => dim(FG),
+        Background => {
             if is_fg {
                 FG
             } else {
                 BG
             }
         }
-        BrightBackground if !is_fg => BG,
-        BrightBackground => FG,
+        Cursor => FG,
+        // 0–7 обычные, 8–15 яркие — та же таблица, что и для индексов
+        Black => ANSI[0],
+        Red => ANSI[1],
+        Green => ANSI[2],
+        Yellow => ANSI[3],
+        Blue => ANSI[4],
+        Magenta => ANSI[5],
+        Cyan => ANSI[6],
+        White => ANSI[7],
+        BrightBlack => ANSI[8],
+        BrightRed => ANSI[9],
+        BrightGreen => ANSI[10],
+        BrightYellow => ANSI[11],
+        BrightBlue => ANSI[12],
+        BrightMagenta => ANSI[13],
+        BrightCyan => ANSI[14],
+        BrightWhite => ANSI[15],
+        DimBlack => dim(ANSI[0]),
+        DimRed => dim(ANSI[1]),
+        DimGreen => dim(ANSI[2]),
+        DimYellow => dim(ANSI[3]),
+        DimBlue => dim(ANSI[4]),
+        DimMagenta => dim(ANSI[5]),
+        DimCyan => dim(ANSI[6]),
+        DimWhite => dim(ANSI[7]),
     }
 }

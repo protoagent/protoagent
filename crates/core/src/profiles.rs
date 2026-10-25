@@ -14,6 +14,9 @@ pub struct Profile {
     pub launch: String,
     #[serde(default)]
     pub resume: String,
+    /// продолжить чужой (живой) разговор копией с новым id; пусто — не умеет
+    #[serde(default)]
+    pub fork: String,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -71,8 +74,9 @@ pub struct ExtractPattern {
 pub const CLAUDE_TOML: &str = r#"
 name = "claude"
 description = "Claude Code"
-launch = "claude"
+launch = "claude --session-id {session_id}"
 resume = "claude --resume {session_id}"
+fork = "claude --resume {session_id} --fork-session"
 
 [detect]
 kind = "file-glob"
@@ -145,18 +149,37 @@ impl Profile {
         Ok(())
     }
 
-    pub fn launch_cmd(&self) -> String {
-        self.launch.clone()
+    /// Профиль сам назначает id новой сессии (`{session_id}` в launch) —
+    /// клиент генерирует UUID до запуска, детект не нужен.
+    pub fn preassigned_id(&self) -> Option<String> {
+        self.launch
+            .contains("{session_id}")
+            .then(crate::store::new_uuid)
+    }
+
+    /// Запуск новой сессии; session_id нужен, если профиль его назначает.
+    pub fn launch_cmd(&self, session_id: &str) -> String {
+        fill(&self.launch, session_id)
+    }
+
+    /// Форк разговора `from` (новый id найдёт discovery). None — профиль не умеет.
+    pub fn fork_cmd(&self, from: &str) -> Option<String> {
+        (!self.fork.is_empty() && !from.is_empty()).then(|| fill(&self.fork, from))
     }
 
     pub fn resume_cmd(&self, session_id: &str) -> String {
         if session_id.is_empty() || self.resume.is_empty() {
-            return self.launch.clone();
+            return self.launch_cmd(session_id);
         }
-        self.resume
-            .replace("{session_id}", session_id)
-            .replace("{workdir}", "$PWD")
+        fill(&self.resume, session_id)
     }
+}
+
+/// session_id приходит из файлов/сокета — в `sh -c` только в кавычках.
+fn fill(template: &str, session_id: &str) -> String {
+    template
+        .replace("{session_id}", &crate::budgets::shell_quote(session_id))
+        .replace("{workdir}", "\"$PWD\"")
 }
 
 fn protoagent_core_paths_claude_projects() -> String {
@@ -193,9 +216,12 @@ pub fn load_all(project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
 
     let mut dirs: Vec<PathBuf> = vec![crate::paths::home().join("agents.d")];
     if let Some(d) = project_dir {
-        dirs.push(d.join(".protoagent").join("agents.d"));
+        let pd = d.join(".protoagent").join("agents.d");
+        if pd != dirs[0] {
+            dirs.push(pd); // проект = $HOME: это и есть домашний слой
+        }
     }
-    for dir in dirs {
+    for (layer, dir) in dirs.into_iter().enumerate() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
@@ -213,6 +239,25 @@ pub fn load_all(project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
                     continue;
                 }
             };
+            // проектный слой (чужой репозиторий) не может подменить команды
+            // известного профиля — только наложить budgets/extract или добавить новый
+            let name = toml::from_str::<toml::Value>(&content)
+                .ok()
+                .and_then(|v| v.get("name")?.as_str().map(String::from));
+            if let Some(existing) = profiles
+                .iter_mut()
+                .find(|x| layer > 0 && Some(&x.name) == name.as_ref())
+            {
+                match toml::from_str::<Overlay>(&content) {
+                    Ok(o) => o.apply(existing),
+                    Err(e) => warnings.push(format!(
+                        "{}: project layer may only set budgets/extract of \"{}\": {e}",
+                        f.display(),
+                        existing.name
+                    )),
+                }
+                continue;
+            }
             match toml::from_str::<Profile>(&content) {
                 Ok(mut p) => {
                     p.expand_tilde_and_placeholders();
@@ -228,6 +273,56 @@ pub fn load_all(project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
         }
     }
     (profiles, warnings)
+}
+
+/// Наложение проектного слоя на известный профиль: только безопасные поля.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlay {
+    #[allow(dead_code)]
+    name: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    description: Option<String>,
+    #[serde(default)]
+    budgets: Option<Budgets>,
+    #[serde(default)]
+    extract: Option<ExtractCfg>,
+}
+
+impl Overlay {
+    fn apply(self, p: &mut Profile) {
+        if let Some(b) = self.budgets {
+            p.budgets.memory_max = b.memory_max.or(p.budgets.memory_max.take());
+            p.budgets.memory_high = b.memory_high.or(p.budgets.memory_high.take());
+            p.budgets.pids_max = b.pids_max.or(p.budgets.pids_max);
+        }
+        if let Some(x) = self.extract {
+            p.extract.enabled = x.enabled;
+            p.extract.patterns.extend(x.patterns);
+        }
+    }
+}
+
+/// Бюджет в проектный слой (`agents.d/budget-<agent>.toml`) — «Apply» в UI.
+pub fn write_project_budget(
+    project_dir: &str,
+    agent: &str,
+    high: &str,
+    max: &str,
+) -> Result<PathBuf> {
+    let path = PathBuf::from(project_dir)
+        .join(".protoagent")
+        .join("agents.d")
+        .join(format!("budget-{agent}.toml"));
+    let overlay = toml::toml! {
+        name = agent
+        [budgets]
+        memory_high = high
+        memory_max = max
+    };
+    crate::paths::atomic_write(&path, toml::to_string(&overlay)?.as_bytes())?;
+    Ok(path)
 }
 
 pub fn resolve(profiles: &[Profile], name: &str) -> Result<Profile> {
