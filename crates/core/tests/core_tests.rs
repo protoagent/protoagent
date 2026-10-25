@@ -152,10 +152,18 @@ fn assignment_crud_and_index() {
     let dir = proj.join(".protoagent/assignments");
     std::fs::write(dir.join("deadbeef.extracted.json"), "[]").unwrap();
     std::fs::write(dir.join("deadbeef.stats.json"), "{}").unwrap();
+    // история вывода — в общем logs/; демон недоступен → удаляет сам store
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("deadbeef.log"), [0u8; 100]).unwrap();
+    std::fs::write(logs.join("deadbeef.log.2"), [0u8; 50]).unwrap();
+    assert!(store.data_bytes("deadbeef") >= 150 + 2);
     store.delete("t1").unwrap();
     assert!(
         !dir.join("deadbeef.extracted.json").exists() && !dir.join("deadbeef.stats.json").exists()
     );
+    assert!(!logs.join("deadbeef.log").exists() && !logs.join("deadbeef.log.2").exists());
+    assert_eq!(store.data_bytes("deadbeef"), 0);
     let idx: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
     assert_eq!(idx["assignments"].as_array().unwrap().len(), 0);

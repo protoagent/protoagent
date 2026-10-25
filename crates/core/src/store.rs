@@ -228,13 +228,34 @@ impl Store {
             .any(|a| a.name == name)
     }
 
-    /// Удаление задания со всеми его файлами в папке: JSON, артефакты, статистика.
-    /// Разговор в хранилище самого агента не трогается.
+    /// Все данные задания на диске: JSON, артефакты, статистика, история вывода.
+    /// Один список и для размера в дашборде, и для удаления — не разойдутся.
+    pub fn data_files(&self, id: &str) -> Vec<PathBuf> {
+        let mut v = vec![
+            self.path(id),
+            self.dir.join(format!("{id}.extracted.json")),
+            self.dir.join(format!("{id}.stats.json")),
+        ];
+        v.extend(crate::paths::session_logs(&crate::paths::logs_dir(), id));
+        v
+    }
+
+    /// Сколько задание занимает на диске (байты).
+    pub fn data_bytes(&self, id: &str) -> u64 {
+        self.data_files(id)
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    /// Удаление задания со всеми его данными, включая логи (на случай, если демон
+    /// недоступен и сам их не стёр). Разговор в хранилище самого агента не трогается.
     pub fn delete(&self, key: &str) -> Result<Assignment> {
         let a = self.get(key)?;
         std::fs::remove_file(self.path(&a.id))?;
-        for ext in ["extracted.json", "stats.json"] {
-            let _ = std::fs::remove_file(self.dir.join(format!("{}.{ext}", a.id)));
+        for p in self.data_files(&a.id) {
+            let _ = std::fs::remove_file(p);
         }
         self.remove_from_index(&a.id)?;
         Ok(a)

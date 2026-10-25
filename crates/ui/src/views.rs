@@ -1433,6 +1433,12 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
         },
         theme::FG_DIM,
     ));
+    col = col.push(h5("Stored data", false));
+    col = col.push(kv(
+        "log, artifacts, stats",
+        bytes(p.data_bytes.get(&a.id).copied().unwrap_or(0)),
+        theme::YELLOW,
+    ));
     if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
         col = col.push(h5("Temp folder", false));
         col = col.push(kv("size", bytes(i.tmp_bytes), theme::YELLOW));
