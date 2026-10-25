@@ -232,7 +232,8 @@ pub struct Event {
 pub enum Msg {
     Tick,
     HomeLoaded(HomeData),
-    KeyInput(keyboard::Key, keyboard::Modifiers),
+    /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
+    KeyInput(keyboard::Key, keyboard::Key, keyboard::Modifiers),
     WindowResized(f32),
     // навигация
     GoHome,
@@ -628,7 +629,19 @@ impl App {
         let mut subs = vec![
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
-            keyboard::on_key_press(|key, modifiers| Some(Msg::KeyInput(key, modifiers))),
+            // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
+            iced::event::listen_with(|e, status, _| match (e, status) {
+                (
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key,
+                        modified_key,
+                        modifiers,
+                        ..
+                    }),
+                    iced::event::Status::Ignored,
+                ) => Some(Msg::KeyInput(key, modified_key, modifiers)),
+                _ => None,
+            }),
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
@@ -709,7 +722,7 @@ impl App {
                 self.window_w = w;
                 Task::none()
             }
-            Msg::KeyInput(key, modifiers) => self.handle_key(key, modifiers),
+            Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
             Msg::CtrlHeld(on) => {
                 self.ctrl_held = on;
                 Task::none()
@@ -1515,7 +1528,12 @@ impl App {
 
     // ——— клавиатура ———
 
-    fn handle_key(&mut self, key: keyboard::Key, m: keyboard::Modifiers) -> Task<Msg> {
+    fn handle_key(
+        &mut self,
+        key: keyboard::Key,
+        typed: keyboard::Key,
+        m: keyboard::Modifiers,
+    ) -> Task<Msg> {
         debug(&format!(
             "key {key:?} {m:?} screen={:?} focused={:?}",
             self.screen,
@@ -1612,7 +1630,9 @@ impl App {
                     .mode()
                     .contains(alacritty_terminal::term::TermMode::APP_CURSOR)
             });
-            if let Some(bytes) = key_to_input(&key, m) {
+            // с Ctrl — латинская буква без Shift (^C), иначе — набранный символ
+            let k = if m.control() { &key } else { &typed };
+            if let Some(bytes) = key_to_input(k, m) {
                 return Task::done(Msg::TermKey(app_cursor_keys(bytes, app_cursor)));
             }
         }
