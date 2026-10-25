@@ -1186,7 +1186,14 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
     let shared = Arc::clone(&t.shared);
     let id = t.id.clone();
     let body = responsive(move |size| {
-        shared.lock().unwrap().fit(size.width, size.height);
+        let resized = {
+            let mut s = shared.lock().unwrap();
+            s.fit(size.width, size.height);
+            s.pending_pty.is_some()
+        };
+        if resized {
+            crate::term_cmd(&id, crate::TermCmd::Wake);
+        }
         let id = id.clone();
         // canvas по умолчанию 100×100 px — растягиваем на всю область
         iced::Element::new(

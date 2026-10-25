@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use crossbeam_channel::Receiver;
 
 pub fn sock_path() -> PathBuf {
     if let Ok(v) = std::env::var("PROTOAGENT_HOME") {
@@ -286,7 +286,7 @@ impl Connection {
         v["id"] = serde_json::json!(id);
         write_frame(&mut self.stream, serde_json::to_vec(&v)?.as_slice(), false)?;
 
-        let (tx, rx) = std::sync::mpsc::channel::<AttachFrame>();
+        let (tx, rx) = crossbeam_channel::unbounded::<AttachFrame>();
         loop {
             let (binary, payload) = read_frame(&mut self.stream)?;
             if binary {
@@ -384,8 +384,8 @@ impl AttachStream {
                     sink.flush().ok();
                 }
                 Ok(AttachFrame::Event(ev)) => return Ok(Some(self.track(ev))),
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(crossbeam_channel::TryRecvError::Empty) => return Ok(None),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     bail!("connection closed")
                 }
             }
@@ -401,8 +401,8 @@ impl AttachStream {
                     on_output(&data)
                 }
                 Ok(AttachFrame::Event(ev)) => return Ok(Some(self.track(ev))),
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(crossbeam_channel::TryRecvError::Empty) => return Ok(None),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     bail!("connection closed")
                 }
             }
@@ -415,6 +415,14 @@ impl AttachStream {
             self.cursor = offset;
         }
         ev
+    }
+
+    /// Блокирует, пока не придёт кадр attach или сообщение в `other` (ничего не забирает).
+    pub fn wait_ready<T>(&self, other: &Receiver<T>, timeout: std::time::Duration) {
+        let mut sel = crossbeam_channel::Select::new();
+        sel.recv(&self.rx);
+        sel.recv(other);
+        let _ = sel.ready_timeout(timeout);
     }
 
     pub fn send_input(&mut self, data: &[u8]) -> Result<()> {

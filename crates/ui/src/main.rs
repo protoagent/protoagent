@@ -25,10 +25,12 @@ pub use workspace::{TermScreen, Workspace};
 #[derive(Debug, Clone)]
 enum TermCmd {
     Input(Vec<u8>),
+    /// разбудить воркер: появился pending_pty (resize)
+    Wake,
 }
 
 /// Каналы команд в воркеры открытых терминалов: id сессии → отправитель.
-static CMD_TX: Mutex<Option<HashMap<String, std::sync::mpsc::Sender<TermCmd>>>> = Mutex::new(None);
+static CMD_TX: Mutex<Option<HashMap<String, crossbeam_channel::Sender<TermCmd>>>> = Mutex::new(None);
 
 fn term_cmd(id: &str, cmd: TermCmd) {
     let map = CMD_TX.lock().unwrap();
@@ -60,7 +62,7 @@ fn worker_loop(
     id: String,
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
-    cmd_rx: std::sync::mpsc::Receiver<TermCmd>,
+    cmd_rx: crossbeam_channel::Receiver<TermCmd>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
 ) {
     use protoagent_protocol::client::AttachEvent;
@@ -98,9 +100,17 @@ fn worker_loop(
             let _ = stream.send_resize(c, r);
         }
         let exited = loop {
-            while let Ok(TermCmd::Input(d)) = cmd_rx.try_recv() {
-                restart_ok = true;
-                let _ = stream.send_input(&d);
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(TermCmd::Input(d)) => {
+                        restart_ok = true;
+                        let _ = stream.send_input(&d);
+                    }
+                    Ok(TermCmd::Wake) => {}
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    // иначе wait_ready возвращался бы сразу — холостой цикл
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+                }
             }
             if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
                 let _ = stream.send_resize(c, r);
@@ -147,7 +157,8 @@ fn worker_loop(
             if tx.is_closed() {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
+            stream.wait_ready(&cmd_rx, std::time::Duration::from_millis(500));
         };
         cursor = stream.cursor;
         drop(stream);
@@ -158,12 +169,13 @@ fn worker_loop(
         // агент завершился: клавиша → resume; Restart снаружи → сессия снова running
         loop {
             match cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(TermCmd::Wake) => {}
                 Ok(TermCmd::Input(_)) => {
                     restart_ok = true;
                     let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connecting));
                     break;
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     if tx.is_closed() {
                         return;
                     }
@@ -175,7 +187,7 @@ fn worker_loop(
                         break;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
             }
         }
     }
@@ -622,7 +634,7 @@ impl App {
                 iced::stream::channel(64, move |mut out| async move {
                     use iced::futures::SinkExt;
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-                    let (ctx, crx) = std::sync::mpsc::channel();
+                    let (ctx, crx) = crossbeam_channel::unbounded();
                     CMD_TX
                         .lock()
                         .unwrap()

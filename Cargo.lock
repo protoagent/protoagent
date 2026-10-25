@@ -3065,6 +3065,7 @@ name = "protoagent-protocol"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
  "libc",
  "serde",
  "serde_json",
@@ -3092,6 +3093,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "arboard",
+ "crossbeam-channel",
  "iced",
  "libc",
  "protoagent-core",

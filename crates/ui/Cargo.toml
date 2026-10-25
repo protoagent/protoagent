@@ -12,6 +12,7 @@ name = "protoagent_ui_lib"
 path = "src/lib.rs"
 
 [dependencies]
+crossbeam-channel = { workspace = true }
 protoagent-protocol = { path = "../protocol" }
 protoagent-core = { path = "../core" }
 anyhow = { workspace = true }

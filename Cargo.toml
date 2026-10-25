@@ -17,6 +17,10 @@ regex = "1"
 toml = "0.8"
 crossbeam-channel = "0.5"
 
+# зависимости (iced/wgpu/cosmic-text/alacritty) в debug в разы медленнее — оптимизируем их, свой код собирается быстро
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

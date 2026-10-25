@@ -15,7 +15,7 @@ use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, P
 use iced::mouse::{self, Button, Cursor};
 use iced::widget::canvas::{self, event::Status, Event};
 use iced::{keyboard, Color, Point, Rectangle, Size};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -128,7 +128,7 @@ impl TermShared {
 
     pub fn feed(&mut self, data: &[u8]) {
         self.parser.advance(&mut self.term, data);
-        self.touch();
+        self.gen = self.gen.wrapping_add(1);
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -311,7 +311,9 @@ impl TerminalWidget {
 }
 
 pub struct WidgetState {
-    cache: canvas::Cache,
+    /// по кэшу на строку: эхо нажатия перешейпивает одну строку, а не экран
+    /// (хэш содержимого строки, её кэш)
+    rows: RefCell<Vec<(u64, canvas::Cache)>>,
     drawn_gen: Cell<u64>,
     drawn_size: Cell<Size>,
     selecting: bool,
@@ -324,7 +326,7 @@ pub struct WidgetState {
 impl Default for WidgetState {
     fn default() -> Self {
         Self {
-            cache: canvas::Cache::new(),
+            rows: RefCell::new(Vec::new()),
             drawn_gen: Cell::new(u64::MAX),
             drawn_size: Cell::new(Size::ZERO),
             selecting: false,
@@ -542,18 +544,42 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<canvas::Geometry> {
+        let size = bounds.size();
         let s = self.shared.lock().unwrap();
-        if st.drawn_gen.get() != s.gen || st.drawn_size.get() != bounds.size() {
-            st.cache.clear();
-            st.drawn_gen.set(s.gen);
-            st.drawn_size.set(bounds.size());
+        let s = &*s;
+        let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+        let mut caches = st.rows.borrow_mut();
+        if st.drawn_size.get() != size || caches.len() != rows {
+            *caches = (0..rows).map(|_| (0, canvas::Cache::new())).collect();
+            st.drawn_size.set(size);
         }
-        let grid = st.cache.draw(renderer, bounds.size(), |frame| {
-            draw_grid(frame, &s, bounds.size())
-        });
-        let mut overlay = canvas::Frame::new(renderer, bounds.size());
-        draw_cursor(&mut overlay, &s);
-        vec![grid, overlay.into_geometry()]
+        let lines = OnceCell::new();
+        // содержимое сменилось — перешейпить только строки с другим хэшем
+        if st.drawn_gen.get() != s.gen {
+            let ls = lines.get_or_init(|| build_lines(s, rows));
+            for ((h, cache), runs) in caches.iter_mut().zip(ls) {
+                let nh = row_hash(runs);
+                if *h != nh {
+                    *h = nh;
+                    cache.clear();
+                }
+            }
+            st.drawn_gen.set(s.gen);
+        }
+        let mut base = canvas::Frame::new(renderer, size);
+        base.fill_rectangle(Point::ORIGIN, size, BG);
+        let mut out = vec![base.into_geometry()];
+        for (row, (_, cache)) in caches.iter().enumerate() {
+            out.push(cache.draw(renderer, size, |frame| {
+                let lines = lines.get_or_init(|| build_lines(s, rows));
+                draw_row(frame, &lines[row], row)
+            }));
+        }
+        let mut overlay = canvas::Frame::new(renderer, size);
+        draw_overlay(&mut overlay, s, size);
+        draw_cursor(&mut overlay, s);
+        out.push(overlay.into_geometry());
+        out
     }
 }
 
@@ -571,10 +597,8 @@ struct Run {
     cols: Vec<usize>,
 }
 
-fn draw_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
-    frame.fill_rectangle(Point::ORIGIN, size, BG);
+fn build_lines(s: &TermShared, rows: usize) -> Vec<Vec<Run>> {
     let rc = s.term.renderable_content();
-    let rows = s.rows().min((size.height / CELL_H) as usize + 1);
     let display_offset = rc.display_offset as i32;
     let sel = rc.selection;
 
@@ -647,8 +671,25 @@ fn draw_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
         }
     }
 
-    for (row, runs) in lines.iter().enumerate() {
-        let y = PAD_Y + row as f32 * CELL_H;
+    lines
+}
+
+fn row_hash(runs: &[Run]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for r in runs {
+        (r.col, &r.text, r.bold, r.italic, r.underline, r.strike).hash(&mut h);
+        for c in [r.fg, r.bg] {
+            c.into_rgba8().hash(&mut h);
+        }
+    }
+    // 0 — «ещё не рисовали»
+    h.finish() | 1
+}
+
+fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize) {
+    let y = PAD_Y + row as f32 * CELL_H;
+    {
         for run in runs {
             let x = PAD_X + run.col as f32 * CELL_W;
             let w = run.len as f32 * CELL_W;
@@ -667,7 +708,10 @@ fn draw_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
             draw_text(frame, run, y);
         }
     }
+}
 
+fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
+    let display_offset = s.term.grid().display_offset() as i32;
     // ссылка под курсором (Ctrl): подчёркивание
     if let Some(l) = &s.hover_link {
         for &(row, start, end) in &l.segments {
@@ -947,3 +991,4 @@ fn named_color(n: NamedColor, is_fg: bool) -> Color {
         DimWhite => dim(ANSI[7]),
     }
 }
+
