@@ -346,6 +346,7 @@ pub enum Msg {
     OpenSettings,
     CtrlHeld(bool),
     SetScale(f64),
+    SetCtrlScroll(u32),
     // терминал (id сессии — у событий воркера и виджета)
     /// воркер дописал вывод в TermShared — перерисовка
     TermOutput(String),
@@ -413,6 +414,8 @@ pub struct App {
     pub window_w: f32,
     /// масштаб интерфейса (настройки)
     pub scale: f64,
+    /// строк за щелчок колеса с Ctrl (настройки)
+    pub ctrl_scroll: u32,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
     saved: UiState,
@@ -447,6 +450,7 @@ impl Default for App {
             rates: HashMap::new(),
             window_w: 1440.0,
             scale: theme::UI_SCALE,
+            ctrl_scroll: data::default_ctrl_scroll(),
             restore: None,
             saved: UiState::default(),
         }
@@ -488,6 +492,7 @@ impl App {
             rail_w: ui.rail_w.clamp(160.0, 520.0),
             insp_w: ui.insp_w.clamp(220.0, 640.0),
             scale: ui.scale.clamp(0.8, 2.0),
+            ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             restore: Some(ui.clone()),
             saved: ui,
             ..Default::default()
@@ -586,6 +591,7 @@ impl App {
                 density: self.density,
                 new_agent: self.new_agent.clone(),
                 scale: self.scale,
+                ctrl_scroll: self.ctrl_scroll,
                 launch: self.launch.clone(),
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
@@ -601,6 +607,7 @@ impl App {
             tabs: self.ws.save(),
             active_tab: self.ws.active,
             scale: self.scale,
+            ctrl_scroll: self.ctrl_scroll,
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
@@ -1157,6 +1164,10 @@ impl App {
                 self.scale = x;
                 Task::none()
             }
+            Msg::SetCtrlScroll(n) => {
+                self.ctrl_scroll = n;
+                Task::none()
+            }
             Msg::CloseModal => {
                 self.modal = None;
                 Task::none()
@@ -1283,7 +1294,8 @@ impl App {
                 self.after_close()
             }
             Msg::CycleTab(d) => {
-                self.ws.cycle_tab(d);
+                let path = self.current_project_path();
+                self.ws.cycle_tab(d, path.as_deref());
                 Task::none()
             }
             Msg::PaneClicked(pane) => {
@@ -1774,6 +1786,7 @@ impl App {
                 kind,
                 &self.fields,
                 self.scale,
+                self.ctrl_scroll,
                 self.density,
                 &self.launch,
             ));

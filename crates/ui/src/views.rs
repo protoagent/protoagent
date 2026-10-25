@@ -1152,11 +1152,17 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         ));
     row![
         w::dot(cs),
-        if focused {
-            w::bold(short(&name, 28), 12.0, theme::FG)
-        } else {
-            w::t(short(&name, 28), 12.0, theme::FG_DIM)
-        },
+        // название занимает всё свободное место, обрезается только по краю
+        container(
+            if focused {
+                w::bold(name, 12.0, theme::FG)
+            } else {
+                w::t(name, 12.0, theme::FG_DIM)
+            }
+            .wrapping(iced::widget::text::Wrapping::None)
+        )
+        .width(Length::Fill)
+        .clip(true),
         w::btn_text(project, 11.5, B::Link).on_press(Msg::OpenProject(path.clone())),
         // роль и состояние — только когда есть что сказать («connected» — норма)
         w::t(
@@ -1175,7 +1181,6 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
             11.0,
             theme::FG_FAINT
         ),
-        horizontal_space(),
         stats,
         actions,
     ]
@@ -1190,6 +1195,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
     // сетка подгоняется под реальную область виджета; размер уходит в PTY через воркер
     let shared = Arc::clone(&t.shared);
     let id = t.id.clone();
+    let ctrl_scroll = app.ctrl_scroll;
     let body = responsive(move |size| {
         let resized = {
             let mut s = shared.lock().unwrap();
@@ -1202,7 +1208,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
         let id = id.clone();
         // canvas по умолчанию 100×100 px — растягиваем на всю область
         iced::Element::new(
-            iced::widget::canvas(TerminalWidget::new(Arc::clone(&shared)))
+            iced::widget::canvas(TerminalWidget::new(Arc::clone(&shared), ctrl_scroll))
                 .width(Length::Fill)
                 .height(Length::Fill),
         )

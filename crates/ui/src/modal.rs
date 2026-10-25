@@ -124,6 +124,7 @@ pub fn view<'a>(
     kind: &Kind,
     f: &Fields,
     scale: f64,
+    ctrl_scroll: u32,
     density: protoagent_ui_lib::theme::Density,
     launch: &crate::data::LaunchOpts,
 ) -> Element<'a, Msg> {
@@ -320,6 +321,13 @@ pub fn view<'a>(
                 let on = (scale - x).abs() < 0.01;
                 scales = scales.push(w::btn_text(label, 12.0, if on { B::Primary } else { B::Normal }).on_press(Msg::SetScale(x)));
             }
+            let mut ctrl = row![w::t("Ctrl + wheel, lines", 12.5, theme::FG_DIM), iced::widget::horizontal_space()]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            for n in [3, 5, 10, 20, 50] {
+                let style = if n == ctrl_scroll { B::Primary } else { B::Normal };
+                ctrl = ctrl.push(w::btn_text(n.to_string(), 12.0, style).on_press(Msg::SetCtrlScroll(n)));
+            }
             let dens = row![
                 w::t("Density", 12.5, theme::FG_DIM),
                 iced::widget::horizontal_space(),
@@ -338,6 +346,7 @@ pub fn view<'a>(
             column![
                 w::bold("Settings", 15.0, theme::FG),
                 scales,
+                ctrl,
                 dens,
                 w::hline(theme::BORDER),
                 w::h4("Keyboard shortcuts"),

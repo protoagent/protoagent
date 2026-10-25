@@ -431,6 +431,13 @@ pub struct UiState {
     pub rail_w: f32,
     #[serde(default = "default_insp_w")]
     pub insp_w: f32,
+    /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
+    #[serde(default = "default_ctrl_scroll")]
+    pub ctrl_scroll: u32,
+}
+
+pub fn default_ctrl_scroll() -> u32 {
+    10
 }
 
 fn default_insp_w() -> f32 {
@@ -500,6 +507,7 @@ impl Default for UiState {
             tabs: Vec::new(),
             active_tab: 0,
             scale: default_scale(),
+            ctrl_scroll: default_ctrl_scroll(),
         }
     }
 }

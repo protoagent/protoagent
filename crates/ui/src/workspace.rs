@@ -163,12 +163,18 @@ impl Workspace {
         }
     }
 
-    pub fn cycle_tab(&mut self, d: i32) {
+    /// Следующая вкладка того же проекта (`path`); чужие пропускаются.
+    pub fn cycle_tab(&mut self, d: i32, path: Option<&str>) {
         let n = self.tabs.len() as i32;
-        if n == 0 {
-            return;
+        for k in 1..=n {
+            let i = (self.active as i32 + d * k).rem_euclid(n) as usize;
+            let t = &self.tabs[i];
+            let tp = t.grid.get(t.focus).and_then(|id| self.terms.get(id));
+            if path.is_none() || tp.is_some_and(|x| Some(x.path.as_str()) == path) {
+                self.active = i;
+                break;
+            }
         }
-        self.active = (self.active as i32 + d).rem_euclid(n) as usize;
         self.sync_focus();
     }
 
