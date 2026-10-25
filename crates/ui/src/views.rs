@@ -296,7 +296,7 @@ fn rail(app: &App) -> El<'_> {
     match proj {
         Some(p) if !p.assignments.is_empty() => {
             let open_id = app.ws.focused_id();
-            for a in &p.assignments {
+            for (i, a) in p.assignments.iter().enumerate() {
                 let status = a.effective_status(&p.daemon_status);
                 let active =
                     matches!(app.screen, Screen::Terminal) && open_id == Some(a.id.as_str());
@@ -312,7 +312,12 @@ fn rail(app: &App) -> El<'_> {
                 }
                 col = col.push(w::accent_left(
                     w::btn(
-                        row![w::dot(&status), name,]
+                        row![w::dot(&status), name, horizontal_space()]
+                            // Ctrl зажат — номер для Ctrl+1…0
+                            .push_maybe(
+                                (app.ctrl_held && i < 10)
+                                    .then(|| w::kbd(&((i + 1) % 10).to_string())),
+                            )
                             .spacing(8)
                             .align_y(Alignment::Center),
                         B::Item { active },

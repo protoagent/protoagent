@@ -30,7 +30,8 @@ enum TermCmd {
 }
 
 /// Каналы команд в воркеры открытых терминалов: id сессии → отправитель.
-static CMD_TX: Mutex<Option<HashMap<String, crossbeam_channel::Sender<TermCmd>>>> = Mutex::new(None);
+static CMD_TX: Mutex<Option<HashMap<String, crossbeam_channel::Sender<TermCmd>>>> =
+    Mutex::new(None);
 
 fn term_cmd(id: &str, cmd: TermCmd) {
     let map = CMD_TX.lock().unwrap();
@@ -340,6 +341,7 @@ pub enum Msg {
     ModalDesc(String),
     CloseModal,
     OpenSettings,
+    CtrlHeld(bool),
     SetScale(f64),
     // терминал (id сессии — у событий воркера и виджета)
     /// воркер дописал вывод в TermShared — перерисовка
@@ -389,6 +391,8 @@ pub struct App {
     pub density: theme::Density,
     pub rail_open: bool,
     pub inspector_open: bool,
+    /// Ctrl зажат — в списке сессий подсказки Ctrl+1…0
+    pub ctrl_held: bool,
     pub inspector_tab: InspectorTab,
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
@@ -426,6 +430,7 @@ impl Default for App {
             density: theme::Density::default(),
             rail_open: true,
             inspector_open: true,
+            ctrl_held: false,
             inspector_tab: InspectorTab::default(),
             palette: palette::Palette::default(),
             modal: None,
@@ -614,6 +619,13 @@ impl App {
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
             keyboard::on_key_press(|key, modifiers| Some(Msg::KeyInput(key, modifiers))),
+            // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
+            iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                    Some(Msg::CtrlHeld(m.control() && !m.shift() && !m.alt()))
+                }
+                _ => None,
+            }),
         ];
         if std::env::var_os("PROTOAGENT_UI_DEBUG").is_some() {
             subs.push(iced::event::listen_raw(|e, status, _| {
@@ -688,6 +700,10 @@ impl App {
                 Task::none()
             }
             Msg::KeyInput(key, modifiers) => self.handle_key(key, modifiers),
+            Msg::CtrlHeld(on) => {
+                self.ctrl_held = on;
+                Task::none()
+            }
 
             // ——— навигация ———
             Msg::GoHome => {
@@ -1517,6 +1533,23 @@ impl App {
                     "t" => return Task::done(self.new_terminal_msg()),
                     "b" => return Task::done(Msg::ToggleRail),
                     "i" => return Task::done(Msg::ToggleInspector),
+                    // Ctrl+1…9, 0 — сессия по номеру в списке
+                    d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                        let n = (d.as_bytes()[0] - b'0') as usize;
+                        let idx = if n == 0 { 9 } else { n - 1 };
+                        let path = self.current_project_path();
+                        let hit = path.as_ref().and_then(|p| {
+                            self.states
+                                .get(p)?
+                                .assignments
+                                .get(idx)
+                                .map(|a| a.id.clone())
+                        });
+                        if let (Some(path), Some(id)) = (path, hit) {
+                            return Task::done(Msg::OpenTerminal { path, id });
+                        }
+                        return Task::none();
+                    }
                     _ => {}
                 }
             }
