@@ -115,9 +115,14 @@ pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
                     .find_map(|l| l.strip_prefix("0::").map(String::from))
             })
     };
-    let path = cg(&pid.to_string())?;
-    (path.ends_with(".scope") && Some(&path) != cg("self").as_ref())
-        .then(|| std::path::PathBuf::from(format!("/sys/fs/cgroup{path}")))
+    let mine = cg("self");
+    let scoped = |p: &str| cg(p).filter(|c| c.ends_with(".scope") && Some(c) != mine.as_ref());
+    // лидер — внешний `sh -c` в cgroup демона; в scope уходит его ребёнок (systemd-run)
+    let children =
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+    let path =
+        scoped(&pid.to_string()).or_else(|| children.split_whitespace().find_map(|c| scoped(c)))?;
+    Some(std::path::PathBuf::from(format!("/sys/fs/cgroup{path}")))
 }
 
 /// Ресурсы cgroup: ловит и потомков, ушедших через setsid (MCP-серверы, docker),

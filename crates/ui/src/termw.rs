@@ -86,6 +86,8 @@ pub struct TermShared {
     /// фаза мигания курсора (переключает подписка окна)
     pub blink_on: bool,
     pub hover_link: Option<Link>,
+    /// панель на экране; вывод скрытой не будит UI (окно пересобирается и рисует кадр впустую)
+    pub visible: bool,
 }
 
 impl TermShared {
@@ -104,6 +106,7 @@ impl TermShared {
             focused: true,
             blink_on: true,
             hover_link: None,
+            visible: true,
         }
     }
 

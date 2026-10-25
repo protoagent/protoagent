@@ -136,7 +136,10 @@ fn worker_loop(
                 dirty = true;
             }
             if dirty && last_sent.elapsed() >= FRAME {
-                let _ = tx.send(Msg::TermOutput(id.clone()));
+                // скрытая панель: содержимое уже в TermShared, нарисуется при показе
+                if shared.lock().unwrap().visible {
+                    let _ = tx.send(Msg::TermOutput(id.clone()));
+                }
                 dirty = false;
                 last_sent = std::time::Instant::now();
             }
@@ -720,6 +723,7 @@ impl App {
             self.last_input = std::time::Instant::now();
         }
         let task = self.handle(msg);
+        self.sync_visible();
         let ui = self.ui_state();
         if ui != self.saved {
             data::save_ui_state(&ui);
@@ -1840,6 +1844,20 @@ impl App {
             && !self.ws.is_empty()
             && self.window_focused
             && self.last_input.elapsed() < std::time::Duration::from_secs(10)
+    }
+
+    /// Видимы панели активной вкладки на экране терминалов.
+    fn sync_visible(&self) {
+        let tab = (self.screen == Screen::Terminal)
+            .then(|| self.ws.tab())
+            .flatten();
+        for (id, t) in &self.ws.terms {
+            let on = tab.is_some_and(|tab| tab.grid.iter().any(|(_, pid)| pid == id));
+            let mut s = t.shared.lock().unwrap();
+            if s.visible != on {
+                s.visible = on;
+            }
+        }
     }
 
     fn cursor_steady(&mut self) {

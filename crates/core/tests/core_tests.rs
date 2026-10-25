@@ -28,9 +28,9 @@ fn extract_strip_and_artifacts() {
     )
     .unwrap();
 
-    // ANSI-мусор + URL + дубль
-    ex.feed(b"\x1b[32msee \x1b[0mhttps://github.com/o/r/pull/7 \x1b[1m!\r\n");
-    ex.feed(b"https://github.com/o/r/pull/7 again\r\n");
+    // гиперссылка OSC 8 (BEL и ST), повтор; ссылка простым текстом — не артефакт
+    ex.feed(b"\x1b[32msee \x1b]8;id=1;https://github.com/o/r/pull/7\x07PR\x1b]8;;\x07!\r\n");
+    ex.feed(b"\x1b]8;;https://github.com/o/r/pull/7\x1b\\again\x1b]8;;\x1b\\ https://x.io/a/b\r\n");
     ex.flush().unwrap();
 
     let arts = Extractor::load_artifacts(path);
@@ -38,6 +38,10 @@ fn extract_strip_and_artifacts() {
     assert_eq!(pr.len(), 1, "дедуп: {arts:?}");
     assert!(pr[0].count >= 2);
     assert!(!pr[0].text.contains("\x1b"), "ANSI не вычищен");
+    assert!(
+        !arts.iter().any(|a| a.text.contains("x.io")),
+        "текст — не ссылка: {arts:?}"
+    );
 }
 
 #[test]
@@ -280,7 +284,7 @@ fn extract_classifies_and_finds_every_link() {
     )
     .unwrap();
     let added = ex.feed(
-        b"PR: https://github.com/o/r/pull/7 and https://github.com/o/r/issues/9 see https://docs.rs/x\r\n",
+        b"PR: \x1b]8;;https://github.com/o/r/pull/7\x07a\x1b]8;;\x07 \x1b]8;;https://github.com/o/r/issues/9\x07b\x1b]8;;\x07 \x1b]8;;https://docs.rs/x\x07c\x1b]8;;\x07 \x1b]8;;file:///tmp/f\x07d\x1b]8;;\x07\r\n",
     );
     assert!(added, "новый артефакт — повод сразу сбросить на диск");
     let kinds: Vec<(String, u32)> = ex
@@ -295,7 +299,7 @@ fn extract_classifies_and_finds_every_link() {
         ex.artifacts()
     );
     assert!(
-        !ex.feed(b"again https://github.com/o/r/pull/7\n"),
+        !ex.feed(b"again \x1b]8;;https://github.com/o/r/pull/7\x07x\x1b]8;;\x07\n"),
         "повтор — не новый"
     );
     assert_eq!(ex.artifacts()[0].count, 2);
@@ -307,7 +311,7 @@ fn extract_reclassifies_old_files_on_load() {
     let path = home.join("a.extracted.json");
     std::fs::write(
         &path,
-        r#"[{"kind":"link","text":"https://github.com/o/r/pull/7","url":"https://github.com/o/r/pull/7","first_seen":"t","last_seen":"t","count":2}]"#,
+        r#"[{"kind":"link","text":"https://github.com/o/r/pull/7","url":"https://github.com/o/r/pull/7","first_seen":"t","last_seen":"t","count":2,"hyper":true}]"#,
     )
     .unwrap();
     let ex = Extractor::load(path, &protoagent_core::profiles::ExtractCfg::default()).unwrap();
@@ -425,4 +429,35 @@ fn cgroup_usage_and_tmp_dir() {
     }
     let d = claude_tmp_dir("/home/a/my.proj", "sid1");
     assert!(d.ends_with("-home-a-my-proj/sid1"), "{d:?}");
+}
+
+#[test]
+fn extract_osc8_split_across_chunks_and_old_text_links_dropped() {
+    let home = temp_home("extract-osc");
+    let path = home.join("a.extracted.json");
+    // старый файл: ссылка из текста — мусор, TODO остаётся
+    std::fs::write(
+        &path,
+        r#"[{"kind":"link","text":"https://x.io/a/b","url":"https://x.io/a/b","first_seen":"1","last_seen":"1","count":3},
+            {"kind":"todo","text":"src/a.rs:1: TODO","first_seen":"1","last_seen":"1","count":1}]"#,
+    )
+    .unwrap();
+    let mut ex = Extractor::load(
+        path.clone(),
+        &protoagent_core::profiles::ExtractCfg::default(),
+    )
+    .unwrap();
+    // последовательность разрезана посреди URL и посреди ESC ]
+    ex.feed(b"text \x1b");
+    ex.feed(b"]8;id=7;https://github.com/o/");
+    ex.feed(b"r/pull/1\x07PR\x1b]8;;\x07\r\n");
+    ex.flush().unwrap();
+    let arts = Extractor::load_artifacts(path);
+    let texts: Vec<&str> = arts.iter().map(|a| a.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["src/a.rs:1: TODO", "https://github.com/o/r/pull/1"],
+        "{arts:?}"
+    );
+    assert_eq!(arts[1].kind, "pr");
 }

@@ -301,18 +301,19 @@ fn rail(app: &App) -> El<'_> {
                 let active =
                     matches!(app.screen, Screen::Terminal) && open_id == Some(a.id.as_str());
                 let (title, role) = session_label(p, a);
-                let mut name = column![w::t(
-                    short(&title, fit(60.0, 12.5)),
+                let mut name = column![fit_text(
+                    title,
                     12.5,
                     if active { theme::FG } else { theme::FG_DIM }
                 )]
+                .width(Length::Fill)
                 .spacing(1);
                 if let Some(role) = role {
-                    name = name.push(w::t(short(&role, fit(60.0, 11.0)), 11.0, theme::FG_FAINT));
+                    name = name.push(fit_text(role, 11.0, theme::FG_FAINT));
                 }
                 col = col.push(w::accent_left(
                     w::btn(
-                        row![w::dot(&status), name, horizontal_space()]
+                        row![w::dot(&status), name]
                             // Ctrl зажат — номер для Ctrl+1…0
                             .push_maybe(
                                 (app.ctrl_held && i < 10)
@@ -352,8 +353,7 @@ fn rail(app: &App) -> El<'_> {
                 w::btn(
                     row![
                         w::dot("running"),
-                        w::t(short(&h.title, fit(130.0, 12.5)), 12.5, theme::FG_DIM),
-                        horizontal_space(),
+                        fit_text(h.title.clone(), 12.5, theme::FG_DIM),
                         container(w::t(
                             format!("in {}", short(&host, 9)),
                             10.0,
@@ -1228,12 +1228,8 @@ fn inspector(app: &App) -> El<'_> {
     let sel = app.inspected();
     let ctx: El = match &sel {
         Some((p, a)) => column![
-            w::bold(
-                short(&session_label(p, a).0, fit(64.0, 12.5)),
-                12.5,
-                theme::FG
-            )
-            .wrapping(iced::widget::text::Wrapping::None),
+            // полный заголовок с переносом, без обрезки
+            w::bold(session_label(p, a).0, 12.5, theme::FG),
             row![
                 w::t(short(&p.info.name, fit(140.0, 11.0)), 11.0, theme::FG_DIM),
                 w::tag(&a.agent, false),
@@ -1314,12 +1310,7 @@ fn kv<'a>(k: &str, v: String, color: iced::Color) -> El<'a> {
 }
 
 fn inspector_artifacts<'a>(sel: &Sel<'a>) -> El<'a> {
-    let mut col = column![container(w::t(
-        "extracted from output · dedup · LRU ≤500",
-        11.0,
-        theme::FG_DIM
-    ))
-    .padding(Padding::ZERO.bottom(10))];
+    let mut col = column![].spacing(8);
     let Some((p, a)) = sel else {
         return col
             .push(w::t("select a session", 12.0, theme::FG_FAINT))
@@ -1334,17 +1325,14 @@ fn inspector_artifacts<'a>(sel: &Sel<'a>) -> El<'a> {
         ));
     }
     for x in arts {
-        col = col
-            .push(
-                container(w::chip(
-                    &x.kind,
-                    chip_label(&x.kind, &x.text, 32),
-                    x.count,
-                    Msg::OpenUrl(x.url.clone()),
-                ))
-                .padding([6, 0]),
-            )
-            .push(w::hline(theme::BORDER_SOFT));
+        // обычная ссылка: полный адрес с переносом, число повторов — рядом
+        let label = match x.count {
+            0 | 1 => x.url.clone(),
+            n => format!("{} ×{n}", x.url),
+        };
+        let link =
+            w::t(label, 12.0, theme::BLUE).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+        col = col.push(w::btn(link, B::Link).on_press(Msg::OpenUrl(x.url.clone())));
     }
     col.into()
 }
@@ -1579,6 +1567,19 @@ fn agent_glyph(agent: &str) -> String {
     } else {
         agent.chars().next().unwrap_or('?').to_uppercase().collect()
     }
+}
+
+/// Строка во всю доступную ширину: многоточие по реальной ширине (моноширинный
+/// шрифт — 0.6 em на символ), а не по оценке отступов.
+fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
+    container(responsive(move |sz| {
+        w::t(short(&s, (sz.width / (0.6 * size)) as usize), size, color)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into()
+    }))
+    .width(Length::Fill)
+    .height((size * 1.3).ceil())
+    .into()
 }
 
 pub fn short(s: &str, n: usize) -> String {
