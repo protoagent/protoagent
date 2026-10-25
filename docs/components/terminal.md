@@ -22,6 +22,9 @@ daemon WS/коннект ──► parse-задача (alacritty_terminal::vte P
               iced view(): upload grid → текстура / текстовые слои
 ```
 
+> 2026-10-25: фактически рендер — canvas; переход на GPU (shader) — план в
+> `terminal-render.md`, он заменяет решение ниже.
+
 **Ключевое решение (аудит): рендер сетки — не iced-текст-виджеты на ячейку**
 (тысячи text-нод = смерть layout'а), а растеризация в offscreen-текстуру:
 cosmic-text раскладывает строки глифов в pixel-buffer → `iced::widget::image`
