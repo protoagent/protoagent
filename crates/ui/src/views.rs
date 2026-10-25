@@ -1422,9 +1422,17 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
         ),
         h5("Memory (process tree)", false),
         kv(
-            "RSS now",
+            "RAM now",
             if running { mb(rss) } else { "—".into() },
             theme::FG
+        ),
+        kv(
+            "  incl. tmpfs (/tmp, /dev/shm)",
+            match live.map(|i| i.shmem_kb) {
+                Some(k) if running && k > 0 => mb(k),
+                _ => "—".into(),
+            },
+            theme::FG_DIM
         ),
         kv(
             "peak per run",
@@ -1432,6 +1440,22 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
             theme::YELLOW
         ),
     ];
+    col = col.push(kv(
+        "measured by",
+        match live.map(|i| i.scope.as_str()) {
+            Some(s) if !s.is_empty() => "cgroup · anon+shmem".into(),
+            _ => "session id · Σ RSS".into(),
+        },
+        theme::FG_DIM,
+    ));
+    if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
+        col = col.push(h5("Temp folder", false));
+        col = col.push(kv("size", bytes(i.tmp_bytes), theme::YELLOW));
+        col = col.push(
+            w::btn_text(short(&i.tmp_dir, 48), 11.0, B::Link)
+                .on_press(Msg::OpenUrl(i.tmp_dir.clone())),
+        );
+    }
     let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
     col = col.push(container(w::meter(rss as f32 / denom, theme::BLUE)).padding([4, 0]));
     col = col.push(match &limit {

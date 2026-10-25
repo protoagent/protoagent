@@ -71,6 +71,17 @@ pub struct SessionInfo {
     pub disk_read: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub disk_write: u64,
+    /// tmpfs (/tmp, /dev/shm) на счету cgroup сессии, КБ — входит в rss_kb
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shmem_kb: u64,
+    /// cgroup, по которой мерится сессия ("" — по session id процессов)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    /// временная папка агента и её размер (байты)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tmp_dir: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tmp_bytes: u64,
 }
 
 fn is_zero(v: &u64) -> bool {

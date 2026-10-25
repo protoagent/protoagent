@@ -34,14 +34,14 @@ impl Manager {
 
     pub fn start_background_tasks(&self) {
         // Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
+        // Блокирующий: спит, пока кто-то не завершится (опрос будил демон 50 раз/с впустую).
         let reg = self.reg.clone();
         std::thread::Builder::new()
             .name("reaper".into())
             .spawn(move || {
                 let any = nix::unistd::Pid::from_raw(-1);
-                let flags = Some(nix::sys::wait::WaitPidFlag::WNOHANG);
                 loop {
-                    match nix::sys::wait::waitpid(any, flags) {
+                    match nix::sys::wait::waitpid(any, None) {
                         Ok(nix::sys::wait::WaitStatus::Exited(pid, code)) => {
                             reg.exits.lock().unwrap().insert(pid.as_raw(), code);
                         }
@@ -52,12 +52,13 @@ impl Manager {
                                 .insert(pid.as_raw(), -(sig as i32));
                         }
                         Ok(_) => {}
+                        // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
+                        // 500 мс < таймаута wait_exit_code (1500 мс)
                         Err(nix::errno::Errno::ECHILD) => {
-                            std::thread::sleep(Duration::from_millis(50));
+                            std::thread::sleep(Duration::from_millis(500));
                         }
                         Err(_) => {}
                     }
-                    std::thread::sleep(Duration::from_millis(20));
                 }
             })
             .ok();
@@ -66,34 +67,64 @@ impl Manager {
         let reg = self.reg.clone();
         std::thread::Builder::new()
             .name("watchdog".into())
-            .spawn(move || loop {
-                {
-                    // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок)
-                    let usage = protoagent_core::stats::usage_by_session();
-                    let sessions = reg.sessions.lock().unwrap();
-                    for s in sessions.values() {
-                        if s.status() == Status::Running {
-                            if let Some(c) = s.child.lock().unwrap().as_ref() {
-                                let u = usage.get(&c.pid).copied().unwrap_or_default();
-                                s.rss_kb.store(u.rss_kb, Ordering::Relaxed);
-                                s.pids.store(u.pids, Ordering::Relaxed);
-                                s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);
-                                // max: процесс, умерший без reap, уносит свои тики/байты
-                                let prev = s.cpu_ms.fetch_max(u.cpu_ms, Ordering::Relaxed);
-                                // тик раз в секунду: Δмс/10 = % ядра
-                                s.cpu_pct
-                                    .store(u.cpu_ms.saturating_sub(prev) / 10, Ordering::Relaxed);
-                                s.disk_read.fetch_max(u.disk_read, Ordering::Relaxed);
-                                s.disk_write.fetch_max(u.disk_write, Ordering::Relaxed);
+            .spawn(move || {
+                for tick in 0u64.. {
+                    let mut tmp_jobs = Vec::new();
+                    {
+                        // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок)
+                        let usage = protoagent_core::stats::usage_by_session();
+                        let sessions = reg.sessions.lock().unwrap();
+                        for s in sessions.values() {
+                            if s.status() != Status::Running {
+                                continue;
+                            }
+                            // child отпускаем до info: set_status берёт их в обратном порядке
+                            let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) else {
+                                continue;
+                            };
+                            // своя cgroup точнее sid: setsid-потомки и tmpfs; иначе — по sid
+                            let scope = protoagent_core::stats::own_scope(pid);
+                            let u = scope
+                                .as_deref()
+                                .and_then(protoagent_core::stats::cgroup_usage)
+                                .unwrap_or_else(|| usage.get(&pid).copied().unwrap_or_default());
+                            s.rss_kb.store(u.rss_kb, Ordering::Relaxed);
+                            s.pids.store(u.pids, Ordering::Relaxed);
+                            s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);
+                            // max: процесс, умерший без reap, уносит свои тики/байты
+                            let prev = s.cpu_ms.fetch_max(u.cpu_ms, Ordering::Relaxed);
+                            // тик раз в секунду: Δмс/10 = % ядра
+                            s.cpu_pct
+                                .store(u.cpu_ms.saturating_sub(prev) / 10, Ordering::Relaxed);
+                            s.disk_read.fetch_max(u.disk_read, Ordering::Relaxed);
+                            s.disk_write.fetch_max(u.disk_write, Ordering::Relaxed);
+                            let mut info = s.info.lock().unwrap();
+                            info.shmem_kb = u.shmem_kb;
+                            info.scope = scope.map(|p| p.display().to_string()).unwrap_or_default();
+                            // обход дерева дорогой — раз в 10 с и без блокировок
+                            if tick % 10 == 0 && !info.agent_session_id.is_empty() {
+                                let dir = protoagent_core::stats::claude_tmp_dir(
+                                    &info.workdir,
+                                    &info.agent_session_id,
+                                );
+                                tmp_jobs.push((s.clone(), dir));
                             }
                         }
+                        let mut exits = reg.exits.lock().unwrap();
+                        if exits.len() > 4096 {
+                            exits.clear();
+                        }
                     }
-                    let mut exits = reg.exits.lock().unwrap();
-                    if exits.len() > 4096 {
-                        exits.clear();
+                    for (s, dir) in tmp_jobs {
+                        if dir.is_dir() {
+                            let n = protoagent_core::stats::dir_size(&dir);
+                            let mut info = s.info.lock().unwrap();
+                            info.tmp_bytes = n;
+                            info.tmp_dir = dir.display().to_string();
+                        }
                     }
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-                std::thread::sleep(Duration::from_secs(1));
             })
             .ok();
     }

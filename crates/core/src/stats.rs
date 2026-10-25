@@ -28,7 +28,10 @@ pub struct Stats {
 /// (setsid), его шеллы/сборки/dev-серверы наследуют sid. Один проход по /proc на все сессии.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
+    /// RAM, КБ: сумма RSS по sid; в cgroup — anon+shmem (как считает лимит ядра)
     pub rss_kb: u64,
+    /// tmpfs (/tmp, /dev/shm), заряженный на cgroup сессии, КБ; по sid не видно — 0
+    pub shmem_kb: u64,
     pub pids: u64,
     pub cpu_ms: u64,
     /// байты с/на диск (read_bytes/write_bytes из /proc/<pid>/io)
@@ -36,9 +39,55 @@ pub struct Usage {
     pub disk_write: u64,
 }
 
-pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
+impl Usage {
+    fn add(&mut self, o: &Usage) {
+        self.rss_kb += o.rss_kb;
+        self.shmem_kb += o.shmem_kb;
+        self.pids += o.pids;
+        self.cpu_ms += o.cpu_ms;
+        self.disk_read += o.disk_read;
+        self.disk_write += o.disk_write;
+    }
+}
+
+/// Один процесс из /proc/<pid>: (sid, его ресурсы).
+fn proc_usage(dir: &std::path::Path) -> Option<(i32, Usage)> {
     let tick_ms = 1000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
     let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
+    let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+    // после "(comm)": [0]=state [3]=session [11..=14]=utime,stime,cutime,cstime [21]=rss
+    let (_, rest) = stat.rsplit_once(')')?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let sid = f.get(3)?.parse::<i32>().ok()?;
+    let rss = f.get(21)?.parse::<u64>().ok()?;
+    let mut u = Usage {
+        rss_kb: rss * page_kb,
+        pids: 1,
+        // cutime/cstime — уже завершённые потомки, с живыми не пересекаются
+        cpu_ms: f[11..=14]
+            .iter()
+            .filter_map(|x| x.parse::<u64>().ok())
+            .sum::<u64>()
+            * tick_ms,
+        ..Default::default()
+    };
+    // io тоже включает reaped-потомков; чужие процессы не читаются — пропуск
+    if let Ok(io) = std::fs::read_to_string(dir.join("io")) {
+        u.disk_read = kv_u64(&io, "read_bytes").unwrap_or(0);
+        u.disk_write = kv_u64(&io, "write_bytes").unwrap_or(0);
+    }
+    Some((sid, u))
+}
+
+/// Значение `key: N` / `key N` из файлов /proc и cgroup.
+fn kv_u64(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once([':', ' '])?;
+        (k == key).then(|| v.trim().parse().ok()).flatten()
+    })
+}
+
+pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
     let mut out: std::collections::HashMap<i32, Usage> = Default::default();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -48,42 +97,76 @@ pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
         if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
-            continue;
-        };
-        // после "(comm)": [0]=state [3]=session [11..=14]=utime,stime,cutime,cstime [21]=rss
-        let Some((_, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        let (Some(sid), Some(rss)) = (
-            f.get(3).and_then(|x| x.parse::<i32>().ok()),
-            f.get(21).and_then(|x| x.parse::<u64>().ok()),
-        ) else {
-            continue;
-        };
-        let slot = out.entry(sid).or_default();
-        slot.rss_kb += rss * page_kb;
-        slot.pids += 1;
-        // cutime/cstime — уже завершённые потомки, с живыми не пересекаются
-        slot.cpu_ms += f[11..=14]
-            .iter()
-            .filter_map(|x| x.parse::<u64>().ok())
-            .sum::<u64>()
-            * tick_ms;
-        // io тоже включает reaped-потомков; чужие процессы не читаются — пропуск
-        if let Ok(io) = std::fs::read_to_string(e.path().join("io")) {
-            for l in io.lines() {
-                let n = |p: &str| l.strip_prefix(p).and_then(|v| v.trim().parse::<u64>().ok());
-                if let Some(v) = n("read_bytes:") {
-                    slot.disk_read += v;
-                } else if let Some(v) = n("write_bytes:") {
-                    slot.disk_write += v;
-                }
-            }
+        if let Some((sid, u)) = proc_usage(&e.path()) {
+            out.entry(sid).or_default().add(&u);
         }
     }
     out
+}
+
+/// Собственный systemd-scope процесса (`run-*.scope`), если он не общий с нами:
+/// без обёртки ребёнок живёт в cgroup демона, и мерить её — мерить всех.
+pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
+    let cg = |p: &str| {
+        std::fs::read_to_string(format!("/proc/{p}/cgroup"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("0::").map(String::from))
+            })
+    };
+    let path = cg(&pid.to_string())?;
+    (path.ends_with(".scope") && Some(&path) != cg("self").as_ref())
+        .then(|| std::path::PathBuf::from(format!("/sys/fs/cgroup{path}")))
+}
+
+/// Ресурсы cgroup: ловит и потомков, ушедших через setsid (MCP-серверы, docker),
+/// и tmpfs-файлы сессии; cpu.stat копит время уже умерших процессов.
+pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
+    let mem = std::fs::read_to_string(cg.join("memory.stat")).ok()?;
+    let procs = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap_or_default();
+    let mut u = Usage::default();
+    for pid in procs.split_whitespace() {
+        if let Some((_, p)) = proc_usage(&std::path::Path::new("/proc").join(pid)) {
+            u.add(&p);
+        }
+    }
+    let shmem = kv_u64(&mem, "shmem").unwrap_or(0) / 1024;
+    u.rss_kb = kv_u64(&mem, "anon").unwrap_or(0) / 1024 + shmem;
+    u.shmem_kb = shmem;
+    if let Some(us) = std::fs::read_to_string(cg.join("cpu.stat"))
+        .ok()
+        .and_then(|s| kv_u64(&s, "usage_usec"))
+    {
+        u.cpu_ms = us / 1000;
+    }
+    Some(u)
+}
+
+/// Временная папка сессии Claude Code: $TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>.
+pub fn claude_tmp_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
+    let slug: String = workdir
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    std::env::temp_dir()
+        .join(format!("claude-{}", unsafe { libc::getuid() }))
+        .join(slug)
+        .join(session_id)
+}
+
+/// Размер дерева файлов (байты), симлинки не раскрываются.
+pub fn dir_size(path: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// VmHWM из /proc/<pid>/status — пик RSS процесса (КБ).
