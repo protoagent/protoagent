@@ -1025,6 +1025,8 @@ pub mod prof {
     pub static BUILD_NS: AtomicU64 = AtomicU64::new(0);
     pub static DRAW_NS: AtomicU64 = AtomicU64::new(0);
     pub static ROWS: AtomicU64 = AtomicU64::new(0);
+    pub static VIEW_NS: AtomicU64 = AtomicU64::new(0);
+    pub static VIEWS: AtomicU64 = AtomicU64::new(0);
 
     struct Win {
         start: Instant,
@@ -1044,6 +1046,14 @@ pub mod prof {
     pub fn add(c: &AtomicU64, since: Instant) {
         if on() {
             c.fetch_add(since.elapsed().as_nanos() as u64, R);
+        }
+    }
+
+    /// пересборка дерева виджетов окна (`App::view`) — на каждое сообщение
+    pub fn view(since: Instant) {
+        if on() {
+            add(&VIEW_NS, since);
+            VIEWS.fetch_add(1, R);
         }
     }
 
@@ -1091,7 +1101,8 @@ pub mod prof {
             return;
         }
         let ms = |c: &AtomicU64| c.swap(0, R) as f64 / 1e6;
-        let (feed, build, draw) = (ms(&FEED_NS), ms(&BUILD_NS), ms(&DRAW_NS));
+        let (feed, build, draw, view) = (ms(&FEED_NS), ms(&BUILD_NS), ms(&DRAW_NS), ms(&VIEW_NS));
+        let views = VIEWS.swap(0, R);
         let (bytes, rows) = (FEED_BYTES.swap(0, R), ROWS.swap(0, R));
         let keys = if w.key_lat_us.is_empty() {
             String::new()
@@ -1106,7 +1117,7 @@ pub mod prof {
             )
         };
         eprintln!(
-            "[prof] fps={} max_gap={:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{keys}",
+            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{keys}",
             w.frames,
             w.max_gap_us as f64 / 1e3,
             feed,
