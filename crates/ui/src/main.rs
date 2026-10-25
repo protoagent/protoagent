@@ -38,6 +38,9 @@ fn term_cmd(id: &str, cmd: TermCmd) {
     let tx = map.as_ref().and_then(|m| m.get(id));
     debug(&format!("term_cmd {id}: worker={} {cmd:?}", tx.is_some()));
     if let Some(tx) = tx {
+        if matches!(cmd, TermCmd::Input(_)) {
+            protoagent_ui_lib::termw::prof::key();
+        }
         let _ = tx.send(cmd);
     }
 }
@@ -2034,6 +2037,11 @@ fn save_ppm(path: &str, s: &iced::window::Screenshot) {
 }
 
 fn main() -> iced::Result {
+    // vsync (Fifo) держит эхо нажатия до кадра (~16 мс); mailbox — та же задержка, что без vsync, но без разрывов.
+    // shortcut: mailbox есть не на всех драйверах, при падении на старте — ICED_PRESENT_MODE=vsync
+    if std::env::var_os("ICED_PRESENT_MODE").is_none() {
+        std::env::set_var("ICED_PRESENT_MODE", "mailbox");
+    }
     std::panic::set_hook(Box::new(|info| {
         let home = protoagent_core::paths::home();
         let _ = std::fs::create_dir_all(&home);

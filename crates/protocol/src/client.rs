@@ -5,10 +5,10 @@ use super::{
     SessionInfo, PROTO_VERSION,
 };
 use anyhow::{bail, Context, Result};
+use crossbeam_channel::Receiver;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use crossbeam_channel::Receiver;
 
 pub fn sock_path() -> PathBuf {
     if let Ok(v) = std::env::var("PROTOAGENT_HOME") {

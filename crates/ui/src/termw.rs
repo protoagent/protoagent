@@ -127,7 +127,10 @@ impl TermShared {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
+        let t = Instant::now();
         self.parser.advance(&mut self.term, data);
+        prof::add(&prof::FEED_NS, t);
+        prof::FEED_BYTES.fetch_add(data.len() as u64, prof::R);
         self.gen = self.gen.wrapping_add(1);
     }
 
@@ -544,6 +547,8 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<canvas::Geometry> {
+        let t_draw = Instant::now();
+        prof::frame(t_draw);
         let size = bounds.size();
         let s = self.shared.lock().unwrap();
         let s = &*s;
@@ -556,10 +561,14 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         let lines = OnceCell::new();
         // содержимое сменилось — перешейпить только строки с другим хэшем
         if st.drawn_gen.get() != s.gen {
+            prof::changed(t_draw);
+            let t = Instant::now();
             let ls = lines.get_or_init(|| build_lines(s, rows));
+            prof::add(&prof::BUILD_NS, t);
             for ((h, cache), runs) in caches.iter_mut().zip(ls) {
                 let nh = row_hash(runs);
                 if *h != nh {
+                    prof::ROWS.fetch_add(1, prof::R);
                     *h = nh;
                     cache.clear();
                 }
@@ -579,6 +588,7 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         draw_overlay(&mut overlay, s, size);
         draw_cursor(&mut overlay, s);
         out.push(overlay.into_geometry());
+        prof::add(&prof::DRAW_NS, t_draw);
         out
     }
 }
@@ -992,3 +1002,115 @@ fn named_color(n: NamedColor, is_fg: bool) -> Color {
     }
 }
 
+/// Замеры рендера: `PROTOAGENT_UI_PROF=1` → сводка в stderr раз в секунду.
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub const R: Ordering = Ordering::Relaxed;
+    pub static FEED_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FEED_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static BUILD_NS: AtomicU64 = AtomicU64::new(0);
+    pub static DRAW_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ROWS: AtomicU64 = AtomicU64::new(0);
+
+    struct Win {
+        start: Instant,
+        last_frame: Option<Instant>,
+        frames: u64,
+        max_gap_us: u64,
+        key: Option<Instant>,
+        key_lat_us: Vec<u64>,
+    }
+    static WIN: Mutex<Option<Win>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PROTOAGENT_UI_PROF").is_some())
+    }
+
+    pub fn add(c: &AtomicU64, since: Instant) {
+        if on() {
+            c.fetch_add(since.elapsed().as_nanos() as u64, R);
+        }
+    }
+
+    /// нажатие ушло в PTY — ждём первый кадр с новым содержимым
+    pub fn key() {
+        if on() {
+            if let Some(w) = WIN.lock().unwrap().as_mut() {
+                w.key.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    /// кадр, в котором содержимое изменилось: закрывает замер клавиша → кадр
+    pub fn changed(now: Instant) {
+        if !on() {
+            return;
+        }
+        if let Some(w) = WIN.lock().unwrap().as_mut() {
+            if let Some(k) = w.key.take() {
+                w.key_lat_us.push(now.duration_since(k).as_micros() as u64);
+            }
+        }
+    }
+
+    pub fn frame(now: Instant) {
+        if !on() {
+            return;
+        }
+        let mut g = WIN.lock().unwrap();
+        let w = g.get_or_insert_with(|| Win {
+            start: now,
+            last_frame: None,
+            frames: 0,
+            max_gap_us: 0,
+            key: None,
+            key_lat_us: Vec::new(),
+        });
+        if let Some(l) = w.last_frame {
+            w.max_gap_us = w.max_gap_us.max(now.duration_since(l).as_micros() as u64);
+        }
+        w.last_frame = Some(now);
+        w.frames += 1;
+        let el = now.duration_since(w.start);
+        if el.as_secs_f64() < 1.0 {
+            return;
+        }
+        let ms = |c: &AtomicU64| c.swap(0, R) as f64 / 1e6;
+        let (feed, build, draw) = (ms(&FEED_NS), ms(&BUILD_NS), ms(&DRAW_NS));
+        let (bytes, rows) = (FEED_BYTES.swap(0, R), ROWS.swap(0, R));
+        let keys = if w.key_lat_us.is_empty() {
+            String::new()
+        } else {
+            let n = w.key_lat_us.len() as u64;
+            let avg = w.key_lat_us.iter().sum::<u64>() / n;
+            let max = *w.key_lat_us.iter().max().unwrap();
+            format!(
+                " | key→frame n={n} avg={:.1}ms max={:.1}ms",
+                avg as f64 / 1e3,
+                max as f64 / 1e3
+            )
+        };
+        eprintln!(
+            "[prof] fps={} max_gap={:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{keys}",
+            w.frames,
+            w.max_gap_us as f64 / 1e3,
+            feed,
+            bytes / 1024,
+            build,
+            draw,
+            rows,
+        );
+        *w = Win {
+            start: now,
+            last_frame: Some(now),
+            frames: 0,
+            max_gap_us: 0,
+            key: w.key,
+            key_lat_us: Vec::new(),
+        };
+    }
+}
