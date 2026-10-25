@@ -412,3 +412,17 @@ fn usage_by_session_counts_cpu() {
     let u = protoagent_core::stats::usage_by_session()[&sid];
     assert!(u.pids >= 1 && u.cpu_ms >= 100, "{u:?} x={x}");
 }
+
+#[test]
+fn cgroup_usage_and_tmp_dir() {
+    use protoagent_core::stats::*;
+    // своя cgroup не считается «собственным scope» ребёнка
+    assert!(own_scope(std::process::id() as i32).is_none());
+    let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let path = format!("/sys/fs/cgroup{}", cg.trim().trim_start_matches("0::"));
+    if let Some(u) = cgroup_usage(std::path::Path::new(&path)) {
+        assert!(u.pids >= 1 && u.rss_kb >= u.shmem_kb, "{u:?}");
+    }
+    let d = claude_tmp_dir("/home/a/my.proj", "sid1");
+    assert!(d.ends_with("-home-a-my-proj/sid1"), "{d:?}");
+}

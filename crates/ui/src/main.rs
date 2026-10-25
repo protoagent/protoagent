@@ -14,7 +14,7 @@ use iced::{keyboard, Element, Subscription, Task};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_protocol::client::{self, Connection};
-use protoagent_ui_lib::termw::{TermShared, TermWidgetMsg};
+use protoagent_ui_lib::termw::{self, TermShared, TermWidgetMsg};
 use protoagent_ui_lib::theme;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,7 @@ fn term_cmd(id: &str, cmd: TermCmd) {
     debug(&format!("term_cmd {id}: worker={} {cmd:?}", tx.is_some()));
     if let Some(tx) = tx {
         if matches!(cmd, TermCmd::Input(_)) {
-            protoagent_ui_lib::termw::prof::key();
+            termw::prof::key();
         }
         let _ = tx.send(cmd);
     }
@@ -103,6 +103,11 @@ fn worker_loop(
         } {
             let _ = stream.send_resize(c, r);
         }
+        // UI будим не чаще FRAME: на поток вывода — ~120 пересборок окна в секунду, а не на каждую порцию;
+        // первая порция после тишины (эхо клавиши) уходит сразу
+        const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+        let mut dirty = false;
+        let mut last_sent = std::time::Instant::now() - FRAME;
         let exited = loop {
             loop {
                 match cmd_rx.try_recv() {
@@ -128,7 +133,12 @@ fn worker_loop(
                 for chunk in out.chunks(64 * 1024) {
                     shared.lock().unwrap().feed(chunk);
                 }
+                dirty = true;
+            }
+            if dirty && last_sent.elapsed() >= FRAME {
                 let _ = tx.send(Msg::TermOutput(id.clone()));
+                dirty = false;
+                last_sent = std::time::Instant::now();
             }
             match r {
                 Ok(Some(AttachEvent::TailEnd { .. })) => {
@@ -162,8 +172,16 @@ fn worker_loop(
                 return;
             }
             // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
-            stream.wait_ready(&cmd_rx, std::time::Duration::from_millis(500));
+            let wait = if dirty {
+                FRAME.saturating_sub(last_sent.elapsed())
+            } else {
+                std::time::Duration::from_millis(500)
+            };
+            stream.wait_ready(&cmd_rx, wait);
         };
+        if dirty {
+            let _ = tx.send(Msg::TermOutput(id.clone()));
+        }
         cursor = stream.cursor;
         drop(stream);
         if !exited {
@@ -346,6 +364,7 @@ pub enum Msg {
     CloseModal,
     OpenSettings,
     CtrlHeld(bool),
+    WindowFocused(bool),
     SetScale(f64),
     SetCtrlScroll(u32),
     // терминал (id сессии — у событий воркера и виджета)
@@ -398,6 +417,9 @@ pub struct App {
     pub inspector_open: bool,
     /// Ctrl зажат — в списке сессий подсказки Ctrl+1…0
     pub ctrl_held: bool,
+    /// курсор мигает, только пока окно в фокусе и недавно был ввод
+    pub window_focused: bool,
+    pub last_input: std::time::Instant,
     pub inspector_tab: InspectorTab,
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
@@ -438,6 +460,8 @@ impl Default for App {
             rail_open: true,
             inspector_open: true,
             ctrl_held: false,
+            window_focused: true,
+            last_input: std::time::Instant::now(),
             inspector_tab: InspectorTab::default(),
             palette: palette::Palette::default(),
             modal: None,
@@ -647,6 +671,10 @@ impl App {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                     Some(Msg::CtrlHeld(m.control() && !m.shift() && !m.alt()))
                 }
+                iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocused(true)),
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    Some(Msg::WindowFocused(false))
+                }
                 _ => None,
             }),
         ];
@@ -658,7 +686,7 @@ impl App {
                 None
             }));
         }
-        if self.screen == Screen::Terminal && !self.ws.is_empty() {
+        if self.blinking() {
             subs.push(iced::time::every(std::time::Duration::from_millis(530)).map(|_| Msg::Blink));
         }
         for t in self.ws.terms.values() {
@@ -688,6 +716,9 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        if matches!(msg, Msg::KeyInput(..) | Msg::Term(..)) {
+            self.last_input = std::time::Instant::now();
+        }
         let task = self.handle(msg);
         let ui = self.ui_state();
         if ui != self.saved {
@@ -701,6 +732,8 @@ impl App {
         match msg {
             Msg::Noop => Task::none(),
             Msg::Tick => {
+                // мигание остановилось (простой) — курсор не должен застыть погашенным
+                self.cursor_steady();
                 self.daemon_stale = client::daemon_stale();
                 let mut tasks = vec![perform(data::load_home, Msg::HomeLoaded)];
                 if let Some(p) = self.current_project_path() {
@@ -725,6 +758,11 @@ impl App {
             Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
             Msg::CtrlHeld(on) => {
                 self.ctrl_held = on;
+                Task::none()
+            }
+            Msg::WindowFocused(on) => {
+                self.window_focused = on;
+                self.cursor_steady();
                 Task::none()
             }
 
@@ -1796,7 +1834,27 @@ impl App {
         items
     }
 
+    /// Подписка Blink: в простое (окно без фокуса, 10 с без ввода) окно не перерисовывается 2 раза/с.
+    fn blinking(&self) -> bool {
+        self.screen == Screen::Terminal
+            && !self.ws.is_empty()
+            && self.window_focused
+            && self.last_input.elapsed() < std::time::Duration::from_secs(10)
+    }
+
+    fn cursor_steady(&mut self) {
+        if !self.blinking() {
+            for t in self.ws.terms.values() {
+                let mut s = t.shared.lock().unwrap();
+                if !s.blink_on {
+                    s.set_blink(true);
+                }
+            }
+        }
+    }
+
     fn view(&self) -> Element<'_, Msg> {
+        let t = std::time::Instant::now();
         let mut layers = vec![views::shell(self)];
         if self.palette.open {
             layers.push(palette::view(&self.palette, &self.palette_items()));
@@ -1811,7 +1869,9 @@ impl App {
                 &self.launch,
             ));
         }
-        iced::widget::Stack::with_children(layers).into()
+        let el = iced::widget::Stack::with_children(layers).into();
+        termw::prof::view(t);
+        el
     }
 }
 

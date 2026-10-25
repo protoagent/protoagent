@@ -82,9 +82,7 @@ pub fn wrap_command(cmd: &str, budgets: &Budgets) -> String {
             if let Some(pids) = budgets.pids_max {
                 props.push(format!("-p PIDsMax={pids}"));
             }
-            if props.is_empty() {
-                return cmd.to_string();
-            }
+            // scope и без лимитов: своя cgroup — точный учёт ресурсов сессии
             format!(
                 "systemd-run --user --scope -q {} sh -c {}",
                 props.join(" "),
@@ -122,7 +120,12 @@ mod tests {
     #[test]
     fn wrap_none() {
         let b = Budgets::default();
-        assert_eq!(wrap_command("echo hi", &b), "echo hi");
+        let cmd = wrap_command("echo hi", &b);
+        if mode_str() == "cgroup" {
+            assert_eq!(cmd, "systemd-run --user --scope -q  sh -c 'echo hi'");
+        } else {
+            assert_eq!(cmd, "echo hi");
+        }
     }
 
     #[test]
