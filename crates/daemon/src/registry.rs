@@ -55,6 +55,10 @@ pub struct Session {
     /// текущие RSS (КБ) и число процессов дерева сессии — пишет watchdog
     pub rss_kb: AtomicU64,
     pub pids: AtomicU64,
+    pub cpu_ms: AtomicU64,
+    pub cpu_pct: AtomicU64,
+    pub disk_read: AtomicU64,
+    pub disk_write: AtomicU64,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
 }
@@ -104,6 +108,14 @@ impl Session {
         };
         info.peak_kb = self.peak_mem_kb.load(Ordering::Relaxed);
         info.out_bytes = self.out_bytes.load(Ordering::Relaxed);
+        info.cpu_ms = self.cpu_ms.load(Ordering::Relaxed);
+        info.cpu_pct = if running {
+            self.cpu_pct.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        info.disk_read = self.disk_read.load(Ordering::Relaxed);
+        info.disk_write = self.disk_write.load(Ordering::Relaxed);
         info
     }
 
@@ -208,6 +220,15 @@ impl Registry {
             zombies,
             daemon_rss_kb,
         }
+    }
+
+    /// id разговора уже у другой сессии демона
+    pub fn sid_taken(&self, sid: &str, except: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.name != except && s.info.lock().unwrap().agent_session_id == sid)
     }
 
     pub fn get(&self, name: &str) -> anyhow::Result<Arc<Session>> {

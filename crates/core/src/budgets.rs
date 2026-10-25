@@ -102,7 +102,7 @@ pub fn wrap_command(cmd: &str, budgets: &Budgets) -> String {
     }
 }
 
-pub(crate) fn shell_quote(s: &str) -> String {
+pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

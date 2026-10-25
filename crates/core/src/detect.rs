@@ -167,9 +167,20 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
     match profile.detect.kind.as_str() {
         "file-glob" => {
             let dir = claude_dir_for(profile, workdir);
+            let live = live_sessions();
             let newest = jsonl_files(&dir)
                 .into_iter()
-                .filter(|(p, _)| !before.known.contains(p))
+                // known: пути до запуска и id, уже занятые другими сессиями
+                .filter(|(p, _)| {
+                    let id = std::path::Path::new(p).file_stem().unwrap_or_default();
+                    !before.known.iter().any(|k| k == p || **k == *id)
+                })
+                // новый разговор, открытый в другом приложении той же папки, — не наш
+                .filter(|(p, _)| {
+                    let id = std::path::Path::new(p).file_stem().unwrap_or_default();
+                    live.get(&*id.to_string_lossy())
+                        .is_none_or(|h| h == "protoagent")
+                })
                 .max_by_key(|(_, t)| *t);
             Ok(newest.map(|(p, _)| {
                 std::path::Path::new(&p)

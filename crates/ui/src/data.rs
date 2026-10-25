@@ -35,10 +35,14 @@ pub struct ProjectState {
     pub artifacts: Vec<UiArtifact>,
     /// пик памяти по заданию (КБ): максимум из stats.json и живого значения демона
     pub peaks: HashMap<String, u64>,
+    /// CPU (мс) завершённых запусков задания из stats.json
+    pub cpu_hist: HashMap<String, u64>,
     pub profiles: Vec<ProfileInfo>,
     /// разговоры из хранилищ агентов для этой папки, ещё не привязанные к
     /// заданию: (профиль, сессия) — их можно открыть (resume)
     pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
+    /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
+    pub titles: HashMap<String, String>,
 }
 
 impl ProjectState {
@@ -193,13 +197,13 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
     let daemon_status = protoagent_protocol::client::Connection::connect()
         .and_then(|mut c| c.list())
         .unwrap_or_default();
-    let (artifacts, mut peaks) = collect_extras(&store, &assignments);
+    let (artifacts, mut peaks, cpu_hist) = collect_extras(&store, &assignments);
     for i in &daemon_status {
         let p = peaks.entry(i.name.clone()).or_default();
         *p = (*p).max(i.peak_kb);
     }
     let full = protoagent_core::profiles::load_all(Some(&store.workdir)).0;
-    let history = agent_history(&full, path, &assignments);
+    let (history, titles) = agent_history(&full, path, &assignments);
     let profiles = full
         .into_iter()
         .map(|p| ProfileInfo {
@@ -219,8 +223,10 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         daemon_status,
         artifacts,
         peaks,
+        cpu_hist,
         profiles,
         history,
+        titles,
     })
 }
 
@@ -229,13 +235,17 @@ fn agent_history(
     profiles: &[protoagent_core::profiles::Profile],
     workdir: &str,
     assignments: &[Assignment],
-) -> Vec<(String, protoagent_core::detect::AgentSession)> {
+) -> (
+    Vec<(String, protoagent_core::detect::AgentSession)>,
+    HashMap<String, String>,
+) {
     let linked: std::collections::HashSet<&str> = assignments
         .iter()
         .map(|a| a.agent_session_id.as_str())
         .filter(|s| !s.is_empty())
         .collect();
     let mut seen = std::collections::HashSet::new();
+    let mut titles = HashMap::new();
     let mut out: Vec<_> = profiles
         .iter()
         .filter(|p| p.detect.kind != "none")
@@ -245,19 +255,26 @@ fn agent_history(
                 .map(|s| (p.name.clone(), s))
         })
         // профили-варианты одного агента смотрят в одно хранилище — без дублей
-        .filter(|(_, s)| !linked.contains(s.id.as_str()) && seen.insert(s.id.clone()))
+        .filter(|(_, s)| {
+            if linked.contains(s.id.as_str()) {
+                titles.insert(s.id.clone(), s.title.clone());
+                return false;
+            }
+            seen.insert(s.id.clone())
+        })
         .collect();
     out.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
     out.truncate(30);
-    out
+    (out, titles)
 }
 
 fn collect_extras(
     store: &Store,
     assignments: &[Assignment],
-) -> (Vec<UiArtifact>, HashMap<String, u64>) {
+) -> (Vec<UiArtifact>, HashMap<String, u64>, HashMap<String, u64>) {
     let mut artifacts = Vec::new();
     let mut peaks = HashMap::new();
+    let mut cpu_hist = HashMap::new();
     let base = store.workdir.join(".protoagent").join("assignments");
     for a in assignments {
         let mut arts = protoagent_core::extract::Extractor::load_artifacts(
@@ -278,10 +295,11 @@ fn collect_extras(
             if let Ok(st) = serde_json::from_slice::<protoagent_core::stats::Stats>(&data) {
                 let peak = st.runs.iter().map(|r| r.peak_mem_kb).max().unwrap_or(0);
                 peaks.insert(a.id.clone(), peak);
+                cpu_hist.insert(a.id.clone(), st.runs.iter().map(|r| r.cpu_ms).sum());
             }
         }
     }
-    (artifacts, peaks)
+    (artifacts, peaks, cpu_hist)
 }
 
 // ——— время ———
@@ -406,6 +424,62 @@ pub struct UiState {
     /// масштаб интерфейса (окно настроек)
     #[serde(default = "default_scale")]
     pub scale: f64,
+    /// настройки запуска новых сессий claude
+    #[serde(default)]
+    pub launch: LaunchOpts,
+    #[serde(default = "default_rail_w")]
+    pub rail_w: f32,
+    #[serde(default = "default_insp_w")]
+    pub insp_w: f32,
+}
+
+fn default_insp_w() -> f32 {
+    280.0
+}
+
+fn default_rail_w() -> f32 {
+    224.0
+}
+
+/// Настройки запуска claude (кнопка ⚙ у «New session»).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchOpts {
+    #[serde(default = "yes")]
+    pub bypass: bool,
+    /// пусто — модель/effort по умолчанию агента
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+    /// начальный контекст — первое сообщение агенту
+    #[serde(default)]
+    pub prompt: String,
+}
+
+impl Default for LaunchOpts {
+    fn default() -> Self {
+        Self {
+            bypass: true,
+            model: String::new(),
+            effort: String::new(),
+            prompt: String::new(),
+        }
+    }
+}
+
+impl LaunchOpts {
+    pub fn args(&self) -> Vec<String> {
+        let mut a = Vec::new();
+        if self.bypass {
+            a.push("--dangerously-skip-permissions".into());
+        }
+        for (flag, v) in [("--model", &self.model), ("--effort", &self.effort)] {
+            if !v.is_empty() {
+                a.extend([flag.to_string(), v.clone()]);
+            }
+        }
+        a
+    }
 }
 
 fn default_scale() -> f64 {
@@ -420,6 +494,9 @@ impl Default for UiState {
             inspector_open: true,
             density: Default::default(),
             new_agent: default_agent(),
+            launch: Default::default(),
+            rail_w: default_rail_w(),
+            insp_w: default_insp_w(),
             tabs: Vec::new(),
             active_tab: 0,
             scale: default_scale(),

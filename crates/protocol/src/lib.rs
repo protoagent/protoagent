@@ -60,6 +60,17 @@ pub struct SessionInfo {
     pub pids: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub out_bytes: u64,
+    /// CPU (user+sys) дерева процессов за текущий запуск, мс.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cpu_ms: u64,
+    /// загрузка CPU за последнюю секунду, % одного ядра
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cpu_pct: u64,
+    /// диск за текущий запуск, байты
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk_read: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk_write: u64,
 }
 
 fn is_zero(v: &u64) -> bool {

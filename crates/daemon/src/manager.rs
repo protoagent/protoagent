@@ -74,10 +74,17 @@ impl Manager {
                     for s in sessions.values() {
                         if s.status() == Status::Running {
                             if let Some(c) = s.child.lock().unwrap().as_ref() {
-                                let (kb, n) = usage.get(&c.pid).copied().unwrap_or_default();
-                                s.rss_kb.store(kb, Ordering::Relaxed);
-                                s.pids.store(n, Ordering::Relaxed);
-                                s.peak_mem_kb.fetch_max(kb, Ordering::Relaxed);
+                                let u = usage.get(&c.pid).copied().unwrap_or_default();
+                                s.rss_kb.store(u.rss_kb, Ordering::Relaxed);
+                                s.pids.store(u.pids, Ordering::Relaxed);
+                                s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);
+                                // max: процесс, умерший без reap, уносит свои тики/байты
+                                let prev = s.cpu_ms.fetch_max(u.cpu_ms, Ordering::Relaxed);
+                                // тик раз в секунду: Δмс/10 = % ядра
+                                s.cpu_pct
+                                    .store(u.cpu_ms.saturating_sub(prev) / 10, Ordering::Relaxed);
+                                s.disk_read.fetch_max(u.disk_read, Ordering::Relaxed);
+                                s.disk_write.fetch_max(u.disk_write, Ordering::Relaxed);
                             }
                         }
                     }
@@ -148,6 +155,10 @@ impl Manager {
                 peak_mem_kb: std::sync::atomic::AtomicU64::new(0),
                 rss_kb: std::sync::atomic::AtomicU64::new(0),
                 pids: std::sync::atomic::AtomicU64::new(0),
+                cpu_ms: std::sync::atomic::AtomicU64::new(0),
+                cpu_pct: std::sync::atomic::AtomicU64::new(0),
+                disk_read: std::sync::atomic::AtomicU64::new(0),
+                disk_write: std::sync::atomic::AtomicU64::new(0),
                 extracted_path: sdir.join(format!("{assignment_id}.extracted.json")),
                 stats_path: sdir.join(format!("{assignment_id}.stats.json")),
             };
@@ -294,13 +305,14 @@ impl Manager {
             }
         }
 
-        let (session_id, mut cmdline) = match fork_from {
+        let (session_id, mut cmdline, fresh) = match fork_from {
             // форк: новый id даст агент, его найдёт discovery
             Some(from) => (
                 String::new(),
                 profile.fork_cmd(from).ok_or_else(|| {
                     anyhow::anyhow!("profile \"{}\" cannot fork sessions", profile.name)
                 })?,
+                false,
             ),
             None => {
                 let sid = match session_id {
@@ -316,9 +328,16 @@ impl Manager {
                 } else {
                     profile.launch_cmd(&sid)
                 };
-                (sid, cmd)
+                (sid, cmd, !resume)
             }
         };
+        // настройки запуска из задания (модель, effort, prompt) — до обёртки бюджетов
+        if let Some(a) = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
+            .ok()
+            .and_then(|d| serde_json::from_slice::<protoagent_core::store::Assignment>(&d).ok())
+        {
+            cmdline += &a.cmd_suffix(fresh);
+        }
         // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
         cmdline = protoagent_core::budgets::wrap_command(&cmdline, &profile.budgets);
 
@@ -377,6 +396,10 @@ impl Manager {
             peak_mem_kb: std::sync::atomic::AtomicU64::new(0),
             rss_kb: std::sync::atomic::AtomicU64::new(0),
             pids: std::sync::atomic::AtomicU64::new(0),
+            cpu_ms: std::sync::atomic::AtomicU64::new(0),
+            cpu_pct: std::sync::atomic::AtomicU64::new(0),
+            disk_read: std::sync::atomic::AtomicU64::new(0),
+            disk_write: std::sync::atomic::AtomicU64::new(0),
             extracted_path: sdir.join(format!("{name}.extracted.json")),
             stats_path: sdir.join(format!("{name}.stats.json")),
         });
@@ -436,6 +459,7 @@ impl Manager {
                             exit_code: code,
                             peak_mem_kb: session.peak_mem_kb.load(Ordering::Relaxed),
                             out_bytes: session.out_bytes.load(Ordering::Relaxed),
+                            cpu_ms: session.cpu_ms.load(Ordering::Relaxed),
                             reason: session.status().as_str().into(),
                         },
                     );
@@ -470,18 +494,37 @@ impl Manager {
             .name(format!("discover-{}", session.name))
             .spawn(move || {
                 let workdir = session.workdir.to_string_lossy().to_string();
-                let timeout = Duration::from_secs(600);
-                let Ok(sid) =
-                    protoagent_core::detect::discover(&profile, &workdir, &marker, timeout)
-                else {
-                    return;
+                let deadline = std::time::Instant::now() + Duration::from_secs(600);
+                let store = protoagent_core::store::Store::open(&workdir).ok();
+                let mut marker = marker;
+                // новый файл может оказаться разговором параллельного запуска —
+                // такой id пропускаем и ищем дальше
+                let sid = loop {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    let Ok(sid) =
+                        protoagent_core::detect::discover(&profile, &workdir, &marker, left)
+                    else {
+                        return;
+                    };
+                    let taken = reg.sid_taken(&sid, &session.name)
+                        || store.as_ref().is_some_and(|st| {
+                            st.list().unwrap_or_default().iter().any(|o| {
+                                o.agent_session_id == sid
+                                    && o.id != session.name
+                                    && o.name != session.name
+                            })
+                        });
+                    if !taken {
+                        break sid;
+                    }
+                    marker.known.push(sid);
                 };
                 // сессию за это время могли пересоздать (ensure) — пишем в актуальную
                 if let Ok(cur) = reg.get(&session.name) {
                     cur.info.lock().unwrap().agent_session_id = sid.clone();
                 }
                 reg.persist();
-                if let Ok(store) = protoagent_core::store::Store::open(&workdir) {
+                if let Some(store) = store {
                     if let Ok(mut a) = store.get(&session.name) {
                         if a.agent_session_id.is_empty() {
                             a.agent_session_id = sid;

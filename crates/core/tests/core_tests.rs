@@ -123,6 +123,7 @@ fn assignment_crud_and_index() {
         created_at: "t".into(),
         updated_at: String::new(),
         last_opened_at: String::new(),
+        ..Default::default()
     };
     store.save(&a).unwrap();
     assert!(store.name_taken("t1"));
@@ -174,6 +175,7 @@ fn reconcile_drops_stale_entries() {
         created_at: "t".into(),
         updated_at: "t".into(),
         last_opened_at: String::new(),
+        ..Default::default()
     };
     store.save(&a).unwrap();
 
@@ -386,4 +388,27 @@ fn live_sessions_sees_parent_claude() {
         eprintln!("live: {id} in {host}");
         assert_ne!(host, "protoagent");
     }
+}
+
+#[test]
+fn cmd_suffix_quotes_and_prompt_only_fresh() {
+    let a = Assignment {
+        args: vec!["--model".into(), "opus".into()],
+        prompt: "it's".into(),
+        ..Default::default()
+    };
+    assert_eq!(a.cmd_suffix(true), " '--model' 'opus' 'it'\\''s'");
+    assert_eq!(a.cmd_suffix(false), " '--model' 'opus'");
+}
+
+#[test]
+fn usage_by_session_counts_cpu() {
+    let t = std::time::Instant::now();
+    let mut x = 0u64;
+    while t.elapsed() < std::time::Duration::from_millis(300) {
+        x = x.wrapping_add(std::hint::black_box(1));
+    }
+    let sid = unsafe { libc::getsid(0) };
+    let u = protoagent_core::stats::usage_by_session()[&sid];
+    assert!(u.pids >= 1 && u.cpu_ms >= 100, "{u:?} x={x}");
 }

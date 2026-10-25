@@ -37,6 +37,8 @@ pub enum Kind {
     },
     /// настройки + все горячие клавиши (в интерфейсе подсказок нет)
     Settings,
+    /// настройки запуска новых сессий claude
+    Launch,
 }
 
 /// Горячие клавиши: (сочетание, действие).
@@ -123,8 +125,90 @@ pub fn view<'a>(
     f: &Fields,
     scale: f64,
     density: protoagent_ui_lib::theme::Density,
+    launch: &crate::data::LaunchOpts,
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
+        Kind::Launch => {
+            type O = crate::data::LaunchOpts;
+            // сегментный переключатель, как в Warp: активный — светлее фона
+            let seg = |opts: &[(&'static str, &'static str)], cur: &str, set: fn(&mut O, String)| -> Element<'a, Msg> {
+                let mut r = row![].spacing(2);
+                for (val, title) in opts {
+                    let mut n = launch.clone();
+                    set(&mut n, val.to_string());
+                    let on = cur == *val;
+                    r = r.push(
+                        w::btn(
+                            container(w::t(*title, 12.0, if on { theme::FG } else { theme::FG_DIM }))
+                                .center_x(Length::Fill),
+                            B::Pick { active: on },
+                        )
+                        .padding([5, 4])
+                        .width(Length::Fill)
+                        .on_press(Msg::SetLaunch(n)),
+                    );
+                }
+                container(r)
+                    .padding(3)
+                    .style(|_| container::Style {
+                        background: Some(theme::BG.into()),
+                        border: iced::Border { radius: 7.0.into(), ..Default::default() },
+                        ..Default::default()
+                    })
+                    .into()
+            };
+            let section = |title: &str, body: Element<'a, Msg>| -> Element<'a, Msg> {
+                column![w::t(title, 11.5, theme::FG_FAINT), body].spacing(7).padding([12, 16]).into()
+            };
+            let o2 = launch.clone();
+            column![
+                section(
+                    "Permissions",
+                    seg(&[("ask", "Ask"), ("bypass", "Bypass")], if launch.bypass { "bypass" } else { "ask" },
+                        |o, v| o.bypass = v == "bypass")
+                ),
+                w::hline(theme::BORDER),
+                section(
+                    "Model",
+                    seg(&[("", "Default"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"), ("fable", "Fable")],
+                        &launch.model, |o, v| o.model = v)
+                ),
+                w::hline(theme::BORDER),
+                section(
+                    "Effort",
+                    seg(&[("", "Auto"), ("low", "Low"), ("medium", "Med"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max")],
+                        &launch.effort, |o, v| o.effort = v)
+                ),
+                w::hline(theme::BORDER),
+                section(
+                    "Initial context",
+                    text_input("sent as the first message…", &launch.prompt)
+                        .on_input(move |v| {
+                            let mut n = o2.clone();
+                            n.prompt = v;
+                            Msg::SetLaunch(n)
+                        })
+                        .size(12.5)
+                        .padding([7, 10])
+                        .id(INPUT_ID)
+                        .on_submit(Msg::CloseModal)
+                        .style(|_, status| text_input::Style {
+                            background: theme::BG.into(),
+                            border: iced::Border {
+                                color: if matches!(status, text_input::Status::Focused) { theme::BLUE } else { theme::BG },
+                                width: 1.0,
+                                radius: 7.0.into(),
+                            },
+                            icon: theme::FG_DIM,
+                            placeholder: theme::FG_FAINT,
+                            value: theme::FG,
+                            selection: theme::EDGE_BLUE,
+                        })
+                        .into()
+                ),
+            ]
+            .into()
+        }
         Kind::Pin { path, id, dest } => {
             let submit = Msg::PinAssignment {
                 path: path.clone(),
@@ -300,12 +384,12 @@ pub fn view<'a>(
         }
     };
 
-    let card = w::panel(body, theme::BG_RAISE, theme::BORDER, 12.0)
-        .padding(20)
-        .width(if matches!(kind, Kind::Settings) {
-            520
-        } else {
-            440
+    let card = w::panel(body, theme::BG_RAISE, theme::BORDER, 10.0)
+        .padding(if matches!(kind, Kind::Launch) { 4 } else { 20 })
+        .width(match kind {
+            Kind::Settings => 520,
+            Kind::Launch => 380,
+            _ => 440,
         });
     mouse_area(
         container(opaque(card))

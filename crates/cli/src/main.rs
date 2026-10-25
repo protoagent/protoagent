@@ -161,6 +161,13 @@ fn run(cli: Cli) -> Result<()> {
                 created_at: protoagent_protocol::now_rfc3339(),
                 updated_at: String::new(),
                 last_opened_at: String::new(),
+                // как в UI по умолчанию: claude без запросов разрешений
+                args: if agent.starts_with("claude") {
+                    vec!["--dangerously-skip-permissions".into()]
+                } else {
+                    Vec::new()
+                },
+                prompt: String::new(),
             };
             store.save(&a)?;
 

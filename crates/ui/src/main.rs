@@ -105,15 +105,28 @@ fn worker_loop(
             if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
                 let _ = stream.send_resize(c, r);
             }
-            match stream.pump_with(|data| {
-                let _ = tx.send(Msg::TermOutput(id.clone(), data.to_vec()));
-            }) {
+            // весь накопленный вывод — одним сообщением: один redraw вместо N
+            let mut out = Vec::new();
+            let r = stream.pump_with(|data| out.extend_from_slice(data));
+            // разбор здесь, а не в UI-потоке: реплей лога (мегабайты) не морозит окно;
+            // кусками — отрисовка не ждёт lock весь реплей
+            if !out.is_empty() {
+                for chunk in out.chunks(64 * 1024) {
+                    shared.lock().unwrap().feed(chunk);
+                }
+                let _ = tx.send(Msg::TermOutput(id.clone()));
+            }
+            match r {
                 Ok(Some(AttachEvent::TailEnd { .. })) => {
                     let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connected));
                     let _ = tx.send(Msg::TermTailEnd(id.clone()));
                 }
                 Ok(Some(AttachEvent::Gap { .. })) => {
-                    let _ = tx.send(Msg::TermReset(id.clone())); // дальше полный хвост
+                    // дальше полный хвост; сброс тут же — до следующего feed
+                    let mut s = shared.lock().unwrap();
+                    let (c, r, focused) = (s.cols(), s.rows(), s.focused);
+                    *s = TermShared::new(c, r);
+                    s.focused = focused;
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
                     let _ = tx.send(Msg::TermConn(
@@ -197,6 +210,8 @@ pub struct Event {
 
 // ═══ сообщения ═══
 
+// сообщения живут один update — размер варианта не важен
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
     Tick,
@@ -217,6 +232,11 @@ pub enum Msg {
         desc: String,
     },
     // сессии
+    /// выбор строки в таблице — детали в инспекторе
+    SelectSession {
+        path: String,
+        id: String,
+    },
     OpenTerminal {
         path: String,
         id: String,
@@ -260,6 +280,12 @@ pub enum Msg {
     /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
     Done(Result<String, String>, Option<String>),
     SetAgent(String),
+    OpenLaunch,
+    RestartUi,
+    /// Some(true) — тянем границу левой панели, Some(false) — правой, None — отпустили
+    PanelDrag(Option<bool>),
+    RailResize(iced::Point),
+    SetLaunch(data::LaunchOpts),
     Sync,
     CopyText(String, &'static str),
     OpenUrl(String),
@@ -272,6 +298,11 @@ pub enum Msg {
     ToggleInspector,
     ToggleDensity,
     InspectorTab(InspectorTab),
+    /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
+    ShowLimits {
+        path: String,
+        id: String,
+    },
     // палитра
     PaletteOpen,
     PaletteClose,
@@ -299,9 +330,9 @@ pub enum Msg {
     OpenSettings,
     SetScale(f64),
     // терминал (id сессии — у событий воркера и виджета)
-    TermOutput(String, Vec<u8>),
+    /// воркер дописал вывод в TermShared — перерисовка
+    TermOutput(String),
     TermTailEnd(String),
-    TermReset(String),
     TermConn(String, Conn),
     Term(String, TermWidgetMsg),
     TermKey(Vec<u8>),
@@ -351,6 +382,11 @@ pub struct App {
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
     pub new_agent: String,
+    pub launch: data::LaunchOpts,
+    /// ширина левой панели и идёт ли перетаскивание её границы
+    pub rail_w: f32,
+    pub panel_drag: Option<bool>,
+    pub insp_w: f32,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     /// скорость вывода: id → (байт на прошлом опросе, когда, байт/с)
@@ -383,6 +419,10 @@ impl Default for App {
             modal: None,
             fields: modal::Fields::default(),
             new_agent: "claude".into(),
+            launch: Default::default(),
+            rail_w: views::RAIL_W,
+            panel_drag: None,
+            insp_w: views::INSPECTOR_W,
             selected: None,
             rates: HashMap::new(),
             window_w: 1440.0,
@@ -424,6 +464,9 @@ impl App {
             rail_open: ui.rail_open,
             inspector_open: ui.inspector_open,
             new_agent: ui.new_agent.clone(),
+            launch: ui.launch.clone(),
+            rail_w: ui.rail_w.clamp(160.0, 520.0),
+            insp_w: ui.insp_w.clamp(220.0, 640.0),
             scale: ui.scale.clamp(0.8, 2.0),
             restore: Some(ui.clone()),
             saved: ui,
@@ -523,6 +566,9 @@ impl App {
                 density: self.density,
                 new_agent: self.new_agent.clone(),
                 scale: self.scale,
+                launch: self.launch.clone(),
+                rail_w: self.rail_w,
+                insp_w: self.insp_w,
                 ..self.saved.clone()
             };
         }
@@ -535,6 +581,9 @@ impl App {
             tabs: self.ws.save(),
             active_tab: self.ws.active,
             scale: self.scale,
+            launch: self.launch.clone(),
+            rail_w: self.rail_w,
+            insp_w: self.insp_w,
         }
     }
 
@@ -691,6 +740,11 @@ impl App {
             }
 
             // ——— сессии ———
+            Msg::SelectSession { path, id } => {
+                self.selected = Some((path, id));
+                self.inspector_open = true;
+                Task::none()
+            }
             Msg::OpenTerminal { path, id } => {
                 let name = self.name_of(&id);
                 self.push_event(
@@ -723,8 +777,13 @@ impl App {
             } => {
                 let verb = if fork { "fork" } else { "resume" };
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
+                let args = if agent.starts_with("claude") {
+                    self.launch.args()
+                } else {
+                    Vec::new()
+                };
                 perform(
-                    move || adopt_session(&path, &agent, &id, &title, fork),
+                    move || adopt_session(&path, &agent, &id, &title, fork, args),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -733,8 +792,10 @@ impl App {
             }
             Msg::NewAdhoc { path, agent } => {
                 self.push_event(&format!("starting {agent}…"), None);
+                // флаги — claude-специфичные; другим агентам не передаём
+                let opts = agent.starts_with("claude").then(|| self.launch.clone());
                 perform(
-                    move || new_adhoc_session(&path, &agent),
+                    move || new_adhoc_session(&path, &agent, opts),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -861,6 +922,26 @@ impl App {
                 self.new_agent = a;
                 Task::none()
             }
+            Msg::PanelDrag(side) => {
+                self.panel_drag = side;
+                Task::none()
+            }
+            Msg::RailResize(p) => {
+                match self.panel_drag {
+                    Some(true) => self.rail_w = p.x.clamp(160.0, 520.0),
+                    Some(false) => self.insp_w = (self.window_w - p.x).clamp(220.0, 640.0),
+                    None => {}
+                }
+                Task::none()
+            }
+            Msg::OpenLaunch => {
+                self.modal = Some(modal::Kind::Launch);
+                Task::none()
+            }
+            Msg::SetLaunch(o) => {
+                self.launch = o;
+                Task::none()
+            }
             Msg::Sync => {
                 match protoagent_core::store::index_reconcile() {
                     Ok((kept, dropped)) => self.push_event(
@@ -948,6 +1029,12 @@ impl App {
             }
             Msg::InspectorTab(t) => {
                 self.inspector_tab = t;
+                Task::none()
+            }
+            Msg::ShowLimits { path, id } => {
+                self.selected = Some((path, id));
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Resources;
                 Task::none()
             }
 
@@ -1045,12 +1132,7 @@ impl App {
             }
 
             // ——— терминал ———
-            Msg::TermOutput(id, data) => {
-                if let Some(t) = self.ws.terms.get(&id) {
-                    t.shared.lock().unwrap().feed(&data);
-                }
-                Task::none()
-            }
+            Msg::TermOutput(_) => Task::none(),
             Msg::TermTailEnd(id) => {
                 let Some(t) = self.ws.terms.get(&id) else {
                     return Task::none();
@@ -1071,15 +1153,6 @@ impl App {
                     },
                     |_| Msg::Noop,
                 )
-            }
-            Msg::TermReset(id) => {
-                if let Some(t) = self.ws.terms.get(&id) {
-                    let mut s = t.shared.lock().unwrap();
-                    let (c, r, focused) = (s.cols(), s.rows(), s.focused);
-                    *s = TermShared::new(c, r);
-                    s.focused = focused;
-                }
-                Task::none()
             }
             Msg::Term(id, m) => self.on_term_widget(id, m),
             Msg::TermConn(id, c) => {
@@ -1276,6 +1349,20 @@ impl App {
                     async { tokio::time::sleep(std::time::Duration::from_millis(600)).await },
                     |_| Msg::ShotTake,
                 ))
+            }
+            Msg::RestartUi => {
+                data::save_ui_state(&self.ui_state());
+                // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
+                match std::env::current_exe().and_then(|exe| {
+                    use std::os::unix::process::CommandExt;
+                    std::process::Command::new(exe).process_group(0).spawn()
+                }) {
+                    Ok(_) => iced::exit(),
+                    Err(e) => {
+                        self.push_event(&format!("restart UI: {e}"), None);
+                        Task::none()
+                    }
+                }
             }
             Msg::ShotTake => iced::window::get_latest()
                 .and_then(iced::window::screenshot)
@@ -1635,7 +1722,13 @@ impl App {
             layers.push(palette::view(&self.palette, &self.palette_items()));
         }
         if let Some(kind) = &self.modal {
-            layers.push(modal::view(kind, &self.fields, self.scale, self.density));
+            layers.push(modal::view(
+                kind,
+                &self.fields,
+                self.scale,
+                self.density,
+                &self.launch,
+            ));
         }
         iced::widget::Stack::with_children(layers).into()
     }
@@ -1667,7 +1760,11 @@ fn bring_up_daemon() -> Result<String, String> {
     Ok("daemon ready".into())
 }
 
-fn new_adhoc_session(path: &str, agent: &str) -> anyhow::Result<(String, String)> {
+fn new_adhoc_session(
+    path: &str,
+    agent: &str,
+    opts: Option<data::LaunchOpts>,
+) -> anyhow::Result<(String, String)> {
     let store = Store::open(path)?;
     let workdir = store.workdir.to_string_lossy().to_string();
     profiles::resolve(&profiles::load_all(Some(&store.workdir)).0, agent)?;
@@ -1685,6 +1782,8 @@ fn new_adhoc_session(path: &str, agent: &str) -> anyhow::Result<(String, String)
         created_at: now.clone(),
         last_opened_at: now,
         adhoc: true,
+        args: opts.as_ref().map(|o| o.args()).unwrap_or_default(),
+        prompt: opts.map(|o| o.prompt).unwrap_or_default(),
         ..Default::default()
     };
     store.save(&a)?;
@@ -1708,6 +1807,7 @@ fn adopt_session(
     sid: &str,
     title: &str,
     fork: bool,
+    args: Vec<String>,
 ) -> anyhow::Result<(String, String)> {
     let store = Store::open(path)?;
     let workdir = store.workdir.to_string_lossy().to_string();
@@ -1753,6 +1853,7 @@ fn adopt_session(
         agent_session_id: if fork { String::new() } else { sid.to_string() },
         // роль назначает пользователь (Pin), открытый разговор — без роли
         adhoc: true,
+        args,
         workdir: workdir.clone(),
         status: "created".into(),
         created_at: now.clone(),
@@ -2048,10 +2149,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.to_string_lossy().to_string();
-        let (id1, _) = adopt_session(&p, "opencode", "ses_1", "Проверка работы", false).unwrap();
-        let (id2, _) = adopt_session(&p, "opencode", "ses_1", "Проверка работы", false).unwrap();
+        let (id1, _) =
+            adopt_session(&p, "opencode", "ses_1", "Проверка работы", false, vec![]).unwrap();
+        let (id2, _) =
+            adopt_session(&p, "opencode", "ses_1", "Проверка работы", false, vec![]).unwrap();
         assert_eq!(id1, id2, "тот же разговор — то же задание");
-        let (id3, _) = adopt_session(&p, "opencode", "ses_2", "Проверка работы", false).unwrap();
+        let (id3, _) =
+            adopt_session(&p, "opencode", "ses_2", "Проверка работы", false, vec![]).unwrap();
         let store = Store::open(&p).unwrap();
         let a1 = store.get(&id1).unwrap();
         assert_eq!(

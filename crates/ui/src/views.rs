@@ -1,5 +1,5 @@
 //! Экраны и каркас по прототипу docs/ui/prototype.html:
-//! header / [rail | center | inspector] / statusbar.
+//! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
 use crate::w::{self, Kind as B};
@@ -12,8 +12,8 @@ use protoagent_ui_lib::termw::{TermWidgetMsg, TerminalWidget};
 use protoagent_ui_lib::theme;
 use std::sync::Arc;
 
-const RAIL_W: f32 = 224.0;
-const INSPECTOR_W: f32 = 280.0;
+pub const RAIL_W: f32 = 224.0;
+pub const INSPECTOR_W: f32 = 280.0;
 const CARD_MIN_W: f32 = 260.0;
 /// колонка действий: Terminal Restart (resume) Pin ✕ — самый длинный набор
 const ACTIONS_W: f32 = 260.0;
@@ -32,51 +32,91 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Terminal => terminals(app),
     };
     let mut main = Row::new().height(Length::Fill);
-    main = main.push(if app.rail_open {
-        rail(app)
-    } else {
-        collapsed_strip("›", "show sessions", Msg::ToggleRail)
-    });
-    main = main.push(w::vline(theme::BORDER));
+    if app.rail_open {
+        main = main.push(rail(app));
+        // граница-ручка: курсор «↔», тянется мышью
+        main = main.push(drag_handle(true));
+    }
     main = main.push(container(center).width(Length::Fill).height(Length::Fill));
-    main = main.push(w::vline(theme::BORDER));
-    main = main.push(if app.inspector_open {
-        inspector(app)
-    } else {
-        collapsed_strip("‹", "show inspector", Msg::ToggleInspector)
-    });
-    container(column![
-        header(app),
-        w::hline(theme::BORDER),
-        main,
-        w::hline(theme::BORDER),
-        statusbar(app),
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(theme::BG.into()),
-        text_color: Some(theme::FG),
-        ..Default::default()
-    })
+    if app.inspector_open {
+        main = main.push(drag_handle(false));
+        main = main.push(inspector(app));
+    }
+    // обёртка постоянна (дерево виджетов не меняется); движение слушаем только во время перетаскивания
+    let mut main = iced::widget::mouse_area(main).on_release(Msg::PanelDrag(None));
+    if app.panel_drag.is_some() {
+        main = main
+            .interaction(iced::mouse::Interaction::ResizingHorizontally)
+            .on_move(Msg::RailResize);
+    }
+    container(column![header(app), w::hline(theme::BORDER), main,])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(theme::BG.into()),
+            text_color: Some(theme::FG),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Граница боковой панели (`left` — левой): курсор «↔», тянется мышью.
+fn drag_handle<'a>(left: bool) -> El<'a> {
+    iced::widget::mouse_area(
+        container(w::vline(theme::BORDER))
+            .center_x(5)
+            .height(Length::Fill),
+    )
+    .interaction(iced::mouse::Interaction::ResizingHorizontally)
+    .on_press(Msg::PanelDrag(Some(left)))
     .into()
 }
 
-/// Свёрнутая боковая панель: узкая полоска, клик по ней — развернуть.
-fn collapsed_strip<'a>(arrow: &'a str, hint: &'a str, msg: Msg) -> El<'a> {
+/// Иконка-кнопка с подсказкой при наведении.
+fn icon_btn<'a>(glyph: &'a str, hint: &'a str, m: Msg) -> El<'a> {
+    hinted(
+        w::btn_text(glyph, 14.0, B::Ghost)
+            .on_press(m)
+            .padding([1, 6])
+            .into(),
+        hint,
+    )
+}
+
+/// Значок ресурса в шапке панели: глиф + значение, подсказка при наведении.
+fn res_stat<'a>(glyph: &'a str, value: String, hint: &'a str) -> El<'a> {
+    hinted(
+        row![
+            w::t(glyph, 12.0, theme::FG_FAINT),
+            w::t(value, 11.0, theme::FG_DIM)
+        ]
+        .spacing(3)
+        .align_y(Alignment::Center)
+        .into(),
+        hint,
+    )
+}
+
+/// CPU / RAM / диск дерева процессов сессии — шапка панели и строка таблицы.
+fn res_stats<'a>(i: &protoagent_protocol::SessionInfo) -> Row<'a, Msg> {
+    row![
+        res_stat("◔", format!("{}%", i.cpu_pct), "CPU load, % of one core"),
+        res_stat("▤", mb(i.rss_kb), "RAM (RSS of process tree)"),
+        res_stat(
+            "⇅",
+            format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
+            "Disk read / written this run",
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+}
+
+fn hinted<'a>(el: El<'a>, hint: impl Into<String>) -> El<'a> {
     iced::widget::tooltip(
-        w::btn(
-            container(w::t(arrow, 14.0, theme::FG_DIM))
-                .center_x(Length::Fill)
-                .padding(Padding::ZERO.top(12)),
-            B::Item { active: false },
-        )
-        .padding(0)
-        .width(22)
-        .height(Length::Fill)
-        .on_press(msg),
+        el,
         container(w::t(hint, 11.0, theme::FG))
-            .padding([4, 8])
+            .padding([3, 8])
             .style(|_| container::Style {
                 background: Some(theme::BG_RAISE.into()),
                 border: iced::Border {
@@ -86,17 +126,9 @@ fn collapsed_strip<'a>(arrow: &'a str, hint: &'a str, msg: Msg) -> El<'a> {
                 },
                 ..Default::default()
             }),
-        iced::widget::tooltip::Position::Right,
+        iced::widget::tooltip::Position::Bottom,
     )
     .into()
-}
-
-/// Кнопка сворачивания внутри панели (‹ у рейла, › у инспектора).
-fn collapse_btn<'a>(arrow: &'a str, msg: Msg) -> El<'a> {
-    w::btn_text(arrow, 13.0, B::Ghost)
-        .padding([0, 6])
-        .on_press(msg)
-        .into()
 }
 
 fn loading<'a>() -> El<'a> {
@@ -116,10 +148,10 @@ fn header(app: &App) -> El<'_> {
     .align_y(Alignment::Center);
 
     let palette_btn = w::btn(
-        row![w::t("⌕ type a command…", 12.0, theme::FG_FAINT),].align_y(Alignment::Center),
+        row![w::t("⌕ command…", 12.0, theme::FG_FAINT),].align_y(Alignment::Center),
         B::Normal,
     )
-    .width(340)
+    .width(180)
     .on_press(Msg::PaletteOpen);
 
     let (status, color, label): (&str, iced::Color, &str) = if !app.daemon_ok {
@@ -147,21 +179,48 @@ fn header(app: &App) -> El<'_> {
     w::bar(
         row![
             // как в Warp: переключатель боковой панели слева от логотипа
-            w::btn_text(if app.rail_open { "◧" } else { "▯" }, 14.0, B::Ghost)
-                .padding([2, 6])
-                .on_press(Msg::ToggleRail),
+            w::btn(
+                w::t(
+                    "◧",
+                    14.0,
+                    if app.rail_open {
+                        theme::BLUE
+                    } else {
+                        theme::FG_DIM
+                    }
+                ),
+                B::Item {
+                    active: app.rail_open
+                }
+            )
+            .padding([2, 6])
+            .on_press(Msg::ToggleRail),
             logo,
             palette_btn,
-            w::btn_text("+ New terminal", 12.5, B::Primary).on_press(app.new_terminal_msg()),
+            w::btn_text("+ Terminal", 12.5, B::Primary).on_press(app.new_terminal_msg()),
             w::btn_text("Add project", 12.5, B::Normal).on_press(Msg::PickFolder),
             horizontal_space(),
             daemon,
+            icon_btn("↻", "Перезапустить интерфейс", Msg::RestartUi),
             w::btn_text("⚙", 15.0, B::Ghost)
                 .padding([0, 6])
                 .on_press(Msg::OpenSettings),
-            w::btn_text(if app.inspector_open { "◨" } else { "▯" }, 14.0, B::Ghost)
-                .padding([2, 6])
-                .on_press(Msg::ToggleInspector),
+            w::btn(
+                w::t(
+                    "◨",
+                    14.0,
+                    if app.inspector_open {
+                        theme::BLUE
+                    } else {
+                        theme::FG_DIM
+                    }
+                ),
+                B::Item {
+                    active: app.inspector_open
+                }
+            )
+            .padding([2, 6])
+            .on_press(Msg::ToggleInspector),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
@@ -174,13 +233,11 @@ fn header(app: &App) -> El<'_> {
 // ═══ rail ═══
 
 fn rail(app: &App) -> El<'_> {
+    // сколько символов шрифта `size` влезает в панель за вычетом `px` отступов
+    let fit = |px: f32, size: f32| ((app.rail_w - px) / (0.6 * size)).max(4.0) as usize;
     let section = |s: &str| container(w::h4(s)).padding(Padding::from([12, 14]).bottom(6));
     let mut col = Column::new()
-        .push(row![
-            section("Nodes"),
-            horizontal_space(),
-            container(collapse_btn("‹", Msg::ToggleRail)).padding(Padding::ZERO.top(6).right(6)),
-        ])
+        .push(section("Nodes"))
         .push(
             container(
                 row![w::dot("running"), w::t("local", 12.5, theme::FG_FAINT)]
@@ -205,7 +262,10 @@ fn rail(app: &App) -> El<'_> {
         let mut r = row![
             w::dot(st),
             w::t(
-                format!("{}{}", if c.general { "★ " } else { "" }, c.name),
+                short(
+                    &format!("{}{}", if c.general { "★ " } else { "" }, c.name),
+                    fit(90.0, 12.5)
+                ),
                 12.5,
                 if active { theme::FG } else { theme::FG_DIM }
             ),
@@ -240,14 +300,15 @@ fn rail(app: &App) -> El<'_> {
                 let status = a.effective_status(&p.daemon_status);
                 let active =
                     matches!(app.screen, Screen::Terminal) && open_id == Some(a.id.as_str());
-                let mut name = row![w::t(
-                    short(&a.name, 15),
+                let (title, role) = session_label(p, a);
+                let mut name = column![w::t(
+                    short(&title, fit(60.0, 12.5)),
                     12.5,
                     if active { theme::FG } else { theme::FG_DIM }
                 )]
-                .spacing(4);
-                if a.adhoc {
-                    name = name.push(w::t("·ad-hoc", 11.0, theme::FG_FAINT));
+                .spacing(1);
+                if let Some(role) = role {
+                    name = name.push(w::t(short(&role, fit(60.0, 11.0)), 11.0, theme::FG_FAINT));
                 }
                 col = col.push(w::accent_left(
                     w::btn(
@@ -276,13 +337,17 @@ fn rail(app: &App) -> El<'_> {
     }
     // разговоры этой папки, живые в других приложениях (Warp, VS Code…)
     if let Some(p) = proj {
-        for (_, h) in p.history.iter().filter(|(_, h)| h.live_in.is_some()) {
+        for (_, h) in p
+            .history
+            .iter()
+            .filter(|(_, h)| h.live_in.as_deref().is_some_and(|x| x != "protoagent"))
+        {
             let host = h.live_in.clone().unwrap_or_default();
             col = col.push(
                 w::btn(
                     row![
                         w::dot("running"),
-                        w::t(short(&h.title, 14), 12.5, theme::FG_DIM),
+                        w::t(short(&h.title, fit(130.0, 12.5)), 12.5, theme::FG_DIM),
                         horizontal_space(),
                         container(w::t(
                             format!("in {}", short(&host, 9)),
@@ -303,7 +368,7 @@ fn rail(app: &App) -> El<'_> {
     }
 
     container(w::scroll(col.padding([10, 0])).height(Length::Fill))
-        .width(RAIL_W)
+        .width(app.rail_w)
         .height(Length::Fill)
         .style(|_| container::Style {
             background: Some(theme::BG_DEEP.into()),
@@ -348,9 +413,9 @@ fn home(app: &App) -> El<'_> {
 
     // сетка карточек: колонок столько, сколько влезает по 260px (auto-fill)
     let center_w = app.window_w
-        - if app.rail_open { RAIL_W + 1.0 } else { 0.0 }
+        - if app.rail_open { app.rail_w + 5.0 } else { 0.0 }
         - if app.inspector_open {
-            INSPECTOR_W + 1.0
+            app.insp_w + 5.0
         } else {
             0.0
         }
@@ -493,9 +558,9 @@ fn cols() -> [Length; 8] {
     [
         Length::Fixed(14.0),
         Length::FillPortion(3),
-        Length::Fixed(64.0),
-        Length::Fixed(104.0),
-        Length::Fixed(104.0),
+        Length::Fixed(40.0),
+        Length::Fixed(72.0),
+        Length::Fixed(190.0),
         Length::FillPortion(3),
         Length::Fixed(76.0),
         Length::Shrink,
@@ -558,21 +623,15 @@ fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                         radius: 6.0.into(),
                     },
                 }),
+            icon_btn("⚙", "Настройки запуска", Msg::OpenLaunch),
             w::t("→", 12.0, theme::FG_FAINT),
             w::btn_text("Open terminal", 12.5, B::Primary).on_press(Msg::NewAdhoc {
                 path: p.path.clone(),
                 agent: app.new_agent.clone(),
             }),
-            // подсказка берёт остаток и переносится; кнопки справа не сжимаются
-            container(w::t(
-                "opens instantly · type your request in the agent TUI · name it later if it matters",
-                11.0,
-                theme::FG_FAINT
-            ))
-            .width(Length::Fill)
-            .padding(Padding::ZERO.left(8)),
-            w::btn_text("sync", 12.0, B::Ghost).on_press(Msg::Sync),
-            w::btn_text("folder ⇱", 12.0, B::Ghost).on_press(Msg::OpenUrl(p.path.clone())),
+            iced::widget::horizontal_space(),
+            icon_btn("⟳", "Синхронизация", Msg::Sync),
+            icon_btn("⇱", "Открыть папку", Msg::OpenUrl(p.path.clone())),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -605,7 +664,7 @@ fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     } else {
         col = col
             .push(iced::widget::vertical_space().height(10))
-            .push(table(p));
+            .push(table(app, p));
     }
     if !p.history.is_empty() {
         col = col.push(history(p));
@@ -692,7 +751,7 @@ fn history(p: &ProjectState) -> El<'_> {
     .into()
 }
 
-fn table(p: &ProjectState) -> El<'_> {
+fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let c = cols();
     let th =
         |s: &str, i: usize| container(w::t(s.to_uppercase(), 10.0, theme::FG_FAINT)).width(c[i]);
@@ -702,7 +761,7 @@ fn table(p: &ProjectState) -> El<'_> {
             th("Session", 1),
             th("Agent", 2),
             th("Session id", 3),
-            th("Budget", 4),
+            th("Resources", 4),
             th("Artifacts", 5),
             th("Opened", 6),
             container(w::t("ACTIONS", 10.0, theme::FG_FAINT))
@@ -714,18 +773,30 @@ fn table(p: &ProjectState) -> El<'_> {
         theme::BG_DEEP,
     );
     let mut rows = Column::new().push(head).push(w::hline(theme::BORDER));
+    let sel = app.inspected().map(|(_, a)| a.id.as_str());
     for (i, a) in p.assignments.iter().enumerate() {
         if i > 0 {
             rows = rows.push(w::hline(theme::BORDER_SOFT));
         }
-        rows = rows.push(table_row(p, a));
+        rows = rows.push(table_row(p, a, sel == Some(a.id.as_str())));
     }
     w::panel(rows, theme::BG, theme::BORDER, 8.0)
         .width(Length::Fill)
         .into()
 }
 
-fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
+/// Подпись сессии: заголовок разговора (или имя) и, у роли, её имя второй строкой.
+fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option<String>) {
+    let title = p
+        .titles
+        .get(&a.agent_session_id)
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .unwrap_or_else(|| a.name.clone());
+    (title, (!a.adhoc).then(|| format!("role · {}", a.name)))
+}
+
+fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'a> {
     let c = cols();
     let status = a.effective_status(&p.daemon_status);
     let open = Msg::OpenTerminal {
@@ -734,21 +805,15 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     };
 
     let name: El = {
-        let txt = if a.adhoc {
-            w::t(short(&a.name, 16), 12.5, theme::FG_DIM).font(theme::ITALIC)
-        } else {
-            w::bold(short(&a.name, 16), 12.5, theme::FG)
-        };
+        let (title, role) = session_label(p, a);
         // перенос по буквам в узкой колонке нечитаем — обрезка с «…»
-        let txt = txt.wrapping(iced::widget::text::Wrapping::None);
-        row![
-            w::btn(txt, B::Link).on_press(open.clone()),
-            w::tag(if a.adhoc { "ad-hoc" } else { "role" }, !a.adhoc)
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .wrap()
-        .into()
+        let txt = w::bold(short(&title, 20), 12.5, theme::FG)
+            .wrapping(iced::widget::text::Wrapping::None);
+        let mut c = column![w::btn(txt, B::Link).on_press(open.clone())].spacing(1);
+        if let Some(role) = role {
+            c = c.push(w::t(short(&role, 24), 11.0, theme::FG_FAINT));
+        }
+        c.into()
     };
 
     let sid: El = if a.agent_session_id.is_empty() {
@@ -761,12 +826,16 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         )
         .into()
     } else {
-        w::btn_text(short(&a.agent_session_id, 14), 11.0, B::Link)
-            .on_press(Msg::CopyText(
-                a.agent_session_id.clone(),
-                "session id copied",
-            ))
-            .into()
+        w::btn_text(
+            a.agent_session_id.chars().take(8).collect::<String>(),
+            11.0,
+            B::Link,
+        )
+        .on_press(Msg::CopyText(
+            a.agent_session_id.clone(),
+            "session id copied",
+        ))
+        .into()
     };
 
     let peak_mb = p.peaks.get(&a.id).copied().unwrap_or(0) / 1024;
@@ -776,35 +845,40 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .filter(|l| !l.is_empty())
         .or_else(|| p.mem_max(&a.agent).map(String::from));
     let peak = if peak_mb > 0 {
-        format!("{peak_mb} MB")
+        format!("peak {peak_mb} MB")
     } else {
-        "—".into()
+        "no runs yet".into()
     };
-    let budget: El = match limit {
-        // две строки, как перенос в прототипе
-        Some(l) => w::badge(
-            column![
-                w::t(format!("≤{l}"), 10.5, theme::GREEN),
-                w::t(format!("peak {peak}"), 10.5, theme::GREEN)
-            ],
-            true,
-        ),
-        None => {
-            let mut r = row![column![
-                w::t("no limit", 10.5, theme::FG_DIM),
-                w::t(format!("peak {peak}"), 10.5, theme::FG_DIM)
-            ]]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            if peak_mb > 0 {
-                r = r.push(w::btn_text("💡", 11.0, B::Link).on_press(Msg::ModalBudget {
-                    path: p.path.clone(),
-                    id: a.id.clone(),
-                }));
-            }
-            w::badge(r, false)
-        }
+    // барьер: горит, если лимит задан; клик — настройка лимитов в инспекторе
+    let barrier = hinted(
+        w::btn(
+            w::t(
+                "⊘",
+                15.0,
+                if limit.is_some() {
+                    theme::GREEN
+                } else {
+                    theme::FG_FAINT
+                },
+            ),
+            B::Ghost,
+        )
+        .padding([1, 4])
+        .on_press(Msg::ShowLimits {
+            path: p.path.clone(),
+            id: a.id.clone(),
+        })
+        .into(),
+        match &limit {
+            Some(l) => format!("limit ≤{l} · {peak} — set limits"),
+            None => format!("no limit · {peak} — set limits"),
+        },
+    );
+    let usage: El = match p.info_of(&a.id).filter(|i| i.status == "running") {
+        Some(i) => res_stats(i).wrap().into(),
+        None => w::t("—", 12.0, theme::FG_FAINT).into(),
     };
+    let resources = row![barrier, usage].spacing(4).align_y(Alignment::Center);
 
     let arts: Vec<El> = p
         .artifacts
@@ -875,19 +949,34 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         }),
     );
 
-    row![
+    let select = Msg::SelectSession {
+        path: p.path.clone(),
+        id: a.id.clone(),
+    };
+    let cells = row![
         container(w::dot(&status)).width(c[0]),
         container(name).width(c[1]),
-        container(w::t(a.agent.clone(), 12.0, theme::FG_DIM)).width(c[2]),
+        container(hinted(
+            w::t(agent_glyph(&a.agent), 14.0, theme::FG_DIM).into(),
+            a.agent.clone()
+        ))
+        .width(c[2]),
         container(sid).width(c[3]),
-        container(budget).width(c[4]),
+        container(resources).width(c[4]),
         container(arts).width(c[5]),
         container(w::t(opened, 12.0, theme::FG_DIM)).width(c[6]),
         container(actions).width(ACTIONS_W).align_x(Alignment::End),
     ]
     .spacing(10)
     .padding([9, 12])
-    .align_y(Alignment::Center)
+    .align_y(Alignment::Center);
+    // кнопки внутри перехватывают клик сами; клик по остальной строке — выбор для инспектора
+    iced::widget::mouse_area(container(cells).style(move |_| container::Style {
+        background: selected.then_some(theme::BG_ROW_HOVER.into()),
+        ..Default::default()
+    }))
+    .on_press(select)
+    .interaction(iced::mouse::Interaction::Pointer)
     .into()
 }
 
@@ -914,73 +1003,6 @@ fn terminals(app: &App) -> El<'_> {
         return loading();
     };
 
-    // ——— строка вкладок ———
-    let back_path = ws.focused().map(|t| t.path.clone());
-    let back_name = back_path
-        .as_ref()
-        .and_then(|p| app.states.get(p))
-        .map(|p| p.info.name.clone())
-        .unwrap_or_default();
-    let mut tabs = Row::new().spacing(4).align_y(Alignment::Center);
-    if let Some(p) = back_path {
-        tabs = tabs.push(
-            w::btn_text(format!("← {back_name}"), 12.0, B::Ghost).on_press(Msg::OpenProject(p)),
-        );
-    }
-    for (i, t) in ws.tabs.iter().enumerate() {
-        let active = i == ws.active;
-        let ids: Vec<&String> = t.grid.iter().map(|(_, id)| id).collect();
-        let names: Vec<String> = ids.iter().map(|id| short(&app.name_of(id), 18)).collect();
-        // точка вкладки — худший статус её сессий
-        let worst = ids
-            .iter()
-            .map(|id| session_status(app, id))
-            .max_by_key(|s| match s.as_str() {
-                "failed" | "oom-killed" => 3,
-                "running" => 1,
-                _ => 2,
-            })
-            .unwrap_or_default();
-        let label = row![
-            w::dot(&worst),
-            w::t(
-                names.join(" │ "),
-                12.0,
-                if active { theme::FG } else { theme::FG_DIM }
-            ),
-            w::btn_text("×", 12.0, B::Link).on_press(Msg::CloseTab(i)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        tabs = tabs.push(
-            container(
-                w::btn(label, B::Item { active })
-                    .on_press(Msg::SelectTab(i))
-                    .padding([4, 10]),
-            )
-            .style(move |_| container::Style {
-                border: iced::Border {
-                    color: if active {
-                        theme::BORDER
-                    } else {
-                        iced::Color::TRANSPARENT
-                    },
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            }),
-        );
-    }
-    tabs = tabs.push(w::btn_text("+", 13.0, B::Ghost).on_press(app.new_terminal_msg()));
-    let bar = w::bar(
-        row![w::scroll_h(tabs), horizontal_space()]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        theme::BG_DEEP,
-    )
-    .padding([6, 10]);
-
     // ——— панели ———
     let grid = iced::widget::pane_grid(&tab.grid, |pane, id, _maximized| {
         let focused = pane == tab.focus;
@@ -1004,28 +1026,19 @@ fn terminals(app: &App) -> El<'_> {
                         ..Default::default()
                     }),
             )
-            .style(move |_| container::Style {
-                background: Some(theme::BG_DEEP.into()),
-                border: iced::Border {
-                    color: if focused {
-                        theme::EDGE_BLUE
-                    } else {
-                        theme::BORDER
-                    },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
+            .style(|_| container::Style {
+                background: Some(theme::TERM_BG.into()),
                 ..Default::default()
             })
     })
     .width(Length::Fill)
     .height(Length::Fill)
-    .spacing(6)
+    .spacing(1)
     .on_click(Msg::PaneClicked)
     .on_drag(Msg::PaneDragged)
     .on_resize(10, Msg::PaneResized);
 
-    let mut col = column![bar, w::hline(theme::BORDER)];
+    let mut col = column![];
     if !app.daemon_ok {
         col = col.push(
             container(
@@ -1046,12 +1059,7 @@ fn terminals(app: &App) -> El<'_> {
             .padding(Padding::from([8, 8]).bottom(0)),
         );
     }
-    col = col.push(
-        container(grid)
-            .padding(6)
-            .width(Length::Fill)
-            .height(Length::Fill),
-    );
+    col = col.push(container(grid).width(Length::Fill).height(Length::Fill));
     container(col)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1062,18 +1070,6 @@ fn terminals(app: &App) -> El<'_> {
         .into()
 }
 
-fn session_status(app: &App, id: &str) -> String {
-    app.states
-        .values()
-        .find_map(|p| {
-            p.assignments
-                .iter()
-                .find(|a| a.id == id)
-                .map(|a| a.effective_status(&p.daemon_status))
-        })
-        .unwrap_or_default()
-}
-
 /// Шапка панели: статус соединения, имя, тип; действия — справа.
 fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
     let t = app.ws.terms.get(id);
@@ -1081,14 +1077,15 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         .states
         .values()
         .find_map(|p| p.assignments.iter().find(|a| a.id == id).map(|a| (p, a)));
-    let (name, adhoc, sid, project) = match found {
+    let (name, role, adhoc, sid, project) = match found {
         Some((p, a)) => (
-            a.name.clone(),
+            session_label(p, a).0,
+            session_label(p, a).1,
             a.adhoc,
             a.agent_session_id.clone(),
             p.info.name.clone(),
         ),
-        None => (id.to_string(), false, String::new(), String::new()),
+        None => (id.to_string(), None, false, String::new(), String::new()),
     };
     let (cs, ctext): (&str, String) = match t.map(|t| &t.conn) {
         Some(Conn::Connected) => ("running", "connected".into()),
@@ -1100,27 +1097,12 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         _ => ("restarting", "connecting…".into()),
     };
     let path = t.map(|t| t.path.clone()).unwrap_or_default();
-    // иконка + подсказка при наведении
-    let icon = |glyph: &'a str, hint: &'a str, m: Msg| -> El<'a> {
-        iced::widget::tooltip(
-            w::btn_text(glyph, 14.0, B::Ghost)
-                .on_press(m)
-                .padding([1, 6]),
-            container(w::t(hint, 11.0, theme::FG))
-                .padding([3, 8])
-                .style(|_| container::Style {
-                    background: Some(theme::BG_RAISE.into()),
-                    border: iced::Border {
-                        color: theme::BORDER,
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..Default::default()
-                }),
-            iced::widget::tooltip::Position::Bottom,
-        )
-        .into()
-    };
+    // живые затраты дерева процессов сессии (демон обновляет раз в секунду)
+    let live = found
+        .and_then(|(p, a)| p.info_of(&a.id))
+        .filter(|i| i.status == "running");
+    let stats: El = live.map_or_else(|| Row::new().into(), |i| res_stats(i).into());
+    let icon = icon_btn;
     let mut actions = Row::new().spacing(0).align_y(Alignment::Center);
     if adhoc {
         actions = actions.push(icon(
@@ -1170,9 +1152,26 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         } else {
             w::t(short(&name, 28), 12.0, theme::FG_DIM)
         },
-        w::tag(if adhoc { "ad-hoc" } else { "role" }, !adhoc),
-        w::t(format!("{project} · {ctext}"), 11.0, theme::FG_FAINT),
+        w::btn_text(project, 11.5, B::Link).on_press(Msg::OpenProject(path.clone())),
+        // роль и состояние — только когда есть что сказать («connected» — норма)
+        w::t(
+            [
+                role.unwrap_or_default(),
+                if cs == "running" {
+                    String::new()
+                } else {
+                    ctext
+                }
+            ]
+            .into_iter()
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+            11.0,
+            theme::FG_FAINT
+        ),
         horizontal_space(),
+        stats,
         actions,
     ]
     .spacing(8)
@@ -1207,20 +1206,26 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
 // ═══ inspector ═══
 
 fn inspector(app: &App) -> El<'_> {
+    let fit = |px: f32, size: f32| ((app.insp_w - px) / (0.6 * size)).max(4.0) as usize;
     let sel = app.inspected();
     let ctx: El = match &sel {
-        Some((p, a)) => row![
-            w::t("Session:", 11.0, theme::FG_DIM),
-            w::bold(short(&a.name, 14), 11.0, theme::BLUE),
-            w::t(
-                format!("· {} · {}", a.agent, short(&p.info.name, 10)),
-                11.0,
-                theme::FG_FAINT
-            ),
+        Some((p, a)) => column![
+            w::bold(
+                short(&session_label(p, a).0, fit(64.0, 12.5)),
+                12.5,
+                theme::FG
+            )
+            .wrapping(iced::widget::text::Wrapping::None),
+            row![
+                w::t(short(&p.info.name, fit(140.0, 11.0)), 11.0, theme::FG_DIM),
+                w::tag(&a.agent, false),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         ]
-        .spacing(5)
+        .spacing(4)
         .into(),
-        None => w::t("Session: —", 11.0, theme::FG_DIM).into(),
+        None => w::t("—", 11.0, theme::FG_DIM).into(),
     };
 
     let tab = |label: &str, t: InspectorTab| -> El {
@@ -1253,17 +1258,13 @@ fn inspector(app: &App) -> El<'_> {
     };
 
     container(column![
-        row![
-            container(ctx).padding([8, 14]).width(Length::Fill),
-            container(collapse_btn("›", Msg::ToggleInspector))
-                .padding(Padding::ZERO.top(4).right(6)),
-        ],
+        container(ctx).padding([8, 14]).width(Length::Fill),
         w::hline(theme::BORDER_SOFT),
         tabs,
         w::hline(theme::BORDER),
         w::scroll(container(pane).padding(14).width(Length::Fill)).height(Length::Fill),
     ])
-    .width(INSPECTOR_W)
+    .width(app.insp_w)
     .height(Length::Fill)
     .style(|_| container::Style {
         background: Some(theme::BG_DEEP.into()),
@@ -1366,8 +1367,42 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
         .and_then(protoagent_core::budgets::parse_size)
         .map(|b| b / 1024);
 
+    let cpu_run = if running {
+        live.map(|i| i.cpu_ms).unwrap_or(0)
+    } else {
+        0
+    };
+    let cpu_total = p.cpu_hist.get(&a.id).copied().unwrap_or(0) + cpu_run;
+    let secs = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
     let mut col = column![
-        h5("Memory (process tree)", true),
+        h5("CPU (process tree)", true),
+        kv(
+            "this run",
+            if running { secs(cpu_run) } else { "—".into() },
+            theme::FG
+        ),
+        kv(
+            "load now",
+            if running {
+                format!("{}%", live.map(|i| i.cpu_pct).unwrap_or(0))
+            } else {
+                "—".into()
+            },
+            theme::FG
+        ),
+        kv("all runs", secs(cpu_total), theme::YELLOW),
+        h5("Disk (this run)", false),
+        kv(
+            "read",
+            bytes(live.map(|i| i.disk_read).unwrap_or(0)),
+            theme::FG
+        ),
+        kv(
+            "written",
+            bytes(live.map(|i| i.disk_write).unwrap_or(0)),
+            theme::FG
+        ),
+        h5("Memory (process tree)", false),
         kv(
             "RSS now",
             if running { mb(rss) } else { "—".into() },
@@ -1429,6 +1464,15 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
             theme::FG,
         ));
 
+    col = col.push(
+        container(
+            w::btn_text("⊘ Set limits…", 12.0, B::Normal).on_press(Msg::ModalBudget {
+                path: p.path.clone(),
+                id: a.id.clone(),
+            }),
+        )
+        .padding(Padding::ZERO.top(12)),
+    );
     if limit.is_none() && peak > 0 {
         let (high, max) = protoagent_core::store::suggest_budget(peak / 1024);
         col = col.push(
@@ -1484,28 +1528,16 @@ fn inspector_events<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
     col.into()
 }
 
-// ═══ statusbar ═══
-
-fn statusbar(app: &App) -> El<'_> {
-    w::bar(
-        row![w::t(
-            if app.status_msg.is_empty() {
-                "ready".to_string()
-            } else {
-                app.status_msg.clone()
-            },
-            11.0,
-            theme::FG_DIM
-        ),]
-        .spacing(14)
-        .align_y(Alignment::Center),
-        theme::BG_DEEP,
-    )
-    .padding([5.0, app.density.pad()])
-    .into()
-}
-
 // ═══ helpers ═══
+
+/// Иконка агента в таблице; имя — в подсказке.
+fn agent_glyph(agent: &str) -> String {
+    if agent.starts_with("claude") {
+        "✻".into()
+    } else {
+        agent.chars().next().unwrap_or('?').to_uppercase().collect()
+    }
+}
 
 pub fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {

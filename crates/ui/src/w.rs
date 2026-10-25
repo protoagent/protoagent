@@ -217,14 +217,6 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Sc
         })
 }
 
-/// Горизонтальный скролл без полосы (строка вкладок).
-pub fn scroll_h<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Scrollable<'a, M> {
-    use iced::widget::scrollable;
-    scrollable(content).direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::new().width(0).scroller_width(0),
-    ))
-}
-
 /// Текст заданного размера и цвета (шрифт — по умолчанию JetBrains Mono).
 /// Не-ASCII (★ ⧉ 💡 …) — Advanced-шейпинг: только он берёт запасной шрифт.
 pub fn t<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> Text<'a> {
@@ -312,25 +304,6 @@ pub fn chip<'a, M: Clone + 'a>(kind: &str, label: String, count: u32, on: M) -> 
                 border: edge(if hover { theme::FG_FAINT } else { edge_c }, 999.0),
                 shadow: Shadow::default(),
             }
-        })
-        .into()
-}
-
-/// Плашка-бейдж (`.badge`, `.badge.limited`).
-pub fn badge<'a, M: 'a>(content: impl Into<Element<'a, M>>, limited: bool) -> Element<'a, M> {
-    container(content)
-        .padding([2, 7])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(theme::BG_RAISE)),
-            border: edge(
-                if limited {
-                    theme::EDGE_GREEN
-                } else {
-                    theme::BORDER
-                },
-                5.0,
-            ),
-            ..Default::default()
         })
         .into()
 }

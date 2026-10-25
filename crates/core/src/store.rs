@@ -22,6 +22,27 @@ pub struct Assignment {
     /// Ad-hoc сессия: без роли, авто-имя quick-xxxx; пинится в роль.
     #[serde(default, skip_serializing_if = "is_false")]
     pub adhoc: bool,
+    /// доп. аргументы агента (модель, effort, bypass) — к каждому запуску и resume
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// начальный контекст: позиционный prompt, только при первом запуске
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
+}
+
+impl Assignment {
+    /// Хвост команды агента в кавычках для `sh -c`; `fresh` — запуск с нуля (не resume/fork).
+    pub fn cmd_suffix(&self, fresh: bool) -> String {
+        let mut out: String = self
+            .args
+            .iter()
+            .map(|a| format!(" {}", crate::budgets::shell_quote(a)))
+            .collect();
+        if fresh && !self.prompt.trim().is_empty() {
+            out += &format!(" {}", crate::budgets::shell_quote(&self.prompt));
+        }
+        out
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -179,7 +200,8 @@ impl Store {
                 }
             }
         }
-        out.sort_by(|x, y| y.updated_at.cmp(&x.updated_at));
+        // по созданию, не по обновлению — иначе список прыгает при каждой активности
+        out.sort_by(|x, y| (&y.created_at, &y.id).cmp(&(&x.created_at, &x.id)));
         Ok(out)
     }
 

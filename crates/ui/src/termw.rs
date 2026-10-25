@@ -24,8 +24,8 @@ pub const FONT_SIZE: f32 = 13.0;
 pub const CELL_W: f32 = FONT_SIZE * 0.6;
 pub const CELL_H: f32 = 17.5;
 /// отступ сетки внутри виджета (прототип #term-body: 12px 16px)
-pub const PAD_X: f32 = 16.0;
-pub const PAD_Y: f32 = 12.0;
+pub const PAD_X: f32 = 6.0;
+pub const PAD_Y: f32 = 4.0;
 /// строк истории в памяти виджета (полная история — в логе демона)
 pub const SCROLLBACK: usize = 10_000;
 
