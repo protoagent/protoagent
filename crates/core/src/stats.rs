@@ -120,8 +120,7 @@ pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
     // лидер — внешний `sh -c` в cgroup демона; в scope уходит его ребёнок (systemd-run)
     let children =
         std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
-    let path =
-        scoped(&pid.to_string()).or_else(|| children.split_whitespace().find_map(|c| scoped(c)))?;
+    let path = scoped(&pid.to_string()).or_else(|| children.split_whitespace().find_map(scoped))?;
     Some(std::path::PathBuf::from(format!("/sys/fs/cgroup{path}")))
 }
 

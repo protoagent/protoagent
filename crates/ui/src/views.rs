@@ -1325,11 +1325,8 @@ fn inspector_artifacts<'a>(sel: &Sel<'a>) -> El<'a> {
         ));
     }
     for x in arts {
-        // обычная ссылка: полный адрес с переносом, число повторов — рядом
-        let label = match x.count {
-            0 | 1 => x.url.clone(),
-            n => format!("{} ×{n}", x.url),
-        };
+        // обычная ссылка: полный адрес с переносом
+        let label = x.url.clone();
         let link =
             w::t(label, 12.0, theme::BLUE).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         col = col.push(w::btn(link, B::Link).on_press(Msg::OpenUrl(x.url.clone())));
