@@ -283,12 +283,24 @@ impl Geo {
         let (mut out, mut count) = (Vec::new(), 0);
         let n = ATLAS as f32;
         for g in glyphs {
-            let Some(e) = atlas.get(queue, g.c, g.style) else {
-                continue;
+            let cell = [self.sx(g.x), self.sy(g.y), self.sx(g.x + CELL_W), self.sy(g.y + CELL_H)];
+            // box drawing fills its exact cell; cells are 8 or 9 px wide and 20 or 21 px high,
+            // and squeezing one mask into both dropped the very row the line was on
+            let (e, quad) = if super::boxdraw::covers(g.c) {
+                let (w, h) = ((cell[2] - cell[0]) as u32, (cell[3] - cell[1]) as u32);
+                let Some(e) = atlas.get_box(queue, g.c, w, h) else {
+                    continue;
+                };
+                (e, cell)
+            } else {
+                let Some(e) = atlas.get(queue, g.c, g.style) else {
+                    continue;
+                };
+                let x0 = self.sx(g.x) + e.left as f32;
+                let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
+                (e, [x0, y0, x0 + e.w as f32, y0 + e.h as f32])
             };
-            let x0 = self.sx(g.x) + e.left as f32;
-            let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
-            push_f32(&mut out, &self.ndc(x0, y0, x0 + e.w as f32, y0 + e.h as f32));
+            push_f32(&mut out, &self.ndc(quad[0], quad[1], quad[2], quad[3]));
             push_f32(
                 &mut out,
                 &[e.u as f32 / n, e.v as f32 / n, (e.u + e.w) as f32 / n, (e.v + e.h) as f32 / n],
@@ -474,6 +486,8 @@ struct Atlas {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     entries: HashMap<(char, Style), Option<Entry>>,
+    /// procedural box drawing per exact cell size
+    boxes: HashMap<(char, u32, u32), Option<Entry>>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -498,6 +512,7 @@ impl Atlas {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.boxes.clear();
         (self.shelf_x, self.shelf_y, self.shelf_h) = (0, 0, 0);
         self.epoch += 1;
         self.cleared_this_frame = true;
@@ -512,6 +527,20 @@ impl Atlas {
         super::prof::add(&super::prof::RASTER_NS, t);
         super::prof::RASTERS.fetch_add(1, super::prof::R);
         self.entries.insert((c, style), e);
+        e
+    }
+
+    fn get_box(&mut self, queue: &wgpu::Queue, c: char, w: u32, h: u32) -> Option<Entry> {
+        if let Some(e) = self.boxes.get(&(c, w, h)) {
+            return *e;
+        }
+        let e = super::boxdraw::render(c, w, h).and_then(|mask| {
+            let rgba: Vec<u8> = mask.iter().flat_map(|&a| [255, 255, 255, a]).collect();
+            let (u, v) = self.alloc(w, h)?;
+            self.upload(queue, u, v, w, h, &rgba);
+            Some(Entry { u, v, w, h, left: 0, top: 0, color: false })
+        });
+        self.boxes.insert((c, w, h), e);
         e
     }
 
@@ -548,25 +577,7 @@ impl Atlas {
                 .collect(),
         };
         let (u, v) = self.alloc(w, h)?;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: u, y: v, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        self.upload(queue, u, v, w, h, &rgba);
         Some(Entry {
             u,
             v,
@@ -606,6 +617,28 @@ impl Atlas {
         };
         let (plus, minus) = (render(&mut scaler, e), render(&mut scaler, -e));
         if ink(&minus) > ink(&plus) { minus } else { plus }
+    }
+
+    fn upload(&self, queue: &wgpu::Queue, u: u32, v: u32, w: u32, h: u32, rgba: &[u8]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: u, y: v, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// Next free spot on the current shelf; a new shelf when the row is full; clear when the
@@ -851,6 +884,7 @@ impl shader::Pipeline for Pipeline {
                 texture,
                 bind_group,
                 entries: HashMap::new(),
+                boxes: HashMap::new(),
                 shelf_x: 0,
                 shelf_y: 0,
                 shelf_h: 0,
