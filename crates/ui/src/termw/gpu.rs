@@ -13,12 +13,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// GPU path by default; `PROTOAGENT_TERM_RENDER=canvas` falls back to the canvas renderer.
-pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PROTOAGENT_TERM_RENDER").as_deref() != Ok("canvas"))
-}
-
 fn env_f32(name: &str, default: f32) -> f32 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -325,7 +319,7 @@ impl shader::Primitive for GridPrimitive {
         viewport: &Viewport,
     ) {
         let t_prep = std::time::Instant::now();
-        let scale = viewport.scale_factor() as f32;
+        let scale = viewport.scale_factor();
         let key = (
             self.gen,
             [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits),

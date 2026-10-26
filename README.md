@@ -32,7 +32,7 @@ protoagent/
 | Спецификация, план, аудит, отчёт | ✅ `docs/` (PLAN v1.3, REPORT, AUDIT, 7 компонентов) |
 | Ядро Rust (M1–M2) | ✅ демон+протокол+core+CLI, см. `docs/CORE.md` |
 | Дашборд iced (M3) | ✅ по прототипу `docs/ui/prototype.html`: рельс, Home/General, таблица сессий, инспектор, палитра Ctrl+P, модалки; открывается там, где был |
-| Встроенный терминал (M4) | ✅ alacritty_terminal + canvas: JetBrains Mono (вшит), 256/truecolor, bold/inverse, запасной шрифт для ⏺ ✻ ✔, реконнект по cursor, paste |
+| Встроенный терминал (M4) | ✅ alacritty_terminal + GPU-рендер (`shader`-виджет, атлас глифов): JetBrains Mono (вшит), 256/truecolor, bold/inverse, запасной шрифт для ⏺ ✻ ✔, рамки и блоки рисуются по ячейке, синхронизированный вывод (DEC 2026), реконнект по cursor, paste |
 | Восстановление сессий | ✅ resume-on-start в демоне, авто-обновление устаревшего демона, discovery id в демоне |
 | Go-реализация | 🗄 удалена из дерева, сохранена в git-истории (f8b7913) |
 

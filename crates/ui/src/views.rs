@@ -1232,24 +1232,18 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
             crate::term_cmd(&id, crate::TermCmd::Wake);
         }
         let id = id.clone();
+        // shader draws the grid; the canvas on top handles input, the hover link and the scrollbar
+        let grid = iced::widget::shader(gpu::Grid { shared: Arc::clone(&shared) })
+            .width(Length::Fill)
+            .height(Length::Fill);
         // canvas по умолчанию 100×100 px — растягиваем на всю область
-        let mut term = TerminalWidget::new(Arc::clone(&shared), ctrl_scroll);
-        // GPU path: shader draws backgrounds and glyphs, canvas on top keeps cursor,
-        // decorations, overlay and input
-        let bgs = gpu::enabled().then(|| {
-            term.cells = false;
-            iced::widget::shader(gpu::Grid { shared: Arc::clone(&shared) })
-                .width(Length::Fill)
-                .height(Length::Fill)
-        });
         let canvas: El = iced::Element::new(
-            iced::widget::canvas(term).width(Length::Fill).height(Length::Fill),
+            iced::widget::canvas(TerminalWidget::new(Arc::clone(&shared), ctrl_scroll))
+                .width(Length::Fill)
+                .height(Length::Fill),
         )
         .map(move |m: TermWidgetMsg| Msg::Term(id.clone(), m));
-        match bgs {
-            Some(bgs) => iced::widget::stack![bgs, canvas].into(),
-            None => canvas,
-        }
+        iced::widget::stack![grid, canvas].into()
     });
     let _ = focused;
     container(body)
