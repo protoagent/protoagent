@@ -1052,72 +1052,15 @@ impl App {
             | Msg::PaletteExec
             | Msg::PaletteRun(..)) => self.handle_palette(msg),
             // ——— модалки ———
-            Msg::ModalPin { path, id } => {
-                let name = self.name_of(&id);
-                self.fields = modal::Fields {
-                    name: name.trim_start_matches("quick-").to_string(),
-                    desc: String::new(),
-                };
-                let dest = if path == data::general_path() {
-                    "~/.protoagent/assignments/".to_string()
-                } else {
-                    format!("{}/.protoagent/assignments/", path)
-                };
-                self.modal = Some(modal::Kind::Pin {
-                    path,
-                    dest: format!("{dest}{id}.json"),
-                    id,
-                });
-                modal_focus()
-            }
-            Msg::ModalDelete { path, id, name } => {
-                self.modal = Some(modal::Kind::Delete { path, id, name });
-                Task::none()
-            }
-            Msg::ModalBudget { path, id } => {
-                let Some((p, a)) = self.find(&id) else {
-                    return Task::none();
-                };
-                let peak_mb = p.peaks.get(&id).copied().unwrap_or(0) / 1024;
-                let limit = p.mem_max(&a.agent).map(String::from);
-                let (high, max) = protoagent_core::store::suggest_budget(peak_mb);
-                self.modal = Some(modal::Kind::Budget {
-                    path,
-                    agent: a.agent.clone(),
-                    id,
-                    peak_mb,
-                    limit,
-                    high,
-                    max,
-                });
-                Task::none()
-            }
-            Msg::ModalName(v) => {
-                self.fields.name = v;
-                Task::none()
-            }
-            Msg::ModalDesc(v) => {
-                self.fields.desc = v;
-                Task::none()
-            }
-            Msg::OpenSettings => {
-                self.palette.close();
-                self.modal = Some(modal::Kind::Settings);
-                Task::none()
-            }
-            Msg::SetScale(x) => {
-                self.scale = x;
-                Task::none()
-            }
-            Msg::SetCtrlScroll(n) => {
-                self.ctrl_scroll = n;
-                Task::none()
-            }
-            Msg::CloseModal => {
-                self.modal = None;
-                Task::none()
-            }
-
+            msg @ (Msg::ModalPin { .. }
+            | Msg::ModalDelete { .. }
+            | Msg::ModalBudget { .. }
+            | Msg::ModalName(..)
+            | Msg::ModalDesc(..)
+            | Msg::CloseModal
+            | Msg::OpenSettings
+            | Msg::SetScale(..)
+            | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
             // ——— терминал ———
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
