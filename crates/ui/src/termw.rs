@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 mod boxdraw;
 pub mod gpu;
+pub mod input;
 
 pub const FONT_SIZE: f32 = 13.0;
 /// Extra space between letters, logical px. The bare advance (8.97 px at 1.15×) read as
