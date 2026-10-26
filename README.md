@@ -36,6 +36,23 @@ protoagent/
 | Восстановление сессий | ✅ resume-on-start в демоне, авто-обновление устаревшего демона, discovery id в демоне |
 | Go-реализация | 🗄 удалена из дерева, сохранена в git-истории (f8b7913) |
 
+## Установка
+
+```sh
+./scripts/install.sh   # release-сборка → ~/.local/bin, ярлык и иконка в ~/.local/share
+```
+
+Нужен Rust ≥ 1.89 (`rustup`), на Linux — заголовки `libxkbcommon` и `wayland`
+(Ubuntu: `sudo apt install libxkbcommon-dev libwayland-dev`). `PREFIX` и `XDG_DATA_HOME`
+меняют места установки. Три бинаря ставятся в одну папку: клиенты запускают демон
+`protoagentd`, лежащий рядом с ними.
+
+- **Окно:** `protoagent-ui` или ярлык «protoagent» в меню приложений.
+- **CLI:** `protoagent init` в папке проекта, затем `protoagent new -a claude`,
+  `protoagent ls`, `protoagent open <имя>`; `protoagent --help` — остальное.
+- **Демон** поднимается сам при первом обращении; после обновления бинарей окно
+  предложит перезапустить его (сессии продолжатся через resume).
+
 ## Быстрые факты
 
 - **Данные не мигрируют**: форматы `.protoagent/` в папках проектов и глобального

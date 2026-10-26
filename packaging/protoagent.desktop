@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=protoagent
+GenericName=Agent session manager
+Comment=Run and supervise Claude Code and opencode sessions
+Exec=protoagent-ui
+Icon=protoagent
+Terminal=false
+Categories=Development;
+StartupWMClass=protoagent
