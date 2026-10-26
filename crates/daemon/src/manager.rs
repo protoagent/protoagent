@@ -2,6 +2,7 @@ use crate::hub::HubEvent;
 use crate::pty::PtyChild;
 use crate::registry::{Registry, Session, Status};
 use protoagent_core::profiles::{load_all, Profile};
+use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -35,8 +36,13 @@ impl Manager {
     }
 
     pub fn start_background_tasks(&self) {
-        // Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
-        // Блокирующий: спит, пока кто-то не завершится (опрос будил демон 50 раз/с впустую).
+        self.spawn_reaper();
+        self.spawn_watchdog();
+    }
+
+    /// Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
+    /// Блокирующий: спит, пока кто-то не завершится (опрос будил демон 50 раз/с впустую).
+    fn spawn_reaper(&self) {
         let reg = self.reg.clone();
         std::thread::Builder::new()
             .name("reaper".into())
@@ -80,8 +86,10 @@ impl Manager {
                 }
             })
             .ok();
+    }
 
-        // Watchdog: пики памяти, prune exits.
+    /// Watchdog: пики памяти, prune exits.
+    fn spawn_watchdog(&self) {
         let reg = self.reg.clone();
         std::thread::Builder::new()
             .name("watchdog".into())
@@ -355,41 +363,13 @@ impl Manager {
             }
         }
 
-        let (session_id, mut cmdline, fresh) = match fork_from {
-            // форк: новый id даст агент, его найдёт discovery
-            Some(from) => (
-                String::new(),
-                profile.fork_cmd(from).ok_or_else(|| {
-                    anyhow::anyhow!("profile \"{}\" cannot fork sessions", profile.name)
-                })?,
-                false,
-            ),
-            None => {
-                let sid = match session_id {
-                    "" => profile.preassigned_id().unwrap_or_default(),
-                    sid => sid.to_string(),
-                };
-                // resume только если агент успел сохранить сессию: назначенный заранее
-                // id без единого сообщения ещё не существует → обычный launch с тем же id
-                let resume = !sid.is_empty()
-                    && protoagent_core::detect::session_exists(profile, workdir, &sid);
-                let cmd = if resume {
-                    profile.resume_cmd(&sid)
-                } else {
-                    profile.launch_cmd(&sid)
-                };
-                (sid, cmd, !resume)
-            }
-        };
-        // настройки запуска из задания (модель, effort, prompt) — до обёртки бюджетов
-        if let Some(a) = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
+        let assignment = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
             .ok()
-            .and_then(|d| serde_json::from_slice::<protoagent_core::store::Assignment>(&d).ok())
-        {
-            cmdline += &a.cmd_suffix(fresh);
-        }
-        // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
-        cmdline = protoagent_core::budgets::wrap_command(&cmdline, &profile.budgets);
+            .and_then(|d| serde_json::from_slice::<Assignment>(&d).ok());
+        let (session_id, cmdline) =
+            build_command(profile, session_id, fork_from, assignment.as_ref(), |sid| {
+                protoagent_core::detect::session_exists(profile, workdir, sid)
+            })?;
 
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in &profile.env {
@@ -437,77 +417,8 @@ impl Manager {
             &self.reg.logs_dir,
         ));
 
-        // Reader: PTY → лог/hub/экстракция; EOF → финализация.
         if let Some(child) = session.child.lock().unwrap().as_ref() {
-            let session = Arc::clone(&session);
-            let reg = self.reg.clone();
-            let exits = self.reg.exits.clone();
-            let mut extractor = match protoagent_core::extract::Extractor::load(
-                session.extracted_path.clone(),
-                &profile.extract,
-            ) {
-                Ok(e) => e,
-                Err(_) => {
-                    protoagent_core::extract::Extractor::disabled(session.extracted_path.clone())
-                }
-            };
-            let mut reader = child.take_reader()?;
-            let pid = child.pid;
-            std::thread::Builder::new()
-                .name(format!("out-{name}"))
-                .spawn(move || {
-                    // гиперссылки старой истории: TUI перерисует их, только когда до них
-                    // домотают, — один раз собираем из сохранённого лога сессии
-                    if !extractor.artifacts().iter().any(|a| a.hyper) {
-                        let old = session.log.lock().unwrap().tail(16 << 20);
-                        for chunk in old.chunks(64 << 10) {
-                            extractor.feed(chunk);
-                        }
-                        let _ = extractor.flush();
-                    }
-                    let mut buf = [0u8; 8192];
-                    let mut since_flush = std::time::Instant::now();
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                                {
-                                    // лог и broadcast под одним локом: attach читает
-                                    // хвост и подписывается атомарно — без дыр и дублей
-                                    let mut log = session.log.lock().unwrap();
-                                    log.append(&buf[..n]);
-                                    session.screen.lock().unwrap().feed(&buf[..n]);
-                                    session.hub.broadcast(&HubEvent::Output(buf[..n].to_vec()));
-                                }
-                                let added = extractor.feed(&buf[..n]);
-                                if added || since_flush.elapsed() > Duration::from_secs(5) {
-                                    let _ = extractor.flush();
-                                    since_flush = std::time::Instant::now();
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let _ = extractor.flush();
-                    let code = wait_exit_code(&exits, pid, 1500);
-                    let started = session.snapshot().started_at;
-                    session.finalize(code);
-                    reg.persist(); // stopped/failed не поднимаются при следующем старте
-                    let _ = protoagent_core::stats::append_run(
-                        &session.stats_path,
-                        &protoagent_core::stats::Run {
-                            started,
-                            finished: protoagent_protocol::now_rfc3339(),
-                            exit_code: code,
-                            peak_mem_kb: session.peak_mem_kb.load(Ordering::Relaxed),
-                            out_bytes: session.out_bytes.load(Ordering::Relaxed),
-                            cpu_ms: session.cpu_ms.load(Ordering::Relaxed),
-                            reason: session.status().as_str().into(),
-                        },
-                    );
-                })
-                .ok();
+            self.spawn_reader(&session, child, profile)?;
         }
 
         self.reg
@@ -520,6 +431,83 @@ impl Manager {
             self.spawn_discovery(&session, profile.clone(), marker);
         }
         Ok(session.snapshot())
+    }
+
+    /// Reader: PTY → лог/hub/экстракция; EOF → финализация.
+    fn spawn_reader(
+        &self,
+        session: &Arc<Session>,
+        child: &PtyChild,
+        profile: &Profile,
+    ) -> anyhow::Result<()> {
+        let session = Arc::clone(session);
+        let reg = self.reg.clone();
+        let exits = self.reg.exits.clone();
+        let mut extractor = match protoagent_core::extract::Extractor::load(
+            session.extracted_path.clone(),
+            &profile.extract,
+        ) {
+            Ok(e) => e,
+            Err(_) => protoagent_core::extract::Extractor::disabled(session.extracted_path.clone()),
+        };
+        let mut reader = child.take_reader()?;
+        let pid = child.pid;
+        std::thread::Builder::new()
+            .name(format!("out-{}", session.name))
+            .spawn(move || {
+                // гиперссылки старой истории: TUI перерисует их, только когда до них
+                // домотают, — один раз собираем из сохранённого лога сессии
+                if !extractor.artifacts().iter().any(|a| a.hyper) {
+                    let old = session.log.lock().unwrap().tail(16 << 20);
+                    for chunk in old.chunks(64 << 10) {
+                        extractor.feed(chunk);
+                    }
+                    let _ = extractor.flush();
+                }
+                let mut buf = [0u8; 8192];
+                let mut since_flush = std::time::Instant::now();
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            {
+                                // лог и broadcast под одним локом: attach читает
+                                // хвост и подписывается атомарно — без дыр и дублей
+                                let mut log = session.log.lock().unwrap();
+                                log.append(&buf[..n]);
+                                session.screen.lock().unwrap().feed(&buf[..n]);
+                                session.hub.broadcast(&HubEvent::Output(buf[..n].to_vec()));
+                            }
+                            let added = extractor.feed(&buf[..n]);
+                            if added || since_flush.elapsed() > Duration::from_secs(5) {
+                                let _ = extractor.flush();
+                                since_flush = std::time::Instant::now();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = extractor.flush();
+                let code = wait_exit_code(&exits, pid, 1500);
+                let started = session.snapshot().started_at;
+                session.finalize(code);
+                reg.persist(); // stopped/failed не поднимаются при следующем старте
+                let _ = protoagent_core::stats::append_run(
+                    &session.stats_path,
+                    &protoagent_core::stats::Run {
+                        started,
+                        finished: protoagent_protocol::now_rfc3339(),
+                        exit_code: code,
+                        peak_mem_kb: session.peak_mem_kb.load(Ordering::Relaxed),
+                        out_bytes: session.out_bytes.load(Ordering::Relaxed),
+                        cpu_ms: session.cpu_ms.load(Ordering::Relaxed),
+                        reason: session.status().as_str().into(),
+                    },
+                );
+            })
+            .ok();
+        Ok(())
     }
 
     /// Discovery session id в фоне (для всех клиентов и для resume-on-start).
@@ -678,5 +666,118 @@ fn wait_exit_code(
             return -1;
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The command line of a session start and the agent session id it runs under (empty: not
+/// known yet, discovery finds it). Pure: `session_exists` answers whether the agent has saved
+/// that session, so no PTY or agent files are needed to test it.
+fn build_command(
+    profile: &Profile,
+    session_id: &str,
+    fork_from: Option<&str>,
+    assignment: Option<&Assignment>,
+    session_exists: impl Fn(&str) -> bool,
+) -> anyhow::Result<(String, String)> {
+    let (session_id, mut cmdline, fresh) = match fork_from {
+        // форк: новый id даст агент, его найдёт discovery
+        Some(from) => (
+            String::new(),
+            profile.fork_cmd(from).ok_or_else(|| {
+                anyhow::anyhow!("profile \"{}\" cannot fork sessions", profile.name)
+            })?,
+            false,
+        ),
+        None => {
+            let sid = match session_id {
+                "" => profile.preassigned_id().unwrap_or_default(),
+                sid => sid.to_string(),
+            };
+            // resume только если агент успел сохранить сессию: назначенный заранее
+            // id без единого сообщения ещё не существует → обычный launch с тем же id
+            let resume = !sid.is_empty() && session_exists(&sid);
+            let cmd = if resume {
+                profile.resume_cmd(&sid)
+            } else {
+                profile.launch_cmd(&sid)
+            };
+            (sid, cmd, !resume)
+        }
+    };
+    // настройки запуска из задания (модель, effort, prompt) — до обёртки бюджетов
+    if let Some(a) = assignment {
+        cmdline += &a.cmd_suffix(fresh);
+    }
+    // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
+    cmdline = protoagent_core::budgets::wrap_command(&cmdline, &profile.budgets);
+    Ok((session_id, cmdline))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::budgets::wrap_command;
+
+    fn claude() -> Profile {
+        Profile::builtin("claude").expect("builtin claude profile")
+    }
+
+    fn assignment() -> Assignment {
+        Assignment {
+            args: vec!["--model".into(), "opus".into()],
+            prompt: "do it".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The expected command line, wrapped the way this machine's budget mode wraps it.
+    fn wrapped(p: &Profile, cmd: &str) -> String {
+        wrap_command(cmd, &p.budgets)
+    }
+
+    #[test]
+    fn resumes_an_existing_session() {
+        let p = claude();
+        let (sid, cmd) = build_command(&p, "abc", None, None, |s| s == "abc").unwrap();
+        assert_eq!(sid, "abc");
+        assert_eq!(cmd, wrapped(&p, "claude --resume 'abc'"));
+    }
+
+    #[test]
+    fn launches_with_the_given_id_when_not_saved_yet() {
+        let p = claude();
+        let (sid, cmd) = build_command(&p, "abc", None, None, |_| false).unwrap();
+        assert_eq!(sid, "abc");
+        assert_eq!(cmd, wrapped(&p, "claude --session-id 'abc'"));
+    }
+
+    #[test]
+    fn launches_with_an_assigned_id() {
+        let p = claude();
+        let (sid, cmd) = build_command(&p, "", None, None, |_| false).unwrap();
+        assert!(!sid.is_empty(), "the profile assigns the id");
+        assert_eq!(cmd, wrapped(&p, &format!("claude --session-id '{sid}'")));
+    }
+
+    #[test]
+    fn prompt_only_on_a_fresh_start() {
+        let p = claude();
+        let a = assignment();
+        let (_, fresh) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
+        assert_eq!(
+            fresh,
+            wrapped(&p, "claude --session-id 'abc' '--model' 'opus' 'do it'")
+        );
+        let (_, resumed) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
+        assert_eq!(
+            resumed,
+            wrapped(&p, "claude --resume 'abc' '--model' 'opus'")
+        );
+        let (sid, forked) = build_command(&p, "", Some("src"), Some(&a), |_| true).unwrap();
+        assert_eq!(sid, "");
+        assert_eq!(
+            forked,
+            wrapped(&p, "claude --resume 'src' --fork-session '--model' 'opus'")
+        );
     }
 }
