@@ -49,6 +49,36 @@ pub struct Event {
     pub id: Option<String>,
 }
 
+/// Daemon session list as a stream: reconnects after a pause while the daemon is down.
+fn daemon_watch() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(
+        4,
+        |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+            use iced::futures::SinkExt;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s)
+            std::thread::spawn(move || loop {
+                if let Ok(mut w) = Connection::connect().and_then(|c| c.watch()) {
+                    while let Ok(list) = w.next_update() {
+                        if tx.send(Msg::Sessions(Some(list))).is_err() {
+                            return;
+                        }
+                    }
+                }
+                if tx.send(Msg::Sessions(None)).is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            });
+            while let Some(msg) = rx.recv().await {
+                if out.send(msg).await.is_err() {
+                    return;
+                }
+            }
+        },
+    )
+}
+
 // ═══ сообщения ═══
 
 // сообщения живут один update — размер варианта не важен
@@ -56,6 +86,8 @@ pub struct Event {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Tick,
+    /// session list pushed by the daemon watch; None — the daemon is unreachable
+    Sessions(Option<Vec<protoagent_protocol::SessionInfo>>),
     HomeLoaded(HomeData),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
     KeyInput(keyboard::Key, keyboard::Key, keyboard::Modifiers),
@@ -223,6 +255,8 @@ pub struct App {
     pub home: HomeData,
     /// загруженные проекты по каноническому пути
     pub states: HashMap<String, ProjectState>,
+    /// last session list from the daemon watch
+    pub sessions: Vec<protoagent_protocol::SessionInfo>,
     /// открытые терминалы: вкладки × панели
     pub ws: Workspace,
     /// следующий открытый терминал встанет сплитом рядом с активной панелью
@@ -274,6 +308,7 @@ impl Default for App {
             screen: Screen::Home,
             home: HomeData::default(),
             states: HashMap::new(),
+            sessions: Vec::new(),
             ws: Workspace::default(),
             pending_split: None,
             daemon_ok: false,
@@ -353,7 +388,7 @@ impl App {
         };
         let mut tasks = vec![
             perform(bring_up_daemon, Msg::DaemonReady),
-            perform(data::load_home, Msg::HomeLoaded),
+            perform(|| data::load_home(Vec::new()), Msg::HomeLoaded),
         ];
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
             let delay = std::env::var("PROTOAGENT_UI_SHOT_DELAY")
@@ -482,7 +517,9 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
+            // files (assignments, artifacts) are polled; session state is pushed by the daemon
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
+            Subscription::run(daemon_watch),
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| match (e, status) {
@@ -547,8 +584,9 @@ impl App {
                 // мигание остановилось (простой) — курсор не должен застыть погашенным
                 self.cursor_steady();
                 self.daemon_stale = client::daemon_stale();
+                let sessions = self.sessions.clone();
                 let mut tasks = vec![perform(
-                    || termw::prof::timed("load_home", data::load_home),
+                    || termw::prof::timed("load_home", || data::load_home(sessions)),
                     Msg::HomeLoaded,
                 )];
                 if let Some(p) = self.current_project_path() {
@@ -560,6 +598,15 @@ impl App {
                     }
                 }
                 Task::batch(tasks)
+            }
+            Msg::Sessions(list) => {
+                self.daemon_ok = list.is_some();
+                self.sessions = list.unwrap_or_default();
+                self.track_rates();
+                for st in self.states.values_mut() {
+                    st.set_sessions(&self.sessions);
+                }
+                Task::none()
             }
             Msg::HomeLoaded(h) => {
                 self.daemon_ok = h.daemon_ok;
@@ -615,7 +662,7 @@ impl App {
                         .assignments
                         .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
                 }
-                self.track_rates(&state);
+                state.set_sessions(&self.sessions);
                 self.states.insert(path.clone(), state);
                 if navigate {
                     self.screen = Screen::Project(path);
@@ -965,7 +1012,8 @@ impl App {
                     }
                 }
                 self.daemon_stale = client::daemon_stale();
-                let mut tasks = vec![perform(data::load_home, Msg::HomeLoaded)];
+                let sessions = self.sessions.clone();
+                let mut tasks = vec![perform(|| data::load_home(sessions), Msg::HomeLoaded)];
                 // UI открывается там, где был: вкладки с панелями, затем экран
                 if let Some(ui) = self.restore.take() {
                     tasks.extend(self.restore_ui(ui));
@@ -1419,9 +1467,9 @@ impl App {
     }
 
     /// Скорость вывода по разнице out_bytes между опросами.
-    fn track_rates(&mut self, state: &ProjectState) {
+    fn track_rates(&mut self) {
         let now = std::time::Instant::now();
-        for i in &state.daemon_status {
+        for i in &self.sessions {
             let e = self
                 .rates
                 .entry(i.name.clone())

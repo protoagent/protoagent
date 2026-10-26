@@ -101,17 +101,13 @@ pub fn general_path() -> String {
 }
 
 /// General + недавние проекты со счётчиками статусов (папки — источник правды).
-pub fn load_home() -> HomeData {
-    let (daemon, health) = match protoagent_protocol::client::Connection::connect() {
-        Ok(mut c) => (
-            c.list().ok(),
-            c.call(&protoagent_protocol::Request::Health).ok(),
-        ),
-        Err(_) => (None, None),
-    };
-    let daemon_ok = daemon.is_some();
-    let daemon = daemon.unwrap_or_default();
+/// `daemon` — the last session list pushed by the daemon watch.
+pub fn load_home(daemon: Vec<SessionInfo>) -> HomeData {
+    let health = protoagent_protocol::client::Connection::connect()
+        .and_then(|mut c| c.call(&protoagent_protocol::Request::Health));
+    let daemon_ok = health.is_ok();
     let health = health
+        .ok()
         .and_then(|r| r.data)
         .and_then(|d| serde_json::from_value(d).ok());
 
@@ -192,22 +188,26 @@ pub fn open_project(path: &str) -> anyhow::Result<ProjectState> {
     refresh_state(&abs_str)
 }
 
+impl ProjectState {
+    /// Session statuses pushed by the daemon; peaks only grow.
+    pub fn set_sessions(&mut self, sessions: &[SessionInfo]) {
+        for i in sessions {
+            let p = self.peaks.entry(i.name.clone()).or_default();
+            *p = (*p).max(i.peak_kb);
+        }
+        self.daemon_status = sessions.to_vec();
+    }
+}
+
 pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
     let info = protoagent_core::store::project_load(path)?;
     let store = Store::open(path)?;
     let assignments = store.list()?;
-    let daemon_status = protoagent_protocol::client::Connection::connect()
-        .and_then(|mut c| c.list())
-        .unwrap_or_default();
-    let (artifacts, mut peaks, cpu_hist) = collect_extras(&store, &assignments);
+    let (artifacts, peaks, cpu_hist) = collect_extras(&store, &assignments);
     let data_bytes = assignments
         .iter()
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
-    for i in &daemon_status {
-        let p = peaks.entry(i.name.clone()).or_default();
-        *p = (*p).max(i.peak_kb);
-    }
     let full = protoagent_core::profiles::load_all(Some(&store.workdir)).0;
     let (history, titles) = agent_history(&full, path, &assignments);
     let profiles = full
@@ -226,7 +226,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         path: path.into(),
         info,
         assignments,
-        daemon_status,
+        daemon_status: Vec::new(), // filled from the daemon watch (`set_sessions`)
         artifacts,
         peaks,
         cpu_hist,

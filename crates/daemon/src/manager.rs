@@ -147,6 +147,8 @@ impl Manager {
                             info.tmp_dir = dir.display().to_string();
                         }
                     }
+                    // fresh stats for watchers (they send only if the list actually changed)
+                    reg.notify();
                     std::thread::sleep(Duration::from_secs(1));
                 }
             })

@@ -187,6 +187,18 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
             return;
         }
 
+        if let Request::Watch = req {
+            let resp = Response {
+                ok: true,
+                id: req_id,
+                ..Default::default()
+            };
+            if write_json(&mut w, &resp).is_ok() {
+                watch_stream(&manager, &mut w);
+            }
+            return;
+        }
+
         let mut resp = dispatch(&manager, req);
         resp.id = req_id;
         if write_json(&mut w, &resp).is_err() {
@@ -273,6 +285,33 @@ fn json_ok(data: serde_json::Value) -> Response {
         ok: true,
         data: Some(data),
         ..Default::default()
+    }
+}
+
+/// Watch connection: the session list now and after every change. Unchanged lists are not
+/// resent (stats tick every second), except as a heartbeat after a quiet spell — the failed
+/// write is how a client that went away ends this thread.
+fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
+    let mut seen = 0;
+    let mut last = Vec::new();
+    loop {
+        let update = protoagent_protocol::SessionsUpdate {
+            sessions: manager.list(),
+        };
+        let bytes = serde_json::to_vec(&update).unwrap_or_default();
+        if bytes != last {
+            if write_frame(w, &bytes, false).is_err() {
+                return;
+            }
+            last = bytes;
+        }
+        let now = manager
+            .reg
+            .wait_change(seen, std::time::Duration::from_secs(5));
+        if now == seen {
+            last.clear(); // quiet for 5 s: resend as a heartbeat
+        }
+        seen = now;
     }
 }
 

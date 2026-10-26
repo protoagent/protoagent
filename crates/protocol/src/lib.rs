@@ -171,6 +171,9 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
+    /// right away and again whenever it changes — clients stop polling `List`.
+    Watch,
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail
@@ -191,6 +194,12 @@ pub struct Response {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+/// A frame on a `Watch` connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionsUpdate {
+    pub sessions: Vec<SessionInfo>,
 }
 
 /// `Response::code`: the named session does not exist (deleted from the CLI or another window).
