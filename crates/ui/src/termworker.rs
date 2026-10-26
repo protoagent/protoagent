@@ -2,7 +2,8 @@
 //! `TermShared`, input and resizes to the PTY, reconnect by cursor, synchronized-output
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
-use crate::{ensure_and_record, Msg};
+use crate::app::ensure_and_record;
+use crate::Msg;
 use protoagent_protocol::client::Connection;
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;

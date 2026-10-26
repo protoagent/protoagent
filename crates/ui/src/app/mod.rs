@@ -3,4 +3,7 @@
 mod modal;
 mod palette;
 mod panes;
+mod sessions;
 mod term;
+
+pub(crate) use sessions::ensure_and_record;
