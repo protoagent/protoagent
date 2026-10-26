@@ -13,7 +13,8 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor};
 use iced::mouse::{self, Button, Cursor};
-use iced::widget::canvas::{self, event::Status, Event};
+use iced::event::Status;
+use iced::widget::canvas::{self, Event};
 use iced::{keyboard, Color, Point, Rectangle, Size};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, Mutex};
@@ -368,10 +369,9 @@ fn grid_point(s: &TermShared, col: usize, row: usize) -> GPoint {
     )
 }
 
-impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
-    type State = WidgetState;
-
-    fn update(
+impl TerminalWidget {
+    /// Input handling in iced 0.13 terms (`Status` + message); `Program::update` maps it to an `Action`.
+    fn handle<M: From<TermWidgetMsg>>(
         &self,
         st: &mut WidgetState,
         event: Event,
@@ -534,6 +534,25 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
                 (Status::Captured, msg(TermWidgetMsg::Changed))
             }
             _ => (Status::Ignored, None),
+        }
+    }
+}
+
+impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
+    type State = WidgetState;
+
+    fn update(
+        &self,
+        st: &mut WidgetState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Option<canvas::Action<M>> {
+        match self.handle(st, event.clone(), bounds, cursor) {
+            (Status::Captured, Some(m)) => Some(canvas::Action::publish(m).and_capture()),
+            (Status::Captured, None) => Some(canvas::Action::capture()),
+            (Status::Ignored, Some(m)) => Some(canvas::Action::publish(m)),
+            (Status::Ignored, None) => None,
         }
     }
 

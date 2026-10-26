@@ -79,7 +79,7 @@ fn input<'a>(
         .style(|_, status| text_input::Style {
             background: theme::BG.into(),
             border: iced::Border {
-                color: if matches!(status, text_input::Status::Focused) {
+                color: if matches!(status, text_input::Status::Focused { .. }) {
                     theme::BLUE
                 } else {
                     theme::BORDER
@@ -112,7 +112,7 @@ fn para<'a>(parts: Vec<(String, iced::Color)>) -> Element<'a, Msg> {
 
 fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     row![
-        iced::widget::horizontal_space(),
+        iced::widget::space::horizontal(),
         w::btn_text(cancel, 13.0, B::Normal).on_press(Msg::CloseModal),
         ok,
     ]
@@ -196,7 +196,7 @@ pub fn view<'a>(
                         .style(|_, status| text_input::Style {
                             background: theme::BG.into(),
                             border: iced::Border {
-                                color: if matches!(status, text_input::Status::Focused) { theme::BLUE } else { theme::BG },
+                                color: if matches!(status, text_input::Status::Focused { .. }) { theme::BLUE } else { theme::BG },
                                 width: 1.0,
                                 radius: 7.0.into(),
                             },
@@ -314,14 +314,14 @@ pub fn view<'a>(
         .into(),
         Kind::Settings => {
             use protoagent_ui_lib::theme::Density;
-            let mut scales = row![w::t("Interface size", 12.5, theme::FG_DIM), iced::widget::horizontal_space()]
+            let mut scales = row![w::t("Interface size", 12.5, theme::FG_DIM), iced::widget::space::horizontal()]
                 .spacing(6)
                 .align_y(Alignment::Center);
             for (x, label) in [(1.0, "S"), (1.15, "M"), (1.3, "L"), (1.5, "XL")] {
                 let on = (scale - x).abs() < 0.01;
                 scales = scales.push(w::btn_text(label, 12.0, if on { B::Primary } else { B::Normal }).on_press(Msg::SetScale(x)));
             }
-            let mut ctrl = row![w::t("Ctrl + wheel, lines", 12.5, theme::FG_DIM), iced::widget::horizontal_space()]
+            let mut ctrl = row![w::t("Ctrl + wheel, lines", 12.5, theme::FG_DIM), iced::widget::space::horizontal()]
                 .spacing(6)
                 .align_y(Alignment::Center);
             for n in [3, 5, 10, 20, 50] {
@@ -330,7 +330,7 @@ pub fn view<'a>(
             }
             let dens = row![
                 w::t("Density", 12.5, theme::FG_DIM),
-                iced::widget::horizontal_space(),
+                iced::widget::space::horizontal(),
                 w::btn_text(if density == Density::Compact { "compact" } else { "comfortable" }, 12.0, B::Normal)
                     .on_press(Msg::ToggleDensity),
             ]

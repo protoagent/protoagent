@@ -61,6 +61,20 @@ pub enum Conn {
     Lost,
 }
 
+/// Terminal subscription data: iced tells subscriptions apart by the data hash, so only the
+/// session id is hashed (pane closed → subscription dropped → worker exits).
+struct TermSub {
+    id: String,
+    path: String,
+    shared: Arc<Mutex<TermShared>>,
+}
+
+impl std::hash::Hash for TermSub {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        ("term", &self.id).hash(h);
+    }
+}
+
 /// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
     id: String,
@@ -724,9 +738,11 @@ impl App {
         for t in self.ws.terms.values() {
             let (id, path, shared) = (t.id.clone(), t.path.clone(), Arc::clone(&t.shared));
             // id подписки = сессия: панель закрыли → iced снимает поток (воркер выходит)
-            subs.push(Subscription::run_with_id(
-                ("term", id.clone()),
-                iced::stream::channel(64, move |mut out| async move {
+            subs.push(Subscription::run_with(
+                TermSub { id, path, shared },
+                |d: &TermSub| {
+                    let (id, path, shared) = (d.id.clone(), d.path.clone(), Arc::clone(&d.shared));
+                    iced::stream::channel(64, move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
                     use iced::futures::SinkExt;
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
                     let (ctx, crx) = crossbeam_channel::unbounded();
@@ -741,7 +757,8 @@ impl App {
                             return;
                         }
                     }
-                }),
+                    })
+                },
             ));
         }
         Subscription::batch(subs)
@@ -1222,7 +1239,7 @@ impl App {
             // ——— палитра ———
             Msg::PaletteOpen => {
                 self.palette.open();
-                iced::widget::text_input::focus(palette::INPUT_ID)
+                iced::widget::operation::focus(palette::INPUT_ID)
             }
             Msg::PaletteClose => {
                 self.palette.close();
@@ -1550,7 +1567,7 @@ impl App {
                     }
                 }
             }
-            Msg::ShotTake => iced::window::get_latest()
+            Msg::ShotTake => iced::window::latest()
                 .and_then(iced::window::screenshot)
                 .map(Msg::Shot),
             Msg::Shot(s) => {
@@ -1982,7 +1999,7 @@ impl App {
 }
 
 fn modal_focus() -> Task<Msg> {
-    iced::widget::text_input::focus(modal::INPUT_ID)
+    iced::widget::operation::focus(modal::INPUT_ID)
 }
 
 // ——— helpers ———
@@ -2229,7 +2246,7 @@ fn app_cursor_keys(bytes: Vec<u8>, app: bool) -> Vec<u8> {
 fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let (w, h) = (s.size.width as usize, s.size.height as usize);
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for px in s.bytes.chunks_exact(4) {
+    for px in s.rgba.chunks_exact(4) {
         out.extend_from_slice(&px[..3]);
     }
     let _ = std::fs::write(path, out);
@@ -2249,17 +2266,18 @@ fn main() -> iced::Result {
         eprintln!("PANIC: {info}");
     }));
     protoagent_core::paths::ensure_home().ok();
-    iced::application("protoagent", App::update, App::view)
-        .theme(|_| iced::Theme::Dark)
+    iced::application(App::boot, App::update, App::view)
+        .title("protoagent")
+        .theme(|_: &App| iced::Theme::Dark)
         .font(theme::FONT_REGULAR)
         .font(theme::FONT_BOLD)
         .font(theme::FONT_ITALIC)
         .default_font(theme::MONO)
         // весь UI крупнее (читаемость как в Warp); терминал 13px × 1.15 ≈ 15px
-        .scale_factor(|app: &App| app.scale)
+        .scale_factor(|app: &App| app.scale as f32)
         .window_size((1440.0, 900.0))
         .subscription(App::subscription)
-        .run_with(App::boot)
+        .run()
 }
 
 #[cfg(test)]
