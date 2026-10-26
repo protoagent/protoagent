@@ -16,7 +16,7 @@ crossbeam-channel = { workspace = true }
 protoagent-protocol = { path = "../protocol" }
 protoagent-core = { path = "../core" }
 anyhow = { workspace = true }
-iced = { version = "0.13", features = ["tokio", "canvas", "lazy"] }
+iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu"] }
 alacritty_terminal = "0.25"
 serde_json = { workspace = true }
 serde = { workspace = true }

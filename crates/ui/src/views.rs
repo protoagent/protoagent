@@ -5,7 +5,7 @@ use crate::data::{self, HomeCard, ProjectState};
 use crate::w::{self, Kind as B};
 use crate::{App, Conn, InspectorTab, Msg, Screen, TermScreen};
 
-use iced::widget::{column, container, horizontal_space, pick_list, responsive, row, Column, Row};
+use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
 use iced::{Alignment, Element, Length, Padding};
 use protoagent_core::store::Assignment;
 use protoagent_ui_lib::termw::{TermWidgetMsg, TerminalWidget};
@@ -199,7 +199,7 @@ fn header(app: &App) -> El<'_> {
             palette_btn,
             w::btn_text("+ Terminal", 12.5, B::Primary).on_press(app.new_terminal_msg()),
             w::btn_text("Add project", 12.5, B::Normal).on_press(Msg::PickFolder),
-            horizontal_space(),
+            space::horizontal(),
             daemon,
             icon_btn("↻", "Перезапустить интерфейс", Msg::RestartUi),
             w::btn_text("⚙", 15.0, B::Ghost)
@@ -269,7 +269,7 @@ fn rail(app: &App) -> El<'_> {
                 12.5,
                 if active { theme::FG } else { theme::FG_DIM }
             ),
-            horizontal_space(),
+            space::horizontal(),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -317,7 +317,7 @@ fn rail(app: &App) -> El<'_> {
                     w::btn(
                         row![w::dot(&status), name]
                             // Ctrl зажат — номер для Ctrl+1…0
-                            .push_maybe(
+                            .push(
                                 (app.ctrl_held && i < 10)
                                     .then(|| w::kbd(&((i + 1) % 10).to_string())),
                             )
@@ -439,7 +439,7 @@ fn home(app: &App) -> El<'_> {
             .padding([14, 0]),
         );
     } else {
-        col = col.push(iced::widget::vertical_space().height(14));
+        col = col.push(iced::widget::space::vertical().height(14));
     }
 
     // сетка карточек: колонок столько, сколько влезает по 260px (auto-fill)
@@ -521,7 +521,7 @@ fn card<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         theme::FG
     )]
     .align_y(Alignment::Center);
-    title = title.push(horizontal_space());
+    title = title.push(space::horizontal());
     title = if c.general {
         title.push(w::tag("default", true))
     } else {
@@ -645,7 +645,7 @@ fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                     handle_color: theme::FG_DIM,
                     background: theme::BG_RAISE.into(),
                     border: iced::Border {
-                        color: if matches!(status, pick_list::Status::Opened) {
+                        color: if matches!(status, pick_list::Status::Opened { .. }) {
                             theme::BLUE
                         } else {
                             theme::BORDER
@@ -660,7 +660,7 @@ fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 path: p.path.clone(),
                 agent: app.new_agent.clone(),
             }),
-            iced::widget::horizontal_space(),
+            iced::widget::space::horizontal(),
             icon_btn("⟳", "Синхронизация", Msg::Sync),
             icon_btn("⇱", "Открыть папку", Msg::OpenUrl(p.path.clone())),
         ]
@@ -694,7 +694,7 @@ fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         );
     } else {
         col = col
-            .push(iced::widget::vertical_space().height(10))
+            .push(iced::widget::space::vertical().height(10))
             .push(table(app, p));
     }
     if !p.history.is_empty() {
@@ -1076,7 +1076,7 @@ fn terminals(app: &App) -> El<'_> {
                 w::panel(
                     row![
                         w::t("● daemon is not responding", 12.5, theme::RED),
-                        horizontal_space(),
+                        space::horizontal(),
                         w::btn_text("Start daemon", 12.5, B::Primary).on_press(Msg::StartDaemon),
                     ]
                     .align_y(Alignment::Center),
@@ -1328,7 +1328,7 @@ fn h5<'a>(s: &str, first: bool) -> El<'a> {
 fn kv<'a>(k: &str, v: String, color: iced::Color) -> El<'a> {
     row![
         w::t(k.to_string(), 12.0, theme::FG_DIM),
-        horizontal_space(),
+        space::horizontal(),
         w::t(v, 12.0, color)
     ]
     .padding([3, 0])

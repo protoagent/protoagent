@@ -75,6 +75,7 @@ pub fn button_style(kind: Kind, status: button::Status) -> button::Style {
         text_color: theme::FG,
         border: edge(theme::BORDER, 6.0),
         shadow: Shadow::default(),
+        snap: false,
     };
     match kind {
         Kind::Normal => button::Style {
@@ -194,17 +195,17 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Sc
                 .scroller_width(6)
                 .margin(2),
         ))
-        .style(|_, status| {
-            let hover = !matches!(status, scrollable::Status::Active);
+        .style(|th, status| {
+            let hover = !matches!(status, scrollable::Status::Active { .. });
             let rail = scrollable::Rail {
                 background: None,
                 border: Border::default(),
                 scroller: scrollable::Scroller {
-                    color: if hover {
+                    background: Background::Color(if hover {
                         theme::FG_FAINT
                     } else {
                         theme::BG_HOVER
-                    },
+                    }),
                     border: border::rounded(3),
                 },
             };
@@ -213,6 +214,7 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Sc
                 vertical_rail: rail,
                 horizontal_rail: rail,
                 gap: None,
+                auto_scroll: scrollable::default(th, status).auto_scroll,
             }
         })
 }
@@ -303,6 +305,7 @@ pub fn chip<'a, M: Clone + 'a>(kind: &str, label: String, count: u32, on: M) -> 
                 text_color: fg,
                 border: edge(if hover { theme::FG_FAINT } else { edge_c }, 999.0),
                 shadow: Shadow::default(),
+                snap: false,
             }
         })
         .into()
