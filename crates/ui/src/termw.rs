@@ -20,6 +20,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod gpu;
+
 pub const FONT_SIZE: f32 = 13.0;
 /// JetBrains Mono: advance = 600/1000 em — ячейка ровно по метрике шрифта
 pub const CELL_W: f32 = FONT_SIZE * 0.6;
@@ -311,6 +313,8 @@ pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
     /// строк за щелчок колеса с Ctrl
     pub ctrl_scroll: u32,
+    /// false when the GPU path draws cell backgrounds underneath (`gpu::Backgrounds`)
+    pub backgrounds: bool,
 }
 
 impl TerminalWidget {
@@ -318,6 +322,7 @@ impl TerminalWidget {
         Self {
             shared,
             ctrl_scroll,
+            backgrounds: true,
         }
     }
 }
@@ -608,13 +613,16 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
             }
             st.drawn_gen.set(s.gen);
         }
-        let mut base = canvas::Frame::new(renderer, size);
-        base.fill_rectangle(Point::ORIGIN, size, BG);
-        let mut out = vec![base.into_geometry()];
+        let mut out = Vec::with_capacity(rows + 2);
+        if self.backgrounds {
+            let mut base = canvas::Frame::new(renderer, size);
+            base.fill_rectangle(Point::ORIGIN, size, BG);
+            out.push(base.into_geometry());
+        }
         for (row, (_, cache)) in caches.iter().enumerate() {
             out.push(cache.draw(renderer, size, |frame| {
                 let lines = lines.get_or_init(|| build_lines(s, rows));
-                draw_row(frame, &lines[row], row)
+                draw_row(frame, &lines[row], row, self.backgrounds)
             }));
         }
         let mut overlay = canvas::Frame::new(renderer, size);
@@ -730,13 +738,13 @@ fn row_hash(runs: &[Run]) -> u64 {
     h.finish() | 1
 }
 
-fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize) {
+fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize, backgrounds: bool) {
     let y = PAD_Y + row as f32 * CELL_H;
     {
         for run in runs {
             let x = PAD_X + run.col as f32 * CELL_W;
             let w = run.len as f32 * CELL_W;
-            if run.bg != BG {
+            if backgrounds && run.bg != BG {
                 frame.fill_rectangle(Point::new(x, y), Size::new(w, CELL_H), run.bg);
             }
             if run.underline {

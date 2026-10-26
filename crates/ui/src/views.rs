@@ -8,7 +8,7 @@ use crate::{App, Conn, InspectorTab, Msg, Screen, TermScreen};
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
 use iced::{Alignment, Element, Length, Padding};
 use protoagent_core::store::Assignment;
-use protoagent_ui_lib::termw::{TermWidgetMsg, TerminalWidget};
+use protoagent_ui_lib::termw::{gpu, TermWidgetMsg, TerminalWidget};
 use protoagent_ui_lib::theme;
 use std::sync::Arc;
 
@@ -1233,12 +1233,22 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
         }
         let id = id.clone();
         // canvas по умолчанию 100×100 px — растягиваем на всю область
-        iced::Element::new(
-            iced::widget::canvas(TerminalWidget::new(Arc::clone(&shared), ctrl_scroll))
+        let mut term = TerminalWidget::new(Arc::clone(&shared), ctrl_scroll);
+        // GPU spike: shader draws cell backgrounds, canvas on top keeps text and input
+        let bgs = gpu::enabled().then(|| {
+            term.backgrounds = false;
+            iced::widget::shader(gpu::Backgrounds { shared: Arc::clone(&shared) })
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+        });
+        let canvas: El = iced::Element::new(
+            iced::widget::canvas(term).width(Length::Fill).height(Length::Fill),
         )
-        .map(move |m: TermWidgetMsg| Msg::Term(id.clone(), m))
+        .map(move |m: TermWidgetMsg| Msg::Term(id.clone(), m));
+        match bgs {
+            Some(bgs) => iced::widget::stack![bgs, canvas].into(),
+            None => canvas,
+        }
     });
     let _ = focused;
     container(body)
