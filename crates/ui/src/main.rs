@@ -84,6 +84,8 @@ fn worker_loop(
                 let _ = ensure_and_record(&store, &id);
             }
         }
+        let t_attach = std::time::Instant::now();
+        let mut fed = 0usize;
         let mut stream = match conn.attach_at(&id, cursor) {
             Ok(s) => s,
             // сессию удалили (из CLI, другим окном) — панель закрывается сама
@@ -130,6 +132,7 @@ fn worker_loop(
             // разбор здесь, а не в UI-потоке: реплей лога (мегабайты) не морозит окно;
             // кусками — отрисовка не ждёт lock весь реплей
             if !out.is_empty() {
+                fed += out.len();
                 for chunk in out.chunks(64 * 1024) {
                     shared.lock().unwrap().feed(chunk);
                 }
@@ -145,6 +148,14 @@ fn worker_loop(
             }
             match r {
                 Ok(Some(AttachEvent::TailEnd { .. })) => {
+                    if termw::prof::on() {
+                        eprintln!(
+                            "[restore] {id}: tail_end {:.0}ms after start, attach→tail {:.0}ms, {}KB",
+                            termw::prof::since_start().as_secs_f64() * 1e3,
+                            t_attach.elapsed().as_secs_f64() * 1e3,
+                            fed / 1024
+                        );
+                    }
                     let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connected));
                     let _ = tx.send(Msg::TermTailEnd(id.clone()));
                 }
@@ -644,7 +655,7 @@ impl App {
 
     fn refresh(&self, path: String) -> Task<Msg> {
         perform(
-            move || data::refresh_state(&path),
+            move || termw::prof::timed("refresh_state", || data::refresh_state(&path)),
             |r| match r {
                 Ok(s) => Msg::ProjectLoaded(s, false),
                 Err(_) => Msg::Noop,
@@ -739,7 +750,10 @@ impl App {
                 // мигание остановилось (простой) — курсор не должен застыть погашенным
                 self.cursor_steady();
                 self.daemon_stale = client::daemon_stale();
-                let mut tasks = vec![perform(data::load_home, Msg::HomeLoaded)];
+                let mut tasks = vec![perform(
+                    || termw::prof::timed("load_home", data::load_home),
+                    Msg::HomeLoaded,
+                )];
                 if let Some(p) = self.current_project_path() {
                     tasks.push(self.refresh(p));
                 }
@@ -2148,6 +2162,7 @@ fn save_ppm(path: &str, s: &iced::window::Screenshot) {
 }
 
 fn main() -> iced::Result {
+    termw::prof::since_start();
     // vsync (Fifo) держит эхо нажатия до кадра (~16 мс); mailbox — та же задержка, что без vsync, но без разрывов.
     // shortcut: mailbox есть не на всех драйверах, при падении на старте — ICED_PRESENT_MODE=vsync
     if std::env::var_os("ICED_PRESENT_MODE").is_none() {
