@@ -1,5 +1,19 @@
 //! Client-side rules shared by the window and the CLI: connecting to a current daemon and
 //! opening an assignment. They were written twice, once in each client, and drifted.
+//!
+//! ```no_run
+//! use protoagent_core::daemon::{self, DaemonBuild};
+//! use protoagent_protocol::NewAssignment;
+//!
+//! let (mut conn, build) = daemon::connect_fresh()?;
+//! if build == DaemonBuild::Stale {
+//!     eprintln!("daemon runs an old build; restart it when the agents are idle");
+//! }
+//! let spec = NewAssignment { name: "fix tests".into(), agent: "claude".into(), ..Default::default() };
+//! let a = daemon::new_assignment(&mut conn, "/path/to/project", spec, true, None)?;
+//! # let _ = a;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 use crate::store::Assignment;
 use anyhow::Result;
@@ -9,9 +23,10 @@ use protoagent_protocol::{AssignmentPatch, NewAssignment, Request, Status};
 /// Claude without permission prompts — the default for new claude assignments in both clients.
 pub const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
 
-/// The daemon build `connect_fresh` found.
+/// The daemon build [`connect_fresh`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonBuild {
+    /// the daemon runs the installed binary
     Current,
     /// it ran an old build and nobody was working — restarted on the new one
     Updated,
@@ -21,6 +36,12 @@ pub enum DaemonBuild {
 
 /// Connects (starting the daemon if needed). A daemon on an old build is restarted only when
 /// no session runs; if the list cannot be read, it counts as busy.
+///
+/// ```no_run
+/// let (mut conn, _build) = protoagent_core::daemon::connect_fresh()?;
+/// println!("{} sessions", conn.list()?.len());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
     let mut conn = client::connect_or_spawn()?;
     if !client::daemon_stale() {
@@ -75,6 +96,16 @@ pub fn open_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Resul
     )
 }
 
+/// Applies `patch` (only its `Some` fields) to the assignment `key` in `workdir`.
+///
+/// ```no_run
+/// use protoagent_protocol::AssignmentPatch;
+///
+/// let (mut conn, _) = protoagent_core::daemon::connect_fresh()?;
+/// let patch = AssignmentPatch { name: Some("renamed".into()), ..Default::default() };
+/// protoagent_core::daemon::update_assignment(&mut conn, "/path/to/project", "key", patch)?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn update_assignment(
     conn: &mut Connection,
     workdir: &str,

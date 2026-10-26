@@ -34,7 +34,7 @@ pub struct Usage {
     pub shmem_kb: u64,
     pub pids: u64,
     pub cpu_ms: u64,
-    /// байты с/на диск (read_bytes/write_bytes из /proc/<pid>/io)
+    /// байты с/на диск (read_bytes/write_bytes из `/proc/<pid>/io`)
     pub disk_read: u64,
     pub disk_write: u64,
 }
@@ -147,7 +147,7 @@ pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
     Some(u)
 }
 
-/// Временная папка сессии Claude Code: $TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>.
+/// Временная папка сессии Claude Code: `$TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>`.
 pub fn claude_tmp_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
     let slug: String = workdir
         .chars()
@@ -173,7 +173,7 @@ pub fn dir_size(path: &std::path::Path) -> u64 {
         .sum()
 }
 
-/// VmHWM из /proc/<pid>/status — пик RSS процесса (КБ).
+/// VmHWM из `/proc/<pid>/status` — пик RSS процесса (КБ).
 pub fn peak_rss_kb(pid: i32) -> Option<u64> {
     let data = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in data.lines() {
