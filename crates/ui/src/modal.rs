@@ -41,25 +41,6 @@ pub enum Kind {
     Launch,
 }
 
-/// Горячие клавиши: (сочетание, действие).
-pub const HOTKEYS: &[(&str, &str)] = &[
-    ("Ctrl P", "command palette"),
-    ("Ctrl ,", "settings & shortcuts"),
-    ("Ctrl T", "new terminal (current project)"),
-    ("Ctrl B", "show / hide sessions rail"),
-    ("Ctrl I", "show / hide inspector"),
-    ("Ctrl Shift D", "split pane right"),
-    ("Ctrl Shift E", "split pane down"),
-    ("Ctrl Shift W", "close pane (agent keeps running)"),
-    ("Ctrl Tab · Ctrl PgUp/PgDn", "next / previous tab"),
-    ("Alt ← → ↑ ↓", "focus neighbour pane"),
-    ("Ctrl Shift C", "copy terminal selection"),
-    ("Ctrl Shift V", "paste into terminal"),
-    ("Ctrl click", "open link in terminal"),
-    ("Shift drag", "select text while the TUI uses the mouse"),
-    ("Esc", "close palette / dialog"),
-];
-
 /// Поля ввода модалки: имя (Pin/Init) и описание (Init).
 #[derive(Debug, Clone, Default)]
 pub struct Fields {
@@ -336,9 +317,9 @@ pub fn view<'a>(
             ]
             .align_y(Alignment::Center);
             let mut keys = column![].spacing(6);
-            for (k, what) in HOTKEYS {
+            for (k, what) in crate::app::hotkey_list() {
                 keys = keys.push(
-                    row![container(w::kbd(k)).width(190), w::t(*what, 12.0, theme::FG)]
+                    row![container(w::kbd(k)).width(190), w::t(what, 12.0, theme::FG)]
                         .spacing(10)
                         .align_y(Alignment::Center),
                 );

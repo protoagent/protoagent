@@ -1,0 +1,334 @@
+//! Session operations: open, adopt, start/stop/restart/delete assignments, rail press/hover.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn handle_sessions(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::SelectSession { path, id } => {
+                self.selected = Some((path, id));
+                self.inspector_open = true;
+                Task::none()
+            }
+            Msg::OpenTerminal { path, id } => {
+                let name = self.name_of(&id);
+                self.push_event(
+                    &format!("ensure: {name} guaranteed running · attached with full history"),
+                    Some(id.clone()),
+                );
+                self.selected = Some((path.clone(), id.clone()));
+                self.screen = Screen::Terminal;
+                // уже открыта — переход к панели; иначе новая вкладка или сплит
+                let split = self.pending_split.take();
+                self.ws.open(&path, &id, split);
+                let (p2, i2) = (path.clone(), id.clone());
+                Task::batch([
+                    perform(
+                        move || ensure_and_record(&p2, &i2).map(|_| String::new()),
+                        move |r| done(r, Some(id)),
+                    ),
+                    self.refresh(path),
+                ])
+            }
+            Msg::AdoptSession {
+                path,
+                agent,
+                id,
+                title,
+                fork,
+            } => {
+                let verb = if fork { "fork" } else { "resume" };
+                self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
+                let args = if agent.starts_with("claude") {
+                    self.launch.args()
+                } else {
+                    Vec::new()
+                };
+                perform(
+                    move || adopt_session(&path, &agent, &id, &title, fork, args),
+                    |r| match r {
+                        Ok((id, path)) => Msg::OpenTerminal { path, id },
+                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
+                    },
+                )
+            }
+            Msg::NewAdhoc { path, agent } => {
+                self.push_event(&format!("starting {agent}…"), None);
+                // флаги — claude-специфичные; другим агентам не передаём
+                let opts = agent.starts_with("claude").then(|| self.launch.clone());
+                perform(
+                    move || new_adhoc_session(&path, &agent, opts),
+                    |r| match r {
+                        Ok((id, path)) => Msg::OpenTerminal { path, id },
+                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
+                    },
+                )
+            }
+            Msg::StopAssignment { path, id } => {
+                let name = self.name_of(&id);
+                self.push_event(
+                    &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
+                    Some(id.clone()),
+                );
+                let refresh = self.refresh(path);
+                let i2 = id.clone();
+                perform(
+                    move || {
+                        client::connect_or_spawn()?.call_stop(&i2)?;
+                        Ok(format!("{i2} stopped"))
+                    },
+                    move |r| done(r.map(|_| "stopped".into()), Some(id)),
+                )
+                .chain(refresh)
+            }
+            Msg::RestartAssignment { path, id } => {
+                let name = self.name_of(&id);
+                self.push_event(
+                    &format!("resume {name}: same agent session id"),
+                    Some(id.clone()),
+                );
+                let refresh = self.refresh(path.clone());
+                let i2 = id.clone();
+                perform(
+                    move || {
+                        // Restart из терминала работающей сессии = stop + resume
+                        if let Ok(mut c) = Connection::connect() {
+                            if c.list()?.iter().any(|i| {
+                                i.name == i2 && i.status == protoagent_protocol::Status::Running
+                            }) {
+                                c.call_stop(&i2)?;
+                            }
+                        }
+                        ensure_and_record(&path, &i2).map(|_| "running".to_string())
+                    },
+                    move |r| done(r, Some(id)),
+                )
+                .chain(refresh)
+            }
+            Msg::DeleteAssignment { path, id } => {
+                self.modal = None;
+                let name = self.name_of(&id);
+                self.ws.close_id(&id);
+                if self.screen == Screen::Terminal && self.ws.is_empty() {
+                    self.screen = Screen::Project(path.clone());
+                }
+                if self.selected.as_ref().is_some_and(|(_, i)| *i == id) {
+                    self.selected = None;
+                }
+                let refresh = self.refresh(path.clone());
+                perform(
+                    move || {
+                        protoagent_core::daemon::delete_assignment(
+                            &mut client::connect_or_spawn()?,
+                            &path,
+                            &id,
+                        )?;
+                        Ok(format!("deleted {name}: JSON + log + daemon session"))
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
+            }
+            Msg::PinAssignment { path, id, name } => {
+                let n = name.trim().to_string();
+                if n.is_empty() {
+                    return Task::none();
+                }
+                self.modal = None;
+                let refresh = self.refresh(path.clone());
+                let i2 = id.clone();
+                perform(
+                    move || {
+                        let patch = protoagent_protocol::AssignmentPatch {
+                            name: Some(n.clone()),
+                            adhoc: Some(false),
+                            ..Default::default()
+                        };
+                        protoagent_core::daemon::update_assignment(
+                            &mut client::connect_or_spawn()?,
+                            &path,
+                            &i2,
+                            patch,
+                        )?;
+                        Ok(format!("pinned as \"{n}\": role saved, session id kept"))
+                    },
+                    move |r| done(r, Some(id)),
+                )
+                .chain(refresh)
+            }
+            Msg::BudgetApply {
+                path,
+                agent,
+                high,
+                max,
+            } => {
+                self.modal = None;
+                match profiles::write_project_budget(&path, &agent, &high, &max) {
+                    Ok(_) => self.push_event(
+                        &format!("budget {agent}: memory.high {high} / memory.max {max} — applies on next start"),
+                        None,
+                    ),
+                    Err(e) => self.push_event(&format!("budget: {e}"), None),
+                }
+                self.refresh(path)
+            }
+            Msg::SessPress(id) => {
+                self.sess_drag = Some(id);
+                self.sess_moved = false;
+                Task::none()
+            }
+            Msg::SessExit(id) => {
+                if self.sess_hover.as_deref() == Some(id.as_str()) {
+                    self.sess_hover = None;
+                }
+                Task::none()
+            }
+            Msg::SessEnter { path, id } => {
+                self.sess_hover = Some(id.clone());
+                let Some(from) = self.sess_drag.clone().filter(|f| *f != id) else {
+                    return Task::none();
+                };
+                let Some(p) = self.states.get_mut(&path) else {
+                    return Task::none();
+                };
+                let list = &mut p.assignments;
+                if let (Some(i), Some(j)) = (
+                    list.iter().position(|a| a.id == from),
+                    list.iter().position(|a| a.id == id),
+                ) {
+                    let a = list.remove(i);
+                    list.insert(j, a);
+                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск при отпускании
+                    self.order
+                        .insert(path, list.iter().map(|a| a.id.clone()).collect());
+                    self.sess_moved = true;
+                }
+                Task::none()
+            }
+            Msg::SessRelease { path, id } => {
+                self.panel_drag = None;
+                let Some(from) = self.sess_drag.take() else {
+                    return Task::none();
+                };
+                if self.sess_moved {
+                    data::save_ui_state(&self.ui_state());
+                    return Task::none();
+                }
+                if from == id {
+                    return self.update(Msg::OpenTerminal { path, id });
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+}
+
+pub(crate) fn new_adhoc_session(
+    path: &str,
+    agent: &str,
+    opts: Option<data::LaunchOpts>,
+) -> anyhow::Result<(String, String)> {
+    let spec = protoagent_protocol::NewAssignment {
+        name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
+        unique_name: true,
+        agent: agent.to_string(),
+        adhoc: true,
+        args: opts.as_ref().map(|o| o.args()).unwrap_or_default(),
+        prompt: opts.map(|o| o.prompt).unwrap_or_default(),
+        ..Default::default()
+    };
+    // OpenTerminal starts it right after (ensure + the id the daemon assigns)
+    let a = protoagent_core::daemon::new_assignment(
+        &mut client::connect_or_spawn()?,
+        path,
+        spec,
+        false,
+        None,
+    )?;
+    Ok((a.id, a.workdir))
+}
+
+/// Задание для существующего разговора агента: имя — из его заголовка.
+/// Тот же session id уже привязан → открываем существующее задание.
+/// `fork` — разговор живой в другом приложении: новое задание продолжает его
+/// копией (`claude --resume … --fork-session`), оригинал не трогается.
+pub(crate) fn adopt_session(
+    path: &str,
+    agent: &str,
+    sid: &str,
+    title: &str,
+    fork: bool,
+    args: Vec<String>,
+) -> anyhow::Result<(String, String)> {
+    if !fork {
+        let store = Store::open(path)?;
+        if let Some(a) = store
+            .list()?
+            .into_iter()
+            .find(|a| a.agent_session_id == sid)
+        {
+            return Ok((a.id, a.workdir));
+        }
+    }
+    let spec = protoagent_protocol::NewAssignment {
+        name: adopt_name(agent, sid, title, fork),
+        unique_name: true,
+        agent: agent.to_string(),
+        // у форка свой id — его найдёт discovery демона и запишет сюда
+        agent_session_id: if fork { String::new() } else { sid.to_string() },
+        // роль назначает пользователь (Pin), открытый разговор — без роли
+        adhoc: true,
+        args,
+        ..Default::default()
+    };
+    let a = protoagent_core::daemon::new_assignment(
+        &mut client::connect_or_spawn()?,
+        path,
+        spec,
+        false,
+        fork.then(|| sid.to_string()),
+    )?;
+    Ok((a.id, a.workdir))
+}
+
+/// Name of an adopted conversation: its title, at most 32 chars; the daemon makes it unique.
+pub(crate) fn adopt_name(agent: &str, sid: &str, title: &str, fork: bool) -> String {
+    let title = if fork {
+        format!("{} · fork", title.trim())
+    } else {
+        title.to_string()
+    };
+    let base: String = title.trim().chars().take(32).collect();
+    let base = base.trim();
+    if base.is_empty() {
+        format!("{agent}-{}", sid.chars().take(8).collect::<String>())
+    } else {
+        base.to_string()
+    }
+}
+
+/// ensure сессии; id, назначенный демоном, записывается в задание.
+pub(crate) fn ensure_and_record(workdir: &str, key: &str) -> anyhow::Result<()> {
+    protoagent_core::daemon::open_assignment(&mut client::connect_or_spawn()?, workdir, key)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopt_names() {
+        assert_eq!(
+            adopt_name("opencode", "ses_1", " Проверка работы ", false),
+            "Проверка работы"
+        );
+        assert_eq!(adopt_name("claude", "s", "Plan", true), "Plan · fork");
+        assert_eq!(
+            adopt_name("opencode", "ses_123456789", "  ", false),
+            "opencode-ses_1234"
+        );
+        assert_eq!(adopt_name("a", "s", &"x".repeat(40), false).len(), 32);
+    }
+}

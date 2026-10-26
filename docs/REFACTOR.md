@@ -63,16 +63,18 @@
 перечислениями и обработчиками в модулях, по одному PR на домен; логика переносится без
 изменений, `view` не трогается.
 
-- [ ] **2.1 `Msg::Term(TermMsg)`** — `TermOutput`, `TermTailEnd`, `TermConn`, `Term`, `TermKey`,
+*Done with a flat `Msg` instead of nested enums: each domain is an `App::handle_<domain>` in `crates/ui/src/app/`, and `handle` dispatches to it with `msg @ (Msg::A(..) | …)`.*
+
+- [x] **2.1 `Msg::Term(TermMsg)`** — `TermOutput`, `TermTailEnd`, `TermConn`, `Term`, `TermKey`,
   `TermPaste`, `TermCopy`, `TermSendRaw`, `Blink` → обработчик в `termworker.rs`/`term.rs`.
-- [ ] **2.2 `Msg::Pane(PaneMsg)`** — вкладки и панели (`SelectTab`, `CloseTab`, `CycleTab`,
+- [x] **2.2 `Msg::Pane(PaneMsg)`** — вкладки и панели (`SelectTab`, `CloseTab`, `CycleTab`,
   `Pane*`, `FocusAdjacent`, `SplitPane`, `ClosePane`, `ShowTerminals`) → рядом с `workspace.rs`.
-- [ ] **2.3 `Msg::Palette(PaletteMsg)`** — 6 вариантов + `palette_items` (158 строк) → `palette.rs`.
-- [ ] **2.4 `Msg::Modal(ModalMsg)`** — `Modal*`, `CloseModal`, `OpenSettings`, `SetScale`,
+- [x] **2.3 `Msg::Palette(PaletteMsg)`** — 6 вариантов + `palette_items` (158 строк) → `palette.rs`.
+- [x] **2.4 `Msg::Modal(ModalMsg)`** — `Modal*`, `CloseModal`, `OpenSettings`, `SetScale`,
   `SetCtrlScroll`, `SetLaunch` → `modal.rs`.
-- [ ] **2.5 `Msg::Session(SessionMsg)`** — операции с заданиями (`OpenTerminal`, `NewAdhoc`,
+- [x] **2.5 `Msg::Session(SessionMsg)`** — операции с заданиями (`OpenTerminal`, `NewAdhoc`,
   `AdoptSession`, `Stop/Restart/Delete/PinAssignment`, `BudgetApply`, `Sess*`) → `sessions.rs`.
-- [ ] **2.6 `handle_key` (111 строк)** — таблица хоткеев вместо цепочки `if`: один источник для
+- [x] **2.6 `handle_key` (111 строк)** — таблица хоткеев вместо цепочки `if`: один источник для
   обработчика и для списка в окне настроек (сейчас `modal::HOTKEYS` дублирует обработчик).
   Тест: каждый хоткей из таблицы вызывает свой `Msg`.
 

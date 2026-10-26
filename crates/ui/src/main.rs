@@ -1,6 +1,7 @@
 //! protoagent UI (iced): дашборд + встроенный терминал. Вид — docs/ui/prototype.html.
 //! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
+mod app;
 mod data;
 mod modal;
 mod palette;
@@ -699,173 +700,19 @@ impl App {
             }
 
             // ——— сессии ———
-            Msg::SelectSession { path, id } => {
-                self.selected = Some((path, id));
-                self.inspector_open = true;
-                Task::none()
-            }
-            Msg::OpenTerminal { path, id } => {
-                let name = self.name_of(&id);
-                self.push_event(
-                    &format!("ensure: {name} guaranteed running · attached with full history"),
-                    Some(id.clone()),
-                );
-                self.selected = Some((path.clone(), id.clone()));
-                self.screen = Screen::Terminal;
-                // уже открыта — переход к панели; иначе новая вкладка или сплит
-                let split = self.pending_split.take();
-                self.ws.open(&path, &id, split);
-                let (p2, i2) = (path.clone(), id.clone());
-                Task::batch([
-                    perform(
-                        move || ensure_and_record(&p2, &i2).map(|_| String::new()),
-                        move |r| done(r, Some(id)),
-                    ),
-                    self.refresh(path),
-                ])
-            }
-            Msg::AdoptSession {
-                path,
-                agent,
-                id,
-                title,
-                fork,
-            } => {
-                let verb = if fork { "fork" } else { "resume" };
-                self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
-                let args = if agent.starts_with("claude") {
-                    self.launch.args()
-                } else {
-                    Vec::new()
-                };
-                perform(
-                    move || adopt_session(&path, &agent, &id, &title, fork, args),
-                    |r| match r {
-                        Ok((id, path)) => Msg::OpenTerminal { path, id },
-                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
-                    },
-                )
-            }
-            Msg::NewAdhoc { path, agent } => {
-                self.push_event(&format!("starting {agent}…"), None);
-                // флаги — claude-специфичные; другим агентам не передаём
-                let opts = agent.starts_with("claude").then(|| self.launch.clone());
-                perform(
-                    move || new_adhoc_session(&path, &agent, opts),
-                    |r| match r {
-                        Ok((id, path)) => Msg::OpenTerminal { path, id },
-                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
-                    },
-                )
-            }
-            Msg::StopAssignment { path, id } => {
-                let name = self.name_of(&id);
-                self.push_event(
-                    &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
-                    Some(id.clone()),
-                );
-                let refresh = self.refresh(path);
-                let i2 = id.clone();
-                perform(
-                    move || {
-                        client::connect_or_spawn()?.call_stop(&i2)?;
-                        Ok(format!("{i2} stopped"))
-                    },
-                    move |r| done(r.map(|_| "stopped".into()), Some(id)),
-                )
-                .chain(refresh)
-            }
-            Msg::RestartAssignment { path, id } => {
-                let name = self.name_of(&id);
-                self.push_event(
-                    &format!("resume {name}: same agent session id"),
-                    Some(id.clone()),
-                );
-                let refresh = self.refresh(path.clone());
-                let i2 = id.clone();
-                perform(
-                    move || {
-                        // Restart из терминала работающей сессии = stop + resume
-                        if let Ok(mut c) = Connection::connect() {
-                            if c.list()?.iter().any(|i| {
-                                i.name == i2 && i.status == protoagent_protocol::Status::Running
-                            }) {
-                                c.call_stop(&i2)?;
-                            }
-                        }
-                        ensure_and_record(&path, &i2).map(|_| "running".to_string())
-                    },
-                    move |r| done(r, Some(id)),
-                )
-                .chain(refresh)
-            }
-            Msg::DeleteAssignment { path, id } => {
-                self.modal = None;
-                let name = self.name_of(&id);
-                self.ws.close_id(&id);
-                if self.screen == Screen::Terminal && self.ws.is_empty() {
-                    self.screen = Screen::Project(path.clone());
-                }
-                if self.selected.as_ref().is_some_and(|(_, i)| *i == id) {
-                    self.selected = None;
-                }
-                let refresh = self.refresh(path.clone());
-                perform(
-                    move || {
-                        protoagent_core::daemon::delete_assignment(
-                            &mut client::connect_or_spawn()?,
-                            &path,
-                            &id,
-                        )?;
-                        Ok(format!("deleted {name}: JSON + log + daemon session"))
-                    },
-                    |r| done(r, None),
-                )
-                .chain(refresh)
-            }
-            Msg::PinAssignment { path, id, name } => {
-                let n = name.trim().to_string();
-                if n.is_empty() {
-                    return Task::none();
-                }
-                self.modal = None;
-                let refresh = self.refresh(path.clone());
-                let i2 = id.clone();
-                perform(
-                    move || {
-                        let patch = protoagent_protocol::AssignmentPatch {
-                            name: Some(n.clone()),
-                            adhoc: Some(false),
-                            ..Default::default()
-                        };
-                        protoagent_core::daemon::update_assignment(
-                            &mut client::connect_or_spawn()?,
-                            &path,
-                            &i2,
-                            patch,
-                        )?;
-                        Ok(format!("pinned as \"{n}\": role saved, session id kept"))
-                    },
-                    move |r| done(r, Some(id)),
-                )
-                .chain(refresh)
-            }
-            Msg::BudgetApply {
-                path,
-                agent,
-                high,
-                max,
-            } => {
-                self.modal = None;
-                match profiles::write_project_budget(&path, &agent, &high, &max) {
-                    Ok(_) => self.push_event(
-                        &format!("budget {agent}: memory.high {high} / memory.max {max} — applies on next start"),
-                        None,
-                    ),
-                    Err(e) => self.push_event(&format!("budget: {e}"), None),
-                }
-                self.refresh(path)
-            }
+            msg @ (Msg::SelectSession { .. }
+            | Msg::OpenTerminal { .. }
+            | Msg::NewAdhoc { .. }
+            | Msg::AdoptSession { .. }
+            | Msg::StopAssignment { .. }
+            | Msg::RestartAssignment { .. }
+            | Msg::DeleteAssignment { .. }
+            | Msg::PinAssignment { .. }
+            | Msg::BudgetApply { .. }
+            | Msg::SessPress(..)
+            | Msg::SessRelease { .. }
+            | Msg::SessEnter { .. }
+            | Msg::SessExit(..)) => self.handle_sessions(msg),
             Msg::Done(r, id) => {
                 match r {
                     Ok(m) if m.is_empty() => {}
@@ -882,53 +729,6 @@ impl App {
                 self.panel_drag = side;
                 if self.sess_drag.take().is_some() && self.sess_moved {
                     data::save_ui_state(&self.ui_state());
-                }
-                Task::none()
-            }
-            Msg::SessPress(id) => {
-                self.sess_drag = Some(id);
-                self.sess_moved = false;
-                Task::none()
-            }
-            Msg::SessExit(id) => {
-                if self.sess_hover.as_deref() == Some(id.as_str()) {
-                    self.sess_hover = None;
-                }
-                Task::none()
-            }
-            Msg::SessEnter { path, id } => {
-                self.sess_hover = Some(id.clone());
-                let Some(from) = self.sess_drag.clone().filter(|f| *f != id) else {
-                    return Task::none();
-                };
-                let Some(p) = self.states.get_mut(&path) else {
-                    return Task::none();
-                };
-                let list = &mut p.assignments;
-                if let (Some(i), Some(j)) = (
-                    list.iter().position(|a| a.id == from),
-                    list.iter().position(|a| a.id == id),
-                ) {
-                    let a = list.remove(i);
-                    list.insert(j, a);
-                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск при отпускании
-                    self.order
-                        .insert(path, list.iter().map(|a| a.id.clone()).collect());
-                    self.sess_moved = true;
-                }
-                Task::none()
-            }
-            Msg::SessRelease { path, id } => {
-                self.panel_drag = None;
-                let Some(from) = self.sess_drag.take() else {
-                    return Task::none();
-                };
-                if self.sess_moved {
-                    data::save_ui_state(&self.ui_state());
-                    return Task::none();
-                }
-                if from == id {
-                    return self.update(Msg::OpenTerminal { path, id });
                 }
                 Task::none()
             }
@@ -1046,279 +846,43 @@ impl App {
             }
 
             // ——— палитра ———
-            Msg::PaletteOpen => {
-                self.palette.open();
-                iced::widget::operation::focus(palette::INPUT_ID)
-            }
-            Msg::PaletteClose => {
-                self.palette.close();
-                Task::none()
-            }
-            Msg::PaletteQuery(q) => {
-                self.palette.query = q;
-                self.palette.sel = 0;
-                Task::none()
-            }
-            Msg::PaletteMove(d) => {
-                let n = palette::filtered(&self.palette_items(), &self.palette.query).len();
-                let sel = self.palette.sel as i32 + d;
-                self.palette.sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
-                Task::none()
-            }
-            Msg::PaletteExec => Task::done(Msg::PaletteRun(self.palette.sel)),
-            Msg::PaletteRun(i) => {
-                let items = self.palette_items();
-                let msg = palette::filtered(&items, &self.palette.query)
-                    .get(i)
-                    .map(|it| it.msg.clone());
-                self.palette.close();
-                msg.map(Task::done).unwrap_or_else(Task::none)
-            }
-
+            msg @ (Msg::PaletteOpen
+            | Msg::PaletteClose
+            | Msg::PaletteQuery(..)
+            | Msg::PaletteMove(..)
+            | Msg::PaletteExec
+            | Msg::PaletteRun(..)) => self.handle_palette(msg),
             // ——— модалки ———
-            Msg::ModalPin { path, id } => {
-                let name = self.name_of(&id);
-                self.fields = modal::Fields {
-                    name: name.trim_start_matches("quick-").to_string(),
-                    desc: String::new(),
-                };
-                let dest = if path == data::general_path() {
-                    "~/.protoagent/assignments/".to_string()
-                } else {
-                    format!("{}/.protoagent/assignments/", path)
-                };
-                self.modal = Some(modal::Kind::Pin {
-                    path,
-                    dest: format!("{dest}{id}.json"),
-                    id,
-                });
-                modal_focus()
-            }
-            Msg::ModalDelete { path, id, name } => {
-                self.modal = Some(modal::Kind::Delete { path, id, name });
-                Task::none()
-            }
-            Msg::ModalBudget { path, id } => {
-                let Some((p, a)) = self.find(&id) else {
-                    return Task::none();
-                };
-                let peak_mb = p.peaks.get(&id).copied().unwrap_or(0) / 1024;
-                let limit = p.mem_max(&a.agent).map(String::from);
-                let (high, max) = protoagent_core::store::suggest_budget(peak_mb);
-                self.modal = Some(modal::Kind::Budget {
-                    path,
-                    agent: a.agent.clone(),
-                    id,
-                    peak_mb,
-                    limit,
-                    high,
-                    max,
-                });
-                Task::none()
-            }
-            Msg::ModalName(v) => {
-                self.fields.name = v;
-                Task::none()
-            }
-            Msg::ModalDesc(v) => {
-                self.fields.desc = v;
-                Task::none()
-            }
-            Msg::OpenSettings => {
-                self.palette.close();
-                self.modal = Some(modal::Kind::Settings);
-                Task::none()
-            }
-            Msg::SetScale(x) => {
-                self.scale = x;
-                Task::none()
-            }
-            Msg::SetCtrlScroll(n) => {
-                self.ctrl_scroll = n;
-                Task::none()
-            }
-            Msg::CloseModal => {
-                self.modal = None;
-                Task::none()
-            }
-
+            msg @ (Msg::ModalPin { .. }
+            | Msg::ModalDelete { .. }
+            | Msg::ModalBudget { .. }
+            | Msg::ModalName(..)
+            | Msg::ModalDesc(..)
+            | Msg::CloseModal
+            | Msg::OpenSettings
+            | Msg::SetScale(..)
+            | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
             // ——— терминал ———
-            Msg::TermOutput(_) => Task::none(),
-            Msg::TermTailEnd(id) => {
-                let Some(t) = self.ws.terms.get(&id) else {
-                    return Task::none();
-                };
-                let (c, r) = {
-                    let s = t.shared.lock().unwrap();
-                    (s.cols() as u16, s.rows() as u16)
-                };
-                let id = t.id.clone();
-                // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
-                perform(
-                    move || {
-                        if let Ok(mut conn) = Connection::connect() {
-                            let _ = conn.resize(&id, c, r.saturating_sub(1));
-                            std::thread::sleep(std::time::Duration::from_millis(120));
-                            let _ = conn.resize(&id, c, r);
-                        }
-                    },
-                    |_| Msg::Noop,
-                )
-            }
-            Msg::Term(id, m) => self.on_term_widget(id, m),
-            Msg::TermConn(id, c) => {
-                if let Some(t) = self.ws.terms.get_mut(&id) {
-                    if let Conn::Exited { status, code } = &c {
-                        let text = format!("session {status} (code {code})");
-                        let id = Some(t.id.clone());
-                        t.conn = c.clone();
-                        self.push_event(&text, id);
-                        return Task::none();
-                    }
-                    t.conn = c;
-                }
-                Task::none()
-            }
-            Msg::TermKey(bytes) => {
-                if let Some(t) = self.ws.focused() {
-                    // ввод — к живому экрану, а не к прокрученной истории; выделение снимается
-                    let mut s = t.shared.lock().unwrap();
-                    s.scroll_to_bottom();
-                    s.clear_selection();
-                    drop(s);
-                    term_cmd(&t.id, TermCmd::Input(bytes));
-                }
-                Task::none()
-            }
-            Msg::TermPaste => {
-                if let (Some(t), Ok(text)) = (
-                    self.ws.focused(),
-                    arboard::Clipboard::new().and_then(|mut c| c.get_text()),
-                ) {
-                    let bracketed = t
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .mode()
-                        .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
-                    term_cmd(&t.id, TermCmd::Input(paste_bytes(&text, bracketed)));
-                }
-                Task::none()
-            }
-            Msg::TermCopy => {
-                let text = self
-                    .ws
-                    .focused()
-                    .and_then(|t| t.shared.lock().unwrap().selection_text());
-                match text {
-                    Some(s) => {
-                        let ok = arboard::Clipboard::new()
-                            .and_then(|mut c| c.set_text(s))
-                            .is_ok();
-                        self.push_event(
-                            if ok {
-                                "selection copied"
-                            } else {
-                                "clipboard unavailable"
-                            },
-                            None,
-                        );
-                    }
-                    None => {
-                        self.push_event("nothing selected — drag over the terminal to select", None)
-                    }
-                }
-                Task::none()
-            }
-            Msg::TermSendRaw(id, bytes) => {
-                term_cmd(&id, TermCmd::Input(bytes));
-                Task::none()
-            }
-            Msg::Blink => {
-                for t in self.ws.terms.values() {
-                    let mut s = t.shared.lock().unwrap();
-                    let on = !s.blink_on;
-                    s.set_blink(on);
-                }
-                Task::none()
-            }
-
+            msg @ (Msg::TermOutput(..)
+            | Msg::TermTailEnd(..)
+            | Msg::Term(..)
+            | Msg::TermConn(..)
+            | Msg::TermKey(..)
+            | Msg::TermPaste
+            | Msg::TermCopy
+            | Msg::TermSendRaw(..)
+            | Msg::Blink) => self.handle_term(msg),
             // ——— вкладки и панели ———
-            Msg::ShowTerminals => {
-                if !self.ws.is_empty() {
-                    self.screen = Screen::Terminal;
-                }
-                Task::none()
-            }
-            Msg::SelectTab(i) => {
-                if let Some(t) = self.ws.tabs.get(i) {
-                    let focus = t.focus;
-                    self.ws.focus(i, focus);
-                    self.screen = Screen::Terminal;
-                }
-                Task::none()
-            }
-            Msg::CloseTab(i) => {
-                self.ws.close_tab(i);
-                self.after_close()
-            }
-            Msg::CycleTab(d) => {
-                let path = self.current_project_path();
-                self.ws.cycle_tab(d, path.as_deref());
-                Task::none()
-            }
-            Msg::PaneClicked(pane) => {
-                self.ws.focus(self.ws.active, pane);
-                Task::none()
-            }
-            Msg::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
-                if let Some(t) = self.ws.tabs.get_mut(self.ws.active) {
-                    t.grid.resize(split, ratio);
-                }
-                Task::none()
-            }
-            Msg::PaneDragged(ev) => {
-                if let (pane_grid::DragEvent::Dropped { pane, target }, Some(t)) =
-                    (ev, self.ws.tabs.get_mut(self.ws.active))
-                {
-                    t.grid.drop(pane, target);
-                }
-                Task::none()
-            }
-            Msg::FocusAdjacent(dir) => {
-                if let Some(t) = self.ws.tab() {
-                    if let Some(p) = t.grid.adjacent(t.focus, dir) {
-                        self.ws.focus(self.ws.active, p);
-                    }
-                }
-                Task::none()
-            }
-            Msg::SplitPane(axis) => {
-                // как в Warp: сплит = новый терминал рядом (тот же агент и проект)
-                let Some(t) = self.ws.focused() else {
-                    return Task::done(self.new_terminal_msg());
-                };
-                let agent = self
-                    .find(&t.id)
-                    .map(|(_, a)| a.agent.clone())
-                    .unwrap_or_else(|| self.new_agent.clone());
-                let path = t.path.clone();
-                self.pending_split = Some(axis);
-                Task::done(Msg::NewAdhoc { path, agent })
-            }
-            Msg::ClosePane(id) => {
-                let id = id.or_else(|| self.ws.focused_id().map(String::from));
-                if let Some(id) = id {
-                    let name = self.name_of(&id);
-                    self.ws.close_id(&id);
-                    self.push_event(
-                        &format!("{name}: detached — keeps running in the daemon"),
-                        Some(id),
-                    );
-                }
-                self.after_close()
-            }
-
+            msg @ (Msg::ShowTerminals
+            | Msg::SelectTab(..)
+            | Msg::CloseTab(..)
+            | Msg::CycleTab(..)
+            | Msg::PaneClicked(..)
+            | Msg::PaneResized(..)
+            | Msg::PaneDragged(..)
+            | Msg::FocusAdjacent(..)
+            | Msg::SplitPane(..)
+            | Msg::ClosePane(..)) => self.handle_panes(msg),
             // ——— снимок окна ———
             Msg::ShotNow => {
                 // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
@@ -1388,35 +952,6 @@ impl App {
         }
     }
 
-    /// События виджета терминала (мышь, ссылки, фокус).
-    fn on_term_widget(&mut self, id: String, m: TermWidgetMsg) -> Task<Msg> {
-        match m {
-            TermWidgetMsg::Focus => {
-                if let Some((tab, pane)) = self.ws.locate(&id) {
-                    self.ws.focus(tab, pane);
-                }
-                Task::none()
-            }
-            TermWidgetMsg::Input(bytes) => {
-                term_cmd(&id, TermCmd::Input(bytes));
-                Task::none()
-            }
-            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::OpenUrl(url)),
-            TermWidgetMsg::Changed => Task::none(),
-        }
-    }
-
-    /// После закрытия панели/вкладки: терминалов не осталось — к проекту.
-    fn after_close(&mut self) -> Task<Msg> {
-        if self.ws.is_empty() && self.screen == Screen::Terminal {
-            self.screen = match self.selected.as_ref() {
-                Some((p, _)) => Screen::Project(p.clone()),
-                None => Screen::Home,
-            };
-        }
-        Task::none()
-    }
-
     /// Восстановление окна из ui.json: вкладки (каждой сессии — ensure), экран.
     fn restore_ui(&mut self, ui: UiState) -> Vec<Task<Msg>> {
         let mut tasks = Vec::new();
@@ -1443,7 +978,7 @@ impl App {
             }
             let i2 = id.clone();
             tasks.push(perform(
-                move || ensure_and_record(&path, &i2).map(|_| String::new()),
+                move || app::ensure_and_record(&path, &i2).map(|_| String::new()),
                 move |r| done(r, Some(id)),
             ));
         }
@@ -1477,276 +1012,6 @@ impl App {
                 *e = (i.out_bytes, now, rate);
             }
         }
-    }
-
-    // ——— клавиатура ———
-
-    fn handle_key(
-        &mut self,
-        key: keyboard::Key,
-        typed: keyboard::Key,
-        m: keyboard::Modifiers,
-    ) -> Task<Msg> {
-        debug(&format!(
-            "key {key:?} {m:?} screen={:?} focused={:?}",
-            self.screen,
-            self.ws.focused_id()
-        ));
-        use keyboard::key::Named;
-        use keyboard::Key;
-        let ctrl = m.control();
-
-        if self.palette.open {
-            return match key {
-                Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
-                Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
-                Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
-                Key::Character(c) if ctrl && c.as_str() == "p" => Task::done(Msg::PaletteClose),
-                _ => Task::none(),
-            };
-        }
-        if self.modal.is_some() {
-            if key == Key::Named(Named::Escape) {
-                self.modal = None;
-            }
-            return Task::none();
-        }
-        if ctrl && !m.shift() {
-            if let Key::Character(c) = &key {
-                match c.as_str() {
-                    "p" => return Task::done(Msg::PaletteOpen),
-                    "," => return Task::done(Msg::OpenSettings),
-                    "t" => return Task::done(self.new_terminal_msg()),
-                    "b" => return Task::done(Msg::ToggleRail),
-                    "i" => return Task::done(Msg::ToggleInspector),
-                    // Ctrl+1…9, 0 — сессия по номеру в списке
-                    d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
-                        let n = (d.as_bytes()[0] - b'0') as usize;
-                        let idx = if n == 0 { 9 } else { n - 1 };
-                        let path = self.current_project_path();
-                        let hit = path.as_ref().and_then(|p| {
-                            self.states
-                                .get(p)?
-                                .assignments
-                                .get(idx)
-                                .map(|a| a.id.clone())
-                        });
-                        if let (Some(path), Some(id)) = (path, hit) {
-                            return Task::done(Msg::OpenTerminal { path, id });
-                        }
-                        return Task::none();
-                    }
-                    _ => {}
-                }
-            }
-            match key {
-                Key::Named(Named::Tab) => return Task::done(Msg::CycleTab(1)),
-                Key::Named(Named::PageDown) => return Task::done(Msg::CycleTab(1)),
-                Key::Named(Named::PageUp) => return Task::done(Msg::CycleTab(-1)),
-                _ => {}
-            }
-        }
-        if self.screen == Screen::Terminal {
-            if ctrl && m.shift() {
-                // Warp-раскладка (Linux): Ctrl+Shift+D/E — сплиты, W — закрыть панель
-                if let Key::Character(c) = &key {
-                    match c.to_lowercase().as_str() {
-                        "v" => return Task::done(Msg::TermPaste),
-                        "c" => return Task::done(Msg::TermCopy),
-                        "d" => return Task::done(Msg::SplitPane(pane_grid::Axis::Vertical)),
-                        "e" => return Task::done(Msg::SplitPane(pane_grid::Axis::Horizontal)),
-                        "w" => return Task::done(Msg::ClosePane(None)),
-                        _ => {}
-                    }
-                }
-                if key == Key::Named(Named::Tab) {
-                    return Task::done(Msg::CycleTab(-1));
-                }
-                return Task::none(); // прочие Ctrl+Shift — сочетания приложения
-            }
-            if m.alt() && !ctrl {
-                let dir = match key {
-                    Key::Named(Named::ArrowLeft) => Some(pane_grid::Direction::Left),
-                    Key::Named(Named::ArrowRight) => Some(pane_grid::Direction::Right),
-                    Key::Named(Named::ArrowUp) => Some(pane_grid::Direction::Up),
-                    Key::Named(Named::ArrowDown) => Some(pane_grid::Direction::Down),
-                    _ => None,
-                };
-                if let Some(d) = dir {
-                    return Task::done(Msg::FocusAdjacent(d));
-                }
-            }
-            let app_cursor = self.ws.focused().is_some_and(|t| {
-                t.shared
-                    .lock()
-                    .unwrap()
-                    .mode()
-                    .contains(alacritty_terminal::term::TermMode::APP_CURSOR)
-            });
-            // с Ctrl — латинская буква без Shift (^C), иначе — набранный символ
-            let k = if m.control() { &key } else { &typed };
-            if let Some(bytes) = key_to_input(k, m) {
-                return Task::done(Msg::TermKey(app_cursor_keys(bytes, app_cursor)));
-            }
-        }
-        Task::none()
-    }
-
-    fn palette_items(&self) -> Vec<palette::Item> {
-        use palette::Item;
-        let mut items = Vec::new();
-        let general = data::general_path();
-
-        // Attention: failed/oom-killed — первыми
-        for p in self.states.values() {
-            for a in &p.assignments {
-                let st = a.effective_status(&p.daemon_status);
-                if theme::is_failed(&st) {
-                    items.push(Item {
-                        section: "Attention",
-                        label: format!("⟳ Restart (resume): {} · {st}", a.name),
-                        msg: Msg::RestartAssignment {
-                            path: p.path.clone(),
-                            id: a.id.clone(),
-                        },
-                    });
-                }
-            }
-        }
-        items.push(Item {
-            section: "Screens",
-            label: "Home".into(),
-            msg: Msg::GoHome,
-        });
-        for c in &self.home.cards {
-            items.push(Item {
-                section: "Screens",
-                label: if c.general {
-                    "Project General (default)".into()
-                } else {
-                    format!("Project {}", c.name)
-                },
-                msg: Msg::OpenProject(c.path.clone()),
-            });
-        }
-        let here = self
-            .current_project_path()
-            .unwrap_or_else(|| general.clone());
-        let here_name = self
-            .states
-            .get(&here)
-            .map(|p| p.info.name.clone())
-            .unwrap_or_else(|| "General".into());
-        let agents: Vec<String> = self
-            .states
-            .get(&here)
-            .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
-            .unwrap_or_else(|| vec!["claude".into(), "opencode".into()]);
-        for agent in agents {
-            items.push(Item {
-                section: "Actions",
-                label: format!("New terminal ({agent}) · {here_name}"),
-                msg: Msg::NewAdhoc {
-                    path: here.clone(),
-                    agent,
-                },
-            });
-        }
-        items.push(Item {
-            section: "Actions",
-            label: "Add project (system dialog)".into(),
-            msg: Msg::PickFolder,
-        });
-        items.push(Item {
-            section: "Actions",
-            label: "Sync index".into(),
-            msg: Msg::Sync,
-        });
-        if let Some((p, a)) = self.inspected() {
-            if !a.agent_session_id.is_empty() {
-                items.push(Item {
-                    section: "Actions",
-                    label: format!("Copy session id of {}", a.name),
-                    msg: Msg::CopyText(a.agent_session_id.clone(), "session id copied"),
-                });
-            }
-            if a.adhoc {
-                items.push(Item {
-                    section: "Actions",
-                    label: format!("Pin {} as assignment", a.name),
-                    msg: Msg::ModalPin {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                    },
-                });
-            }
-        }
-        if self.daemon_stale {
-            items.push(Item {
-                section: "Actions",
-                label: "Restart daemon (new build · sessions resume)".into(),
-                msg: Msg::RestartDaemon,
-            });
-        }
-        // все сессии загруженных проектов → терминал
-        for p in self.states.values() {
-            for a in &p.assignments {
-                items.push(Item {
-                    section: "Sessions",
-                    label: format!(
-                        "{}{} · {}",
-                        a.name,
-                        if a.adhoc { " · ad-hoc" } else { "" },
-                        p.info.name
-                    ),
-                    msg: Msg::OpenTerminal {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
-                    },
-                });
-            }
-        }
-        // разговоры агентов текущего проекта, ещё без задания
-        if let Some(p) = self.states.get(&here) {
-            for (agent, s) in p.history.iter().filter(|(_, s)| !s.busy) {
-                items.push(Item {
-                    section: "Earlier",
-                    label: format!(
-                        "{} · {agent} · {}",
-                        views::short(&s.title, 60),
-                        data::rel_secs(s.updated)
-                    ),
-                    msg: Msg::AdoptSession {
-                        path: p.path.clone(),
-                        agent: agent.clone(),
-                        id: s.id.clone(),
-                        title: s.title.clone(),
-                        fork: false,
-                    },
-                });
-            }
-        }
-        items.push(Item {
-            section: "View",
-            label: "Settings & keyboard shortcuts".into(),
-            msg: Msg::OpenSettings,
-        });
-        items.push(Item {
-            section: "View",
-            label: "Inspector: show / hide".into(),
-            msg: Msg::ToggleInspector,
-        });
-        items.push(Item {
-            section: "View",
-            label: "Rail: show / hide".into(),
-            msg: Msg::ToggleRail,
-        });
-        items.push(Item {
-            section: "View",
-            label: "Density: compact / comfortable".into(),
-            msg: Msg::ToggleDensity,
-        });
-        items
     }
 
     /// Подписка Blink: в простое (окно без фокуса, 10 с без ввода) окно не перерисовывается 2 раза/с.
@@ -1821,96 +1086,6 @@ fn bring_up_daemon() -> Result<String, String> {
             Ok("daemon runs an old build — restart it from the header (sessions resume)".into())
         }
     }
-}
-
-fn new_adhoc_session(
-    path: &str,
-    agent: &str,
-    opts: Option<data::LaunchOpts>,
-) -> anyhow::Result<(String, String)> {
-    let spec = protoagent_protocol::NewAssignment {
-        name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
-        unique_name: true,
-        agent: agent.to_string(),
-        adhoc: true,
-        args: opts.as_ref().map(|o| o.args()).unwrap_or_default(),
-        prompt: opts.map(|o| o.prompt).unwrap_or_default(),
-        ..Default::default()
-    };
-    // OpenTerminal starts it right after (ensure + the id the daemon assigns)
-    let a = protoagent_core::daemon::new_assignment(
-        &mut client::connect_or_spawn()?,
-        path,
-        spec,
-        false,
-        None,
-    )?;
-    Ok((a.id, a.workdir))
-}
-
-/// Задание для существующего разговора агента: имя — из его заголовка.
-/// Тот же session id уже привязан → открываем существующее задание.
-/// `fork` — разговор живой в другом приложении: новое задание продолжает его
-/// копией (`claude --resume … --fork-session`), оригинал не трогается.
-fn adopt_session(
-    path: &str,
-    agent: &str,
-    sid: &str,
-    title: &str,
-    fork: bool,
-    args: Vec<String>,
-) -> anyhow::Result<(String, String)> {
-    if !fork {
-        let store = Store::open(path)?;
-        if let Some(a) = store
-            .list()?
-            .into_iter()
-            .find(|a| a.agent_session_id == sid)
-        {
-            return Ok((a.id, a.workdir));
-        }
-    }
-    let spec = protoagent_protocol::NewAssignment {
-        name: adopt_name(agent, sid, title, fork),
-        unique_name: true,
-        agent: agent.to_string(),
-        // у форка свой id — его найдёт discovery демона и запишет сюда
-        agent_session_id: if fork { String::new() } else { sid.to_string() },
-        // роль назначает пользователь (Pin), открытый разговор — без роли
-        adhoc: true,
-        args,
-        ..Default::default()
-    };
-    let a = protoagent_core::daemon::new_assignment(
-        &mut client::connect_or_spawn()?,
-        path,
-        spec,
-        false,
-        fork.then(|| sid.to_string()),
-    )?;
-    Ok((a.id, a.workdir))
-}
-
-/// Name of an adopted conversation: its title, at most 32 chars; the daemon makes it unique.
-fn adopt_name(agent: &str, sid: &str, title: &str, fork: bool) -> String {
-    let title = if fork {
-        format!("{} · fork", title.trim())
-    } else {
-        title.to_string()
-    };
-    let base: String = title.trim().chars().take(32).collect();
-    let base = base.trim();
-    if base.is_empty() {
-        format!("{agent}-{}", sid.chars().take(8).collect::<String>())
-    } else {
-        base.to_string()
-    }
-}
-
-/// ensure сессии; id, назначенный демоном, записывается в задание.
-fn ensure_and_record(workdir: &str, key: &str) -> anyhow::Result<()> {
-    protoagent_core::daemon::open_assignment(&mut client::connect_or_spawn()?, workdir, key)?;
-    Ok(())
 }
 
 async fn pick_folder() -> Result<String, String> {
@@ -2107,20 +1282,6 @@ mod tests {
             std::fs::read_to_string(dir.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
         assert!(f.contains("1280M"), "{f}");
         assert!(app.modal.is_none());
-    }
-
-    #[test]
-    fn adopt_names() {
-        assert_eq!(
-            adopt_name("opencode", "ses_1", " Проверка работы ", false),
-            "Проверка работы"
-        );
-        assert_eq!(adopt_name("claude", "s", "Plan", true), "Plan · fork");
-        assert_eq!(
-            adopt_name("opencode", "ses_123456789", "  ", false),
-            "opencode-ses_1234"
-        );
-        assert_eq!(adopt_name("a", "s", &"x".repeat(40), false).len(), 32);
     }
 
     #[test]

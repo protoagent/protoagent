@@ -1,0 +1,311 @@
+//! Keyboard: the hotkey table (used by the handler and by the settings list) and `handle_key`.
+
+use crate::*;
+use keyboard::key::Named;
+use keyboard::Key;
+
+/// Modifiers of a hotkey; they also set where it works.
+#[derive(Clone, Copy)]
+pub(crate) enum Mods {
+    /// Ctrl without Shift, any screen; the character is matched as is.
+    Ctrl,
+    /// Ctrl+Shift, terminal screen only; the character is matched lowercased.
+    CtrlShift,
+    /// Alt without Ctrl, terminal screen only.
+    Alt,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum K {
+    Char(&'static str),
+    Named(Named),
+}
+
+pub(crate) struct Hotkey {
+    /// Shown in the settings list; empty — covered by the previous shown row.
+    pub keys: &'static str,
+    pub what: &'static str,
+    pub mods: Mods,
+    pub key: K,
+    pub msg: fn(&App) -> Msg,
+}
+
+const fn hk(
+    keys: &'static str,
+    what: &'static str,
+    mods: Mods,
+    key: K,
+    msg: fn(&App) -> Msg,
+) -> Hotkey {
+    Hotkey {
+        keys,
+        what,
+        mods,
+        key,
+        msg,
+    }
+}
+
+use pane_grid::{Axis, Direction};
+use Mods::{Alt, Ctrl, CtrlShift};
+use K::{Char, Named as N};
+
+pub(crate) const HOTKEYS: &[Hotkey] = &[
+    hk("Ctrl P", "command palette", Ctrl, Char("p"), |_| {
+        Msg::PaletteOpen
+    }),
+    hk("Ctrl ,", "settings & shortcuts", Ctrl, Char(","), |_| {
+        Msg::OpenSettings
+    }),
+    hk(
+        "Ctrl T",
+        "new terminal (current project)",
+        Ctrl,
+        Char("t"),
+        App::new_terminal_msg,
+    ),
+    hk(
+        "Ctrl B",
+        "show / hide sessions rail",
+        Ctrl,
+        Char("b"),
+        |_| Msg::ToggleRail,
+    ),
+    hk("Ctrl I", "show / hide inspector", Ctrl, Char("i"), |_| {
+        Msg::ToggleInspector
+    }),
+    // Warp-раскладка (Linux): Ctrl+Shift+D/E — сплиты, W — закрыть панель
+    hk(
+        "Ctrl Shift D",
+        "split pane right",
+        CtrlShift,
+        Char("d"),
+        |_| Msg::SplitPane(Axis::Vertical),
+    ),
+    hk(
+        "Ctrl Shift E",
+        "split pane down",
+        CtrlShift,
+        Char("e"),
+        |_| Msg::SplitPane(Axis::Horizontal),
+    ),
+    hk(
+        "Ctrl Shift W",
+        "close pane (agent keeps running)",
+        CtrlShift,
+        Char("w"),
+        |_| Msg::ClosePane(None),
+    ),
+    hk(
+        "Ctrl Tab · Ctrl PgUp/PgDn",
+        "next / previous tab",
+        Ctrl,
+        N(Named::Tab),
+        |_| Msg::CycleTab(1),
+    ),
+    hk("", "", Ctrl, N(Named::PageDown), |_| Msg::CycleTab(1)),
+    hk("", "", Ctrl, N(Named::PageUp), |_| Msg::CycleTab(-1)),
+    hk("", "", CtrlShift, N(Named::Tab), |_| Msg::CycleTab(-1)),
+    hk(
+        "Alt ← → ↑ ↓",
+        "focus neighbour pane",
+        Alt,
+        N(Named::ArrowLeft),
+        |_| Msg::FocusAdjacent(Direction::Left),
+    ),
+    hk("", "", Alt, N(Named::ArrowRight), |_| {
+        Msg::FocusAdjacent(Direction::Right)
+    }),
+    hk("", "", Alt, N(Named::ArrowUp), |_| {
+        Msg::FocusAdjacent(Direction::Up)
+    }),
+    hk("", "", Alt, N(Named::ArrowDown), |_| {
+        Msg::FocusAdjacent(Direction::Down)
+    }),
+    hk(
+        "Ctrl Shift C",
+        "copy terminal selection",
+        CtrlShift,
+        Char("c"),
+        |_| Msg::TermCopy,
+    ),
+    hk(
+        "Ctrl Shift V",
+        "paste into terminal",
+        CtrlShift,
+        Char("v"),
+        |_| Msg::TermPaste,
+    ),
+];
+
+/// Shown in the settings list after `HOTKEYS`; handled elsewhere (terminal widget, palette, modal).
+const OTHER_KEYS: &[(&str, &str)] = &[
+    ("Ctrl click", "open link in terminal"),
+    ("Shift drag", "select text while the TUI uses the mouse"),
+    ("Esc", "close palette / dialog"),
+];
+
+/// Rows of the "Keyboard shortcuts" list in the settings modal.
+pub(crate) fn hotkey_list() -> impl Iterator<Item = (&'static str, &'static str)> {
+    HOTKEYS
+        .iter()
+        .filter(|h| !h.keys.is_empty())
+        .map(|h| (h.keys, h.what))
+        .chain(OTHER_KEYS.iter().copied())
+}
+
+impl Hotkey {
+    fn matches(&self, key: &Key, m: keyboard::Modifiers, screen: &Screen) -> bool {
+        let ctrl = m.control();
+        let term = *screen == Screen::Terminal;
+        let (mods_ok, lower) = match self.mods {
+            Ctrl => (ctrl && !m.shift(), false),
+            CtrlShift => (term && ctrl && m.shift(), true),
+            Alt => (term && m.alt() && !ctrl, false),
+        };
+        mods_ok
+            && match (self.key, key) {
+                (Char(s), Key::Character(c)) if lower => c.to_lowercase() == s,
+                (Char(s), Key::Character(c)) => c.as_str() == s,
+                (N(n), Key::Named(k)) => n == *k,
+                _ => false,
+            }
+    }
+}
+
+impl App {
+    /// The `HOTKEYS` row for this key, if any.
+    pub(crate) fn hotkey(&self, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
+        HOTKEYS
+            .iter()
+            .find(|h| h.matches(key, m, &self.screen))
+            .map(|h| (h.msg)(self))
+    }
+
+    pub(crate) fn handle_key(&mut self, key: Key, typed: Key, m: keyboard::Modifiers) -> Task<Msg> {
+        debug(&format!(
+            "key {key:?} {m:?} screen={:?} focused={:?}",
+            self.screen,
+            self.ws.focused_id()
+        ));
+        let ctrl = m.control();
+
+        if self.palette.open {
+            return match key {
+                Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
+                Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
+                Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
+                Key::Character(c) if ctrl && c.as_str() == "p" => Task::done(Msg::PaletteClose),
+                _ => Task::none(),
+            };
+        }
+        if self.modal.is_some() {
+            if key == Key::Named(Named::Escape) {
+                self.modal = None;
+            }
+            return Task::none();
+        }
+        if let Some(msg) = self.hotkey(&key, m) {
+            return Task::done(msg);
+        }
+        if ctrl && !m.shift() {
+            // Ctrl+1…9, 0 — сессия по номеру в списке
+            if let Key::Character(d) = &key {
+                let d = d.as_str();
+                if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() {
+                    let n = (d.as_bytes()[0] - b'0') as usize;
+                    let idx = if n == 0 { 9 } else { n - 1 };
+                    let path = self.current_project_path();
+                    let hit = path.as_ref().and_then(|p| {
+                        self.states
+                            .get(p)?
+                            .assignments
+                            .get(idx)
+                            .map(|a| a.id.clone())
+                    });
+                    if let (Some(path), Some(id)) = (path, hit) {
+                        return Task::done(Msg::OpenTerminal { path, id });
+                    }
+                    return Task::none();
+                }
+            }
+        }
+        if self.screen == Screen::Terminal {
+            if ctrl && m.shift() {
+                return Task::none(); // прочие Ctrl+Shift — сочетания приложения
+            }
+            let app_cursor = self.ws.focused().is_some_and(|t| {
+                t.shared
+                    .lock()
+                    .unwrap()
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::APP_CURSOR)
+            });
+            // с Ctrl — латинская буква без Shift (^C), иначе — набранный символ
+            let k = if m.control() { &key } else { &typed };
+            if let Some(bytes) = key_to_input(k, m) {
+                return Task::done(Msg::TermKey(app_cursor_keys(bytes, app_cursor)));
+            }
+        }
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(m: Mods) -> keyboard::Modifiers {
+        use keyboard::Modifiers as M;
+        match m {
+            Ctrl => M::CTRL,
+            CtrlShift => M::CTRL | M::SHIFT,
+            Alt => M::ALT,
+        }
+    }
+
+    fn key(h: &Hotkey) -> Key {
+        match (h.key, h.mods) {
+            // Shift gives an uppercase letter; the handler lowercases it
+            (Char(s), CtrlShift) => Key::Character(s.to_uppercase().into()),
+            (Char(s), _) => Key::Character(s.into()),
+            (N(n), _) => Key::Named(n),
+        }
+    }
+
+    #[test]
+    fn every_hotkey_maps_to_its_msg() {
+        let app = App {
+            screen: Screen::Terminal,
+            ..App::default()
+        };
+        for h in HOTKEYS {
+            let got = app.hotkey(&key(h), mods(h.mods));
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{:?}", Some((h.msg)(&app))),
+                "{} / {}",
+                h.keys,
+                h.what
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_only_hotkeys_are_off_elsewhere() {
+        let app = App::default();
+        assert_ne!(app.screen, Screen::Terminal);
+        for h in HOTKEYS {
+            let got = app.hotkey(&key(h), mods(h.mods));
+            assert_eq!(got.is_some(), matches!(h.mods, Ctrl), "{}", h.keys);
+        }
+    }
+
+    #[test]
+    fn settings_list_shape() {
+        let list: Vec<_> = hotkey_list().collect();
+        assert_eq!(list.len(), 15);
+        assert_eq!(list[0], ("Ctrl P", "command palette"));
+        assert_eq!(list[14], ("Esc", "close palette / dialog"));
+    }
+}

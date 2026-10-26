@@ -1,0 +1,197 @@
+//! Command palette: open/close, query, navigation and running the selected item.
+
+use crate::*;
+
+impl App {
+    pub(crate) fn handle_palette(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::PaletteOpen => {
+                self.palette.open();
+                iced::widget::operation::focus(palette::INPUT_ID)
+            }
+            Msg::PaletteClose => {
+                self.palette.close();
+                Task::none()
+            }
+            Msg::PaletteQuery(q) => {
+                self.palette.query = q;
+                self.palette.sel = 0;
+                Task::none()
+            }
+            Msg::PaletteMove(d) => {
+                let n = palette::filtered(&self.palette_items(), &self.palette.query).len();
+                let sel = self.palette.sel as i32 + d;
+                self.palette.sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
+                Task::none()
+            }
+            Msg::PaletteExec => Task::done(Msg::PaletteRun(self.palette.sel)),
+            Msg::PaletteRun(i) => {
+                let items = self.palette_items();
+                let msg = palette::filtered(&items, &self.palette.query)
+                    .get(i)
+                    .map(|it| it.msg.clone());
+                self.palette.close();
+                msg.map(Task::done).unwrap_or_else(Task::none)
+            }
+
+            _ => Task::none(),
+        }
+    }
+
+    pub(crate) fn palette_items(&self) -> Vec<palette::Item> {
+        use palette::Item;
+        let mut items = Vec::new();
+        let general = data::general_path();
+
+        // Attention: failed/oom-killed — первыми
+        for p in self.states.values() {
+            for a in &p.assignments {
+                let st = a.effective_status(&p.daemon_status);
+                if theme::is_failed(&st) {
+                    items.push(Item {
+                        section: "Attention",
+                        label: format!("⟳ Restart (resume): {} · {st}", a.name),
+                        msg: Msg::RestartAssignment {
+                            path: p.path.clone(),
+                            id: a.id.clone(),
+                        },
+                    });
+                }
+            }
+        }
+        items.push(Item {
+            section: "Screens",
+            label: "Home".into(),
+            msg: Msg::GoHome,
+        });
+        for c in &self.home.cards {
+            items.push(Item {
+                section: "Screens",
+                label: if c.general {
+                    "Project General (default)".into()
+                } else {
+                    format!("Project {}", c.name)
+                },
+                msg: Msg::OpenProject(c.path.clone()),
+            });
+        }
+        let here = self
+            .current_project_path()
+            .unwrap_or_else(|| general.clone());
+        let here_name = self
+            .states
+            .get(&here)
+            .map(|p| p.info.name.clone())
+            .unwrap_or_else(|| "General".into());
+        let agents: Vec<String> = self
+            .states
+            .get(&here)
+            .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
+            .unwrap_or_else(|| vec!["claude".into(), "opencode".into()]);
+        for agent in agents {
+            items.push(Item {
+                section: "Actions",
+                label: format!("New terminal ({agent}) · {here_name}"),
+                msg: Msg::NewAdhoc {
+                    path: here.clone(),
+                    agent,
+                },
+            });
+        }
+        items.push(Item {
+            section: "Actions",
+            label: "Add project (system dialog)".into(),
+            msg: Msg::PickFolder,
+        });
+        items.push(Item {
+            section: "Actions",
+            label: "Sync index".into(),
+            msg: Msg::Sync,
+        });
+        if let Some((p, a)) = self.inspected() {
+            if !a.agent_session_id.is_empty() {
+                items.push(Item {
+                    section: "Actions",
+                    label: format!("Copy session id of {}", a.name),
+                    msg: Msg::CopyText(a.agent_session_id.clone(), "session id copied"),
+                });
+            }
+            if a.adhoc {
+                items.push(Item {
+                    section: "Actions",
+                    label: format!("Pin {} as assignment", a.name),
+                    msg: Msg::ModalPin {
+                        path: p.path.clone(),
+                        id: a.id.clone(),
+                    },
+                });
+            }
+        }
+        if self.daemon_stale {
+            items.push(Item {
+                section: "Actions",
+                label: "Restart daemon (new build · sessions resume)".into(),
+                msg: Msg::RestartDaemon,
+            });
+        }
+        // все сессии загруженных проектов → терминал
+        for p in self.states.values() {
+            for a in &p.assignments {
+                items.push(Item {
+                    section: "Sessions",
+                    label: format!(
+                        "{}{} · {}",
+                        a.name,
+                        if a.adhoc { " · ad-hoc" } else { "" },
+                        p.info.name
+                    ),
+                    msg: Msg::OpenTerminal {
+                        path: p.path.clone(),
+                        id: a.id.clone(),
+                    },
+                });
+            }
+        }
+        // разговоры агентов текущего проекта, ещё без задания
+        if let Some(p) = self.states.get(&here) {
+            for (agent, s) in p.history.iter().filter(|(_, s)| !s.busy) {
+                items.push(Item {
+                    section: "Earlier",
+                    label: format!(
+                        "{} · {agent} · {}",
+                        views::short(&s.title, 60),
+                        data::rel_secs(s.updated)
+                    ),
+                    msg: Msg::AdoptSession {
+                        path: p.path.clone(),
+                        agent: agent.clone(),
+                        id: s.id.clone(),
+                        title: s.title.clone(),
+                        fork: false,
+                    },
+                });
+            }
+        }
+        items.push(Item {
+            section: "View",
+            label: "Settings & keyboard shortcuts".into(),
+            msg: Msg::OpenSettings,
+        });
+        items.push(Item {
+            section: "View",
+            label: "Inspector: show / hide".into(),
+            msg: Msg::ToggleInspector,
+        });
+        items.push(Item {
+            section: "View",
+            label: "Rail: show / hide".into(),
+            msg: Msg::ToggleRail,
+        });
+        items.push(Item {
+            section: "View",
+            label: "Density: compact / comfortable".into(),
+            msg: Msg::ToggleDensity,
+        });
+        items
+    }
+}
