@@ -45,6 +45,45 @@ pub struct Session {
 }
 
 impl Session {
+    /// Session of assignment `name` (its log and data files are named after it); run counters
+    /// start at zero. The one place a Session is built — fields used to be filled in twice.
+    pub fn new(
+        name: &str,
+        profile_name: &str,
+        cmd: &str,
+        env: Env,
+        info: SessionInfo,
+        child: Option<Arc<PtyChild>>,
+        logs_dir: &std::path::Path,
+    ) -> Self {
+        let workdir = PathBuf::from(&info.workdir);
+        let data = workdir.join(".protoagent").join("assignments");
+        Self {
+            name: name.to_string(),
+            profile_name: profile_name.to_string(),
+            cmd: cmd.to_string(),
+            workdir,
+            env,
+            info: Mutex::new(info),
+            hub: Hub::new(),
+            log: Mutex::new(RotatingLog::new(logs_dir.join(name), logs_dir.to_path_buf())),
+            modes: Mutex::default(),
+            child: Mutex::new(child),
+            finalizing: AtomicBool::default(),
+            user_stopped: AtomicBool::default(),
+            out_bytes: AtomicU64::default(),
+            peak_mem_kb: AtomicU64::default(),
+            rss_kb: AtomicU64::default(),
+            pids: AtomicU64::default(),
+            cpu_ms: AtomicU64::default(),
+            cpu_pct: AtomicU64::default(),
+            disk_read: AtomicU64::default(),
+            disk_write: AtomicU64::default(),
+            extracted_path: data.join(format!("{name}.extracted.json")),
+            stats_path: data.join(format!("{name}.stats.json")),
+        }
+    }
+
     pub fn status(&self) -> Status {
         self.info.lock().unwrap().status
     }
@@ -219,5 +258,27 @@ impl Registry {
             .get(name)
             .cloned()
             .ok_or_else(|| SessionNotFound(name.to_string()).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_session_files_follow_the_assignment() {
+        let info = SessionInfo {
+            name: "ab12".into(),
+            workdir: "/proj".into(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let s = Session::new("ab12", "claude", "claude", Env::new(), info, None, std::path::Path::new("/logs"));
+        assert_eq!(s.workdir, PathBuf::from("/proj"));
+        assert_eq!(s.extracted_path, PathBuf::from("/proj/.protoagent/assignments/ab12.extracted.json"));
+        assert_eq!(s.stats_path, PathBuf::from("/proj/.protoagent/assignments/ab12.stats.json"));
+        assert_eq!(s.status(), Status::Running);
+        assert_eq!(s.out_bytes.load(Ordering::Relaxed), 0);
+        assert!(s.child.lock().unwrap().is_none());
     }
 }

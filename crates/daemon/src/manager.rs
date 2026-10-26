@@ -1,5 +1,4 @@
-use crate::hub::{Hub, HubEvent};
-use crate::log::RotatingLog;
+use crate::hub::HubEvent;
 use crate::pty::PtyChild;
 use crate::registry::{Registry, Session, Status};
 use protoagent_core::profiles::{load_all, Profile};
@@ -182,36 +181,11 @@ impl Manager {
                 .assignment_id
                 .clone()
                 .unwrap_or_else(|| info.name.clone());
-            let sdir = PathBuf::from(&info.workdir)
-                .join(".protoagent")
-                .join("assignments");
-            let session = Session {
-                name: assignment_id.clone(),
-                profile_name: info.profile.clone().unwrap_or_default(),
-                cmd: info.cmd.clone(),
-                workdir: PathBuf::from(&info.workdir),
-                env: BTreeMap::new(),
-                info: Mutex::new(info),
-                hub: Hub::new(),
-                modes: Mutex::new(Default::default()),
-            log: Mutex::new(RotatingLog::new(
-                    self.reg.logs_dir.join(&assignment_id),
-                    self.reg.logs_dir.clone(),
-                )),
-                child: Mutex::new(None),
-                finalizing: std::sync::atomic::AtomicBool::new(false),
-                user_stopped: std::sync::atomic::AtomicBool::new(false),
-                out_bytes: std::sync::atomic::AtomicU64::new(0),
-                peak_mem_kb: std::sync::atomic::AtomicU64::new(0),
-                rss_kb: std::sync::atomic::AtomicU64::new(0),
-                pids: std::sync::atomic::AtomicU64::new(0),
-                cpu_ms: std::sync::atomic::AtomicU64::new(0),
-                cpu_pct: std::sync::atomic::AtomicU64::new(0),
-                disk_read: std::sync::atomic::AtomicU64::new(0),
-                disk_write: std::sync::atomic::AtomicU64::new(0),
-                extracted_path: sdir.join(format!("{assignment_id}.extracted.json")),
-                stats_path: sdir.join(format!("{assignment_id}.stats.json")),
-            };
+            let profile = info.profile.clone().unwrap_or_default();
+            let cmd = info.cmd.clone();
+            let logs = self.reg.logs_dir.clone();
+            let session =
+                Session::new(&assignment_id, &profile, &cmd, BTreeMap::new(), info, None, &logs);
             reg.insert(session.name.clone(), Arc::new(session));
         }
         was_running
@@ -399,7 +373,6 @@ impl Manager {
             merged_env.insert(k, v);
         }
 
-        let sdir = self.session_dir(workdir);
         // id неизвестен и профиль его не назначает (opencode) — снимок до запуска
         let discover_from = session_id
             .is_empty()
@@ -407,13 +380,7 @@ impl Manager {
             .filter(|_| profile.detect.kind != "none");
         let child = PtyChild::spawn(&cmdline, workdir, &merged_env, 80, 24)?;
 
-        let session = Arc::new(Session {
-            name: name.to_string(),
-            profile_name: profile.name.clone(),
-            cmd: cmdline.clone(),
-            workdir: PathBuf::from(workdir),
-            env: merged_env,
-            info: Mutex::new(SessionInfo {
+        let info = SessionInfo {
                 id: protoagent_core::store::new_id(),
                 name: name.to_string(),
                 cmd: cmdline.clone(),
@@ -433,27 +400,16 @@ impl Manager {
                     .filter(|m| protoagent_core::budgets::parse_size(m).is_some())
                     .unwrap_or_default(),
                 ..Default::default()
-            }),
-            hub: Hub::new(),
-            modes: Mutex::new(Default::default()),
-            log: Mutex::new(RotatingLog::new(
-                self.reg.logs_dir.join(name),
-                self.reg.logs_dir.clone(),
-            )),
-            child: Mutex::new(Some(child)),
-            finalizing: std::sync::atomic::AtomicBool::new(false),
-            user_stopped: std::sync::atomic::AtomicBool::new(false),
-            out_bytes: std::sync::atomic::AtomicU64::new(0),
-            peak_mem_kb: std::sync::atomic::AtomicU64::new(0),
-            rss_kb: std::sync::atomic::AtomicU64::new(0),
-            pids: std::sync::atomic::AtomicU64::new(0),
-            cpu_ms: std::sync::atomic::AtomicU64::new(0),
-            cpu_pct: std::sync::atomic::AtomicU64::new(0),
-            disk_read: std::sync::atomic::AtomicU64::new(0),
-            disk_write: std::sync::atomic::AtomicU64::new(0),
-            extracted_path: sdir.join(format!("{name}.extracted.json")),
-            stats_path: sdir.join(format!("{name}.stats.json")),
-        });
+            };
+        let session = Arc::new(Session::new(
+            name,
+            &profile.name,
+            &cmdline,
+            merged_env,
+            info,
+            Some(child),
+            &self.reg.logs_dir,
+        ));
 
         // Reader: PTY → лог/hub/экстракция; EOF → финализация.
         if let Some(child) = session.child.lock().unwrap().as_ref() {
