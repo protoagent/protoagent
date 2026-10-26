@@ -303,30 +303,23 @@ fn attach_stream(
     // Cursor = длина сохранённой истории; протух (ротация вытеснила старое,
     // или отставание больше хвоста) → Gap + полный хвост.
     const TAIL_MAX: u64 = 512 * 1024;
-    let (tail, prelude, stale, total, (sub_id, rx)) = {
+    let (tail, stale, total, (sub_id, rx)) = {
         let log = session.log.lock().unwrap();
         let total = log.total_len();
         let stale = after_off > 0 && (after_off > total || total - after_off > TAIL_MAX);
-        let full = after_off == 0 || stale;
-        let want = if full { TAIL_MAX } else { total - after_off };
-        let tail = log.tail(want as usize);
-        // the client starts from a blank terminal: modes the agent set before the tail
-        // (alt screen, mouse, bracketed paste, kitty keyboard) come first. A plain reconnect
-        // keeps the client's terminal state and needs none.
-        let prelude = if full {
-            session.modes.lock().unwrap().prelude(&tail)
+        // a client starting from a blank terminal gets the screen as it is now, not a replay
+        // that starts mid-screen without the modes set at startup; a plain reconnect keeps
+        // its terminal and gets the missed bytes. Counted into the client's cursor like
+        // output; TailEnd resets the cursor right after.
+        let tail = if after_off == 0 || stale {
+            session.screen.lock().unwrap().snapshot()
         } else {
-            Vec::new()
+            log.tail((total - after_off) as usize)
         };
-        (tail, prelude, stale, total, session.hub.subscribe())
+        (tail, stale, total, session.hub.subscribe())
     };
     if stale {
         let _ = write_json(w, &AttachEvent::Gap { dropped: after_off });
-    }
-    // counted into the client's cursor like output; TailEnd resets the cursor right after
-    if !prelude.is_empty() && write_frame(w, &prelude, true).is_err() {
-        session.hub.unsubscribe(sub_id);
-        return;
     }
     for chunk in tail.chunks(32 * 1024) {
         if write_frame(w, chunk, true).is_err() {
@@ -367,7 +360,7 @@ fn attach_stream(
                             return;
                         }
                     } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&payload) {
-                        let _ = child.resize(ev.cols, ev.rows);
+                        let _ = session_for_input.resize(ev.cols, ev.rows);
                     }
                 }
                 Err(_) => return,

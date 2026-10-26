@@ -26,8 +26,9 @@ pub struct Session {
     pub info: Mutex<SessionInfo>,
     pub hub: Hub,
     pub log: Mutex<RotatingLog>,
-    /// terminal modes the agent switched on; updated with the log, under its lock
-    pub modes: Mutex<crate::modes::ModeTracker>,
+    /// the session's terminal as the agent drew it; fed with the log, under its lock, so a
+    /// snapshot and the log offset always agree
+    pub screen: Mutex<crate::screen::Screen>,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
@@ -70,7 +71,8 @@ impl Session {
                 logs_dir.join(name),
                 logs_dir.to_path_buf(),
             )),
-            modes: Mutex::default(),
+            // the PTY starts at 80×24 (PtyChild::spawn); resize() keeps both in step
+            screen: Mutex::new(crate::screen::Screen::new(80, 24)),
             child: Mutex::new(child),
             finalizing: AtomicBool::default(),
             user_stopped: AtomicBool::default(),
@@ -84,6 +86,15 @@ impl Session {
             disk_write: AtomicU64::default(),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
+        }
+    }
+
+    /// Resizes the PTY and the daemon's copy of the screen together.
+    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.screen.lock().unwrap().resize(cols, rows);
+        match self.child.lock().unwrap().clone() {
+            Some(child) => child.resize(cols, rows),
+            None => Ok(()),
         }
     }
 
