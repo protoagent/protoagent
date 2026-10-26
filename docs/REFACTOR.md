@@ -77,13 +77,14 @@
 
 ## Фаза 3. Демон
 
-- [ ] **3.1 `spawn_session` (185 строк) → три части**: `build_command` (чистая: профиль, resume
+- [x] **3.1 `spawn_session` (185 строк) → три части**: `build_command` (чистая: профиль, resume
   vs launch, суффикс задания, обёртка бюджетов — **тестируется без PTY**), спавн, поток чтения
   PTY (`spawn_reader`). Тест на `build_command`: resume при существующей сессии, launch с
   назначенным id, суффикс только при свежем запуске.
-- [ ] **3.2 `start_background_tasks` (116) → `spawn_reaper()` и `spawn_watchdog()`.**
-- [ ] **3.3 Порядок блокировок задокументировать** в `registry.rs` (`sessions → child`,
-  `info → child`, `log → modes`) — сейчас он только в разрозненных комментариях.
+- [x] **3.2 `start_background_tasks` (116) → `spawn_reaper()` и `spawn_watchdog()`.**
+- [x] **3.3 Порядок блокировок задокументировать** в `registry.rs` (`sessions → child`,
+  `info → child`, `log → screen`, `log → hub`,
+  `spawn_lock` сверху, `assign_lock` — лист) — в doc-комментарии `Registry`.
 
 ## Фаза 4. Типы вместо строк в core
 
