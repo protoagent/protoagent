@@ -9,6 +9,8 @@ pub struct RotatingLog {
     gen: u64,
     file: Option<std::fs::File>,
     written: u64,
+    /// bytes gone with deleted segments: keeps the cursor growing across rotations
+    dropped: u64,
     pub max_size: u64,
     pub keep: u32,
 }
@@ -31,6 +33,7 @@ impl RotatingLog {
             gen: 0,
             file: None,
             written,
+            dropped: 0,
             max_size: 64 * 1024 * 1024,
             keep: 3,
         }
@@ -74,6 +77,11 @@ impl RotatingLog {
 
     fn rotate(&mut self) {
         self.file = None;
+        // the oldest segment is overwritten below; without counting it the cursor fell by its
+        // size and every client reconnecting after a rotation got a Gap and a screen reset
+        if let Ok(md) = std::fs::metadata(self.segment_name(self.keep as u64)) {
+            self.dropped += md.len();
+        }
         // сдвиг: 2 → удалить, 1 → 2, 0 → 1, новый 0
         let keep = self.keep as i64;
         for g in (1..keep).rev() {
@@ -99,10 +107,11 @@ impl RotatingLog {
             if total >= limit {
                 break;
             }
-            if let Ok(data) = std::fs::read(self.segment_name(g)) {
-                let take = data.len().min(limit - total);
-                parts.push(data[data.len() - take..].to_vec());
-                total += take;
+            // only the needed end of the segment: reading whole 64 MB files under the log lock
+            // stalled the session's PTY reader on every attach
+            if let Some(data) = read_end(&self.segment_name(g), limit - total) {
+                total += data.len();
+                parts.push(data);
             }
         }
         parts.reverse();
@@ -111,7 +120,7 @@ impl RotatingLog {
 
     /// Итоговая длина истории (для cursor).
     pub fn total_len(&self) -> u64 {
-        let mut n = self.written;
+        let mut n = self.dropped + self.written;
         for g in 1..=self.keep as u64 {
             if let Ok(md) = std::fs::metadata(self.segment_name(g)) {
                 n += md.len();
@@ -122,3 +131,59 @@ impl RotatingLog {
 }
 
 fn tracing_noop(_msg: &str) {}
+
+/// The last `max` bytes of a file (fewer if it is shorter).
+fn read_end(path: &std::path::Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let take = len.min(max as u64);
+    f.seek(SeekFrom::Start(len - take)).ok()?;
+    let mut buf = Vec::with_capacity(take as usize);
+    f.take(take).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_reads_only_the_end_of_a_huge_segment() {
+        let dir = std::env::temp_dir().join(format!("pa-log-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("s");
+        // 1 GiB sparse active segment ending in a marker: reading it whole would take seconds
+        // and a gigabyte of memory
+        let f = std::fs::File::create(base.with_extension("log")).unwrap();
+        f.set_len(1 << 30).unwrap();
+        drop(f);
+        let mut log = RotatingLog::new(base, dir.clone());
+        log.max_size = u64::MAX;
+        log.append(b"END");
+        let t = std::time::Instant::now();
+        let tail = log.tail(8);
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
+        assert_eq!(tail, b"\0\0\0\0\0END");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_counts_every_byte_across_rotations() {
+        let dir = std::env::temp_dir().join(format!("pa-log-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut log = RotatingLog::new(dir.join("s"), dir.clone());
+        log.max_size = 10;
+        let mut written = 0u64;
+        // far past `keep` segments: the oldest ones are deleted on the way
+        for i in 0..20u8 {
+            log.append(&[b'a' + i; 8]);
+            written += 8;
+            assert_eq!(log.total_len(), written, "cursor after chunk {i}");
+        }
+        // the tail is still the newest bytes
+        assert_eq!(log.tail(8), [b'a' + 19; 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

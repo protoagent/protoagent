@@ -31,6 +31,8 @@ pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    // private home (logs, socket) before anything is created in it
+    protoagent_core::paths::ensure_home()?;
     // до любых действий с сокетом и sessions.json
     let _lock = acquire_lock(&protoagent_core::paths::home().join("daemon.lock"))?;
     let sock = protoagent_core::paths::daemon_sock();
