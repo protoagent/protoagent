@@ -537,6 +537,16 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       локальный дашборд; обрыв канала → реконнект с cursor, ничего не потеряно;
       отключение ноды деградирует только её карточку.
 
+### M7 — Порт на macOS
+План и этапы — `components/macos.md`.
+- [ ] Крейт `sys`: весь OS-зависимый код (`/proc`, cgroup, subreaper) в одном месте.
+- [ ] Stale-детект демона по `dev:inode` бинаря вместо `/proc/pid/exe`.
+- [ ] `sys::macos` (`proc_*`, `KERN_PROCARGS2`), CI на `macos-latest`.
+- [ ] UI: Cmd-хоткеи, нативный выбор папки, `open`, PATH из login shell.
+- [ ] `.app` bundle и скрипт установки.
+- [ ] Приёмка: `cargo test` зелёный на Linux и macOS; на macOS без subreaper и
+      cgroup — sid-sweep при stop, бюджеты в режиме `none` (деградация описана в 4.5).
+
 ### Backlog (после M5)
 - Статусы PR/issue в артефактах (GitHub GraphQL) — план в `components/github.md`.
 - Идеи у конкурентов и технологические решения — см. `RESEARCH.md` §1, §4.
