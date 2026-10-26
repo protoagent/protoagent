@@ -1,10 +1,14 @@
-//! GPU terminal, phase 1 spike (docs/components/terminal-render.md): cell backgrounds
-//! as a single instanced draw. Text and input stay on the canvas stacked on top of it.
+//! GPU terminal (docs/components/terminal-render.md): cell backgrounds and glyphs as instanced
+//! draws, glyphs rasterized once into an atlas. Cursor, decorations, overlay and input stay on
+//! the canvas stacked on top.
 
-use super::{build_lines, TermShared, BG, CELL_H, CELL_W, PAD_X, PAD_Y};
+use super::{build_lines, Run, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use iced::advanced::graphics::text::cosmic_text as ct;
+use iced::advanced::graphics::text::font_system;
 use iced::wgpu;
 use iced::widget::shader::{self, Viewport};
-use iced::{mouse, Color, Rectangle};
+use iced::{mouse, Color, Rectangle, Size};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -14,41 +18,61 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("PROTOAGENT_TERM_RENDER").as_deref() == Ok("gpu"))
 }
 
-/// Cell backgrounds of one pane.
-pub struct Backgrounds {
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Outline emboldening in physical px: swash 0.2 rasterizes thinner than iced 0.13 did.
+/// `PROTOAGENT_TERM_EMBOLDEN` overrides for tuning.
+fn embolden() -> f32 {
+    static E: OnceLock<f32> = OnceLock::new();
+    *E.get_or_init(|| env_f32("PROTOAGENT_TERM_EMBOLDEN", 0.1))
+}
+
+/// Alpha gamma for glyph masks: > 1 lifts partial coverage. `PROTOAGENT_TERM_GAMMA` overrides.
+fn gamma() -> f32 {
+    static G: OnceLock<f32> = OnceLock::new();
+    *G.get_or_init(|| env_f32("PROTOAGENT_TERM_GAMMA", 1.0))
+}
+
+/// One pane of the terminal: backgrounds + glyphs.
+pub struct Grid {
     pub shared: Arc<Mutex<TermShared>>,
 }
 
-impl<M> shader::Program<M> for Backgrounds {
-    type State = ();
-    type Primitive = BgPrimitive;
+/// Frame of the last content generation: redraws without new output reuse it.
+#[derive(Default)]
+pub struct GridState(RefCell<Option<(u64, Size, Arc<Frame>)>>);
 
-    fn draw(&self, _: &(), _: mouse::Cursor, bounds: Rectangle) -> BgPrimitive {
+impl<M> shader::Program<M> for Grid {
+    type State = GridState;
+    type Primitive = GridPrimitive;
+
+    fn draw(&self, st: &GridState, _: mouse::Cursor, bounds: Rectangle) -> GridPrimitive {
         let s = self.shared.lock().unwrap();
-        let rows = s.rows().min((bounds.height / CELL_H) as usize + 1);
-        let mut rects = vec![Rect {
-            x: 0.0,
-            y: 0.0,
-            w: bounds.width,
-            h: bounds.height,
-            color: BG,
-        }];
-        for (row, runs) in build_lines(&s, rows).iter().enumerate() {
-            for run in runs.iter().filter(|r| r.bg != BG) {
-                rects.push(Rect {
-                    x: PAD_X + run.col as f32 * CELL_W,
-                    y: PAD_Y + row as f32 * CELL_H,
-                    w: run.len as f32 * CELL_W,
-                    h: CELL_H,
-                    color: run.bg,
-                });
+        let size = bounds.size();
+        let mut cached = st.0.borrow_mut();
+        let frame = match &*cached {
+            Some((gen, sz, f)) if *gen == s.gen && *sz == size => Arc::clone(f),
+            _ => {
+                let f = Arc::new(build_frame(&s, size));
+                *cached = Some((s.gen, size, Arc::clone(&f)));
+                f
             }
-        }
-        BgPrimitive {
+        };
+        GridPrimitive {
             pane: Arc::as_ptr(&self.shared) as usize,
-            rects,
+            gen: s.gen,
+            frame,
         }
     }
+}
+
+/// What a pane looks like, in logical pixels; no GPU types — testable without a device.
+#[derive(Debug, Default)]
+pub struct Frame {
+    rects: Vec<Rect>,
+    glyphs: Vec<Glyph>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,160 +84,677 @@ struct Rect {
     color: Color,
 }
 
-#[derive(Debug)]
-pub struct BgPrimitive {
-    /// panes share the pipeline; each one has its own instance buffer
-    pane: usize,
-    rects: Vec<Rect>,
+#[derive(Debug, Clone, Copy)]
+struct Glyph {
+    c: char,
+    style: Style,
+    /// top-left of the cell
+    x: f32,
+    y: f32,
+    color: Color,
 }
 
-/// Bytes per instance: rect in NDC (x0, y0, x1, y1) + premultiplied linear rgba.
-const INSTANCE: u64 = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Style {
+    Regular,
+    Bold,
+    Italic,
+}
 
-impl shader::Primitive for BgPrimitive {
-    type Pipeline = BgPipeline;
+fn style_of(run: &Run) -> Style {
+    match (run.bold, run.italic) {
+        (true, _) => Style::Bold,
+        (false, true) => Style::Italic,
+        _ => Style::Regular,
+    }
+}
+
+fn build_frame(s: &TermShared, size: Size) -> Frame {
+    let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+    let mut f = Frame::default();
+    f.rects.push(Rect {
+        x: 0.0,
+        y: 0.0,
+        w: size.width,
+        h: size.height,
+        color: BG,
+    });
+    for (row, runs) in build_lines(s, rows).iter().enumerate() {
+        let y = PAD_Y + row as f32 * CELL_H;
+        for run in runs {
+            if run.bg != BG {
+                f.rects.push(Rect {
+                    x: PAD_X + run.col as f32 * CELL_W,
+                    y,
+                    w: run.len as f32 * CELL_W,
+                    h: CELL_H,
+                    color: run.bg,
+                });
+            }
+            let style = style_of(run);
+            for (c, &col) in run.text.chars().zip(&run.cols) {
+                if c != ' ' {
+                    f.glyphs.push(Glyph {
+                        c,
+                        style,
+                        x: PAD_X + col as f32 * CELL_W,
+                        y,
+                        color: run.fg,
+                    });
+                }
+            }
+        }
+    }
+    f
+}
+
+#[derive(Debug)]
+pub struct GridPrimitive {
+    /// panes share the pipeline and atlas; each one has its own instance buffers
+    pane: usize,
+    gen: u64,
+    frame: Arc<Frame>,
+}
+
+/// Background instance: rect in NDC (x0, y0, x1, y1) + premultiplied linear rgba.
+const RECT: u64 = 32;
+/// Glyph instance: rect in NDC + uv rect + premultiplied linear rgba + flags (1 = color glyph).
+const GLYPH: u64 = 52;
+
+fn push_f32(out: &mut Vec<u8>, v: &[f32]) {
+    for f in v {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+}
+
+/// Premultiplied color for the target: linear for an sRGB surface (the GPU encodes it),
+/// as is for a non-sRGB one — iced's own shaders convert back in that case too.
+fn premul(c: Color, linear: bool) -> [f32; 4] {
+    let [r, g, b, a] = if linear { c.into_linear() } else { [c.r, c.g, c.b, c.a] };
+    [r * a, g * a, b * a, a]
+}
+
+impl shader::Primitive for GridPrimitive {
+    type Pipeline = Pipeline;
 
     fn prepare(
         &self,
-        p: &mut BgPipeline,
+        p: &mut Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor() as f32;
-        let (pw, ph) = (bounds.width * scale, bounds.height * scale);
-        // iced sets the render pass viewport to the widget bounds, so NDC is widget-relative;
-        // edges snap to physical pixels — no seams between neighbouring cells
-        let nx = |x: f32| (x * scale).round() / pw * 2.0 - 1.0;
-        let ny = |y: f32| 1.0 - (y * scale).round() / ph * 2.0;
-        let mut data = Vec::with_capacity(self.rects.len() * INSTANCE as usize);
-        for r in &self.rects {
-            let [cr, cg, cb, ca] = r.color.into_linear();
-            let v = [nx(r.x), ny(r.y), nx(r.x + r.w), ny(r.y + r.h), cr * ca, cg * ca, cb * ca, ca];
-            for f in v {
-                data.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-        let pane = p.panes.entry(self.pane).or_insert_with(|| PaneBuf::new(device, 256));
-        if pane.capacity < self.rects.len() as u64 {
-            *pane = PaneBuf::new(device, (self.rects.len() as u64).next_power_of_two());
-        }
-        queue.write_buffer(&pane.buffer, 0, &data);
-        pane.count = self.rects.len() as u32;
+        let key = (
+            self.gen,
+            [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits),
+            scale.to_bits(),
+        );
+        let pane = p.panes.entry(self.pane).or_insert_with(|| PaneBufs::new(device));
         pane.used = true;
+        // same content, size and scale: instance buffers are already right
+        if pane.key == Some(key) && p.atlas.epoch == pane.atlas_epoch {
+            return;
+        }
+        p.atlas.set_scale(scale);
+        let (pw, ph) = (bounds.width * scale, bounds.height * scale);
+        // the render pass viewport is the widget, so NDC is widget-relative; positions snap
+        // to *screen* pixels — the widget origin is often fractional (287.6 × 1.15), and a
+        // half-pixel shift blurs every 1px stem (the `i` turned grey)
+        let nx = |x: f32| x / pw * 2.0 - 1.0;
+        let ny = |y: f32| 1.0 - y / ph * 2.0;
+        let (bx, by) = (bounds.x * scale, bounds.y * scale);
+        let sx = |v: f32| (v * scale + bx).round() - bx;
+        let sy = |v: f32| (v * scale + by).round() - by;
+
+        let mut rects = Vec::with_capacity(self.frame.rects.len() * RECT as usize);
+        for r in &self.frame.rects {
+            let (x0, y0, x1, y1) = (sx(r.x), sy(r.y), sx(r.x + r.w), sy(r.y + r.h));
+            push_f32(&mut rects, &[nx(x0), ny(y0), nx(x1), ny(y1)]);
+            push_f32(&mut rects, &premul(r.color, p.linear));
+        }
+
+        let mut glyphs = Vec::with_capacity(self.frame.glyphs.len() * GLYPH as usize);
+        let mut count = 0u32;
+        for g in &self.frame.glyphs {
+            let Some(e) = p.atlas.get(queue, g.c, g.style) else {
+                continue;
+            };
+            let x0 = sx(g.x) + e.left as f32;
+            let y0 = sy(g.y) + p.atlas.baseline - e.top as f32;
+            let (x1, y1) = (x0 + e.w as f32, y0 + e.h as f32);
+            let n = ATLAS as f32;
+            push_f32(&mut glyphs, &[nx(x0), ny(y0), nx(x1), ny(y1)]);
+            push_f32(
+                &mut glyphs,
+                &[e.u as f32 / n, e.v as f32 / n, (e.u + e.w) as f32 / n, (e.v + e.h) as f32 / n],
+            );
+            push_f32(&mut glyphs, &premul(g.color, p.linear));
+            push_f32(&mut glyphs, &[if e.color { 1.0 } else { 0.0 }]);
+            count += 1;
+        }
+        // the atlas overflowed and was cleared mid-frame: uvs above may point at reused space
+        if p.atlas.epoch != pane.atlas_epoch && p.atlas.cleared_this_frame {
+            p.atlas.cleared_this_frame = false;
+            pane.key = None;
+            pane.atlas_epoch = p.atlas.epoch;
+            return self.prepare(p, device, queue, bounds, viewport);
+        }
+
+        pane.rects.write(device, queue, &rects, RECT);
+        pane.glyphs.write(device, queue, &glyphs, GLYPH);
+        pane.rect_count = self.frame.rects.len() as u32;
+        pane.glyph_count = count;
+        pane.key = Some(key);
+        pane.atlas_epoch = p.atlas.epoch;
     }
 
-    fn draw(&self, p: &BgPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if let Some(pane) = p.panes.get(&self.pane) {
-            pass.set_pipeline(&p.pipeline);
-            pass.set_vertex_buffer(0, pane.buffer.slice(..pane.count as u64 * INSTANCE));
-            pass.draw(0..6, 0..pane.count);
+    fn draw(&self, p: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let Some(pane) = p.panes.get(&self.pane) else {
+            return true;
+        };
+        pass.set_pipeline(&p.rect_pipeline);
+        pass.set_vertex_buffer(0, pane.rects.slice(pane.rect_count as u64 * RECT));
+        pass.draw(0..6, 0..pane.rect_count);
+        if pane.glyph_count > 0 {
+            pass.set_pipeline(&p.glyph_pipeline);
+            pass.set_bind_group(0, &p.atlas.bind_group, &[]);
+            pass.set_vertex_buffer(0, pane.glyphs.slice(pane.glyph_count as u64 * GLYPH));
+            pass.draw(0..6, 0..pane.glyph_count);
         }
         true
     }
 }
 
-struct PaneBuf {
+/// Growable vertex buffer.
+struct Buf {
     buffer: wgpu::Buffer,
-    capacity: u64,
-    count: u32,
+    size: u64,
+}
+
+impl Buf {
+    fn new(device: &wgpu::Device, size: u64) -> Self {
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("term instances"),
+                size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            size,
+        }
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8], stride: u64) {
+        if (data.len() as u64) > self.size {
+            *self = Buf::new(device, (data.len() as u64).next_power_of_two().max(stride * 256));
+        }
+        if !data.is_empty() {
+            queue.write_buffer(&self.buffer, 0, data);
+        }
+    }
+
+    fn slice(&self, len: u64) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(..len.max(4))
+    }
+}
+
+struct PaneBufs {
+    rects: Buf,
+    glyphs: Buf,
+    rect_count: u32,
+    glyph_count: u32,
+    /// (gen, bounds, scale) the buffers were filled for
+    key: Option<(u64, [u32; 4], u32)>,
+    atlas_epoch: u64,
     /// drawn since the last trim; closed panes free their buffers
     used: bool,
 }
 
-impl PaneBuf {
-    fn new(device: &wgpu::Device, capacity: u64) -> Self {
+impl PaneBufs {
+    fn new(device: &wgpu::Device) -> Self {
         Self {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("term bg instances"),
-                size: capacity * INSTANCE,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            capacity,
-            count: 0,
+            rects: Buf::new(device, RECT * 256),
+            glyphs: Buf::new(device, GLYPH * 4096),
+            rect_count: 0,
+            glyph_count: 0,
+            key: None,
+            atlas_epoch: 0,
             used: false,
         }
     }
 }
 
-pub struct BgPipeline {
-    pipeline: wgpu::RenderPipeline,
-    panes: HashMap<usize, PaneBuf>,
+// ——— glyph atlas ———
+
+const ATLAS: u32 = 2048;
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    u: u32,
+    v: u32,
+    w: u32,
+    h: u32,
+    /// placement relative to the pen position on the baseline (swash convention)
+    left: i32,
+    top: i32,
+    color: bool,
+}
+
+/// Shelf-packed RGBA atlas; full → cleared and refilled with what is visible (rare: a
+/// terminal uses a few hundred glyphs).
+struct Atlas {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    entries: HashMap<(char, Style), Option<Entry>>,
+    shelf_x: u32,
+    shelf_y: u32,
+    shelf_h: u32,
+    scale: f32,
+    /// physical px from the cell top to the baseline
+    baseline: f32,
+    scaler: swash::scale::ScaleContext,
+    /// bumps on every clear; panes rebuild uvs
+    epoch: u64,
+    cleared_this_frame: bool,
+}
+
+impl Atlas {
+    fn set_scale(&mut self, scale: f32) {
+        if scale != self.scale {
+            self.scale = scale;
+            self.baseline = baseline(scale);
+            self.clear();
+        }
+        self.cleared_this_frame = false;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        (self.shelf_x, self.shelf_y, self.shelf_h) = (0, 0, 0);
+        self.epoch += 1;
+        self.cleared_this_frame = true;
+    }
+
+    fn get(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
+        if let Some(e) = self.entries.get(&(c, style)) {
+            return *e;
+        }
+        let e = self.rasterize(queue, c, style);
+        self.entries.insert((c, style), e);
+        e
+    }
+
+    fn rasterize(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
+        let mut fs = font_system().write().unwrap();
+        let fs = fs.raw();
+        let size = FONT_SIZE * self.scale;
+        // shaping picks the fallback font for glyphs JetBrains Mono lacks (⏺ ✻ ⎿ …)
+        let mut buf = ct::Buffer::new(fs, ct::Metrics::new(size, CELL_H * self.scale));
+        let attrs = ct::Attrs::new().family(ct::Family::Name("JetBrains Mono")).weight(
+            if style == Style::Bold { ct::Weight::BOLD } else { ct::Weight::NORMAL },
+        );
+        let attrs = if style == Style::Italic { attrs.style(ct::Style::Italic) } else { attrs };
+        buf.set_text(fs, &c.to_string(), &attrs, ct::Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
+        let g = buf.layout_runs().next()?.glyphs.first()?.clone();
+        let img = self.raster(fs, &g, size)?;
+        let (w, h) = (img.placement.width, img.placement.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let color = matches!(img.content, ct::SwashContent::Color);
+        let gm = gamma();
+        let rgba: Vec<u8> = match img.content {
+            ct::SwashContent::Color => img.data,
+            // coverage → alpha with a gamma lift; rgb unused for masks
+            _ => img
+                .data
+                .iter()
+                .flat_map(|&a| {
+                    let a = ((a as f32 / 255.0).powf(1.0 / gm) * 255.0).round() as u8;
+                    [255, 255, 255, a]
+                })
+                .collect(),
+        };
+        let (u, v) = self.alloc(w, h)?;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: u, y: v, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        Some(Entry {
+            u,
+            v,
+            w,
+            h,
+            left: img.placement.left,
+            top: img.placement.top,
+            color,
+        })
+    }
+
+    /// Rasterizes with swash directly: cosmic-text's SwashCache has no emboldening knob.
+    fn raster(
+        &mut self,
+        fs: &mut ct::FontSystem,
+        g: &ct::LayoutGlyph,
+        size: f32,
+    ) -> Option<ct::SwashImage> {
+        use swash::scale::{Render, Source, StrikeWith};
+        let font = fs.get_font(g.font_id, g.font_weight)?;
+        let mut scaler = self.scaler.builder(font.as_swash()).size(size).hint(true).build();
+        let render = |scaler: &mut swash::scale::Scaler, emb: f32| {
+            Render::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::Outline,
+            ])
+            .format(swash::zeno::Format::Alpha)
+            .embolden(emb)
+            .render(scaler, g.glyph_id)
+        };
+        // swash emboldens along the contour direction: on reversed contours (JetBrains
+        // Mono's `i`) a positive strength thins the stem, so the sign giving more ink wins
+        let e = embolden();
+        let ink = |img: &Option<ct::SwashImage>| {
+            img.as_ref().map_or(0, |i| i.data.iter().map(|&a| a as u32).sum::<u32>())
+        };
+        let (plus, minus) = (render(&mut scaler, e), render(&mut scaler, -e));
+        if ink(&minus) > ink(&plus) { minus } else { plus }
+    }
+
+    /// Next free spot on the current shelf; a new shelf when the row is full; clear when the
+    /// texture is full.
+    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (w1, h1) = (w + 1, h + 1); // 1px gutter between glyphs
+        if w1 > ATLAS || h1 > ATLAS {
+            return None;
+        }
+        if self.shelf_x + w1 > ATLAS {
+            self.shelf_y += self.shelf_h;
+            (self.shelf_x, self.shelf_h) = (0, 0);
+        }
+        if self.shelf_y + h1 > ATLAS {
+            self.clear();
+        }
+        let at = (self.shelf_x, self.shelf_y);
+        self.shelf_x += w1;
+        self.shelf_h = self.shelf_h.max(h1);
+        Some(at)
+    }
+}
+
+/// Baseline offset in the cell, in physical px: cosmic-text layout of a line CELL_H high,
+/// the same box the canvas path draws text in.
+fn baseline(scale: f32) -> f32 {
+    let mut fs = font_system().write().unwrap();
+    let fs = fs.raw();
+    let mut buf = ct::Buffer::new(fs, ct::Metrics::new(FONT_SIZE * scale, CELL_H * scale));
+    let attrs = ct::Attrs::new().family(ct::Family::Name("JetBrains Mono"));
+    buf.set_text(fs, "M", &attrs, ct::Shaping::Basic, None);
+    buf.shape_until_scroll(fs, false);
+    buf.layout_runs().next().map_or(CELL_H * scale * 0.75, |r| r.line_y).round()
+}
+
+// ——— pipelines ———
+
+pub struct Pipeline {
+    rect_pipeline: wgpu::RenderPipeline,
+    glyph_pipeline: wgpu::RenderPipeline,
+    atlas: Atlas,
+    panes: HashMap<usize, PaneBufs>,
+    /// sRGB surface: colors go in linear
+    linear: bool,
 }
 
 const SHADER: &str = r#"
-struct Out {
+var<private> corners: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
+    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+    vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
+);
+
+struct RectOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
 };
 
 @vertex
-fn vs(@builtin(vertex_index) i: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>) -> Out {
-    var corners = array<vec2<f32>, 6>(
-        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
-        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
-    );
-    var o: Out;
+fn rect_vs(@builtin(vertex_index) i: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>) -> RectOut {
+    var o: RectOut;
     o.pos = vec4(mix(rect.xy, rect.zw, corners[i]), 0.0, 1.0);
     o.color = color;
     return o;
 }
 
 @fragment
-fn fs(o: Out) -> @location(0) vec4<f32> {
+fn rect_fs(o: RectOut) -> @location(0) vec4<f32> {
     return o.color;
+}
+
+struct GlyphOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) @interpolate(flat) flags: f32,
+};
+
+@group(0) @binding(0) var atlas: texture_2d<f32>;
+@group(0) @binding(1) var atlas_sampler: sampler;
+
+@vertex
+fn glyph_vs(
+    @builtin(vertex_index) i: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) uv: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) flags: f32,
+) -> GlyphOut {
+    var o: GlyphOut;
+    let t = corners[i];
+    o.pos = vec4(mix(rect.xy, rect.zw, t), 0.0, 1.0);
+    o.uv = mix(uv.xy, uv.zw, t);
+    o.color = color;
+    o.flags = flags;
+    return o;
+}
+
+@fragment
+fn glyph_fs(o: GlyphOut) -> @location(0) vec4<f32> {
+    let s = textureSample(atlas, atlas_sampler, o.uv);
+    if (o.flags > 0.5) {
+        // color glyph (emoji): straight alpha in the atlas
+        return vec4(s.rgb * s.a, s.a);
+    }
+    return o.color * s.a;
 }
 "#;
 
-impl shader::Pipeline for BgPipeline {
+fn pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    (vs, fs): (&str, &str),
+    stride: u64,
+    attributes: &[wgpu::VertexAttribute],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("term"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vs),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: stride,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes,
+            }],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+impl shader::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("term bg"),
+            label: Some("term"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("term bg"),
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("term atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS,
+                height: ATLAS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("term atlas"),
+            // glyphs land pixel for pixel; filtering would only blur them
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("term atlas"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("term atlas"),
+            layout: &bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("term rects"),
             bind_group_layouts: &[],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("term bg"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: INSTANCE,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                }],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
+        let glyph_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("term glyphs"),
+            bind_group_layouts: &[&bind_layout],
+            push_constant_ranges: &[],
         });
         Self {
-            pipeline,
+            rect_pipeline: pipeline(
+                device,
+                &module,
+                &rect_layout,
+                format,
+                ("rect_vs", "rect_fs"),
+                RECT,
+                &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+            ),
+            glyph_pipeline: pipeline(
+                device,
+                &module,
+                &glyph_layout,
+                format,
+                ("glyph_vs", "glyph_fs"),
+                GLYPH,
+                &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32],
+            ),
+            atlas: Atlas {
+                texture,
+                bind_group,
+                entries: HashMap::new(),
+                shelf_x: 0,
+                shelf_y: 0,
+                shelf_h: 0,
+                scale: 0.0,
+                baseline: 0.0,
+                scaler: swash::scale::ScaleContext::new(),
+                epoch: 0,
+                cleared_this_frame: false,
+            },
             panes: HashMap::new(),
+            linear: format.is_srgb(),
         }
     }
 
     fn trim(&mut self) {
         self.panes.retain(|_, p| std::mem::take(&mut p.used));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_has_backgrounds_and_glyphs() {
+        let mut s = TermShared::new(20, 3);
+        s.feed(b"ab \x1b[41mX\x1b[0m");
+        let f = build_frame(&s, Size::new(400.0, 100.0));
+        // full background + red cell behind X
+        assert_eq!(f.rects.len(), 2);
+        // spaces are not glyphs
+        let cs: String = f.glyphs.iter().map(|g| g.c).collect();
+        assert_eq!(cs, "abX");
+        assert_eq!(f.glyphs[2].x, PAD_X + 3.0 * CELL_W);
     }
 }

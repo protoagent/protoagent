@@ -1234,10 +1234,11 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
         let id = id.clone();
         // canvas по умолчанию 100×100 px — растягиваем на всю область
         let mut term = TerminalWidget::new(Arc::clone(&shared), ctrl_scroll);
-        // GPU spike: shader draws cell backgrounds, canvas on top keeps text and input
+        // GPU path: shader draws backgrounds and glyphs, canvas on top keeps cursor,
+        // decorations, overlay and input
         let bgs = gpu::enabled().then(|| {
-            term.backgrounds = false;
-            iced::widget::shader(gpu::Backgrounds { shared: Arc::clone(&shared) })
+            term.cells = false;
+            iced::widget::shader(gpu::Grid { shared: Arc::clone(&shared) })
                 .width(Length::Fill)
                 .height(Length::Fill)
         });

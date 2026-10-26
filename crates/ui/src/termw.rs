@@ -313,8 +313,8 @@ pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
     /// строк за щелчок колеса с Ctrl
     pub ctrl_scroll: u32,
-    /// false when the GPU path draws cell backgrounds underneath (`gpu::Backgrounds`)
-    pub backgrounds: bool,
+    /// false when the GPU path draws cell backgrounds and glyphs underneath (`gpu::Grid`)
+    pub cells: bool,
 }
 
 impl TerminalWidget {
@@ -322,7 +322,7 @@ impl TerminalWidget {
         Self {
             shared,
             ctrl_scroll,
-            backgrounds: true,
+            cells: true,
         }
     }
 }
@@ -614,7 +614,7 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
             st.drawn_gen.set(s.gen);
         }
         let mut out = Vec::with_capacity(rows + 2);
-        if self.backgrounds {
+        if self.cells {
             let mut base = canvas::Frame::new(renderer, size);
             base.fill_rectangle(Point::ORIGIN, size, BG);
             out.push(base.into_geometry());
@@ -622,7 +622,7 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         for (row, (_, cache)) in caches.iter().enumerate() {
             out.push(cache.draw(renderer, size, |frame| {
                 let lines = lines.get_or_init(|| build_lines(s, rows));
-                draw_row(frame, &lines[row], row, self.backgrounds)
+                draw_row(frame, &lines[row], row, self.cells)
             }));
         }
         let mut overlay = canvas::Frame::new(renderer, size);
@@ -738,13 +738,13 @@ fn row_hash(runs: &[Run]) -> u64 {
     h.finish() | 1
 }
 
-fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize, backgrounds: bool) {
+fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize, cells: bool) {
     let y = PAD_Y + row as f32 * CELL_H;
     {
         for run in runs {
             let x = PAD_X + run.col as f32 * CELL_W;
             let w = run.len as f32 * CELL_W;
-            if backgrounds && run.bg != BG {
+            if cells && run.bg != BG {
                 frame.fill_rectangle(Point::new(x, y), Size::new(w, CELL_H), run.bg);
             }
             if run.underline {
@@ -756,7 +756,9 @@ fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize, backgrounds: bo
             if run.text.trim().is_empty() {
                 continue;
             }
-            draw_text(frame, run, y);
+            if cells {
+                draw_text(frame, run, y);
+            }
         }
     }
 }
