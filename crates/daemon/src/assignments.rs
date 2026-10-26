@@ -3,7 +3,7 @@
 //! pin from the window and a session id found by discovery no longer overwrite each other.
 
 use crate::manager::Manager;
-use protoagent_core::store::{new_id, Assignment, Store};
+use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
 use protoagent_protocol::{now_rfc3339, AssignmentPatch, NewAssignment};
 use std::collections::BTreeMap;
 
@@ -35,7 +35,7 @@ impl Manager {
                 agent: spec.agent,
                 agent_session_id: spec.agent_session_id,
                 workdir: store.workdir.to_string_lossy().to_string(),
-                status: "created".into(),
+                status: AssignmentStatus::Created,
                 adhoc: spec.adhoc,
                 created_at: now.clone(),
                 last_opened_at: now,
@@ -74,7 +74,7 @@ impl Manager {
             a.agent_session_id = info.agent_session_id;
         }
         a.last_opened_at = now_rfc3339();
-        a.status = "running".into();
+        a.status = AssignmentStatus::Running;
         store.save(&a)?;
         Ok(a)
     }

@@ -13,8 +13,8 @@ pub struct Assignment {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_session_id: String,
     pub workdir: String,
-    #[serde(default = "default_status")]
-    pub status: String,
+    #[serde(default)]
+    pub status: AssignmentStatus,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -49,8 +49,24 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-fn default_status() -> String {
-    "created".into()
+/// Lifecycle recorded in the assignment file. Same strings on disk as before ("created",
+/// "running"); a missing or unknown value reads as `Created` instead of failing the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssignmentStatus {
+    Running,
+    #[default]
+    #[serde(other)]
+    Created,
+}
+
+impl AssignmentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssignmentStatus::Created => "created",
+            AssignmentStatus::Running => "running",
+        }
+    }
 }
 
 impl Assignment {
@@ -59,8 +75,8 @@ impl Assignment {
     pub fn effective_status(&self, daemon: &[protoagent_protocol::SessionInfo]) -> String {
         match daemon.iter().find(|i| i.name == self.id) {
             Some(i) => i.status.as_str().into(),
-            None if self.status == "running" => "stopped".into(),
-            None => self.status.clone(),
+            None if self.status == AssignmentStatus::Running => "stopped".into(),
+            None => self.status.as_str().into(),
         }
     }
 

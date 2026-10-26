@@ -1,6 +1,6 @@
 use protoagent_core::extract::Extractor;
 use protoagent_core::profiles::{load_all, DetectKind, Profile};
-use protoagent_core::store::{project_init, Assignment, Store};
+use protoagent_core::store::{project_init, Assignment, AssignmentStatus, Store};
 use std::path::PathBuf;
 
 fn temp_home(tag: &str) -> PathBuf {
@@ -122,7 +122,7 @@ fn assignment_crud_and_index() {
         agent: "claude".into(),
         agent_session_id: String::new(),
         workdir: proj.to_string_lossy().to_string(),
-        status: "created".into(),
+        status: AssignmentStatus::Created,
         adhoc: false,
         created_at: "t".into(),
         updated_at: String::new(),
@@ -142,7 +142,7 @@ fn assignment_crud_and_index() {
 
     // обновление — дедуп в индексе
     let mut a2 = a.clone();
-    a2.status = "running".into();
+    a2.status = AssignmentStatus::Running;
     store.save(&a2).unwrap();
     let idx: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
@@ -182,7 +182,7 @@ fn reconcile_drops_stale_entries() {
         agent: "claude".into(),
         agent_session_id: String::new(),
         workdir: proj.to_string_lossy().to_string(),
-        status: "idle".into(),
+        status: AssignmentStatus::Created,
         adhoc: false,
         created_at: "t".into(),
         updated_at: "t".into(),
@@ -496,4 +496,26 @@ fn extract_osc8_split_across_chunks_and_old_text_links_dropped() {
         "{arts:?}"
     );
     assert_eq!(arts[1].kind, "pr");
+}
+
+#[test]
+fn old_assignment_files_still_read() {
+    let read = |status: &str| {
+        let json = format!(
+            r#"{{"id":"a","name":"n","agent":"claude","workdir":"/w",{status}"created_at":"t","updated_at":"t"}}"#
+        );
+        serde_json::from_str::<Assignment>(&json).unwrap().status
+    };
+    assert_eq!(read(r#""status":"created","#), AssignmentStatus::Created);
+    assert_eq!(read(r#""status":"running","#), AssignmentStatus::Running);
+    assert_eq!(read(""), AssignmentStatus::Created); // missing field
+    assert_eq!(read(r#""status":"paused","#), AssignmentStatus::Created); // unknown value
+                                                                          // written back with the same strings
+    let a = Assignment {
+        status: AssignmentStatus::Running,
+        ..Default::default()
+    };
+    assert!(serde_json::to_string(&a)
+        .unwrap()
+        .contains(r#""status":"running""#));
 }
