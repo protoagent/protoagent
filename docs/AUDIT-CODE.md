@@ -104,7 +104,7 @@
   - **Исправление:** удалить `crates/spike` и упоминание в `docs/CORE.md`.
   - **Если не исправить:** лишнее время сборки и мёртвый код.
 
-- [ ] **11. Шаблонный код в демоне**
+- [x] **11. Шаблонный код в демоне**
   (`crates/daemon/src/server.rs` `dispatch`; `crates/daemon/src/manager.rs` `stop`,
   `session_write`, `session_resize`, `signal`)
   - **Проблема:** для `Input`, `Resize`, `Artifacts` ответ собран руками вместо `wrap_ok`/

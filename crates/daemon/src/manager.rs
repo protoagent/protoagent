@@ -553,14 +553,16 @@ impl Manager {
             .ok();
     }
 
-    pub fn stop(&self, name: &str) -> anyhow::Result<()> {
+    /// The session and its live process, or an error if it is not running.
+    fn running_child(&self, name: &str) -> anyhow::Result<(Arc<Session>, Arc<PtyChild>)> {
         let s = self.reg.get(name)?;
-        let child = s
-            .child
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        let child = s.child.lock().unwrap().clone();
+        let child = child.ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        Ok((s, child))
+    }
+
+    pub fn stop(&self, name: &str) -> anyhow::Result<()> {
+        let (s, child) = self.running_child(name)?;
         s.user_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
         child.terminate();
@@ -587,25 +589,11 @@ impl Manager {
     }
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
-        let s = self.reg.get(name)?;
-        let child = s
-            .child
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
-        Ok(child.write(data)?)
+        Ok(self.running_child(name)?.1.write(data)?)
     }
 
     pub fn session_resize(&self, name: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
-        let s = self.reg.get(name)?;
-        let child = s
-            .child
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
-        child.resize(cols, rows)
+        self.running_child(name)?.1.resize(cols, rows)
     }
 
     pub fn artifacts(&self, name: &str) -> anyhow::Result<serde_json::Value> {
@@ -615,13 +603,7 @@ impl Manager {
     }
 
     pub fn signal(&self, name: &str, sig: i32) -> anyhow::Result<()> {
-        let s = self.reg.get(name)?;
-        let child = s
-            .child
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" is not running"))?;
+        let (s, child) = self.running_child(name)?;
         if s.status() == Status::Running {
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(child.pid),
