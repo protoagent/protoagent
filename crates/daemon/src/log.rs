@@ -99,10 +99,11 @@ impl RotatingLog {
             if total >= limit {
                 break;
             }
-            if let Ok(data) = std::fs::read(self.segment_name(g)) {
-                let take = data.len().min(limit - total);
-                parts.push(data[data.len() - take..].to_vec());
-                total += take;
+            // only the needed end of the segment: reading whole 64 MB files under the log lock
+            // stalled the session's PTY reader on every attach
+            if let Some(data) = read_end(&self.segment_name(g), limit - total) {
+                total += data.len();
+                parts.push(data);
             }
         }
         parts.reverse();
@@ -122,3 +123,41 @@ impl RotatingLog {
 }
 
 fn tracing_noop(_msg: &str) {}
+
+/// The last `max` bytes of a file (fewer if it is shorter).
+fn read_end(path: &std::path::Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let take = len.min(max as u64);
+    f.seek(SeekFrom::Start(len - take)).ok()?;
+    let mut buf = Vec::with_capacity(take as usize);
+    f.take(take).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_reads_only_the_end_of_a_huge_segment() {
+        let dir = std::env::temp_dir().join(format!("pa-log-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("s");
+        // 1 GiB sparse active segment ending in a marker: reading it whole would take seconds
+        // and a gigabyte of memory
+        let f = std::fs::File::create(base.with_extension("log")).unwrap();
+        f.set_len(1 << 30).unwrap();
+        drop(f);
+        let mut log = RotatingLog::new(base, dir.clone());
+        log.max_size = u64::MAX;
+        log.append(b"END");
+        let t = std::time::Instant::now();
+        let tail = log.tail(8);
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
+        assert_eq!(tail, b"\0\0\0\0\0END");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
