@@ -1409,6 +1409,11 @@ fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
             "RAM peak",
             if peak > 0 { mb(peak) } else { dash() },
             theme::FG,
+        ))
+        .push(kv(
+            "Stored data (log, artifacts, stats)",
+            bytes(p.data_bytes.get(&a.id).copied().unwrap_or(0)),
+            theme::YELLOW,
         ));
     if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
         col = col

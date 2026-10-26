@@ -608,12 +608,8 @@ impl Manager {
                 let _ = self.stop(name);
             }
         }
-        // история вывода — вся: активный лог, ротированные сегменты, старые .deleted
-        let logs = &self.reg.logs_dir;
-        let _ = std::fs::remove_file(logs.join(format!("{name}.log")));
-        let _ = std::fs::remove_file(logs.join(format!("{name}.log.deleted")));
-        for g in 1..=4 {
-            let _ = std::fs::remove_file(logs.join(format!("{name}.log.{g}")));
+        for p in protoagent_core::paths::session_logs(&self.reg.logs_dir, name) {
+            let _ = std::fs::remove_file(p);
         }
         self.reg.sessions.lock().unwrap().remove(name);
         self.persist();

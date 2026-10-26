@@ -37,6 +37,8 @@ pub struct ProjectState {
     pub peaks: HashMap<String, u64>,
     /// CPU (мс) завершённых запусков задания из stats.json
     pub cpu_hist: HashMap<String, u64>,
+    /// место на диске по заданию (байты): логи, артефакты, статистика, JSON
+    pub data_bytes: HashMap<String, u64>,
     pub profiles: Vec<ProfileInfo>,
     /// разговоры из хранилищ агентов для этой папки, ещё не привязанные к
     /// заданию: (профиль, сессия) — их можно открыть (resume)
@@ -198,6 +200,10 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         .and_then(|mut c| c.list())
         .unwrap_or_default();
     let (artifacts, mut peaks, cpu_hist) = collect_extras(&store, &assignments);
+    let data_bytes = assignments
+        .iter()
+        .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
+        .collect();
     for i in &daemon_status {
         let p = peaks.entry(i.name.clone()).or_default();
         *p = (*p).max(i.peak_kb);
@@ -224,6 +230,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         artifacts,
         peaks,
         cpu_hist,
+        data_bytes,
         profiles,
         history,
         titles,

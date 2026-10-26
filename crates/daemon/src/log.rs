@@ -1,7 +1,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Append-only лог сессии (история вывода). Ротация: сегменты по 64МБ × 3.
+/// Append-only лог сессии (история вывода). Ротация: активный + 3 архивных сегмента
+/// по 64МБ (`.log`, `.log.1`…`.log.3`) — до 256МБ на сессию.
 pub struct RotatingLog {
     base: PathBuf,
     dir: PathBuf,
