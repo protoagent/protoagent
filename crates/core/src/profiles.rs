@@ -21,7 +21,7 @@ pub struct Profile {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub shell: Option<String>,
-    #[serde(default)]
+    // no serde default: a profile without [detect] stays rejected, as before
     pub detect: DetectCfg,
     #[serde(default)]
     pub budgets: Budgets,
@@ -29,10 +29,20 @@ pub struct Profile {
     pub extract: ExtractCfg,
 }
 
+/// How the agent's session id is found. An unknown value fails the profile parse,
+/// and `load_all` reports it as a warning naming the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DetectKind {
+    Sqlite,
+    FileGlob,
+    #[default]
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DetectCfg {
-    #[serde(rename = "kind")]
-    pub kind: String, // "sqlite" | "file-glob" | "none"
+    pub kind: DetectKind,
     #[serde(default)]
     pub db: String,
     #[serde(default)]
@@ -129,8 +139,8 @@ impl Profile {
         if self.launch.is_empty() {
             bail!("profile {}: launch is required", self.name);
         }
-        match self.detect.kind.as_str() {
-            "file-glob" => {
+        match self.detect.kind {
+            DetectKind::FileGlob => {
                 if self.detect.dir.is_empty() || self.detect.pattern.is_empty() {
                     bail!(
                         "profile {}: file-glob detect requires dir+pattern",
@@ -138,13 +148,12 @@ impl Profile {
                     );
                 }
             }
-            "sqlite" => {
+            DetectKind::Sqlite => {
                 if self.detect.db.is_empty() {
                     bail!("profile {}: sqlite detect requires db", self.name);
                 }
             }
-            "none" => {}
-            other => bail!("profile {}: unknown detect kind {other:?}", self.name),
+            DetectKind::None => {}
         }
         Ok(())
     }

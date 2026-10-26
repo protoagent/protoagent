@@ -94,7 +94,7 @@
 
 ## Фаза 4. Типы вместо строк в core
 
-- [ ] **4.1 `DetectKind` enum** (`Sqlite | FileGlob | None`, serde `kebab-case`) вместо
+- [x] **4.1 `DetectKind` enum** (`Sqlite | FileGlob | None`, serde `kebab-case`) вместо
   `detect.kind: String` — 19 сравнений. Неизвестное значение в профиле — ошибка загрузки профиля
   с понятным текстом (сейчас молча «не детектится»). Тест: профили claude/opencode/`none`.
 - [ ] **4.2 `AssignmentStatus` enum** для `Assignment.status` (формат файлов тот же, как с

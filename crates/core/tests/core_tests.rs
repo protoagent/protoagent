@@ -1,5 +1,5 @@
 use protoagent_core::extract::Extractor;
-use protoagent_core::profiles::{load_all, Profile};
+use protoagent_core::profiles::{load_all, DetectKind, Profile};
 use protoagent_core::store::{project_init, Assignment, Store};
 use std::path::PathBuf;
 
@@ -56,7 +56,7 @@ fn detect_file_glob_new_file() {
         launch: "true".into(),
         resume: String::new(),
         detect: protoagent_core::profiles::DetectCfg {
-            kind: "file-glob".into(),
+            kind: protoagent_core::profiles::DetectKind::FileGlob,
             db: String::new(),
             dir: format!("{}/projects/{{dir_dash}}", cfg_dir.to_string_lossy()),
             pattern: "*.jsonl".into(),
@@ -267,6 +267,34 @@ fn env_scenarios_sequential() {
     reconcile_drops_stale_entries();
     profile_layers_override_builtin();
     project_profile_cannot_override();
+    profile_detect_kinds();
+}
+
+fn profile_detect_kinds() {
+    let home = temp_home("profiles-detect");
+    std::env::set_var("PROTOAGENT_HOME", &home);
+    std::fs::create_dir_all(home.join("agents.d")).unwrap();
+    std::fs::write(
+        home.join("agents.d/plain.toml"),
+        "name = \"plain\"\nlaunch = \"sh\"\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("agents.d/bad.toml"),
+        "name = \"bad\"\nlaunch = \"sh\"\n[detect]\nkind = \"globby\"\n",
+    )
+    .unwrap();
+
+    let (profiles, warnings) = load_all(None);
+    let kind = |n: &str| profiles.iter().find(|p| p.name == n).map(|p| p.detect.kind);
+    assert_eq!(kind("claude"), Some(DetectKind::FileGlob));
+    assert_eq!(kind("opencode"), Some(DetectKind::Sqlite));
+    assert_eq!(kind("plain"), Some(DetectKind::None));
+    assert_eq!(kind("bad"), None);
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("bad.toml") && warnings[0].contains("globby"),
+        "{warnings:?}"
+    );
 }
 
 #[test]
@@ -348,7 +376,7 @@ fn list_claude_sessions_titles_and_skips_empty() {
         name: "claude".into(),
         launch: "true".into(),
         detect: protoagent_core::profiles::DetectCfg {
-            kind: "file-glob".into(),
+            kind: protoagent_core::profiles::DetectKind::FileGlob,
             dir: dir.to_string_lossy().into(),
             pattern: "*.jsonl".into(),
             ..Default::default()
