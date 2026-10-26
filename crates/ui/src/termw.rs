@@ -20,6 +20,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod boxdraw;
 pub mod gpu;
 
 pub const FONT_SIZE: f32 = 13.0;
