@@ -99,7 +99,7 @@
   с понятным текстом (сейчас молча «не детектится»). Тест: профили claude/opencode/`none`.
 - [x] **4.2 `AssignmentStatus` enum** для `Assignment.status` (формат файлов тот же, как с
   `Status` в #21). Тест: старые файлы читаются.
-- [ ] **4.3 Типизированный `index.json`** — `struct Index { version, assignments: Vec<IndexEntry> }`
+- [x] **4.3 Типизированный `index.json`** — `struct Index { version, assignments: Vec<IndexEntry> }`
   вместо `serde_json::Value` в трёх читателях; убирает ручные `idx["assignments"]`.
 
 ## Фаза 5. Документация API
