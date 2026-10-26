@@ -172,6 +172,26 @@ impl Session {
 }
 
 /// Клонируемый реестр: Arc-внутри.
+///
+/// # Lock order
+///
+/// A lock on the left may be held while taking one on its right, never the reverse:
+///
+/// - `Manager::spawn_lock` → everything below: a spawn holds it across registry lookups,
+///   `persist` and the new session's `child`. Nothing takes it while holding another lock.
+/// - `persist_lock` → `sessions` → `Session::info` (`persist_now` snapshots every session).
+/// - `sessions` → `Session::child` (reaper, `health`), `sessions` → `Session::info`
+///   (`sid_taken`, `list`, watchdog), `sessions` → `exits` (watchdog prunes it).
+/// - `Session::info` → `Session::child` (`set_status` reads the pid); the watchdog lets go
+///   of `child` before taking `info` for that reason.
+/// - `Session::log` → `Session::screen` and `Session::log` → `Hub` subscribers: the PTY reader
+///   appends, feeds the screen and broadcasts under the log lock; attach reads the tail or
+///   the screen snapshot and subscribes under it. `load_persisted` holds `sessions` around
+///   `log` → `screen`.
+/// - `Manager::assign_lock` is a leaf: it guards assignment files only, and its holders
+///   (`assignments.rs`, discovery) take no other lock under it and call `ensure` / `delete`
+///   (`spawn_lock`) only before taking it or after letting it go.
+/// - `exits`, `changes` and the `PtyChild` writer/master locks are leaves.
 #[derive(Clone)]
 pub struct Registry {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
