@@ -367,6 +367,14 @@ impl shader::Primitive for GridPrimitive {
         pane.cursor_rect_count = self.cursor.rects.len() as u32;
         pane.cursor_glyph_count = count;
         super::prof::add(&super::prof::PREP_NS, t_prep);
+        if super::prof::on() {
+            use super::prof::{ATLAS_FILL, ATLAS_GLYPHS, BUF_BYTES, R};
+            let a = &p.atlas;
+            ATLAS_GLYPHS.store((a.entries.len() + a.boxes.len()) as u64, R);
+            ATLAS_FILL.store(((a.shelf_y + a.shelf_h) as u64 * 1000) / ATLAS as u64, R);
+            let bytes = p.panes.values().map(PaneBufs::bytes).sum::<u64>();
+            BUF_BYTES.store(bytes, R);
+        }
     }
 
     fn draw(&self, p: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -447,6 +455,13 @@ struct PaneBufs {
 }
 
 impl PaneBufs {
+    fn bytes(&self) -> u64 {
+        [&self.rects, &self.glyphs, &self.cursor_rects, &self.cursor_glyph]
+            .iter()
+            .map(|b| b.size)
+            .sum()
+    }
+
     fn new(device: &wgpu::Device) -> Self {
         Self {
             rects: Buf::new(device, RECT * 256),
@@ -466,7 +481,9 @@ impl PaneBufs {
 
 // ——— glyph atlas ———
 
-const ATLAS: u32 = 2048;
+/// 1024² RGBA = 4 MB: four busy panes used ~400 glyphs, 2% of a 2048² atlas (16 MB);
+/// overflow clears and refills, so a rare glyph-heavy screen still fits.
+const ATLAS: u32 = 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
