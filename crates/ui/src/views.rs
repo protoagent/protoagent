@@ -168,6 +168,17 @@ fn header(app: &App) -> El<'_> {
     ]
     .spacing(6)
     .align_y(Alignment::Center);
+    // §4.5.6 health: daemon memory always, zombies only when there are any
+    if let Some(h) = app.home.health.as_ref().filter(|_| app.daemon_ok) {
+        daemon = daemon.push(w::t(
+            format!("· {} MB", h.daemon_rss_kb / 1024),
+            12.0,
+            theme::FG_FAINT,
+        ));
+        if h.zombies > 0 {
+            daemon = daemon.push(w::t(format!("· {} zombies", h.zombies), 12.0, theme::RED));
+        }
+    }
     if app.daemon_stale && app.daemon_ok {
         daemon = daemon.push(
             w::btn_text("restart (sessions resume)", 11.0, B::Ghost).on_press(Msg::RestartDaemon),

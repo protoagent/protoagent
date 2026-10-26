@@ -867,7 +867,15 @@ fn main() -> iced::Result {
         .default_font(theme::MONO)
         // весь UI крупнее (читаемость как в Warp); терминал 13px × 1.15 ≈ 15px
         .scale_factor(|app: &App| app.scale as f32)
-        .window_size((1440.0, 900.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1440.0, 900.0),
+            // Wayland app_id = the .desktop file name: the dock shows its name and icon
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "protoagent".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .subscription(App::subscription)
         .run()
 }
