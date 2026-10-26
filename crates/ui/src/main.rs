@@ -2009,8 +2009,10 @@ mod tests {
 
     #[test]
     fn navigation_home_project_terminal() {
-        let mut app = App::default();
-        app.restore = None;
+        let mut app = App {
+            restore: None,
+            ..App::default()
+        };
         let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
         assert_eq!(app.screen, Screen::Project("/p".into()));
         // фоновое обновление не уводит с экрана

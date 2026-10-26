@@ -34,7 +34,7 @@
 
 - [x] **0.1 `cargo fmt` по всему workspace** — один механический коммит, без правок логики.
   Проверка: `cargo fmt --check` пуст.
-- [ ] **0.2 CI** — `.github/workflows/ci.yml`: `fmt --check`, `clippy --workspace --all-targets
+- [x] **0.2 CI** — `.github/workflows/ci.yml`: `fmt --check`, `clippy --workspace --all-targets
   -D warnings`, `cargo test --workspace` (Linux; `inv_flood` в debug ~40 с — приемлемо).
   Заодно убрать последнее предупреждение clippy (тест UI, `field_reassign_with_default`).
   Проверка: зелёный прогон на PR.
