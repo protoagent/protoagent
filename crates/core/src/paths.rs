@@ -35,8 +35,14 @@ pub fn session_logs(logs: &Path, id: &str) -> Vec<PathBuf> {
     v
 }
 
+/// Creates the home and makes it private: it holds terminal logs (tokens and keys agents
+/// printed) and the daemon socket (anyone who can connect can launch commands as the user).
+/// Created with the default 755 it let every local user read the logs.
 pub fn ensure_home() -> Result<()> {
-    std::fs::create_dir_all(logs_dir()).with_context(|| format!("create {}", home().display()))
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(logs_dir()).with_context(|| format!("create {}", home().display()))?;
+    std::fs::set_permissions(home(), std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod {}", home().display()))
 }
 
 /// Замена `/` на `-` — кодирование пути проекта в хранилище claude.
