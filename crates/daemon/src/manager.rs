@@ -71,8 +71,9 @@ impl Manager {
                 for tick in 0u64.. {
                     let mut tmp_jobs = Vec::new();
                     {
-                        // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок)
-                        let usage = protoagent_core::stats::usage_by_session();
+                        // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
+                        // обход всего /proc (~100 мс/с при сотнях процессов) — только для сессий без scope
+                        let mut usage = None;
                         let sessions = reg.sessions.lock().unwrap();
                         for s in sessions.values() {
                             if s.status() != Status::Running {
@@ -87,7 +88,13 @@ impl Manager {
                             let u = scope
                                 .as_deref()
                                 .and_then(protoagent_core::stats::cgroup_usage)
-                                .unwrap_or_else(|| usage.get(&pid).copied().unwrap_or_default());
+                                .unwrap_or_else(|| {
+                                    usage
+                                        .get_or_insert_with(protoagent_core::stats::usage_by_session)
+                                        .get(&pid)
+                                        .copied()
+                                        .unwrap_or_default()
+                                });
                             s.rss_kb.store(u.rss_kb, Ordering::Relaxed);
                             s.pids.store(u.pids, Ordering::Relaxed);
                             s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);

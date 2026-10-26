@@ -1041,6 +1041,22 @@ pub mod prof {
     }
     static WIN: Mutex<Option<Win>> = Mutex::new(None);
 
+    /// с первого вызова (начало main)
+    pub fn since_start() -> std::time::Duration {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed()
+    }
+
+    /// замер фоновой задачи UI (Tick: load_home, refresh_state)
+    pub fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let r = f();
+        if on() {
+            eprintln!("[tick] {what} {:.1}ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        r
+    }
+
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("PROTOAGENT_UI_PROF").is_some())

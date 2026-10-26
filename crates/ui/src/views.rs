@@ -1348,18 +1348,19 @@ fn bytes(n: u64) -> String {
         format!("{n} B")
     } else if n < 1024 * 1024 {
         format!("{} KB", n / 1024)
-    } else {
+    } else if n < 1024 * 1024 * 1024 {
         format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{:.1} GB", n as f64 / 1024.0 / 1024.0 / 1024.0)
     }
 }
 
-fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
+fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
     let Some((p, a)) = sel else {
         return w::t("select a session", 12.0, theme::FG_FAINT).into();
     };
     let live = p.info_of(&a.id);
-    let running = live.map(|i| i.status == "running").unwrap_or(false);
-    let rss = live.map(|i| i.rss_kb).unwrap_or(0);
+    let running = live.filter(|i| i.status == "running");
     let peak = p.peaks.get(&a.id).copied().unwrap_or(0);
     let limit = live
         .map(|i| i.mem_limit.clone())
@@ -1369,134 +1370,65 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
         .as_deref()
         .and_then(protoagent_core::budgets::parse_size)
         .map(|b| b / 1024);
+    let dash = || "—".to_string();
 
-    let cpu_run = if running {
-        live.map(|i| i.cpu_ms).unwrap_or(0)
-    } else {
-        0
-    };
-    let cpu_total = p.cpu_hist.get(&a.id).copied().unwrap_or(0) + cpu_run;
-    let secs = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
-    let mut col = column![
-        h5("CPU (process tree)", true),
-        kv(
-            "this run",
-            if running { secs(cpu_run) } else { "—".into() },
-            theme::FG
-        ),
-        kv(
-            "load now",
-            if running {
-                format!("{}%", live.map(|i| i.cpu_pct).unwrap_or(0))
-            } else {
-                "—".into()
-            },
-            theme::FG
-        ),
-        kv("all runs", secs(cpu_total), theme::YELLOW),
-        h5("Disk (this run)", false),
-        kv(
-            "read",
-            bytes(live.map(|i| i.disk_read).unwrap_or(0)),
-            theme::FG
-        ),
-        kv(
-            "written",
-            bytes(live.map(|i| i.disk_write).unwrap_or(0)),
-            theme::FG
-        ),
-        h5("Memory (process tree)", false),
-        kv(
-            "RAM now",
-            if running { mb(rss) } else { "—".into() },
-            theme::FG
-        ),
-        kv(
-            "  incl. tmpfs (/tmp, /dev/shm)",
-            match live.map(|i| i.shmem_kb) {
-                Some(k) if running && k > 0 => mb(k),
-                _ => "—".into(),
-            },
-            theme::FG_DIM
-        ),
-        kv(
-            "peak per run",
-            if peak > 0 { mb(peak) } else { "—".into() },
-            theme::YELLOW
-        ),
-    ];
-    col = col.push(kv(
-        "measured by",
-        match live.map(|i| i.scope.as_str()) {
-            Some(s) if !s.is_empty() => "cgroup · anon+shmem".into(),
-            _ => "session id · Σ RSS".into(),
-        },
-        theme::FG_DIM,
-    ));
-    col = col.push(h5("Stored data", false));
-    col = col.push(kv(
-        "log, artifacts, stats",
-        bytes(p.data_bytes.get(&a.id).copied().unwrap_or(0)),
-        theme::YELLOW,
-    ));
-    if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
-        col = col.push(h5("Temp folder", false));
-        col = col.push(kv("size", bytes(i.tmp_bytes), theme::YELLOW));
-        col = col.push(
-            w::btn_text(short(&i.tmp_dir, 48), 11.0, B::Link)
-                .on_press(Msg::OpenUrl(i.tmp_dir.clone())),
-        );
+    // ── сейчас: процесс со всеми потомками
+    let mut col = column![h5("Now · agent + all child processes", true)];
+    match running {
+        Some(i) => {
+            let ram = match &limit {
+                Some(l) => format!("{} of {l}", mb(i.rss_kb)),
+                None => mb(i.rss_kb),
+            };
+            let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
+            col = col
+                .push(kv("CPU", format!("{}%", i.cpu_pct), theme::FG))
+                .push(kv("RAM", ram, theme::FG))
+                .push(container(w::meter(i.rss_kb as f32 / denom, theme::BLUE)).padding([4, 0]));
+            if i.shmem_kb > 0 {
+                col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb), theme::FG_DIM));
+            }
+            col = col
+                .push(kv(
+                    "Disk read / written",
+                    format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
+                    theme::FG,
+                ))
+                .push(kv("Processes", i.pids.to_string(), theme::FG));
+        }
+        None => col = col.push(w::t("not running", 12.0, theme::FG_FAINT)),
     }
-    let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
-    col = col.push(container(w::meter(rss as f32 / denom, theme::BLUE)).padding([4, 0]));
-    col = col.push(match &limit {
-        Some(l) => kv("limit", format!("≤{l}"), theme::GREEN),
-        None => kv("limit", "none · observation mode".into(), theme::YELLOW),
-    });
-    let mode = app
-        .home
-        .health
-        .as_ref()
-        .map(|h| h.budget_mode.clone())
-        .unwrap_or_else(|| "—".into());
-    col = col.push(kv("budget mode", mode, theme::FG_DIM));
 
+    // ── итого по заданию
+    let cpu_run = running.map(|i| i.cpu_ms).unwrap_or(0);
+    let cpu_total = p.cpu_hist.get(&a.id).copied().unwrap_or(0) + cpu_run;
     col = col
-        .push(h5("Processes", false))
+        .push(h5("Totals", false))
+        .push(kv("CPU time, all runs", duration(cpu_total), theme::FG))
         .push(kv(
-            "pids",
-            if running {
-                live.map(|i| i.pids).unwrap_or(0).to_string()
-            } else {
-                "—".into()
-            },
+            "RAM peak",
+            if peak > 0 { mb(peak) } else { dash() },
             theme::FG,
         ))
         .push(kv(
-            "zombies (daemon)",
-            app.home
-                .health
-                .as_ref()
-                .map(|h| h.zombies.to_string())
-                .unwrap_or_else(|| "—".into()),
-            theme::GREEN,
+            "Stored data (log, artifacts, stats)",
+            bytes(p.data_bytes.get(&a.id).copied().unwrap_or(0)),
+            theme::YELLOW,
         ));
+    if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
+        col = col
+            .push(kv("Temp folder", bytes(i.tmp_bytes), theme::YELLOW))
+            .push(
+                w::btn_text(short(&i.tmp_dir, 48), 11.0, B::Link)
+                    .on_press(Msg::OpenUrl(i.tmp_dir.clone())),
+            );
+    }
 
-    let out = live.map(|i| i.out_bytes).unwrap_or(0);
-    let rate = app.rates.get(&a.id).map(|r| r.2).unwrap_or(0.0);
-    col = col
-        .push(h5("Output", false))
-        .push(kv("this run", bytes(out), theme::FG))
-        .push(kv(
-            "rate",
-            if rate >= 1024.0 * 1024.0 {
-                format!("{:.1} MB/s", rate / 1024.0 / 1024.0)
-            } else {
-                format!("{:.0} KB/s", rate / 1024.0)
-            },
-            theme::FG,
-        ));
-
+    // ── лимиты
+    col = col.push(h5("Limits", false)).push(match &limit {
+        Some(l) => kv("RAM limit", l.clone(), theme::GREEN),
+        None => kv("RAM limit", "none".into(), theme::FG_DIM),
+    });
     col = col.push(
         container(
             w::btn_text("⊘ Set limits…", 12.0, B::Normal).on_press(Msg::ModalBudget {
@@ -1504,18 +1436,15 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
                 id: a.id.clone(),
             }),
         )
-        .padding(Padding::ZERO.top(12)),
+        .padding(Padding::ZERO.top(8)),
     );
     if limit.is_none() && peak > 0 {
-        let (high, max) = protoagent_core::store::suggest_budget(peak / 1024);
+        let (_, max) = protoagent_core::store::suggest_budget(peak / 1024);
         col = col.push(
             container(
                 w::btn(
                     w::t(
-                        format!(
-                            "💡 observed peak {} — suggest memory.high {high} / max {max}?",
-                            mb(peak)
-                        ),
+                        format!("💡 peak was {} — set a {max} limit?", mb(peak)),
                         12.0,
                         theme::FG,
                     ),
@@ -1528,10 +1457,20 @@ fn inspector_resources<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
                     id: a.id.clone(),
                 }),
             )
-            .padding(Padding::ZERO.top(16)),
+            .padding(Padding::ZERO.top(12)),
         );
     }
     col.into()
+}
+
+/// 5.5 s · 12m 03s · 2h 14m
+fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..60 => format!("{:.1} s", ms as f64 / 1000.0),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+    }
 }
 
 fn inspector_events<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
