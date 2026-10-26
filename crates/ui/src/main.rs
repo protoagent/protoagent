@@ -716,10 +716,7 @@ impl App {
                 let (p2, i2) = (path.clone(), id.clone());
                 Task::batch([
                     perform(
-                        move || {
-                            let store = Store::open(&p2)?;
-                            ensure_and_record(&store, &i2).map(|_| String::new())
-                        },
+                        move || ensure_and_record(&p2, &i2).map(|_| String::new()),
                         move |r| done(r, Some(id)),
                     ),
                     self.refresh(path),
@@ -786,7 +783,6 @@ impl App {
                 let i2 = id.clone();
                 perform(
                     move || {
-                        let store = Store::open(&path)?;
                         // Restart из терминала работающей сессии = stop + resume
                         if let Ok(mut c) = Connection::connect() {
                             if c.list()?.iter().any(|i| {
@@ -795,7 +791,7 @@ impl App {
                                 c.call_stop(&i2)?;
                             }
                         }
-                        ensure_and_record(&store, &i2).map(|_| "running".to_string())
+                        ensure_and_record(&path, &i2).map(|_| "running".to_string())
                     },
                     move |r| done(r, Some(id)),
                 )
@@ -814,12 +810,11 @@ impl App {
                 let refresh = self.refresh(path.clone());
                 perform(
                     move || {
-                        let store = Store::open(&path)?;
-                        let a = store.get(&id)?;
-                        if let Ok(mut c) = client::connect_or_spawn() {
-                            let _ = c.delete(&a.id);
-                        }
-                        store.delete(&a.id)?;
+                        protoagent_core::daemon::delete_assignment(
+                            &mut client::connect_or_spawn()?,
+                            &path,
+                            &id,
+                        )?;
                         Ok(format!("deleted {name}: JSON + log + daemon session"))
                     },
                     |r| done(r, None),
@@ -836,14 +831,17 @@ impl App {
                 let i2 = id.clone();
                 perform(
                     move || {
-                        let store = Store::open(&path)?;
-                        let mut a = store.get(&i2)?;
-                        if a.name != n && store.name_taken(&n) {
-                            anyhow::bail!("name \"{n}\" is already taken");
-                        }
-                        a.adhoc = false;
-                        a.name = n.clone();
-                        store.save(&a)?;
+                        let patch = protoagent_protocol::AssignmentPatch {
+                            name: Some(n.clone()),
+                            adhoc: Some(false),
+                            ..Default::default()
+                        };
+                        protoagent_core::daemon::update_assignment(
+                            &mut client::connect_or_spawn()?,
+                            &path,
+                            &i2,
+                            patch,
+                        )?;
                         Ok(format!("pinned as \"{n}\": role saved, session id kept"))
                     },
                     move |r| done(r, Some(id)),
@@ -1443,10 +1441,7 @@ impl App {
             }
             let i2 = id.clone();
             tasks.push(perform(
-                move || {
-                    let store = Store::open(&path)?;
-                    ensure_and_record(&store, &i2).map(|_| String::new())
-                },
+                move || ensure_and_record(&path, &i2).map(|_| String::new()),
                 move |r| done(r, Some(id)),
             ));
         }
@@ -1831,36 +1826,24 @@ fn new_adhoc_session(
     agent: &str,
     opts: Option<data::LaunchOpts>,
 ) -> anyhow::Result<(String, String)> {
-    let store = Store::open(path)?;
-    let workdir = store.workdir.to_string_lossy().to_string();
-    profiles::resolve(&profiles::load_all(Some(&store.workdir)).0, agent)?;
-    let mut name = format!("quick-{}", &protoagent_core::store::new_id()[..4]);
-    while store.name_taken(&name) {
-        name = format!("quick-{}", protoagent_core::store::new_id());
-    }
-    let now = protoagent_protocol::now_rfc3339();
-    let mut a = Assignment {
-        id: protoagent_core::store::new_id(),
-        name,
+    let spec = protoagent_protocol::NewAssignment {
+        name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
+        unique_name: true,
         agent: agent.to_string(),
-        workdir: workdir.clone(),
-        status: "created".into(),
-        created_at: now.clone(),
-        last_opened_at: now,
         adhoc: true,
         args: opts.as_ref().map(|o| o.args()).unwrap_or_default(),
         prompt: opts.map(|o| o.prompt).unwrap_or_default(),
         ..Default::default()
     };
-    store.save(&a)?;
-    // профиль с {session_id} в launch (claude) — id назначает демон; иначе его
-    // найдёт discovery демона и сам запишет в задание
-    let info = client::connect_or_spawn()?.ensure(&a.id, agent, &workdir, None)?;
-    if !info.agent_session_id.is_empty() {
-        a.agent_session_id = info.agent_session_id;
-        store.save(&a)?;
-    }
-    Ok((a.id, workdir))
+    // OpenTerminal starts it right after (ensure + the id the daemon assigns)
+    let a = protoagent_core::daemon::new_assignment(
+        &mut client::connect_or_spawn()?,
+        path,
+        spec,
+        false,
+        None,
+    )?;
+    Ok((a.id, a.workdir))
 }
 
 /// Задание для существующего разговора агента: имя — из его заголовка.
@@ -1875,67 +1858,56 @@ fn adopt_session(
     fork: bool,
     args: Vec<String>,
 ) -> anyhow::Result<(String, String)> {
-    let store = Store::open(path)?;
-    let workdir = store.workdir.to_string_lossy().to_string();
     if !fork {
+        let store = Store::open(path)?;
         if let Some(a) = store
             .list()?
             .into_iter()
             .find(|a| a.agent_session_id == sid)
         {
-            return Ok((a.id, workdir));
+            return Ok((a.id, a.workdir));
         }
     }
-    let title = if fork {
-        format!("{} · fork", title.trim())
-    } else {
-        title.to_string()
-    };
-    let title = title.as_str();
-    let base: String = title
-        .trim()
-        .chars()
-        .take(32)
-        .collect::<String>()
-        .trim()
-        .to_string();
-    let base = if base.is_empty() {
-        format!("{agent}-{}", &sid.chars().take(8).collect::<String>())
-    } else {
-        base
-    };
-    let mut name = base.clone();
-    let mut n = 2;
-    while store.name_taken(&name) {
-        name = format!("{base} ({n})");
-        n += 1;
-    }
-    let now = protoagent_protocol::now_rfc3339();
-    let a = Assignment {
-        id: protoagent_core::store::new_id(),
-        name,
+    let spec = protoagent_protocol::NewAssignment {
+        name: adopt_name(agent, sid, title, fork),
+        unique_name: true,
         agent: agent.to_string(),
         // у форка свой id — его найдёт discovery демона и запишет сюда
         agent_session_id: if fork { String::new() } else { sid.to_string() },
         // роль назначает пользователь (Pin), открытый разговор — без роли
         adhoc: true,
         args,
-        workdir: workdir.clone(),
-        status: "created".into(),
-        created_at: now.clone(),
-        last_opened_at: now,
         ..Default::default()
     };
-    store.save(&a)?;
-    if fork {
-        client::connect_or_spawn()?.fork(&a.id, agent, &workdir, sid)?;
+    let a = protoagent_core::daemon::new_assignment(
+        &mut client::connect_or_spawn()?,
+        path,
+        spec,
+        false,
+        fork.then(|| sid.to_string()),
+    )?;
+    Ok((a.id, a.workdir))
+}
+
+/// Name of an adopted conversation: its title, at most 32 chars; the daemon makes it unique.
+fn adopt_name(agent: &str, sid: &str, title: &str, fork: bool) -> String {
+    let title = if fork {
+        format!("{} · fork", title.trim())
+    } else {
+        title.to_string()
+    };
+    let base: String = title.trim().chars().take(32).collect();
+    let base = base.trim();
+    if base.is_empty() {
+        format!("{agent}-{}", sid.chars().take(8).collect::<String>())
+    } else {
+        base.to_string()
     }
-    Ok((a.id, workdir))
 }
 
 /// ensure сессии; id, назначенный демоном, записывается в задание.
-fn ensure_and_record(store: &Store, key: &str) -> anyhow::Result<()> {
-    protoagent_core::daemon::open_assignment(&mut client::connect_or_spawn()?, store, key)?;
+fn ensure_and_record(workdir: &str, key: &str) -> anyhow::Result<()> {
+    protoagent_core::daemon::open_assignment(&mut client::connect_or_spawn()?, workdir, key)?;
     Ok(())
 }
 
@@ -2136,26 +2108,17 @@ mod tests {
     }
 
     #[test]
-    fn adopt_session_names_and_dedupes() {
-        let dir = std::env::temp_dir().join(format!("pa-ui-adopt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.to_string_lossy().to_string();
-        let (id1, _) =
-            adopt_session(&p, "opencode", "ses_1", "Проверка работы", false, vec![]).unwrap();
-        let (id2, _) =
-            adopt_session(&p, "opencode", "ses_1", "Проверка работы", false, vec![]).unwrap();
-        assert_eq!(id1, id2, "тот же разговор — то же задание");
-        let (id3, _) =
-            adopt_session(&p, "opencode", "ses_2", "Проверка работы", false, vec![]).unwrap();
-        let store = Store::open(&p).unwrap();
-        let a1 = store.get(&id1).unwrap();
+    fn adopt_names() {
         assert_eq!(
-            (a1.name.as_str(), a1.agent_session_id.as_str(), a1.adhoc),
-            ("Проверка работы", "ses_1", true),
-            "открытый разговор — без роли"
+            adopt_name("opencode", "ses_1", " Проверка работы ", false),
+            "Проверка работы"
         );
-        assert_eq!(store.get(&id3).unwrap().name, "Проверка работы (2)");
+        assert_eq!(adopt_name("claude", "s", "Plan", true), "Plan · fork");
+        assert_eq!(
+            adopt_name("opencode", "ses_123456789", "  ", false),
+            "opencode-ses_1234"
+        );
+        assert_eq!(adopt_name("a", "s", &"x".repeat(40), false).len(), 32);
     }
 
     #[test]

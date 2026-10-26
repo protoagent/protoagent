@@ -3,7 +3,6 @@
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
 use crate::{ensure_and_record, Msg};
-use protoagent_core::store::Store;
 use protoagent_protocol::client::Connection;
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
@@ -81,9 +80,7 @@ fn worker_loop(
             continue;
         };
         if restart_ok {
-            if let Ok(store) = Store::open(&workdir) {
-                let _ = ensure_and_record(&store, &id);
-            }
+            let _ = ensure_and_record(&workdir, &id);
         }
         let t_attach = std::time::Instant::now();
         let mut fed = 0usize;

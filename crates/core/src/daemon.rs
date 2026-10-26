@@ -1,10 +1,10 @@
 //! Client-side rules shared by the window and the CLI: connecting to a current daemon and
 //! opening an assignment. They were written twice, once in each client, and drifted.
 
-use crate::store::{Assignment, Store};
+use crate::store::Assignment;
 use anyhow::Result;
 use protoagent_protocol::client::{self, Connection};
-use protoagent_protocol::Status;
+use protoagent_protocol::{AssignmentPatch, NewAssignment, Request, Status};
 
 /// Claude without permission prompts — the default for new claude assignments in both clients.
 pub const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
@@ -36,21 +36,68 @@ pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
     Ok((client::restart_daemon()?, DaemonBuild::Updated))
 }
 
+/// The daemon is the only writer of assignment files; these send it the change and return the
+/// assignment as written. Reading stays with `Store`.
+fn assignment_call(conn: &mut Connection, req: &Request) -> Result<Assignment> {
+    let data = conn.call(req)?.data.unwrap_or_default();
+    Ok(serde_json::from_value(data)?)
+}
+
+/// Writes a new assignment; with `start` it also opens it, with `fork_from` starts it as a
+/// fork of that conversation.
+pub fn new_assignment(
+    conn: &mut Connection,
+    workdir: &str,
+    spec: NewAssignment,
+    start: bool,
+    fork_from: Option<String>,
+) -> Result<Assignment> {
+    assignment_call(
+        conn,
+        &Request::AssignmentNew {
+            workdir: workdir.into(),
+            spec,
+            start,
+            fork_from,
+        },
+    )
+}
+
 /// Starts (or reuses) the assignment's session and records what the daemon reports: the agent
 /// session id if it was unknown, the time it was opened, status running.
-pub fn open_assignment(conn: &mut Connection, store: &Store, key: &str) -> Result<Assignment> {
-    let mut a = store.get(key)?;
-    let info = conn.ensure(
-        &a.id,
-        &a.agent,
-        &a.workdir,
-        Some(a.agent_session_id.clone()),
-    )?;
-    if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
-        a.agent_session_id = info.agent_session_id;
-    }
-    a.last_opened_at = protoagent_protocol::now_rfc3339();
-    a.status = "running".into();
-    store.save(&a)?;
-    Ok(a)
+pub fn open_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Result<Assignment> {
+    assignment_call(
+        conn,
+        &Request::AssignmentOpen {
+            workdir: workdir.into(),
+            key: key.into(),
+        },
+    )
+}
+
+pub fn update_assignment(
+    conn: &mut Connection,
+    workdir: &str,
+    key: &str,
+    patch: AssignmentPatch,
+) -> Result<Assignment> {
+    assignment_call(
+        conn,
+        &Request::AssignmentUpdate {
+            workdir: workdir.into(),
+            key: key.into(),
+            patch,
+        },
+    )
+}
+
+/// Deletes the session, its logs and the assignment with all its data.
+pub fn delete_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Result<Assignment> {
+    assignment_call(
+        conn,
+        &Request::AssignmentDelete {
+            workdir: workdir.into(),
+            key: key.into(),
+        },
+    )
 }

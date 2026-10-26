@@ -1,3 +1,4 @@
+pub mod assignments;
 pub mod hub;
 pub mod log;
 pub mod manager;
