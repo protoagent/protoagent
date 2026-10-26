@@ -118,8 +118,8 @@
 `cargo test --workspace`: core (бюджеты, профили/слои, детект, экстракция,
 store/index), daemon e2e (PTY echo/stop/ensure + attach через сокет: tail_end
 offset, status, cursor-реконнект без дублей; ротация лога), protocol (фрейминг).
-Гигабайт-поток и зомби-инварианты покрыты спайками `crates/spike` (sp-input, sp-zombies, sp-interop, sp-cgroup)
-и переносятся в `cargo test` по мере стабилизации API.
+Гигабайт-поток и зомби-инварианты — тесты `crates/daemon/tests/inv_flood.rs` и `inv_kill9.rs`
+(спайки M0 из `crates/spike` удалены: свою роль выполнили).
 
 ---
 

@@ -18,7 +18,7 @@ protoagent/
 │       └── github.md    ← план: статусы PR/issue через GraphQL, настройки
 │       └── terminal-render.md  ← план GPU-рендера терминала
 ├── scripts/ci.sh         ← CI: fmt/clippy/build/test
-└── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui, spike)
+└── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui)
 ```
 
 Решение 2026-10-23: разработка полностью на **Rust**; Go-эталон удалён из
