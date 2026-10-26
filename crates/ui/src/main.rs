@@ -583,123 +583,35 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
-            Msg::Tick => {
-                // мигание остановилось (простой) — курсор не должен застыть погашенным
-                self.cursor_steady();
-                self.daemon_stale = client::daemon_stale();
-                let sessions = self.sessions.clone();
-                let mut tasks = vec![perform(
-                    || termw::prof::timed("load_home", || data::load_home(sessions)),
-                    Msg::HomeLoaded,
-                )];
-                if let Some(p) = self.current_project_path() {
-                    tasks.push(self.refresh(p));
-                }
-                if let Some((p, _)) = &self.selected {
-                    if Some(p) != self.current_project_path().as_ref() {
-                        tasks.push(self.refresh(p.clone()));
-                    }
-                }
-                Task::batch(tasks)
-            }
-            Msg::Sessions(list) => {
-                self.daemon_ok = list.is_some();
-                self.sessions = list.unwrap_or_default();
-                self.track_rates();
-                for st in self.states.values_mut() {
-                    st.set_sessions(&self.sessions);
-                }
-                Task::none()
-            }
-            Msg::HomeLoaded(h) => {
-                self.daemon_ok = h.daemon_ok;
-                self.home = h;
-                Task::none()
-            }
-            Msg::WindowResized(w) => {
-                self.window_w = w;
-                Task::none()
-            }
+            msg @ (Msg::Tick
+            | Msg::Sessions(..)
+            | Msg::HomeLoaded(..)
+            | Msg::StartDaemon
+            | Msg::RestartDaemon
+            | Msg::DaemonReady(..)
+            | Msg::Sync) => self.handle_daemon(msg),
+            msg @ (Msg::WindowResized(..)
+            | Msg::CtrlHeld(..)
+            | Msg::WindowFocused(..)
+            | Msg::SetAgent(..)
+            | Msg::PanelDrag(..)
+            | Msg::RailResize(..)
+            | Msg::OpenLaunch
+            | Msg::SetLaunch(..)
+            | Msg::ToggleRail
+            | Msg::ToggleInspector
+            | Msg::ToggleDensity
+            | Msg::InspectorTab(..)
+            | Msg::ShowLimits { .. }) => self.handle_view(msg),
             Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
-            Msg::CtrlHeld(on) => {
-                self.ctrl_held = on;
-                Task::none()
-            }
-            Msg::WindowFocused(on) => {
-                self.window_focused = on;
-                self.cursor_steady();
-                Task::none()
-            }
-
-            // ——— навигация ———
-            Msg::GoHome => {
-                self.screen = Screen::Home;
-                Task::none()
-            }
-            Msg::OpenGeneral => Task::done(Msg::OpenProject(data::general_path())),
-            Msg::OpenProject(path) => {
-                if !project_exists(&path) && path != data::general_path() {
-                    self.fields = modal::Fields {
-                        name: std::path::Path::new(&path)
-                            .file_name()
-                            .map(|x| x.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                        desc: String::new(),
-                    };
-                    self.modal = Some(modal::Kind::Init { path });
-                    return modal_focus();
-                }
-                perform(
-                    move || data::open_project(&path),
-                    |r| match r {
-                        Ok(s) => Msg::ProjectLoaded(s, true),
-                        Err(e) => Msg::ProjectError(format!("{e:#}")),
-                    },
-                )
-            }
-            Msg::ProjectLoaded(mut state, navigate) => {
-                let path = state.path.clone();
-                if let Some(ord) = self.order.get(&path) {
-                    // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
-                    state
-                        .assignments
-                        .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
-                }
-                state.set_sessions(&self.sessions);
-                self.states.insert(path.clone(), state);
-                if navigate {
-                    self.screen = Screen::Project(path);
-                    self.selected = None;
-                }
-                Task::none()
-            }
-            Msg::ProjectError(e) => {
-                self.push_event(&e, None);
-                Task::none()
-            }
-            Msg::PickFolder => Task::perform(pick_folder(), Msg::FolderPicked),
-            Msg::FolderPicked(Ok(path)) => Task::done(Msg::OpenProject(path)),
-            Msg::FolderPicked(Err(e)) => {
-                if e != "cancelled" {
-                    self.push_event(&e, None);
-                }
-                Task::none()
-            }
-            Msg::InitProject { path, name, desc } => {
-                self.modal = None;
-                perform(
-                    move || {
-                        protoagent_core::store::project_init(&path, name.trim(), desc.trim())
-                            .map(|_| path)
-                    },
-                    |r| match r {
-                        Ok(path) => Msg::OpenProject(path),
-                        Err(e) => Msg::ProjectError(format!("{e:#}")),
-                    },
-                )
-            }
-
-            // ——— сессии ———
+            msg @ (Msg::GoHome
+            | Msg::OpenGeneral
+            | Msg::OpenProject(..)
+            | Msg::ProjectLoaded(..)
+            | Msg::ProjectError(..)
+            | Msg::PickFolder
+            | Msg::FolderPicked(..)
+            | Msg::InitProject { .. }) => self.handle_nav(msg),
             msg @ (Msg::SelectSession { .. }
             | Msg::OpenTerminal { .. }
             | Msg::NewAdhoc { .. }
@@ -721,138 +633,18 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::SetAgent(a) => {
-                self.new_agent = a;
-                Task::none()
-            }
-            Msg::PanelDrag(side) => {
-                self.panel_drag = side;
-                if self.sess_drag.take().is_some() && self.sess_moved {
-                    data::save_ui_state(&self.ui_state());
-                }
-                Task::none()
-            }
-            Msg::RailResize(p) => {
-                match self.panel_drag {
-                    Some(true) => self.rail_w = p.x.clamp(160.0, 520.0),
-                    Some(false) => self.insp_w = (self.window_w - p.x).clamp(220.0, 640.0),
-                    None => {}
-                }
-                Task::none()
-            }
-            Msg::OpenLaunch => {
-                self.modal = Some(modal::Kind::Launch);
-                Task::none()
-            }
-            Msg::SetLaunch(o) => {
-                self.launch = o;
-                Task::none()
-            }
-            Msg::Sync => {
-                match protoagent_core::store::index_reconcile() {
-                    Ok((kept, dropped)) => self.push_event(
-                        &format!(
-                            "index synced with project folders: {kept} kept, {dropped} dropped"
-                        ),
-                        None,
-                    ),
-                    Err(e) => self.push_event(&format!("sync: {e}"), None),
-                }
-                Task::none()
-            }
-            Msg::CopyText(s, label) => {
-                let ok = arboard::Clipboard::new()
-                    .and_then(|mut c| c.set_text(s))
-                    .is_ok();
-                self.push_event(if ok { label } else { "clipboard unavailable" }, None);
-                Task::none()
-            }
-            Msg::OpenUrl(url) => {
-                if !url.is_empty() {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&url)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                    self.push_event(&format!("xdg-open {url}"), None);
-                }
-                Task::none()
-            }
-
-            // ——— демон ———
-            Msg::StartDaemon => perform(
-                || {
-                    client::connect_or_spawn()
-                        .map(|_| "daemon started · sessions resume on start".to_string())
-                },
-                |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
-            ),
-            Msg::RestartDaemon => {
-                self.push_event(
-                    "restarting daemon… running sessions resume with the same id",
-                    None,
-                );
-                perform(
-                    || {
-                        client::restart_daemon()
-                            .map(|_| "daemon updated · sessions resumed".to_string())
-                    },
-                    |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
-                )
-            }
-            Msg::DaemonReady(r) => {
-                match r {
-                    Ok(m) => {
-                        self.daemon_ok = true;
-                        self.push_event(&m, None);
-                    }
-                    Err(e) => {
-                        self.daemon_ok = false;
-                        self.push_event(&format!("daemon: {e}"), None);
-                    }
-                }
-                self.daemon_stale = client::daemon_stale();
-                let sessions = self.sessions.clone();
-                let mut tasks = vec![perform(|| data::load_home(sessions), Msg::HomeLoaded)];
-                // UI открывается там, где был: вкладки с панелями, затем экран
-                if let Some(ui) = self.restore.take() {
-                    tasks.extend(self.restore_ui(ui));
-                }
-                Task::batch(tasks)
-            }
-
-            // ——— вид ———
-            Msg::ToggleRail => {
-                self.rail_open = !self.rail_open;
-                Task::none()
-            }
-            Msg::ToggleInspector => {
-                self.inspector_open = !self.inspector_open;
-                Task::none()
-            }
-            Msg::ToggleDensity => {
-                self.density = self.density.toggle();
-                Task::none()
-            }
-            Msg::InspectorTab(t) => {
-                self.inspector_tab = t;
-                Task::none()
-            }
-            Msg::ShowLimits { path, id } => {
-                self.selected = Some((path, id));
-                self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Resources;
-                Task::none()
-            }
-
-            // ——— палитра ———
+            msg @ (Msg::CopyText(..)
+            | Msg::OpenUrl(..)
+            | Msg::ShotNow
+            | Msg::ShotTake
+            | Msg::Shot(..)
+            | Msg::RestartUi) => self.handle_window(msg),
             msg @ (Msg::PaletteOpen
             | Msg::PaletteClose
             | Msg::PaletteQuery(..)
             | Msg::PaletteMove(..)
             | Msg::PaletteExec
             | Msg::PaletteRun(..)) => self.handle_palette(msg),
-            // ——— модалки ———
             msg @ (Msg::ModalPin { .. }
             | Msg::ModalDelete { .. }
             | Msg::ModalBudget { .. }
@@ -862,7 +654,6 @@ impl App {
             | Msg::OpenSettings
             | Msg::SetScale(..)
             | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
-            // ——— терминал ———
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
             | Msg::Term(..)
@@ -872,7 +663,6 @@ impl App {
             | Msg::TermCopy
             | Msg::TermSendRaw(..)
             | Msg::Blink) => self.handle_term(msg),
-            // ——— вкладки и панели ———
             msg @ (Msg::ShowTerminals
             | Msg::SelectTab(..)
             | Msg::CloseTab(..)
@@ -883,72 +673,6 @@ impl App {
             | Msg::FocusAdjacent(..)
             | Msg::SplitPane(..)
             | Msg::ClosePane(..)) => self.handle_panes(msg),
-            // ——— снимок окна ———
-            Msg::ShotNow => {
-                // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
-                let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
-                    Ok("palette") => Task::done(Msg::PaletteOpen),
-                    Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
-                    Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
-                    Ok("compact") => Task::done(Msg::ToggleDensity),
-                    Ok("settings") => Task::done(Msg::OpenSettings),
-                    Ok("select") => {
-                        // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)
-                        if let Some(t) = self.ws.focused() {
-                            use alacritty_terminal::index::{Column, Line, Point, Side};
-                            use alacritty_terminal::selection::{Selection, SelectionType};
-                            let mut sh = t.shared.lock().unwrap();
-                            let mut sel = Selection::new(
-                                SelectionType::Simple,
-                                Point::new(Line(2), Column(2)),
-                                Side::Left,
-                            );
-                            sel.update(Point::new(Line(2), Column(30)), Side::Right);
-                            sh.term.selection = Some(sel);
-                            sh.hover_link = sh.link_at(4, 30);
-                            sh.gen += 1;
-                        }
-                        Task::none()
-                    }
-                    Ok("delete") => match self.inspected() {
-                        Some((p, a)) => Task::done(Msg::ModalDelete {
-                            path: p.path.clone(),
-                            id: a.id.clone(),
-                            name: a.name.clone(),
-                        }),
-                        None => Task::none(),
-                    },
-                    _ => Task::none(),
-                };
-                // снимок — после перерисовки с новым состоянием
-                pre.chain(Task::perform(
-                    async { tokio::time::sleep(std::time::Duration::from_millis(600)).await },
-                    |_| Msg::ShotTake,
-                ))
-            }
-            Msg::RestartUi => {
-                data::save_ui_state(&self.ui_state());
-                // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
-                match std::env::current_exe().and_then(|exe| {
-                    use std::os::unix::process::CommandExt;
-                    std::process::Command::new(exe).process_group(0).spawn()
-                }) {
-                    Ok(_) => iced::exit(),
-                    Err(e) => {
-                        self.push_event(&format!("restart UI: {e}"), None);
-                        Task::none()
-                    }
-                }
-            }
-            Msg::ShotTake => iced::window::latest()
-                .and_then(iced::window::screenshot)
-                .map(Msg::Shot),
-            Msg::Shot(s) => {
-                if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
-                    save_ppm(&path, &s);
-                }
-                iced::exit()
-            }
         }
     }
 
