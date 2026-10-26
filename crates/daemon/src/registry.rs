@@ -183,6 +183,8 @@ pub struct Registry {
     pub shutdown: Arc<AtomicBool>,
     /// снимок+запись sessions.json по одному — поздний снимок не затирается ранним.
     persist_lock: Arc<Mutex<()>>,
+    /// generation of the session list; watchers wait on it (`notify`, `wait_change`)
+    changes: Arc<(Mutex<u64>, std::sync::Condvar)>,
 }
 
 impl Registry {
@@ -193,7 +195,22 @@ impl Registry {
             logs_dir,
             shutdown: Arc::new(AtomicBool::new(false)),
             persist_lock: Arc::new(Mutex::new(())),
+            changes: Arc::default(),
         }
+    }
+
+    /// Something in the session list changed (status, a session added or removed, stats).
+    pub fn notify(&self) {
+        let (gen, cv) = &*self.changes;
+        *gen.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+
+    /// Waits until the generation moves past `seen` or `timeout` passes; returns the current one.
+    pub fn wait_change(&self, seen: u64, timeout: std::time::Duration) -> u64 {
+        let (gen, cv) = &*self.changes;
+        let g = gen.lock().unwrap();
+        *cv.wait_timeout_while(g, timeout, |g| *g == seen).unwrap().0
     }
 
     /// sessions.json (формат v1). Во время shutdown не пишется (см. `shutdown`).
@@ -205,6 +222,8 @@ impl Registry {
     }
 
     pub fn persist_now(&self) {
+        // every change to the registry ends in a persist: watchers learn about it here
+        self.notify();
         let _guard = self.persist_lock.lock().unwrap();
         let mut infos: Vec<SessionInfo> = {
             let reg = self.sessions.lock().unwrap();

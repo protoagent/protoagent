@@ -269,6 +269,15 @@ impl Connection {
     }
 
     /// Attach: ack + хвост истории в очередь; затем reader-поток на сокет.
+    /// Subscribes to the session list: the connection becomes a stream of full lists, the
+    /// first one right away. Blocks in `next_update` until something changes.
+    pub fn watch(mut self) -> Result<WatchStream> {
+        self.call(&Request::Watch)?;
+        Ok(WatchStream {
+            stream: self.stream,
+        })
+    }
+
     pub fn attach(&mut self, name: &str) -> Result<AttachStream> {
         self.attach_at(name, 0)
     }
@@ -435,5 +444,17 @@ impl AttachStream {
         }))?;
         write_frame(&mut self.stream, &payload, false)?;
         Ok(())
+    }
+}
+
+pub struct WatchStream {
+    stream: UnixStream,
+}
+
+impl WatchStream {
+    /// The next session list; an error means the daemon went away.
+    pub fn next_update(&mut self) -> Result<Vec<SessionInfo>> {
+        let update: super::SessionsUpdate = read_json(&mut self.stream)?;
+        Ok(update.sessions)
     }
 }
