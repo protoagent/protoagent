@@ -71,3 +71,21 @@ fn foreign_session_markers() {
         assert!(!f(k), "{k}");
     }
 }
+
+#[test]
+fn session_status_keeps_its_wire_strings() {
+    use protoagent_protocol::{SessionInfo, Status};
+    // what every daemon so far has sent
+    let info: SessionInfo = serde_json::from_str(
+        r#"{"id":"1","name":"a","cmd":"c","workdir":"/","status":"running"}"#,
+    )
+    .unwrap();
+    assert_eq!(info.status, Status::Running);
+    assert_eq!(serde_json::to_value(Status::Failed).unwrap(), "failed");
+    // a status a newer daemon may add must not break the whole list
+    let info: SessionInfo = serde_json::from_str(
+        r#"{"id":"1","name":"a","cmd":"c","workdir":"/","status":"oom-killed"}"#,
+    )
+    .unwrap();
+    assert_eq!(info.status, Status::Stopped);
+}

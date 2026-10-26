@@ -26,13 +26,37 @@ pub struct HelloAck {
     pub server: String,
 }
 
+/// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
+/// newer daemon that this build does not know reads as `Stopped` instead of failing the list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Running,
+    Failed,
+    Restarting,
+    #[default]
+    #[serde(other)]
+    Stopped,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Stopped => "stopped",
+            Status::Failed => "failed",
+            Status::Restarting => "restarting",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
     pub name: String,
     pub cmd: String,
     pub workdir: String,
-    pub status: String,
+    pub status: Status,
     #[serde(default)]
     pub exit_code: i32,
     #[serde(default)]
@@ -156,15 +180,44 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default)]
     pub id: u64,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Machine-readable kind of `error` (`ERR_NOT_FOUND`); clients must not parse the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+/// `Response::code`: the named session does not exist (deleted from the CLI or another window).
+pub const ERR_NOT_FOUND: &str = "not_found";
+
+/// An error the daemon answered with; `code` tells kinds apart without reading the message.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct DaemonError {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl DaemonError {
+    pub fn from_response(resp: Response, fallback: &str) -> Self {
+        Self {
+            code: resp.code,
+            message: resp.error.unwrap_or_else(|| fallback.into()),
+        }
+    }
+}
+
+/// The daemon said the session does not exist.
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.as_deref() == Some(ERR_NOT_FOUND))
 }
 
 /// События на attach-соединении (JSON-фреймы).

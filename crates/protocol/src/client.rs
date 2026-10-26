@@ -153,7 +153,7 @@ impl Connection {
                 continue;
             }
             if !resp.ok {
-                bail!("{}", resp.error.unwrap_or_else(|| "unknown error".into()));
+                return Err(super::DaemonError::from_response(resp, "unknown error").into());
             }
             return Ok(resp);
         }
@@ -299,7 +299,7 @@ impl Connection {
             }
             let resp: Response = serde_json::from_slice(&payload)?;
             if !resp.ok {
-                bail!("{}", resp.error.unwrap_or_else(|| "attach failed".into()));
+                return Err(super::DaemonError::from_response(resp, "attach failed").into());
             }
             break;
         }

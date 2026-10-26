@@ -905,7 +905,7 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
             None => format!("no limit · {peak} — set limits"),
         },
     );
-    let usage: El = match p.info_of(&a.id).filter(|i| i.status == "running") {
+    let usage: El = match p.info_of(&a.id).filter(|i| i.status == protoagent_protocol::Status::Running) {
         Some(i) => res_stats(i).wrap().into(),
         None => w::t("—", 12.0, theme::FG_FAINT).into(),
     };
@@ -1131,7 +1131,7 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
     // живые затраты дерева процессов сессии (демон обновляет раз в секунду)
     let live = found
         .and_then(|(p, a)| p.info_of(&a.id))
-        .filter(|i| i.status == "running");
+        .filter(|i| i.status == protoagent_protocol::Status::Running);
     let stats: El = live.map_or_else(|| Row::new().into(), |i| res_stats(i).into());
     let icon = icon_btn;
     let mut actions = Row::new().spacing(0).align_y(Alignment::Center);
@@ -1391,7 +1391,7 @@ fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
         return w::t("select a session", 12.0, theme::FG_FAINT).into();
     };
     let live = p.info_of(&a.id);
-    let running = live.filter(|i| i.status == "running");
+    let running = live.filter(|i| i.status == protoagent_protocol::Status::Running);
     let peak = p.peaks.get(&a.id).copied().unwrap_or(0);
     let limit = live
         .map(|i| i.mem_limit.clone())

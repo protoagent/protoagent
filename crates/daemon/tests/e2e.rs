@@ -92,7 +92,7 @@ kind = "none"
             BTreeMap::new(),
         )
         .expect("create");
-    assert_eq!(info.status, "running");
+    assert_eq!(info.status, protoagent_protocol::Status::Running);
     assert!(info.pid > 0);
 
     let session = manager.reg.get("e2e").unwrap();

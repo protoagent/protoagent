@@ -104,17 +104,13 @@ fn store_here() -> Result<Store> {
 }
 
 fn connect_with_daemon_autostart() -> Result<Connection> {
-    let mut conn = protoagent_protocol::client::connect_or_spawn()?;
-    if protoagent_protocol::client::daemon_stale() {
-        // рестарт прерывает агентов на полуслове — молча только когда никто не работает
-        if conn.list()?.iter().any(|i| i.status == "running") {
-            eprintln!(
-                "[protoagent] демон запущен со старого бинаря; `protoagent daemon --restart` \
-                 обновит его (сессии поднимутся через resume)"
-            );
-        } else {
-            conn = protoagent_protocol::client::restart_daemon()?;
-        }
+    use protoagent_core::daemon::{connect_fresh, DaemonBuild};
+    let (conn, build) = connect_fresh()?;
+    if build == DaemonBuild::Stale {
+        eprintln!(
+            "[protoagent] демон запущен со старого бинаря; `protoagent daemon --restart` \
+             обновит его (сессии поднимутся через resume)"
+        );
     }
     Ok(conn)
 }
@@ -163,7 +159,7 @@ fn run(cli: Cli) -> Result<()> {
                 last_opened_at: String::new(),
                 // как в UI по умолчанию: claude без запросов разрешений
                 args: if agent.starts_with("claude") {
-                    vec!["--dangerously-skip-permissions".into()]
+                    vec![protoagent_core::daemon::SKIP_PERMISSIONS.into()]
                 } else {
                     Vec::new()
                 },
@@ -188,21 +184,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Open { name, no_attach } => {
             let store = store_here()?;
-            let a = store.get(&name)?;
             let mut conn = connect_with_daemon_autostart()?;
-            let mut a = a;
-            let info = conn.ensure(
-                &a.id,
-                &a.agent,
-                &a.workdir,
-                Some(a.agent_session_id.clone()),
-            )?;
-            if a.agent_session_id.is_empty() {
-                a.agent_session_id = info.agent_session_id;
-            }
-            a.last_opened_at = protoagent_protocol::now_rfc3339();
-            a.status = "running".into();
-            store.save(&a)?;
+            let a = protoagent_core::daemon::open_assignment(&mut conn, &store, &name)?;
             if !no_attach {
                 run_attach(&a.id)?;
             }

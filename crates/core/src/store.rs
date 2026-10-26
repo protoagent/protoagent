@@ -58,7 +58,7 @@ impl Assignment {
     /// знает → она не запущена, даже если в файле осталось "running".
     pub fn effective_status(&self, daemon: &[protoagent_protocol::SessionInfo]) -> String {
         match daemon.iter().find(|i| i.name == self.id) {
-            Some(i) => i.status.clone(),
+            Some(i) => i.status.as_str().into(),
             None if self.status == "running" => "stopped".into(),
             None => self.status.clone(),
         }
@@ -151,11 +151,8 @@ impl Store {
         let _lock = lock_index()?;
         let idx_path = crate::paths::home().join("index.json");
 
-        let mut idx = match std::fs::read(&idx_path) {
-            Ok(d) => serde_json::from_slice::<serde_json::Value>(&d)
-                .unwrap_or(serde_json::json!({"version": 1, "assignments": []})),
-            Err(_) => serde_json::json!({"version": 1, "assignments": []}),
-        };
+        let mut idx = crate::paths::read_json_or_set_aside::<serde_json::Value>(&idx_path)
+            .unwrap_or(serde_json::json!({"version": 1, "assignments": []}));
         if idx["assignments"].is_null() {
             idx["assignments"] = serde_json::json!([]);
         }
@@ -264,10 +261,9 @@ impl Store {
     fn remove_from_index(&self, id: &str) -> Result<()> {
         let _lock = lock_index()?;
         let idx_path = crate::paths::home().join("index.json");
-        let mut idx = match std::fs::read(&idx_path) {
-            Ok(d) => serde_json::from_slice::<serde_json::Value>(&d)
-                .unwrap_or(serde_json::json!({"version": 1, "assignments": []})),
-            Err(_) => return Ok(()),
+        let Some(mut idx) = crate::paths::read_json_or_set_aside::<serde_json::Value>(&idx_path)
+        else {
+            return Ok(());
         };
         if let Some(list) = idx["assignments"].as_array_mut() {
             list.retain(|e| {
@@ -372,12 +368,8 @@ pub fn index_reconcile() -> Result<(usize, usize)> {
     let _lock = lock_index()?;
     let idx_path = crate::paths::home().join("index.json");
 
-    let mut idx: serde_json::Value = match std::fs::read(&idx_path) {
-        Ok(d) => {
-            serde_json::from_slice(&d).unwrap_or(serde_json::json!({"version":1,"assignments":[]}))
-        }
-        Err(_) => serde_json::json!({"version":1,"assignments":[]}),
-    };
+    let mut idx: serde_json::Value = crate::paths::read_json_or_set_aside(&idx_path)
+        .unwrap_or(serde_json::json!({"version":1,"assignments":[]}));
     let empty = serde_json::json!([]);
     let list = idx["assignments"]
         .as_array()

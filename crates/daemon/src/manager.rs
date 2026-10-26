@@ -164,18 +164,17 @@ impl Manager {
     /// Возвращает имена сессий, которые были running (кандидаты resume-on-start).
     pub fn load_persisted(&self) -> Vec<String> {
         let path = protoagent_core::paths::sessions_file();
-        let Ok(data) = std::fs::read(&path) else {
-            return Vec::new();
-        };
-        let Ok(infos) = serde_json::from_slice::<Vec<SessionInfo>>(&data) else {
+        let Some(infos) =
+            protoagent_core::paths::read_json_or_set_aside::<Vec<SessionInfo>>(&path)
+        else {
             return Vec::new();
         };
         let mut was_running = Vec::new();
         let mut reg = self.reg.sessions.lock().unwrap();
         for mut info in infos {
-            if info.status == "running" {
+            if info.status == Status::Running {
                 was_running.push(info.assignment_id.clone().unwrap_or(info.name.clone()));
-                info.status = "stopped".into();
+                info.status = Status::Stopped;
                 info.exit_code = -1;
                 info.pid = 0;
             }
@@ -419,7 +418,7 @@ impl Manager {
                 name: name.to_string(),
                 cmd: cmdline.clone(),
                 workdir: workdir.to_string(),
-                status: "running".into(),
+                status: Status::Running,
                 exit_code: 0,
                 pid: child.pid,
                 started_at: protoagent_protocol::now_rfc3339(),
