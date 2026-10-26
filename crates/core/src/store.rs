@@ -104,8 +104,7 @@ fn lock_index() -> Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(home.join("index.lock"))?;
-    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
-    unsafe { libc::flock(fd, libc::LOCK_EX) };
+    lock.lock()?;
     Ok(lock)
 }
 
@@ -116,7 +115,7 @@ pub fn new_id() -> String {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        b = t.as_nanos().to_le_bytes()[..4].try_into().unwrap();
+        b.copy_from_slice(&t.as_nanos().to_le_bytes()[..4]);
     }
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

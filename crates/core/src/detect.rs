@@ -185,7 +185,7 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
             Ok(newest.map(|(p, _)| {
                 std::path::Path::new(&p)
                     .file_stem()
-                    .unwrap()
+                    .unwrap_or_default()
                     .to_string_lossy()
                     .to_string()
             }))
