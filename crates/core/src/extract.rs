@@ -53,8 +53,8 @@ fn link_kind(url: &str) -> &'static str {
     static RE: std::sync::OnceLock<[(&str, regex::Regex); 2]> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         [
-            ("pr", regex::Regex::new(PR_RE).unwrap()),
-            ("issue", regex::Regex::new(ISSUE_RE).unwrap()),
+            ("pr", regex::Regex::new(PR_RE).expect("static regex")),
+            ("issue", regex::Regex::new(ISSUE_RE).expect("static regex")),
         ]
     });
     re.iter()

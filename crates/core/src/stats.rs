@@ -52,7 +52,9 @@ impl Usage {
 
 /// Один процесс из /proc/<pid>: (sid, его ресурсы).
 fn proc_usage(dir: &std::path::Path) -> Option<(i32, Usage)> {
+    // SAFETY: sysconf only reads a system constant; no pointers involved.
     let tick_ms = 1000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
+    // SAFETY: as above.
     let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
     let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
     // после "(comm)": [0]=state [3]=session [11..=14]=utime,stime,cutime,cstime [21]=rss
@@ -153,8 +155,10 @@ pub fn claude_tmp_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
+    // SAFETY: getuid cannot fail and touches no memory.
+    let uid = unsafe { libc::getuid() };
     std::env::temp_dir()
-        .join(format!("claude-{}", unsafe { libc::getuid() }))
+        .join(format!("claude-{uid}"))
         .join(slug)
         .join(session_id)
 }

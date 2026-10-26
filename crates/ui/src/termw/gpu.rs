@@ -380,11 +380,11 @@ impl shader::Primitive for GridPrimitive {
             let (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
             // the atlas overflowed and was cleared mid-frame: uvs above may point at reused space
             if p.atlas.epoch != epoch && p.atlas.cleared_this_frame {
-                let pane = p.panes.get_mut(&self.pane).unwrap();
+                let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
                 pane.key = None;
                 return self.prepare(p, device, queue, bounds, viewport);
             }
-            let pane = p.panes.get_mut(&self.pane).unwrap();
+            let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
             pane.rects.write(device, queue, &rects, RECT);
             pane.glyphs.write(device, queue, &glyphs, GLYPH);
             pane.rect_count = self.frame.rects.len() as u32;
@@ -394,7 +394,7 @@ impl shader::Primitive for GridPrimitive {
         }
         let rects = geo.rects(&self.cursor.rects);
         let (glyph, count) = geo.glyphs(&mut p.atlas, queue, self.cursor.glyph.iter());
-        let pane = p.panes.get_mut(&self.pane).unwrap();
+        let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
         pane.cursor_rects.write(device, queue, &rects, RECT);
         pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
         pane.cursor_rect_count = self.cursor.rects.len() as u32;

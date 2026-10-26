@@ -2,6 +2,7 @@
 name = "protoagent-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "protoagent-ui"
