@@ -11,6 +11,11 @@ pub type Env = BTreeMap<String, String>;
 
 pub use protoagent_protocol::Status;
 
+/// The named session is not in the registry; answered with `ERR_NOT_FOUND`.
+#[derive(Debug, thiserror::Error)]
+#[error("session \"{0}\" not found")]
+pub struct SessionNotFound(pub String);
+
 /// Сессия демона. name = assignment id.
 pub struct Session {
     pub name: String,
@@ -213,6 +218,6 @@ impl Registry {
             .unwrap()
             .get(name)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("session \"{name}\" not found"))
+            .ok_or_else(|| SessionNotFound(name.to_string()).into())
     }
 }

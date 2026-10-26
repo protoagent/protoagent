@@ -173,13 +173,11 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
             after_off,
         } = &req
         {
-            let ok = manager.reg.get(name).is_ok();
-            let resp = Response {
-                id: 0,
-                ok,
-                error: (!ok).then(|| format!("session \"{name}\" not found")),
-                data: None,
+            let resp = match manager.reg.get(name) {
+                Ok(_) => Response { ok: true, ..Default::default() },
+                Err(e) => error_response(&e),
             };
+            let ok = resp.ok;
             if write_json(&mut w, &resp).is_err() {
                 return;
             }
@@ -223,89 +221,54 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             None => manager.ensure(&name, &profile, &workdir, session_id, env),
         }),
         Request::Stop { name } => wrap_ok(manager.stop(&name)),
-        Request::Input { name, data } => match manager.session_write(&name, &data) {
-            Ok(()) => Response {
-                id: 0,
-                ok: true,
-                error: None,
-                data: None,
-            },
-            Err(e) => Response {
-                id: 0,
-                ok: false,
-                error: Some(e.to_string()),
-                data: None,
-            },
-        },
-        Request::Resize { name, cols, rows } => match manager.session_resize(&name, cols, rows) {
-            Ok(()) => Response {
-                id: 0,
-                ok: true,
-                error: None,
-                data: None,
-            },
-            Err(e) => Response {
-                id: 0,
-                ok: false,
-                error: Some(e.to_string()),
-                data: None,
-            },
-        },
+        Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
+        Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => match manager.artifacts(&name) {
             Ok(v) => json_ok(v),
-            Err(e) => Response {
-                id: 0,
-                ok: false,
-                error: Some(e.to_string()),
-                data: None,
-            },
+            Err(e) => error_response(&e),
         },
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => wrap_ok(manager.restart(&name, profile)),
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
-        _ => Response {
-            id: 0,
-            ok: false,
-            error: Some("misplaced action on control connection".into()),
-            data: None,
-        },
+        _ => err(0, "misplaced action on control connection"),
     }
 }
 
 fn wrap(r: anyhow::Result<SessionInfo>) -> Response {
     match r {
         Ok(info) => json_ok(serde_json::to_value(info).unwrap_or_default()),
-        Err(e) => err(0, &e.to_string()),
+        Err(e) => error_response(&e),
     }
 }
 
 fn wrap_ok(r: anyhow::Result<()>) -> Response {
     match r {
-        Ok(()) => Response {
-            id: 0,
-            ok: true,
-            error: None,
-            data: None,
-        },
-        Err(e) => err(0, &e.to_string()),
+        Ok(()) => Response { ok: true, ..Default::default() },
+        Err(e) => error_response(&e),
     }
+}
+
+/// An error answer with its machine-readable code, if the error has one.
+fn error_response(e: &anyhow::Error) -> Response {
+    let code = e
+        .downcast_ref::<crate::registry::SessionNotFound>()
+        .map(|_| protoagent_protocol::ERR_NOT_FOUND.to_string());
+    Response { code, ..err(0, &e.to_string()) }
 }
 
 fn err(id: u64, msg: &str) -> Response {
     Response {
         id,
-        ok: false,
         error: Some(msg.into()),
-        data: None,
+        ..Default::default()
     }
 }
 
 fn json_ok(data: serde_json::Value) -> Response {
     Response {
-        id: 0,
         ok: true,
-        error: None,
         data: Some(data),
+        ..Default::default()
     }
 }
 

@@ -103,7 +103,7 @@ fn worker_loop(
         let mut stream = match conn.attach_at(&id, cursor) {
             Ok(s) => s,
             // сессию удалили (из CLI, другим окном) — панель закрывается сама
-            Err(e) if e.to_string().contains("not found") => {
+            Err(e) if protoagent_protocol::is_not_found(&e) => {
                 let _ = tx.send(Msg::ClosePane(Some(id.clone())));
                 return;
             }
