@@ -508,11 +508,11 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       старте, а UI проигрывает только хвост лога 512 КБ. Демон теперь отслеживает режимы
       (`crates/daemon/src/modes.rs`) и шлёт их перед полным хвостом; тест `attach_modes.rs`.
 
-### M5 — Полировка и упаковка (1–2 дня) ◐ частично (fmt/clippy/test зелёные; .desktop и релизная упаковка — осталось)
+### M5 — Полировка и упаковка (1–2 дня) ✅ выполнено (2026-10-26)
 - [x] Шрифт JetBrains Mono в бинаре (`crates/ui/assets/fonts`), тёмная тема.
 - [x] `.desktop`-файл и иконка (`packaging/`), `scripts/install.sh`, раздел «Установка» в README;
       окно с Wayland app_id `protoagent`; здоровье демона (RSS, зомби) в шапке окна.
-- [ ] Заморозка Go-версии: `go/` помечен reference-only.
+- [x] ~~Заморозка Go-версии~~ — Go удалён из дерева, сохранён в истории git (f8b7913).
 - [x] **Приёмка 4.5:** тесты-инварианты 2, 4, 5, 6 в `cargo test` (2026-10-26):
       `crates/daemon/tests/inv_slow_client.rs` — клиент перестал читать attach под флудом:
       продюсер не тормозит (48 МБ в debug, 128 МБ в release), память демона +4 МБ, клиент
@@ -524,7 +524,6 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       RSS после прогрева не растёт (219 → 220 МБ);
       `crates/daemon/tests/inv_runaway_cpu.rs` — busy loop на каждый CPU, echo-сосед отвечает
       за ~2–4 мс (проверяется отзывчивость, не cgroup `cpu.weight` — в CI его нет).
-- [ ] Здоровье в UI.
 
 ### M6 — Fleet: сервер и удалённые ноды (5–8 дней)
 - [ ] TLS-листенер демона (по умолчанию localhost), pairing-токен + mTLS,
