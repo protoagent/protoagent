@@ -58,8 +58,8 @@ Crystal (→ Nimbalyst), Vibe Kanban (компания закрыта), Terragon
 **Сделать:**
 - [ ] alacritty_terminal 0.25 → 0.26 (ломающий `ExitStatus`)
 - [ ] кодировщик kitty keyboard (`CSI … u` по флагам `TermMode`) — Shift+Enter, Alt-сочетания в TUI агентов
-- [ ] проверить, что synchronized output (DEC 2026) не сбрасывается между чанками
-- [ ] держать типы движка за одной границей модуля (`termw.rs`)
+- [x] synchronized output (DEC 2026) переживает границы чанков (`termworker.rs`, дедлайн без ESU)
+- правило: типы движка не выходят за `termw.rs` / `termw/gpu.rs`
 
 **Триггеры перехода на libghostty-vt:** стабильный релиз (ожидается с Ghostty 1.4),
 агенты выводят картинки, нужен kitty clipboard. Переход — пин на коммит, alacritty

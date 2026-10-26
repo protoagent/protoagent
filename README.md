@@ -7,16 +7,16 @@
 ```
 protoagent/
 ├── docs/
-│   ├── PLAN.md           ← видение, спецификация, архитектура, milestones (v1.3)
+│   ├── PLAN.md           ← видение, спецификация, архитектура, milestones (v1.4)
 │   ├── CORE.md           ← статус ядра: бюджеты, артефакты, cursor, тесты
-│   ├── REPORT.md         ← итоговый отчёт: верификация, аудит, решения
-│   ├── AUDIT.md          ← аудит технологий и узких мест
 │   ├── RESEARCH.md       ← конкуренты, движки, UI: что берём (2026-10)
-│   └── components/       ← детальные планы по каждому компоненту
+│   ├── ui/               ← SPEC.md (ТЗ экранов) и prototype.html (эталон вида)
+│   └── components/       ← устройство компонентов (факт) и планы
 │       ├── protocol.md  ├── daemon.md  ├── core.md
-│       ├── cli.md       ├── ui.md      ├── terminal.md  └── fleet.md
-│       └── github.md    ← план: статусы PR/issue через GraphQL, настройки
-│       └── terminal-render.md  ← план GPU-рендера терминала
+│       ├── cli.md       ├── ui.md      ├── terminal.md
+│       ├── terminal-render.md  ← GPU-рендер терминала (сделан)
+│       ├── fleet.md     ← план M6: удалённые ноды
+│       └── github.md    ← план: статусы PR/issue через GraphQL
 ├── scripts/ci.sh         ← CI: fmt/clippy/build/test
 └── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui)
 ```
@@ -29,11 +29,13 @@ protoagent/
 
 | Компонент | Состояние |
 |---|---|
-| Спецификация, план, аудит, отчёт | ✅ `docs/` (PLAN v1.3, REPORT, AUDIT, 7 компонентов) |
+| Спецификация и план | ✅ `docs/` (PLAN v1.4, компоненты) |
 | Ядро Rust (M1–M2) | ✅ демон+протокол+core+CLI, см. `docs/CORE.md` |
 | Дашборд iced (M3) | ✅ по прототипу `docs/ui/prototype.html`: рельс, Home/General, таблица сессий, инспектор, палитра Ctrl+P, модалки; открывается там, где был |
 | Встроенный терминал (M4) | ✅ alacritty_terminal + GPU-рендер (`shader`-виджет, атлас глифов): JetBrains Mono (вшит), 256/truecolor, bold/inverse, запасной шрифт для ⏺ ✻ ✔, рамки и блоки рисуются по ячейке, синхронизированный вывод (DEC 2026), реконнект по cursor, paste |
 | Восстановление сессий | ✅ resume-on-start в демоне, авто-обновление устаревшего демона, discovery id в демоне |
+| Полировка и упаковка (M5) | ✅ `.desktop`, иконка, `scripts/install.sh`, здоровье демона в шапке, тесты-инварианты 4.5.7 |
+| Fleet (M6) | план: `docs/components/fleet.md` |
 | Go-реализация | 🗄 удалена из дерева, сохранена в git-истории (f8b7913) |
 
 ## Установка

@@ -1,7 +1,9 @@
 # Компонент: `ui` — нативный дашборд (iced)
 
-Milestone: M3 (дашборд) / M4 (терминал-экран) / M6 (fleet-рельс)
-Зависимости: iced (wgpu), cosmic-text через iced, rfd (диалог папки), core
+Milestone: M3 (дашборд) / M4 (терминал) / M6 (fleet-рельс, план)
+Зависимости: iced 0.14 (wgpu, canvas, advanced, tokio), alacritty_terminal, swash
+(растр глифов терминала), arboard (буфер обмена), crossbeam-channel, tokio, core, protocol;
+диалог папки — `zenity`, ссылки — `xdg-open`
 
 ## Назначение
 
@@ -12,63 +14,75 @@ Milestone: M3 (дашборд) / M4 (терминал-экран) / M6 (fleet-р
 
 ```
 ┌───────────────────────────────────────────────────────────┐
-│ header: logo · поиск/палитра (Ctrl+P) · [+ Открыть проект]│
+│ header: logo · палитра (Ctrl+P) · [+ Terminal] · [Add project] · ↻ UI · ⚙ · ● daemon │
 ├──────────┬────────────────────────────────┬───────────────┤
 │ рельс    │ центр:                          │ инспектор:    │
-│ ноды     │  home: карточки недавних        │  артефакты    │
-│ проекты  │  проект: таблица assignments    │  ресурсы/RSS  │
-│ задания  │  терминал: embed-виджет (M4)    │  логи/статусы │
+│ ноды(M6) │  home: карточки проектов        │  artifacts    │
+│ проекты  │  проект: таблица сессий +       │  resources    │
+│ сессии   │    история разговоров агента    │  events       │
+│          │  терминалы: вкладки × сплиты    │               │
 └──────────┴────────────────────────────────┴───────────────┘
 ```
 
-- Состояния экранов: `Home | Project | Terminal`. Пустые состояния с подсказками
-  (переносим опыт web-shell).
-- Темы через токены (CSS-подобные константы): dark по умолчанию, dense/comfortable.
+- Экраны: `Screen { Home, Project(path), Terminal }`; вкладки и панели терминалов — в
+  `Workspace` (`workspace.rs`, `pane_grid`): одна сессия — не больше чем в одной панели;
+  закрыть панель = отсоединиться, агент живёт в демоне.
+- Рельс и инспектор сворачиваются (Ctrl+B / Ctrl+I), ширина тянется мышью; сессии в
+  рельсе переставляются перетаскиванием.
+- Вид окна (экран, вкладки, раскладка, ширины, порядок, плотность, масштаб) —
+  `~/.protoagent/ui.json`, восстанавливается при старте (каждой вкладке — ensure).
+- Темы через токены (`theme.rs`): тёмная палитра, плотности compact/comfortable,
+  масштаб UI (по умолчанию 1.15, в настройках).
 
-## Модель ( Elm-архитектура iced )
+## Модель (Elm-архитектура iced)
 
-```rust
-enum Screen { Home, Project(PathBuf), Terminal{node, assignment} }
-enum Msg {
-  Tick, StateLoaded(ProjectState), OpenProject(PathBuf), PickFolder,
-  CreateAssignment{ name, profile }, OpenTerminal(id), BackToProject,
-  TermEvent(TermMsg), PaletteMsg(PaletteMsg), …
-}
-```
+`main.rs`: `Screen`, `Msg`, `App`, `update`/`view`/`subscription`. `App::handle`
+раскидывает `Msg` по доменным обработчикам в `app/*.rs`: `daemon` (Tick, список сессий,
+старт/рестарт демона), `view` (панели, плотность, вкладки инспектора), `keys` (таблица
+хоткеев `HOTKEYS`, ввод в терминал), `nav` (Home/проект/папка), `sessions` (создание,
+adopt/fork разговора, stop/restart/pin/delete, бюджет), `term` (вывод/ввод/копирование),
+`panes` (вкладки, сплиты, фокус), `palette`, `modal`, `window` (буфер обмена, URL, рестарт
+UI, скриншоты).
 
-- Все IO — через `iced::stream::channel` воркеров (socket/poll), в UI-поток
-  только готовые `Msg`. Никаких блокирующих вызовов в update/view.
-- Poll статусов: 2с (как в Go); в экране терминала — приостановлен.
-- Лок-политика: один `Arc<RwLock<AppState>>` не используется — состояние
-  иммутабельно двигается через Msg (предсказуемые перерисовки).
+- IO — через `Task::perform` и потоки воркеров; в UI-поток только готовые `Msg`.
+  Никаких блокирующих вызовов в update/view.
+- Список сессий демон пушит (`watch`-поток, реконнект через 1.5с); файлы (assignments,
+  артефакты, ресурсы) опрашиваются по Tick раз в 2с.
+- Каждый открытый терминал — свой воркер-поток (`termworker.rs`): attach, разбор вывода
+  вне UI-потока, ввод/resize в PTY, реконнект по cursor (см. terminal.md).
+- Демон на старой сборке: `core::daemon::connect_fresh`; рестарт — кнопкой в шапке.
 
 ## Командная палитра
 
-- Единый реестр действий (`Action` trait: id, label, hotkey, handler).
-- Fuzzy-поиск: `nucleo`/`fuzzy-matcher`.
-- Действия: навигация, lifecycle заданий, создание, открытие терминала/окна,
-  стоп, удаление (с confirm-модалкой), sync, копирование session id.
+- Список `Item {section, label, msg}` собирается из состояния (`app/palette.rs`).
+- Поиск — подстрока в названии или секции (fuzzy — не сделан).
+- Секции: Attention (failed/oom — первыми, restart), Screens, Actions (new terminal,
+  add project, sync, copy id, pin, restart daemon), Sessions, Earlier (разговоры агента
+  в папке без задания → adopt), View.
 
 ## Диалог папки
 
-rfd (xdg-portal через ashpd/zbus — pure Rust) + fallback zenity.
-Асинхронно, не блокируя UI.
+`zenity --file-selection --directory` в `spawn_blocking` — не блокирует UI. Нет zenity —
+ошибка в событиях.
 
 ## Стиль/шрифт
 
-- Бандл JetBrains Mono Nerd (include_bytes) + system UI-font fallback.
-- Токены: цвет-палитра из Go-версии (тёмная #16161e-семейство), spacing-шкала.
-- Пустые состояния и статусы-доты — как в web-shell (переносим 1:1).
+- Бандл JetBrains Mono Regular/Bold/Italic (include_bytes), он же шрифт по умолчанию.
+- Токены цвета/spacing — `theme.rs`.
+- Пустые состояния и статусы-доты — как в прототипе.
 
 ## Производительность
 
-- diff-перерисовки: списки через `iced::widget::lazy`/`vertical_space` с
-  идентификаторами; таблица ≤ 100 строк без виртуализации, дальше — окна.
-- Обновление статусов — батчем раз в 2с (не по событию).
-- Budget кадра: терминал (M4) сам ограничивает свой вклад (см. terminal.md).
+- Терминал рисуется своим GPU-виджетом (см. terminal-render.md); скрытая панель не
+  будит UI.
+- Обновление файлового состояния — батчем раз в 2с; статусы — по пушу демона.
+- Профайлер: `PROTOAGENT_UI_PROF=1`; трассировка ввода: `PROTOAGENT_UI_DEBUG=1`;
+  снимок окна: `PROTOAGENT_UI_SHOT`.
 
 ## Тесты
 
-- Unit: редьюсер update() на всех Msg (без рендера).
-- Snapshot: view() → строковое представление ключевых экранов.
+- Unit (`main.rs`): палитра, тогглы и вкладки, навигация Home/Project/Terminal, модалки,
+  Apply бюджета в проектный слой; таблица хоткеев (`app/keys.rs`); раскладка вкладок
+  (`workspace.rs`); ui.json (`data.rs`).
+- Терминал: ввод, sync output, выделение, мышь, атлас, boxdraw (`termw*`).
 - Ручная приёмка M3: полный цикл без консоли (см. PLAN).
