@@ -15,6 +15,7 @@ protoagent/
 │   └── components/       ← детальные планы по каждому компоненту
 │       ├── protocol.md  ├── daemon.md  ├── core.md
 │       ├── cli.md       ├── ui.md      ├── terminal.md  └── fleet.md
+│       └── github.md    ← план: статусы PR/issue через GraphQL, настройки
 │       └── terminal-render.md  ← план GPU-рендера терминала
 ├── scripts/ci.sh         ← CI: fmt/clippy/build/test
 └── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui, spike)
