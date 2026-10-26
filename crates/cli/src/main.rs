@@ -86,10 +86,9 @@ fn main() {
 }
 
 fn new_short() -> String {
-    protoagent_core::store::new_id()
-        .get(..4)
-        .unwrap()
-        .to_string()
+    let mut id = protoagent_core::store::new_id();
+    id.truncate(4);
+    id
 }
 
 fn cwd() -> String {
