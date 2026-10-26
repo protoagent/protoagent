@@ -1038,6 +1038,12 @@ pub mod prof {
         max_gap_us: u64,
         key: Option<Instant>,
         key_lat_us: Vec<u64>,
+        /// кадр до текущего и последний кадр с новым содержимым
+        prev_draw: Option<Instant>,
+        last_changed: Option<Instant>,
+        /// интервалы между соседними кадрами, оба с новым содержимым: при сплошном
+        /// потоке это полное время кадра — view, раскладка, prepare/render iced, а не только draw
+        busy_us: Vec<u64>,
     }
     static WIN: Mutex<Option<Win>> = Mutex::new(None);
 
@@ -1094,6 +1100,10 @@ pub mod prof {
             if let Some(k) = w.key.take() {
                 w.key_lat_us.push(now.duration_since(k).as_micros() as u64);
             }
+            if let Some(p) = w.prev_draw.filter(|p| Some(*p) == w.last_changed) {
+                w.busy_us.push(now.duration_since(p).as_micros() as u64);
+            }
+            w.last_changed = Some(now);
         }
     }
 
@@ -1109,10 +1119,14 @@ pub mod prof {
             max_gap_us: 0,
             key: None,
             key_lat_us: Vec::new(),
+            prev_draw: None,
+            last_changed: None,
+            busy_us: Vec::new(),
         });
         if let Some(l) = w.last_frame {
             w.max_gap_us = w.max_gap_us.max(now.duration_since(l).as_micros() as u64);
         }
+        w.prev_draw = w.last_frame;
         w.last_frame = Some(now);
         w.frames += 1;
         let el = now.duration_since(w.start);
@@ -1135,8 +1149,23 @@ pub mod prof {
                 max as f64 / 1e3
             )
         };
+        let busy = if w.busy_us.is_empty() {
+            String::new()
+        } else {
+            let mut b = std::mem::take(&mut w.busy_us);
+            b.sort_unstable();
+            let n = b.len();
+            let avg = b.iter().sum::<u64>() / n as u64;
+            let p95 = b[(n * 95 / 100).min(n - 1)];
+            format!(
+                " | frame n={n} avg={:.1}ms p95={:.1}ms max={:.1}ms",
+                avg as f64 / 1e3,
+                p95 as f64 / 1e3,
+                b[n - 1] as f64 / 1e3
+            )
+        };
         eprintln!(
-            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{keys}",
+            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{busy}{keys}",
             w.frames,
             w.max_gap_us as f64 / 1e3,
             feed,
@@ -1152,6 +1181,9 @@ pub mod prof {
             max_gap_us: 0,
             key: w.key,
             key_lat_us: Vec::new(),
+            prev_draw: w.prev_draw,
+            last_changed: w.last_changed,
+            busy_us: Vec::new(),
         };
     }
 }
