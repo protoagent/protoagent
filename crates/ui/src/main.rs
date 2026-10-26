@@ -2018,21 +2018,14 @@ fn modal_focus() -> Task<Msg> {
 /// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
 /// когда никто не работает (рестарт прервал бы агентов на полуслове).
 fn bring_up_daemon() -> Result<String, String> {
-    let mut conn = client::connect_or_spawn().map_err(|e| format!("{e:#}"))?;
-    if client::daemon_stale() {
-        let busy = conn
-            .list()
-            .map(|l| l.iter().any(|i| i.status == "running"))
-            .unwrap_or(true);
-        if !busy {
-            client::restart_daemon().map_err(|e| format!("{e:#}"))?;
-            return Ok("daemon updated to the new build".into());
+    use protoagent_core::daemon::{connect_fresh, DaemonBuild};
+    match connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
+        DaemonBuild::Current => Ok("daemon ready".into()),
+        DaemonBuild::Updated => Ok("daemon updated to the new build".into()),
+        DaemonBuild::Stale => {
+            Ok("daemon runs an old build — restart it from the header (sessions resume)".into())
         }
-        return Ok(
-            "daemon runs an old build — restart it from the header (sessions resume)".into(),
-        );
     }
-    Ok("daemon ready".into())
 }
 
 fn new_adhoc_session(
@@ -2144,19 +2137,7 @@ fn adopt_session(
 
 /// ensure сессии; id, назначенный демоном, записывается в задание.
 fn ensure_and_record(store: &Store, key: &str) -> anyhow::Result<()> {
-    let mut a = store.get(key)?;
-    let info = client::connect_or_spawn()?.ensure(
-        &a.id,
-        &a.agent,
-        &a.workdir,
-        Some(a.agent_session_id.clone()),
-    )?;
-    if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
-        a.agent_session_id = info.agent_session_id;
-    }
-    a.last_opened_at = protoagent_protocol::now_rfc3339();
-    a.status = "running".into();
-    store.save(&a)?;
+    protoagent_core::daemon::open_assignment(&mut client::connect_or_spawn()?, store, key)?;
     Ok(())
 }
 

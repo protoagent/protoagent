@@ -488,7 +488,7 @@ impl LaunchOpts {
     pub fn args(&self) -> Vec<String> {
         let mut a = Vec::new();
         if self.bypass {
-            a.push("--dangerously-skip-permissions".into());
+            a.push(protoagent_core::daemon::SKIP_PERMISSIONS.into());
         }
         for (flag, v) in [("--model", &self.model), ("--effort", &self.effort)] {
             if !v.is_empty() {

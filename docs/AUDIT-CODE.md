@@ -57,7 +57,7 @@
   - **Исправление:** `sync_all()` перед `rename`; при ошибке разбора переименовывать в `*.bad`.
   - **Если не исправить:** после сбоя питания пропадают список сессий и индекс заданий.
 
-- [ ] **5. Логика заданий продублирована в CLI и UI**
+- [x] **5. Логика заданий продублирована в CLI и UI**
   (`crates/cli/src/main.rs` `Cmd::Open` vs `crates/ui/src/main.rs` `ensure_and_record`;
   `cli: connect_with_daemon_autostart` vs `ui: bring_up_daemon`; аргументы claude по умолчанию
   в `cli/src/main.rs` «как в UI по умолчанию»)
