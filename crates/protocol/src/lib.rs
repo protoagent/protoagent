@@ -173,8 +173,7 @@ pub enum Request {
     },
     Attach {
         name: String,
-        #[serde(default)]
-        after_gen: u64,
+        /// cursor of the previous connection (log offset); 0 = from the tail
         #[serde(default)]
         after_off: u64,
     },

@@ -51,7 +51,7 @@ fn lagging_attach_client_gets_eof() {
     };
     write_json(&mut s, &hello).unwrap();
     let _: HelloAck = read_json(&mut s).unwrap();
-    let req = serde_json::json!({"action": "attach", "name": "flood", "after_gen": 0, "after_off": 0, "id": 1});
+    let req = serde_json::json!({"action": "attach", "name": "flood", "after_off": 0, "id": 1});
     write_frame(&mut s, req.to_string().as_bytes(), false).unwrap();
 
     // не читаем: сокет забивается, очередь подписчика (1024) переполняется, хаб отцепляет
