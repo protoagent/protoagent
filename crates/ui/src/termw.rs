@@ -42,11 +42,22 @@ const SELECTION: Color = Color {
 #[derive(Default)]
 pub struct NoListener;
 impl EventListener for NoListener {}
-impl alacritty_terminal::vte::ansi::Timeout for NoListener {
-    fn set_timeout(&mut self, _duration: Duration) {}
-    fn clear_timeout(&mut self) {}
+
+/// Synchronized output (DEC mode 2026): while a deadline is set the parser buffers the
+/// update and applies it whole at ESU. A stub that always said "no timeout" made the parser
+/// ignore BSU, so every half-drawn TUI frame (Claude Code clears, then repaints) got shown.
+#[derive(Default)]
+pub struct SyncTimer(Option<Instant>);
+
+impl alacritty_terminal::vte::ansi::Timeout for SyncTimer {
+    fn set_timeout(&mut self, duration: Duration) {
+        self.0 = Some(Instant::now() + duration);
+    }
+    fn clear_timeout(&mut self) {
+        self.0 = None;
+    }
     fn pending_timeout(&self) -> bool {
-        false
+        self.0.is_some()
     }
 }
 
@@ -78,7 +89,7 @@ pub struct Link {
 /// Общее состояние терминала (UI-поток и view через Arc<Mutex>).
 pub struct TermShared {
     pub term: Term<NoListener>,
-    parser: Processor<NoListener>,
+    parser: Processor<SyncTimer>,
     pub dim: Dim,
     /// размер, который view насчитал по границам виджета; воркер отправляет его в PTY
     pub pending_pty: Option<(u16, u16)>,
@@ -130,6 +141,21 @@ impl TermShared {
             self.resize(cols, rows);
             self.pending_pty = Some((cols as u16, rows as u16));
         }
+    }
+
+    /// When a synchronized update must be shown even without its ESU (150 ms after BSU).
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.parser.sync_timeout().0
+    }
+
+    /// Applies a synchronized update whose ESU never came; true if the screen changed.
+    pub fn expire_sync(&mut self) -> bool {
+        if self.sync_deadline().is_some_and(|t| t <= Instant::now()) {
+            self.parser.stop_sync(&mut self.term);
+            self.gen = self.gen.wrapping_add(1);
+            return true;
+        }
+        false
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -946,6 +972,23 @@ mod tests {
         assert_eq!(l.url, "https://example.com/a/very/long");
         assert_eq!(l.segments.len(), 2);
         assert_eq!(t.link_at(0, 5).map(|l| l.url), Some(l.url));
+    }
+
+    #[test]
+    fn synchronized_update_is_applied_whole() {
+        let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+        let mut s = TermShared::new(10, 3);
+        s.feed(b"\x1b[?2026hX");
+        assert_eq!(cell(&s), ' ', "half-drawn frame must not show");
+        assert!(s.sync_deadline().is_some());
+        s.feed(b"\x1b[?2026l");
+        assert_eq!(cell(&s), 'X');
+        // no ESU: shown once the deadline passes
+        s.feed(b"\x1b[?2026h\rY");
+        assert_eq!(cell(&s), 'X');
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(s.expire_sync());
+        assert_eq!(cell(&s), 'Y');
     }
 
     #[test]
