@@ -62,7 +62,7 @@ fn kill9_leaves_no_zombies_and_resume_works() {
 
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(leader), nix::sys::signal::SIGKILL).unwrap();
 
-    wait_for("status failed", Duration::from_secs(5), || session.snapshot().status == "failed");
+    wait_for("status failed", Duration::from_secs(5), || session.snapshot().status == protoagent_protocol::Status::Failed);
     wait_for("process group gone", Duration::from_secs(5), || group().is_empty());
     let me = std::process::id() as i32;
     wait_for("no zombie children", Duration::from_secs(5), || {
@@ -72,7 +72,7 @@ fn kill9_leaves_no_zombies_and_resume_works() {
     // restart registers a new session object
     manager.restart("tree", None).expect("resume");
     wait_for("running again", Duration::from_secs(5), || {
-        manager.reg.get("tree").is_ok_and(|s| s.snapshot().status == "running")
+        manager.reg.get("tree").is_ok_and(|s| s.snapshot().status == protoagent_protocol::Status::Running)
     });
     let _ = manager.stop("tree");
 }

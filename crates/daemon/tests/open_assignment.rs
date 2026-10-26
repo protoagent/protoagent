@@ -53,7 +53,7 @@ fn open_assignment_starts_the_session_and_records_it() {
     assert!(!saved.last_opened_at.is_empty());
     assert!(!saved.agent_session_id.is_empty(), "the preassigned id is recorded");
     assert_eq!(saved.agent_session_id, opened.agent_session_id);
-    assert_eq!(manager.reg.get("c0ffee01").unwrap().snapshot().status, "running");
+    assert_eq!(manager.reg.get("c0ffee01").unwrap().snapshot().status, protoagent_protocol::Status::Running);
 
     // opening again reuses the running session and keeps the id
     protoagent_core::daemon::open_assignment(&mut conn, &store, "job").unwrap();

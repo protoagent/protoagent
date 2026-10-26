@@ -172,9 +172,9 @@ impl Manager {
         let mut was_running = Vec::new();
         let mut reg = self.reg.sessions.lock().unwrap();
         for mut info in infos {
-            if info.status == "running" {
+            if info.status == Status::Running {
                 was_running.push(info.assignment_id.clone().unwrap_or(info.name.clone()));
-                info.status = "stopped".into();
+                info.status = Status::Stopped;
                 info.exit_code = -1;
                 info.pid = 0;
             }
@@ -418,7 +418,7 @@ impl Manager {
                 name: name.to_string(),
                 cmd: cmdline.clone(),
                 workdir: workdir.to_string(),
-                status: "running".into(),
+                status: Status::Running,
                 exit_code: 0,
                 pid: child.pid,
                 started_at: protoagent_protocol::now_rfc3339(),

@@ -4,6 +4,7 @@
 use crate::store::{Assignment, Store};
 use anyhow::Result;
 use protoagent_protocol::client::{self, Connection};
+use protoagent_protocol::Status;
 
 /// Claude without permission prompts — the default for new claude assignments in both clients.
 pub const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
@@ -27,7 +28,7 @@ pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
     }
     let busy = conn
         .list()
-        .map(|l| l.iter().any(|i| i.status == "running"))
+        .map(|l| l.iter().any(|i| i.status == Status::Running))
         .unwrap_or(true);
     if busy {
         return Ok((conn, DaemonBuild::Stale));

@@ -58,7 +58,7 @@ impl Assignment {
     /// знает → она не запущена, даже если в файле осталось "running".
     pub fn effective_status(&self, daemon: &[protoagent_protocol::SessionInfo]) -> String {
         match daemon.iter().find(|i| i.name == self.id) {
-            Some(i) => i.status.clone(),
+            Some(i) => i.status.as_str().into(),
             None if self.status == "running" => "stopped".into(),
             None => self.status.clone(),
         }

@@ -91,7 +91,7 @@ pub fn run() -> anyhow::Result<()> {
                 manager.shutdown.store(true, Ordering::SeqCst);
                 std::thread::scope(|scope| {
                     for info in manager.list() {
-                        if info.status == "running" {
+                        if info.status == Status::Running {
                             let m = &manager;
                             scope.spawn(move || m.stop(&info.name));
                         }

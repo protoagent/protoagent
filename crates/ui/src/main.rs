@@ -242,7 +242,7 @@ fn worker_loop(
                     }
                     let running = Connection::connect()
                         .and_then(|mut c| c.list())
-                        .map(|l| l.iter().any(|i| i.name == id && i.status == "running"))
+                        .map(|l| l.iter().any(|i| i.name == id && i.status == protoagent_protocol::Status::Running))
                         .unwrap_or(false);
                     if running {
                         break;
@@ -993,7 +993,7 @@ impl App {
                         if let Ok(mut c) = Connection::connect() {
                             if c.list()?
                                 .iter()
-                                .any(|i| i.name == i2 && i.status == "running")
+                                .any(|i| i.name == i2 && i.status == protoagent_protocol::Status::Running)
                             {
                                 c.call_stop(&i2)?;
                             }

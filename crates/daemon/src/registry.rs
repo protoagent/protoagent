@@ -9,33 +9,7 @@ use std::sync::{Arc, Mutex};
 
 pub type Env = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Running,
-    Stopped,
-    Failed,
-    Restarting,
-}
-
-impl Status {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Status::Running => "running",
-            Status::Stopped => "stopped",
-            Status::Failed => "failed",
-            Status::Restarting => "restarting",
-        }
-    }
-
-    pub fn parse(s: &str) -> Status {
-        match s {
-            "running" => Status::Running,
-            "failed" => Status::Failed,
-            "restarting" => Status::Restarting,
-            _ => Status::Stopped,
-        }
-    }
-}
+pub use protoagent_protocol::Status;
 
 /// Сессия демона. name = assignment id.
 pub struct Session {
@@ -67,13 +41,13 @@ pub struct Session {
 
 impl Session {
     pub fn status(&self) -> Status {
-        Status::parse(&self.info.lock().unwrap().status)
+        self.info.lock().unwrap().status
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {
         {
             let mut info = self.info.lock().unwrap();
-            info.status = s.as_str().to_string();
+            info.status = s;
             info.exit_code = exit_code;
             if s == Status::Running {
                 info.started_at = protoagent_protocol::now_rfc3339();
@@ -97,7 +71,7 @@ impl Session {
     /// Снимок + живые метрики (у остановленной сессии rss/pids = 0).
     pub fn snapshot(&self) -> SessionInfo {
         let mut info = self.info.lock().unwrap().clone();
-        let running = info.status == "running";
+        let running = info.status == Status::Running;
         info.rss_kb = if running {
             self.rss_kb.load(Ordering::Relaxed)
         } else {

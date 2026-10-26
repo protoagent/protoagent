@@ -26,13 +26,37 @@ pub struct HelloAck {
     pub server: String,
 }
 
+/// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
+/// newer daemon that this build does not know reads as `Stopped` instead of failing the list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Running,
+    Failed,
+    Restarting,
+    #[default]
+    #[serde(other)]
+    Stopped,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Stopped => "stopped",
+            Status::Failed => "failed",
+            Status::Restarting => "restarting",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
     pub name: String,
     pub cmd: String,
     pub workdir: String,
-    pub status: String,
+    pub status: Status,
     #[serde(default)]
     pub exit_code: i32,
     #[serde(default)]
