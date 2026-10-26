@@ -171,6 +171,33 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Assignments: the daemon is their only writer, clients only read the files.
+    /// Each returns the assignment as written.
+    AssignmentNew {
+        workdir: String,
+        spec: NewAssignment,
+        /// start the session right away (and record what the daemon reports)
+        #[serde(default)]
+        start: bool,
+        /// start it as a fork of this agent conversation (profile `fork` template)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_from: Option<String>,
+    },
+    /// Starts (or reuses) the session; records the agent session id, opened time, running.
+    AssignmentOpen {
+        workdir: String,
+        key: String,
+    },
+    AssignmentUpdate {
+        workdir: String,
+        key: String,
+        patch: AssignmentPatch,
+    },
+    /// The daemon session, its logs and the assignment with all its data.
+    AssignmentDelete {
+        workdir: String,
+        key: String,
+    },
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
     /// right away and again whenever it changes — clients stop polling `List`.
     Watch,
@@ -194,6 +221,35 @@ pub struct Response {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+/// What a client decides about a new assignment; id, times and status are the daemon's.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewAssignment {
+    pub name: String,
+    /// name taken: add " (2)", " (3)"… instead of failing
+    #[serde(default)]
+    pub unique_name: bool,
+    pub agent: String,
+    #[serde(default)]
+    pub agent_session_id: String,
+    #[serde(default)]
+    pub adhoc: bool,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+/// Fields of an assignment a client may change; `None` keeps the current value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AssignmentPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adhoc: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
 }
 
 /// A frame on a `Watch` connection.

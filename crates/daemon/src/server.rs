@@ -240,6 +240,23 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => wrap_ok(manager.restart(&name, profile)),
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
+        Request::AssignmentNew {
+            workdir,
+            spec,
+            start,
+            fork_from,
+        } => wrap_assignment(manager.assignment_new(&workdir, spec, start, fork_from)),
+        Request::AssignmentOpen { workdir, key } => {
+            wrap_assignment(manager.assignment_open(&workdir, &key))
+        }
+        Request::AssignmentUpdate {
+            workdir,
+            key,
+            patch,
+        } => wrap_assignment(manager.assignment_update(&workdir, &key, patch)),
+        Request::AssignmentDelete { workdir, key } => {
+            wrap_assignment(manager.assignment_delete(&workdir, &key))
+        }
         _ => err(0, "misplaced action on control connection"),
     }
 }
@@ -247,6 +264,13 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
 fn wrap(r: anyhow::Result<SessionInfo>) -> Response {
     match r {
         Ok(info) => json_ok(serde_json::to_value(info).unwrap_or_default()),
+        Err(e) => error_response(&e),
+    }
+}
+
+fn wrap_assignment(r: anyhow::Result<protoagent_core::store::Assignment>) -> Response {
+    match r {
+        Ok(a) => json_ok(serde_json::to_value(a).unwrap_or_default()),
         Err(e) => error_response(&e),
     }
 }

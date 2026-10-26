@@ -17,6 +17,8 @@ pub struct Manager {
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// check-then-spawn в create/ensure атомарен: два open (UI+CLI) ≠ два агента.
     spawn_lock: Mutex<()>,
+    /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery)
+    pub(crate) assign_lock: Arc<Mutex<()>>,
 }
 
 impl Manager {
@@ -28,6 +30,7 @@ impl Manager {
             reg,
             daemon_pid,
             spawn_lock: Mutex::new(()),
+            assign_lock: Arc::default(),
         }
     }
 
@@ -155,7 +158,11 @@ impl Manager {
             .ok();
     }
 
-    fn resolve_profile(&self, workdir: &str, profile_name: &str) -> anyhow::Result<Profile> {
+    pub(crate) fn resolve_profile(
+        &self,
+        workdir: &str,
+        profile_name: &str,
+    ) -> anyhow::Result<Profile> {
         let pd = PathBuf::from(workdir);
         let (profiles, warnings) = load_all(Some(&pd));
         for w in warnings {
@@ -526,6 +533,7 @@ impl Manager {
     ) {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
+        let mgr_assign_lock = Arc::clone(&self.assign_lock);
         std::thread::Builder::new()
             .name(format!("discover-{}", session.name))
             .spawn(move || {
@@ -561,6 +569,7 @@ impl Manager {
                 }
                 reg.persist();
                 if let Some(store) = store {
+                    let _guard = mgr_assign_lock.lock().unwrap();
                     if let Ok(mut a) = store.get(&session.name) {
                         if a.agent_session_id.is_empty() {
                             a.agent_session_id = sid;

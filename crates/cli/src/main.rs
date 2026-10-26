@@ -1,7 +1,6 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use protoagent_core::profiles;
-use protoagent_core::store::{project_exists, project_init, Assignment, Store};
+use protoagent_core::store::{project_exists, project_init, Store};
 use protoagent_protocol::client::{sock_path, Connection};
 
 #[derive(Parser)]
@@ -137,44 +136,27 @@ fn run(cli: Cli) -> Result<()> {
             if !project_exists(&workdir) {
                 bail!("no .protoagent in {workdir} — run `protoagent init` first");
             }
-            let store = Store::open(&workdir)?;
+            // the daemon has its own cwd: send an absolute path
+            let workdir = std::fs::canonicalize(&workdir)?
+                .to_string_lossy()
+                .to_string();
             let short = new_short();
             let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
-            if store.name_taken(&name) {
-                bail!("assignment \"{name}\" already exists");
-            }
-            let profiles = profiles::load_all(Some(&std::path::PathBuf::from(&workdir))).0;
-            profiles::resolve(&profiles, &agent)?; // неизвестный агент — ошибка до записи
-
-            let mut a = Assignment {
-                id: protoagent_core::store::new_id(),
-                name: name.clone(),
+            let spec = protoagent_protocol::NewAssignment {
+                name,
                 agent: agent.clone(),
-                agent_session_id: String::new(),
-                workdir: store.workdir.to_string_lossy().to_string(),
-                status: "created".into(),
-                adhoc: false,
-                created_at: protoagent_protocol::now_rfc3339(),
-                updated_at: String::new(),
-                last_opened_at: String::new(),
                 // как в UI по умолчанию: claude без запросов разрешений
                 args: if agent.starts_with("claude") {
                     vec![protoagent_core::daemon::SKIP_PERMISSIONS.into()]
                 } else {
                     Vec::new()
                 },
-                prompt: String::new(),
+                ..Default::default()
             };
-            store.save(&a)?;
-
             let mut conn = connect_with_daemon_autostart()?;
-            // профиль с {session_id} в launch (claude) — id назначает демон
-            let info = conn.ensure(&a.id, &agent, &store.workdir.to_string_lossy(), None)?;
-            a.agent_session_id = info.agent_session_id;
-
             // без назначенного id его найдёт демон (discovery в фоне)
-            a.status = "running".into();
-            store.save(&a)?;
+            let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
+            let name = a.name;
             println!("launched {agent} session \"{name}\" ({})", a.id);
 
             if !no_attach {
@@ -183,9 +165,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Open { name, no_attach } => {
-            let store = store_here()?;
             let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::open_assignment(&mut conn, &store, &name)?;
+            let a = protoagent_core::daemon::open_assignment(&mut conn, &cwd(), &name)?;
             if !no_attach {
                 run_attach(&a.id)?;
             }
@@ -247,19 +228,18 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Rm { name } => {
-            let store = store_here()?;
-            let a = store.get(&name)?;
             let mut conn = connect_with_daemon_autostart()?;
-            let _ = conn.delete(&a.id);
-            store.delete(&a.id)?;
+            let a = protoagent_core::daemon::delete_assignment(&mut conn, &cwd(), &name)?;
             println!("deleted {}", a.name);
             Ok(())
         }
         Cmd::SetId { name, session_id } => {
-            let store = store_here()?;
-            let mut a = store.get(&name)?;
-            a.agent_session_id = session_id;
-            store.save(&a)?;
+            let patch = protoagent_protocol::AssignmentPatch {
+                agent_session_id: Some(session_id),
+                ..Default::default()
+            };
+            let mut conn = connect_with_daemon_autostart()?;
+            let a = protoagent_core::daemon::update_assignment(&mut conn, &cwd(), &name, patch)?;
             println!("linked {} -> {}", a.name, a.agent_session_id);
             Ok(())
         }
