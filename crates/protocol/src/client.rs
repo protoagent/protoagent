@@ -1,4 +1,17 @@
 //! Блокирующий клиент протокола (CLI и UI).
+//!
+//! Blocking client for the daemon socket. Connect with [`connect_or_spawn`] (or
+//! [`Connection::connect`]), then use the typed methods or [`Connection::call`].
+//!
+//! ```no_run
+//! use protoagent_protocol::client;
+//!
+//! let mut conn = client::connect_or_spawn()?;
+//! for s in conn.list()? {
+//!     println!("{} {}", s.name, s.status.as_str());
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 use super::{
     read_frame, read_json, write_frame, write_json, Hello, HelloAck, Request, Response,
@@ -10,6 +23,7 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+/// The daemon socket: `$PROTOAGENT_HOME/daemon.sock`, else `~/.protoagent/daemon.sock`.
 pub fn sock_path() -> PathBuf {
     if let Ok(v) = std::env::var("PROTOAGENT_HOME") {
         if !v.is_empty() {
@@ -108,16 +122,21 @@ pub fn restart_daemon() -> Result<Connection> {
     connect_or_spawn()
 }
 
+/// A control connection to the daemon after the [`Hello`] handshake. Requests are sent one
+/// at a time; [`watch`](Self::watch) and [`attach`](Self::attach) turn it into a stream.
 pub struct Connection {
     stream: UnixStream,
     next: u64,
 }
 
 impl Connection {
+    /// Something accepts connections on [`sock_path`].
     pub fn available() -> bool {
         UnixStream::connect(sock_path()).is_ok()
     }
 
+    /// Connects to a running daemon and does the handshake; fails on a [`PROTO_VERSION`]
+    /// mismatch. Does not start the daemon (see [`connect_or_spawn`]).
     pub fn connect() -> Result<Self> {
         let stream = UnixStream::connect(sock_path()).context("daemon connect")?;
         let mut conn = Connection { stream, next: 0 };
@@ -160,11 +179,23 @@ impl Connection {
         }
     }
 
+    /// Sends `req` with a fresh `id` and waits for its [`Response`]; frames with other ids
+    /// are skipped. `ok: false` becomes a [`DaemonError`](crate::DaemonError).
+    ///
+    /// ```no_run
+    /// use protoagent_protocol::{client::Connection, Request};
+    ///
+    /// let mut conn = Connection::connect()?;
+    /// let health = conn.call(&Request::Health)?.data;
+    /// # let _ = health;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     pub fn call(&mut self, req: &Request) -> Result<Response> {
         let id = self.send(req)?;
         self.recv(id)
     }
 
+    /// All sessions with their live metrics.
     pub fn list(&mut self) -> Result<Vec<SessionInfo>> {
         let resp = self.call(&Request::List)?;
         Ok(resp
@@ -173,6 +204,7 @@ impl Connection {
             .unwrap_or_default())
     }
 
+    /// Creates and starts a session from `profile`.
     pub fn create(&mut self, name: &str, profile: &str, workdir: &str) -> Result<SessionInfo> {
         let resp = self.call(&Request::Create {
             name: name.into(),
@@ -186,6 +218,8 @@ impl Connection {
             .unwrap_or_default())
     }
 
+    /// Returns the session `name`, creating it if missing; `session_id` resumes that agent
+    /// conversation.
     pub fn ensure(
         &mut self,
         name: &str,
@@ -229,11 +263,13 @@ impl Connection {
             .unwrap_or_default())
     }
 
+    /// Deletes the session and its logs.
     pub fn delete(&mut self, name: &str) -> Result<()> {
         self.call(&Request::Delete { name: name.into() })?;
         Ok(())
     }
 
+    /// Writes `data` to the session's PTY without attaching.
     pub fn input(&mut self, name: &str, data: &[u8]) -> Result<()> {
         self.call(&Request::Input {
             name: name.into(),
@@ -242,6 +278,7 @@ impl Connection {
         Ok(())
     }
 
+    /// Resizes the session's PTY.
     pub fn resize(&mut self, name: &str, cols: u16, rows: u16) -> Result<()> {
         self.call(&Request::Resize {
             name: name.into(),
@@ -251,16 +288,19 @@ impl Connection {
         Ok(())
     }
 
+    /// Stops the session (it stays in the list).
     pub fn call_stop(&mut self, name: &str) -> Result<()> {
         self.call(&Request::Stop { name: name.into() })?;
         Ok(())
     }
 
+    /// The session's artifacts as raw JSON (`[]` if none).
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;
         Ok(resp.data.unwrap_or(serde_json::json!([])))
     }
 
+    /// Sends signal `sig` to the session's process.
     pub fn signal(&mut self, name: &str, sig: i32) -> Result<()> {
         self.call(&Request::Signal {
             name: name.into(),
@@ -269,9 +309,19 @@ impl Connection {
         Ok(())
     }
 
-    /// Attach: ack + хвост истории в очередь; затем reader-поток на сокет.
     /// Subscribes to the session list: the connection becomes a stream of full lists, the
     /// first one right away. Blocks in `next_update` until something changes.
+    ///
+    /// ```no_run
+    /// use protoagent_protocol::client::Connection;
+    ///
+    /// let mut updates = Connection::connect()?.watch()?;
+    /// loop {
+    ///     let sessions = updates.next_update()?;
+    ///     println!("{} sessions", sessions.len());
+    /// }
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     pub fn watch(mut self) -> Result<WatchStream> {
         self.call(&Request::Watch)?;
         Ok(WatchStream {
@@ -279,11 +329,29 @@ impl Connection {
         })
     }
 
+    /// Attaches to the session's output from the tail; see [`attach_at`](Self::attach_at).
+    ///
+    /// ```no_run
+    /// use protoagent_protocol::client::Connection;
+    ///
+    /// let mut conn = Connection::connect()?;
+    /// let mut att = conn.attach("build")?;
+    /// att.send_input(b"ls\r")?;
+    /// let mut out = std::io::stdout();
+    /// loop {
+    ///     att.pump(&mut out)?; // output to stdout, events returned
+    ///     std::thread::sleep(std::time::Duration::from_millis(10));
+    /// }
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     pub fn attach(&mut self, name: &str) -> Result<AttachStream> {
         self.attach_at(name, 0)
     }
 
+    /// Attach: ack + хвост истории в очередь; затем reader-поток на сокет.
     /// Attach с cursor: daemon пришлёт вывод после after_off (или Gap+tail).
+    ///
+    /// The connection becomes a dedicated attach stream: no more requests can be sent on it.
     pub fn attach_at(&mut self, name: &str, after_off: u64) -> Result<AttachStream> {
         self.next += 1;
         let id = self.next;
@@ -356,6 +424,7 @@ fn parse_event(payload: &[u8]) -> Option<AttachEvent> {
     }
 }
 
+/// A JSON event on an attach stream (client-side mirror of [`crate::AttachEvent`]).
 pub enum AttachEvent {
     TailEnd {
         offset: u64,
@@ -370,12 +439,16 @@ pub enum AttachEvent {
     },
 }
 
+/// One frame queued by the attach reader thread.
 pub enum AttachFrame {
     Output(Vec<u8>),
     Event(AttachEvent),
 }
 
 /// События attach: вывод пишется в `sink` (обычно stdout), события возвращаются.
+///
+/// Returned by [`Connection::attach`]; `cursor` is the daemon log offset to pass to
+/// [`Connection::attach_at`] when reconnecting.
 pub struct AttachStream {
     rx: Receiver<AttachFrame>,
     stream: UnixStream,
@@ -434,11 +507,13 @@ impl AttachStream {
         let _ = sel.ready_timeout(timeout);
     }
 
+    /// Sends keystrokes to the session as a binary frame.
     pub fn send_input(&mut self, data: &[u8]) -> Result<()> {
         write_frame(&mut self.stream, data, true)?;
         Ok(())
     }
 
+    /// Tells the daemon the terminal size changed.
     pub fn send_resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         let payload = serde_json::to_vec(&serde_json::json!({
             "type": "resize", "cols": cols, "rows": rows
@@ -448,6 +523,7 @@ impl AttachStream {
     }
 }
 
+/// A connection subscribed to session list updates; returned by [`Connection::watch`].
 pub struct WatchStream {
     stream: UnixStream,
 }

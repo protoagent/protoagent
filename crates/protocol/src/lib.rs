@@ -2,16 +2,42 @@
 //!
 //! Фрейм: `[u32 LE len][u8 flags][payload]`; flags bit0 = binary payload
 //! (сырые данные PTY), иначе payload — JSON. Управляющие сообщения — JSON.
+//!
+//! # Wire protocol
+//!
+//! The daemon listens on a Unix socket ([`client::sock_path`]). Every message, in both
+//! directions, is one frame: `[u32 little-endian len][u8 flags][payload]`, at most
+//! [`MAX_FRAME`] bytes of payload. With [`FLAG_BINARY`] set the payload is raw PTY bytes,
+//! otherwise it is JSON ([`write_frame`] / [`read_frame`], [`write_json`] / [`read_json`]).
+//!
+//! A connection starts with a handshake: the client sends [`Hello`], the daemon answers
+//! [`HelloAck`] and closes the connection if [`PROTO_VERSION`] differs. After that the client
+//! sends control requests — a [`Request`] serialized with its `action` tag plus a numeric
+//! `id` (see [`WireRequest`]) — and the daemon answers each with a [`Response`] carrying the
+//! same `id`.
+//!
+//! Two requests turn the connection into a dedicated stream and no further requests are read:
+//! - [`Request::Attach`]: after the ok response the daemon sends the output tail and live output
+//!   as binary frames plus [`AttachEvent`] JSON frames; the client sends keystrokes as binary
+//!   frames and `{"type":"resize","cols":..,"rows":..}` as JSON.
+//! - [`Request::Watch`]: after the ok response the daemon sends a [`SessionsUpdate`] right away
+//!   and again whenever the session list changes.
+//!
+//! [`client::Connection`] implements the client side of all of this.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 pub mod client;
 
+/// Protocol version exchanged in [`Hello`] / [`HelloAck`]; a mismatch ends the connection.
 pub const PROTO_VERSION: u16 = 2;
 
+/// Frame flag: the payload is raw PTY bytes rather than JSON.
 pub const FLAG_BINARY: u8 = 0b0000_0001;
+/// Largest accepted payload, in bytes; bigger frames fail with [`FrameError::TooLarge`].
 pub const MAX_FRAME: u32 = 4 * 1024 * 1024;
 
+/// First frame a client sends on a new connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub proto: u16,
@@ -20,6 +46,7 @@ pub struct Hello {
     pub auth: Option<String>,
 }
 
+/// The daemon's answer to [`Hello`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloAck {
     pub proto: u16,
@@ -121,6 +148,15 @@ pub struct Health {
     pub daemon_rss_kb: u64,
 }
 
+/// A control request. On the wire it is a JSON object tagged by `action` (snake_case variant
+/// name) with an `id` added by the client; [`client::Connection::call`] does both.
+///
+/// ```
+/// use protoagent_protocol::Request;
+///
+/// let v = serde_json::to_value(Request::Stop { name: "build".into() }).unwrap();
+/// assert_eq!(v, serde_json::json!({"action": "stop", "name": "build"}));
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Request {
@@ -209,6 +245,15 @@ pub enum Request {
     },
 }
 
+/// The daemon's answer to a [`Request`] with the same `id`: `ok` plus either `data` or
+/// `error` / `code`.
+///
+/// ```
+/// use protoagent_protocol::Response;
+///
+/// let r: Response = serde_json::from_str(r#"{"id":7,"ok":false,"error":"no such session","code":"not_found"}"#).unwrap();
+/// assert_eq!((r.id, r.ok, r.code.as_deref()), (7, false, Some(protoagent_protocol::ERR_NOT_FOUND)));
+/// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default)]
@@ -224,6 +269,19 @@ pub struct Response {
 }
 
 /// What a client decides about a new assignment; id, times and status are the daemon's.
+/// Sent in [`Request::AssignmentNew`].
+///
+/// ```
+/// use protoagent_protocol::NewAssignment;
+///
+/// let spec = NewAssignment {
+///     name: "fix tests".into(),
+///     agent: "claude".into(),
+///     unique_name: true,
+///     ..Default::default()
+/// };
+/// # let _ = spec;
+/// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewAssignment {
     pub name: String,
@@ -242,6 +300,14 @@ pub struct NewAssignment {
 }
 
 /// Fields of an assignment a client may change; `None` keeps the current value.
+/// Sent in [`Request::AssignmentUpdate`].
+///
+/// ```
+/// use protoagent_protocol::AssignmentPatch;
+///
+/// let patch = AssignmentPatch { name: Some("renamed".into()), ..Default::default() };
+/// assert_eq!(serde_json::to_string(&patch).unwrap(), r#"{"name":"renamed"}"#);
+/// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssignmentPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,7 +318,8 @@ pub struct AssignmentPatch {
     pub agent_session_id: Option<String>,
 }
 
-/// A frame on a `Watch` connection.
+/// A frame on a [`Request::Watch`] connection: the full session list, not a diff.
+/// Read it with [`client::WatchStream::next_update`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsUpdate {
     pub sessions: Vec<SessionInfo>,
@@ -305,6 +372,7 @@ pub enum AttachEvent {
 
 // ---------- фрейминг ----------
 
+/// Why reading or writing a frame failed.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
     #[error("io: {0}")]
@@ -317,6 +385,21 @@ pub enum FrameError {
     Json(#[from] serde_json::Error),
 }
 
+/// Writes one frame (`binary` sets [`FLAG_BINARY`]) in a single write and flushes.
+/// Fails with [`FrameError::TooLarge`] above [`MAX_FRAME`].
+///
+/// ```
+/// use protoagent_protocol::{read_frame, write_frame};
+/// use std::io::Cursor;
+///
+/// let mut buf = Vec::new();
+/// write_frame(&mut buf, b"\x1b[2J", true).unwrap();
+/// assert_eq!(&buf[..5], &[4, 0, 0, 0, 1]); // len 4 LE, flags = binary
+///
+/// let (binary, payload) = read_frame(&mut Cursor::new(buf)).unwrap();
+/// assert!(binary);
+/// assert_eq!(payload, b"\x1b[2J");
+/// ```
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<(), FrameError> {
     let len = payload.len() as u32;
     if len > MAX_FRAME {
@@ -333,6 +416,8 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<
     Ok(())
 }
 
+/// Reads one frame and returns `(binary, payload)`. A closed stream surfaces as
+/// [`FrameError::Io`] (`UnexpectedEof`).
 pub fn read_frame<R: Read>(r: &mut R) -> Result<(bool, Vec<u8>), FrameError> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr)?;
@@ -345,11 +430,25 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<(bool, Vec<u8>), FrameError> {
     Ok((hdr[4] & FLAG_BINARY != 0, payload))
 }
 
+/// Serializes `value` and writes it as a JSON (non-binary) frame.
+///
+/// ```
+/// use protoagent_protocol::{read_json, write_json, Hello, PROTO_VERSION};
+/// use std::io::Cursor;
+///
+/// let mut buf = Vec::new();
+/// let hello = Hello { proto: PROTO_VERSION, client: "doc".into(), auth: None };
+/// write_json(&mut buf, &hello).unwrap();
+///
+/// let back: Hello = read_json(&mut Cursor::new(buf)).unwrap();
+/// assert_eq!((back.proto, back.client.as_str()), (PROTO_VERSION, "doc"));
+/// ```
 pub fn write_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<(), FrameError> {
     let payload = serde_json::to_vec(value)?;
     write_frame(w, &payload, false)
 }
 
+/// Reads one frame and deserializes its payload as JSON (the binary flag is ignored).
 pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T, FrameError> {
     let (_bin, payload) = read_frame(r)?;
     Ok(serde_json::from_slice(&payload)?)

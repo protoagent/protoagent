@@ -101,7 +101,7 @@
 
 ## Фаза 5. Документация API
 
-- [ ] **5.1 Doc-комментарии с примерами** на публичном API `protocol` (фрейминг, `Request`,
+- [x] **5.1 Doc-комментарии с примерами** на публичном API `protocol` (фрейминг, `Request`,
   `client::Connection`) и `core::daemon` — как требует скилл; doctests для фрейминга
   (`write_frame`/`read_frame` по кругу).
 
