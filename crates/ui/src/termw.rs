@@ -42,11 +42,22 @@ const SELECTION: Color = Color {
 #[derive(Default)]
 pub struct NoListener;
 impl EventListener for NoListener {}
-impl alacritty_terminal::vte::ansi::Timeout for NoListener {
-    fn set_timeout(&mut self, _duration: Duration) {}
-    fn clear_timeout(&mut self) {}
+
+/// Synchronized output (DEC mode 2026): while a deadline is set the parser buffers the
+/// update and applies it whole at ESU. A stub that always said "no timeout" made the parser
+/// ignore BSU, so every half-drawn TUI frame (Claude Code clears, then repaints) got shown.
+#[derive(Default)]
+pub struct SyncTimer(Option<Instant>);
+
+impl alacritty_terminal::vte::ansi::Timeout for SyncTimer {
+    fn set_timeout(&mut self, duration: Duration) {
+        self.0 = Some(Instant::now() + duration);
+    }
+    fn clear_timeout(&mut self) {
+        self.0 = None;
+    }
     fn pending_timeout(&self) -> bool {
-        false
+        self.0.is_some()
     }
 }
 
@@ -78,7 +89,7 @@ pub struct Link {
 /// Общее состояние терминала (UI-поток и view через Arc<Mutex>).
 pub struct TermShared {
     pub term: Term<NoListener>,
-    parser: Processor<NoListener>,
+    parser: Processor<SyncTimer>,
     pub dim: Dim,
     /// размер, который view насчитал по границам виджета; воркер отправляет его в PTY
     pub pending_pty: Option<(u16, u16)>,
@@ -130,6 +141,21 @@ impl TermShared {
             self.resize(cols, rows);
             self.pending_pty = Some((cols as u16, rows as u16));
         }
+    }
+
+    /// When a synchronized update must be shown even without its ESU (150 ms after BSU).
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.parser.sync_timeout().0
+    }
+
+    /// Applies a synchronized update whose ESU never came; true if the screen changed.
+    pub fn expire_sync(&mut self) -> bool {
+        if self.sync_deadline().is_some_and(|t| t <= Instant::now()) {
+            self.parser.stop_sync(&mut self.term);
+            self.gen = self.gen.wrapping_add(1);
+            return true;
+        }
+        false
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -598,6 +624,11 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         }
         let lines = OnceCell::new();
         // содержимое сменилось — перешейпить только строки с другим хэшем
+        // GPU path (`!self.cells`): rows are drawn by the shader, only the frame metric stays
+        if st.drawn_gen.get() != s.gen && !self.cells {
+            prof::changed(t_draw);
+            st.drawn_gen.set(s.gen);
+        }
         if st.drawn_gen.get() != s.gen {
             prof::changed(t_draw);
             let t = Instant::now();
@@ -619,7 +650,7 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
             base.fill_rectangle(Point::ORIGIN, size, BG);
             out.push(base.into_geometry());
         }
-        for (row, (_, cache)) in caches.iter().enumerate() {
+        for (row, (_, cache)) in caches.iter().enumerate().filter(|_| self.cells) {
             out.push(cache.draw(renderer, size, |frame| {
                 let lines = lines.get_or_init(|| build_lines(s, rows));
                 draw_row(frame, &lines[row], row, self.cells)
@@ -627,7 +658,9 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         }
         let mut overlay = canvas::Frame::new(renderer, size);
         draw_overlay(&mut overlay, s, size);
-        draw_cursor(&mut overlay, s);
+        if self.cells {
+            draw_cursor(&mut overlay, s);
+        }
         out.push(overlay.into_geometry());
         prof::add(&prof::DRAW_NS, t_draw);
         out
@@ -746,6 +779,9 @@ fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize, cells: bool) {
             let w = run.len as f32 * CELL_W;
             if cells && run.bg != BG {
                 frame.fill_rectangle(Point::new(x, y), Size::new(w, CELL_H), run.bg);
+            }
+            if !cells {
+                continue;
             }
             if run.underline {
                 frame.fill_rectangle(Point::new(x, y + CELL_H - 3.0), Size::new(w, 1.0), run.fg);
@@ -949,6 +985,23 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_update_is_applied_whole() {
+        let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+        let mut s = TermShared::new(10, 3);
+        s.feed(b"\x1b[?2026hX");
+        assert_eq!(cell(&s), ' ', "half-drawn frame must not show");
+        assert!(s.sync_deadline().is_some());
+        s.feed(b"\x1b[?2026l");
+        assert_eq!(cell(&s), 'X');
+        // no ESU: shown once the deadline passes
+        s.feed(b"\x1b[?2026h\rY");
+        assert_eq!(cell(&s), 'X');
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(s.expire_sync());
+        assert_eq!(cell(&s), 'Y');
+    }
+
+    #[test]
     fn selection_copies_text() {
         let mut t = TermShared::new(40, 5);
         t.feed(b"hello world");
@@ -1058,6 +1111,12 @@ pub mod prof {
     pub static DRAW_NS: AtomicU64 = AtomicU64::new(0);
     pub static ROWS: AtomicU64 = AtomicU64::new(0);
     pub static VIEW_NS: AtomicU64 = AtomicU64::new(0);
+    /// GPU path: frame rebuilds, prepare, glyph rasterization
+    pub static FRAME_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static PREP_NS: AtomicU64 = AtomicU64::new(0);
+    pub static RASTER_NS: AtomicU64 = AtomicU64::new(0);
+    pub static RASTERS: AtomicU64 = AtomicU64::new(0);
     pub static VIEWS: AtomicU64 = AtomicU64::new(0);
 
     struct Win {
@@ -1165,6 +1224,12 @@ pub mod prof {
         let ms = |c: &AtomicU64| c.swap(0, R) as f64 / 1e6;
         let (feed, build, draw, view) = (ms(&FEED_NS), ms(&BUILD_NS), ms(&DRAW_NS), ms(&VIEW_NS));
         let views = VIEWS.swap(0, R);
+        let (frame_ms, prep_ms, raster_ms) = (ms(&FRAME_NS), ms(&PREP_NS), ms(&RASTER_NS));
+        let gpu = format!(
+            " | gpu rebuild {}× {frame_ms:.1}ms prepare {prep_ms:.1}ms raster {}× {raster_ms:.1}ms",
+            FRAMES.swap(0, R),
+            RASTERS.swap(0, R)
+        );
         let (bytes, rows) = (FEED_BYTES.swap(0, R), ROWS.swap(0, R));
         let keys = if w.key_lat_us.is_empty() {
             String::new()
@@ -1194,7 +1259,7 @@ pub mod prof {
             )
         };
         eprintln!(
-            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{busy}{keys}",
+            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{gpu}{busy}{keys}",
             w.frames,
             w.max_gap_us as f64 / 1e3,
             feed,

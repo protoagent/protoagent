@@ -1,7 +1,8 @@
-//! GPU terminal (docs/components/terminal-render.md): cell backgrounds and glyphs as instanced
-//! draws, glyphs rasterized once into an atlas. Cursor, decorations, overlay and input stay on
-//! the canvas stacked on top.
+//! GPU terminal (docs/components/terminal-render.md): cell backgrounds, decorations, glyphs and
+//! the cursor as instanced draws, glyphs rasterized once into an atlas. The canvas stacked on
+//! top keeps input, the hover link and the scrollbar.
 
+use alacritty_terminal::vte::ansi::CursorShape;
 use super::{build_lines, Run, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
 use iced::advanced::graphics::text::cosmic_text as ct;
 use iced::advanced::graphics::text::font_system;
@@ -12,10 +13,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// `PROTOAGENT_TERM_RENDER=gpu` turns the shader path on; canvas stays the default.
+/// GPU path by default; `PROTOAGENT_TERM_RENDER=canvas` falls back to the canvas renderer.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PROTOAGENT_TERM_RENDER").as_deref() == Ok("gpu"))
+    *ON.get_or_init(|| std::env::var("PROTOAGENT_TERM_RENDER").as_deref() != Ok("canvas"))
 }
 
 fn env_f32(name: &str, default: f32) -> f32 {
@@ -55,7 +56,10 @@ impl<M> shader::Program<M> for Grid {
         let frame = match &*cached {
             Some((gen, sz, f)) if *gen == s.gen && *sz == size => Arc::clone(f),
             _ => {
+                let t = std::time::Instant::now();
                 let f = Arc::new(build_frame(&s, size));
+                super::prof::add(&super::prof::FRAME_NS, t);
+                super::prof::FRAMES.fetch_add(1, super::prof::R);
                 *cached = Some((s.gen, size, Arc::clone(&f)));
                 f
             }
@@ -64,6 +68,7 @@ impl<M> shader::Program<M> for Grid {
             pane: Arc::as_ptr(&self.shared) as usize,
             gen: s.gen,
             frame,
+            cursor: cursor(&s),
         }
     }
 }
@@ -131,6 +136,13 @@ fn build_frame(s: &TermShared, size: Size) -> Frame {
                     color: run.bg,
                 });
             }
+            let w = run.len as f32 * CELL_W;
+            let x = PAD_X + run.col as f32 * CELL_W;
+            for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+                if on {
+                    f.rects.push(Rect { x, y: y + dy, w, h: 1.0, color: run.fg });
+                }
+            }
             let style = style_of(run);
             for (c, &col) in run.text.chars().zip(&run.cols) {
                 if c != ' ' {
@@ -148,12 +160,62 @@ fn build_frame(s: &TermShared, size: Size) -> Frame {
     f
 }
 
+/// Port of the canvas `draw_cursor`: DECSCUSR shapes, hollow when the pane is unfocused,
+/// the glyph under a block cursor in the background color.
+fn cursor(s: &TermShared) -> Cursor {
+    let mut out = Cursor::default();
+    let rc = s.term.renderable_content();
+    let shape = rc.cursor.shape;
+    let row = rc.cursor.point.line.0 + rc.display_offset as i32;
+    let blinking = s.term.cursor_style().blinking;
+    if shape == CursorShape::Hidden
+        || row < 0
+        || row as usize >= s.rows()
+        || (s.focused && blinking && !s.blink_on)
+    {
+        return out;
+    }
+    let (x, y) = (
+        PAD_X + rc.cursor.point.column.0 as f32 * CELL_W,
+        PAD_Y + row as f32 * CELL_H,
+    );
+    let c = crate::theme::FG;
+    let rect = |x, y, w, h, color| Rect { x, y, w, h, color };
+    match (shape, s.focused) {
+        (CursorShape::Beam, _) => out.rects.push(rect(x, y, 2.0, CELL_H, c)),
+        (CursorShape::Underline, _) => out.rects.push(rect(x, y + CELL_H - 2.0, CELL_W, 2.0, c)),
+        (CursorShape::HollowBlock, _) | (_, false) => out.rects.extend([
+            rect(x, y, CELL_W, 1.0, c),
+            rect(x, y + CELL_H - 1.0, CELL_W, 1.0, c),
+            rect(x, y, 1.0, CELL_H, c),
+            rect(x + CELL_W - 1.0, y, 1.0, CELL_H, c),
+        ]),
+        _ => {
+            out.rects.push(rect(x, y, CELL_W, CELL_H, Color { a: 0.85, ..c }));
+            let ch = s.term.grid()[rc.cursor.point].c;
+            if ch != ' ' && ch != '\0' {
+                out.glyph = Some(Glyph { c: ch, style: Style::Regular, x, y, color: BG });
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct GridPrimitive {
     /// panes share the pipeline and atlas; each one has its own instance buffers
     pane: usize,
     gen: u64,
     frame: Arc<Frame>,
+    /// rebuilt every draw: blinking must not invalidate the cached frame
+    cursor: Cursor,
+}
+
+/// Cursor drawn over the frame: its rects, then the glyph under a block cursor.
+#[derive(Debug, Default)]
+struct Cursor {
+    rects: Vec<Rect>,
+    glyph: Option<Glyph>,
 }
 
 /// Background instance: rect in NDC (x0, y0, x1, y1) + premultiplied linear rgba.
@@ -174,6 +236,71 @@ fn premul(c: Color, linear: bool) -> [f32; 4] {
     [r * a, g * a, b * a, a]
 }
 
+/// Logical px → instance data for one pane. The render pass viewport is the widget, so NDC
+/// is widget-relative; positions snap to *screen* pixels — the widget origin is often
+/// fractional (287.6 × 1.15), and a half-pixel shift blurs every 1px stem.
+struct Geo {
+    scale: f32,
+    origin: (f32, f32),
+    size: (f32, f32),
+    linear: bool,
+}
+
+impl Geo {
+    fn sx(&self, v: f32) -> f32 {
+        (v * self.scale + self.origin.0).round() - self.origin.0
+    }
+
+    fn sy(&self, v: f32) -> f32 {
+        (v * self.scale + self.origin.1).round() - self.origin.1
+    }
+
+    fn ndc(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
+        let (w, h) = self.size;
+        [x0 / w * 2.0 - 1.0, 1.0 - y0 / h * 2.0, x1 / w * 2.0 - 1.0, 1.0 - y1 / h * 2.0]
+    }
+
+    fn rects(&self, rects: &[Rect]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rects.len() * RECT as usize);
+        for r in rects {
+            let (x0, y0) = (self.sx(r.x), self.sy(r.y));
+            // at least one device pixel: thin lines (hollow cursor, underline) never vanish
+            let x1 = self.sx(r.x + r.w).max(x0 + 1.0);
+            let y1 = self.sy(r.y + r.h).max(y0 + 1.0);
+            push_f32(&mut out, &self.ndc(x0, y0, x1, y1));
+            push_f32(&mut out, &premul(r.color, self.linear));
+        }
+        out
+    }
+
+    /// Glyph instances and their count (glyphs without a bitmap are skipped).
+    fn glyphs<'a>(
+        &self,
+        atlas: &mut Atlas,
+        queue: &wgpu::Queue,
+        glyphs: impl Iterator<Item = &'a Glyph>,
+    ) -> (Vec<u8>, u32) {
+        let (mut out, mut count) = (Vec::new(), 0);
+        let n = ATLAS as f32;
+        for g in glyphs {
+            let Some(e) = atlas.get(queue, g.c, g.style) else {
+                continue;
+            };
+            let x0 = self.sx(g.x) + e.left as f32;
+            let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
+            push_f32(&mut out, &self.ndc(x0, y0, x0 + e.w as f32, y0 + e.h as f32));
+            push_f32(
+                &mut out,
+                &[e.u as f32 / n, e.v as f32 / n, (e.u + e.w) as f32 / n, (e.v + e.h) as f32 / n],
+            );
+            push_f32(&mut out, &premul(g.color, self.linear));
+            push_f32(&mut out, &[if e.color { 1.0 } else { 0.0 }]);
+            count += 1;
+        }
+        (out, count)
+    }
+}
+
 impl shader::Primitive for GridPrimitive {
     type Pipeline = Pipeline;
 
@@ -185,83 +312,74 @@ impl shader::Primitive for GridPrimitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
+        let t_prep = std::time::Instant::now();
         let scale = viewport.scale_factor() as f32;
         let key = (
             self.gen,
             [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits),
             scale.to_bits(),
         );
+        p.atlas.set_scale(scale);
+        let geo = Geo {
+            scale,
+            origin: (bounds.x * scale, bounds.y * scale),
+            size: (bounds.width * scale, bounds.height * scale),
+            linear: p.linear,
+        };
+        let epoch = p.atlas.epoch;
         let pane = p.panes.entry(self.pane).or_insert_with(|| PaneBufs::new(device));
         pane.used = true;
-        // same content, size and scale: instance buffers are already right
-        if pane.key == Some(key) && p.atlas.epoch == pane.atlas_epoch {
-            return;
-        }
-        p.atlas.set_scale(scale);
-        let (pw, ph) = (bounds.width * scale, bounds.height * scale);
-        // the render pass viewport is the widget, so NDC is widget-relative; positions snap
-        // to *screen* pixels — the widget origin is often fractional (287.6 × 1.15), and a
-        // half-pixel shift blurs every 1px stem (the `i` turned grey)
-        let nx = |x: f32| x / pw * 2.0 - 1.0;
-        let ny = |y: f32| 1.0 - y / ph * 2.0;
-        let (bx, by) = (bounds.x * scale, bounds.y * scale);
-        let sx = |v: f32| (v * scale + bx).round() - bx;
-        let sy = |v: f32| (v * scale + by).round() - by;
-
-        let mut rects = Vec::with_capacity(self.frame.rects.len() * RECT as usize);
-        for r in &self.frame.rects {
-            let (x0, y0, x1, y1) = (sx(r.x), sy(r.y), sx(r.x + r.w), sy(r.y + r.h));
-            push_f32(&mut rects, &[nx(x0), ny(y0), nx(x1), ny(y1)]);
-            push_f32(&mut rects, &premul(r.color, p.linear));
-        }
-
-        let mut glyphs = Vec::with_capacity(self.frame.glyphs.len() * GLYPH as usize);
-        let mut count = 0u32;
-        for g in &self.frame.glyphs {
-            let Some(e) = p.atlas.get(queue, g.c, g.style) else {
-                continue;
-            };
-            let x0 = sx(g.x) + e.left as f32;
-            let y0 = sy(g.y) + p.atlas.baseline - e.top as f32;
-            let (x1, y1) = (x0 + e.w as f32, y0 + e.h as f32);
-            let n = ATLAS as f32;
-            push_f32(&mut glyphs, &[nx(x0), ny(y0), nx(x1), ny(y1)]);
-            push_f32(
-                &mut glyphs,
-                &[e.u as f32 / n, e.v as f32 / n, (e.u + e.w) as f32 / n, (e.v + e.h) as f32 / n],
-            );
-            push_f32(&mut glyphs, &premul(g.color, p.linear));
-            push_f32(&mut glyphs, &[if e.color { 1.0 } else { 0.0 }]);
-            count += 1;
-        }
-        // the atlas overflowed and was cleared mid-frame: uvs above may point at reused space
-        if p.atlas.epoch != pane.atlas_epoch && p.atlas.cleared_this_frame {
-            p.atlas.cleared_this_frame = false;
-            pane.key = None;
+        // same content, size and scale: frame buffers are already right
+        if pane.key != Some(key) || pane.atlas_epoch != epoch {
+            let rects = geo.rects(&self.frame.rects);
+            let (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
+            // the atlas overflowed and was cleared mid-frame: uvs above may point at reused space
+            if p.atlas.epoch != epoch && p.atlas.cleared_this_frame {
+                let pane = p.panes.get_mut(&self.pane).unwrap();
+                pane.key = None;
+                return self.prepare(p, device, queue, bounds, viewport);
+            }
+            let pane = p.panes.get_mut(&self.pane).unwrap();
+            pane.rects.write(device, queue, &rects, RECT);
+            pane.glyphs.write(device, queue, &glyphs, GLYPH);
+            pane.rect_count = self.frame.rects.len() as u32;
+            pane.glyph_count = count;
+            pane.key = Some(key);
             pane.atlas_epoch = p.atlas.epoch;
-            return self.prepare(p, device, queue, bounds, viewport);
         }
-
-        pane.rects.write(device, queue, &rects, RECT);
-        pane.glyphs.write(device, queue, &glyphs, GLYPH);
-        pane.rect_count = self.frame.rects.len() as u32;
-        pane.glyph_count = count;
-        pane.key = Some(key);
-        pane.atlas_epoch = p.atlas.epoch;
+        let rects = geo.rects(&self.cursor.rects);
+        let (glyph, count) = geo.glyphs(&mut p.atlas, queue, self.cursor.glyph.iter());
+        let pane = p.panes.get_mut(&self.pane).unwrap();
+        pane.cursor_rects.write(device, queue, &rects, RECT);
+        pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
+        pane.cursor_rect_count = self.cursor.rects.len() as u32;
+        pane.cursor_glyph_count = count;
+        super::prof::add(&super::prof::PREP_NS, t_prep);
     }
 
     fn draw(&self, p: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let Some(pane) = p.panes.get(&self.pane) else {
             return true;
         };
-        pass.set_pipeline(&p.rect_pipeline);
-        pass.set_vertex_buffer(0, pane.rects.slice(pane.rect_count as u64 * RECT));
-        pass.draw(0..6, 0..pane.rect_count);
-        if pane.glyph_count > 0 {
-            pass.set_pipeline(&p.glyph_pipeline);
-            pass.set_bind_group(0, &p.atlas.bind_group, &[]);
-            pass.set_vertex_buffer(0, pane.glyphs.slice(pane.glyph_count as u64 * GLYPH));
-            pass.draw(0..6, 0..pane.glyph_count);
+        let layers = [
+            (&pane.rects, pane.rect_count, false),
+            (&pane.glyphs, pane.glyph_count, true),
+            (&pane.cursor_rects, pane.cursor_rect_count, false),
+            (&pane.cursor_glyph, pane.cursor_glyph_count, true),
+        ];
+        for (buf, count, glyph) in layers {
+            if count == 0 {
+                continue;
+            }
+            if glyph {
+                pass.set_pipeline(&p.glyph_pipeline);
+                pass.set_bind_group(0, &p.atlas.bind_group, &[]);
+                pass.set_vertex_buffer(0, buf.slice(count as u64 * GLYPH));
+            } else {
+                pass.set_pipeline(&p.rect_pipeline);
+                pass.set_vertex_buffer(0, buf.slice(count as u64 * RECT));
+            }
+            pass.draw(0..6, 0..count);
         }
         true
     }
@@ -305,6 +423,10 @@ struct PaneBufs {
     glyphs: Buf,
     rect_count: u32,
     glyph_count: u32,
+    cursor_rects: Buf,
+    cursor_glyph: Buf,
+    cursor_rect_count: u32,
+    cursor_glyph_count: u32,
     /// (gen, bounds, scale) the buffers were filled for
     key: Option<(u64, [u32; 4], u32)>,
     atlas_epoch: u64,
@@ -319,6 +441,10 @@ impl PaneBufs {
             glyphs: Buf::new(device, GLYPH * 4096),
             rect_count: 0,
             glyph_count: 0,
+            cursor_rects: Buf::new(device, RECT * 8),
+            cursor_glyph: Buf::new(device, GLYPH * 2),
+            cursor_rect_count: 0,
+            cursor_glyph_count: 0,
             key: None,
             atlas_epoch: 0,
             used: false,
@@ -381,7 +507,10 @@ impl Atlas {
         if let Some(e) = self.entries.get(&(c, style)) {
             return *e;
         }
+        let t = std::time::Instant::now();
         let e = self.rasterize(queue, c, style);
+        super::prof::add(&super::prof::RASTER_NS, t);
+        super::prof::RASTERS.fetch_add(1, super::prof::R);
         self.entries.insert((c, style), e);
         e
     }
@@ -756,5 +885,29 @@ mod tests {
         let cs: String = f.glyphs.iter().map(|g| g.c).collect();
         assert_eq!(cs, "abX");
         assert_eq!(f.glyphs[2].x, PAD_X + 3.0 * CELL_W);
+    }
+
+    #[test]
+    fn underline_is_a_rect() {
+        let mut s = TermShared::new(20, 3);
+        s.feed(b"\x1b[4mU\x1b[0m");
+        let f = build_frame(&s, Size::new(400.0, 100.0));
+        // background + underline under U
+        assert_eq!(f.rects.len(), 2);
+        assert_eq!(f.rects[1].h, 1.0);
+    }
+
+    #[test]
+    fn block_cursor_shows_the_glyph_under_it() {
+        let mut s = TermShared::new(20, 3);
+        s.feed(b"ab\x1b[D"); // cursor back onto `b`
+        let c = cursor(&s);
+        assert_eq!(c.rects.len(), 1);
+        assert_eq!(c.glyph.map(|g| g.c), Some('b'));
+        // unfocused pane: hollow outline, no glyph
+        s.focused = false;
+        let c = cursor(&s);
+        assert_eq!(c.rects.len(), 4);
+        assert!(c.glyph.is_none());
     }
 }

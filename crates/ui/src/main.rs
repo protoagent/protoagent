@@ -200,11 +200,22 @@ fn worker_loop(
                 return;
             }
             // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
-            let wait = if dirty {
+            let mut wait = if dirty {
                 FRAME.saturating_sub(last_sent.elapsed())
             } else {
                 std::time::Duration::from_millis(500)
             };
+            // a synchronized update without its ESU is shown at the deadline
+            let deadline = {
+                let mut s = shared.lock().unwrap();
+                if s.expire_sync() {
+                    dirty = true;
+                }
+                s.sync_deadline()
+            };
+            if let Some(t) = deadline {
+                wait = wait.min(t.saturating_duration_since(std::time::Instant::now()));
+            }
             stream.wait_ready(&cmd_rx, wait);
         };
         if dirty {
