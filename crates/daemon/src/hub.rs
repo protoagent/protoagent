@@ -1,4 +1,6 @@
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 use protoagent_protocol::now_rfc3339;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,8 +17,42 @@ pub enum HubEvent {
 /// продюсер никогда не ждёт; отставший клиент получает Gap.
 #[derive(Default)]
 pub struct Hub {
-    subs: Mutex<HashMap<u64, Sender<HubEvent>>>,
+    subs: Mutex<HashMap<u64, Sub>>,
     next: AtomicU64,
+}
+
+/// A subscriber is dropped once this much output is queued for it. The limit used to be
+/// 1024 events — ~120 KB, about 3 ms of a `seq` flood (PTY reads are ~116 B), so a single
+/// scheduling hiccup of the connection thread dropped the client.
+pub const LAG_LIMIT: usize = 4 << 20;
+
+struct Sub {
+    tx: Sender<HubEvent>,
+    /// output bytes sent but not yet received
+    pending: Arc<AtomicUsize>,
+}
+
+/// Receiving end of a subscription; keeps the pending byte count of its subscriber.
+pub struct HubRx {
+    rx: Receiver<HubEvent>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl HubRx {
+    fn took(&self, ev: HubEvent) -> HubEvent {
+        if let HubEvent::Output(d) = &ev {
+            self.pending.fetch_sub(d.len(), Ordering::Relaxed);
+        }
+        ev
+    }
+
+    pub fn recv(&self) -> Result<HubEvent, RecvError> {
+        self.rx.recv().map(|ev| self.took(ev))
+    }
+
+    pub fn try_recv(&self) -> Result<HubEvent, TryRecvError> {
+        self.rx.try_recv().map(|ev| self.took(ev))
+    }
 }
 
 impl Hub {
@@ -24,11 +60,13 @@ impl Hub {
         Self::default()
     }
 
-    pub fn subscribe(&self) -> (u64, Receiver<HubEvent>) {
-        let (tx, rx) = crossbeam_channel::bounded(1024);
+    pub fn subscribe(&self) -> (u64, HubRx) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let pending = Arc::new(AtomicUsize::new(0));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.subs.lock().unwrap().insert(id, tx);
-        (id, rx)
+        let sub = Sub { tx, pending: Arc::clone(&pending) };
+        self.subs.lock().unwrap().insert(id, sub);
+        (id, HubRx { rx, pending })
     }
 
     pub fn unsubscribe(&self, id: u64) {
@@ -36,19 +74,17 @@ impl Hub {
     }
 
     pub fn broadcast(&self, ev: &HubEvent) {
-        let mut subs = self.subs.lock().unwrap();
-        let mut dropped_all = 0u64;
-        subs.retain(|_, tx| {
-            match tx.try_send(ev.clone()) {
-                Ok(()) => true,
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    dropped_all += 1;
-                    false // клиент не успевает — отсоединяем, перечитает с tail
-                }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+        let bytes = match ev {
+            HubEvent::Output(d) => d.len(),
+            HubEvent::Status(..) => 0,
+        };
+        self.subs.lock().unwrap().retain(|_, sub| {
+            // client too far behind — detach, it re-reads from the tail
+            if sub.pending.fetch_add(bytes, Ordering::Relaxed) + bytes > LAG_LIMIT {
+                return false;
             }
+            sub.tx.send(ev.clone()).is_ok()
         });
-        let _ = dropped_all;
     }
 
     pub fn send_status(&self, status: &str, exit_code: i32) {

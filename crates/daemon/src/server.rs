@@ -400,18 +400,37 @@ fn attach_stream(
         })
         .expect("spawn input thread");
 
-    // стримим события сессии
+    // стримим события сессии.
+    // The hub hands out PTY reads as they come — ~116 B each under a flood (`seq`), ~300k
+    // frames/s, three syscalls each: the 1024-event queue overflowed and the client was
+    // dropped about once a second. Whatever is already queued goes out as one frame.
+    const BATCH: usize = 256 << 10;
+    let mut status = None;
     while let Ok(ev) = rx.recv() {
-        let res = match ev {
-            HubEvent::Output(data) => write_frame(w, &data, true),
-            HubEvent::Status(status, exit_code) => {
-                let _ = write_json(w, &AttachEvent::Status { status, exit_code });
+        let mut out = match ev {
+            HubEvent::Output(data) => data,
+            HubEvent::Status(s, code) => {
+                status = Some((s, code));
                 break;
             }
         };
-        if res.is_err() {
+        while out.len() < BATCH && status.is_none() {
+            match rx.try_recv() {
+                Ok(HubEvent::Output(data)) => out.extend_from_slice(&data),
+                Ok(HubEvent::Status(s, code)) => status = Some((s, code)),
+                Err(_) => break,
+            }
+        }
+        if write_frame(w, &out, true).is_err() {
+            status = None;
             break;
         }
+        if status.is_some() {
+            break;
+        }
+    }
+    if let Some((status, exit_code)) = status {
+        let _ = write_json(w, &AttachEvent::Status { status, exit_code });
     }
 
     session.hub.unsubscribe(sub_id);

@@ -206,9 +206,12 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<
         return Err(FrameError::TooLarge(len));
     }
     let flags = if binary { FLAG_BINARY } else { 0 };
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(&[flags])?;
-    w.write_all(payload)?;
+    // one write per frame: header and payload in separate writes were three syscalls
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.push(flags);
+    frame.extend_from_slice(payload);
+    w.write_all(&frame)?;
     w.flush()?;
     Ok(())
 }
