@@ -1114,7 +1114,7 @@ async fn pick_folder() -> Result<String, String> {
 fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let (w, h) = (s.size.width as usize, s.size.height as usize);
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for px in s.rgba.chunks_exact(4) {
+    for px in s.rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&px[..3]);
     }
     let _ = std::fs::write(path, out);

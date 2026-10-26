@@ -94,7 +94,7 @@ impl Manager {
         std::thread::Builder::new()
             .name("watchdog".into())
             .spawn(move || {
-                for tick in 0u64.. {
+                for tick in 0u64..=u64::MAX {
                     let mut tmp_jobs = Vec::new();
                     {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
