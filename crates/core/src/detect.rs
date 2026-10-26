@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 use crate::paths;
-use crate::profiles::Profile;
+use crate::profiles::{DetectKind, Profile};
 
 /// Снимок состояния хранилища агента до запуска — чтобы найти НОВЫЙ session id.
 #[derive(Debug, Clone, Default)]
@@ -55,11 +55,11 @@ fn jsonl_files(dir: &PathBuf) -> Vec<(String, i64)> {
 /// Для назначенного заранее id (claude --session-id) файла нет, пока
 /// пользователь ничего не написал — тогда запускать launch, а не resume.
 pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
-    match profile.detect.kind.as_str() {
-        "file-glob" => claude_dir_for(profile, workdir)
+    match profile.detect.kind {
+        DetectKind::FileGlob => claude_dir_for(profile, workdir)
             .join(format!("{session_id}.jsonl"))
             .is_file(),
-        "sqlite" => rusqlite::Connection::open_with_flags(
+        DetectKind::Sqlite => rusqlite::Connection::open_with_flags(
             paths::opencode_db_path(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
@@ -74,8 +74,8 @@ pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> boo
 }
 
 pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
-    match profile.detect.kind.as_str() {
-        "file-glob" => {
+    match profile.detect.kind {
+        DetectKind::FileGlob => {
             let dir = claude_dir_for(profile, workdir);
             let known = jsonl_files(&dir).into_iter().map(|(p, _)| p).collect();
             let (path, time) = latest_jsonl(&dir).unwrap_or_default();
@@ -86,7 +86,7 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
                 known,
             }
         }
-        "sqlite" => {
+        DetectKind::Sqlite => {
             let db = paths::opencode_db_path();
             let mut m = Marker {
                 kind: "sqlite".into(),
@@ -134,7 +134,7 @@ pub fn discover(
     let dbg = std::env::var("PROTOAGENT_DEBUG").is_ok();
     if dbg {
         eprintln!(
-            "[discover] kind={} marker={:?} workdir={}",
+            "[discover] kind={:?} marker={:?} workdir={}",
             profile.detect.kind, before, workdir
         );
     }
@@ -147,7 +147,7 @@ pub fn discover(
             return Ok(id);
         }
         if dbg {
-            let dir = if profile.detect.kind == "file-glob" {
+            let dir = if profile.detect.kind == DetectKind::FileGlob {
                 claude_dir_for(profile, workdir)
                     .to_string_lossy()
                     .to_string()
@@ -164,8 +164,8 @@ pub fn discover(
 }
 
 fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
-    match profile.detect.kind.as_str() {
-        "file-glob" => {
+    match profile.detect.kind {
+        DetectKind::FileGlob => {
             let dir = claude_dir_for(profile, workdir);
             let live = live_sessions();
             let newest = jsonl_files(&dir)
@@ -190,7 +190,7 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
                     .to_string()
             }))
         }
-        "sqlite" => {
+        DetectKind::Sqlite => {
             if before.kind != "sqlite" {
                 return Ok(None);
             }
@@ -233,8 +233,8 @@ pub struct AgentSession {
 
 /// Разговоры агента для `workdir`, свежие первыми. Ошибки/дрейф схемы — пустой список.
 pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
-    let mut out = match profile.detect.kind.as_str() {
-        "file-glob" => {
+    let mut out = match profile.detect.kind {
+        DetectKind::FileGlob => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -258,7 +258,7 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
                 })
                 .collect()
         }
-        "sqlite" => opencode_sessions(workdir),
+        DetectKind::Sqlite => opencode_sessions(workdir),
         _ => Vec::new(),
     };
     let live = live_sessions();

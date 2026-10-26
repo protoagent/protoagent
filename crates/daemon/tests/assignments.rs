@@ -6,7 +6,7 @@
 use protoagent_core::daemon::{
     delete_assignment, new_assignment, open_assignment, update_assignment,
 };
-use protoagent_core::store::Store;
+use protoagent_core::store::{AssignmentStatus, Store};
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::{AssignmentPatch, NewAssignment};
@@ -53,7 +53,7 @@ fn assignments_are_written_by_the_daemon() {
     // new: written as created, unknown agent and a taken name are refused
     let a = new_assignment(&mut conn, &wd, spec("job", false), false, None).unwrap();
     assert_eq!(store.get("job").unwrap().id, a.id);
-    assert_eq!(a.status, "created");
+    assert_eq!(a.status, AssignmentStatus::Created);
     let mut bad = spec("other", false);
     bad.agent = "nope".into();
     assert!(new_assignment(&mut conn, &wd, bad, false, None).is_err());
@@ -65,7 +65,7 @@ fn assignments_are_written_by_the_daemon() {
 
     let opened = open_assignment(&mut conn, &wd, "job").unwrap();
     let saved = store.get("job").unwrap();
-    assert_eq!(saved.status, "running");
+    assert_eq!(saved.status, AssignmentStatus::Running);
     assert!(!saved.last_opened_at.is_empty());
     assert!(
         !saved.agent_session_id.is_empty(),

@@ -213,7 +213,8 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
     let profiles = full
         .into_iter()
         .map(|p| ProfileInfo {
-            detects: p.detect.kind != "none" || p.launch.contains("{session_id}"),
+            detects: p.detect.kind != protoagent_core::profiles::DetectKind::None
+                || p.launch.contains("{session_id}"),
             forks: !p.fork.is_empty(),
             mem_max: p
                 .budgets
@@ -255,7 +256,7 @@ fn agent_history(
     let mut titles = HashMap::new();
     let mut out: Vec<_> = profiles
         .iter()
-        .filter(|p| p.detect.kind != "none")
+        .filter(|p| p.detect.kind != protoagent_core::profiles::DetectKind::None)
         .flat_map(|p| {
             protoagent_core::detect::list_sessions(p, workdir)
                 .into_iter()

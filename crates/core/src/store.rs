@@ -13,8 +13,8 @@ pub struct Assignment {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_session_id: String,
     pub workdir: String,
-    #[serde(default = "default_status")]
-    pub status: String,
+    #[serde(default)]
+    pub status: AssignmentStatus,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -49,8 +49,24 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-fn default_status() -> String {
-    "created".into()
+/// Lifecycle recorded in the assignment file. Same strings on disk as before ("created",
+/// "running"); a missing or unknown value reads as `Created` instead of failing the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssignmentStatus {
+    Running,
+    #[default]
+    #[serde(other)]
+    Created,
+}
+
+impl AssignmentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssignmentStatus::Created => "created",
+            AssignmentStatus::Running => "running",
+        }
+    }
 }
 
 impl Assignment {
@@ -59,8 +75,8 @@ impl Assignment {
     pub fn effective_status(&self, daemon: &[protoagent_protocol::SessionInfo]) -> String {
         match daemon.iter().find(|i| i.name == self.id) {
             Some(i) => i.status.as_str().into(),
-            None if self.status == "running" => "stopped".into(),
-            None => self.status.clone(),
+            None if self.status == AssignmentStatus::Running => "stopped".into(),
+            None => self.status.as_str().into(),
         }
     }
 
@@ -93,6 +109,59 @@ pub fn new_uuid() -> String {
         &h[16..20],
         &h[20..32]
     )
+}
+
+/// `~/.protoagent/index.json`: every assignment across projects. Fields are declared in
+/// alphabetical order, so the file is byte-for-byte what the old `serde_json::Value` wrote.
+#[derive(Debug, Serialize, Deserialize)]
+struct Index {
+    #[serde(default)]
+    assignments: Vec<IndexEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    #[serde(default = "index_version")]
+    version: u32,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Index {
+            assignments: Vec::new(),
+            updated_at: None,
+            version: index_version(),
+        }
+    }
+}
+
+fn index_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct IndexEntry {
+    agent: String,
+    agent_session_id: String,
+    file: PathBuf,
+    id: String,
+    name: String,
+    status: AssignmentStatus,
+    updated_at: String,
+    workdir: PathBuf,
+}
+
+impl IndexEntry {
+    fn update_from(&mut self, a: &Assignment) {
+        self.name = a.name.clone();
+        self.agent = a.agent.clone();
+        self.agent_session_id = a.agent_session_id.clone();
+        self.status = a.status;
+        self.updated_at = a.updated_at.clone();
+    }
+}
+
+fn write_index(path: &Path, idx: &Index) -> Result<()> {
+    crate::paths::atomic_write(path, &serde_json::to_vec_pretty(idx)?)
 }
 
 /// Эксклюзивный flock на index.lock; снимается при drop файла.
@@ -151,35 +220,24 @@ impl Store {
         let _lock = lock_index()?;
         let idx_path = crate::paths::home().join("index.json");
 
-        let mut idx = crate::paths::read_json_or_set_aside::<serde_json::Value>(&idx_path)
-            .unwrap_or(serde_json::json!({"version": 1, "assignments": []}));
-        if idx["assignments"].is_null() {
-            idx["assignments"] = serde_json::json!([]);
+        let mut idx: Index = crate::paths::read_json_or_set_aside(&idx_path).unwrap_or_default();
+        let mut entry = IndexEntry {
+            id: a.id.clone(),
+            workdir: self.workdir.clone(),
+            file: self.path(&a.id),
+            ..Default::default()
+        };
+        entry.update_from(a);
+        match idx
+            .assignments
+            .iter_mut()
+            .find(|e| e.id == a.id && e.workdir == self.workdir)
+        {
+            Some(e) => *e = entry,
+            None => idx.assignments.push(entry),
         }
-        let list = idx["assignments"].as_array_mut().unwrap();
-        let entry = serde_json::json!({
-            "id": a.id, "name": a.name, "agent": a.agent,
-            "agent_session_id": a.agent_session_id,
-            "workdir": self.workdir, "status": a.status,
-            "file": self.path(&a.id), "updated_at": a.updated_at,
-        });
-        let mut replaced = false;
-        for e in list.iter_mut() {
-            if e["id"] == a.id && e["workdir"] == self.workdir.to_string_lossy().as_ref() {
-                *e = entry.clone();
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
-            list.push(entry);
-        }
-        idx["updated_at"] = serde_json::json!(protoagent_protocol::now_rfc3339());
-        crate::paths::atomic_write(
-            Path::new(&idx_path),
-            serde_json::to_vec_pretty(&idx)?.as_slice(),
-        )?;
-        Ok(())
+        idx.updated_at = Some(protoagent_protocol::now_rfc3339());
+        write_index(&idx_path, &idx)
     }
 
     pub fn list(&self) -> Result<Vec<Assignment>> {
@@ -261,20 +319,12 @@ impl Store {
     fn remove_from_index(&self, id: &str) -> Result<()> {
         let _lock = lock_index()?;
         let idx_path = crate::paths::home().join("index.json");
-        let Some(mut idx) = crate::paths::read_json_or_set_aside::<serde_json::Value>(&idx_path)
-        else {
+        let Some(mut idx) = crate::paths::read_json_or_set_aside::<Index>(&idx_path) else {
             return Ok(());
         };
-        if let Some(list) = idx["assignments"].as_array_mut() {
-            list.retain(|e| {
-                !(e["id"] == id && e["workdir"] == self.workdir.to_string_lossy().as_ref())
-            });
-        }
-        crate::paths::atomic_write(
-            Path::new(&idx_path),
-            serde_json::to_vec_pretty(&idx)?.as_slice(),
-        )?;
-        Ok(())
+        idx.assignments
+            .retain(|e| !(e.id == id && e.workdir == self.workdir));
+        write_index(&idx_path, &idx)
     }
 }
 
@@ -368,18 +418,11 @@ pub fn index_reconcile() -> Result<(usize, usize)> {
     let _lock = lock_index()?;
     let idx_path = crate::paths::home().join("index.json");
 
-    let mut idx: serde_json::Value = crate::paths::read_json_or_set_aside(&idx_path)
-        .unwrap_or(serde_json::json!({"version":1,"assignments":[]}));
-    let empty = serde_json::json!([]);
-    let list = idx["assignments"]
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| empty.as_array().unwrap().clone());
-    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut idx: Index = crate::paths::read_json_or_set_aside(&idx_path).unwrap_or_default();
+    let mut out: Vec<IndexEntry> = Vec::new();
     let mut dropped = 0usize;
-    for e in &list {
-        let file = e["file"].as_str().unwrap_or("");
-        let data = match std::fs::read(file) {
+    for mut e in std::mem::take(&mut idx.assignments) {
+        let data = match std::fs::read(&e.file) {
             Ok(d) => d,
             Err(_) => {
                 dropped += 1;
@@ -393,21 +436,14 @@ pub fn index_reconcile() -> Result<(usize, usize)> {
                 continue;
             }
         };
-        let mut e = e.clone();
-        e["name"] = serde_json::json!(a.name);
-        e["agent"] = serde_json::json!(a.agent);
-        e["agent_session_id"] = serde_json::json!(a.agent_session_id);
-        e["status"] = serde_json::json!(a.status);
-        e["updated_at"] = serde_json::json!(a.updated_at);
+        e.update_from(&a);
         out.push(e);
     }
-    idx["assignments"] = serde_json::json!(out);
-    idx["updated_at"] = serde_json::json!(protoagent_protocol::now_rfc3339());
-    crate::paths::atomic_write(
-        Path::new(&idx_path),
-        serde_json::to_vec_pretty(&idx)?.as_slice(),
-    )?;
-    Ok((out.len(), dropped))
+    let kept = out.len();
+    idx.assignments = out;
+    idx.updated_at = Some(protoagent_protocol::now_rfc3339());
+    write_index(&idx_path, &idx)?;
+    Ok((kept, dropped))
 }
 
 /// Псевдо-проект General: `~/.protoagent/general/` (SPEC 3.2).
@@ -463,4 +499,31 @@ pub fn recent_add(workdir: &str, info: &ProjectInfo) -> Result<()> {
     r.projects.truncate(20);
     let p = crate::paths::home().join("recent.json");
     crate::paths::atomic_write(Path::new(&p), serde_json::to_vec_pretty(&r)?.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_written_by_old_code_round_trips() {
+        // exactly what the old `serde_json::Value` code wrote (sync_index + updated_at)
+        let mut old = serde_json::json!({"version": 1, "assignments": [
+            {
+                "id": "a1", "name": "job", "agent": "claude", "agent_session_id": "",
+                "workdir": "/w", "status": "running", "file": "/w/.protoagent/assignments/a1.json",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "a2", "name": "q", "agent": "opencode", "agent_session_id": "ses_1",
+                "workdir": "/v", "status": "created", "file": "/v/.protoagent/assignments/a2.json",
+                "updated_at": "t",
+            },
+        ]});
+        old["updated_at"] = serde_json::json!("2026-01-02T00:00:00Z");
+        let bytes = serde_json::to_vec_pretty(&old).unwrap();
+        let idx: Index = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(idx.assignments[1].status, AssignmentStatus::Created);
+        assert_eq!(serde_json::to_vec_pretty(&idx).unwrap(), bytes);
+    }
 }

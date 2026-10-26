@@ -94,12 +94,12 @@
 
 ## Фаза 4. Типы вместо строк в core
 
-- [ ] **4.1 `DetectKind` enum** (`Sqlite | FileGlob | None`, serde `kebab-case`) вместо
+- [x] **4.1 `DetectKind` enum** (`Sqlite | FileGlob | None`, serde `kebab-case`) вместо
   `detect.kind: String` — 19 сравнений. Неизвестное значение в профиле — ошибка загрузки профиля
   с понятным текстом (сейчас молча «не детектится»). Тест: профили claude/opencode/`none`.
-- [ ] **4.2 `AssignmentStatus` enum** для `Assignment.status` (формат файлов тот же, как с
+- [x] **4.2 `AssignmentStatus` enum** для `Assignment.status` (формат файлов тот же, как с
   `Status` в #21). Тест: старые файлы читаются.
-- [ ] **4.3 Типизированный `index.json`** — `struct Index { version, assignments: Vec<IndexEntry> }`
+- [x] **4.3 Типизированный `index.json`** — `struct Index { version, assignments: Vec<IndexEntry> }`
   вместо `serde_json::Value` в трёх читателях; убирает ручные `idx["assignments"]`.
 
 ## Фаза 5. Документация API

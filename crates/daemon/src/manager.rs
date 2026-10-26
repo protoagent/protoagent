@@ -383,7 +383,7 @@ impl Manager {
         let discover_from = session_id
             .is_empty()
             .then(|| protoagent_core::detect::snapshot(profile, workdir))
-            .filter(|_| profile.detect.kind != "none");
+            .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
         let child = PtyChild::spawn(&cmdline, workdir, &merged_env, 80, 24)?;
 
         let info = SessionInfo {
