@@ -1,0 +1,351 @@
+//! Terminal state of a session kept by the daemon, so a client that attaches gets the screen
+//! as it is now instead of a replay of the log tail.
+//!
+//! Replaying the last 512 KB started mid-screen (garbage until the agent repainted) and lost
+//! the modes the agent set at startup — a TUI then ignored the wheel and clicks. The snapshot
+//! is a stream of escape sequences that puts a blank terminal into the same state: modes,
+//! history, screen cells with their colours, cursor and pen. Clients feed it like any output.
+
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Timeout};
+use std::fmt::Write;
+use std::time::Duration;
+
+/// History lines kept for the snapshot; the full history stays in the log. A cell is ~24 B,
+/// so 1000 lines of 300 columns are ~7 MB per session at most (rows are allocated lazily).
+const HISTORY: usize = 1000;
+
+/// Synchronized output (DEC 2026) is applied as it arrives: a snapshot taken mid-update would
+/// otherwise miss bytes the parser buffered, and the client would never get them.
+#[derive(Default)]
+struct NoSync;
+
+impl Timeout for NoSync {
+    fn set_timeout(&mut self, _: Duration) {}
+    fn clear_timeout(&mut self) {}
+    fn pending_timeout(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub struct Screen {
+    term: Term<VoidListener>,
+    parser: Processor<NoSync>,
+}
+
+impl Screen {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let size = Size {
+            cols: cols.max(1) as usize,
+            rows: rows.max(1) as usize,
+        };
+        let config = Config {
+            scrolling_history: HISTORY,
+            // off by default in alacritty: pushes would be ignored and never reach a snapshot
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        Self {
+            term: Term::new(config, &size, VoidListener),
+            parser: Processor::new(),
+        }
+    }
+
+    pub fn feed(&mut self, data: &[u8]) {
+        self.parser.advance(&mut self.term, data);
+    }
+
+    /// Follows the PTY size, so the snapshot has the geometry the agent draws for.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.term.resize(Size {
+            cols: cols.max(1) as usize,
+            rows: rows.max(1) as usize,
+        });
+    }
+
+    /// Escape sequences that recreate the current state in a blank terminal of the same size.
+    ///
+    /// shortcut: the scroll region (DECSTBM) is private in alacritty and is not restored; the
+    /// UI's resize ping-pong after attach makes TUIs repaint and set it again.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mode = *self.term.mode();
+        let mut out = String::from("\x1b[0m");
+        // modes first: the alternate screen decides where the cells below are drawn
+        if mode.contains(TermMode::ALT_SCREEN) {
+            out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
+        }
+        for (flag, dec) in [
+            (TermMode::APP_CURSOR, 1),
+            (TermMode::MOUSE_REPORT_CLICK, 1000),
+            (TermMode::MOUSE_DRAG, 1002),
+            (TermMode::MOUSE_MOTION, 1003),
+            (TermMode::FOCUS_IN_OUT, 1004),
+            (TermMode::UTF8_MOUSE, 1005),
+            (TermMode::SGR_MOUSE, 1006),
+            (TermMode::ALTERNATE_SCROLL, 1007),
+            (TermMode::BRACKETED_PASTE, 2004),
+        ] {
+            if mode.contains(flag) {
+                let _ = write!(out, "\x1b[?{dec}h");
+            }
+        }
+        if !mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7l");
+        }
+        if mode.contains(TermMode::APP_KEYPAD) {
+            out.push_str("\x1b=");
+        }
+        if mode.contains(TermMode::INSERT) {
+            out.push_str("\x1b[4h");
+        }
+        if mode.contains(TermMode::LINE_FEED_NEW_LINE) {
+            out.push_str("\x1b[20h");
+        }
+        let kitty = kitty_flags(mode);
+        if kitty != 0 {
+            let _ = write!(out, "\x1b[>{kitty}u");
+        }
+
+        // history then screen, one line after another: the client scrolls the history into
+        // its own scrollback and keeps the last screen-full in view
+        let grid = self.term.grid();
+        let (rows, cols) = (grid.screen_lines(), grid.columns());
+        let first = -(grid.history_size() as i32);
+        let mut pen = Pen::default();
+        for line in first..rows as i32 {
+            if line > first {
+                out.push_str("\r\n");
+            }
+            let row = &grid[Line(line)];
+            // trailing blank default cells are not drawn
+            let end = (0..cols)
+                .rev()
+                .find(|&c| !is_blank(&row[Column(c)]))
+                .map_or(0, |c| c + 1);
+            for c in 0..end {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                pen.set(&mut out, cell);
+                out.push(if cell.flags.contains(Flags::HIDDEN) {
+                    ' '
+                } else {
+                    cell.c
+                });
+                if let Some(zw) = cell.zerowidth() {
+                    out.extend(zw);
+                }
+            }
+        }
+
+        // cursor, its shape and visibility, and the pen the agent writes with next
+        let cursor = &grid.cursor;
+        pen.set(&mut out, &cursor.template);
+        let _ = write!(
+            out,
+            "\x1b[{};{}H",
+            cursor.point.line.0 + 1,
+            cursor.point.column.0 + 1
+        );
+        let style = self.term.cursor_style();
+        let shape = match style.shape {
+            CursorShape::Underline => 4,
+            CursorShape::Beam => 6,
+            _ => 2,
+        } - style.blinking as u8;
+        let _ = write!(out, "\x1b[{shape} q");
+        if !mode.contains(TermMode::SHOW_CURSOR) {
+            out.push_str("\x1b[?25l");
+        }
+        out.into_bytes()
+    }
+}
+
+/// Kitty keyboard progressive-enhancement flags (`CSI > flags u`) from the terminal mode.
+fn kitty_flags(mode: TermMode) -> u8 {
+    [
+        (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+        (TermMode::REPORT_EVENT_TYPES, 2),
+        (TermMode::REPORT_ALTERNATE_KEYS, 4),
+        (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+        (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+    ]
+    .iter()
+    .filter(|(f, _)| mode.contains(*f))
+    .map(|(_, b)| b)
+    .sum()
+}
+
+fn is_blank(cell: &Cell) -> bool {
+    cell.c == ' '
+        && cell.zerowidth().is_none()
+        && cell.bg == Color::Named(NamedColor::Background)
+        && !cell
+            .flags
+            .intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+}
+
+/// SGR state already sent; a cell only emits what changed (a full reset when anything did).
+#[derive(PartialEq)]
+struct Pen {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    flags: Flags,
+}
+
+impl Default for Pen {
+    fn default() -> Self {
+        Self {
+            fg: None,
+            bg: None,
+            flags: Flags::empty(),
+        }
+    }
+}
+
+impl Pen {
+    fn set(&mut self, out: &mut String, cell: &Cell) {
+        const STYLE: Flags = Flags::BOLD
+            .union(Flags::DIM)
+            .union(Flags::ITALIC)
+            .union(Flags::ALL_UNDERLINES)
+            .union(Flags::INVERSE)
+            .union(Flags::HIDDEN)
+            .union(Flags::STRIKEOUT);
+        let want = Pen {
+            fg: Some(cell.fg),
+            bg: Some(cell.bg),
+            flags: cell.flags & STYLE,
+        };
+        if *self == want {
+            return;
+        }
+        out.push_str("\x1b[0");
+        for (f, code) in [
+            (Flags::BOLD, "1"),
+            (Flags::DIM, "2"),
+            (Flags::ITALIC, "3"),
+            (Flags::INVERSE, "7"),
+            (Flags::HIDDEN, "8"),
+            (Flags::STRIKEOUT, "9"),
+        ] {
+            if want.flags.contains(f) {
+                out.push(';');
+                out.push_str(code);
+            }
+        }
+        if want.flags.intersects(Flags::ALL_UNDERLINES) {
+            out.push_str(";4");
+        }
+        sgr_color(out, cell.fg, true);
+        sgr_color(out, cell.bg, false);
+        out.push('m');
+        *self = want;
+    }
+}
+
+fn sgr_color(out: &mut String, c: Color, fg: bool) {
+    let base = if fg { 30 } else { 40 };
+    match c {
+        Color::Named(n) if (n as usize) < 8 => {
+            let _ = write!(out, ";{}", base + n as usize);
+        }
+        Color::Named(n) if (n as usize) < 16 => {
+            let _ = write!(out, ";{}", base + 60 + n as usize - 8);
+        }
+        // Foreground, Background, Cursor, dim variants: the terminal's defaults
+        Color::Named(_) => {}
+        Color::Indexed(i) => {
+            let _ = write!(out, ";{};5;{i}", base + 8);
+        }
+        Color::Spec(rgb) => {
+            let _ = write!(out, ";{};2;{};{};{}", base + 8, rgb.r, rgb.g, rgb.b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds the snapshot into a blank terminal of the same size.
+    fn replay(snap: &[u8], cols: u16, rows: u16) -> Screen {
+        let mut s = Screen::new(cols, rows);
+        s.feed(snap);
+        s
+    }
+
+    fn text(s: &Screen, line: i32) -> String {
+        let g = s.term.grid();
+        (0..g.columns())
+            .map(|c| g[Line(line)][Column(c)].c)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn snapshot_recreates_screen_cursor_and_colors() {
+        let mut s = Screen::new(20, 4);
+        s.feed(b"plain\r\n\x1b[1;31mred bold\x1b[0m\r\n\x1b[38;2;1;2;3mrgb\x1b[0m");
+        s.feed(b"\x1b[2;3H"); // cursor to row 2, col 3
+        let r = replay(&s.snapshot(), 20, 4);
+        assert_eq!(text(&r, 0), "plain");
+        assert_eq!(text(&r, 1), "red bold");
+        assert_eq!(text(&r, 2), "rgb");
+        let cell = &r.term.grid()[Line(1)][Column(0)];
+        assert_eq!(cell.fg, Color::Named(NamedColor::Red));
+        assert!(cell.flags.contains(Flags::BOLD));
+        assert!(
+            matches!(r.term.grid()[Line(2)][Column(0)].fg, Color::Spec(c) if (c.r, c.g, c.b) == (1, 2, 3))
+        );
+        let p = r.term.grid().cursor.point;
+        assert_eq!((p.line.0, p.column.0), (1, 2));
+    }
+
+    #[test]
+    fn snapshot_keeps_history_and_modes() {
+        let mut s = Screen::new(10, 3);
+        // opencode at startup: alt screen, mouse, bracketed paste, kitty keyboard
+        s.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        let r = replay(&s.snapshot(), 10, 3);
+        assert_eq!(text(&r, -2), "one", "history scrolled into the client");
+        assert_eq!(text(&r, 2), "five");
+
+        s.feed(b"\x1b[?1049h\x1b[?1000;1006h\x1b[?2004h\x1b[>1uTUI");
+        let r = replay(&s.snapshot(), 10, 3);
+        let m = *r.term.mode();
+        assert!(
+            m.contains(TermMode::ALT_SCREEN | TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE)
+        );
+        assert!(m.contains(TermMode::BRACKETED_PASTE | TermMode::DISAMBIGUATE_ESC_CODES));
+        // the alt screen kept the cursor where the main one had it (after "five")
+        for line in 0..3 {
+            assert_eq!(text(&r, line), text(&s, line), "line {line}");
+        }
+        assert_eq!(text(&r, 2).trim(), "TUI");
+    }
+}

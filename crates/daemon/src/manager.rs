@@ -198,6 +198,11 @@ impl Manager {
                 None,
                 &logs,
             );
+            // a stopped session shows its last screen: rebuild it once from the log tail
+            {
+                let tail = session.log.lock().unwrap().tail(512 * 1024);
+                session.screen.lock().unwrap().feed(&tail);
+            }
             reg.insert(session.name.clone(), Arc::new(session));
         }
         was_running
@@ -463,7 +468,7 @@ impl Manager {
                                     // хвост и подписывается атомарно — без дыр и дублей
                                     let mut log = session.log.lock().unwrap();
                                     log.append(&buf[..n]);
-                                    session.modes.lock().unwrap().feed(&buf[..n]);
+                                    session.screen.lock().unwrap().feed(&buf[..n]);
                                     session.hub.broadcast(&HubEvent::Output(buf[..n].to_vec()));
                                 }
                                 let added = extractor.feed(&buf[..n]);
@@ -605,7 +610,7 @@ impl Manager {
     }
 
     pub fn session_resize(&self, name: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
-        self.running_child(name)?.1.resize(cols, rows)
+        self.running_child(name)?.0.resize(cols, rows)
     }
 
     pub fn artifacts(&self, name: &str) -> anyhow::Result<serde_json::Value> {

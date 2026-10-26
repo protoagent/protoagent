@@ -8,6 +8,7 @@ name = "protoagentd"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = "0.25"
 protoagent-protocol = { path = "../protocol" }
 protoagent-core = { path = "../core" }
 serde = { workspace = true }
