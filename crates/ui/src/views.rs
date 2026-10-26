@@ -298,8 +298,9 @@ fn rail(app: &App) -> El<'_> {
             let open_id = app.ws.focused_id();
             for (i, a) in p.assignments.iter().enumerate() {
                 let status = a.effective_status(&p.daemon_status);
-                let active =
-                    matches!(app.screen, Screen::Terminal) && open_id == Some(a.id.as_str());
+                let active = (matches!(app.screen, Screen::Terminal)
+                    && open_id == Some(a.id.as_str()))
+                    || app.sess_drag.as_deref() == Some(a.id.as_str());
                 let (title, role) = session_label(p, a);
                 let mut name = column![fit_text(
                     title,
@@ -311,7 +312,8 @@ fn rail(app: &App) -> El<'_> {
                 if let Some(role) = role {
                     name = name.push(fit_text(role, 11.0, theme::FG_FAINT));
                 }
-                col = col.push(w::accent_left(
+                // без on_press у кнопки: нажатие/отпускание ловит mouse_area — клик или перенос
+                let item = w::accent_left(
                     w::btn(
                         row![w::dot(&status), name]
                             // Ctrl зажат — номер для Ctrl+1…0
@@ -324,12 +326,36 @@ fn rail(app: &App) -> El<'_> {
                         B::Item { active },
                     )
                     .width(Length::Fill)
-                    .on_press(Msg::OpenTerminal {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
+                    // у кнопки без on_press нет своего hover — рисуем по sess_hover
+                    .style({
+                        let hover = app.sess_hover.as_deref() == Some(a.id.as_str());
+                        move |_, st| {
+                            w::button_style(
+                                B::Item { active },
+                                if hover { iced::widget::button::Status::Hovered } else { st },
+                            )
+                        }
                     }),
                     active,
-                ));
+                );
+                col = col.push(
+                    iced::widget::mouse_area(item)
+                        .interaction(if app.sess_drag.is_some() {
+                            iced::mouse::Interaction::Grabbing
+                        } else {
+                            iced::mouse::Interaction::Pointer
+                        })
+                        .on_press(Msg::SessPress(a.id.clone()))
+                        .on_enter(Msg::SessEnter {
+                            path: p.path.clone(),
+                            id: a.id.clone(),
+                        })
+                        .on_exit(Msg::SessExit(a.id.clone()))
+                        .on_release(Msg::SessRelease {
+                            path: p.path.clone(),
+                            id: a.id.clone(),
+                        }),
+                );
             }
         }
         Some(_) => {

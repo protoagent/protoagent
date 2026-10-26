@@ -438,6 +438,9 @@ pub struct UiState {
     pub rail_w: f32,
     #[serde(default = "default_insp_w")]
     pub insp_w: f32,
+    /// ручной порядок сессий в левой панели: путь проекта → id
+    #[serde(default)]
+    pub order: HashMap<String, Vec<String>>,
     /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
     #[serde(default = "default_ctrl_scroll")]
     pub ctrl_scroll: u32,
@@ -511,6 +514,7 @@ impl Default for UiState {
             launch: Default::default(),
             rail_w: default_rail_w(),
             insp_w: default_insp_w(),
+            order: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,
             scale: default_scale(),

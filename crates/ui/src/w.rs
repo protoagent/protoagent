@@ -68,7 +68,7 @@ pub fn btn_text<'a, M: Clone + 'a>(label: impl Into<String>, size: f32, kind: Ki
     btn(t, kind)
 }
 
-fn button_style(kind: Kind, status: button::Status) -> button::Style {
+pub fn button_style(kind: Kind, status: button::Status) -> button::Style {
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let base = button::Style {
         background: Some(Background::Color(theme::BG_RAISE)),

@@ -333,6 +333,12 @@ pub enum Msg {
     RestartUi,
     /// Some(true) — тянем границу левой панели, Some(false) — правой, None — отпустили
     PanelDrag(Option<bool>),
+    /// перетаскивание сессии в левой панели: нажали / отпустили над сессией
+    SessPress(String),
+    SessRelease { path: String, id: String },
+    /// курсор вошёл на сессию (во время переноса — сразу меняем местами)
+    SessEnter { path: String, id: String },
+    SessExit(String),
     RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
     Sync,
@@ -444,6 +450,11 @@ pub struct App {
     pub rail_w: f32,
     pub panel_drag: Option<bool>,
     pub insp_w: f32,
+    pub order: HashMap<String, Vec<String>>,
+    pub sess_drag: Option<String>,
+    /// за этот перенос порядок уже менялся (тогда отпускание — не клик)
+    pub sess_moved: bool,
+    pub sess_hover: Option<String>,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     /// скорость вывода: id → (байт на прошлом опросе, когда, байт/с)
@@ -485,6 +496,10 @@ impl Default for App {
             rail_w: views::RAIL_W,
             panel_drag: None,
             insp_w: views::INSPECTOR_W,
+            order: HashMap::new(),
+            sess_drag: None,
+            sess_moved: false,
+            sess_hover: None,
             selected: None,
             rates: HashMap::new(),
             window_w: 1440.0,
@@ -530,6 +545,7 @@ impl App {
             launch: ui.launch.clone(),
             rail_w: ui.rail_w.clamp(160.0, 520.0),
             insp_w: ui.insp_w.clamp(220.0, 640.0),
+            order: ui.order.clone(),
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             restore: Some(ui.clone()),
@@ -634,6 +650,7 @@ impl App {
                 launch: self.launch.clone(),
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
+                order: self.order.clone(),
                 ..self.saved.clone()
             };
         }
@@ -650,6 +667,7 @@ impl App {
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
+            order: self.order.clone(),
         }
     }
 
@@ -810,8 +828,14 @@ impl App {
                     },
                 )
             }
-            Msg::ProjectLoaded(state, navigate) => {
+            Msg::ProjectLoaded(mut state, navigate) => {
                 let path = state.path.clone();
+                if let Some(ord) = self.order.get(&path) {
+                    // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
+                    state.assignments.sort_by_key(|a| {
+                        ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
+                    });
+                }
                 self.track_rates(&state);
                 self.states.insert(path.clone(), state);
                 if navigate {
@@ -1031,6 +1055,56 @@ impl App {
             }
             Msg::PanelDrag(side) => {
                 self.panel_drag = side;
+                if self.sess_drag.take().is_some() && self.sess_moved {
+                    data::save_ui_state(&self.ui_state());
+                }
+                Task::none()
+            }
+            Msg::SessPress(id) => {
+                self.sess_drag = Some(id);
+                self.sess_moved = false;
+                Task::none()
+            }
+            Msg::SessExit(id) => {
+                if self.sess_hover.as_deref() == Some(id.as_str()) {
+                    self.sess_hover = None;
+                }
+                Task::none()
+            }
+            Msg::SessEnter { path, id } => {
+                self.sess_hover = Some(id.clone());
+                let Some(from) = self.sess_drag.clone().filter(|f| *f != id) else {
+                    return Task::none();
+                };
+                let Some(p) = self.states.get_mut(&path) else {
+                    return Task::none();
+                };
+                let list = &mut p.assignments;
+                if let (Some(i), Some(j)) = (
+                    list.iter().position(|a| a.id == from),
+                    list.iter().position(|a| a.id == id),
+                ) {
+                    let a = list.remove(i);
+                    list.insert(j, a);
+                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск при отпускании
+                    self.order
+                        .insert(path, list.iter().map(|a| a.id.clone()).collect());
+                    self.sess_moved = true;
+                }
+                Task::none()
+            }
+            Msg::SessRelease { path, id } => {
+                self.panel_drag = None;
+                let Some(from) = self.sess_drag.take() else {
+                    return Task::none();
+                };
+                if self.sess_moved {
+                    data::save_ui_state(&self.ui_state());
+                    return Task::none();
+                }
+                if from == id {
+                    return self.update(Msg::OpenTerminal { path, id });
+                }
                 Task::none()
             }
             Msg::RailResize(p) => {
