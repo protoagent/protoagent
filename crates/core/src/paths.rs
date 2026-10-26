@@ -85,7 +85,27 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::File::create(&tmp)?.write_all(data)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    // without it a power cut after the rename can leave an empty file in place of the old one
+    f.sync_all()?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Reads a JSON state file. A file that does not parse (cut short by a crash or a power cut)
+/// is moved aside to `<file>.bad` instead of being treated as empty — the next write would
+/// otherwise overwrite it and the data (session list, index) would be gone for good.
+pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let data = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&data) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            eprintln!("[protoagent] {} is damaged ({e}); kept as {:?}", path.display(), bad);
+            let _ = std::fs::rename(path, &bad);
+            None
+        }
+    }
 }

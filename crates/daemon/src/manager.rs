@@ -164,10 +164,9 @@ impl Manager {
     /// Возвращает имена сессий, которые были running (кандидаты resume-on-start).
     pub fn load_persisted(&self) -> Vec<String> {
         let path = protoagent_core::paths::sessions_file();
-        let Ok(data) = std::fs::read(&path) else {
-            return Vec::new();
-        };
-        let Ok(infos) = serde_json::from_slice::<Vec<SessionInfo>>(&data) else {
+        let Some(infos) =
+            protoagent_core::paths::read_json_or_set_aside::<Vec<SessionInfo>>(&path)
+        else {
             return Vec::new();
         };
         let mut was_running = Vec::new();
