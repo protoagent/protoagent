@@ -2931,6 +2931,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "swash",
  "tokio",
 ]
 
