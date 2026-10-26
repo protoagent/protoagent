@@ -415,7 +415,10 @@ fn attach_stream(
     }
 
     session.hub.unsubscribe(sub_id);
-    // закрытие сокета (drop r/w) остановит input-поток
+    // input-поток висит в read_frame, а r/w закроются только после join — без shutdown
+    // взаимная блокировка: хаб отцепил отставшего клиента, клиент ждёт данных вечно.
+    // EOF → клиент переподключается с cursor и получает Gap + хвост.
+    let _ = r.shutdown(std::net::Shutdown::Both);
     let _ = input_thread.join();
 }
 
