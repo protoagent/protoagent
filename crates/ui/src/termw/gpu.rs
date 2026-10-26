@@ -290,7 +290,8 @@ impl Geo {
                 let Some(e) = atlas.get(queue, g.c, g.style) else {
                     continue;
                 };
-                let x0 = self.sx(g.x) + e.left as f32;
+                // the spacing is split evenly around the glyph
+                let x0 = self.sx(g.x + super::LETTER_SPACING / 2.0) + e.left as f32;
                 let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
                 (e, [x0, y0, x0 + e.w as f32, y0 + e.h as f32])
             };

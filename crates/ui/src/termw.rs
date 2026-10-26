@@ -24,8 +24,12 @@ mod boxdraw;
 pub mod gpu;
 
 pub const FONT_SIZE: f32 = 13.0;
-/// JetBrains Mono: advance = 600/1000 em — ячейка ровно по метрике шрифта
-pub const CELL_W: f32 = FONT_SIZE * 0.6;
+/// Extra space between letters, logical px. The bare advance (8.97 px at 1.15×) read as
+/// cramped next to Warp; Warp's own pitch (~10 px, i.e. 1.0 here) looked too loose with our
+/// thinner strokes, and thickening them to match looked monotonous — 0.5 was chosen by eye.
+pub const LETTER_SPACING: f32 = 0.5;
+/// JetBrains Mono: advance = 600/1000 em, plus the letter spacing
+pub const CELL_W: f32 = FONT_SIZE * 0.6 + LETTER_SPACING;
 pub const CELL_H: f32 = 17.5;
 /// отступ сетки внутри виджета (прототип #term-body: 12px 16px)
 pub const PAD_X: f32 = 6.0;
