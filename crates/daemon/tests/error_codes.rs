@@ -29,16 +29,35 @@ fn missing_session_is_reported_by_code() {
     let workdir = home.join("work");
     let agents = workdir.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();
-    std::fs::write(agents.join("quick.toml"), "name = \"quick\"\nlaunch = \"true\"\n\n[detect]\nkind = \"none\"\n").unwrap();
+    std::fs::write(
+        agents.join("quick.toml"),
+        "name = \"quick\"\nlaunch = \"true\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
 
     // attach (the window's terminal worker) and a control request, to a session that is gone
-    let e = Connection::connect().unwrap().attach_at("gone", 0).err().expect("attach fails");
+    let e = Connection::connect()
+        .unwrap()
+        .attach_at("gone", 0)
+        .err()
+        .expect("attach fails");
     assert!(is_not_found(&e), "attach: {e:#}");
-    let e = Connection::connect().unwrap().call_stop("gone").unwrap_err();
+    let e = Connection::connect()
+        .unwrap()
+        .call_stop("gone")
+        .unwrap_err();
     assert!(is_not_found(&e), "stop: {e:#}");
 
     // another error is not mistaken for "not found"
-    manager.create("q", "quick", &workdir.to_string_lossy(), None, BTreeMap::new()).unwrap();
+    manager
+        .create(
+            "q",
+            "quick",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
     let t0 = std::time::Instant::now();
     while manager.reg.get("q").unwrap().status() == protoagent_protocol::Status::Running {
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));

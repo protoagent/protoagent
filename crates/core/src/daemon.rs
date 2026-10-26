@@ -40,7 +40,12 @@ pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
 /// session id if it was unknown, the time it was opened, status running.
 pub fn open_assignment(conn: &mut Connection, store: &Store, key: &str) -> Result<Assignment> {
     let mut a = store.get(key)?;
-    let info = conn.ensure(&a.id, &a.agent, &a.workdir, Some(a.agent_session_id.clone()))?;
+    let info = conn.ensure(
+        &a.id,
+        &a.agent,
+        &a.workdir,
+        Some(a.agent_session_id.clone()),
+    )?;
     if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
         a.agent_session_id = info.agent_session_id;
     }

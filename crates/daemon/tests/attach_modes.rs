@@ -39,7 +39,15 @@ fn full_tail_attach_restores_modes() {
             }
         });
     }
-    manager.create("tui", "tui", &workdir.to_string_lossy(), None, BTreeMap::new()).expect("create");
+    manager
+        .create(
+            "tui",
+            "tui",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
+        .expect("create");
     let session = manager.reg.get("tui").unwrap();
     let t0 = Instant::now();
     while session.out_bytes.load(Ordering::Relaxed) < 700_000 {

@@ -39,7 +39,13 @@ fn flood_reaches_the_client() {
         });
     }
     manager
-        .create("flood", "flood", &workdir.to_string_lossy(), None, BTreeMap::new())
+        .create(
+            "flood",
+            "flood",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
         .expect("create");
     let session = manager.reg.get("flood").unwrap();
 
@@ -57,7 +63,9 @@ fn flood_reaches_the_client() {
                 got += d.len() as u64;
                 frames += 1;
             }) {
-                Ok(Some(AttachEvent::Gap { .. })) | Ok(Some(AttachEvent::TailEnd { .. })) | Ok(_) => {}
+                Ok(Some(AttachEvent::Gap { .. }))
+                | Ok(Some(AttachEvent::TailEnd { .. }))
+                | Ok(_) => {}
                 Err(_) => {
                     drops += 1;
                     break;

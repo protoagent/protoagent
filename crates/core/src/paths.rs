@@ -103,7 +103,11 @@ pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Op
         Err(e) => {
             let mut bad = path.as_os_str().to_owned();
             bad.push(".bad");
-            eprintln!("[protoagent] {} is damaged ({e}); kept as {:?}", path.display(), bad);
+            eprintln!(
+                "[protoagent] {} is damaged ({e}); kept as {:?}",
+                path.display(),
+                bad
+            );
             let _ = std::fs::rename(path, &bad);
             None
         }

@@ -52,27 +52,53 @@ fn kill9_leaves_no_zombies_and_resume_works() {
     )
     .unwrap();
     manager
-        .create("tree", "tree", &workdir.to_string_lossy(), None, BTreeMap::new())
+        .create(
+            "tree",
+            "tree",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
         .expect("create");
     let session = manager.reg.get("tree").unwrap();
     let leader = session.child.lock().unwrap().as_ref().unwrap().pid;
     // the agent's process group: the leader and both sleeps
-    let group = || procs().into_iter().filter(|&p| stat(p).is_some_and(|(st, _, g)| g == leader && st != 'Z')).collect::<Vec<_>>();
-    wait_for("agent children started", Duration::from_secs(5), || group().len() >= 3);
+    let group = || {
+        procs()
+            .into_iter()
+            .filter(|&p| stat(p).is_some_and(|(st, _, g)| g == leader && st != 'Z'))
+            .collect::<Vec<_>>()
+    };
+    wait_for("agent children started", Duration::from_secs(5), || {
+        group().len() >= 3
+    });
 
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(leader), nix::sys::signal::SIGKILL).unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(leader),
+        nix::sys::signal::SIGKILL,
+    )
+    .unwrap();
 
-    wait_for("status failed", Duration::from_secs(5), || session.snapshot().status == protoagent_protocol::Status::Failed);
-    wait_for("process group gone", Duration::from_secs(5), || group().is_empty());
+    wait_for("status failed", Duration::from_secs(5), || {
+        session.snapshot().status == protoagent_protocol::Status::Failed
+    });
+    wait_for("process group gone", Duration::from_secs(5), || {
+        group().is_empty()
+    });
     let me = std::process::id() as i32;
     wait_for("no zombie children", Duration::from_secs(5), || {
-        !procs().into_iter().any(|p| stat(p).is_some_and(|(st, pp, _)| st == 'Z' && pp == me))
+        !procs()
+            .into_iter()
+            .any(|p| stat(p).is_some_and(|(st, pp, _)| st == 'Z' && pp == me))
     });
 
     // restart registers a new session object
     manager.restart("tree", None).expect("resume");
     wait_for("running again", Duration::from_secs(5), || {
-        manager.reg.get("tree").is_ok_and(|s| s.snapshot().status == protoagent_protocol::Status::Running)
+        manager
+            .reg
+            .get("tree")
+            .is_ok_and(|s| s.snapshot().status == protoagent_protocol::Status::Running)
     });
     let _ = manager.stop("tree");
 }

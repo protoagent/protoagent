@@ -332,7 +332,11 @@ fn rail(app: &App) -> El<'_> {
                         move |_, st| {
                             w::button_style(
                                 B::Item { active },
-                                if hover { iced::widget::button::Status::Hovered } else { st },
+                                if hover {
+                                    iced::widget::button::Status::Hovered
+                                } else {
+                                    st
+                                },
                             )
                         }
                     }),
@@ -905,7 +909,10 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
             None => format!("no limit · {peak} — set limits"),
         },
     );
-    let usage: El = match p.info_of(&a.id).filter(|i| i.status == protoagent_protocol::Status::Running) {
+    let usage: El = match p
+        .info_of(&a.id)
+        .filter(|i| i.status == protoagent_protocol::Status::Running)
+    {
         Some(i) => res_stats(i).wrap().into(),
         None => w::t("—", 12.0, theme::FG_FAINT).into(),
     };
@@ -1233,9 +1240,11 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen, focused: bool) -> El<'a> {
         }
         let id = id.clone();
         // shader draws the grid; the canvas on top handles input, the hover link and the scrollbar
-        let grid = iced::widget::shader(gpu::Grid { shared: Arc::clone(&shared) })
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let grid = iced::widget::shader(gpu::Grid {
+            shared: Arc::clone(&shared),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
         // canvas по умолчанию 100×100 px — растягиваем на всю область
         let canvas: El = iced::Element::new(
             iced::widget::canvas(TerminalWidget::new(Arc::clone(&shared), ctrl_scroll))

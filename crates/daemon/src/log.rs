@@ -164,7 +164,11 @@ mod tests {
         log.append(b"END");
         let t = std::time::Instant::now();
         let tail = log.tail(8);
-        assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
         assert_eq!(tail, b"\0\0\0\0\0END");
         let _ = std::fs::remove_dir_all(&dir);
     }

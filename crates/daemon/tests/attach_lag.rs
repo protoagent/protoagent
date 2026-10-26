@@ -28,7 +28,13 @@ fn lagging_attach_client_gets_eof() {
     )
     .unwrap();
     manager
-        .create("flood", "flood", &workdir.to_string_lossy(), None, BTreeMap::new())
+        .create(
+            "flood",
+            "flood",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
         .expect("create");
 
     let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
@@ -61,7 +67,10 @@ fn lagging_attach_client_gets_eof() {
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let eof = loop {
-        assert!(Instant::now() < deadline, "нет EOF: клиент завис бы навсегда");
+        assert!(
+            Instant::now() < deadline,
+            "нет EOF: клиент завис бы навсегда"
+        );
         match read_frame(&mut s) {
             Ok(_) => continue,
             Err(protoagent_protocol::FrameError::Io(e))
@@ -70,7 +79,10 @@ fn lagging_attach_client_gets_eof() {
                 break true
             }
             Err(protoagent_protocol::FrameError::Io(e))
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
             {
                 break false
             }

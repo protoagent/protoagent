@@ -2,9 +2,9 @@
 //! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
 mod data;
-mod termworker;
 mod modal;
 mod palette;
+mod termworker;
 mod views;
 mod w;
 mod workspace;
@@ -15,12 +15,12 @@ use iced::{keyboard, Element, Subscription, Task};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_protocol::client::{self, Connection};
+use protoagent_ui_lib::termw::input::{app_cursor_keys, key_to_input, paste_bytes};
 use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;
 use std::collections::HashMap;
-pub use workspace::{TermScreen, Workspace};
-use protoagent_ui_lib::termw::input::{app_cursor_keys, key_to_input, paste_bytes};
 use termworker::{debug, term_cmd, Conn, TermCmd};
+pub use workspace::{TermScreen, Workspace};
 
 // ═══ модель ═══
 
@@ -128,9 +128,15 @@ pub enum Msg {
     PanelDrag(Option<bool>),
     /// перетаскивание сессии в левой панели: нажали / отпустили над сессией
     SessPress(String),
-    SessRelease { path: String, id: String },
+    SessRelease {
+        path: String,
+        id: String,
+    },
     /// курсор вошёл на сессию (во время переноса — сразу меняем местами)
-    SessEnter { path: String, id: String },
+    SessEnter {
+        path: String,
+        id: String,
+    },
     SessExit(String),
     RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
@@ -605,9 +611,9 @@ impl App {
                 let path = state.path.clone();
                 if let Some(ord) = self.order.get(&path) {
                     // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
-                    state.assignments.sort_by_key(|a| {
-                        ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
-                    });
+                    state
+                        .assignments
+                        .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
                 }
                 self.track_rates(&state);
                 self.states.insert(path.clone(), state);
@@ -736,10 +742,9 @@ impl App {
                         let store = Store::open(&path)?;
                         // Restart из терминала работающей сессии = stop + resume
                         if let Ok(mut c) = Connection::connect() {
-                            if c.list()?
-                                .iter()
-                                .any(|i| i.name == i2 && i.status == protoagent_protocol::Status::Running)
-                            {
+                            if c.list()?.iter().any(|i| {
+                                i.name == i2 && i.status == protoagent_protocol::Status::Running
+                            }) {
                                 c.call_stop(&i2)?;
                             }
                         }
