@@ -41,23 +41,35 @@ impl Manager {
             .spawn(move || {
                 let any = nix::unistd::Pid::from_raw(-1);
                 loop {
-                    match nix::sys::wait::waitpid(any, None) {
-                        Ok(nix::sys::wait::WaitStatus::Exited(pid, code)) => {
-                            reg.exits.lock().unwrap().insert(pid.as_raw(), code);
-                        }
+                    let exited = match nix::sys::wait::waitpid(any, None) {
+                        Ok(nix::sys::wait::WaitStatus::Exited(pid, code)) => Some((pid, code)),
                         Ok(nix::sys::wait::WaitStatus::Signaled(pid, sig, _)) => {
-                            reg.exits
-                                .lock()
-                                .unwrap()
-                                .insert(pid.as_raw(), -(sig as i32));
+                            Some((pid, -(sig as i32)))
                         }
-                        Ok(_) => {}
+                        Ok(_) => None,
                         // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
                         // 500 мс < таймаута wait_exit_code (1500 мс)
                         Err(nix::errno::Errno::ECHILD) => {
                             std::thread::sleep(Duration::from_millis(500));
+                            None
                         }
-                        Err(_) => {}
+                        Err(_) => None,
+                    };
+                    let Some((pid, code)) = exited else { continue };
+                    reg.exits.lock().unwrap().insert(pid.as_raw(), code);
+                    // The session leader is gone but its children may still hold the PTY open
+                    // (those that ignore SIGHUP: MCP and dev servers): the reader never sees
+                    // EOF and the session would stay "running" forever. Same as stop():
+                    // SIGTERM the group, SIGKILL whatever is left a second later.
+                    let leader = reg.sessions.lock().unwrap().values().find_map(|s| {
+                        s.child.lock().unwrap().clone().filter(|c| c.pid == pid.as_raw())
+                    });
+                    if let Some(child) = leader {
+                        child.terminate();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(1));
+                            child.kill();
+                        });
                     }
                 }
             })
