@@ -370,7 +370,7 @@ fn grid_point(s: &TermShared, col: usize, row: usize) -> GPoint {
 }
 
 impl TerminalWidget {
-    /// Логика ввода в терминах iced 0.13 (`Status` + сообщение); `Program::update` переводит в `Action`.
+    /// Input handling in iced 0.13 terms (`Status` + message); `Program::update` maps it to an `Action`.
     fn handle<M: From<TermWidgetMsg>>(
         &self,
         st: &mut WidgetState,

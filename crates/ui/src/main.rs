@@ -61,8 +61,8 @@ pub enum Conn {
     Lost,
 }
 
-/// Данные подписки терминала: iced различает подписки по хэшу данных — хэш только от id сессии
-/// (панель закрыли → подписка снята → воркер выходит).
+/// Terminal subscription data: iced tells subscriptions apart by the data hash, so only the
+/// session id is hashed (pane closed → subscription dropped → worker exits).
 struct TermSub {
     id: String,
     path: String,
