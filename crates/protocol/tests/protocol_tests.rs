@@ -41,11 +41,15 @@ fn wire_request_flatten_parse() {
 fn attach_cursor_params_serialize() {
     let v = serde_json::to_value(Request::Attach {
         name: "s".into(),
-        after_gen: 0,
         after_off: 12345,
     })
     .unwrap();
     assert_eq!(v["after_off"], 12345);
+    assert!(v.get("after_gen").is_none(), "the unused field is gone from the wire");
+    // an older client still sending it is understood
+    let old: Request =
+        serde_json::from_str(r#"{"action":"attach","name":"s","after_gen":0,"after_off":7}"#).unwrap();
+    assert!(matches!(old, Request::Attach { after_off: 7, .. }));
 }
 
 #[test]

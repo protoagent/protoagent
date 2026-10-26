@@ -279,7 +279,6 @@ impl Connection {
         let id = self.next;
         let req = serde_json::to_value(Request::Attach {
             name: name.into(),
-            after_gen: 0,
             after_off,
         })?;
         let mut v = req;

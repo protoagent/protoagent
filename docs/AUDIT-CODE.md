@@ -115,7 +115,7 @@
 
 ## Nice to have
 
-- [ ] **12. Поле протокола `after_gen` не используется** (`crates/protocol/src/lib.rs`
+- [x] **12. Поле протокола `after_gen` не используется** (`crates/protocol/src/lib.rs`
   `Request::Attach`)
   - **Проблема:** демон игнорирует (`after_gen: _`), клиенты шлют 0 — путает логику
     переподключения.

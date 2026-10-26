@@ -169,7 +169,6 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
 
         if let Request::Attach {
             name,
-            after_gen: _,
             after_off,
         } = &req
         {
