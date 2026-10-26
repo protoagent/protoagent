@@ -509,8 +509,9 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       (`crates/daemon/src/modes.rs`) и шлёт их перед полным хвостом; тест `attach_modes.rs`.
 
 ### M5 — Полировка и упаковка (1–2 дня) ◐ частично (fmt/clippy/test зелёные; .desktop и релизная упаковка — осталось)
-- [ ] Шрифт JetBrains Mono Nerd в бинаре; тёмная тема как в Go-версии.
-- [ ] `.desktop`-файл, иконка; сборка release; README пользователя.
+- [x] Шрифт JetBrains Mono в бинаре (`crates/ui/assets/fonts`), тёмная тема.
+- [x] `.desktop`-файл и иконка (`packaging/`), `scripts/install.sh`, раздел «Установка» в README;
+      окно с Wayland app_id `protoagent`; здоровье демона (RSS, зомби) в шапке окна.
 - [ ] Заморозка Go-версии: `go/` помечен reference-only.
 - [ ] Приёмка 4.5 полная: инварианты 2, 4, 5, 6 + здоровье в UI.
 
