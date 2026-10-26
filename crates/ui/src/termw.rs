@@ -285,7 +285,8 @@ impl TermShared {
 /// Ссылки в строке: (начало, конец) в байтах; хвостовая пунктуация отрезается.
 pub fn url_spans(s: &str) -> Vec<(usize, usize)> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s"'<>`│]+"#).unwrap());
+    let re =
+        RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s"'<>`│]+"#).expect("static regex"));
     re.find_iter(s)
         .map(|m| {
             let t = m

@@ -41,17 +41,21 @@
 
 ## Фаза 1. `unsafe` и паники
 
-- [ ] **1.1 Один `flock` вместо двух** — `core::store::lock_index` и `daemon::server::acquire_lock`
+- [x] **1.1 Один `flock` вместо двух** — `core::store::lock_index` и `daemon::server::acquire_lock`
   оба вручную зовут `libc::flock`. Одна функция в `core::paths` (блокирующая/неблокирующая) с
   `// SAFETY:`; оба места зовут её. Тест: второй неблокирующий захват падает, после drop — успех
   (тест уже есть для демона — перенести).
-- [ ] **1.2 `// SAFETY:` на оставшихся `unsafe`** — `sysconf`/`getuid` (`core::stats`),
+  *Сделано проще: std `File::lock` / `try_lock` (Rust 1.89, `rust-version` в workspace) — обёртка
+  и `unsafe` не нужны.*
+- [x] **1.2 `// SAFETY:` на оставшихся `unsafe`** — `sysconf`/`getuid` (`core::stats`),
   `prctl` (`daemon::server`), `kill` (`protocol::client`), `localtime_r` (`ui`). Где std/`nix`
   даёт безопасный аналог — заменить (`nix` уже в зависимостях демона: `getuid`, `kill`, `prctl`).
-- [ ] **1.3 Политика паник** — `lock().unwrap()` (67 мест) оставить: отравленный мьютекс =
+  *`prctl` → `nix::sys::prctl::set_child_subreaper`; остальные (в крейтах без `nix`) — `SAFETY`.*
+- [x] **1.3 Политика паник** — `lock().unwrap()` (67 мест) оставить: отравленный мьютекс =
   баг, падение потока — штатно для crash-only демона; записать это решение в `CLAUDE.md`.
   Прочие `unwrap` в рабочем коде (~50) — заменить на `?` или `expect("причина")`; в тестах — как
   есть. Проверка: `grep` по `src/` без `#[cfg(test)]`.
+  *Таких оказалось ~12; остались два `unwrap` в разборе `index.json` — уходят в 4.3.*
 
 ## Фаза 2. UI: машина состояний (главная фаза)
 
@@ -79,13 +83,14 @@
 
 ## Фаза 3. Демон
 
-- [ ] **3.1 `spawn_session` (185 строк) → три части**: `build_command` (чистая: профиль, resume
+- [x] **3.1 `spawn_session` (185 строк) → три части**: `build_command` (чистая: профиль, resume
   vs launch, суффикс задания, обёртка бюджетов — **тестируется без PTY**), спавн, поток чтения
   PTY (`spawn_reader`). Тест на `build_command`: resume при существующей сессии, launch с
   назначенным id, суффикс только при свежем запуске.
-- [ ] **3.2 `start_background_tasks` (116) → `spawn_reaper()` и `spawn_watchdog()`.**
-- [ ] **3.3 Порядок блокировок задокументировать** в `registry.rs` (`sessions → child`,
-  `info → child`, `log → modes`) — сейчас он только в разрозненных комментариях.
+- [x] **3.2 `start_background_tasks` (116) → `spawn_reaper()` и `spawn_watchdog()`.**
+- [x] **3.3 Порядок блокировок задокументировать** в `registry.rs` (`sessions → child`,
+  `info → child`, `log → screen`, `log → hub`,
+  `spawn_lock` сверху, `assign_lock` — лист) — в doc-комментарии `Registry`.
 
 ## Фаза 4. Типы вместо строк в core
 
