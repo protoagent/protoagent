@@ -2,8 +2,8 @@
 //! the cursor as instanced draws, glyphs rasterized once into an atlas. The canvas stacked on
 //! top keeps input, the hover link and the scrollbar.
 
-use alacritty_terminal::vte::ansi::CursorShape;
 use super::{build_lines, Run, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use alacritty_terminal::vte::ansi::CursorShape;
 use iced::advanced::graphics::text::cosmic_text as ct;
 use iced::advanced::graphics::text::font_system;
 use iced::wgpu;
@@ -14,7 +14,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn env_f32(name: &str, default: f32) -> f32 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Outline emboldening in physical px: swash 0.2 rasterizes thinner than iced 0.13 did.
@@ -134,7 +137,13 @@ fn build_frame(s: &TermShared, size: Size) -> Frame {
             let x = PAD_X + run.col as f32 * CELL_W;
             for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
                 if on {
-                    f.rects.push(Rect { x, y: y + dy, w, h: 1.0, color: run.fg });
+                    f.rects.push(Rect {
+                        x,
+                        y: y + dy,
+                        w,
+                        h: 1.0,
+                        color: run.fg,
+                    });
                 }
             }
             let style = style_of(run);
@@ -185,10 +194,17 @@ fn cursor(s: &TermShared) -> Cursor {
             rect(x + CELL_W - 1.0, y, 1.0, CELL_H, c),
         ]),
         _ => {
-            out.rects.push(rect(x, y, CELL_W, CELL_H, Color { a: 0.85, ..c }));
+            out.rects
+                .push(rect(x, y, CELL_W, CELL_H, Color { a: 0.85, ..c }));
             let ch = s.term.grid()[rc.cursor.point].c;
             if ch != ' ' && ch != '\0' {
-                out.glyph = Some(Glyph { c: ch, style: Style::Regular, x, y, color: BG });
+                out.glyph = Some(Glyph {
+                    c: ch,
+                    style: Style::Regular,
+                    x,
+                    y,
+                    color: BG,
+                });
             }
         }
     }
@@ -226,7 +242,11 @@ fn push_f32(out: &mut Vec<u8>, v: &[f32]) {
 /// Premultiplied color for the target: linear for an sRGB surface (the GPU encodes it),
 /// as is for a non-sRGB one — iced's own shaders convert back in that case too.
 fn premul(c: Color, linear: bool) -> [f32; 4] {
-    let [r, g, b, a] = if linear { c.into_linear() } else { [c.r, c.g, c.b, c.a] };
+    let [r, g, b, a] = if linear {
+        c.into_linear()
+    } else {
+        [c.r, c.g, c.b, c.a]
+    };
     [r * a, g * a, b * a, a]
 }
 
@@ -251,7 +271,12 @@ impl Geo {
 
     fn ndc(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
         let (w, h) = self.size;
-        [x0 / w * 2.0 - 1.0, 1.0 - y0 / h * 2.0, x1 / w * 2.0 - 1.0, 1.0 - y1 / h * 2.0]
+        [
+            x0 / w * 2.0 - 1.0,
+            1.0 - y0 / h * 2.0,
+            x1 / w * 2.0 - 1.0,
+            1.0 - y1 / h * 2.0,
+        ]
     }
 
     fn rects(&self, rects: &[Rect]) -> Vec<u8> {
@@ -277,7 +302,12 @@ impl Geo {
         let (mut out, mut count) = (Vec::new(), 0);
         let n = ATLAS as f32;
         for g in glyphs {
-            let cell = [self.sx(g.x), self.sy(g.y), self.sx(g.x + CELL_W), self.sy(g.y + CELL_H)];
+            let cell = [
+                self.sx(g.x),
+                self.sy(g.y),
+                self.sx(g.x + CELL_W),
+                self.sy(g.y + CELL_H),
+            ];
             // box drawing fills its exact cell; cells are 8 or 9 px wide and 20 or 21 px high,
             // and squeezing one mask into both dropped the very row the line was on
             let (e, quad) = if super::boxdraw::covers(g.c) {
@@ -298,7 +328,12 @@ impl Geo {
             push_f32(&mut out, &self.ndc(quad[0], quad[1], quad[2], quad[3]));
             push_f32(
                 &mut out,
-                &[e.u as f32 / n, e.v as f32 / n, (e.u + e.w) as f32 / n, (e.v + e.h) as f32 / n],
+                &[
+                    e.u as f32 / n,
+                    e.v as f32 / n,
+                    (e.u + e.w) as f32 / n,
+                    (e.v + e.h) as f32 / n,
+                ],
             );
             push_f32(&mut out, &premul(g.color, self.linear));
             push_f32(&mut out, &[if e.color { 1.0 } else { 0.0 }]);
@@ -334,7 +369,10 @@ impl shader::Primitive for GridPrimitive {
             linear: p.linear,
         };
         let epoch = p.atlas.epoch;
-        let pane = p.panes.entry(self.pane).or_insert_with(|| PaneBufs::new(device));
+        let pane = p
+            .panes
+            .entry(self.pane)
+            .or_insert_with(|| PaneBufs::new(device));
         pane.used = true;
         // same content, size and scale: frame buffers are already right
         if pane.key != Some(key) || pane.atlas_epoch != epoch {
@@ -421,7 +459,10 @@ impl Buf {
 
     fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8], stride: u64) {
         if (data.len() as u64) > self.size {
-            *self = Buf::new(device, (data.len() as u64).next_power_of_two().max(stride * 256));
+            *self = Buf::new(
+                device,
+                (data.len() as u64).next_power_of_two().max(stride * 256),
+            );
         }
         if !data.is_empty() {
             queue.write_buffer(&self.buffer, 0, data);
@@ -451,10 +492,15 @@ struct PaneBufs {
 
 impl PaneBufs {
     fn bytes(&self) -> u64 {
-        [&self.rects, &self.glyphs, &self.cursor_rects, &self.cursor_glyph]
-            .iter()
-            .map(|b| b.size)
-            .sum()
+        [
+            &self.rects,
+            &self.glyphs,
+            &self.cursor_rects,
+            &self.cursor_glyph,
+        ]
+        .iter()
+        .map(|b| b.size)
+        .sum()
     }
 
     fn new(device: &wgpu::Device) -> Self {
@@ -550,7 +596,15 @@ impl Atlas {
             let rgba: Vec<u8> = mask.iter().flat_map(|&a| [255, 255, 255, a]).collect();
             let (u, v) = self.alloc(w, h)?;
             self.upload(queue, u, v, w, h, &rgba);
-            Some(Entry { u, v, w, h, left: 0, top: 0, color: false })
+            Some(Entry {
+                u,
+                v,
+                w,
+                h,
+                left: 0,
+                top: 0,
+                color: false,
+            })
         });
         self.boxes.insert((c, w, h), e);
         e
@@ -562,10 +616,18 @@ impl Atlas {
         let size = FONT_SIZE * self.scale;
         // shaping picks the fallback font for glyphs JetBrains Mono lacks (⏺ ✻ ⎿ …)
         let mut buf = ct::Buffer::new(fs, ct::Metrics::new(size, CELL_H * self.scale));
-        let attrs = ct::Attrs::new().family(ct::Family::Name("JetBrains Mono")).weight(
-            if style == Style::Bold { ct::Weight::BOLD } else { ct::Weight::NORMAL },
-        );
-        let attrs = if style == Style::Italic { attrs.style(ct::Style::Italic) } else { attrs };
+        let attrs = ct::Attrs::new()
+            .family(ct::Family::Name("JetBrains Mono"))
+            .weight(if style == Style::Bold {
+                ct::Weight::BOLD
+            } else {
+                ct::Weight::NORMAL
+            });
+        let attrs = if style == Style::Italic {
+            attrs.style(ct::Style::Italic)
+        } else {
+            attrs
+        };
         buf.set_text(fs, &c.to_string(), &attrs, ct::Shaping::Advanced, None);
         buf.shape_until_scroll(fs, false);
         let g = buf.layout_runs().next()?.glyphs.first()?.clone();
@@ -610,7 +672,12 @@ impl Atlas {
     ) -> Option<ct::SwashImage> {
         use swash::scale::{Render, Source, StrikeWith};
         let font = fs.get_font(g.font_id, g.font_weight)?;
-        let mut scaler = self.scaler.builder(font.as_swash()).size(size).hint(true).build();
+        let mut scaler = self
+            .scaler
+            .builder(font.as_swash())
+            .size(size)
+            .hint(true)
+            .build();
         let render = |scaler: &mut swash::scale::Scaler, emb: f32| {
             Render::new(&[
                 Source::ColorOutline(0),
@@ -625,10 +692,15 @@ impl Atlas {
         // Mono's `i`) a positive strength thins the stem, so the sign giving more ink wins
         let e = embolden();
         let ink = |img: &Option<ct::SwashImage>| {
-            img.as_ref().map_or(0, |i| i.data.iter().map(|&a| a as u32).sum::<u32>())
+            img.as_ref()
+                .map_or(0, |i| i.data.iter().map(|&a| a as u32).sum::<u32>())
         };
         let (plus, minus) = (render(&mut scaler, e), render(&mut scaler, -e));
-        if ink(&minus) > ink(&plus) { minus } else { plus }
+        if ink(&minus) > ink(&plus) {
+            minus
+        } else {
+            plus
+        }
     }
 
     fn upload(&self, queue: &wgpu::Queue, u: u32, v: u32, w: u32, h: u32, rgba: &[u8]) {
@@ -683,7 +755,10 @@ fn baseline(scale: f32) -> f32 {
     let attrs = ct::Attrs::new().family(ct::Family::Name("JetBrains Mono"));
     buf.set_text(fs, "M", &attrs, ct::Shaping::Basic, None);
     buf.shape_until_scroll(fs, false);
-    buf.layout_runs().next().map_or(CELL_H * scale * 0.75, |r| r.line_y).round()
+    buf.layout_runs()
+        .next()
+        .map_or(CELL_H * scale * 0.75, |r| r.line_y)
+        .round()
 }
 
 // ——— pipelines ———

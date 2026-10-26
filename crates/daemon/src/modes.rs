@@ -92,7 +92,9 @@ impl ModeTracker {
                 None => self.dec.get(&n).copied(),
             };
             if let Some(on) = state {
-                out.extend_from_slice(format!("\x1b[?{n}{}", if on { 'h' } else { 'l' }).as_bytes());
+                out.extend_from_slice(
+                    format!("\x1b[?{n}{}", if on { 'h' } else { 'l' }).as_bytes(),
+                );
             }
         }
         // the stack at the tail start is unknown if the tail changes it; the tail re-pushes
@@ -124,7 +126,10 @@ fn parse(data: &[u8], mut f: impl FnMut(Op)) -> &[u8] {
         }
         // CSI [prefix] params final
         let mut j = i + 2;
-        let prefix = data.get(j).copied().filter(|b| matches!(b, b'?' | b'>' | b'<' | b'='));
+        let prefix = data
+            .get(j)
+            .copied()
+            .filter(|b| matches!(b, b'?' | b'>' | b'<' | b'='));
         if prefix.is_some() {
             j += 1;
         }
@@ -149,9 +154,9 @@ fn parse(data: &[u8], mut f: impl FnMut(Op)) -> &[u8] {
             }
             (Some(b'>'), b'u') => f(Op::KittyPush(num(params).unwrap_or(0))),
             (Some(b'<'), b'u') => f(Op::KittyPop(num(params).unwrap_or(1))),
-            (Some(b'='), b'u') => {
-                f(Op::KittySet(params.split(';').next().and_then(num).unwrap_or(0)))
-            }
+            (Some(b'='), b'u') => f(Op::KittySet(
+                params.split(';').next().and_then(num).unwrap_or(0),
+            )),
             _ => {}
         }
         i = j + 1;
@@ -194,6 +199,8 @@ mod tests {
         assert!(p.ends_with("\x1b[>1u"), "kitty stack after one pop: {p:?}");
         // turned off later — restored as off
         t.feed(b"\x1b[?1000l");
-        assert!(String::from_utf8(t.prelude(b"")).unwrap().contains("?1000l"));
+        assert!(String::from_utf8(t.prelude(b""))
+            .unwrap()
+            .contains("?1000l"));
     }
 }

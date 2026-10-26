@@ -1,9 +1,9 @@
 use crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError};
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
 use protoagent_protocol::now_rfc3339;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 
 /// Событие подписчику (attach-клиенту).
@@ -64,7 +64,10 @@ impl Hub {
         let (tx, rx) = crossbeam_channel::unbounded();
         let pending = Arc::new(AtomicUsize::new(0));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let sub = Sub { tx, pending: Arc::clone(&pending) };
+        let sub = Sub {
+            tx,
+            pending: Arc::clone(&pending),
+        };
         self.subs.lock().unwrap().insert(id, sub);
         (id, HubRx { rx, pending })
     }

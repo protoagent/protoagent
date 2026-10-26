@@ -167,13 +167,12 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
         let req_id = wire.id;
         let req = wire.action;
 
-        if let Request::Attach {
-            name,
-            after_off,
-        } = &req
-        {
+        if let Request::Attach { name, after_off } = &req {
             let resp = match manager.reg.get(name) {
-                Ok(_) => Response { ok: true, ..Default::default() },
+                Ok(_) => Response {
+                    ok: true,
+                    ..Default::default()
+                },
                 Err(e) => error_response(&e),
             };
             let ok = resp.ok;
@@ -242,7 +241,10 @@ fn wrap(r: anyhow::Result<SessionInfo>) -> Response {
 
 fn wrap_ok(r: anyhow::Result<()>) -> Response {
     match r {
-        Ok(()) => Response { ok: true, ..Default::default() },
+        Ok(()) => Response {
+            ok: true,
+            ..Default::default()
+        },
         Err(e) => error_response(&e),
     }
 }
@@ -252,7 +254,10 @@ fn error_response(e: &anyhow::Error) -> Response {
     let code = e
         .downcast_ref::<crate::registry::SessionNotFound>()
         .map(|_| protoagent_protocol::ERR_NOT_FOUND.to_string());
-    Response { code, ..err(0, &e.to_string()) }
+    Response {
+        code,
+        ..err(0, &e.to_string())
+    }
 }
 
 fn err(id: u64, msg: &str) -> Response {
@@ -308,7 +313,11 @@ fn attach_stream(
         // the client starts from a blank terminal: modes the agent set before the tail
         // (alt screen, mouse, bracketed paste, kitty keyboard) come first. A plain reconnect
         // keeps the client's terminal state and needs none.
-        let prelude = if full { session.modes.lock().unwrap().prelude(&tail) } else { Vec::new() };
+        let prelude = if full {
+            session.modes.lock().unwrap().prelude(&tail)
+        } else {
+            Vec::new()
+        };
         (tail, prelude, stale, total, session.hub.subscribe())
     };
     if stale {

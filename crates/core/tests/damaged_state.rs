@@ -30,7 +30,12 @@ fn damaged_index_is_kept_aside_not_overwritten() {
     let new: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx).unwrap()).unwrap();
     assert_eq!(new["assignments"][0]["id"], "beef01");
     // a missing file is just missing — nothing set aside
-    assert!(protoagent_core::paths::read_json_or_set_aside::<serde_json::Value>(&home.join("nope.json")).is_none());
+    assert!(
+        protoagent_core::paths::read_json_or_set_aside::<serde_json::Value>(
+            &home.join("nope.json")
+        )
+        .is_none()
+    );
     assert!(!home.join("nope.json.bad").exists());
     let _ = std::fs::remove_dir_all(&home);
 }

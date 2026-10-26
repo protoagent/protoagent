@@ -61,7 +61,11 @@ impl Manager {
                     // EOF and the session would stay "running" forever. Same as stop():
                     // SIGTERM the group, SIGKILL whatever is left a second later.
                     let leader = reg.sessions.lock().unwrap().values().find_map(|s| {
-                        s.child.lock().unwrap().clone().filter(|c| c.pid == pid.as_raw())
+                        s.child
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .filter(|c| c.pid == pid.as_raw())
                     });
                     if let Some(child) = leader {
                         child.terminate();
@@ -101,7 +105,9 @@ impl Manager {
                                 .and_then(protoagent_core::stats::cgroup_usage)
                                 .unwrap_or_else(|| {
                                     usage
-                                        .get_or_insert_with(protoagent_core::stats::usage_by_session)
+                                        .get_or_insert_with(
+                                            protoagent_core::stats::usage_by_session,
+                                        )
                                         .get(&pid)
                                         .copied()
                                         .unwrap_or_default()
@@ -163,8 +169,7 @@ impl Manager {
     /// Возвращает имена сессий, которые были running (кандидаты resume-on-start).
     pub fn load_persisted(&self) -> Vec<String> {
         let path = protoagent_core::paths::sessions_file();
-        let Some(infos) =
-            protoagent_core::paths::read_json_or_set_aside::<Vec<SessionInfo>>(&path)
+        let Some(infos) = protoagent_core::paths::read_json_or_set_aside::<Vec<SessionInfo>>(&path)
         else {
             return Vec::new();
         };
@@ -184,8 +189,15 @@ impl Manager {
             let profile = info.profile.clone().unwrap_or_default();
             let cmd = info.cmd.clone();
             let logs = self.reg.logs_dir.clone();
-            let session =
-                Session::new(&assignment_id, &profile, &cmd, BTreeMap::new(), info, None, &logs);
+            let session = Session::new(
+                &assignment_id,
+                &profile,
+                &cmd,
+                BTreeMap::new(),
+                info,
+                None,
+                &logs,
+            );
             reg.insert(session.name.clone(), Arc::new(session));
         }
         was_running
@@ -381,26 +393,26 @@ impl Manager {
         let child = PtyChild::spawn(&cmdline, workdir, &merged_env, 80, 24)?;
 
         let info = SessionInfo {
-                id: protoagent_core::store::new_id(),
-                name: name.to_string(),
-                cmd: cmdline.clone(),
-                workdir: workdir.to_string(),
-                status: Status::Running,
-                exit_code: 0,
-                pid: child.pid,
-                started_at: protoagent_protocol::now_rfc3339(),
-                finished_at: String::new(),
-                profile: Some(profile.name.clone()),
-                assignment_id: Some(name.to_string()),
-                agent_session_id: session_id.clone(),
-                mem_limit: profile
-                    .budgets
-                    .memory_max
-                    .clone()
-                    .filter(|m| protoagent_core::budgets::parse_size(m).is_some())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
+            id: protoagent_core::store::new_id(),
+            name: name.to_string(),
+            cmd: cmdline.clone(),
+            workdir: workdir.to_string(),
+            status: Status::Running,
+            exit_code: 0,
+            pid: child.pid,
+            started_at: protoagent_protocol::now_rfc3339(),
+            finished_at: String::new(),
+            profile: Some(profile.name.clone()),
+            assignment_id: Some(name.to_string()),
+            agent_session_id: session_id.clone(),
+            mem_limit: profile
+                .budgets
+                .memory_max
+                .clone()
+                .filter(|m| protoagent_core::budgets::parse_size(m).is_some())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
         let session = Arc::new(Session::new(
             name,
             &profile.name,

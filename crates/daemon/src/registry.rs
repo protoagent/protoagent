@@ -66,7 +66,10 @@ impl Session {
             env,
             info: Mutex::new(info),
             hub: Hub::new(),
-            log: Mutex::new(RotatingLog::new(logs_dir.join(name), logs_dir.to_path_buf())),
+            log: Mutex::new(RotatingLog::new(
+                logs_dir.join(name),
+                logs_dir.to_path_buf(),
+            )),
             modes: Mutex::default(),
             child: Mutex::new(child),
             finalizing: AtomicBool::default(),
@@ -273,10 +276,24 @@ mod tests {
             status: Status::Running,
             ..Default::default()
         };
-        let s = Session::new("ab12", "claude", "claude", Env::new(), info, None, std::path::Path::new("/logs"));
+        let s = Session::new(
+            "ab12",
+            "claude",
+            "claude",
+            Env::new(),
+            info,
+            None,
+            std::path::Path::new("/logs"),
+        );
         assert_eq!(s.workdir, PathBuf::from("/proj"));
-        assert_eq!(s.extracted_path, PathBuf::from("/proj/.protoagent/assignments/ab12.extracted.json"));
-        assert_eq!(s.stats_path, PathBuf::from("/proj/.protoagent/assignments/ab12.stats.json"));
+        assert_eq!(
+            s.extracted_path,
+            PathBuf::from("/proj/.protoagent/assignments/ab12.extracted.json")
+        );
+        assert_eq!(
+            s.stats_path,
+            PathBuf::from("/proj/.protoagent/assignments/ab12.stats.json")
+        );
         assert_eq!(s.status(), Status::Running);
         assert_eq!(s.out_bytes.load(Ordering::Relaxed), 0);
         assert!(s.child.lock().unwrap().is_none());

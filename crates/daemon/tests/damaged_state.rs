@@ -19,6 +19,10 @@ fn damaged_sessions_file_is_kept_aside() {
 
     let mut bad = sessions.clone().into_os_string();
     bad.push(".bad");
-    assert_eq!(std::fs::read(bad).unwrap(), damaged, "damaged list kept for recovery");
+    assert_eq!(
+        std::fs::read(bad).unwrap(),
+        damaged,
+        "damaged list kept for recovery"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

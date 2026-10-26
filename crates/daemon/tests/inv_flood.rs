@@ -10,7 +10,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const BYTES: u64 = if cfg!(debug_assertions) { 256_000_000 } else { 1_000_000_000 };
+const BYTES: u64 = if cfg!(debug_assertions) {
+    256_000_000
+} else {
+    1_000_000_000
+};
 
 fn rss_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
@@ -44,25 +48,37 @@ fn gigabyte_of_output_keeps_memory_bounded_and_neighbours_responsive() {
     )
     .unwrap();
     let w = workdir.to_string_lossy().to_string();
-    manager.create("echo", "echo", &w, None, BTreeMap::new()).expect("echo");
+    manager
+        .create("echo", "echo", &w, None, BTreeMap::new())
+        .expect("echo");
     let echo = manager.reg.get("echo").unwrap();
     let (_, rx) = echo.hub.subscribe();
     let rss0 = rss_kb();
 
-    manager.create("flood", "flood", &w, None, BTreeMap::new()).expect("flood");
+    manager
+        .create("flood", "flood", &w, None, BTreeMap::new())
+        .expect("flood");
     let flood = manager.reg.get("flood").unwrap();
     let t0 = Instant::now();
     let (mut peak, mut worst, mut n) = (rss0, Duration::ZERO, 0u32);
     while flood.snapshot().status == protoagent_protocol::Status::Running {
-        assert!(t0.elapsed() < Duration::from_secs(120), "the flood took longer than 2 min");
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the flood took longer than 2 min"
+        );
         // the neighbour must answer while the flood runs
         n += 1;
         let ask = Instant::now();
-        manager.session_write("echo", format!("ping{n}\n").as_bytes()).unwrap();
+        manager
+            .session_write("echo", format!("ping{n}\n").as_bytes())
+            .unwrap();
         let want = format!("got:ping{n}");
         let mut seen = String::new();
         while !seen.contains(&want) {
-            assert!(ask.elapsed() < Duration::from_secs(1), "neighbour stalled during the flood");
+            assert!(
+                ask.elapsed() < Duration::from_secs(1),
+                "neighbour stalled during the flood"
+            );
             if let Ok(HubEvent::Output(d)) = rx.try_recv() {
                 seen.push_str(&String::from_utf8_lossy(&d));
             } else {
@@ -91,7 +107,14 @@ fn gigabyte_of_output_keeps_memory_bounded_and_neighbours_responsive() {
         logs.iter().map(|b| b / 1_000_000).collect::<Vec<_>>()
     );
     assert!(produced >= BYTES, "the whole flood went through");
-    assert!(peak - rss0 < 200 * 1024, "daemon memory grew by {} MB", (peak - rss0) / 1024);
+    assert!(
+        peak - rss0 < 200 * 1024,
+        "daemon memory grew by {} MB",
+        (peak - rss0) / 1024
+    );
     assert!(logs.len() >= 2, "log rotated");
-    assert!(logs.iter().sum::<u64>() <= 4 * 64 * 1024 * 1024, "rotation keeps disk bounded");
+    assert!(
+        logs.iter().sum::<u64>() <= 4 * 64 * 1024 * 1024,
+        "rotation keeps disk bounded"
+    );
 }
