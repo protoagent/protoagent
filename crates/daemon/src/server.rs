@@ -15,7 +15,6 @@ use std::sync::Arc;
 /// одновременно — оба не видят сокета, второй отбирает его у первого, и первый
 /// остаётся сиротой со своими копиями агентов. flock снимается ядром и при падении.
 pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -24,7 +23,7 @@ pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if f.try_lock().is_err() {
         anyhow::bail!("another daemon holds {}", path.display());
     }
     Ok(f)
@@ -43,9 +42,8 @@ pub fn run() -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_file(&sock);
     let daemon_pid = std::process::id() as i32;
-    unsafe {
-        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-    }
+    // orphaned agent processes are re-parented to the daemon, so the reaper collects them
+    nix::sys::prctl::set_child_subreaper(true)?;
     let manager = Arc::new(Manager::new(protoagent_core::paths::home(), daemon_pid));
     // миграция логов старого именования (.log.0 → .log)
     if let Ok(entries) = std::fs::read_dir(protoagent_core::paths::logs_dir()) {

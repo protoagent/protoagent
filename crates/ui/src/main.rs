@@ -349,7 +349,9 @@ impl Default for App {
 fn hms() -> String {
     // локальное время: смещение берём у libc (localtime_r)
     let now = data::now_secs();
+    // SAFETY: libc::tm is plain integers (and a nullable pointer), all-zero is a valid value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers come from live locals; localtime_r is the thread-safe variant.
     unsafe { libc::localtime_r(&(now as libc::time_t), &mut tm) };
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
@@ -1112,7 +1114,7 @@ async fn pick_folder() -> Result<String, String> {
 fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let (w, h) = (s.size.width as usize, s.size.height as usize);
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for px in s.rgba.chunks_exact(4) {
+    for px in s.rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&px[..3]);
     }
     let _ = std::fs::write(path, out);

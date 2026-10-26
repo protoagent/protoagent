@@ -270,7 +270,7 @@ fn agent_history(
             seen.insert(s.id.clone())
         })
         .collect();
-    out.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
+    out.sort_by_key(|a| std::cmp::Reverse(a.1.updated));
     out.truncate(30);
     (out, titles)
 }

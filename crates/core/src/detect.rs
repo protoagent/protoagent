@@ -185,7 +185,7 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
             Ok(newest.map(|(p, _)| {
                 std::path::Path::new(&p)
                     .file_stem()
-                    .unwrap()
+                    .unwrap_or_default()
                     .to_string_lossy()
                     .to_string()
             }))
@@ -269,7 +269,7 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
         }
     }
     // живые — первыми, затем свежие
-    out.sort_by(|a, b| (b.live_in.is_some(), b.updated).cmp(&(a.live_in.is_some(), a.updated)));
+    out.sort_by_key(|a| std::cmp::Reverse((a.live_in.is_some(), a.updated)));
     out
 }
 
