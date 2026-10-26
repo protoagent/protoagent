@@ -490,7 +490,7 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       без консоли; PR-ссылка, выданная агентом, появляется в дашборде — ручной
       прогон не зафиксирован.
 
-### M4 — Встроенный терминал (3–5 дней) ✅ базовая реализация (alacritty_terminal + canvas-растр; полировка — backlog)
+### M4 — Встроенный терминал (3–5 дней) ✅ alacritty_terminal + GPU-рендер (`components/terminal-render.md`)
 - [x] Виджет терминала: alacritty_terminal + рендер в iced (сетка глифов,
       truecolor, cursor, скроллбэк).
 - [x] Reconnect: tail-чанки → tail_end{offset} → SIGWINCH-пинг-понг; реконнект по

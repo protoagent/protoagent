@@ -1,9 +1,9 @@
-//! Встроенный терминал: alacritty_terminal (VT-парсер + сетка) + рендер в iced canvas.
+//! Встроенный терминал: alacritty_terminal (VT-парсер + сетка), рендер на GPU (`gpu`).
 //!
 //! «Ощущение Warp»: выделение мышью и копирование, мышь в TUI (SGR/X10),
 //! Ctrl+клик по ссылке, курсор по DECSCUSR с миганием, скроллбар истории.
-//! Сетка рисуется в `canvas::Cache` и перерисовывается только при изменениях
-//! (`gen`), курсор — отдельным слоем, чтобы мигание не сбрасывало кэш.
+//! The grid, cursor and decorations are drawn by `gpu::Grid`; the canvas widget stacked on
+//! top handles input and draws only the hover link and the scrollbar.
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -11,12 +11,12 @@ use alacritty_terminal::index::{Column, Line, Point as GPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color as VtColor, CursorShape, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor, Processor};
 use iced::mouse::{self, Button, Cursor};
 use iced::event::Status;
 use iced::widget::canvas::{self, Event};
 use iced::{keyboard, Color, Point, Rectangle, Size};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -340,8 +340,6 @@ pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
     /// строк за щелчок колеса с Ctrl
     pub ctrl_scroll: u32,
-    /// false when the GPU path draws cell backgrounds and glyphs underneath (`gpu::Grid`)
-    pub cells: bool,
 }
 
 impl TerminalWidget {
@@ -349,17 +347,13 @@ impl TerminalWidget {
         Self {
             shared,
             ctrl_scroll,
-            cells: true,
         }
     }
 }
 
 pub struct WidgetState {
-    /// по кэшу на строку: эхо нажатия перешейпивает одну строку, а не экран
-    /// (хэш содержимого строки, её кэш)
-    rows: RefCell<Vec<(u64, canvas::Cache)>>,
+    /// content generation of the last draw: frames with new content feed the profiler
     drawn_gen: Cell<u64>,
-    drawn_size: Cell<Size>,
     selecting: bool,
     /// кнопка, зажатая в режиме мыши TUI (для drag-отчётов)
     reporting: Option<u8>,
@@ -370,9 +364,7 @@ pub struct WidgetState {
 impl Default for WidgetState {
     fn default() -> Self {
         Self {
-            rows: RefCell::new(Vec::new()),
             drawn_gen: Cell::new(u64::MAX),
-            drawn_size: Cell::new(Size::ZERO),
             selecting: false,
             reporting: None,
             last_click: None,
@@ -616,55 +608,14 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         prof::frame(t_draw);
         let size = bounds.size();
         let s = self.shared.lock().unwrap();
-        let s = &*s;
-        let rows = s.rows().min((size.height / CELL_H) as usize + 1);
-        let mut caches = st.rows.borrow_mut();
-        if st.drawn_size.get() != size || caches.len() != rows {
-            *caches = (0..rows).map(|_| (0, canvas::Cache::new())).collect();
-            st.drawn_size.set(size);
-        }
-        let lines = OnceCell::new();
-        // содержимое сменилось — перешейпить только строки с другим хэшем
-        // GPU path (`!self.cells`): rows are drawn by the shader, only the frame metric stays
-        if st.drawn_gen.get() != s.gen && !self.cells {
-            prof::changed(t_draw);
-            st.drawn_gen.set(s.gen);
-        }
         if st.drawn_gen.get() != s.gen {
             prof::changed(t_draw);
-            let t = Instant::now();
-            let ls = lines.get_or_init(|| build_lines(s, rows));
-            prof::add(&prof::BUILD_NS, t);
-            for ((h, cache), runs) in caches.iter_mut().zip(ls) {
-                let nh = row_hash(runs);
-                if *h != nh {
-                    prof::ROWS.fetch_add(1, prof::R);
-                    *h = nh;
-                    cache.clear();
-                }
-            }
             st.drawn_gen.set(s.gen);
         }
-        let mut out = Vec::with_capacity(rows + 2);
-        if self.cells {
-            let mut base = canvas::Frame::new(renderer, size);
-            base.fill_rectangle(Point::ORIGIN, size, BG);
-            out.push(base.into_geometry());
-        }
-        for (row, (_, cache)) in caches.iter().enumerate().filter(|_| self.cells) {
-            out.push(cache.draw(renderer, size, |frame| {
-                let lines = lines.get_or_init(|| build_lines(s, rows));
-                draw_row(frame, &lines[row], row, self.cells)
-            }));
-        }
         let mut overlay = canvas::Frame::new(renderer, size);
-        draw_overlay(&mut overlay, s, size);
-        if self.cells {
-            draw_cursor(&mut overlay, s);
-        }
-        out.push(overlay.into_geometry());
+        draw_overlay(&mut overlay, &s, size);
         prof::add(&prof::DRAW_NS, t_draw);
-        out
+        vec![overlay.into_geometry()]
     }
 }
 
@@ -759,47 +710,6 @@ fn build_lines(s: &TermShared, rows: usize) -> Vec<Vec<Run>> {
     lines
 }
 
-fn row_hash(runs: &[Run]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for r in runs {
-        (r.col, &r.text, r.bold, r.italic, r.underline, r.strike).hash(&mut h);
-        for c in [r.fg, r.bg] {
-            c.into_rgba8().hash(&mut h);
-        }
-    }
-    // 0 — «ещё не рисовали»
-    h.finish() | 1
-}
-
-fn draw_row(frame: &mut canvas::Frame, runs: &[Run], row: usize, cells: bool) {
-    let y = PAD_Y + row as f32 * CELL_H;
-    {
-        for run in runs {
-            let x = PAD_X + run.col as f32 * CELL_W;
-            let w = run.len as f32 * CELL_W;
-            if cells && run.bg != BG {
-                frame.fill_rectangle(Point::new(x, y), Size::new(w, CELL_H), run.bg);
-            }
-            if !cells {
-                continue;
-            }
-            if run.underline {
-                frame.fill_rectangle(Point::new(x, y + CELL_H - 3.0), Size::new(w, 1.0), run.fg);
-            }
-            if run.strike {
-                frame.fill_rectangle(Point::new(x, y + CELL_H / 2.0), Size::new(w, 1.0), run.fg);
-            }
-            if run.text.trim().is_empty() {
-                continue;
-            }
-            if cells {
-                draw_text(frame, run, y);
-            }
-        }
-    }
-}
-
 fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
     let display_offset = s.term.grid().display_offset() as i32;
     // ссылка под курсором (Ctrl): подчёркивание
@@ -827,110 +737,6 @@ fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
             Size::new(4.0, h),
             crate::theme::FG_FAINT,
         );
-    }
-}
-
-fn draw_text(frame: &mut canvas::Frame, run: &Run, y: f32) {
-    let font = match (run.bold, run.italic) {
-        (true, _) => crate::theme::BOLD,
-        (false, true) => crate::theme::ITALIC,
-        _ => crate::theme::MONO,
-    };
-    let mut push = |content: String, col: usize, shaping| {
-        frame.fill_text(canvas::Text {
-            content,
-            position: Point::new(PAD_X + col as f32 * CELL_W, y),
-            color: run.fg,
-            size: iced::Pixels(FONT_SIZE),
-            font,
-            line_height: iced::widget::text::LineHeight::Absolute(iced::Pixels(CELL_H)),
-            shaping,
-            ..Default::default()
-        });
-    };
-    // ASCII — одним текстом (Basic, быстро); прочее — по символу в своей
-    // ячейке (Advanced: запасной шрифт для ⏺ ✻ ⎿ ★ — другой ширины,
-    // иначе он сдвинул бы остаток строки)
-    let mut ascii = String::new();
-    let mut ascii_col = 0;
-    for (ch, &col) in run.text.chars().zip(&run.cols) {
-        if ch.is_ascii() {
-            if ascii.is_empty() {
-                ascii_col = col;
-            }
-            ascii.push(ch);
-            continue;
-        }
-        if !ascii.trim().is_empty() {
-            push(
-                std::mem::take(&mut ascii),
-                ascii_col,
-                iced::widget::text::Shaping::Basic,
-            );
-        }
-        ascii.clear();
-        if ch != ' ' {
-            push(ch.to_string(), col, iced::widget::text::Shaping::Advanced);
-        }
-    }
-    if !ascii.trim().is_empty() {
-        push(ascii, ascii_col, iced::widget::text::Shaping::Basic);
-    }
-}
-
-/// Курсор по DECSCUSR: блок / балка / подчёркивание; контур — панель не в фокусе.
-fn draw_cursor(frame: &mut canvas::Frame, s: &TermShared) {
-    let rc = s.term.renderable_content();
-    let shape = rc.cursor.shape;
-    if shape == CursorShape::Hidden {
-        return;
-    }
-    let row = rc.cursor.point.line.0 + rc.display_offset as i32;
-    if row < 0 || row as usize >= s.rows() {
-        return;
-    }
-    let blinking = s.term.cursor_style().blinking;
-    if s.focused && blinking && !s.blink_on {
-        return;
-    }
-    let (x, y) = (
-        PAD_X + rc.cursor.point.column.0 as f32 * CELL_W,
-        PAD_Y + row as f32 * CELL_H,
-    );
-    let c = crate::theme::FG;
-    match (shape, s.focused) {
-        (CursorShape::Beam, _) => frame.fill_rectangle(Point::new(x, y), Size::new(2.0, CELL_H), c),
-        (CursorShape::Underline, _) => {
-            frame.fill_rectangle(Point::new(x, y + CELL_H - 2.0), Size::new(CELL_W, 2.0), c)
-        }
-        (CursorShape::HollowBlock, _) | (_, false) => frame.stroke(
-            &canvas::Path::rectangle(
-                Point::new(x + 0.5, y + 0.5),
-                Size::new(CELL_W - 1.0, CELL_H - 1.0),
-            ),
-            canvas::Stroke::default().with_color(c).with_width(1.0),
-        ),
-        _ => {
-            frame.fill_rectangle(
-                Point::new(x, y),
-                Size::new(CELL_W, CELL_H),
-                Color { a: 0.85, ..c },
-            );
-            // символ под блочным курсором — цветом фона
-            let cell = &s.term.grid()[rc.cursor.point];
-            if cell.c != ' ' && cell.c != '\0' {
-                frame.fill_text(canvas::Text {
-                    content: cell.c.to_string(),
-                    position: Point::new(x, y),
-                    color: BG,
-                    size: iced::Pixels(FONT_SIZE),
-                    font: crate::theme::MONO,
-                    line_height: iced::widget::text::LineHeight::Absolute(iced::Pixels(CELL_H)),
-                    shaping: iced::widget::text::Shaping::Advanced,
-                    ..Default::default()
-                });
-            }
-        }
     }
 }
 
@@ -1108,9 +914,7 @@ pub mod prof {
     pub const R: Ordering = Ordering::Relaxed;
     pub static FEED_NS: AtomicU64 = AtomicU64::new(0);
     pub static FEED_BYTES: AtomicU64 = AtomicU64::new(0);
-    pub static BUILD_NS: AtomicU64 = AtomicU64::new(0);
     pub static DRAW_NS: AtomicU64 = AtomicU64::new(0);
-    pub static ROWS: AtomicU64 = AtomicU64::new(0);
     pub static VIEW_NS: AtomicU64 = AtomicU64::new(0);
     /// GPU path: frame rebuilds, prepare, glyph rasterization
     pub static FRAME_NS: AtomicU64 = AtomicU64::new(0);
@@ -1227,7 +1031,7 @@ pub mod prof {
             return;
         }
         let ms = |c: &AtomicU64| c.swap(0, R) as f64 / 1e6;
-        let (feed, build, draw, view) = (ms(&FEED_NS), ms(&BUILD_NS), ms(&DRAW_NS), ms(&VIEW_NS));
+        let (feed, draw, view) = (ms(&FEED_NS), ms(&DRAW_NS), ms(&VIEW_NS));
         let views = VIEWS.swap(0, R);
         let (frame_ms, prep_ms, raster_ms) = (ms(&FRAME_NS), ms(&PREP_NS), ms(&RASTER_NS));
         let gpu = format!(
@@ -1239,7 +1043,7 @@ pub mod prof {
             ATLAS_FILL.load(R) as f64 / 10.0,
             BUF_BYTES.load(R) / 1024
         );
-        let (bytes, rows) = (FEED_BYTES.swap(0, R), ROWS.swap(0, R));
+        let bytes = FEED_BYTES.swap(0, R);
         let keys = if w.key_lat_us.is_empty() {
             String::new()
         } else {
@@ -1268,14 +1072,12 @@ pub mod prof {
             )
         };
         eprintln!(
-            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | build {:.1}ms | draw {:.1}ms rows={}{gpu}{busy}{keys}",
+            "[prof] fps={} max_gap={:.1}ms | view {views}× {view:.1}ms | feed {:.1}ms {}KB | overlay {:.1}ms{gpu}{busy}{keys}",
             w.frames,
             w.max_gap_us as f64 / 1e3,
             feed,
             bytes / 1024,
-            build,
             draw,
-            rows,
         );
         *w = Win {
             start: now,
