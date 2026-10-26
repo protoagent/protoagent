@@ -47,6 +47,8 @@ pub struct Session {
     pub info: Mutex<SessionInfo>,
     pub hub: Hub,
     pub log: Mutex<RotatingLog>,
+    /// terminal modes the agent switched on; updated with the log, under its lock
+    pub modes: Mutex<crate::modes::ModeTracker>,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,

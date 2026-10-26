@@ -1,6 +1,7 @@
 pub mod hub;
 pub mod log;
 pub mod manager;
+pub mod modes;
 pub mod pty;
 pub mod registry;
 pub mod server;

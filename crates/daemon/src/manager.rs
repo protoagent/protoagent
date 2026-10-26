@@ -194,7 +194,8 @@ impl Manager {
                 env: BTreeMap::new(),
                 info: Mutex::new(info),
                 hub: Hub::new(),
-                log: Mutex::new(RotatingLog::new(
+                modes: Mutex::new(Default::default()),
+            log: Mutex::new(RotatingLog::new(
                     self.reg.logs_dir.join(&assignment_id),
                     self.reg.logs_dir.clone(),
                 )),
@@ -435,6 +436,7 @@ impl Manager {
                 ..Default::default()
             }),
             hub: Hub::new(),
+            modes: Mutex::new(Default::default()),
             log: Mutex::new(RotatingLog::new(
                 self.reg.logs_dir.join(name),
                 self.reg.logs_dir.clone(),
@@ -494,6 +496,7 @@ impl Manager {
                                     // хвост и подписывается атомарно — без дыр и дублей
                                     let mut log = session.log.lock().unwrap();
                                     log.append(&buf[..n]);
+                                    session.modes.lock().unwrap().feed(&buf[..n]);
                                     session.hub.broadcast(&HubEvent::Output(buf[..n].to_vec()));
                                 }
                                 let added = extractor.feed(&buf[..n]);
