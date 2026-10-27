@@ -11,6 +11,7 @@ impl App {
                 self.daemon_stale = client::daemon_stale();
                 // watch frames can be 5 s apart when nothing changes; the tick catches silence
                 self.notify_transitions();
+                self.refresh_working();
                 let sessions = self.sessions.clone();
                 let mut tasks = vec![perform(
                     || termw::prof::timed("load_home", || data::load_home(sessions)),
@@ -34,6 +35,7 @@ impl App {
                 for st in self.states.values_mut() {
                     st.set_sessions(&self.sessions);
                 }
+                self.refresh_working();
                 Task::none()
             }
             Msg::HomeLoaded(h) => {

@@ -45,9 +45,20 @@ pub struct ProjectState {
     pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
     /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
     pub titles: HashMap<String, String>,
+    /// sessions producing output right now (the agent is working, not waiting)
+    pub working: std::collections::HashSet<String>,
 }
 
 impl ProjectState {
+    /// Status for the status dot: a running session that is producing output is "working".
+    pub fn dot_status(&self, a: &Assignment) -> String {
+        let s = a.effective_status(&self.daemon_status);
+        if s == "running" && self.working.contains(&a.id) {
+            "working".into()
+        } else {
+            s
+        }
+    }
     pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
         self.daemon_status.iter().find(|i| i.name == id)
     }
@@ -235,6 +246,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         profiles,
         history,
         titles,
+        working: Default::default(), // filled by `App::refresh_working`
     })
 }
 
@@ -560,6 +572,27 @@ pub fn save_ui_state(s: &UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_status_marks_working_sessions() {
+        let a = Assignment {
+            id: "a1".into(),
+            ..Default::default()
+        };
+        let mut p = ProjectState {
+            daemon_status: vec![SessionInfo {
+                name: "a1".into(),
+                status: protoagent_protocol::Status::Running,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(p.dot_status(&a), "running");
+        p.working.insert("a1".into());
+        assert_eq!(p.dot_status(&a), "working");
+        p.daemon_status[0].status = protoagent_protocol::Status::Stopped;
+        assert_eq!(p.dot_status(&a), "stopped");
+    }
 
     #[test]
     fn rfc3339_offsets() {
