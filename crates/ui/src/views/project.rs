@@ -189,6 +189,12 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
         if let Some(role) = role {
             c = c.push(w::t(short(&role, 24), 11.0, theme::FG_FAINT));
         }
+        let st = p.dot_status(a);
+        c = c.push(w::t(
+            data::state_word(st, p.info_of(&a.id), data::now_secs()),
+            11.0,
+            theme::status_color(st),
+        ));
         if !a.branch.is_empty() {
             c = c.push(w::t(
                 format!("⎇ {}", short(&a.branch, 24)),
@@ -336,7 +342,7 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
         id: a.id.clone(),
     };
     let cells = row![
-        container(w::dot(&p.dot_status(a))).width(c[0]),
+        container(w::dot(p.dot_status(a))).width(c[0]),
         // proportional text overflows its cell otherwise; clip until real text measuring
         container(name).width(c[1]).clip(true),
         container(hinted(

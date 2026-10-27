@@ -22,7 +22,7 @@ pub(super) fn header(app: &App) -> El<'_> {
     } else if app.daemon_stale {
         ("restarting", theme::YELLOW, "old build")
     } else {
-        ("running", theme::GREEN, "running")
+        ("ok", theme::GREEN, "running")
     };
     let mut daemon = row![
         w::dot(status),

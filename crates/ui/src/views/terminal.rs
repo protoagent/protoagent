@@ -102,11 +102,13 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         Some(Conn::Lost) => ("stopped", "reconnecting…".into()),
         _ => ("restarting", "connecting…".into()),
     };
-    let working = found.is_some_and(|(p, a)| p.working.contains(&a.id));
-    let dot = if cs == "running" && working {
-        "working"
-    } else {
-        cs
+    // connected: the session's own state; otherwise the connection's
+    let (dot, word) = match found {
+        Some((p, a)) if cs == "running" => {
+            let st = p.dot_status(a);
+            (st, data::state_word(st, p.info_of(&a.id), data::now_secs()))
+        }
+        _ => (cs, String::new()),
     };
     let path = t.map(|t| t.path.clone()).unwrap_or_default();
     // живые затраты дерева процессов сессии (демон обновляет раз в секунду)
@@ -171,6 +173,7 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         .width(Length::Fill)
         .clip(true),
         w::btn_text(project, 11.5, B::Link).on_press(Msg::OpenProject(path.clone())),
+        w::t(word, 11.0, theme::status_color(dot)),
         // роль и состояние — только когда есть что сказать («connected» — норма)
         w::t(
             [

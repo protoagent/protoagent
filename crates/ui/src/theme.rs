@@ -190,15 +190,16 @@ impl Density {
     }
 }
 
-/// Цвет статусной точки (прототип `.dot.*`).
+/// Status dot colour (mockup b2 `.dot.*`): the five session states (`data::session_state`),
+/// plus "ok" (green) and "restarting" (amber) for the daemon and node dots.
 pub fn status_color(status: &str) -> Color {
     match status {
-        "running" => GREEN_9,
-        "working" => BLUE_9,
-        "failed" | "oom-killed" => RED_9,
-        "restarting" => AMBER_9,
-        "runaway" => ORANGE_9,
-        _ => FG_FAINT,
+        "running" => BLUE_9,
+        "waiting" | "restarting" => AMBER_9,
+        "review" => ORANGE_9,
+        "error" | "failed" | "oom-killed" => RED_9,
+        "ok" => GREEN_9,
+        _ => S8,
     }
 }
 
