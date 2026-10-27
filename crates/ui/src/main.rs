@@ -176,6 +176,8 @@ pub enum Msg {
     Sync,
     CopyText(String, &'static str),
     OpenUrl(String),
+    /// fetched status of a GitHub PR/issue artifact (by url)
+    GhStatus(String, Option<protoagent_core::github::Status>),
     // демон
     StartDaemon,
     RestartDaemon,
@@ -298,6 +300,8 @@ pub struct App {
     pub scale: f64,
     /// строк за щелчок колеса с Ctrl (настройки)
     pub ctrl_scroll: u32,
+    /// GitHub PR/issue status by url: (fetched or requested at, last status)
+    pub gh: HashMap<String, (std::time::Instant, Option<protoagent_core::github::Status>)>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
     saved: UiState,
@@ -340,6 +344,7 @@ impl Default for App {
             window_w: 1440.0,
             scale: theme::UI_SCALE,
             ctrl_scroll: data::default_ctrl_scroll(),
+            gh: HashMap::new(),
             restore: None,
             saved: UiState::default(),
         }
@@ -570,7 +575,7 @@ impl App {
         if matches!(msg, Msg::KeyInput(..) | Msg::Term(..)) {
             self.last_input = std::time::Instant::now();
         }
-        let task = self.handle(msg);
+        let task = Task::batch([self.handle(msg), self.gh_poll()]);
         self.sync_visible();
         let ui = self.ui_state();
         if ui != self.saved {
@@ -583,6 +588,10 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
+            Msg::GhStatus(url, st) => {
+                self.gh.insert(url, (std::time::Instant::now(), st));
+                Task::none()
+            }
             msg @ (Msg::Tick
             | Msg::Sessions(..)
             | Msg::HomeLoaded(..)
@@ -747,6 +756,36 @@ impl App {
     }
 
     /// Видимы панели активной вкладки на экране терминалов.
+    /// Refreshes GitHub status of PR/issue artifacts the inspector shows, at most
+    /// once per TTL per url; the in-flight request is marked by bumping the time.
+    fn gh_poll(&mut self) -> Task<Msg> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        if !self.inspector_open || self.inspector_tab != InspectorTab::Artifacts {
+            return Task::none();
+        }
+        let Some((p, a)) = self.inspected() else {
+            return Task::none();
+        };
+        let due: Vec<(String, String)> = p
+            .artifacts
+            .iter()
+            .filter(|x| x.assign == a.id && (x.kind == "pr" || x.kind == "issue"))
+            .filter(|x| self.gh.get(&x.url).is_none_or(|(t, _)| t.elapsed() >= TTL))
+            .map(|x| (x.kind.clone(), x.url.clone()))
+            .collect();
+        let now = std::time::Instant::now();
+        Task::batch(due.into_iter().map(|(kind, url)| {
+            self.gh.entry(url.clone()).or_insert((now, None)).0 = now;
+            perform(
+                {
+                    let url = url.clone();
+                    move || protoagent_core::github::fetch(&kind, &url)
+                },
+                move |st| Msg::GhStatus(url, st),
+            )
+        }))
+    }
+
     fn sync_visible(&self) {
         let tab = (self.screen == Screen::Terminal)
             .then(|| self.ws.tab())
