@@ -229,7 +229,9 @@ pub enum Request {
         key: String,
         patch: AssignmentPatch,
     },
-    /// The daemon session, its logs and the assignment with all its data.
+    /// The daemon session, its logs and the assignment with all its data. A git worktree is
+    /// removed only if it is clean and its branch has no commits that exist nowhere else; the
+    /// branch is kept. The returned assignment's `worktree` is empty unless it was kept.
     AssignmentDelete {
         workdir: String,
         key: String,
@@ -297,6 +299,10 @@ pub struct NewAssignment {
     pub args: Vec<String>,
     #[serde(default)]
     pub prompt: String,
+    /// run the agent in a new git worktree on branch `pa/<slug>` from the current HEAD;
+    /// the workdir must be inside a git repository
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 /// Fields of an assignment a client may change; `None` keeps the current value.

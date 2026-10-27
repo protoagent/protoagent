@@ -472,6 +472,9 @@ pub struct LaunchOpts {
     /// начальный контекст — первое сообщение агенту
     #[serde(default)]
     pub prompt: String,
+    /// each new session gets its own git worktree (not a claude flag: applies to every agent)
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 impl Default for LaunchOpts {
@@ -481,6 +484,7 @@ impl Default for LaunchOpts {
             model: String::new(),
             effort: String::new(),
             prompt: String::new(),
+            worktree: false,
         }
     }
 }

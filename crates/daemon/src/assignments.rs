@@ -6,6 +6,8 @@ use crate::manager::Manager;
 use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
 use protoagent_protocol::{now_rfc3339, AssignmentPatch, NewAssignment};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 impl Manager {
     pub fn assignment_new(
@@ -28,9 +30,18 @@ impl Manager {
                 unique = format!("{name} ({n})");
                 n += 1;
             }
+            let id = new_id();
+            // under the lock: the slug comes from the unique name; nothing is saved on failure
+            let (worktree, branch) = if spec.worktree {
+                add_worktree(&store.workdir, &unique, &id)?
+            } else {
+                Default::default()
+            };
             let now = now_rfc3339();
             let a = Assignment {
-                id: new_id(),
+                id,
+                worktree,
+                branch,
                 name: unique,
                 agent: spec.agent,
                 agent_session_id: spec.agent_session_id,
@@ -109,9 +120,109 @@ impl Manager {
 
     pub fn assignment_delete(&self, workdir: &str, key: &str) -> anyhow::Result<Assignment> {
         let store = Store::open(workdir)?;
-        let id = store.get(key)?.id;
-        self.delete(&id)?;
+        let a = store.get(key)?;
+        self.delete(&a.id)?; // the agent is stopped before its worktree is touched
+        let kept = (!a.worktree.is_empty())
+            .then(|| remove_worktree(&a).err())
+            .flatten();
         let _guard = self.assign_lock.lock().unwrap();
-        store.delete(&id)
+        let mut gone = store.delete(&a.id)?;
+        match kept {
+            Some(why) => eprintln!(
+                "[daemon] assignment {}: worktree {} kept: {why:#}",
+                a.id, a.worktree
+            ),
+            None => gone.worktree.clear(),
+        }
+        Ok(gone)
     }
+}
+
+fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `git worktree add -b pa/<slug>` from HEAD at `<repo>/../<repo>-wt/<slug>`: next to the repo,
+/// so the user sees it and it is on the same disk, yet outside the main checkout's tree.
+/// Returns (the agent's cwd inside the worktree, branch).
+fn add_worktree(workdir: &Path, name: &str, id: &str) -> anyhow::Result<(String, String)> {
+    let top = git(workdir, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+        anyhow::anyhow!(
+            "worktree: {} is not in a git repository ({e:#})",
+            workdir.display()
+        )
+    })?;
+    let top = PathBuf::from(top);
+    // a project in a subfolder of the repo runs in the same subfolder of the worktree
+    let prefix = git(workdir, &["rev-parse", "--show-prefix"])?;
+    let repo = top.file_name().unwrap_or_default().to_string_lossy();
+    let base = top.parent().unwrap_or(&top).join(format!("{repo}-wt"));
+    let mut slug: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(40)
+        .collect();
+    let branch_exists = |s: &str| {
+        let r = format!("refs/heads/pa/{s}");
+        git(workdir, &["rev-parse", "--verify", "--quiet", &r]).is_ok()
+    };
+    // a kept branch or folder of an earlier assignment with this name: add the id
+    if slug.is_empty() || base.join(&slug).exists() || branch_exists(&slug) {
+        slug = format!("{slug}-{id}").trim_start_matches('-').to_string();
+    }
+    let path = base.join(&slug);
+    let branch = format!("pa/{slug}");
+    git(
+        workdir,
+        &["worktree", "add", "-b", &branch, &path.to_string_lossy()],
+    )?;
+    let prefix = prefix.trim_end_matches('/');
+    let cwd = if prefix.is_empty() {
+        path
+    } else {
+        path.join(prefix)
+    };
+    Ok((cwd.to_string_lossy().to_string(), branch))
+}
+
+/// Removes the worktree only if nothing in it can be lost: plain `git worktree remove` refuses
+/// modified or untracked files, and a branch with commits on no other branch or remote keeps
+/// it too. The branch itself always stays.
+fn remove_worktree(a: &Assignment) -> anyhow::Result<()> {
+    let top = git(Path::new(&a.worktree), &["rev-parse", "--show-toplevel"])?;
+    let repo = Path::new(&a.workdir);
+    let exclude = format!("--exclude={}", a.branch);
+    let only_here = git(
+        repo,
+        &[
+            "rev-list",
+            "--count",
+            &a.branch,
+            "--not",
+            &exclude,
+            "--branches",
+            "--remotes",
+        ],
+    )?;
+    anyhow::ensure!(
+        only_here == "0",
+        "branch {} has {only_here} commit(s) not on any other branch or remote",
+        a.branch
+    );
+    git(repo, &["worktree", "remove", &top])?;
+    Ok(())
 }
