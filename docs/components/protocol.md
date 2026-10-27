@@ -1,14 +1,15 @@
 # Компонент: `protocol` — wire-протокол v2
 
-Milestone: M1 (фрейминг+handshake+cursor) / M6 (TLS, подписки, сжатие)
-Зависимости: serde, serde_json, bytes, tokio-util (codec), zstd (M6)
+Milestone: M1 (фрейминг+handshake+cursor), затем watch, задания, коды ошибок / M6 (TLS, подписки, сжатие)
+Зависимости: serde, serde_json, thiserror, anyhow, crossbeam-channel, libc; zstd (M6)
 
 ## Назначение
 
-Единственный язык общения демон ↔ клиенты. Требования: (1) обратная
-совместимость с Go v1 (line-delimited JSON) — иначе не работает приёмка M1;
-(2) remote-ready: фрейминг, cursor, auth, подписки; (3) дешёвый на горячем
-пути (output-стриминг — тысячи сообщений/сек на сессию).
+Единственный язык общения демон ↔ клиенты (CLI, UI). Требования:
+(1) remote-ready: фрейминг, cursor, auth-поле, подписки; (2) дешёвый на
+горячем пути (output-стриминг — тысячи сообщений/сек на сессию).
+`client.rs` — блокирующий клиент (`Connection`, `AttachStream`, `WatchStream`,
+автостарт демона).
 
 ## Режим работы (единственный)
 
@@ -16,13 +17,11 @@ Milestone: M1 (фрейминг+handshake+cursor) / M6 (TLS, подписки, �
 |---|---|---|
 | unix-сокет (M1) / TCP+TLS (M6) | u32-LE length-prefix + флаги | все клиенты (Rust) |
 
-Решение 2026-10-23: Go-клиентов нет → двойной режим (v1-line) **отменён**,
-кодек один. Механика v1-line (JSON по сокету, Go-клиент читает) подтверждена
-спайком до удаления референса — см. REPORT §3.
+Кодек один; line-delimited v1 не поддерживается.
 
 Handshake первым фреймом: клиент шлёт `Hello{proto, client, auth}`, сервер
-отвечает `HelloAck{proto, server}`. Неподдерживаемый `proto` → ack с
-`server: "incompatible …"` и закрытие коннекта. `auth` пока игнорируется (M6).
+отвечает `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack с
+`server: "incompatible (want 2)"` и закрытие коннекта. `auth` пока игнорируется (M6).
 
 ## Фактические сообщения (v2, `crates/protocol/src/lib.rs`)
 
@@ -31,17 +30,31 @@ Handshake первым фреймом: клиент шлёт `Hello{proto, clien
 ```
 list | health
 create  {name, profile, workdir, env}
-ensure  {name, profile, workdir, session_id?, env}   // create-or-resume, лог O_APPEND
+ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
 stop | delete | artifacts {name}
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}
-attach  {name, after_gen (не используется), after_off}
+assignment_new    {workdir, spec: NewAssignment, start, fork_from?}
+assignment_open   {workdir, key}
+assignment_update {workdir, key, patch: AssignmentPatch}
+assignment_delete {workdir, key}
+watch                                // коннект → поток SessionsUpdate
+attach  {name, after_off}            // коннект → поток вывода
 ```
 
-Ответ — `{"id", "ok", "error"?, "data"?}`. `data` для create/ensure —
+Ответ — `{"id", "ok", "error"?, "code"?, "data"?}`. `data` для create/ensure —
 `SessionInfo` (в т.ч. `agent_session_id`: id, назначенный профилем при
-запуске, напр. `claude --session-id`). Ошибки — строкой (закрытого `ErrCode`
-пока нет).
+запуске, напр. `claude --session-id`, и метрики сессии); для `assignment_*` —
+задание в том виде, как его записал демон. `code` — машиночитаемый вид ошибки,
+клиенты не парсят текст: сейчас один код `ERR_NOT_FOUND = "not_found"`
+(сессии нет); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
+запрос → ответ с `id: 0`.
+
+### Watch-коннект
+
+После `watch` → ack, сразу `SessionsUpdate{sessions}` (полный список, не diff),
+дальше — при каждом изменении реестра (статус, сессия добавлена/удалена, stats
+раз в секунду); одинаковый список не повторяется, кроме heartbeat после 5с тишины.
 
 ### Attach-коннект
 
@@ -50,20 +63,23 @@ attach  {name, after_gen (не используется), after_off}
 ```
 сервер → ack {ok}
        → [Gap{dropped}]            // если cursor протух
-       → binary-фреймы хвоста (≤32КБ, всего ≤512КБ)
+       → binary-фреймы хвоста (≤32КБ)
        → {"type":"tail_end","offset":N}   // N = длина истории; cursor клиента
        → [{"type":"status",...}; закрытие, если сессия уже не running]
-       → live: binary-фреймы вывода … {"type":"status","status","exit_code"}
+       → live: binary-фреймы вывода (накопленное склеивается, ≤~256КБ) … {"type":"status","status","exit_code"}
 клиент → binary-фреймы = ввод в PTY; JSON {"type":"resize","cols","rows"}
 ```
 
-- Cursor = длина сохранённой истории (все сегменты лога). Протух — если
-  `after_off > total` (ротация вытеснила сегмент) или отставание > 512КБ →
-  `Gap` + полный хвост, клиент сбрасывает экран.
+- Хвост: `after_off = 0` или cursor протух → snapshot экрана сессии (режимы,
+  история, ячейки, курсор — escape-последовательности); иначе — пропущенные
+  байты лога.
+- Cursor = длина сохранённой истории (все сегменты лога, удалённые ротацией
+  тоже). Протух — если `after_off > total` или отставание > 512КБ →
+  `Gap` + snapshot, клиент сбрасывает экран.
 - Хвост, offset и подписка берутся атомарно (под локом лога) — без дыр и дублей.
-- Медленный подписчик (очередь 1024 чанка полна) отключается; клиент (UI и
-  CLI) переподключается с cursor и добирает пропущенное из лога — продюсер
-  никогда не ждёт.
+- Медленный подписчик (в очереди > 4МБ) отключается, сокет закрывается; клиент
+  (UI и CLI) переподключается с cursor и добирает пропущенное из лога —
+  продюсер никогда не ждёт.
 
 ## Запланировано (M6), в коде нет
 
@@ -71,10 +87,10 @@ attach  {name, after_gen (не используется), after_off}
 // цель, а не факт:
 enum Event { Stats{..}, Artifact{..}, TopicEvent{topic, payload} }
 Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
-ErrCode { NotFound, AlreadyExists, NotRunning, Denied, BudgetExceeded, DaemonBusy, Internal }
+// коды ошибок сверх not_found: already_exists, not_running, denied, budget_exceeded, daemon_busy
 ```
 
-- flags bit1: zstd-сжатие payload; батчинг ≤16КБ/≤30мс; heartbeat.
+- flags bit1: zstd-сжатие payload; батчинг ≤16КБ/≤30мс; heartbeat на attach.
 - `Bytes = bytes::Bytes` для zero-copy fanout (сейчас `Vec<u8>`, клон на подписчика).
 
 ## Фрейминг v2
@@ -83,12 +99,14 @@ ErrCode { NotFound, AlreadyExists, NotRunning, Denied, BudgetExceeded, DaemonBus
 [u32 LE len][u8 flags][payload]
 flags bit0: payload — сырые байты (вывод/ввод PTY), иначе JSON
 ```
-- Лимит фрейма: 4 МБ (`MAX_FRAME`); output-чанки ≤32КБ; превышение — ошибка, коннект рвётся.
-- Сырые байты во фреймах, без base64.
+- Лимит фрейма: 4 МБ (`MAX_FRAME`); превышение — ошибка, коннект рвётся.
+- Фрейм пишется одним `write`. Сырые байты во фреймах, без base64.
 
 ## Тесты
 
-- `protocol/tests`: roundtrip фрейминга, лимит размера, flatten-парсинг запроса,
-  сериализация cursor-параметров.
-- `daemon/tests/e2e.rs`: attach через настоящий сокет — tail_end{offset},
-  status, реконнект по cursor без повторов.
+- `crates/protocol/tests/protocol_tests.rs`: roundtrip фрейминга, лимит размера,
+  flatten-парсинг запроса, сериализация cursor-параметров, строки статусов,
+  маркеры чужой сессии в env; doctests в `lib.rs`.
+- `crates/daemon/tests/`: `e2e.rs` (attach через настоящий сокет — tail_end{offset},
+  status, реконнект по cursor без повторов), `error_codes.rs` (`not_found`),
+  `watch.rs`, `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).

@@ -1,34 +1,45 @@
 # Компонент: `core` — задания, профили, детекторы, экстракция
 
 Milestone: M2
-Зависимости: serde, toml, rusqlite (bundled), regex/regex-automata, fs2/flock
+Зависимости: protocol (синхронный клиент), serde/serde_json, toml, rusqlite (bundled),
+regex, libc; блокировка индекса — `std::fs::File::lock`
 
 ## Назначение
 
-Библиотека без tokio-зависимостей (работает и в CLI, и в демоне, и тестируется
+Библиотека без tokio-зависимостей (работает и в CLI, и в демоне, и в UI, тестируется
 синхронно): хранилища (assignments/index/recents/project), профили агентов,
-детекторы session id, экстракция артефактов, статистика запусков.
+детекторы session id, экстракция артефактов, учёт ресурсов, бюджеты, клиентские
+хелперы демона.
+
+Модули: `paths`, `store`, `profiles`, `detect`, `extract`, `stats`, `budgets`, `daemon`.
 
 ## Хранилища
 
 | Сущность | Путь | Формат (заморожен v1) |
 |---|---|---|
-| Assignment | `<dir>/.protoagent/assignments/<id>.json` | см. PLAN 5 |
-| Артефакты | `<dir>/.protoagent/assignments/<id>.extracted.json` | `{kind,text,url,first_seen,last_seen,count}`, cap 500 LRU |
-| Статистика | `<dir>/.protoagent/assignments/<id>.stats.json` | запуски: `{started, peak_mem, pids_peak, out_bytes, exit}` (v1.3) |
-| Индекс | `~/.protoagent/index.json` | rebuildable, flock + tmp/rename |
+| Assignment | `<dir>/.protoagent/assignments/<id>.json` | `Assignment` (`store.rs`): id, name, agent, agent_session_id, workdir, status `created\|running`, adhoc, args, prompt, таймстампы |
+| Артефакты | `<dir>/.protoagent/assignments/<id>.extracted.json` | `{kind,text,url,first_seen,last_seen,count,hyper}`, cap 500 по last_seen |
+| Статистика | `<dir>/.protoagent/assignments/<id>.stats.json` | `runs: [{started, finished, exit_code, peak_mem_kb, out_bytes, cpu_ms, reason}]`, cap 50 |
+| Индекс | `~/.protoagent/index.json` | типизированный `Index{version, updated_at, assignments}`; flock на `index.lock` + tmp/rename |
 | Проект | `<dir>/.protoagent/project.json` | `{name, description}` |
 | Recents | `~/.protoagent/recent.json` | cap 20, dedup по path |
-| Ноды (M6) | `~/.protoagent/nodes.json` | pairing-информация |
+| General | `$HOME` (задания — `~/.protoagent/assignments`); при нестандартном `PROTOAGENT_HOME` — `<home>/general` | та же схема |
+| Ноды (M6, план) | `~/.protoagent/nodes.json` | pairing-информация |
 
-Инварианты: валидация путей (abs/exists/is_dir), id = 8 hex, имена уникальны
-в папке; запись — атомарная; индекс — rebuildable (никогда не единственный
-источник).
+Дом — `PROTOAGENT_HOME` или `~/.protoagent`, права 0700 (`paths::ensure_home`: там логи
+и сокет).
+
+Инварианты: валидация путей (canonicalize/is_dir/есть `.protoagent`), id = 8 hex, имена
+уникальны в папке (демон добавляет ` (2)`, если `unique_name`); запись — атомарная
+(уникальный tmp + fsync + rename); индекс — rebuildable (`index_reconcile`), никогда не
+единственный источник. Непарсящийся JSON-файл состояния не затирается — уходит в
+`<file>.bad` (`read_json_or_set_aside`). Пишет assignment-файлы только демон; клиенты
+читают `Store` и меняют через `core::daemon`.
 
 ## Профили агентов (TOML, слои)
 
 ```
-builtin (в бинаре: claude.toml, opencode.toml)
+builtin (в бинаре: claude, opencode)
   ← ~/.protoagent/agents.d/*.toml
   ← <dir>/.protoagent/agents.d/*.toml
 ```
@@ -36,63 +47,89 @@ builtin (в бинаре: claude.toml, opencode.toml)
 ```rust
 struct Profile {
   name: String, description: String,
-  launch: String, resume: String,          // шаблоны: {session_id}, {workdir}
+  launch: String, resume: String, fork: String, // шаблоны: {session_id}, {workdir}
   env: BTreeMap<String,String>, shell: Option<String>,
-  detect: Detect,                          // Sqlite{db,query} | FileGlob{dir,pat} | None
-  budgets: Budgets,                        // memory_max: Option<Size> ("none" = учёт без лимита)
-  extract: ExtractCfg,                     // вкл/выкл, доп. регэкспы
+  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|None}, db, dir, pattern
+  budgets: Budgets,                        // memory_max/memory_high: Option<String> ("none" = учёт без лимита), pids_max
+  extract: ExtractCfg,                     // enabled, доп. регэкспы {regex,label}
 }
 ```
 
-Merge-семантика: скаляры — замена; env/extract — union; ошибки слоёв
-(невалидный TOML) не валят демона — профиль исключается + warning.
-Валидация: обязательные launch/detect; циклы наследования невозможны (нет
-наследования — только перезапись полей целиком).
+Merge-семантика: домашний слой заменяет профиль с тем же именем целиком (или добавляет
+новый). Проектный слой (чужой репозиторий) не может подменить команды известного
+профиля — только `Overlay`: budgets (поля заменяются) и extract (паттерны — union);
+новый профиль добавить может. Ошибки слоёв (невалидный TOML, неизвестный `detect.kind`)
+не валят демона — файл исключается + warning.
+Валидация: обязательны name, launch и секция `[detect]`; file-glob требует dir+pattern,
+sqlite — db. Наследования нет.
+`{session_id}` подставляется только в кавычках (`shell_quote`). `launch` с
+`{session_id}` (claude `--session-id`) = id назначает клиент (`preassigned_id`, UUID v4),
+детект не нужен. «Apply» бюджета из UI — `write_project_budget` →
+`agents.d/budget-<agent>.toml`.
 
-## Детекторы session id
+## Детекторы session id (`detect.rs`)
 
 | Kind | Snapshot | Discover |
 |---|---|---|
-| FileGlob (claude) | новейший `*.jsonl` (mtime+name) в `~/.claude/projects/<enc>/` | новый файл, mtime > snapshot |
+| FileGlob (claude) | список `*.jsonl` в `~/.claude/projects/<enc>/` (`CLAUDE_CONFIG_DIR` учитывается) | новый файл, которого не было в снимке и который не открыт в другом приложении |
 | Sqlite (opencode) | `MAX(time_created)` по directory | id с `time_created > snapshot` (read-only, busy_timeout 5с) |
 
-Discovery-цикл: poll 500мс, timeout 30с (настраивается в профиле); вызывается
-**только при create** (resume переиспользует известный id).
+Discovery: poll 500мс; общий таймаут 10 мин — поток демона (`Manager::spawn_discovery`).
+Запускается, только если id неизвестен и профиль его не назначает (opencode, форки);
+resume переиспользует известный id. Найденный id, уже занятый другой сессией, пропускается.
 Enc-правило claude: `path.replace('/', "-")`.
 
-## Экстракция артефактов
+Ещё в модуле: `session_exists` (есть ли что resume-ить — иначе launch), `list_sessions`
+(история разговоров агента в папке, заголовки claude с кэшем по mtime),
+`live_sessions` (скан `/proc`: какие разговоры открыты и в каком приложении, кэш 2с).
+
+## Экстракция артефактов (`extract.rs`)
 
 ```
-tap(байты) → ANSI-strip (anstyle-parse, stateful) → строковый буфер строк
-  → для каждой строки (cap 4КБ): набор регэкспов (lazy DFA)
-  → дедуп (normalize url: strip utm*, trailing /) → upsert в extracted.json (debounce 2с)
+байты PTY → OSC 8-гиперссылки (stateful, хвост между кусками) → link | pr | issue
+         → strip_ansi (своя state machine) → буфер строк (cap 4КБ)
+         → RegexSet: TODO/FIXME с file:line + паттерны профиля
+  → дедуп (обрезка хвостовой пунктуации) → upsert; flush сразу при новом артефакте,
+    иначе раз в 5с и при завершении сессии
 ```
 
-Встроенные паттерны: URL generic; GitHub PR (`/pull/\d+`); GitHub issue
-(`/issues/\d+`); TODO/FIXME с file:line. Пользовательские — из профиля.
+Ссылки берутся только из гиперссылок терминала (OSC 8); голые URL из текста — шум,
+отбрасываются (и чистятся из старых файлов при загрузке). Вид PR/issue — по URL.
 Компиляция: один `RegexSet`; длина строки ограничена → ReDoS-безопасно.
-Пропуск: строки без http/букв — fast-path по первым байтам.
+
+## Ресурсы и бюджеты (`stats.rs`, `budgets.rs`)
+
+- `usage_by_session`: один проход по `/proc`, суммы RSS/pids/cpu/disk по sid (агент —
+  лидер своей сессии). `own_scope` + `cgroup_usage`: если у сессии свой `run-*.scope` —
+  учёт по cgroup (ловит ушедших через setsid и tmpfs).
+- Режим бюджетов (`detect_mode`, один раз): `Cgroup` (memory+pids и `systemd-run`) →
+  обёртка `systemd-run --user --scope -p MemoryMax/MemoryHigh/PIDsMax` (high по
+  умолчанию 0.8·max); `Prlimit` (только pids); `None`.
 
 ## Resume-движок
 
+Живёт в демоне (`Manager::ensure`, `assignment_open`); core даёт клиентам `daemon.rs`:
+`connect_fresh` (поднять демона; старую сборку перезапустить, только если ничего не
+running → `DaemonBuild::{Current,Updated,Stale}`), `new_assignment`, `open_assignment`,
+`update_assignment`, `delete_assignment`.
+
 `ensure(assignment)`:
-1. профиль = resolve(agent)
-2. сессия демона существует? running → ok
-3. stopped → `Ensure{id, profile, workdir}` (O_APPEND — история живёт)
-4. отсутствует → `Create`
-5. agent_session_id пуст → discover-цикл → set-id → Save
+1. профиль = resolve(agent) по слоям папки
+2. сессия демона running → ok
+3. stopped → рестарт (O_APPEND — история живёт); resume, если `session_exists`, иначе launch
+4. отсутствует → create
+5. agent_session_id пуст → discovery в фоне → записывается в assignment
 
 ## Тесты
 
-- Unit: merge профилей, валидация, дедуп артефактов, ANSI-strip (fuzz байтами),
-  enc-правило claude.
-- Интеграция: фейковый агент пишет URL/PR → extracted.json содержит классификацию;
-  opencode-DB детектор на копии реальной БД; конкурентная запись индекса
-  (10 потоков) → без потерь.
+- Unit: parse_size/wrap_command, совместимость индекса со старым форматом.
+- Интеграция (`tests/core_tests.rs`): слои профилей и запрет подмены проектом, detect
+  kinds, file-glob discovery, CRUD + индекс + reconcile, экстракция (классификация,
+  OSC 8 на границе кусков, длинная кириллица), заголовки claude, live_sessions,
+  usage/cgroup; `damaged_state.rs` — битый индекс уходит в `.bad`; `home_perms.rs` — 0700.
 
-## Перф
+## Перф (цели, не замерялись)
 
-- ANSI-strip: > 500 МБ/с на ядро (state machine, ноль аллокаций на строку при
-  отсутствии совпадений fast-path).
+- ANSI-strip: > 500 МБ/с на ядро (state machine; строки < 8 байт не сканируются).
 - Регэкспы: RegexSet single-pass; бюджеты: < 2% ядра на поток 10 МБ/с.
-- SQLite-запросы: только по необходимости (create), не в горячем пути.
+- SQLite-запросы: только по необходимости (create/discovery), не в горячем пути.
