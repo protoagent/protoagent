@@ -196,19 +196,28 @@ impl App {
                 let Some(from) = self.sess_drag.clone().filter(|f| *f != id) else {
                     return Task::none();
                 };
-                let Some(p) = self.states.get_mut(&path) else {
+                // the rail lists the home card's sessions in the manual order
+                let Some(card) = self.home.cards.iter().find(|c| c.path == path) else {
                     return Task::none();
                 };
-                let list = &mut p.assignments;
+                let mut ids: Vec<String> = data::ordered(&card.assignments, self.order.get(&path))
+                    .iter()
+                    .map(|a| a.id.clone())
+                    .collect();
+                // `from` of another project is not in `ids`: no cross-project moves
                 if let (Some(i), Some(j)) = (
-                    list.iter().position(|a| a.id == from),
-                    list.iter().position(|a| a.id == id),
+                    ids.iter().position(|x| *x == from),
+                    ids.iter().position(|x| *x == id),
                 ) {
-                    let a = list.remove(i);
-                    list.insert(j, a);
+                    let a = ids.remove(i);
+                    ids.insert(j, a);
+                    if let Some(p) = self.states.get_mut(&path) {
+                        p.assignments.sort_by_key(|a| {
+                            ids.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
+                        });
+                    }
                     // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск при отпускании
-                    self.order
-                        .insert(path, list.iter().map(|a| a.id.clone()).collect());
+                    self.order.insert(path, ids);
                     self.sess_moved = true;
                 }
                 Task::none()
@@ -227,9 +236,102 @@ impl App {
                 }
                 Task::none()
             }
+            Msg::ToggleProject(path) => {
+                if !self.collapsed.remove(&path) {
+                    self.collapsed.insert(path);
+                }
+                Task::none()
+            }
+            Msg::PinProject(path) => {
+                if !self.pinned.remove(&path) {
+                    self.pinned.insert(path);
+                }
+                Task::none()
+            }
+            Msg::ProjPress(path) => {
+                self.proj_drag = Some(path);
+                self.proj_drop = None;
+                Task::none()
+            }
+            Msg::ProjEnter(path) => {
+                self.proj_hover = Some(path.clone());
+                if self.proj_drag.as_ref().is_some_and(|d| *d != path) {
+                    self.proj_drop = Some(path);
+                }
+                Task::none()
+            }
+            Msg::ProjExit(path) => {
+                if self.proj_hover.as_ref() == Some(&path) {
+                    self.proj_hover = None;
+                }
+                Task::none()
+            }
+            Msg::ProjRelease(target) => {
+                self.proj_drop = None;
+                let Some(from) = self.proj_drag.take() else {
+                    return Task::none();
+                };
+                if from == target {
+                    return self.update(Msg::OpenProject(target));
+                }
+                let mut paths: Vec<String> =
+                    self.rail_cards().iter().map(|c| c.path.clone()).collect();
+                paths.retain(|p| *p != from);
+                let to = paths
+                    .iter()
+                    .position(|p| *p == target)
+                    .unwrap_or(paths.len());
+                paths.insert(to, from.clone());
+                // dropped among pinned projects pins it, among the rest unpins it
+                if self.pinned.contains(&target) {
+                    self.pinned.insert(from);
+                } else {
+                    self.pinned.remove(&from);
+                }
+                self.project_order = paths;
+                Task::none()
+            }
+            Msg::StepSession(d) => {
+                let term = self.screen == Screen::Terminal;
+                // in the terminal only sessions with an open pane: stepping must not start agents
+                let list: Vec<(String, String)> = self
+                    .flat_sessions()
+                    .into_iter()
+                    .filter(|(_, id)| !term || self.ws.terms.contains_key(id))
+                    .collect();
+                let cur = if term {
+                    self.ws.focused_id().map(str::to_string)
+                } else {
+                    self.selected.as_ref().map(|(_, id)| id.clone())
+                };
+                let Some((path, id)) = step(&list, cur.as_deref(), d).cloned() else {
+                    return Task::none();
+                };
+                if term {
+                    self.ws.open(&path, &id, None);
+                    self.selected = Some((path, id));
+                    return Task::none();
+                }
+                self.update(Msg::SelectSession { path, id })
+            }
             _ => Task::none(),
         }
     }
+}
+
+/// The item `d` steps from `cur` in `list`, wrapping; no current item: the first (or last).
+fn step<'a>(
+    list: &'a [(String, String)],
+    cur: Option<&str>,
+    d: i32,
+) -> Option<&'a (String, String)> {
+    let n = list.len() as i32;
+    let i = match cur.and_then(|c| list.iter().position(|(_, id)| id == c)) {
+        Some(i) => (i as i32 + d).rem_euclid(n.max(1)),
+        None if d > 0 => 0,
+        None => n - 1,
+    };
+    list.get(usize::try_from(i).ok()?)
 }
 
 pub(crate) fn new_adhoc_session(
@@ -327,6 +429,19 @@ pub(crate) fn ensure_and_record(workdir: &str, key: &str) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_wraps_and_starts_at_the_ends() {
+        let l: Vec<(String, String)> = ["a", "b", "c"]
+            .iter()
+            .map(|x| ("/p".to_string(), x.to_string()))
+            .collect();
+        assert_eq!(step(&l, Some("c"), 1).map(|x| x.1.as_str()), Some("a"));
+        assert_eq!(step(&l, Some("a"), -1).map(|x| x.1.as_str()), Some("c"));
+        assert_eq!(step(&l, None, -1).map(|x| x.1.as_str()), Some("c"));
+        assert_eq!(step(&l, Some("gone"), 1).map(|x| x.1.as_str()), Some("a"));
+        assert!(step(&[], None, 1).is_none());
+    }
 
     #[test]
     fn adopt_names() {

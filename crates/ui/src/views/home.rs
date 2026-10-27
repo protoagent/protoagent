@@ -45,7 +45,8 @@ pub(super) fn home(app: &App) -> El<'_> {
         }
         - 2.0 * pad;
     let cols = ((center_w + 12.0) / (CARD_MIN_W + 12.0)).floor().max(1.0) as usize;
-    let mut cards: Vec<El> = h.cards.iter().map(|c| card(app, c)).collect();
+    // same order as the rail: pinned, manual, new
+    let mut cards: Vec<El> = app.rail_cards().into_iter().map(|c| card(app, c)).collect();
     cards.push(
         w::btn(
             container(w::t("+ Add project…", 13.0, theme::FG_DIM))

@@ -30,7 +30,7 @@ impl App {
                 self.sessions = list.unwrap_or_default();
                 self.track_rates();
                 self.notify_transitions();
-                for st in self.states.values_mut() {
+                for st in self.states.values_mut().chain([&mut self.live]) {
                     st.set_sessions(&self.sessions);
                 }
                 self.refresh_working();

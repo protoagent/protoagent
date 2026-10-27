@@ -11,8 +11,12 @@ pub(crate) enum Mods {
     Ctrl,
     /// Ctrl+Shift, terminal screen only; the character is matched lowercased.
     CtrlShift,
-    /// Alt without Ctrl, terminal screen only.
+    /// Alt without Ctrl/Shift, terminal screen only.
     Alt,
+    /// Alt without Ctrl/Shift, everywhere but the terminal screen.
+    AltOff,
+    /// Alt+Shift without Ctrl, any screen.
+    AltShift,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +51,7 @@ const fn hk(
 }
 
 use pane_grid::{Axis, Direction};
-use Mods::{Alt, Ctrl, CtrlShift};
+use Mods::{Alt, AltOff, AltShift, Ctrl, CtrlShift};
 use K::{Char, Named as N};
 
 pub(crate) const HOTKEYS: &[Hotkey] = &[
@@ -123,6 +127,24 @@ pub(crate) const HOTKEYS: &[Hotkey] = &[
         Msg::FocusAdjacent(Direction::Down)
     }),
     hk(
+        "Alt ↑ ↓",
+        "next / previous session (outside the terminal)",
+        AltOff,
+        N(Named::ArrowDown),
+        |_| Msg::StepSession(1),
+    ),
+    hk("", "", AltOff, N(Named::ArrowUp), |_| Msg::StepSession(-1)),
+    hk(
+        "Alt Shift ↑ ↓",
+        "next / previous session (terminal: open panes)",
+        AltShift,
+        N(Named::ArrowDown),
+        |_| Msg::StepSession(1),
+    ),
+    hk("", "", AltShift, N(Named::ArrowUp), |_| {
+        Msg::StepSession(-1)
+    }),
+    hk(
         "Ctrl Shift C",
         "copy terminal selection",
         CtrlShift,
@@ -161,7 +183,9 @@ impl Hotkey {
         let (mods_ok, lower) = match self.mods {
             Ctrl => (ctrl && !m.shift(), false),
             CtrlShift => (term && ctrl && m.shift(), true),
-            Alt => (term && m.alt() && !ctrl, false),
+            Alt => (term && m.alt() && !ctrl && !m.shift(), false),
+            AltOff => (!term && m.alt() && !ctrl && !m.shift(), false),
+            AltShift => (m.alt() && m.shift() && !ctrl, false),
         };
         mods_ok
             && match (self.key, key) {
@@ -209,21 +233,13 @@ impl App {
             return Task::done(msg);
         }
         if ctrl && !m.shift() {
-            // Ctrl+1…9, 0 — сессия по номеру в списке
+            // Ctrl+1…9, 0: the session by its number in the rail tree (all projects)
             if let Key::Character(d) = &key {
                 let d = d.as_str();
                 if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() {
                     let n = (d.as_bytes()[0] - b'0') as usize;
                     let idx = if n == 0 { 9 } else { n - 1 };
-                    let path = self.current_project_path();
-                    let hit = path.as_ref().and_then(|p| {
-                        self.states
-                            .get(p)?
-                            .assignments
-                            .get(idx)
-                            .map(|a| a.id.clone())
-                    });
-                    if let (Some(path), Some(id)) = (path, hit) {
+                    if let Some((path, id)) = self.flat_sessions().into_iter().nth(idx) {
                         return Task::done(Msg::OpenTerminal { path, id });
                     }
                     return Task::none();
@@ -256,7 +272,8 @@ mod tests {
         match m {
             Ctrl => M::CTRL,
             CtrlShift => M::CTRL | M::SHIFT,
-            Alt => M::ALT,
+            Alt | AltOff => M::ALT,
+            AltShift => M::ALT | M::SHIFT,
         }
     }
 
@@ -271,15 +288,21 @@ mod tests {
 
     #[test]
     fn every_hotkey_maps_to_its_msg() {
-        let app = App {
+        let term = App {
             screen: Screen::Terminal,
             ..App::default()
         };
+        let home = App::default();
         for h in HOTKEYS {
+            let app = if matches!(h.mods, AltOff) {
+                &home
+            } else {
+                &term
+            };
             let got = app.hotkey(&key(h), mods(h.mods));
             assert_eq!(
                 format!("{got:?}"),
-                format!("{:?}", Some((h.msg)(&app))),
+                format!("{:?}", Some((h.msg)(app))),
                 "{} / {}",
                 h.keys,
                 h.what
@@ -292,16 +315,23 @@ mod tests {
         let app = App::default();
         assert_ne!(app.screen, Screen::Terminal);
         for h in HOTKEYS {
-            let got = app.hotkey(&key(h), mods(h.mods));
-            assert_eq!(got.is_some(), matches!(h.mods, Ctrl), "{}", h.keys);
+            // off the terminal, Alt ↑↓ is the session step (AltOff), not a pane move
+            let got = app.hotkey(&key(h), mods(h.mods)).map(|m| format!("{m:?}"));
+            let own = Some(format!("{:?}", (h.msg)(&app)));
+            assert_eq!(
+                got == own,
+                matches!(h.mods, Ctrl | AltOff | AltShift),
+                "{}",
+                h.keys
+            );
         }
     }
 
     #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 15);
+        assert_eq!(list.len(), 17);
         assert_eq!(list[0], ("Ctrl P", "command palette"));
-        assert_eq!(list[14], ("Esc", "close palette / dialog"));
+        assert_eq!(list[16], ("Esc", "close palette / dialog"));
     }
 }
