@@ -4,13 +4,36 @@ use crate::registry::{Registry, Session, Status};
 use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::{NotifyKind, SessionInfo};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+
+/// Pids of children spawned by `output()`; the reaper leaves them to that function's own wait.
+/// Held across spawn + insert, so any zombie the reaper peeks at is already registered.
+static OWN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+
+/// `Command::output()` whose child the subreaper's reaper thread does not steal (which would
+/// fail the wait with ECHILD). Every short-lived child of the daemon process goes through here.
+pub fn output(cmd: &mut Command) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = {
+        let mut own = OWN.lock().unwrap();
+        let child = cmd.spawn()?;
+        own.insert(child.id() as i32);
+        child
+    };
+    let pid = child.id() as i32;
+    let out = child.wait_with_output();
+    OWN.lock().unwrap().remove(&pid);
+    out
+}
 
 pub struct Manager {
     pub reg: Registry,
@@ -47,14 +70,21 @@ impl Manager {
         std::thread::Builder::new()
             .name("reaper".into())
             .spawn(move || {
-                let any = nix::unistd::Pid::from_raw(-1);
+                use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
                 loop {
-                    let exited = match nix::sys::wait::waitpid(any, None) {
-                        Ok(nix::sys::wait::WaitStatus::Exited(pid, code)) => Some((pid, code)),
-                        Ok(nix::sys::wait::WaitStatus::Signaled(pid, sig, _)) => {
-                            Some((pid, -(sig as i32)))
+                    // Peek without reaping; children of `output()` are left to its own wait.
+                    let peeked = waitid(Id::All, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT);
+                    let exited = match peeked.map(|st| st.pid()) {
+                        Ok(Some(pid)) if OWN.lock().unwrap().contains(&pid.as_raw()) => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            None
                         }
-                        Ok(_) => None,
+                        Ok(Some(pid)) => match waitpid(pid, None) {
+                            Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
+                            Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),
+                            _ => None,
+                        },
+                        Ok(None) => None,
                         // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
                         // 500 мс < таймаута wait_exit_code (1500 мс)
                         Err(nix::errno::Errno::ECHILD) => {
