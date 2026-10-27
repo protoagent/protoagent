@@ -38,18 +38,6 @@ impl App {
                 self.home = h;
                 Task::none()
             }
-            Msg::Sync => {
-                match protoagent_core::store::index_reconcile() {
-                    Ok((kept, dropped)) => self.push_event(
-                        &format!(
-                            "index synced with project folders: {kept} kept, {dropped} dropped"
-                        ),
-                        None,
-                    ),
-                    Err(e) => self.push_event(&format!("sync: {e}"), None),
-                }
-                Task::none()
-            }
             Msg::StartDaemon => perform(
                 || {
                     client::connect_or_spawn()

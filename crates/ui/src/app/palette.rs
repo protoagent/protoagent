@@ -103,11 +103,6 @@ impl App {
             label: "Add project (system dialog)".into(),
             msg: Msg::PickFolder,
         });
-        items.push(Item {
-            section: "Actions",
-            label: "Sync index".into(),
-            msg: Msg::Sync,
-        });
         if let Some((p, a)) = self.inspected() {
             if !a.agent_session_id.is_empty() {
                 items.push(Item {
