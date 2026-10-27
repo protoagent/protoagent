@@ -1,91 +1,128 @@
 # Компонент: `daemon` — супервизор сессий
 
-Milestone: M1 (ядро) / M2 (stats) / M4.5→M1 (изоляция)
-Зависимости: tokio (rt, net, sync, signal, time), portable-pty, nix (prctl,
-waitpid, killpg), cgroups-rs (опц.), tracing
+Milestone: M1 (ядро) / M2 (stats) / 4.5 (изоляция) / M5 (health в UI)
+Зависимости: portable-pty, nix (signal, process, fs; prctl, waitpid, killpg),
+signal-hook, crossbeam-channel, alacritty_terminal (экран сессии), thiserror,
+serde_json, anyhow; core (profiles, budgets, stats, detect, extract, store), protocol
 
 ## Назначение
 
-Единственный владелец PTY-процессов агентов. Хранит реестр сессий, реализует
-жизненный цикл, изоляцию (4.5), стриминг вывода подписчикам, health-API.
+Единственный владелец PTY-процессов агентов и единственный писатель файлов
+заданий. Хранит реестр сессий, реализует жизненный цикл, изоляцию (4.5),
+стриминг вывода подписчикам, watch-поток списка сессий, health-API.
 
-**Важно (аудит):** агенты НЕ спавнятся через `tokio::process` — его SIGCHLD-
-драйвер конфликтует с нашим subreaper-циклом `waitpid(-1)`. Спавн —
-`std::process`/portable-pty + выделенный поток-рипер.
+**Важно:** async-рантайма нет — только `std::thread`. Агенты спавнятся через
+portable-pty (`sh -c <cmd>`, setsid → pgid = pid), выход собирает один
+поток-рипер `waitpid(-1)`; `tokio::process` с его SIGCHLD-драйвером
+конфликтовал бы с этим циклом.
 
 ## Структуры
 
 ```rust
-struct Session {
-  meta: SessionMeta,          // id (=assignment id), name, profile, workdir, статус, timing
-  proc: ChildHandle,          // pty master fd, pgid, killguard
-  log: RotatingLog,           // append, 64МБ × 3, генерация файла для Cursor
-  out: OutputHub,             // ring 16МБ + fanout подписчикам (bounded, drop+gap)
-  extractor: ExtractorTap,    // (M2) tap → core::extract
-  budget: Budget,             // cgroup/rlimit из профиля
-  stats: Stats,               // peaks, rates — в *.stats.json
+struct Session {                    // registry.rs; name = assignment id
+  info: Mutex<SessionInfo>,         // статус, pid, timing, agent_session_id, метрики
+  child: Mutex<Option<Arc<PtyChild>>>, // pty master/writer, pid, terminate/kill группы
+  log: Mutex<RotatingLog>,          // log.rs: 64МБ, активный + 3 архива, O_APPEND
+  screen: Mutex<Screen>,            // screen.rs: зеркало терминала (alacritty), 1000 строк истории
+  hub: Hub,                         // hub.rs: fanout подписчикам, drop отстающих
+  out_bytes, peak_mem_kb, rss_kb, pids, cpu_ms, cpu_pct, disk_*: AtomicU64, // пишет watchdog
+  extracted_path, stats_path,       // <workdir>/.protoagent/assignments/<id>.{extracted,stats}.json
 }
-struct Registry { map: DashMap<SessionId, Arc<Session>>, order: Vec<SessionId> }
+struct Registry {                   // Clone, Arc внутри
+  sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+  exits: Arc<Mutex<HashMap<i32, i32>>>,  // pid → код, пишет reaper
+  changes: Arc<(Mutex<u64>, Condvar)>,   // поколение списка для Watch
+  persist_lock, shutdown,
+}
 ```
 
-## Потоки (треды/задачи)
+Порядок локов — doc-комментарий `Registry` (registry.rs). Файлы заданий
+(`assignments.rs`) меняются только под `Manager::assign_lock`; check-then-spawn
+в create/ensure/fork — под `Manager::spawn_lock`.
 
-| Задача | Что делает | Бюджет |
+## Потоки
+
+| Поток | Что делает | Бюджет |
 |---|---|---|
-| `per-session reader` | read(pty) → ring + log + hub + tap | чтение 64КБ-чанками; без аллокаций на чанк (Bytes pool) |
-| `reaper` (один на демон) | `waitpid(-1, WNOHANG)` цикл по SIGCHLD | завершённые дети: статус → session, внуки: reap+счёт; ЗОМБИ=0 инвариант |
-| `watchdog` | health: RSS/cgroup/peaks, runaway-детект, oom_kill events | 1 сек тик |
-| `listener` | unix(+TCP M6) accept → codec (v2-frame) | — |
-| `idle-рotator` | ротация логов, LRU-вытеснение ring неактивных | 30 сек тик |
+| `out-<name>` (на сессию) | read(pty) → log + screen + hub (под локом лога) → extractor | буфер 8КБ; `Vec` на чанк, клон на подписчика |
+| `discover-<name>` (на сессию без id) | discovery agent session id → sessions.json + файл задания | до 10 мин |
+| `reaper` (один) | блокирующий `waitpid(-1)`; ECHILD → сон 500мс | код → `exits`; лидер вышел → SIGTERM группе, через 1с SIGKILL; ЗОМБИ=0 |
+| `watchdog` (один) | RSS/pids/CPU/диск/shmem по своей cgroup сессии или по sid через /proc; tmp-папка агента раз в 10с; prune `exits`; notify watchers | 1 сек тик |
+| `conn` (на коннект) | handshake → запросы / attach / watch | — |
+| `in-<name>` (на attach) | ввод и resize клиента → PTY | — |
+| сигналы, resume-on-start | SIGTERM/SIGINT → shutdown; подъём сессий после старта | — |
+
+Ротация лога — в `append` при переполнении сегмента, отдельного тика нет.
 
 ## Жизненный цикл сессии
 
 ```
-create/ensure ──► spawn(profile.cmd, setsid, env, cwd, cgroup/rlimit)
+create/ensure/fork ──► build_command (launch|resume|fork + аргументы задания)
+                       → budgets::wrap_command → PtyChild::spawn(80×24, env профиля+запроса)
                     │
               ┌─────┴──────┐
               ▼            ▼
-        reader loop    reaper следит
-              │            │ exit
-              ▼            ▼
-        status: running  stopped|failed|oom(killed by memory.events)
-stop: SIGTERM(группа) → 5s → SIGKILL(группа) → join reaper → log сохраняется
-ensure: если stopped → старт с O_APPEND (лог/история НЕ стирается; фикс пробела Go)
+        reader loop    reaper: exit code (сигнал → -sig)
+              │ EOF
+              ▼
+        finalize: stopped (код 0 или stop пользователя) | failed; запись run в *.stats.json
+stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
+ensure: running → как есть; stopped → старт с O_APPEND (лог/история НЕ стирается),
+        resume тем же agent session id, если агент его сохранил
 ```
+
+Статусы: `running | stopped | failed | restarting`.
+
+## Старт и остановка демона
+
+- `ensure_home` (приватный дом) → `flock daemon.lock` (второй демон не стартует)
+  → живой сокет = отказ, мёртвый удаляется → `prctl(PR_SET_CHILD_SUBREAPER)`.
+- `sessions.json`: всё `running` → `stopped`, экран восстанавливается из хвоста
+  лога (512КБ); после bind — resume-on-start в отдельном потоке.
+- SIGTERM/SIGINT: снимок с `running` пишется, дальнейший persist отключён,
+  все сессии гасятся параллельно, сокет удаляется → следующий старт их поднимет.
 
 ## Изоляция (см. PLAN 4.5)
 
-- `prctl(PR_SET_CHILD_SUBREAPER)` при старте демона — внуки репарентятся к нам.
-- cgroups v2: `systemd-run --user --scope` (fallback: прямая запись; fallback
-  без cgroup: prlimit). Флаг-детект делегации контроллеров при старте —
-  в health: `budget_mode: cgroup|prlimit|none`.
-- Все очереди bounded; подписчик медленный → `Gap{dropped}`.
+- Subreaper — внуки репарентятся к демону, reaper их собирает.
+- Бюджеты профиля — обёртка команды (`core::budgets::wrap_command`):
+  `systemd-run --user --scope` (memory+pids делегированы) → `prlimit --nproc`
+  → без лимитов. Режим — в health: `budget_mode: cgroup|prlimit|none`.
+- Отстающий подписчик: в очереди > `LAG_LIMIT` (4МБ) → отцепляется, сокет
+  закрывается; клиент переподключается с cursor (Gap + хвост). Продюсер не ждёт.
+- Запланировано: OOM-статус по `memory.events`, `cpu.weight`, runaway-детект.
 
 ## Persistence
 
-- `sessions.json` — в формате Go v1 (совместимость), запись атомарно (tmp+rename)
-  при каждой мутации.
-- На старте: всё, что было `running` → помечено `stopped`; политика
-  `resume-on-start = manual|auto` — авто-resume по профилям.
+- `sessions.json` — формат v1 (заморожен), атомарно (tmp+rename) при каждой
+  мутации; повреждённый файл откладывается в `.bad`, не перезаписывается.
+- Политика resume: по умолчанию auto; `PROTOAGENT_RESUME_ON_START=manual`
+  отключает. Задание удалено → сессия не поднимается.
 
 ## Health API
 
-`health()` → RSS демона, budget_mode, на сессию: mem_cur/peak, out_rate,
-pids, zombies, ring usage, gap-счётчики. Прокачивается в UI и в M6-stats.
+`health()` → `pid`, `budget_mode`, `sessions`, `zombies` (лидеры сессий в
+состоянии Z), `daemon_rss_kb`. Метрики на сессию (`rss_kb`, `peak_kb`, `pids`,
+`cpu_ms`, `cpu_pct`, `disk_*`, `shmem_kb`, `scope`, `tmp_*`, `out_bytes`) —
+в `SessionInfo` ответа `list` / `watch`. Показывается в UI; M6-stats — позже.
 
 ## Тесты
 
-- Unit: registry, rotating log, ring+gap, codec-обвязка.
-- Интеграция (фейковый агент `sh -c 'cat; echo …'`): start/echo/resize/stop;
-  гигабайт вывода → RSS демона ≤ бюджет+ε; `kill -9` → зомби 0; рестарт →
-  история в хвосте; 100 сессий → стабильно.
-- Soak: 30 минут под нагрузкой, утечек нет (RSS плоский).
+- Unit (в src): log (хвост, cursor через ротации), screen (snapshot), registry,
+  manager (`build_command`).
+- `crates/daemon/tests/`: `e2e.rs` (жизненный цикл, echo, resume, attach по
+  cursor), `assignments.rs`, `watch.rs`, `error_codes.rs`, `attach_modes.rs`,
+  `attach_lag.rs`, `daemon_lock.rs`, `damaged_state.rs`, `throughput.rs` (ignored).
+- Инварианты 4.5.7: `inv_flood.rs` (1ГБ вывода → RSS в бюджете), `inv_slow_client.rs`,
+  `inv_kill9.rs` (зомби 0), `inv_daemon_kill9.rs` (рестарт + resume),
+  `inv_many_sessions.rs` (100 сессий), `inv_runaway_cpu.rs`.
+- Soak 30 минут — не автоматизирован.
 
 ## Перф-бюджеты
 
 | Метрика | Цель |
 |---|---|
 | keystroke → PTY write | < 1мс |
-| PTY chunk → подписчики | < 5мс, без аллокаций сверх Bytes-пула |
-| RSS демона, 10 активных сессий | < 80 МБ |
-| CPU при 3 стримящих сессиях | < 3% ядра |
+| PTY chunk → подписчики | < 5мс (`throughput.rs` меряет поток до клиента) |
+| RSS демона, 10 активных сессий | < 80 МБ (`inv_many_sessions.rs`, `inv_flood.rs`) |
+| CPU при 3 стримящих сессиях | < 3% ядра (теста нет) |
