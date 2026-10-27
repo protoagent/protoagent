@@ -28,9 +28,25 @@ pub struct Assignment {
     /// начальный контекст: позиционный prompt, только при первом запуске
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
+    /// git worktree the agent runs in; empty: it runs in `workdir`. `workdir` stays the
+    /// project that holds this file either way.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worktree: String,
+    /// branch of `worktree`; it outlives the assignment
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
 }
 
 impl Assignment {
+    /// Where the agent process runs: the worktree if there is one, else the workdir.
+    pub fn cwd(&self) -> &str {
+        if self.worktree.is_empty() {
+            &self.workdir
+        } else {
+            &self.worktree
+        }
+    }
+
     /// Хвост команды агента в кавычках для `sh -c`; `fresh` — запуск с нуля (не resume/fork).
     pub fn cmd_suffix(&self, fresh: bool) -> String {
         let mut out: String = self

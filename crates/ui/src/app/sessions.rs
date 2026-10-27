@@ -56,8 +56,9 @@ impl App {
                 self.push_event(&format!("starting {agent}…"), None);
                 // флаги — claude-специфичные; другим агентам не передаём
                 let opts = agent.starts_with("claude").then(|| self.launch.clone());
+                let worktree = self.launch.worktree;
                 perform(
-                    move || new_adhoc_session(&path, &agent, opts),
+                    move || new_adhoc_session(&path, &agent, opts, worktree),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -118,12 +119,19 @@ impl App {
                 let refresh = self.refresh(path.clone());
                 perform(
                     move || {
-                        protoagent_core::daemon::delete_assignment(
+                        let a = protoagent_core::daemon::delete_assignment(
                             &mut client::connect_or_spawn()?,
                             &path,
                             &id,
                         )?;
-                        Ok(format!("deleted {name}: JSON + log + daemon session"))
+                        Ok(if a.worktree.is_empty() {
+                            format!("deleted {name}: JSON + log + daemon session")
+                        } else {
+                            format!(
+                                "deleted {name}; worktree kept (unsaved work): {} on {}",
+                                a.worktree, a.branch
+                            )
+                        })
                     },
                     |r| done(r, None),
                 )
@@ -228,6 +236,7 @@ pub(crate) fn new_adhoc_session(
     path: &str,
     agent: &str,
     opts: Option<data::LaunchOpts>,
+    worktree: bool,
 ) -> anyhow::Result<(String, String)> {
     let spec = protoagent_protocol::NewAssignment {
         name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
@@ -236,6 +245,7 @@ pub(crate) fn new_adhoc_session(
         adhoc: true,
         args: opts.as_ref().map(|o| o.args()).unwrap_or_default(),
         prompt: opts.map(|o| o.prompt).unwrap_or_default(),
+        worktree,
         ..Default::default()
     };
     // OpenTerminal starts it right after (ensure + the id the daemon assigns)

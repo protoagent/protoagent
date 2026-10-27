@@ -33,6 +33,9 @@ enum Cmd {
         dir: Option<String>,
         #[arg(long)]
         no_attach: bool,
+        /// run the agent in a new git worktree on branch pa/<name>
+        #[arg(long)]
+        worktree: bool,
     },
     /// открыть задание (ensure + attach)
     Open {
@@ -130,6 +133,7 @@ fn run(cli: Cli) -> Result<()> {
             name,
             dir,
             no_attach,
+            worktree,
         } => {
             let workdir = dir.unwrap_or_else(cwd);
             if !project_exists(&workdir) {
@@ -150,13 +154,16 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     Vec::new()
                 },
+                worktree,
                 ..Default::default()
             };
             let mut conn = connect_with_daemon_autostart()?;
             // без назначенного id его найдёт демон (discovery в фоне)
             let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
-            let name = a.name;
-            println!("launched {agent} session \"{name}\" ({})", a.id);
+            println!("launched {agent} session \"{}\" ({})", a.name, a.id);
+            if !a.worktree.is_empty() {
+                println!("worktree {} on branch {}", a.worktree, a.branch);
+            }
 
             if !no_attach {
                 run_attach(&a.id)?;
@@ -230,6 +237,12 @@ fn run(cli: Cli) -> Result<()> {
             let mut conn = connect_with_daemon_autostart()?;
             let a = protoagent_core::daemon::delete_assignment(&mut conn, &cwd(), &name)?;
             println!("deleted {}", a.name);
+            if !a.worktree.is_empty() {
+                println!(
+                    "worktree kept (uncommitted or unmerged work): {} on branch {}",
+                    a.worktree, a.branch
+                );
+            }
             Ok(())
         }
         Cmd::SetId { name, session_id } => {

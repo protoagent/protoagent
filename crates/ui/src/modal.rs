@@ -163,6 +163,13 @@ pub fn view<'a>(
                 ),
                 w::hline(theme::BORDER),
                 section(
+                    "Working tree · any agent",
+                    seg(&[("shared", "Shared"), ("worktree", "New git worktree")],
+                        if launch.worktree { "worktree" } else { "shared" },
+                        |o, v| o.worktree = v == "worktree")
+                ),
+                w::hline(theme::BORDER),
+                section(
                     "Initial context",
                     text_input("sent as the first message…", &launch.prompt)
                         .on_input(move |v| {
