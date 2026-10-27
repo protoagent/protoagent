@@ -234,17 +234,13 @@ impl App {
             if ctrl && m.shift() {
                 return Task::none(); // прочие Ctrl+Shift — сочетания приложения
             }
-            let app_cursor = self.ws.focused().is_some_and(|t| {
-                t.shared
-                    .lock()
-                    .unwrap()
-                    .mode()
-                    .contains(alacritty_terminal::term::TermMode::APP_CURSOR)
-            });
-            // с Ctrl — латинская буква без Shift (^C), иначе — набранный символ
-            let k = if m.control() { &key } else { &typed };
-            if let Some(bytes) = key_to_input(k, m) {
-                return Task::done(Msg::TermKey(app_cursor_keys(bytes, app_cursor)));
+            let mode = self
+                .ws
+                .focused()
+                .map(|t| t.shared.lock().unwrap().key_mode())
+                .unwrap_or_default();
+            if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
+                return Task::done(Msg::TermKey(bytes));
             }
         }
         Task::none()
