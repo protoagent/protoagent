@@ -57,12 +57,7 @@ impl App {
                     self.ws.focused(),
                     arboard::Clipboard::new().and_then(|mut c| c.get_text()),
                 ) {
-                    let bracketed = t
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .mode()
-                        .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+                    let bracketed = t.shared.lock().unwrap().bracketed_paste();
                     term_cmd(&t.id, TermCmd::Input(paste_bytes(&text, bracketed)));
                 }
                 Task::none()

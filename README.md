@@ -9,7 +9,6 @@ protoagent/
 ├── docs/
 │   ├── PLAN.md           ← видение, спецификация, архитектура, milestones (v1.4)
 │   ├── CORE.md           ← статус ядра: бюджеты, артефакты, cursor, тесты
-│   ├── RESEARCH.md       ← конкуренты, движки, UI: что берём (2026-10)
 │   ├── ui/               ← SPEC.md (ТЗ экранов) и prototype.html (эталон вида)
 │   └── components/       ← устройство компонентов (факт) и планы
 │       ├── protocol.md  ├── daemon.md  ├── core.md

@@ -115,6 +115,8 @@ impl TermShared {
         let dim = Dim { cols, rows };
         let config = TermConfig {
             scrolling_history: SCROLLBACK,
+            // off by default in alacritty: `CSI > flags u` would be ignored, keys stay legacy
+            kitty_keyboard: true,
             ..TermConfig::default()
         };
         Self {
@@ -200,6 +202,43 @@ impl TermShared {
 
     pub fn mode(&self) -> TermMode {
         *self.term.mode()
+    }
+
+    /// Modes the key encoder needs (DECCKM, kitty keyboard flags).
+    pub fn key_mode(&self) -> input::KeyMode {
+        let mode = self.mode();
+        let kitty = [
+            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+            (TermMode::REPORT_EVENT_TYPES, 2),
+            (TermMode::REPORT_ALTERNATE_KEYS, 4),
+            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+        ]
+        .iter()
+        .filter(|(f, _)| mode.contains(*f))
+        .map(|(_, b)| b)
+        .sum();
+        input::KeyMode {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            kitty,
+        }
+    }
+
+    /// The app asked for bracketed paste (DECSET 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Selects columns `[from, to]` of viewport row `row` (screenshot scripting).
+    pub fn select_span(&mut self, row: usize, from: usize, to: usize) {
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            GPoint::new(Line(row as i32), Column(from)),
+            Side::Left,
+        );
+        sel.update(GPoint::new(Line(row as i32), Column(to)), Side::Right);
+        self.term.selection = Some(sel);
+        self.touch();
     }
 
     /// Выделенный текст (Ctrl+Shift+C).
@@ -812,6 +851,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(160));
         assert!(s.expire_sync());
         assert_eq!(cell(&s), 'Y');
+        // BSU/ESU split across PTY chunks (the worker feeds 64 KiB pieces): state carries over
+        for chunk in [&b"\x1b[?20"[..], b"26h\rZ", b"\x1b[?2", b"026"] {
+            s.feed(chunk);
+            assert_eq!(cell(&s), 'Y');
+        }
+        s.feed(b"l");
+        assert_eq!(cell(&s), 'Z');
+    }
+
+    #[test]
+    fn kitty_keyboard_flags_reach_the_key_encoder() {
+        let mut s = TermShared::new(10, 3);
+        s.feed(b"\x1b[?1h\x1b[>1u");
+        assert_eq!(
+            s.key_mode(),
+            input::KeyMode {
+                app_cursor: true,
+                kitty: input::KITTY_DISAMBIGUATE
+            }
+        );
+        s.feed(b"\x1b[<u");
+        assert_eq!(s.key_mode().kitty, 0);
     }
 
     #[test]

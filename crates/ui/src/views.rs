@@ -859,6 +859,13 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
         if let Some(role) = role {
             c = c.push(w::t(short(&role, 24), 11.0, theme::FG_FAINT));
         }
+        if !a.branch.is_empty() {
+            c = c.push(w::t(
+                format!("⎇ {}", short(&a.branch, 24)),
+                11.0,
+                theme::FG_FAINT,
+            ));
+        }
         c.into()
     };
 

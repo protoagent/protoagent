@@ -58,6 +58,10 @@ impl App {
                 self.density = self.density.toggle();
                 Task::none()
             }
+            Msg::ToggleNotify => {
+                self.notify = !self.notify;
+                Task::none()
+            }
             Msg::InspectorTab(t) => {
                 self.inspector_tab = t;
                 Task::none()

@@ -366,9 +366,13 @@ impl Manager {
         let assignment = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
             .ok()
             .and_then(|d| serde_json::from_slice::<Assignment>(&d).ok());
+        // `workdir` keys the assignment file; the agent (and its conversation store) lives in cwd
+        let cwd = assignment
+            .as_ref()
+            .map_or(workdir.to_string(), |a| a.cwd().to_string());
         let (session_id, cmdline) =
             build_command(profile, session_id, fork_from, assignment.as_ref(), |sid| {
-                protoagent_core::detect::session_exists(profile, workdir, sid)
+                protoagent_core::detect::session_exists(profile, &cwd, sid)
             })?;
 
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
@@ -382,9 +386,9 @@ impl Manager {
         // id неизвестен и профиль его не назначает (opencode) — снимок до запуска
         let discover_from = session_id
             .is_empty()
-            .then(|| protoagent_core::detect::snapshot(profile, workdir))
+            .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
-        let child = PtyChild::spawn(&cmdline, workdir, &merged_env, 80, 24)?;
+        let child = PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?;
 
         let info = SessionInfo {
             id: protoagent_core::store::new_id(),
@@ -428,7 +432,7 @@ impl Manager {
             .insert(name.to_string(), Arc::clone(&session));
         self.persist();
         if let Some(marker) = discover_from {
-            self.spawn_discovery(&session, profile.clone(), marker);
+            self.spawn_discovery(&session, profile.clone(), marker, cwd);
         }
         Ok(session.snapshot())
     }
@@ -518,6 +522,7 @@ impl Manager {
         session: &Arc<Session>,
         profile: Profile,
         marker: protoagent_core::detect::Marker,
+        cwd: String,
     ) {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
@@ -533,8 +538,7 @@ impl Manager {
                 // такой id пропускаем и ищем дальше
                 let sid = loop {
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    let Ok(sid) =
-                        protoagent_core::detect::discover(&profile, &workdir, &marker, left)
+                    let Ok(sid) = protoagent_core::detect::discover(&profile, &cwd, &marker, left)
                     else {
                         return;
                     };
