@@ -326,6 +326,8 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
 .lsum span { font-family: var(--mono); font-size: 11px; color: var(--s11); background: var(--s3); border: 1px solid var(--s5); border-radius: 999px; padding: 1px 8px; }
 .lsum span.warn { color: var(--amber-t); border-color: var(--amber-e); background: var(--amber-b); }
 
+.subag { color: var(--s9); } .subag.on { color: var(--blue-t); }
+
 /* overlays */
 .scrim { position: absolute; inset: 0; background: rgba(5,5,6,.6); z-index: 5; }
 .inbox { position: absolute; z-index: 6; top: 44px; right: 210px; width: 420px; border: 1px solid var(--s6); border-radius: 12px; background: var(--s2); box-shadow: 0 16px 40px rgba(0,0,0,.55); overflow: hidden; }
@@ -462,7 +464,7 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
         </div>
         <div class="panes">
           <div class="pane ring">
-            <div class="ph"><span class="dot wait"></span><b>Командный центр для терминала</b><span class="pill wait"><span class="dot wait"></span>waiting 2m</span><span class="st"><span>◔ 3%</span><span>▤ 2.3 GB</span></span></div>
+            <div class="ph"><span class="dot wait"></span><b>Командный центр для терминала</b><span class="subag on" style="font-family:var(--mono);font-size:11px" title="2 of 3 subagents running">↳ 2/3</span><span class="pill wait"><span class="dot wait"></span>waiting 2m</span><span class="st"><span>◔ 3%</span><span>▤ 2.3 GB</span></span></div>
 <pre class="term"><span class="g">● Update(crates/ui/src/views.rs)</span>
   ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals
 
@@ -555,12 +557,12 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
   const Q_WT = '● Тест удаления грязного worktree проходит. Остался вопрос по поведению.\n\n  Если в ветке задания есть коммиты, которых нет на remote,\n  сейчас worktree <span class="b">остаётся</span> на диске. Варианты:\n\n  <span class="b">A.</span> оставить как есть и писать причину в лог\n  <span class="b">B.</span> спрашивать пользователя в UI перед удалением\n  <span class="b">C.</span> пушить ветку автоматически и удалять worktree\n\n<span class="q">Какой вариант выбрать? Отвечу и продолжу.</span>';
   const Q_MG = '<span class="g">● Write(migrations/0042_events_v2.sql)</span>\n  ⎿  Wrote 64 lines\n\n● Миграция готова. Для проверки нужно применить её к dev-базе.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</span>\n  Apply migration to the dev database\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</span>';
   const sessions = [
-    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', when: '2m', meta: ['<span class="add">+1.4k</span>', '<span class="del">−290</span>'], prs: true, agent: 'claude', sid: '8992da63', cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'], msg: 'Wants to run: cargo clippy -p protoagent-ui' },
+    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', when: '2m', meta: ['<span class="add">+1.4k</span>', '<span class="del">−290</span>'], prs: true, sub: { active: 2, total: 3 }, agent: 'claude', sid: '8992da63', cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'], msg: 'Wants to run: cargo clippy -p protoagent-ui' },
     { id: 'wt', pid: 'protoagent', name: 'Тесты для worktree', st: 'wait', when: '6m', meta: ['pa/worktree-tests', '<span class="add">+92</span>', '<span class="del">−4</span>'], agent: 'claude', sid: '3f1c09ab', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'], msg: 'Какой вариант выбрать? A / B / C' },
-    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', when: '12m', meta: ['pa/resource-costs', '<span class="add">+58</span>', '<span class="del">−3</span>'], agent: 'claude', sid: 'b551de9d', cpu: 412, ram: '176 MB' },
+    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', sub: { active: 0, total: 2 }, when: '12m', meta: ['pa/resource-costs', '<span class="add">+58</span>', '<span class="del">−3</span>'], agent: 'claude', sid: 'b551de9d', cpu: 412, ram: '176 MB' },
     { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'rev', when: '1h', meta: ['ready for review'], prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, when: 'awaiting review 1h' }], agent: 'claude', sid: '7e5555eb', cpu: 0, ram: '96 MB', msg: 'Finished with changes · PR #47 ready for review' },
     { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', when: '1m', meta: ['pa/events-v2', '<span class="add">+311</span>', '<span class="del">−120</span>'], agent: 'claude', sid: 'c04e77d1', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'], msg: 'Wants to run: psql … -f migrations/0042_events_v2.sql' },
-    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', when: '8m', meta: [], audit: true, agent: 'claude', sid: '9a7b3c2e', cpu: 22, ram: '310 MB' },
+    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', when: '8m', meta: [], audit: true, sub: { active: 4, total: 6 }, agent: 'claude', sid: '9a7b3c2e', cpu: 22, ram: '310 MB' },
     { id: 'idx', pid: 'meta', name: 'Индексы для отчётов', st: 'run', when: '4m', meta: ['pa/report-indexes', '<span class="add">+17</span>'], agent: 'opencode', sid: 'ses_a1b2c3', cpu: 96, ram: '240 MB' },
     { id: 'ssh', pid: 'general', name: 'Почему не стартует ssh-agent', st: 'err', when: 'exit 1', meta: ['~', 'failed after 40s'], agent: 'claude', sid: '5d2e8f10', cpu: 0, ram: '—', msg: 'Exited with code 1 after 40s' },
     { id: 'ap', pid: 'protoagent', name: 'Запуск приложения', st: 'done', when: '3h', meta: ['main', 'no changes'], agent: 'opencode', sid: 'ses_e978b3', cpu: 0, ram: '—', msg: 'Done · no changes' },
@@ -726,6 +728,10 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
     if (s.st === 'err') return s.when;
     return '';
   };
+  // subagents of a session: "↳ 2/3" while some run, "↳ 3" when all finished
+  const subs = s => !s.sub ? '' : s.sub.active
+    ? `<span class="subag on" title="${s.sub.active} of ${s.sub.total} subagents running">↳ ${s.sub.active}/${s.sub.total}</span>`
+    : `<span class="subag" title="${s.sub.total} subagents, all finished">↳ ${s.sub.total}</span>`;
   // second rail line: only PR state in words and the role; absent when there is neither
   const railLine2 = s => {
     const parts = [];
@@ -740,6 +746,7 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
     }
     if (list.some(p => p.ci === 'fail' && p.s !== 'm')) parts.push('<span style="color:var(--red-t)">✕ CI</span>');
     if (s.role) parts.push(`<span class="rtag">◆ ${esc(s.role)}</span>`);
+    if (s.sub) parts.unshift(subs(s));
     return parts.length ? `<span class="meta">${parts.join('')}</span>` : '';
   };
   function renderTree() {
@@ -781,7 +788,7 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
       sessions.filter(s => s.pid === p.id).map(s => `
       <div class="tr ${s.id === st.sel ? 'sel' : ''}" data-sid="${s.id}">
         <span class="dot ${s.st}" title="${stLabel[s.st]}"></span>
-        <span class="nm"><b>${esc(s.name)}</b><span class="sub2"><span class="stw ${s.st}">${stLabel[s.st]}${s.st === 'wait' ? ' ' + s.when : ''}</span>${ag(s.agent, true)}${prsum(s)}${s.meta.map(m => `<span>${m}</span>`).join('')}</span></span>
+        <span class="nm"><b>${esc(s.name)}</b><span class="sub2"><span class="stw ${s.st}">${stLabel[s.st]}${s.st === 'wait' ? ' ' + s.when : ''}</span>${subs(s)}${ag(s.agent, true)}${prsum(s)}${s.meta.map(m => `<span>${m}</span>`).join('')}</span></span>
         <span class="res"><span>◔ ${s.cpu}% · ${s.ram}</span><span class="m"><i style="width:${Math.min(100, s.cpu / 8)}%"></i></span></span>
         <span class="mono faint" style="font-size:11.5px">${s.when}</span>
         <span class="acts">${s.st === 'wait' ? '<button class="ib hot" data-peek="1" title="Peek and reply (Space)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg></button>' : ''}<button class="ib" data-screen="terminal" title="Open terminal (Enter)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2 1.5-2 1.5M8.5 10h3"/></svg></button><button class="ib" title="More">⋯</button></span>
@@ -789,7 +796,7 @@ button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue);
     // inspector header follows the selected session
     if (s0) {
       $('#ix-name').textContent = s0.name;
-      $('#ix-row').innerHTML = `<span class="pill ${s0.st}"><span class="dot ${s0.st}"></span>${stLabel[s0.st]}${s0.st === 'wait' ? ' ' + s0.when : ''}</span>${ag(s0.agent)}<span class="mono" style="font-size:11px">${esc(p.name)}</span>`;
+      $('#ix-row').innerHTML = `<span class="pill ${s0.st}"><span class="dot ${s0.st}"></span>${stLabel[s0.st]}${s0.st === 'wait' ? ' ' + s0.when : ''}</span>${ag(s0.agent)}${s0.sub ? `<span class="mono" style="font-size:11px">${subs(s0)} subagents</span>` : ''}<span class="mono" style="font-size:11px">${esc(p.name)}</span>`;
     }
   }
 
