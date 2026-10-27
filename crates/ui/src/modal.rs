@@ -106,6 +106,7 @@ pub fn view<'a>(
     f: &Fields,
     scale: f64,
     ctrl_scroll: u32,
+    notify: bool,
     density: protoagent_ui_lib::theme::Density,
     launch: &crate::data::LaunchOpts,
 ) -> Element<'a, Msg> {
@@ -160,6 +161,13 @@ pub fn view<'a>(
                     "Effort",
                     seg(&[("", "Auto"), ("low", "Low"), ("medium", "Med"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max")],
                         &launch.effort, |o, v| o.effort = v)
+                ),
+                w::hline(theme::BORDER),
+                section(
+                    "Working tree · any agent",
+                    seg(&[("shared", "Shared"), ("worktree", "New git worktree")],
+                        if launch.worktree { "worktree" } else { "shared" },
+                        |o, v| o.worktree = v == "worktree")
                 ),
                 w::hline(theme::BORDER),
                 section(
@@ -316,6 +324,12 @@ pub fn view<'a>(
                     .on_press(Msg::ToggleDensity),
             ]
             .align_y(Alignment::Center);
+            let notes = row![
+                w::t("Desktop notifications", 12.5, theme::FG_DIM),
+                iced::widget::space::horizontal(),
+                w::btn_text(if notify { "on" } else { "off" }, 12.0, B::Normal).on_press(Msg::ToggleNotify),
+            ]
+            .align_y(Alignment::Center);
             let mut keys = column![].spacing(6);
             for (k, what) in crate::app::hotkey_list() {
                 keys = keys.push(
@@ -329,6 +343,7 @@ pub fn view<'a>(
                 scales,
                 ctrl,
                 dens,
+                notes,
                 w::hline(theme::BORDER),
                 w::h4("Keyboard shortcuts"),
                 keys,

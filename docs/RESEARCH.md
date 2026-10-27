@@ -48,7 +48,7 @@ Crystal (→ Nimbalyst), Vibe Kanban (компания закрыта), Terragon
 
 | Движок | Kitty keyboard | Картинки | Статус |
 |---|---|---|---|
-| alacritty_terminal (у нас 0.25) | только флаги, кодировщик — свой | нет | 0.26 (04.2026), ~1 релиз/год |
+| alacritty_terminal (у нас 0.26) | только флаги, кодировщик — свой | нет | 0.26 (04.2026), ~1 релиз/год |
 | libghostty-vt | встроен (клавиши + мышь) | kitty graphics | без стабильного релиза, нужен Zig |
 | wezterm-term / termwiz | да | да | crates.io заморожен с 03.2025 |
 | rio-backend, vt100, libvterm, GNOME VTE | — | — | не подходят |
@@ -56,10 +56,10 @@ Crystal (→ Nimbalyst), Vibe Kanban (компания закрыта), Terragon
 Соответствие стандартам (terminfo.dev): Alacritty 61%, Ghostty 91%.
 
 **Сделать:**
-- [ ] alacritty_terminal 0.25 → 0.26 (ломающий `ExitStatus`)
-- [ ] кодировщик kitty keyboard (`CSI … u` по флагам `TermMode`) — Shift+Enter, Alt-сочетания в TUI агентов
-- [ ] проверить, что synchronized output (DEC 2026) не сбрасывается между чанками
-- [ ] держать типы движка за одной границей модуля (`termw.rs`)
+- [x] alacritty_terminal 0.25 → 0.26 (ломающий `ExitStatus`)
+- [x] кодировщик kitty keyboard (`CSI … u` по флагам `TermMode`) — Shift+Enter, Alt-сочетания в TUI агентов
+- [x] проверить, что synchronized output (DEC 2026) не сбрасывается между чанками
+- [x] держать типы движка за одной границей модуля (`termw.rs`)
 
 **Триггеры перехода на libghostty-vt:** стабильный релиз (ожидается с Ghostty 1.4),
 агенты выводят картинки, нужен kitty clipboard. Переход — пин на коммит, alacritty

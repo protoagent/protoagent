@@ -4,6 +4,7 @@
 mod app;
 mod data;
 mod modal;
+mod notify;
 mod palette;
 mod termworker;
 mod views;
@@ -16,7 +17,7 @@ use iced::{keyboard, Element, Subscription, Task};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_protocol::client::{self, Connection};
-use protoagent_ui_lib::termw::input::{app_cursor_keys, key_to_input, paste_bytes};
+use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
 use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;
 use std::collections::HashMap;
@@ -186,6 +187,7 @@ pub enum Msg {
     ToggleRail,
     ToggleInspector,
     ToggleDensity,
+    ToggleNotify,
     InspectorTab(InspectorTab),
     /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
     ShowLimits {
@@ -302,6 +304,9 @@ pub struct App {
     pub ctrl_scroll: u32,
     /// GitHub PR/issue status by url: (fetched or requested at, last status)
     pub gh: HashMap<String, (std::time::Instant, Option<protoagent_core::github::Status>)>,
+    /// desktop notifications on (settings)
+    pub notify: bool,
+    pub notify_seen: HashMap<String, notify::Seen>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
     saved: UiState,
@@ -345,6 +350,8 @@ impl Default for App {
             scale: theme::UI_SCALE,
             ctrl_scroll: data::default_ctrl_scroll(),
             gh: HashMap::new(),
+            notify: true,
+            notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
         }
@@ -390,6 +397,7 @@ impl App {
             order: ui.order.clone(),
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
+            notify: ui.notify,
             restore: Some(ui.clone()),
             saved: ui,
             ..Default::default()
@@ -489,6 +497,7 @@ impl App {
                 new_agent: self.new_agent.clone(),
                 scale: self.scale,
                 ctrl_scroll: self.ctrl_scroll,
+                notify: self.notify,
                 launch: self.launch.clone(),
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
@@ -506,6 +515,7 @@ impl App {
             active_tab: self.ws.active,
             scale: self.scale,
             ctrl_scroll: self.ctrl_scroll,
+            notify: self.notify,
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
@@ -610,6 +620,7 @@ impl App {
             | Msg::ToggleRail
             | Msg::ToggleInspector
             | Msg::ToggleDensity
+            | Msg::ToggleNotify
             | Msg::InspectorTab(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
             Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
@@ -747,6 +758,28 @@ impl App {
         }
     }
 
+    /// Session transitions → desktop notifications. The baseline is tracked even when they are
+    /// off, so turning them on does not fire for what happened meanwhile.
+    fn notify_transitions(&mut self) {
+        let notes = notify::transitions(
+            &mut self.notify_seen,
+            &self.sessions,
+            std::time::Instant::now(),
+        );
+        if !self.notify {
+            return;
+        }
+        // the user is already looking at this session
+        let watched = (self.window_focused && self.screen == Screen::Terminal)
+            .then(|| self.ws.focused_id())
+            .flatten();
+        for n in notes {
+            if watched != Some(n.session.as_str()) {
+                notify::send(&format!("{}: {}", self.name_of(&n.session), n.what));
+            }
+        }
+    }
+
     /// Подписка Blink: в простое (окно без фокуса, 10 с без ввода) окно не перерисовывается 2 раза/с.
     fn blinking(&self) -> bool {
         self.screen == Screen::Terminal
@@ -822,6 +855,7 @@ impl App {
                 &self.fields,
                 self.scale,
                 self.ctrl_scroll,
+                self.notify,
                 self.density,
                 &self.launch,
             ));

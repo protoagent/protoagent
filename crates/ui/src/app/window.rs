@@ -35,18 +35,9 @@ impl App {
                     Ok("select") => {
                         // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)
                         if let Some(t) = self.ws.focused() {
-                            use alacritty_terminal::index::{Column, Line, Point, Side};
-                            use alacritty_terminal::selection::{Selection, SelectionType};
                             let mut sh = t.shared.lock().unwrap();
-                            let mut sel = Selection::new(
-                                SelectionType::Simple,
-                                Point::new(Line(2), Column(2)),
-                                Side::Left,
-                            );
-                            sel.update(Point::new(Line(2), Column(30)), Side::Right);
-                            sh.term.selection = Some(sel);
+                            sh.select_span(2, 2, 30);
                             sh.hover_link = sh.link_at(4, 30);
-                            sh.gen += 1;
                         }
                         Task::none()
                     }
