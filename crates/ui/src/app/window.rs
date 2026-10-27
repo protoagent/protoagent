@@ -49,11 +49,36 @@ impl App {
                         }),
                         None => Task::none(),
                     },
+                    // `project:<path>[#<assignment id>]`: open a project (and select a session)
+                    Ok(d) if d.starts_with("project:") => {
+                        let (path, id) = d["project:".len()..]
+                            .split_once('#')
+                            .unwrap_or((&d["project:".len()..], ""));
+                        let open = Task::done(Msg::OpenProject(path.to_string()));
+                        if id.is_empty() {
+                            open
+                        } else {
+                            // select once the project has loaded (it resets the selection)
+                            let (path, id) = (path.to_string(), id.to_string());
+                            open.chain(Task::perform(
+                                async {
+                                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await
+                                },
+                                move |_| Msg::SelectSession { path, id },
+                            ))
+                        }
+                    }
                     _ => Task::none(),
                 };
                 // снимок — после перерисовки с новым состоянием
                 pre.chain(Task::perform(
-                    async { tokio::time::sleep(std::time::Duration::from_millis(600)).await },
+                    async {
+                        let ms = std::env::var("PROTOAGENT_UI_SHOT_WAIT")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(600);
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await
+                    },
                     |_| Msg::ShotTake,
                 ))
             }

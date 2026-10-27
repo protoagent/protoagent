@@ -189,6 +189,8 @@ pub enum Msg {
     ToggleDensity,
     ToggleNotify,
     InspectorTab(InspectorTab),
+    /// artifact kind filter in the inspector; None = all
+    ArtFilter(Option<String>),
     /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
     ShowLimits {
         path: String,
@@ -279,6 +281,7 @@ pub struct App {
     pub window_focused: bool,
     pub last_input: std::time::Instant,
     pub inspector_tab: InspectorTab,
+    pub art_filter: Option<String>,
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
@@ -332,6 +335,7 @@ impl Default for App {
             window_focused: true,
             last_input: std::time::Instant::now(),
             inspector_tab: InspectorTab::default(),
+            art_filter: None,
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
@@ -622,6 +626,7 @@ impl App {
             | Msg::ToggleDensity
             | Msg::ToggleNotify
             | Msg::InspectorTab(..)
+            | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
             Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
             msg @ (Msg::GoHome
