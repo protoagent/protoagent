@@ -763,6 +763,21 @@ impl App {
         }
     }
 
+    /// Sessions with output in the last few seconds → `ProjectState::working`. Runs on every
+    /// watch frame and on the tick: frames stop when a session goes quiet, the tick expires it.
+    pub fn refresh_working(&mut self) {
+        const RECENT: std::time::Duration = std::time::Duration::from_secs(3);
+        let working: std::collections::HashSet<String> = self
+            .rates
+            .iter()
+            .filter(|(_, (_, at, rate))| *rate > 0.0 && at.elapsed() < RECENT)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for st in self.states.values_mut() {
+            st.working.clone_from(&working);
+        }
+    }
+
     /// Session transitions → desktop notifications. The baseline is tracked even when they are
     /// off, so turning them on does not fire for what happened meanwhile.
     fn notify_transitions(&mut self) {

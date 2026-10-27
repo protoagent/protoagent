@@ -308,7 +308,7 @@ fn rail(app: &App) -> El<'_> {
         Some(p) if !p.assignments.is_empty() => {
             let open_id = app.ws.focused_id();
             for (i, a) in p.assignments.iter().enumerate() {
-                let status = a.effective_status(&p.daemon_status);
+                let status = p.dot_status(a);
                 let active = (matches!(app.screen, Screen::Terminal)
                     && open_id == Some(a.id.as_str()))
                     || app.sess_drag.as_deref() == Some(a.id.as_str());
@@ -1010,7 +1010,7 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
         id: a.id.clone(),
     };
     let cells = row![
-        container(w::dot(&status)).width(c[0]),
+        container(w::dot(&p.dot_status(a))).width(c[0]),
         container(name).width(c[1]),
         container(hinted(
             w::t(agent_glyph(&a.agent), 14.0, theme::FG_DIM).into(),
@@ -1152,6 +1152,12 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
         Some(Conn::Lost) => ("stopped", "reconnecting…".into()),
         _ => ("restarting", "connecting…".into()),
     };
+    let working = found.is_some_and(|(p, a)| p.working.contains(&a.id));
+    let dot = if cs == "running" && working {
+        "working"
+    } else {
+        cs
+    };
     let path = t.map(|t| t.path.clone()).unwrap_or_default();
     // живые затраты дерева процессов сессии (демон обновляет раз в секунду)
     let live = found
@@ -1202,7 +1208,7 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
             Msg::ClosePane(Some(id.to_string())),
         ));
     row![
-        w::dot(cs),
+        w::dot(dot),
         // название занимает всё свободное место, обрезается только по краю
         container(
             if focused {

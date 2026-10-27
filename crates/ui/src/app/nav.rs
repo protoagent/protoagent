@@ -40,6 +40,7 @@ impl App {
                 }
                 state.set_sessions(&self.sessions);
                 self.states.insert(path.clone(), state);
+                self.refresh_working();
                 if navigate {
                     self.screen = Screen::Project(path);
                     self.selected = None;

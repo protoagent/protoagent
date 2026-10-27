@@ -141,6 +141,7 @@ impl Density {
 pub fn status_color(status: &str) -> Color {
     match status {
         "running" => GREEN,
+        "working" => BLUE,
         "failed" | "oom-killed" => RED,
         "restarting" => YELLOW,
         "runaway" => ORANGE,
