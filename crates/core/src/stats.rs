@@ -163,6 +163,42 @@ pub fn claude_tmp_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
         .join(session_id)
 }
 
+/// Subagent transcripts of a Claude Code session:
+/// `<claude projects>/<encoded workdir>/<session id>/subagents`.
+pub fn claude_subagents_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
+    crate::paths::claude_projects_dir()
+        .join(crate::paths::claude_encode_path(workdir))
+        .join(session_id)
+        .join("subagents")
+}
+
+/// (total, active) `agent-*.jsonl` files in `dir`; active = modified within `active_within`.
+pub fn subagent_counts(dir: &std::path::Path, active_within: std::time::Duration) -> (u64, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let now = std::time::SystemTime::now();
+    let (mut total, mut active) = (0, 0);
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("agent-") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        total += 1;
+        let age = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok());
+        // a future mtime (clock skew) errs in duration_since: count it as active
+        if age.is_none_or(|a| a <= active_within) {
+            active += 1;
+        }
+    }
+    (total, active)
+}
+
 /// Размер дерева файлов (байты), симлинки не раскрываются.
 pub fn dir_size(path: &std::path::Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(path) else {

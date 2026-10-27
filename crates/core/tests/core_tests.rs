@@ -548,3 +548,25 @@ fn transcript_artifacts_take_text_links_files_and_gh_output() {
     ];
     assert_eq!(got, want);
 }
+
+#[test]
+fn subagent_counts_total_and_recently_written() {
+    use std::time::{Duration, SystemTime};
+    let dir = temp_home("subagents");
+    let touch = |name: &str, age: u64| {
+        let f = std::fs::File::create(dir.join(name)).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    };
+    touch("agent-a1.jsonl", 0);
+    touch("agent-a2.jsonl", 5);
+    touch("agent-a3.jsonl", 60);
+    touch("agent-a1.meta.json", 0); // metadata, not a transcript
+    touch("other.jsonl", 0);
+    let got = protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
+    assert_eq!(got, (3, 2));
+    assert_eq!(
+        protoagent_core::stats::subagent_counts(&dir.join("missing"), Duration::from_secs(10)),
+        (0, 0)
+    );
+}

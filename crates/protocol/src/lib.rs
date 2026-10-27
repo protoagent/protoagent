@@ -133,6 +133,11 @@ pub struct SessionInfo {
     pub tmp_dir: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tmp_bytes: u64,
+    /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagents_total: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagents_active: u64,
 }
 
 fn is_zero(v: &u64) -> bool {
