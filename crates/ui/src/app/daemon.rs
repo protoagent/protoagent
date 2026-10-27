@@ -28,7 +28,7 @@ impl App {
                 self.daemon_ok = list.is_some();
                 self.sessions = list.unwrap_or_default();
                 self.notify_transitions();
-                for st in self.states.values_mut() {
+                for st in self.states.values_mut().chain([&mut self.live]) {
                     st.set_sessions(&self.sessions);
                 }
                 Task::none()
