@@ -1497,9 +1497,6 @@ fn art_card<'a>(
     if let Some(sub) = sub {
         body = body.push(sub);
     }
-    if x.count > 1 {
-        body = body.push(w::t(format!("seen {}×", x.count), 10.0, theme::FG_FAINT));
-    }
     let card = row![
         container(w::t(art_icon(&x.kind), 14.0, icon_color)).padding([1, 0]),
         body
