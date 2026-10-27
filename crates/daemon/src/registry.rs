@@ -102,11 +102,63 @@ impl Session {
         self.info.lock().unwrap().status
     }
 
+    /// Marks the session as waiting for the user (`Some(message)`, "" keeps the last one) or
+    /// not (`None`). True if that changed anything clients see.
+    pub fn set_waiting(&self, message: Option<&str>) -> bool {
+        let mut info = self.info.lock().unwrap();
+        let Some(message) = message else {
+            let was = !info.waiting_since.is_empty();
+            info.waiting_since.clear();
+            info.waiting_msg.clear();
+            return was;
+        };
+        // only a running agent can wait for anything
+        if info.status != Status::Running {
+            return false;
+        }
+        // one line, bounded: it rides in every session list
+        let message: String = message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect();
+        let mut changed = false;
+        if info.waiting_since.is_empty() {
+            info.waiting_since = protoagent_protocol::now_rfc3339();
+            changed = true;
+        }
+        if !message.is_empty() && info.waiting_msg != message {
+            info.waiting_msg = message;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`)
+    /// and SGR mouse wheel/motion reports: the terminal sends those when its pane gains focus
+    /// or the pointer scrolls over it, nobody answered anything. Clicks still count.
+    pub fn user_input(&self, data: &[u8]) -> bool {
+        let mut rest = data;
+        while let Some(r) = rest
+            .strip_prefix(b"\x1b[I")
+            .or_else(|| rest.strip_prefix(b"\x1b[O"))
+            .or_else(|| skip_passive_mouse(rest))
+        {
+            rest = r;
+        }
+        !rest.is_empty() && self.set_waiting(None)
+    }
+
     pub fn set_status(&self, s: Status, exit_code: i32) {
         {
             let mut info = self.info.lock().unwrap();
             info.status = s;
             info.exit_code = exit_code;
+            // a new run or an exit: whatever the agent waited for is gone
+            info.waiting_since.clear();
+            info.waiting_msg.clear();
             if s == Status::Running {
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
@@ -318,6 +370,15 @@ impl Registry {
     }
 }
 
+/// `CSI < b ; x ; y M|m` with the wheel (64) or motion (32) bit set → the bytes after it.
+fn skip_passive_mouse(data: &[u8]) -> Option<&[u8]> {
+    let body = data.strip_prefix(b"\x1b[<")?;
+    let end = body.iter().position(|&c| c == b'M' || c == b'm')?;
+    let params = std::str::from_utf8(&body[..end]).ok()?;
+    let button: u32 = params.split(';').next()?.parse().ok()?;
+    (button & (64 | 32) != 0).then(|| &body[end + 1..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +412,17 @@ mod tests {
         assert_eq!(s.status(), Status::Running);
         assert_eq!(s.out_bytes.load(Ordering::Relaxed), 0);
         assert!(s.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn wheel_and_motion_are_passive_clicks_are_not() {
+        assert_eq!(
+            super::skip_passive_mouse(b"\x1b[<64;5;3Mx"),
+            Some(&b"x"[..])
+        );
+        assert_eq!(super::skip_passive_mouse(b"\x1b[<65;5;3M"), Some(&b""[..]));
+        assert_eq!(super::skip_passive_mouse(b"\x1b[<35;5;3M"), Some(&b""[..]));
+        assert_eq!(super::skip_passive_mouse(b"\x1b[<0;5;3M"), None);
+        assert_eq!(super::skip_passive_mouse(b"1"), None);
     }
 }

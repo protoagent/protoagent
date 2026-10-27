@@ -62,22 +62,20 @@ fn link_kind(url: &str) -> &'static str {
         .map_or("link", |(k, _)| k)
 }
 
-/// URL гиперссылок OSC 8 (`ESC ] 8 ; params ; URL BEL|ST`) в `data`.
-/// Возвращает найденные URL и хвост с незавершённой последовательностью.
-fn osc8_links(data: &[u8]) -> (Vec<String>, Vec<u8>) {
+/// Bodies of the OSC sequences (`ESC ] body BEL|ST`) in `data`, and the unfinished sequence
+/// at its end to prepend to the next chunk (an overlong one is garbage and dropped).
+fn osc_bodies(data: &[u8]) -> (Vec<&[u8]>, Vec<u8>) {
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some(off) = data[i..].windows(4).position(|w| w == b"\x1b]8;") {
-        let start = i + off;
-        let body = start + 4;
+    while let Some(off) = data[i..].windows(2).position(|w| w == b"\x1b]") {
+        let body = i + off + 2;
         let end = data[body..]
             .iter()
             .enumerate()
             .find(|(k, b)| **b == 0x07 || (**b == 0x1b && data.get(body + k + 1) == Some(&b'\\')))
             .map(|(k, _)| body + k);
         let Some(end) = end else {
-            // обрыв на границе куска — доберём со следующим (длинное — мусор)
-            let tail = &data[start..];
+            let tail = &data[i + off..];
             return (
                 out,
                 if tail.len() < 4096 {
@@ -87,24 +85,66 @@ fn osc8_links(data: &[u8]) -> (Vec<String>, Vec<u8>) {
                 },
             );
         };
-        let seq = String::from_utf8_lossy(&data[body..end]);
-        if let Some((_, url)) = seq.split_once(';') {
-            if url.starts_with("http://") || url.starts_with("https://") {
-                out.push(url.to_string());
-            }
-        }
+        out.push(&data[body..end]);
         i = end + 1;
     }
-    // ESC] мог оборваться на самом конце
-    let keep = data.len().saturating_sub(3).max(i);
-    let tail = &data[keep..];
-    (
-        out,
-        match tail.iter().position(|b| *b == 0x1b) {
-            Some(p) => tail[p..].to_vec(),
-            None => Vec::new(),
-        },
-    )
+    // ESC] may be cut right after the ESC
+    let tail = match data[i..].last() {
+        Some(0x1b) => vec![0x1b],
+        _ => Vec::new(),
+    };
+    (out, tail)
+}
+
+/// URL гиперссылок OSC 8 (`ESC ] 8 ; params ; URL BEL|ST`) в `data`.
+/// Возвращает найденные URL и хвост с незавершённой последовательностью.
+fn osc8_links(data: &[u8]) -> (Vec<String>, Vec<u8>) {
+    let (bodies, tail) = osc_bodies(data);
+    let links = bodies
+        .iter()
+        .filter_map(|b| b.strip_prefix(b"8;"))
+        .filter_map(|b| {
+            let seq = String::from_utf8_lossy(b);
+            let (_, url) = seq.split_once(';')?;
+            (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
+        })
+        .collect();
+    (links, tail)
+}
+
+/// Desktop notifications agents send as OSC 9 (iTerm2), 99 (kitty) or 777 (urxvt). alacritty
+/// drops them, so the daemon scans the raw output; a sequence may be split across chunks.
+#[derive(Debug, Default)]
+pub struct OscNotify {
+    tail: Vec<u8>,
+}
+
+impl OscNotify {
+    /// Feeds a chunk of output; returns the text of the last notification in it (may be "").
+    pub fn feed(&mut self, data: &[u8]) -> Option<String> {
+        let mut raw = std::mem::take(&mut self.tail);
+        raw.extend_from_slice(data);
+        let (bodies, tail) = osc_bodies(&raw);
+        let found = bodies.iter().rev().find_map(|b| notification(b));
+        self.tail = tail;
+        found
+    }
+}
+
+fn notification(body: &[u8]) -> Option<String> {
+    let seq = String::from_utf8_lossy(body);
+    let (code, rest) = seq.split_once(';')?;
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match code {
+        // ConEmu reuses 9 for commands: `9;4;state;pct` progress, `9;9;cwd`…
+        "9" if rest.split(';').next().is_some_and(numeric) => None,
+        "9" => Some(rest.to_string()),
+        // kitty: `99;metadata;payload`
+        "99" => Some(rest.split_once(';').map_or("", |(_, p)| p).to_string()),
+        // `777;notify;title;body`
+        "777" => Some(rest.strip_prefix("notify;")?.replacen(';', ": ", 1)),
+        _ => None,
+    }
 }
 
 impl Extractor {

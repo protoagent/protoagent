@@ -133,6 +133,12 @@ pub struct SessionInfo {
     pub tmp_dir: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tmp_bytes: u64,
+    /// The agent waits for the user since this time (RFC 3339); "" = not waiting.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting_since: String,
+    /// What the agent said when it started waiting (hook message, OSC notification).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting_msg: String,
     /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_total: u64,
@@ -244,12 +250,32 @@ pub enum Request {
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
     /// right away and again whenever it changes — clients stop polling `List`.
     Watch,
+    /// An agent hook (`protoagent notify`) reports that the session waits for the user or
+    /// no longer does. An old daemon rejects it; the CLI ignores the error.
+    Notify {
+        name: String,
+        kind: NotifyKind,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail
         #[serde(default)]
         after_off: u64,
     },
+}
+
+/// What a [`Request::Notify`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyKind {
+    /// the agent asks for something (Claude `Notification` hook)
+    Wait,
+    /// the agent finished its turn (Claude `Stop` hook); shown as waiting for now
+    Stop,
+    /// the user answered (Claude `UserPromptSubmit` hook)
+    Clear,
 }
 
 /// The daemon's answer to a [`Request`] with the same `id`: `ok` plus either `data` or

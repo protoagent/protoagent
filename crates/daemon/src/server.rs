@@ -230,6 +230,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         }),
         Request::Stop { name } => wrap_ok(manager.stop(&name)),
         Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
+        Request::Notify {
+            name,
+            kind,
+            message,
+        } => wrap_ok(manager.notify(&name, kind, &message)),
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => match manager.artifacts(&name) {
             Ok(v) => json_ok(v),
@@ -408,6 +413,7 @@ fn attach_stream(
 
     // читаем ввод/resize клиента
     let session_for_input = Arc::clone(&session);
+    let reg = manager.reg.clone();
     let mut r2 = r.try_clone().expect("try_clone");
     let input_thread = std::thread::Builder::new()
         .name(format!("in-{name}"))
@@ -419,6 +425,9 @@ fn attach_stream(
                     if binary {
                         if child.write(&payload).is_err() {
                             return;
+                        }
+                        if session_for_input.user_input(&payload) {
+                            reg.notify();
                         }
                     } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&payload) {
                         let _ = session_for_input.resize(ev.cols, ev.rows);

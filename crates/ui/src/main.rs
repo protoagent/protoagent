@@ -781,11 +781,7 @@ impl App {
     /// Session transitions → desktop notifications. The baseline is tracked even when they are
     /// off, so turning them on does not fire for what happened meanwhile.
     fn notify_transitions(&mut self) {
-        let notes = notify::transitions(
-            &mut self.notify_seen,
-            &self.sessions,
-            std::time::Instant::now(),
-        );
+        let notes = notify::transitions(&mut self.notify_seen, &self.sessions);
         if !self.notify {
             return;
         }
