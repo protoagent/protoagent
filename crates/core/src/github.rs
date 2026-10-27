@@ -297,6 +297,43 @@ pub fn classify(pr: &Status, me: &str, branch: &str, since: &str) -> Class {
     }
 }
 
+/// What a session's PRs add up to: the rail line, the inspector summary and its "Needs action".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Authored PRs per group.
+    pub counts: std::collections::BTreeMap<Group, usize>,
+    /// Indices into the classified list, most urgent first: own PRs with failing CI, changes
+    /// requested or approved (ready to merge), then reviewed PRs that need a re-review.
+    /// The UI shows the first three.
+    pub needs_action: Vec<usize>,
+    /// No PRs of its own but reviewed some → show the reviewer layout.
+    pub reviewer: bool,
+}
+
+pub fn summarize(classes: &[Class]) -> Summary {
+    let mut s = Summary::default();
+    let mut own = Vec::new();
+    for (i, c) in classes.iter().enumerate() {
+        match c.relation {
+            Relation::Authored => {
+                *s.counts.entry(c.group).or_default() += 1;
+                if matches!(
+                    c.group,
+                    Group::CiFailing | Group::ChangesRequested | Group::Approved
+                ) {
+                    own.push((c.group, i));
+                }
+            }
+            Relation::Reviewed if c.re_review => s.needs_action.push(i),
+            _ => {}
+        }
+    }
+    own.sort();
+    s.needs_action.splice(0..0, own.into_iter().map(|(_, i)| i));
+    s.reviewer = s.counts.is_empty() && classes.iter().any(|c| c.relation == Relation::Reviewed);
+    s
+}
+
 /// RFC3339 → its `YYYY-MM-DDTHH:MM:SS` prefix, comparable as a string.
 /// shortcut: assumes UTC (gh's `Z`, our `+00:00`); parse offsets if another source appears.
 fn utc(s: &str) -> &str {
@@ -537,6 +574,31 @@ mod tests {
             classify(&pr(pending), "me", "x", "").relation,
             Relation::Viewed
         );
+    }
+
+    #[test]
+    fn summary_orders_needs_action_and_spots_reviewers() {
+        let c = |group, relation, re_review| Class {
+            group,
+            relation,
+            re_review,
+        };
+        use Group::*;
+        use Relation::*;
+        let list = [
+            c(Approved, Authored, false),
+            c(Merged, Authored, false),
+            c(InReview, Reviewed, true),
+            c(CiFailing, Authored, false),
+            c(InReview, Viewed, false),
+            c(ChangesRequested, Authored, false),
+        ];
+        let s = summarize(&list);
+        assert_eq!(s.needs_action, vec![3, 5, 0, 2]);
+        assert_eq!(s.counts.get(&Merged), Some(&1));
+        assert!(!s.reviewer);
+        let r = summarize(&[c(InReview, Reviewed, false), c(Merged, Viewed, false)]);
+        assert!(r.reviewer && r.needs_action.is_empty() && r.counts.is_empty());
     }
 
     #[test]
