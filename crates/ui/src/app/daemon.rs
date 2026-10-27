@@ -9,6 +9,8 @@ impl App {
                 // мигание остановилось (простой) — курсор не должен застыть погашенным
                 self.cursor_steady();
                 self.daemon_stale = client::daemon_stale();
+                // watch frames can be 5 s apart when nothing changes; the tick catches silence
+                self.notify_transitions();
                 let sessions = self.sessions.clone();
                 let mut tasks = vec![perform(
                     || termw::prof::timed("load_home", || data::load_home(sessions)),
@@ -28,6 +30,7 @@ impl App {
                 self.daemon_ok = list.is_some();
                 self.sessions = list.unwrap_or_default();
                 self.track_rates();
+                self.notify_transitions();
                 for st in self.states.values_mut() {
                     st.set_sessions(&self.sessions);
                 }
