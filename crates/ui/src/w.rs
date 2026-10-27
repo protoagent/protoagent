@@ -45,14 +45,21 @@ pub fn btn<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, kind: Kind) ->
         Kind::Item { .. } | Kind::Pick { .. } => Padding::from([5, 14]),
         Kind::Card { .. } | Kind::Dashed => Padding::from(14),
         Kind::Link => Padding::ZERO,
-        _ => Padding::from([4, 10]),
+        Kind::Ghost => Padding::from([5, 8]),
+        // `.btn`: height 28, padding 0 11
+        _ => Padding::from([5, 11]),
     };
     button(content)
         .padding(padding)
         .style(move |_, status| button_style(kind, status))
 }
 
-/// Кнопка с текстовой подписью нужного размера.
+/// A link-styled button for ids and paths: monospace.
+pub fn link_mono<'a, M: Clone + 'a>(label: impl Into<String>, size: f32) -> Btn<'a, M> {
+    btn(t(label, size, theme::FG_DIM).font(theme::MONO), Kind::Link)
+}
+
+/// Кнопка с текстовой подписью нужного размера; size <= 12 is `.btn.sm` (height 24).
 pub fn btn_text<'a, M: Clone + 'a>(label: impl Into<String>, size: f32, kind: Kind) -> Btn<'a, M> {
     let color = match kind {
         Kind::Primary => theme::FG_ON_PRIMARY,
@@ -61,61 +68,58 @@ pub fn btn_text<'a, M: Clone + 'a>(label: impl Into<String>, size: f32, kind: Ki
         Kind::Item { active: false } => theme::FG_FAINT,
         _ => theme::FG,
     };
-    let mut t = t(label, size, color);
-    if kind == Kind::Primary {
-        t = t.font(theme::BOLD);
+    let t = t(label, size, color);
+    match kind {
+        Kind::Link => btn(t, kind),
+        Kind::Normal | Kind::Primary | Kind::Ghost | Kind::Danger => {
+            let b = btn(t.font(theme::SANS_MEDIUM), kind);
+            if size <= 12.0 {
+                b.padding([4, 8])
+            } else {
+                b
+            }
+        }
+        _ => btn(t, kind),
     }
-    btn(t, kind)
 }
 
 pub fn button_style(kind: Kind, status: button::Status) -> button::Style {
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let base = button::Style {
-        background: Some(Background::Color(theme::BG_RAISE)),
+        background: Some(Background::Color(theme::S3)),
         text_color: theme::FG,
-        border: edge(theme::BORDER, 6.0),
+        border: edge(theme::S6, 6.0),
         shadow: Shadow::default(),
         snap: false,
     };
     match kind {
         Kind::Normal => button::Style {
-            background: Some(Background::Color(if hover {
-                theme::BG_HOVER
-            } else {
-                theme::BG_RAISE
-            })),
-            border: edge(
-                if hover {
-                    theme::FG_FAINT
-                } else {
-                    theme::BORDER
-                },
-                6.0,
-            ),
+            background: Some(Background::Color(if hover { theme::S4 } else { theme::S3 })),
+            border: edge(if hover { theme::S7 } else { theme::S6 }, 6.0),
             ..base
         },
-        Kind::Primary => button::Style {
-            background: Some(Background::Color(if hover {
-                lighten(theme::BLUE, 0.08)
-            } else {
-                theme::BLUE
-            })),
-            text_color: theme::FG_ON_PRIMARY,
-            border: edge(theme::BLUE, 6.0),
-            ..base
-        },
+        Kind::Primary => {
+            let bg = if hover { theme::S11 } else { theme::S12 };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: theme::FG_ON_PRIMARY,
+                border: edge(bg, 6.0),
+                ..base
+            }
+        }
         Kind::Danger => button::Style {
             background: Some(Background::Color(if hover {
-                theme::BG_HOVER
+                theme::RED_B
             } else {
-                theme::BG_RAISE
+                theme::S3
             })),
             text_color: theme::RED,
-            border: edge(theme::EDGE_RED, 6.0),
+            border: edge(theme::RED_E, 6.0),
             ..base
         },
+        // `.btn.quiet`
         Kind::Ghost => button::Style {
-            background: hover.then_some(Background::Color(theme::BG_RAISE)),
+            background: hover.then_some(Background::Color(theme::S4)),
             text_color: if hover { theme::FG } else { theme::FG_DIM },
             border: edge(iced::Color::TRANSPARENT, 6.0),
             ..base
@@ -176,15 +180,6 @@ pub fn button_style(kind: Kind, status: button::Status) -> button::Style {
     }
 }
 
-fn lighten(c: iced::Color, by: f32) -> iced::Color {
-    iced::Color {
-        r: (c.r + by).min(1.0),
-        g: (c.g + by).min(1.0),
-        b: (c.b + by).min(1.0),
-        a: c.a,
-    }
-}
-
 /// Вертикальный скролл со скроллбаром в теме (тонкий, `--bg-hover`).
 pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Scrollable<'a, M> {
     use iced::widget::scrollable;
@@ -219,7 +214,7 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Sc
         })
 }
 
-/// Текст заданного размера и цвета (шрифт — по умолчанию JetBrains Mono).
+/// Text of the given size and color (default font: Geist; `theme::MONO` for ids/paths/numbers).
 /// Не-ASCII (★ ⧉ 💡 …) — Advanced-шейпинг: только он берёт запасной шрифт.
 pub fn t<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> Text<'a> {
     let s = s.into();
@@ -232,7 +227,7 @@ pub fn t<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> Text<'a> {
 }
 
 pub fn bold<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> Text<'a> {
-    t(s, size, color).font(theme::BOLD)
+    t(s, size, color).font(theme::SANS_SEMI)
 }
 
 /// Заголовок секции рельса/инспектора: «NODES», «PROJECTS»…
@@ -254,56 +249,60 @@ pub fn dot<'a, M: 'a>(status: &str) -> Element<'a, M> {
         .into()
 }
 
-/// Тег: `ROLE` / `AD-HOC` / `DEFAULT`.
+/// Тег: `ROLE` / `AD-HOC` / `DEFAULT` (`.tag`: mono, filled, no edge).
 pub fn tag<'a, M: 'a>(label: &str, role: bool) -> Element<'a, M> {
-    let (fg, edge_c) = if role {
-        (theme::BLUE, theme::EDGE_BLUE)
+    let (fg, bg) = if role {
+        (theme::BLUE_T, theme::BLUE_B)
     } else {
-        (theme::FG_FAINT, theme::BORDER)
+        (theme::S11, theme::S3)
     };
-    container(t(label.to_uppercase(), 9.5, fg))
-        .padding([1, 6])
+    container(t(label.to_uppercase(), 10.0, fg).font(theme::MONO))
+        .padding([2, 6])
         .style(move |_| container::Style {
-            border: edge(edge_c, 4.0),
+            background: Some(Background::Color(bg)),
+            border: border::rounded(4),
             ..Default::default()
         })
         .into()
 }
 
-/// Клавиша-подсказка (`kbd`).
+/// Клавиша-подсказка (`.kbd`; iced has no per-side border, so no thicker bottom edge).
 pub fn kbd<'a, M: 'a>(label: &str) -> Element<'a, M> {
-    container(t(label, 10.0, theme::FG_DIM))
+    container(t(label, 10.5, theme::S11).font(theme::MONO))
         .padding([0, 5])
         .style(|_| container::Style {
-            background: Some(Background::Color(theme::BG_RAISE)),
-            border: edge(theme::BORDER, 4.0),
+            background: Some(Background::Color(theme::S2)),
+            border: edge(theme::S6, 4.0),
             ..Default::default()
         })
         .into()
 }
 
-/// Чип артефакта (`.chip.pr/.issue/.link`), клик → действие.
+/// Чип артефакта (`.pill`: filled scale background, scale text), клик → действие.
 pub fn chip<'a, M: Clone + 'a>(kind: &str, label: String, count: u32, on: M) -> Element<'a, M> {
-    let (fg, edge_c) = match kind {
-        "pr" => (theme::MAGENTA, theme::EDGE_MAGENTA),
-        "issue" => (theme::YELLOW, theme::EDGE_YELLOW),
-        "todo" => (theme::ORANGE, theme::EDGE_YELLOW),
-        _ => (theme::CYAN, theme::EDGE_CYAN),
+    let (fg, bg, edge_c) = match kind {
+        "pr" => (theme::VIOLET_T, theme::VIOLET_B, theme::VIOLET_E),
+        "issue" => (theme::AMBER_T, theme::AMBER_B, theme::AMBER_E),
+        "todo" => (theme::ORANGE_T, theme::ORANGE_B, theme::ORANGE_E),
+        _ => (theme::BLUE_T, theme::BLUE_B, theme::BLUE_E),
     };
     // чип не переносится внутри себя — подпись уже укорочена
-    let mut r = row![t(label, 11.0, fg).wrapping(text::Wrapping::None)].spacing(4);
+    let label = t(label, 11.5, fg)
+        .font(theme::SANS_MEDIUM)
+        .wrapping(text::Wrapping::None);
+    let mut r = row![label].spacing(4);
     if count > 1 {
-        r = r.push(t(format!("×{count}"), 10.0, theme::FG_FAINT));
+        r = r.push(t(format!("×{count}"), 10.0, theme::S11).font(theme::MONO));
     }
     button(r)
-        .padding([1, 8])
+        .padding([2, 8])
         .on_press(on)
         .style(move |_, status| {
             let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: None,
+                background: Some(Background::Color(bg)),
                 text_color: fg,
-                border: edge(if hover { theme::FG_FAINT } else { edge_c }, 999.0),
+                border: edge(if hover { edge_c } else { bg }, 999.0),
                 shadow: Shadow::default(),
                 snap: false,
             }
@@ -316,8 +315,8 @@ pub fn sum_chip<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M>
     container(content)
         .padding([5, 12])
         .style(|_| container::Style {
-            background: Some(Background::Color(theme::BG_RAISE)),
-            border: edge(theme::BORDER, 6.0),
+            background: Some(Background::Color(theme::S2)),
+            border: edge(theme::S4, 8.0),
             ..Default::default()
         })
         .into()
