@@ -139,6 +139,11 @@ pub struct SessionInfo {
     /// What the agent said when it started waiting (hook message, OSC notification).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waiting_msg: String,
+    /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagents_total: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagents_active: u64,
 }
 
 fn is_zero(v: &u64) -> bool {
