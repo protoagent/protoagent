@@ -80,8 +80,9 @@ kind = "none"
     std::thread::sleep(Duration::from_millis(100));
     wait("focus reports keep waiting", &waiting);
 
-    // an empty line: typed input clears, the agent prints nothing back
-    c.input("w", b"\r").unwrap();
+    // an empty line: typed input clears, the agent prints nothing back. Ctrl-U first: the
+    // focus bytes above still sit in the tty line buffer and would come back as OSC 9.
+    c.input("w", b"\x15\r").unwrap();
     wait("input clears", &|s| !waiting(s));
 
     // a line comes back as OSC 9
