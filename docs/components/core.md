@@ -97,6 +97,12 @@ Enc-правило claude: `path.replace('/', "-")`.
 отбрасываются (и чистятся из старых файлов при загрузке). Вид PR/issue — по URL.
 Компиляция: один `RegexSet`; длина строки ограничена → ReDoS-безопасно.
 
+`transcript_artifacts` collects the whole conversation of a Claude session from its transcript
+(`~/.claude/projects/<dir>/<session>.jsonl`), live or not: URLs from user/assistant text and
+WebFetch targets, PR/issue URLs from tool results (`gh` output), and files changed by
+Write/Edit/MultiEdit/NotebookEdit (`file`). The UI merges them with `extracted.json` and
+re-parses a transcript only when its mtime changes.
+
 ## Ресурсы и бюджеты (`stats.rs`, `budgets.rs`)
 
 - `usage_by_session`: один проход по `/proc`, суммы RSS/pids/cpu/disk по sid (агент —

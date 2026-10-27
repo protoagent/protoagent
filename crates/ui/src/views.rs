@@ -1042,6 +1042,7 @@ pub fn chip_label(kind: &str, text: &str, max: usize) -> String {
     match kind {
         "pr" => format!("PR #{num}"),
         "issue" => format!("issue #{num}"),
+        "file" => short(num, max),
         _ => {
             let t = text
                 .trim_start_matches("https://")
@@ -1374,10 +1375,11 @@ fn kv<'a>(k: &str, v: String, color: iced::Color) -> El<'a> {
 }
 
 /// Artifact kinds in filter order: (kind, icon, filter label). Unknown kinds go last.
-const ART_KINDS: [(&str, &str, &str); 4] = [
+const ART_KINDS: [(&str, &str, &str); 5] = [
     ("pr", "⌥", "PRs"),
     ("issue", "◎", "Issues"),
     ("link", "↗", "Links"),
+    ("file", "▤", "Files"),
     ("todo", "□", "TODO"),
 ];
 
