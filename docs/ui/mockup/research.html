@@ -1,0 +1,269 @@
+<title>protoagent UI research</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+/* Layout: one reading column (~760px) with wide tables in scroll boxes; dark, built on the
+   proposed Radix slate scale so the page itself previews the recommended tokens. */
+:root {
+  color-scheme: dark;
+  --s1: #111113; --s2: #18191b; --s3: #212225; --s4: #272a2d; --s6: #363a3f; --s7: #43484e;
+  --s8: #5a6169; --s11: #b0b4ba; --s12: #edeef0;
+  --blue: #0090ff; --blue-t: #70b8ff; --blue-b: #0d2847;
+  --green: #30a46c; --green-t: #3dd68c; --green-b: #132d21;
+  --amber: #ffc53d; --amber-t: #ffca16; --amber-b: #302008;
+  --red: #e5484d; --red-t: #ff9592; --red-b: #3b1219;
+  --violet: #6e56cf; --violet-t: #baa7ff; --violet-b: #291f43;
+  --orange-t: #ff801f; --orange-b: #331e0b;
+  --sans: "Geist", "Inter", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  background: var(--s1); color: var(--s12); font-family: var(--sans); font-size: 15px; line-height: 1.6;
+  padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+main { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px; }
+section { display: flex; flex-direction: column; gap: 14px; }
+h1 { font-size: 30px; line-height: 1.2; margin: 0; font-weight: 700; letter-spacing: -.01em; text-wrap: balance; }
+h2 { font-size: 20px; margin: 0; font-weight: 600; text-wrap: balance; display: flex; gap: 10px; align-items: baseline; }
+h2 .k { font-family: var(--mono); font-size: 12px; color: var(--s8); font-weight: 400; }
+h3 { font-size: 15px; margin: 6px 0 0; font-weight: 600; }
+p { margin: 0; max-width: 68ch; color: var(--s11); }
+p b, li b { color: var(--s12); font-weight: 600; }
+.lead { font-size: 16.5px; color: var(--s11); }
+.meta { font-family: var(--mono); font-size: 12px; color: var(--s8); }
+code, .mono { font-family: var(--mono); font-size: .86em; }
+a { color: var(--blue-t); text-underline-offset: 2px; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+ul, ol { margin: 0; padding-left: 20px; color: var(--s11); display: flex; flex-direction: column; gap: 6px; }
+
+.verdict { border: 1px solid var(--s6); background: var(--s2); border-radius: 8px; padding: 18px 20px; display: grid; gap: 10px; }
+.verdict .row { display: grid; grid-template-columns: 150px 1fr; gap: 12px; }
+.verdict .row > span:first-child { font-family: var(--mono); font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--s8); padding-top: 2px; }
+.verdict .row > span:last-child { color: var(--s12); }
+@media (max-width: 560px) { .verdict .row { grid-template-columns: 1fr; gap: 2px; } }
+
+.scroll { overflow-x: auto; border: 1px solid var(--s6); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; min-width: 640px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--s4); vertical-align: top; }
+th { font-family: var(--mono); font-weight: 400; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--s8); background: var(--s2); }
+tr:last-child td { border-bottom: 0; }
+td { color: var(--s11); } td:first-child { color: var(--s12); font-weight: 500; white-space: nowrap; }
+.bar { display: inline-block; height: 6px; border-radius: 3px; background: var(--blue); vertical-align: middle; margin-right: 8px; }
+
+.ideas { list-style: none; padding: 0; counter-reset: i; gap: 10px; }
+.ideas li { counter-increment: i; display: grid; grid-template-columns: 34px 1fr; gap: 4px 12px; padding: 12px 14px; border: 1px solid var(--s4); border-radius: 8px; background: var(--s2); }
+.ideas li::before { content: counter(i, decimal-leading-zero); font-family: var(--mono); font-size: 13px; color: var(--s8); grid-row: span 2; padding-top: 1px; }
+.ideas .t { color: var(--s12); font-weight: 600; }
+.ideas .d { color: var(--s11); font-size: 14px; }
+.src { font-family: var(--mono); font-size: 11.5px; color: var(--s8); }
+
+.states { display: flex; flex-wrap: wrap; gap: 8px; }
+.st { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; border-radius: 999px; padding: 3px 11px 3px 9px; }
+.st i { width: 8px; height: 8px; border-radius: 4px; }
+.st.run { background: var(--blue-b); color: var(--blue-t); } .st.run i { background: var(--blue); }
+.st.wait { background: var(--amber-b); color: var(--amber-t); } .st.wait i { background: var(--amber); box-shadow: 0 0 0 3px rgba(255,197,61,.18); }
+.st.rev { background: var(--orange-b); color: var(--orange-t); } .st.rev i { background: var(--orange-t); }
+.st.done { background: var(--s3); color: var(--s11); } .st.done i { background: var(--s8); }
+.st.err { background: var(--red-b); color: var(--red-t); } .st.err i { background: var(--red); }
+
+.swatches { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; }
+.sw { aspect-ratio: 1; max-width: 100%; border-radius: 4px; border: 1px solid rgba(255,255,255,.06); }
+.swl { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; font-family: var(--mono); font-size: 10px; color: var(--s8); text-align: center; }
+@media (max-width: 560px) { .swatches, .swl { grid-template-columns: repeat(6, 1fr); } }
+
+.type { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.type > div { border: 1px solid var(--s6); border-radius: 8px; padding: 16px; background: var(--s2); display: grid; gap: 6px; min-width: 0; }
+.type .big { font-size: 22px; font-weight: 600; }
+.type .mono .big { font-family: var(--mono); font-weight: 700; font-size: 19px; }
+.type .mono { font-family: var(--mono); font-size: 13px; }
+@media (max-width: 560px) { .type { grid-template-columns: 1fr; } }
+
+/* mini rail row preview */
+.rail { border: 1px solid var(--s6); border-radius: 8px; background: var(--s2); padding: 6px; display: grid; gap: 2px; max-width: 420px; }
+.rr { display: grid; grid-template-columns: 12px 1fr auto; gap: 2px 10px; padding: 8px 10px; border-radius: 6px; align-items: center; }
+.rr.sel { background: var(--s4); box-shadow: inset 2px 0 0 var(--amber); }
+.rr i { width: 8px; height: 8px; border-radius: 4px; }
+.rr .n { font-size: 13.5px; color: var(--s12); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rr .m { grid-column: 2 / 4; font-family: var(--mono); font-size: 11px; color: var(--s8); display: flex; gap: 10px; flex-wrap: wrap; }
+.rr .m .add { color: var(--green-t); } .rr .m .del { color: var(--red-t); }
+.rr .a { font-family: var(--mono); font-size: 11px; color: var(--amber-t); }
+</style>
+
+<main>
+  <header style="display:grid;gap:12px">
+    <div class="meta">docs/ui · этап 2 · 27 октября 2026</div>
+    <h1>Ресерч интерфейса protoagent</h1>
+    <p class="lead">Как 15 продуктов показывают параллельных агентов и какую дизайн-систему взять за основу редизайна. Ниже итог, затем подробности.</p>
+  </header>
+
+  <section>
+    <div class="verdict">
+      <div class="row"><span>Главный вывод</span><span>Все сходятся к одной модели: список сессий слева со статусом, отдельное состояние «ждёт тебя», очередь внимания и PR/CI прямо у сессии. У нас есть всё, кроме очереди внимания и состояния «ждёт».</span></div>
+      <div class="row"><span>Основа цветов</span><span>Radix Colors, шкала slate (MIT). 12 ступеней, у каждой описана роль, значения переносятся в Rust таблицей констант.</span></div>
+      <div class="row"><span>Ориентир по виду</span><span>Vercel Geist по плотности и пропорциям, GitHub Primer для статусов PR и диффов, схема темы Zed для структуры токенов.</span></div>
+      <div class="row"><span>Шрифты</span><span>Geist Sans для интерфейса, JetBrains Mono для терминала, ID, путей и цифр. Обе OFL.</span></div>
+      <div class="row"><span>Первые шаги</span><span>Пять состояний сессии, очередь внимания с хоткеем, насыщенные строки рельса, sans в интерфейсе.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Модель состояний <span class="k">5 states</span></h2>
+    <p>Продукты сходятся к четырём-пяти словам. Важное отличие от нас: отдельное «Review», когда агент закончил и оставил изменения, и «Waiting», когда он заблокирован и ждёт ответа. Сейчас у нас только «работает» (синий) и «тихо» (зелёный).</p>
+    <div class="states">
+      <span class="st run"><i></i>Running</span>
+      <span class="st wait"><i></i>Waiting · нужен ответ</span>
+      <span class="st rev"><i></i>Review · есть изменения</span>
+      <span class="st done"><i></i>Done</span>
+      <span class="st err"><i></i>Error</span>
+    </div>
+    <p>Источник сигнала, который не требует разбора вывода каждого агента: терминальные последовательности (BEL, OSC 9/99/777, прогресс OSC 9;4) и хуки агента (у Claude Code есть <code>Notification</code> и <code>Stop</code>) через команду <code>protoagent notify</code>. Так делают cmux, Zed и Ghostty.</p>
+  </section>
+
+  <section>
+    <h2>Топ-10 идей для нас <span class="k">ranked</span></h2>
+    <p>Отбор под сценарий «5–10 агентов параллельно на Linux». Чем выше, тем больше пользы на единицу работы.</p>
+    <ol class="ideas">
+      <li><span class="t">Очередь внимания</span><span class="d">Хоткей «к следующей ждущей сессии», ящик с фильтрами Unread / Errors, счётчик в шапке, открыл сессию = прочитано. <span class="src">Warp, cmux</span></span></li>
+      <li><span class="t">Подсмотреть и ответить</span><span class="d">Пробел на строке сессии открывает последний вывод поверх списка; ответить текстом, цифрой выбора или одобрить, не уходя в терминал. <span class="src">Claude Code Agent View</span></span></li>
+      <li><span class="t">Пять состояний вместо двух</span><span class="d">Running, Waiting (пульсирует), Review, Done, Error. Одинаково в рельсе, таблицах и заголовке окна. <span class="src">Superset, Conductor, Warp</span></span></li>
+      <li><span class="t">Насыщенные строки рельса</span><span class="d">Вторая строка: ветка или заголовок PR, значок CI, диффстат +N/−M, последняя строка уведомления. <span class="src">cmux, VS Code</span></span></li>
+      <li><span class="t">Чеклист «готово к мержу»</span><span class="d">Во вкладке артефактов: CI, нерешённые комментарии ревью, открытые TODO как блокеры; кнопка «отправить лог падения агенту». <span class="src">Conductor</span></span></li>
+      <li><span class="t">Кольцо на ждущей панели</span><span class="d">В режиме сплитов ждущая панель обводится цветом; тонкая полоса прогресса по OSC 9;4. <span class="src">cmux, Ghostty</span></span></li>
+      <li><span class="t">Авто-архив после мержа PR</span><span class="d">Архив удаляет worktree и освобождает диск, восстановление возвращает его. <span class="src">Claude Code, Zed</span></span></li>
+      <li><span class="t">Панель диффа с комментариями</span><span class="d">Комментарий к строке уходит агенту в PTY; комментарии ревью с GitHub показаны рядом с кодом. <span class="src">Codex, Factory</span></span></li>
+      <li><span class="t">Терминальные сигналы как статус</span><span class="d">BEL, OSC 9/99/777 и <code>protoagent notify</code> для хуков работают с любым агентом. <span class="src">cmux, Zed</span></span></li>
+      <li><span class="t">Дерево сессий</span><span class="d">Форки, продолжения и субагенты как дети родительской сессии в таблице истории. <span class="src">Amp, VS Code</span></span></li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Как могла бы выглядеть строка рельса</h2>
+    <p>Набросок идей 3 и 4 на предлагаемых токенах. Это не макет, только проверка, что информация помещается в две строки.</p>
+    <div class="rail">
+      <div class="rr sel"><i style="background:var(--amber)"></i><span class="n">Командный центр для терминала</span><span class="a">ждёт 2m</span>
+        <span class="m"><span>⌥ protoagent#48</span><span style="color:var(--green-t)">● CI</span><span class="add">+214</span><span class="del">−37</span></span></div>
+      <div class="rr"><i style="background:var(--blue)"></i><span class="n">Отслеживание затрат ресурсов</span><span class="meta">12m</span>
+        <span class="m"><span>pa/resource-costs</span><span class="add">+58</span><span class="del">−3</span></span></div>
+      <div class="rr"><i style="background:var(--orange-t)"></i><span class="n">Задержка при наборе в Warp</span><span class="meta">1h</span>
+        <span class="m"><span>⌥ protoagent#47</span><span style="color:var(--amber-t)">● CI</span><span>review</span></span></div>
+      <div class="rr"><i style="background:var(--red)"></i><span class="n">Запуск приложения</span><span class="meta">exit 1</span>
+        <span class="m"><span>main</span><span>failed after 4m</span></span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Продукты <span class="k">15 surveyed</span></h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Продукт</th><th>Что интересно</th><th>Что взять</th></tr></thead>
+      <tbody>
+        <tr><td>Conductor</td><td>Workspace = worktree, подпись = заголовок PR; вкладка Checks: CI, деплои, ревью, todo</td><td>Чеклист мержа; PR как имя сессии</td></tr>
+        <tr><td>Claude Code desktop</td><td>Сайдбар с фильтром по статусу, сетка панелей, авто-архив по мержу; Agent View с peek</td><td>Ответ из peek; авто-архив</td></tr>
+        <tr><td>Codex app</td><td>Три панели; дифф с комментариями к строкам, stage/revert хунков, ревью-комменты GitHub inline</td><td>Комментарии ревью рядом с диффом</td></tr>
+        <tr><td>Cursor 3</td><td>Один список агентов: локальные, worktree, облако, SSH</td><td>Удалённые ноды в общем списке (M6)</td></tr>
+        <tr><td>Zed</td><td>Threads по проектам; CLI-агенты как Terminal Threads; архив удаляет worktree</td><td>Ctrl-Tab по недавним; архив с очисткой</td></tr>
+        <tr><td>Warp</td><td>Статус на иконке вкладки; тосты, ящик уведомлений с фильтрами</td><td>Ящик внимания, авто-прочтение</td></tr>
+        <tr><td>cmux</td><td>Вертикальные вкладки: ветка, PR, порты, последнее уведомление; синее кольцо у ждущей панели</td><td>Строка рельса, кольцо, «к непрочитанному»</td></tr>
+        <tr><td>Superset</td><td>Running / Review / Idle; блок портов на worktree</td><td>Состояние Review</td></tr>
+        <tr><td>VS Code / Copilot</td><td>Диффстат в строке, вложенные субагенты, бейдж-счётчик в доке</td><td>+N/−M в строке; иерархия</td></tr>
+        <tr><td>Factory</td><td>Артефакты рядом с сессией: диффы, документы, живой сайт</td><td>Превью артефактов</td></tr>
+        <tr><td>Nimbalyst</td><td>Канбан сессий по фазам, принять/отклонить хунк</td><td>Принятие по хункам</td></tr>
+        <tr><td>Claude Squad и др. TUI</td><td>Плотный список, превью выбранного агента</td><td>Компактный режим списка</td></tr>
+        <tr><td>Sculptor</td><td>Pairing: ветка агента в твоём IDE с live-sync</td><td>«Открыть worktree в редакторе»</td></tr>
+        <tr><td>Amp</td><td>Thread Map: граф передачи работы между тредами</td><td>Дерево сессий</td></tr>
+        <tr><td>Ghostty 1.3</td><td>Прогресс OSC 9;4 поверх сплита</td><td>Полоса прогресса панели</td></tr>
+      </tbody>
+    </table></div>
+    <p>Канбан агентов (Vibe Kanban, Nimbalyst) годится для планирования, но для надзора за живыми агентами тяжёл; Vibe Kanban сворачивается. Брать не стоит.</p>
+  </section>
+
+  <section>
+    <h2>Повторяющиеся паттерны</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Паттерн</th><th>Сколько продуктов</th><th>У нас</th></tr></thead>
+      <tbody>
+        <tr><td>Список слева по проектам, точка статуса</td><td><span class="bar" style="width:84px"></span>~14</td><td>есть</td></tr>
+        <tr><td>Worktree на сессию, архив/восстановление</td><td><span class="bar" style="width:72px"></span>~12</td><td>worktree есть, архива нет</td></tr>
+        <tr><td>Дифф с комментариями агенту</td><td><span class="bar" style="width:48px"></span>~8</td><td>нет</td></tr>
+        <tr><td>Отдельное «нужен ввод»</td><td><span class="bar" style="width:48px"></span>~8</td><td>нет (только тишина)</td></tr>
+        <tr><td>Гибкая сетка панелей</td><td><span class="bar" style="width:30px"></span>~5</td><td>есть</td></tr>
+        <tr><td>CI / PR у сессии</td><td><span class="bar" style="width:30px"></span>~5</td><td>есть (инспектор)</td></tr>
+        <tr><td>Ящик уведомлений, прыжок к непрочитанному</td><td><span class="bar" style="width:18px"></span>3</td><td>нет</td></tr>
+        <tr><td>Терминальные сигналы как статус</td><td><span class="bar" style="width:18px"></span>3</td><td>нет</td></tr>
+        <tr><td>Авто-архив по мержу PR</td><td><span class="bar" style="width:12px"></span>2</td><td>нет</td></tr>
+        <tr><td>Peek и ответ без перехода</td><td><span class="bar" style="width:6px"></span>1</td><td>нет</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Дизайн-система <span class="k">tokens</span></h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Источник</th><th>Что даёт</th><th>Лицензия</th><th>Перенос в iced</th></tr></thead>
+      <tbody>
+        <tr><td>Radix Colors ★</td><td>12-ступенчатые тёмные шкалы с ролью каждой ступени</td><td>MIT</td><td>тривиально, hex</td></tr>
+        <tr><td>Vercel Geist</td><td>Плотность, пропорции, таблица «ступень → роль», шрифт Geist</td><td>шрифт OFL, цвета не опубликованы</td><td>только идеи</td></tr>
+        <tr><td>GitHub Primer</td><td>Статусы PR/issue, цвета диффа</td><td>MIT</td><td>JSON → build.rs</td></tr>
+        <tr><td>Zed (gpui)</td><td>Схема темы: surface, element.hover, border.variant, status.*, terminal.ansi.*</td><td>Apache-2.0 (код)</td><td>образец структуры</td></tr>
+        <tr><td>JetBrains Jewel</td><td>Новый UI IDE: дерево, вкладки, tool windows</td><td>Apache-2.0</td><td>средне, из Kotlin</td></tr>
+        <tr><td>IBM Carbon g100</td><td>Плотные таблицы, шкала отступов</td><td>Apache-2.0</td><td>легко</td></tr>
+        <tr><td>shadcn/ui</td><td>CSS-переменные, много китов</td><td>MIT</td><td>легко, но выглядит как сайт</td></tr>
+        <tr><td>Linear</td><td>Тема из трёх входов (база, акцент, контраст) в LCH</td><td>только статья</td><td>идея генератора</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Нейтральная шкала: Radix slate dark</h3>
+    <div class="swatches">
+      <div class="sw" style="background:#111113"></div><div class="sw" style="background:#18191b"></div><div class="sw" style="background:#212225"></div><div class="sw" style="background:#272a2d"></div><div class="sw" style="background:#2e3135"></div><div class="sw" style="background:#363a3f"></div><div class="sw" style="background:#43484e"></div><div class="sw" style="background:#5a6169"></div><div class="sw" style="background:#696e77"></div><div class="sw" style="background:#777b84"></div><div class="sw" style="background:#b0b4ba"></div><div class="sw" style="background:#edeef0"></div>
+    </div>
+    <div class="swl"><span>1 фон</span><span>2 панели</span><span>3 эл-т</span><span>4 hover</span><span>5 выбран</span><span>6 рамка</span><span>7 рамка+</span><span>8 фокус</span><span>9</span><span>10</span><span>11 текст−</span><span>12 текст</span></div>
+    <p>Сейчас у нас «Warp Dark»: чистые серые <code>#050505 / #111 / #1c1c1c</code>. Slate чуть холоднее и даёт больше промежуточных ступеней для hover, выбора и рамок. Если холод не понравится, есть нейтральный <code>grayDark</code> с той же логикой.</p>
+
+    <h3>Статусные цвета</h3>
+    <p>У каждого статуса три значения: точка (ступень 9), текст (11) и фон плашки (3). Именно так собраны плашки состояний выше.</p>
+    <div class="scroll"><table>
+      <thead><tr><th>Статус</th><th>Шкала</th><th>Точка</th><th>Текст</th><th>Фон</th></tr></thead>
+      <tbody>
+        <tr><td>Running</td><td>blue</td><td class="mono">#0090ff</td><td class="mono">#70b8ff</td><td class="mono">#0d2847</td></tr>
+        <tr><td>Done / success</td><td>green</td><td class="mono">#30a46c</td><td class="mono">#3dd68c</td><td class="mono">#132d21</td></tr>
+        <tr><td>Waiting</td><td>amber</td><td class="mono">#ffc53d</td><td class="mono">#ffca16</td><td class="mono">#302008</td></tr>
+        <tr><td>Error</td><td>red</td><td class="mono">#e5484d</td><td class="mono">#ff9592</td><td class="mono">#3b1219</td></tr>
+        <tr><td>Агент / акцент</td><td>violet</td><td class="mono">#6e56cf</td><td class="mono">#baa7ff</td><td class="mono">#291f43</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>Шрифты</h3>
+    <div class="type">
+      <div><span class="meta">UI · Geist Sans · OFL</span><span class="big">Командный центр</span><span>Running · 3 sessions · protoagent</span><span style="color:var(--s11);font-size:13px">Кнопки, подписи, заголовки, таблицы</span></div>
+      <div class="mono"><span class="meta">Data · JetBrains Mono · OFL</span><span class="big">8992da63</span><span>◔ 792% ▤ 2.3 GB +214 −37</span><span style="color:var(--s11)">Терминал, ID, пути, цифры</span></div>
+    </div>
+    <p>Самое заметное изменение из всего списка: сейчас весь интерфейс моноширинный. Sans для интерфейса и mono для данных сразу разводит текст по ролям.</p>
+
+    <h3>Отступы, скругления, глубина</h3>
+    <ul>
+      <li><b>Отступы:</b> шаг 4 px, шкала 2 · 4 · 8 · 12 · 16 · 24 · 32.</li>
+      <li><b>Скругления:</b> 4 у чипов и полей, 6 у карточек и кнопок, 8 у модалок и палитры, полное у плашек статуса.</li>
+      <li><b>Глубина:</b> в тёмной теме слой выделяется светлее фоном (ступень 2 → 3) и рамкой ступени 6; тень только у плавающих слоёв.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Что дальше</h2>
+    <p>Предлагаю сделать в макете два варианта рядом с калькой: <b>A</b> только новые токены и шрифты на текущей раскладке, <b>B</b> плюс пять состояний, очередь внимания и насыщенный рельс. Так видно отдельно, что дают цвета и что дают новые элементы.</p>
+    <p class="src">Не проверено: скриншоты продуктов (цвета и плотность у конкурентов не документированы), визуальные статусы Cursor, Devin, Jules. Часть фактов из сторонних блогов. Лицензии тем Zed и Atlassian не подтверждены, их значения не берём.</p>
+  </section>
+
+  <section>
+    <h2>Источники</h2>
+    <ul class="src" style="gap:4px">
+      <li><a href="https://www.conductor.build/llms-full.txt">conductor.build</a> · <a href="https://claude.com/resources/articles/claude-code-desktop-redesign">Claude Code desktop redesign</a> · <a href="https://developers.openai.com/codex/app/review">Codex app review</a> · <a href="https://cursor.com/changelog/3-0">Cursor 3.0</a></li>
+      <li><a href="https://zed.dev/docs/ai/parallel-agents.html">Zed parallel agents</a> · <a href="https://zed.dev/blog/terminal-threads">Zed terminal threads</a> · <a href="https://docs.warp.dev/agents/capabilities/agent-notifications/">Warp notifications</a> · <a href="https://github.com/manaflow-ai/cmux">cmux</a></li>
+      <li><a href="https://mintlify.wiki/superset-sh/superset/concepts/agents">Superset agents</a> · <a href="https://code.visualstudio.com/updates/v1_106">VS Code 1.106</a> · <a href="https://docs.factory.ai/factory-app/overview">Factory app</a> · <a href="https://ampcode.com/news">Amp news</a> · <a href="https://ghostty.org/docs/install/release-notes/1-3-0">Ghostty 1.3</a></li>
+      <li><a href="https://www.radix-ui.com/colors">Radix Colors</a> · <a href="https://vercel.com/geist/colors">Geist colors</a> · <a href="https://github.com/vercel/geist-font">Geist font</a> · <a href="https://github.com/primer/primitives">Primer primitives</a> · <a href="https://zed.dev/docs/extensions/themes">Zed themes</a> · <a href="https://linear.app/now/how-we-redesigned-the-linear-ui">Linear redesign</a></li>
+    </ul>
+  </section>
+</main>
