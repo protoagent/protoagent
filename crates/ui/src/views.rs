@@ -1732,7 +1732,8 @@ fn agent_glyph(agent: &str) -> String {
 /// шрифт — 0.6 em на символ), а не по оценке отступов.
 fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
     container(responsive(move |sz| {
-        w::t(short(&s, (sz.width / (0.6 * size)) as usize), size, color)
+        // shortcut: ~0.55 em per Geist char, wide caps may clip; measure via cosmic-text if it shows
+        w::t(short(&s, (sz.width / (0.55 * size)) as usize), size, color)
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     }))
