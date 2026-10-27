@@ -53,8 +53,9 @@ pub fn transitions(
         if prev.status != s.status {
             match s.status {
                 Status::Stopped if s.exit_code == 0 => notes.push(note("finished".into())),
-                Status::Stopped => notes.push(note(format!("failed (exit {})", s.exit_code))),
-                Status::Failed => notes.push(note("failed".into())),
+                // the daemon marks a nonzero exit Stopped only when the user stopped it
+                Status::Stopped => {}
+                Status::Failed => notes.push(note(format!("failed (exit {})", s.exit_code))),
                 Status::Running | Status::Restarting => {}
             }
             prev.status = s.status;
@@ -129,19 +130,19 @@ mod tests {
             &mut seen,
             &[
                 info("ok", Status::Running, 0, 0),
-                info("bad", Status::Running, 0, 0),
+                info("user", Status::Running, 0, 0),
                 info("oom", Status::Running, 0, 0),
             ],
             t,
         );
         let done = [
             info("ok", Status::Stopped, 0, 0),
-            info("bad", Status::Stopped, 2, 0),
+            info("user", Status::Stopped, 143, 0),
             info("oom", Status::Failed, 137, 0),
         ];
         assert_eq!(
             names(&transitions(&mut seen, &done, t)),
-            ["ok: finished", "bad: failed (exit 2)", "oom: failed"]
+            ["ok: finished", "oom: failed (exit 137)"]
         );
         assert!(transitions(&mut seen, &done, t + QUIET).is_empty());
     }
