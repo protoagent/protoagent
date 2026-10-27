@@ -325,7 +325,7 @@ pub fn view<'a>(
             ]
             .align_y(Alignment::Center);
             let notes = row![
-                w::t("Desktop notifications", 12.5, theme::FG_DIM),
+                w::t("Desktop notifications (experimental)", 12.5, theme::FG_DIM),
                 iced::widget::space::horizontal(),
                 w::btn_text(if notify { "on" } else { "off" }, 12.0, B::Normal).on_press(Msg::ToggleNotify),
             ]
