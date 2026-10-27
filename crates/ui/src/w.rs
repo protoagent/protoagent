@@ -54,6 +54,11 @@ pub fn btn<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, kind: Kind) ->
         .style(move |_, status| button_style(kind, status))
 }
 
+/// A link-styled button for ids and paths: monospace.
+pub fn link_mono<'a, M: Clone + 'a>(label: impl Into<String>, size: f32) -> Btn<'a, M> {
+    btn(t(label, size, theme::FG_DIM).font(theme::MONO), Kind::Link)
+}
+
 /// Кнопка с текстовой подписью нужного размера; size <= 12 is `.btn.sm` (height 24).
 pub fn btn_text<'a, M: Clone + 'a>(label: impl Into<String>, size: f32, kind: Kind) -> Btn<'a, M> {
     let color = match kind {
@@ -65,8 +70,7 @@ pub fn btn_text<'a, M: Clone + 'a>(label: impl Into<String>, size: f32, kind: Ki
     };
     let t = t(label, size, color);
     match kind {
-        // links show ids and paths
-        Kind::Link => btn(t.font(theme::MONO), kind),
+        Kind::Link => btn(t, kind),
         Kind::Normal | Kind::Primary | Kind::Ghost | Kind::Danger => {
             let b = btn(t.font(theme::SANS_MEDIUM), kind);
             if size <= 12.0 {

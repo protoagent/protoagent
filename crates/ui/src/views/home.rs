@@ -147,7 +147,7 @@ fn card<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         column![
             title,
             container(desc).height(32),
-            w::t(path, 10.5, theme::BLUE),
+            w::t(path, 10.5, theme::BLUE).font(theme::MONO),
             stats,
             w::btn_text("+ New terminal", 12.5, B::Primary).on_press(Msg::NewAdhoc {
                 path: c.path.clone(),

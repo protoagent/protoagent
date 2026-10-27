@@ -107,7 +107,7 @@ fn res_stat<'a>(glyph: &'a str, value: String, hint: &'a str) -> El<'a> {
     hinted(
         row![
             w::t(glyph, 12.0, theme::FG_FAINT),
-            w::t(value, 11.0, theme::FG_DIM)
+            w::t(value, 11.0, theme::FG_DIM).font(theme::MONO)
         ]
         .spacing(3)
         .align_y(Alignment::Center)
