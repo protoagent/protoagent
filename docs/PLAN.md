@@ -550,7 +550,6 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       cgroup — sid-sweep при stop, бюджеты в режиме `none` (деградация описана в 4.5).
 
 ### Backlog (после M5)
-- Статусы PR/issue в артефактах (GitHub GraphQL) — план в `components/github.md`.
 - Web-дашборд на том же протоколе (TCP + токен), мобильный просмотр.
 - Node↔node relay (агрегатор фолта за NAT), p2p (libp2p/tailnet-onion).
 - Уведомления (телефон/десктоп): задания завершились/упали/просят внимания.

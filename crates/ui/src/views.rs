@@ -1324,7 +1324,7 @@ fn inspector(app: &App) -> El<'_> {
     ];
 
     let pane: El = match app.inspector_tab {
-        InspectorTab::Artifacts => inspector_artifacts(&sel),
+        InspectorTab::Artifacts => inspector_artifacts(app, &sel),
         InspectorTab::Resources => inspector_resources(app, &sel),
         InspectorTab::Events => inspector_events(app, &sel),
     };
@@ -1367,7 +1367,7 @@ fn kv<'a>(k: &str, v: String, color: iced::Color) -> El<'a> {
     .into()
 }
 
-fn inspector_artifacts<'a>(sel: &Sel<'a>) -> El<'a> {
+fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
     let mut col = column![].spacing(8);
     let Some((p, a)) = sel else {
         return col
@@ -1387,9 +1387,48 @@ fn inspector_artifacts<'a>(sel: &Sel<'a>) -> El<'a> {
         let label = x.url.clone();
         let link =
             w::t(label, 12.0, theme::BLUE).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
-        col = col.push(w::btn(link, B::Link).on_press(Msg::OpenUrl(x.url.clone())));
+        let link = w::btn(link, B::Link).on_press(Msg::OpenUrl(x.url.clone()));
+        col = col.push(match app.gh.get(&x.url) {
+            Some((_, Some(st))) => row![gh_badge(st), link]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+            _ => El::from(link),
+        });
     }
     col.into()
+}
+
+/// PR/issue state pill plus CI dot (`●`) and review mark (`✓` / `✗`).
+fn gh_badge<'a>(st: &protoagent_core::github::Status) -> El<'a> {
+    use protoagent_core::github::{Checks, Review, State};
+    let (label, fg, edge) = match st.state {
+        State::Open => ("open", theme::GREEN, theme::EDGE_GREEN),
+        State::Draft => ("draft", theme::FG_DIM, theme::BORDER),
+        State::Merged => ("merged", theme::MAGENTA, theme::EDGE_MAGENTA),
+        State::Closed => ("closed", theme::RED, theme::EDGE_RED),
+    };
+    let mut r = row![w::t(label, 10.0, fg)].spacing(4);
+    if let Some(c) = st.checks {
+        let c = match c {
+            Checks::Pass => theme::GREEN,
+            Checks::Fail => theme::RED,
+            Checks::Pending => theme::YELLOW,
+        };
+        r = r.push(w::t("●", 10.0, c));
+    }
+    match st.review {
+        Some(Review::Approved) => r = r.push(w::t("✓", 10.0, theme::GREEN)),
+        Some(Review::ChangesRequested) => r = r.push(w::t("✗", 10.0, theme::RED)),
+        _ => {}
+    }
+    container(r)
+        .padding([1, 6])
+        .style(move |_| container::Style {
+            border: iced::border::rounded(999).color(edge).width(1),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn mb(kb: u64) -> String {

@@ -2,6 +2,7 @@ pub mod budgets;
 pub mod daemon;
 pub mod detect;
 pub mod extract;
+pub mod github;
 pub mod paths;
 pub mod profiles;
 pub mod stats;

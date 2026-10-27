@@ -1,7 +1,27 @@
 # План: интеграция с GitHub — расширенные артефакты PR/issue
 
-Версия: 1.0 (2026-10-25) · Статус: план, не начато
+Версия: 1.1 (2026-10-27) · Статус: v0 (gh CLI) сделан, остальное — план
 Основание: обсуждение 2026-10-25 (метаданные в рельсе, diff→PR), код артефактов `crates/core/src/extract.rs`.
+
+---
+
+## 0. v0 — implemented (gh CLI, no token chain)
+
+The smallest useful slice, shipped before phases 1–5:
+
+- `crates/core/src/github.rs`: `fetch(kind, url)` runs
+  `gh pr view <url> --json state,isDraft,statusCheckRollup,reviewDecision` /
+  `gh issue view <url> --json state`; `parse(json)` → `Status { state, checks, review }`.
+  Auth is whatever `gh` already has. Any failure (gh missing, not logged in, no access)
+  → no status; only the first failure is logged to stderr.
+- Caller: the UI (`App::gh_poll`, `crates/ui/src/main.rs`), off the UI thread via
+  `perform` (`spawn_blocking`). Only `pr`/`issue` artifacts of the session shown in the
+  inspector's Artifacts tab are fetched; in-memory cache `App.gh` by url, TTL 60 s
+  (also the retry interval after a failure). No disk cache, no batching.
+- Render: a pill before the link in the inspector — open green, draft dim, merged
+  magenta, closed red; CI dot (green/red/yellow); review `✓` approved / `✗` changes.
+- Phases below (GraphQL batching, token chain, disk cache, table chips, card) remain
+  the plan; v0's `Status` grows into `PrInfo`/`IssueInfo`.
 
 ---
 
