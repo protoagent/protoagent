@@ -445,6 +445,9 @@ pub struct UiState {
     /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
     #[serde(default = "default_ctrl_scroll")]
     pub ctrl_scroll: u32,
+    /// desktop notifications (settings)
+    #[serde(default = "yes")]
+    pub notify: bool,
 }
 
 pub fn default_ctrl_scroll() -> u32 {
@@ -524,6 +527,7 @@ impl Default for UiState {
             active_tab: 0,
             scale: default_scale(),
             ctrl_scroll: default_ctrl_scroll(),
+            notify: true,
         }
     }
 }
@@ -584,6 +588,6 @@ mod tests {
         assert_eq!(back, s);
         // старый/пустой файл → дефолты, а не ошибка
         let empty: UiState = serde_json::from_str("{}").unwrap();
-        assert!(empty.rail_open && empty.screen == SavedScreen::Home);
+        assert!(empty.rail_open && empty.notify && empty.screen == SavedScreen::Home);
     }
 }
