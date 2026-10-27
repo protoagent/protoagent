@@ -96,6 +96,7 @@ impl Manager {
             .spawn(move || {
                 for tick in 0u64..=u64::MAX {
                     let mut tmp_jobs = Vec::new();
+                    let mut sub_jobs = Vec::new();
                     {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
                         // обход всего /proc (~100 мс/с при сотнях процессов) — только для сессий без scope
@@ -144,6 +145,14 @@ impl Manager {
                                 );
                                 tmp_jobs.push((s.clone(), dir));
                             }
+                            // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
+                            if tick % 2 == 0 && !info.agent_session_id.is_empty() {
+                                let dir = protoagent_core::stats::claude_subagents_dir(
+                                    &info.workdir,
+                                    &info.agent_session_id,
+                                );
+                                sub_jobs.push((s.clone(), dir));
+                            }
                         }
                         let mut exits = reg.exits.lock().unwrap();
                         if exits.len() > 4096 {
@@ -157,6 +166,13 @@ impl Manager {
                             info.tmp_bytes = n;
                             info.tmp_dir = dir.display().to_string();
                         }
+                    }
+                    for (s, dir) in sub_jobs {
+                        let (total, active) =
+                            protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
+                        let mut info = s.info.lock().unwrap();
+                        info.subagents_total = total;
+                        info.subagents_active = active;
                     }
                     // fresh stats for watchers (they send only if the list actually changed)
                     reg.notify();

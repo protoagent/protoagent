@@ -140,6 +140,10 @@ impl Session {
         } else {
             0
         };
+        if !running {
+            // the watchdog stops counting once the session ends
+            info.subagents_active = 0;
+        }
         info.peak_kb = self.peak_mem_kb.load(Ordering::Relaxed);
         info.out_bytes = self.out_bytes.load(Ordering::Relaxed);
         info.cpu_ms = self.cpu_ms.load(Ordering::Relaxed);
