@@ -45,19 +45,14 @@ pub struct ProjectState {
     pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
     /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
     pub titles: HashMap<String, String>,
-    /// sessions producing output right now (the agent is working, not waiting)
-    pub working: std::collections::HashSet<String>,
 }
 
 impl ProjectState {
-    /// Status for the status dot: a running session that is producing output is "working".
-    pub fn dot_status(&self, a: &Assignment) -> String {
-        let s = a.effective_status(&self.daemon_status);
-        if s == "running" && self.working.contains(&a.id) {
-            "working".into()
-        } else {
-            s
-        }
+    /// One of the five session states for the status dot and the state word.
+    pub fn dot_status(&self, a: &Assignment) -> &'static str {
+        // shortcut: review is unreachable, PR status is only fetched for the inspected session;
+        // pass "has an open PR in review" here once PR data is wired for all sessions (phase C)
+        session_state(self.info_of(&a.id), false)
     }
     pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
         self.daemon_status.iter().find(|i| i.name == id)
@@ -70,6 +65,46 @@ impl ProjectState {
     }
 }
 
+/// Five session states: running / waiting / review / done / error. `info` is the daemon's view
+/// (None = not running); `in_review` = the session has an open PR waiting for review.
+pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> &'static str {
+    use protoagent_protocol::Status;
+    let Some(i) = info else {
+        return if in_review { "review" } else { "done" };
+    };
+    match i.status {
+        Status::Failed => "error",
+        Status::Running | Status::Restarting if i.waiting_since.is_empty() => "running",
+        // an agent that stopped work with a PR open waits for the review rather than for us
+        _ if in_review => "review",
+        Status::Running | Status::Restarting => "waiting",
+        Status::Stopped => "done",
+    }
+}
+
+/// The word next to the dot: "running", "waiting 4m", "review", "done", "exit 1".
+pub fn state_word(state: &str, info: Option<&SessionInfo>, now: i64) -> String {
+    match (state, info) {
+        ("waiting", Some(i)) => match parse_rfc3339(&i.waiting_since) {
+            Some(t) => format!("waiting {}", short_dur(now - t)),
+            None => "waiting".into(),
+        },
+        ("error", Some(i)) => format!("exit {}", i.exit_code),
+        _ => state.into(),
+    }
+}
+
+/// "42s" / "4m" / "3h" / "2d".
+fn short_dur(secs: i64) -> String {
+    let d = secs.max(0);
+    match d {
+        0..=59 => format!("{d}s"),
+        60..=3599 => format!("{}m", d / 60),
+        3600..=86_399 => format!("{}h", d / 3600),
+        _ => format!("{}d", d / 86_400),
+    }
+}
+
 /// Карточка проекта на Home / пункт рельса.
 #[derive(Debug, Clone, Default)]
 pub struct HomeCard {
@@ -79,6 +114,8 @@ pub struct HomeCard {
     pub general: bool,
     pub opened: String,
     pub running: usize,
+    /// running sessions that wait for the user (counted in `running` too)
+    pub waiting: usize,
     pub failed: usize,
     pub total: usize,
 }
@@ -93,6 +130,9 @@ pub struct HomeData {
 impl HomeData {
     pub fn running(&self) -> usize {
         self.cards.iter().map(|c| c.running).sum()
+    }
+    pub fn waiting(&self) -> usize {
+        self.cards.iter().map(|c| c.waiting).sum()
     }
     pub fn failed(&self) -> usize {
         self.cards.iter().map(|c| c.failed).sum()
@@ -176,6 +216,10 @@ fn card(
         general,
         opened: if general { "".into() } else { rel_time(opened) },
         running: statuses.iter().filter(|s| *s == "running").count(),
+        waiting: list
+            .iter()
+            .filter(|a| session_state(daemon.iter().find(|i| i.name == a.id), false) == "waiting")
+            .count(),
         failed: statuses
             .iter()
             .filter(|s| protoagent_ui_lib::theme::is_failed(s))
@@ -246,7 +290,6 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         profiles,
         history,
         titles,
-        working: Default::default(), // filled by `App::refresh_working`
     })
 }
 
@@ -612,24 +655,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dot_status_marks_working_sessions() {
+    fn session_state_table() {
+        use protoagent_protocol::Status;
+        let info = |status, exit_code, since: &str| SessionInfo {
+            name: "a1".into(),
+            status,
+            exit_code,
+            waiting_since: since.into(),
+            ..Default::default()
+        };
+        let w = "2026-10-27T10:00:00Z";
+        let cases = [
+            (Some(info(Status::Running, 0, "")), false, "running"),
+            (Some(info(Status::Restarting, 0, "")), false, "running"),
+            // waiting beats running
+            (Some(info(Status::Running, 0, w)), false, "waiting"),
+            (Some(info(Status::Running, 0, w)), true, "review"),
+            (Some(info(Status::Running, 0, "")), true, "running"),
+            (Some(info(Status::Stopped, 0, "")), false, "done"),
+            (Some(info(Status::Stopped, 0, "")), true, "review"),
+            // the daemon keeps a user stop (SIGTERM) Stopped: not an error
+            (Some(info(Status::Stopped, 143, "")), false, "done"),
+            (Some(info(Status::Failed, 1, "")), false, "error"),
+            (Some(info(Status::Failed, 1, w)), true, "error"),
+            (None, false, "done"),
+            (None, true, "review"),
+        ];
+        for (i, review, want) in cases {
+            assert_eq!(
+                session_state(i.as_ref(), review),
+                want,
+                "{i:?} review={review}"
+            );
+        }
+
         let a = Assignment {
             id: "a1".into(),
             ..Default::default()
         };
-        let mut p = ProjectState {
-            daemon_status: vec![SessionInfo {
-                name: "a1".into(),
-                status: protoagent_protocol::Status::Running,
-                ..Default::default()
-            }],
+        let p = ProjectState {
+            daemon_status: vec![info(Status::Running, 0, w)],
             ..Default::default()
         };
-        assert_eq!(p.dot_status(&a), "running");
-        p.working.insert("a1".into());
-        assert_eq!(p.dot_status(&a), "working");
-        p.daemon_status[0].status = protoagent_protocol::Status::Stopped;
-        assert_eq!(p.dot_status(&a), "stopped");
+        assert_eq!(p.dot_status(&a), "waiting");
+    }
+
+    #[test]
+    fn state_word_and_duration() {
+        let t0 = parse_rfc3339("2026-10-27T10:00:00Z").expect("valid date");
+        let waiting = SessionInfo {
+            waiting_since: "2026-10-27T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let word = |secs| state_word("waiting", Some(&waiting), t0 + secs);
+        assert_eq!(word(5), "waiting 5s");
+        assert_eq!(word(4 * 60 + 59), "waiting 4m");
+        assert_eq!(word(3 * 3600), "waiting 3h");
+        assert_eq!(word(2 * 86_400), "waiting 2d");
+        // clock skew never gives a negative duration
+        assert_eq!(word(-10), "waiting 0s");
+        let failed = SessionInfo {
+            status: protoagent_protocol::Status::Failed,
+            exit_code: 1,
+            ..Default::default()
+        };
+        assert_eq!(state_word("error", Some(&failed), t0), "exit 1");
+        for st in ["running", "review", "done"] {
+            assert_eq!(state_word(st, None, t0), st);
+        }
     }
 
     #[test]

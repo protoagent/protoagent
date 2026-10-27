@@ -235,15 +235,27 @@ pub fn h4<'a>(s: &str) -> Text<'a> {
     t(s.to_uppercase(), 10.0, theme::FG_FAINT)
 }
 
-/// Статусная точка 8×8 (прототип `.dot`).
+/// Статусная точка 8×8 (прототип `.dot`). A waiting dot gets a static amber halo; the halo is a
+/// shadow, so it takes no layout space.
+// shortcut: the mockup pulses the waiting ring, that needs an animation timer; add it with one
 pub fn dot<'a, M: 'a>(status: &str) -> Element<'a, M> {
     let c = theme::status_color(status);
+    let shadow = if status == "waiting" {
+        Shadow {
+            color: iced::Color { a: 0.55, ..c },
+            offset: iced::Vector::ZERO,
+            blur_radius: 6.0,
+        }
+    } else {
+        Shadow::default()
+    };
     container(text(""))
         .width(8)
         .height(8)
         .style(move |_| container::Style {
             background: Some(Background::Color(c)),
             border: border::rounded(4),
+            shadow,
             ..Default::default()
         })
         .into()

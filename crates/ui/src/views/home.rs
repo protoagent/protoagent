@@ -20,8 +20,12 @@ pub(super) fn home(app: &App) -> El<'_> {
     if !(only_general && h.total() == 0) {
         col = col.push(
             row![
-                w::sum_chip(dot_label("running", format!("{} running", h.running()))),
-                w::sum_chip(dot_label("failed", format!("{} failed", h.failed()))),
+                w::sum_chip(dot_label("waiting", format!("{} waiting", h.waiting()))),
+                w::sum_chip(dot_label(
+                    "running",
+                    format!("{} running", h.running() - h.waiting())
+                )),
+                w::sum_chip(dot_label("error", format!("{} failed", h.failed()))),
                 w::sum_chip(w::t(
                     format!("{} sessions · from project folders", h.total()),
                     12.0,
@@ -130,15 +134,20 @@ fn card<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     } else {
         tilde(&c.path)
     };
-    let mut stats = row![dot_small("running", format!("{} running", c.running))]
-        .spacing(10)
-        .align_y(Alignment::Center);
+    let mut stats = Row::new().spacing(10).align_y(Alignment::Center);
+    if c.waiting > 0 {
+        stats = stats.push(dot_small("waiting", format!("{} waiting", c.waiting)));
+    }
+    stats = stats.push(dot_small(
+        "running",
+        format!("{} running", c.running - c.waiting),
+    ));
     if c.failed > 0 {
-        stats = stats.push(dot_small("failed", format!("{} failed", c.failed)));
+        stats = stats.push(dot_small("error", format!("{} failed", c.failed)));
     }
     let stats = stats
         .push(dot_small(
-            "stopped",
+            "done",
             format!("{} stopped", c.total - c.running - c.failed),
         ))
         .wrap();

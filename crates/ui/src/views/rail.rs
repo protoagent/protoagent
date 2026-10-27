@@ -11,7 +11,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         .push(section("Nodes"))
         .push(
             container(
-                row![w::dot("running"), w::t("local", 12.5, theme::FG_FAINT)]
+                row![w::dot("ok"), w::t("local", 12.5, theme::FG_FAINT)]
                     .spacing(8)
                     .align_y(Alignment::Center),
             )
@@ -24,6 +24,8 @@ pub(super) fn rail(app: &App) -> El<'_> {
     for c in &app.home.cards {
         let st = if c.failed > 0 {
             "failed"
+        } else if c.waiting > 0 {
+            "waiting"
         } else if c.running > 0 {
             "running"
         } else {
@@ -86,7 +88,13 @@ pub(super) fn rail(app: &App) -> El<'_> {
                 // без on_press у кнопки: нажатие/отпускание ловит mouse_area — клик или перенос
                 let item = w::accent_left(
                     w::btn(
-                        row![w::dot(&status), name]
+                        row![w::dot(status), name]
+                            // the rail signals only what needs the user: "waiting 4m", "exit 1"
+                            .push(matches!(status, "waiting" | "error").then(|| {
+                                let word =
+                                    data::state_word(status, p.info_of(&a.id), data::now_secs());
+                                w::t(word, 10.5, theme::status_color(status))
+                            }))
                             // Ctrl зажат — номер для Ctrl+1…0
                             .push(
                                 (app.ctrl_held && i < 10)

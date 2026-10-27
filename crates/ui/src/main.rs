@@ -298,8 +298,6 @@ pub struct App {
     pub sess_hover: Option<String>,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
-    /// скорость вывода: id → (байт на прошлом опросе, когда, байт/с)
-    pub rates: HashMap<String, (u64, std::time::Instant, f64)>,
     pub window_w: f32,
     /// масштаб интерфейса (настройки)
     pub scale: f64,
@@ -349,7 +347,6 @@ impl Default for App {
             sess_moved: false,
             sess_hover: None,
             selected: None,
-            rates: HashMap::new(),
             window_w: 1440.0,
             scale: data::default_scale(),
             ctrl_scroll: data::default_ctrl_scroll(),
@@ -745,37 +742,6 @@ impl App {
             _ => {}
         }
         tasks
-    }
-
-    /// Скорость вывода по разнице out_bytes между опросами.
-    fn track_rates(&mut self) {
-        let now = std::time::Instant::now();
-        for i in &self.sessions {
-            let e = self
-                .rates
-                .entry(i.name.clone())
-                .or_insert((i.out_bytes, now, 0.0));
-            let dt = now.duration_since(e.1).as_secs_f64();
-            if dt >= 0.5 {
-                let rate = i.out_bytes.saturating_sub(e.0) as f64 / dt;
-                *e = (i.out_bytes, now, rate);
-            }
-        }
-    }
-
-    /// Sessions with output in the last few seconds → `ProjectState::working`. Runs on every
-    /// watch frame and on the tick: frames stop when a session goes quiet, the tick expires it.
-    pub fn refresh_working(&mut self) {
-        const RECENT: std::time::Duration = std::time::Duration::from_secs(3);
-        let working: std::collections::HashSet<String> = self
-            .rates
-            .iter()
-            .filter(|(_, (_, at, rate))| *rate > 0.0 && at.elapsed() < RECENT)
-            .map(|(name, _)| name.clone())
-            .collect();
-        for st in self.states.values_mut() {
-            st.working.clone_from(&working);
-        }
     }
 
     /// Session transitions → desktop notifications. The baseline is tracked even when they are
