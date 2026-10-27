@@ -4,7 +4,7 @@
 use protoagent_core::store::{project_exists, Assignment, ProjectInfo, Store};
 use protoagent_protocol::SessionInfo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone)]
 pub struct UiArtifact {
@@ -118,6 +118,8 @@ pub struct HomeCard {
     pub waiting: usize,
     pub failed: usize,
     pub total: usize,
+    /// the project's sessions in store order (live status comes from the daemon watch)
+    pub assignments: Vec<Assignment>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -225,6 +227,7 @@ fn card(
             .filter(|s| protoagent_ui_lib::theme::is_failed(s))
             .count(),
         total: list.len(),
+        assignments: list,
     }
 }
 
@@ -541,6 +544,61 @@ pub struct UiState {
     /// New key so an old saved `notify: true` doesn't turn them back on.
     #[serde(default, rename = "desktop_notify")]
     pub notify: bool,
+    /// manual project order in the rail and on Home (paths)
+    #[serde(default)]
+    pub project_order: Vec<String>,
+    /// projects pinned to the top (★)
+    #[serde(default)]
+    pub pinned: BTreeSet<String>,
+    /// projects collapsed in the rail
+    #[serde(default)]
+    pub collapsed: BTreeSet<String>,
+}
+
+/// Rail/Home project order: pinned first, then the manual order, then projects not in it
+/// (in load order). Paths in `order` that no longer exist are skipped.
+pub fn rail_order<'a>(
+    cards: &'a [HomeCard],
+    order: &[String],
+    pinned: &BTreeSet<String>,
+) -> Vec<&'a HomeCard> {
+    let mut out: Vec<&HomeCard> = cards.iter().collect();
+    // stable: equal keys keep load order
+    out.sort_by_key(|c| {
+        (
+            !pinned.contains(&c.path),
+            order
+                .iter()
+                .position(|p| *p == c.path)
+                .unwrap_or(usize::MAX),
+        )
+    });
+    out
+}
+
+/// Sessions of a project in the manual order: ids not in `order` (new ones) go first.
+pub fn ordered<'a>(list: &'a [Assignment], order: Option<&Vec<String>>) -> Vec<&'a Assignment> {
+    let mut v: Vec<&Assignment> = list.iter().collect();
+    if let Some(ord) = order {
+        v.sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
+    }
+    v
+}
+
+/// Every session in rail tree order, collapsed projects included, so Ctrl+N numbers stay
+/// stable when a project is folded. Used by Ctrl 1–9, Alt ↑↓ and the rail numbers.
+pub fn flat_sessions<'a>(
+    cards: &[&'a HomeCard],
+    order: &HashMap<String, Vec<String>>,
+) -> Vec<(&'a HomeCard, &'a Assignment)> {
+    cards
+        .iter()
+        .flat_map(|c| {
+            ordered(&c.assignments, order.get(&c.path))
+                .into_iter()
+                .map(move |a| (*c, a))
+        })
+        .collect()
 }
 
 pub fn default_ctrl_scroll() -> u32 {
@@ -552,7 +610,7 @@ fn default_insp_w() -> f32 {
 }
 
 fn default_rail_w() -> f32 {
-    224.0
+    272.0
 }
 
 /// Настройки запуска claude (кнопка ⚙ у «New session»).
@@ -622,6 +680,9 @@ impl Default for UiState {
             scale: default_scale(),
             ctrl_scroll: default_ctrl_scroll(),
             notify: false,
+            project_order: Vec::new(),
+            pinned: BTreeSet::new(),
+            collapsed: BTreeSet::new(),
         }
     }
 }
@@ -723,6 +784,55 @@ mod tests {
         for st in ["running", "review", "done"] {
             assert_eq!(state_word(st, None, t0), st);
         }
+    }
+
+    fn card(path: &str, ids: &[&str]) -> HomeCard {
+        HomeCard {
+            path: path.into(),
+            assignments: ids
+                .iter()
+                .map(|id| Assignment {
+                    id: (*id).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rail_order_pins_then_manual_then_new() {
+        let cards = [
+            card("/a", &[]),
+            card("/b", &[]),
+            card("/c", &[]),
+            card("/d", &[]),
+        ];
+        // "/gone" was deleted: ignored; "/d" is unknown: last, after the manual order
+        let order = ["/c".to_string(), "/gone".into(), "/b".into(), "/a".into()];
+        let pinned = BTreeSet::from(["/a".to_string()]);
+        let got: Vec<&str> = rail_order(&cards, &order, &pinned)
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(got, ["/a", "/c", "/b", "/d"]);
+    }
+
+    #[test]
+    fn flat_sessions_numbers_include_collapsed_projects() {
+        let cards = [card("/a", &["a1", "a2"]), card("/b", &["b1", "b2", "b3"])];
+        let refs: Vec<&HomeCard> = cards.iter().collect();
+        // /a is collapsed in the rail, yet its sessions keep numbers 1–2 so /b stays at 3–5;
+        // b3 was dragged to the top of /b
+        let order = HashMap::from([(
+            "/b".to_string(),
+            vec!["b3".into(), "b1".into(), "b2".into()],
+        )]);
+        let got: Vec<&str> = flat_sessions(&refs, &order)
+            .iter()
+            .map(|(_, a)| a.id.as_str())
+            .collect();
+        assert_eq!(got, ["a1", "a2", "b3", "b1", "b2"]);
     }
 
     #[test]

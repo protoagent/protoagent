@@ -172,6 +172,17 @@ pub enum Msg {
         id: String,
     },
     SessExit(String),
+    /// rail project header: fold / unfold its sessions
+    ToggleProject(String),
+    /// ★: pin a project to the top of the rail and Home (or unpin)
+    PinProject(String),
+    /// project drag in the rail, like `Sess*`: press on a header, enter another, release
+    ProjPress(String),
+    ProjEnter(String),
+    ProjExit(String),
+    ProjRelease(String),
+    /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
+    StepSession(i32),
     RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
     Sync,
@@ -296,6 +307,16 @@ pub struct App {
     /// за этот перенос порядок уже менялся (тогда отпускание — не клик)
     pub sess_moved: bool,
     pub sess_hover: Option<String>,
+    /// rail tree: manual project order, pinned and collapsed projects (paths)
+    pub project_order: Vec<String>,
+    pub pinned: std::collections::BTreeSet<String>,
+    pub collapsed: std::collections::BTreeSet<String>,
+    /// project header being dragged, the header under the cursor (drop goes before it)
+    pub proj_drag: Option<String>,
+    pub proj_drop: Option<String>,
+    pub proj_hover: Option<String>,
+    /// daemon sessions for `dot_status` of any project's session (the rail shows them all)
+    pub live: ProjectState,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     pub window_w: f32,
@@ -346,6 +367,13 @@ impl Default for App {
             sess_drag: None,
             sess_moved: false,
             sess_hover: None,
+            project_order: Vec::new(),
+            pinned: Default::default(),
+            collapsed: Default::default(),
+            proj_drag: None,
+            proj_drop: None,
+            proj_hover: None,
+            live: ProjectState::default(),
             selected: None,
             window_w: 1440.0,
             scale: data::default_scale(),
@@ -396,6 +424,9 @@ impl App {
             rail_w: ui.rail_w.clamp(160.0, 520.0),
             insp_w: ui.insp_w.clamp(220.0, 640.0),
             order: ui.order.clone(),
+            project_order: ui.project_order.clone(),
+            pinned: ui.pinned.clone(),
+            collapsed: ui.collapsed.clone(),
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             notify: ui.notify,
@@ -503,6 +534,9 @@ impl App {
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
                 order: self.order.clone(),
+                project_order: self.project_order.clone(),
+                pinned: self.pinned.clone(),
+                collapsed: self.collapsed.clone(),
                 ..self.saved.clone()
             };
         }
@@ -521,7 +555,23 @@ impl App {
             rail_w: self.rail_w,
             insp_w: self.insp_w,
             order: self.order.clone(),
+            project_order: self.project_order.clone(),
+            pinned: self.pinned.clone(),
+            collapsed: self.collapsed.clone(),
         }
+    }
+
+    /// Projects in rail order (pinned, manual, new).
+    pub fn rail_cards(&self) -> Vec<&data::HomeCard> {
+        data::rail_order(&self.home.cards, &self.project_order, &self.pinned)
+    }
+
+    /// Every session in rail tree order: (project path, session id).
+    pub fn flat_sessions(&self) -> Vec<(String, String)> {
+        data::flat_sessions(&self.rail_cards(), &self.order)
+            .into_iter()
+            .map(|(c, a)| (c.path.clone(), a.id.clone()))
+            .collect()
     }
 
     fn refresh(&self, path: String) -> Task<Msg> {
@@ -646,7 +696,14 @@ impl App {
             | Msg::SessPress(..)
             | Msg::SessRelease { .. }
             | Msg::SessEnter { .. }
-            | Msg::SessExit(..)) => self.handle_sessions(msg),
+            | Msg::SessExit(..)
+            | Msg::ToggleProject(..)
+            | Msg::PinProject(..)
+            | Msg::ProjPress(..)
+            | Msg::ProjEnter(..)
+            | Msg::ProjExit(..)
+            | Msg::ProjRelease(..)
+            | Msg::StepSession(..)) => self.handle_sessions(msg),
             Msg::Done(r, id) => {
                 match r {
                     Ok(m) if m.is_empty() => {}

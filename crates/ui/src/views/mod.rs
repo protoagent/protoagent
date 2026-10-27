@@ -31,7 +31,7 @@ use project::{project, session_label};
 use rail::rail;
 use terminal::terminals;
 
-pub const RAIL_W: f32 = 224.0;
+pub const RAIL_W: f32 = 272.0;
 pub const INSPECTOR_W: f32 = 280.0;
 const CARD_MIN_W: f32 = 260.0;
 /// колонка действий: Terminal Restart (resume) Pin ✕ — самый длинный набор
