@@ -45,9 +45,13 @@ pub fn ensure_home() -> Result<()> {
         .with_context(|| format!("chmod {}", home().display()))
 }
 
-/// Замена `/` на `-` — кодирование пути проекта в хранилище claude.
+/// Path of a project in Claude Code's store: every non-alphanumeric char → `-`
+/// (`/a/b.c_d` → `-a-b-c-d`, checked against Claude Code 2.1).
 pub fn claude_encode_path(workdir: &str) -> String {
-    workdir.replace('/', "-")
+    workdir
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 pub fn claude_projects_dir() -> PathBuf {
@@ -111,5 +115,16 @@ pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Op
             let _ = std::fs::rename(path, &bad);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn claude_encode_path_replaces_every_non_alphanumeric() {
+        assert_eq!(
+            super::claude_encode_path("/home/me/.claude/my_proj"),
+            "-home-me--claude-my-proj"
+        );
     }
 }
