@@ -519,3 +519,32 @@ fn old_assignment_files_still_read() {
         .unwrap()
         .contains(r#""status":"running""#));
 }
+
+#[test]
+fn transcript_artifacts_take_text_links_files_and_gh_output() {
+    let p = temp_home("transcript").join("s.jsonl");
+    let lines = [
+        r#"{"type":"user","timestamp":"t1","message":{"content":"see https://docs.rs/x."}}"#,
+        r#"{"type":"assistant","timestamp":"t2","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/a.rs","new_string":"\"https://example.com/in-code\""}}]}}"#,
+        r#"{"type":"user","timestamp":"t3","message":{"content":[{"type":"tool_result","content":"https://github.com/o/r/pull/7\nhttps://noise.example/x"}]}}"#,
+        r#"{"type":"assistant","timestamp":"t4","message":{"content":[{"type":"text","text":"PR: https://github.com/o/r/pull/7"}]}}"#,
+        r#"{"type":"system","timestamp":"t5","content":"https://ignored.example"}"#,
+        "not json",
+    ];
+    std::fs::write(&p, lines.join("\n")).unwrap();
+    let got: Vec<_> = protoagent_core::extract::transcript_artifacts(&p)
+        .into_iter()
+        .map(|a| (a.kind, a.url, a.count, a.last_seen))
+        .collect();
+    let want: Vec<(String, String, u32, String)> = vec![
+        ("link".into(), "https://docs.rs/x".into(), 1, "t1".into()),
+        ("file".into(), "file:///w/a.rs".into(), 1, "t2".into()),
+        (
+            "pr".into(),
+            "https://github.com/o/r/pull/7".into(),
+            2,
+            "t4".into(),
+        ),
+    ];
+    assert_eq!(got, want);
+}

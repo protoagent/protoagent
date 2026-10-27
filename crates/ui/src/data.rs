@@ -276,6 +276,32 @@ fn agent_history(
     (out, titles)
 }
 
+/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes.
+fn transcript_artifacts(a: &Assignment) -> Vec<protoagent_core::extract::Artifact> {
+    use protoagent_core::{extract::Artifact, paths};
+    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    if a.agent_session_id.is_empty() {
+        return Vec::new();
+    }
+    let path = paths::claude_projects_dir()
+        .join(paths::claude_encode_path(&a.workdir))
+        .join(format!("{}.jsonl", a.agent_session_id));
+    let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+        return Vec::new();
+    };
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((t, arts)) = cache.get(&path) {
+        if *t == mtime {
+            return arts.clone();
+        }
+    }
+    let arts = protoagent_core::extract::transcript_artifacts(&path);
+    cache.insert(path, (mtime, arts.clone()));
+    arts
+}
+
 fn collect_extras(
     store: &Store,
     assignments: &[Assignment],
@@ -288,13 +314,24 @@ fn collect_extras(
         let mut arts = protoagent_core::extract::Extractor::load_artifacts(
             base.join(format!("{}.extracted.json", a.id)),
         );
-        // свежие первыми; на задание — не больше 30
+        // the whole conversation from the agent's transcript, live or not
+        for t in transcript_artifacts(a) {
+            if !arts.iter().any(|x| x.url == t.url) {
+                arts.push(t);
+            }
+        }
+        // newest first
         arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
-        for art in arts.into_iter().take(30) {
+        for art in arts {
+            // files: the path inside the project
+            let text = match art.text.strip_prefix(&a.workdir) {
+                Some(rel) if art.kind == "file" => rel.trim_start_matches('/').to_string(),
+                _ => art.text,
+            };
             artifacts.push(UiArtifact {
                 assign: a.id.clone(),
                 kind: art.kind,
-                text: art.text,
+                text,
                 url: art.url,
                 count: art.count,
             });

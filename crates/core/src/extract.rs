@@ -352,3 +352,90 @@ pub fn strip_ansi(data: &[u8]) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+/// Links, PRs and edited files from a Claude Code transcript (`<session>.jsonl`), for the
+/// whole conversation — no live session needed. URLs come only from the text people and the
+/// agent wrote (plus WebFetch targets); code in edits and tool output is too noisy, except
+/// for GitHub PR/issue URLs, which mostly show up in `gh` output.
+pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
+    static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static GH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let url = URL.get_or_init(|| {
+        regex::Regex::new(r#"https?://[^\s"'<>()\[\]{}`|\\]+"#).expect("static regex")
+    });
+    let gh =
+        GH.get_or_init(|| regex::Regex::new(&format!("{PR_RE}|{ISSUE_RE}")).expect("static regex"));
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Artifact> = Vec::new();
+    let mut add = |kind: &str, text: &str, url: String, ts: &str| {
+        if let Some(a) = out.iter_mut().find(|a| a.url == url) {
+            a.count += 1;
+            a.last_seen = ts.into();
+        } else {
+            out.push(Artifact {
+                kind: kind.into(),
+                text: text.into(),
+                url,
+                first_seen: ts.into(),
+                last_seen: ts.into(),
+                count: 1,
+                hyper: true,
+            });
+        }
+    };
+    let link = |u: &str, ts: &str, add: &mut dyn FnMut(&str, &str, String, &str)| {
+        let u = u.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
+        add(link_kind(u), u, u.into(), ts);
+    };
+    for line in data.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if !matches!(v["type"].as_str(), Some("user" | "assistant")) {
+            continue;
+        }
+        let ts = v["timestamp"].as_str().unwrap_or_default();
+        let blocks = match &v["message"]["content"] {
+            serde_json::Value::String(s) => vec![serde_json::json!({"type": "text", "text": s})],
+            serde_json::Value::Array(a) => a.clone(),
+            _ => continue,
+        };
+        for b in &blocks {
+            match b["type"].as_str() {
+                Some("text") => {
+                    for m in url.find_iter(b["text"].as_str().unwrap_or_default()) {
+                        link(m.as_str(), ts, &mut add);
+                    }
+                }
+                Some("tool_use") => {
+                    let input = &b["input"];
+                    match b["name"].as_str() {
+                        Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit") => {
+                            if let Some(f) = input["file_path"]
+                                .as_str()
+                                .or(input["notebook_path"].as_str())
+                            {
+                                add("file", f, format!("file://{f}"), ts);
+                            }
+                        }
+                        Some("WebFetch") => {
+                            if let Some(u) = input["url"].as_str() {
+                                link(u, ts, &mut add);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some("tool_result") => {
+                    for m in gh.find_iter(&b["content"].to_string()) {
+                        link(m.as_str(), ts, &mut add);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
