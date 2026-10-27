@@ -25,8 +25,6 @@ use history::history;
 use home::home;
 use inspector::inspector;
 use inspector::{bytes, mb};
-#[cfg(test)] // only main.rs tests reach it from outside
-pub use project::chip_label;
 use project::{project, session_label};
 use rail::rail;
 use terminal::terminals;
@@ -34,8 +32,6 @@ use terminal::terminals;
 pub const RAIL_W: f32 = 272.0;
 pub const INSPECTOR_W: f32 = 280.0;
 const CARD_MIN_W: f32 = 260.0;
-/// колонка действий: Terminal Restart (resume) Pin ✕ — самый длинный набор
-const ACTIONS_W: f32 = 260.0;
 
 type El<'a> = Element<'a, Msg>;
 
@@ -162,23 +158,87 @@ fn loading<'a>() -> El<'a> {
 fn agent_glyph(agent: &str) -> String {
     if agent.starts_with("claude") {
         "✻".into()
+    } else if agent.starts_with("opencode") {
+        "oc".into()
     } else {
         agent.chars().next().unwrap_or('?').to_uppercase().collect()
     }
 }
 
-/// Строка во всю доступную ширину: многоточие по реальной ширине (моноширинный
-/// шрифт — 0.6 em на символ), а не по оценке отступов.
+/// Agent icon: a small rounded square with `agent_glyph` (mockup `.ag.sm`);
+/// claude terracotta, opencode light, others grey. Name in the tooltip.
+fn agent_badge<'a>(agent: &str) -> El<'a> {
+    let (bg, fg) = if agent.starts_with("claude") {
+        (iced::Color::from_rgb8(0xd9, 0x77, 0x57), iced::Color::WHITE)
+    } else if agent.starts_with("opencode") {
+        (theme::S12, theme::S1)
+    } else {
+        (theme::S5, theme::S12)
+    };
+    let g = agent_glyph(agent);
+    let size = if g.chars().count() > 1 { 7.5 } else { 10.0 };
+    hinted(
+        container(w::bold(g, size, fg))
+            .center(15)
+            .style(move |_| container::Style {
+                background: Some(bg.into()),
+                border: iced::border::rounded(4),
+                ..Default::default()
+            })
+            .into(),
+        agent.to_string(),
+    )
+}
+
+/// Строка во всю доступную ширину, обрезанная с «…» по реальной ширине текста.
 fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
+    fit_text_font(s, size, color, theme::SANS)
+}
+
+/// `fit_text` in the given font (the cut is measured with that font).
+fn fit_text_font<'a>(s: String, size: f32, color: iced::Color, font: iced::Font) -> El<'a> {
     container(responsive(move |sz| {
-        // shortcut: ~0.55 em per Geist char, wide caps may clip; measure via cosmic-text if it shows
-        w::t(short(&s, (sz.width / (0.55 * size)) as usize), size, color)
+        w::t(fit(&s, sz.width, size, font), size, color)
+            .font(font)
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     }))
     .width(Length::Fill)
     .height((size * 1.3).ceil())
     .into()
+}
+
+/// `s` as is when it fits `max` px, else its longest prefix + "…" that does.
+fn fit(s: &str, max: f32, size: f32, font: iced::Font) -> String {
+    use iced::advanced::text::{self, Paragraph as _};
+    let width = |t: &str| {
+        <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+            content: t,
+            bounds: iced::Size::INFINITE,
+            size: size.into(),
+            line_height: Default::default(),
+            font,
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+        })
+        .min_width()
+    };
+    if width(s) <= max {
+        return s.to_string();
+    }
+    // binary search over the char count: widths grow with the prefix
+    let (mut lo, mut hi) = (0, s.chars().count());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&short(s, mid)) <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    short(s, lo.max(1))
 }
 
 pub fn short(s: &str, n: usize) -> String {

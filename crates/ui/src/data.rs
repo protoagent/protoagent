@@ -156,6 +156,12 @@ pub fn general_path() -> String {
 /// General + недавние проекты со счётчиками статусов (папки — источник правды).
 /// `daemon` — the last session list pushed by the daemon watch.
 pub fn load_home(daemon: Vec<SessionInfo>) -> HomeData {
+    // once per UI run: load_home runs every Tick and reconcile rewrites index.json;
+    // best effort, a stale index only shows a stale list
+    static RECONCILE: std::sync::Once = std::sync::Once::new();
+    RECONCILE.call_once(|| {
+        let _ = protoagent_core::store::index_reconcile();
+    });
     let health = protoagent_protocol::client::Connection::connect()
         .and_then(|mut c| c.call(&protoagent_protocol::Request::Health));
     let daemon_ok = health.is_ok();
