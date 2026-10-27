@@ -169,10 +169,11 @@ fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
         .into_iter()
         .filter(|x| filter.is_none_or(|f| x.kind == f))
     {
-        let st = match app.gh.get(&x.url) {
-            Some((_, Some(st))) => Some(st),
-            _ => None,
-        };
+        let st = app
+            .gh
+            .get(&x.url)
+            .and_then(|(_, s)| s.as_ref())
+            .map(Option::as_ref);
         col = col.push(art_card(x, st));
     }
     col.into()
@@ -181,20 +182,22 @@ fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
 /// One artifact as a clickable card: icon, short title, details underneath.
 fn art_card<'a>(
     x: &'a crate::data::UiArtifact,
-    st: Option<&'a protoagent_core::github::Status>,
+    st: Option<Option<&'a protoagent_core::github::Status>>,
 ) -> El<'a> {
     use iced::widget::text::Wrapping;
     let (head, sub): (El<'a>, Option<El<'a>>) = match protoagent_core::github::short_ref(&x.url) {
         Some(r) if x.kind == "pr" || x.kind == "issue" => {
             let mut c = column![w::t(
-                st.map_or(String::new(), |s| s.title.clone()),
+                st.flatten().map_or(String::new(), |s| s.title.clone()),
                 11.5,
                 theme::FG_DIM
             )
             .wrapping(Wrapping::WordOrGlyph)]
             .spacing(4);
             c = c.push(match st {
-                Some(st) => gh_status_row(st),
+                Some(Some(st)) => gh_status_row(st),
+                // gh failed: an example link from the transcript, a deleted repo or no network
+                Some(None) => w::t("status unavailable", 10.5, theme::FG_FAINT).into(),
                 None => w::t("loading…", 10.5, theme::FG_FAINT).into(),
             });
             (w::bold(r, 12.5, theme::FG).into(), Some(c.into()))
@@ -216,7 +219,7 @@ fn art_card<'a>(
             None,
         ),
     };
-    let icon_color = match st.map(|s| s.state) {
+    let icon_color = match st.flatten().map(|s| s.state) {
         Some(protoagent_core::github::State::Open) => theme::GREEN,
         Some(protoagent_core::github::State::Merged) => theme::MAGENTA,
         Some(protoagent_core::github::State::Closed) => theme::RED,

@@ -232,7 +232,8 @@ pub fn bold<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> Text<'a>
 
 /// Заголовок секции рельса/инспектора: «NODES», «PROJECTS»…
 pub fn h4<'a>(s: &str) -> Text<'a> {
-    t(s.to_uppercase(), 10.0, theme::FG_FAINT)
+    // mockup `.lbl`: mono caps
+    t(s.to_uppercase(), 10.5, theme::FG_FAINT).font(theme::MONO)
 }
 
 /// Статусная точка 8×8 (прототип `.dot`). A waiting dot gets a static amber halo; the halo is a

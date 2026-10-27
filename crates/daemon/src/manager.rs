@@ -678,9 +678,9 @@ impl Manager {
     pub fn notify(&self, name: &str, kind: NotifyKind, message: &str) -> anyhow::Result<()> {
         let s = self.reg.get(name)?;
         let changed = match kind {
-            // shortcut: Stop shows as waiting; review needs the PR state, a later item
-            NotifyKind::Wait | NotifyKind::Stop => s.set_waiting(Some(message)),
-            NotifyKind::Clear => s.set_waiting(None),
+            NotifyKind::Wait => s.set_waiting(Some(message)),
+            NotifyKind::Stop => s.set_idle(true) | s.set_waiting(Some(message)),
+            NotifyKind::Clear => s.set_idle(false) | s.set_waiting(None),
         };
         if changed {
             self.reg.notify();

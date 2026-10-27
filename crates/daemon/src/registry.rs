@@ -136,6 +136,14 @@ impl Session {
         changed
     }
 
+    /// The agent finished its turn (`true`) or got a prompt (`false`). True if that changed.
+    pub fn set_idle(&self, idle: bool) -> bool {
+        let mut info = self.info.lock().unwrap();
+        let changed = info.idle != idle;
+        info.idle = idle;
+        changed
+    }
+
     /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`)
     /// and SGR mouse wheel/motion reports: the terminal sends those when its pane gains focus
     /// or the pointer scrolls over it, nobody answered anything. Clicks still count.
@@ -160,6 +168,8 @@ impl Session {
             info.waiting_since.clear();
             info.waiting_msg.clear();
             if s == Status::Running {
+                // with Claude hooks the agent reports its turns: idle until the first prompt
+                info.idle = self.cmd.contains(" notify --kind stop");
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
                 info.pid = self

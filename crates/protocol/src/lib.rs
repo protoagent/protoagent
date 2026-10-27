@@ -139,6 +139,9 @@ pub struct SessionInfo {
     /// What the agent said when it started waiting (hook message, OSC notification).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waiting_msg: String,
+    /// The agent reports its turns (Claude hooks) and sits between them: alive, not working.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
     /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_total: u64,
@@ -272,7 +275,7 @@ pub enum Request {
 pub enum NotifyKind {
     /// the agent asks for something (Claude `Notification` hook)
     Wait,
-    /// the agent finished its turn (Claude `Stop` hook); shown as waiting for now
+    /// the agent finished its turn (Claude `Stop` hook): waiting, then idle once answered
     Stop,
     /// the user answered (Claude `UserPromptSubmit` hook)
     Clear,

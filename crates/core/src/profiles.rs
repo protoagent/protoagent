@@ -204,14 +204,15 @@ pub fn claude_hooks() -> String {
         .map_or("protoagent".into(), |p| {
             crate::budgets::shell_quote(&p.to_string_lossy())
         });
-    let hook = |kind: &str| {
+    let hook = |kind: &str, matcher: &str| {
         let command = format!("{bin} notify --kind {kind}");
-        serde_json::json!([{"hooks": [{"type": "command", "command": command}]}])
+        serde_json::json!([{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}])
     };
     let settings = serde_json::json!({"hooks": {
-        "Notification": hook("wait"),
-        "Stop": hook("stop"),
-        "UserPromptSubmit": hook("clear"),
+        // not idle_prompt: Claude sends it after 60 s at the prompt, a fresh resume included
+        "Notification": hook("wait", "permission_prompt|elicitation_dialog"),
+        "Stop": hook("stop", ""),
+        "UserPromptSubmit": hook("clear", ""),
     }});
     format!(
         "--settings {}",

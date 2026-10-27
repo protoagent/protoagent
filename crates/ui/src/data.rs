@@ -65,7 +65,7 @@ impl ProjectState {
     }
 }
 
-/// Five session states: running / waiting / review / done / error. `info` is the daemon's view
+/// Session states: running / waiting / idle / review / done / error. `info` is the daemon's view
 /// (None = not running); `in_review` = the session has an open PR waiting for review.
 pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> &'static str {
     use protoagent_protocol::Status;
@@ -74,15 +74,16 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> &'static st
     };
     match i.status {
         Status::Failed => "error",
-        Status::Running | Status::Restarting if i.waiting_since.is_empty() => "running",
+        Status::Running | Status::Restarting if i.waiting_since.is_empty() && !i.idle => "running",
         // an agent that stopped work with a PR open waits for the review rather than for us
         _ if in_review => "review",
+        Status::Running | Status::Restarting if i.waiting_since.is_empty() => "idle",
         Status::Running | Status::Restarting => "waiting",
         Status::Stopped => "done",
     }
 }
 
-/// The word next to the dot: "running", "waiting 4m", "review", "done", "exit 1".
+/// The word next to the dot: "running", "waiting 4m", "idle", "review", "done", "exit 1".
 pub fn state_word(state: &str, info: Option<&SessionInfo>, now: i64) -> String {
     match (state, info) {
         ("waiting", Some(i)) => match parse_rfc3339(&i.waiting_since) {
@@ -732,6 +733,11 @@ mod tests {
             ..Default::default()
         };
         let w = "2026-10-27T10:00:00Z";
+        // between turns of a hooked agent
+        let idle = SessionInfo {
+            idle: true,
+            ..info(Status::Running, 0, "")
+        };
         let cases = [
             (Some(info(Status::Running, 0, "")), false, "running"),
             (Some(info(Status::Restarting, 0, "")), false, "running"),
@@ -747,6 +753,16 @@ mod tests {
             (Some(info(Status::Failed, 1, w)), true, "error"),
             (None, false, "done"),
             (None, true, "review"),
+            (Some(idle.clone()), false, "idle"),
+            (Some(idle.clone()), true, "review"),
+            (
+                Some(SessionInfo {
+                    waiting_since: w.into(),
+                    ..idle.clone()
+                }),
+                false,
+                "waiting",
+            ),
         ];
         for (i, review, want) in cases {
             assert_eq!(
