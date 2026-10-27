@@ -3,7 +3,7 @@ use crate::pty::PtyChild;
 use crate::registry::{Registry, Session, Status};
 use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
-use protoagent_protocol::SessionInfo;
+use protoagent_protocol::{NotifyKind, SessionInfo};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -382,6 +382,8 @@ impl Manager {
         for (k, v) in env {
             merged_env.insert(k, v);
         }
+        // agent hooks (`protoagent notify`) report for this session
+        merged_env.insert("PROTOAGENT_SESSION".into(), name.to_string());
 
         // id неизвестен и профиль его не назначает (opencode) — снимок до запуска
         let discover_from = session_id
@@ -470,18 +472,27 @@ impl Manager {
                 }
                 let mut buf = [0u8; 8192];
                 let mut since_flush = std::time::Instant::now();
+                let mut osc = protoagent_core::extract::OscNotify::default();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            {
+                            let bell = {
                                 // лог и broadcast под одним локом: attach читает
                                 // хвост и подписывается атомарно — без дыр и дублей
                                 let mut log = session.log.lock().unwrap();
                                 log.append(&buf[..n]);
-                                session.screen.lock().unwrap().feed(&buf[..n]);
+                                let mut screen = session.screen.lock().unwrap();
+                                screen.feed(&buf[..n]);
                                 session.hub.broadcast(&HubEvent::Output(buf[..n].to_vec()));
+                                screen.take_bell()
+                            };
+                            let note = osc.feed(&buf[..n]);
+                            if (bell || note.is_some())
+                                && session.set_waiting(Some(note.as_deref().unwrap_or("")))
+                            {
+                                reg.notify();
                             }
                             let added = extractor.feed(&buf[..n]);
                             if added || since_flush.elapsed() > Duration::from_secs(5) {
@@ -609,7 +620,26 @@ impl Manager {
     }
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
-        Ok(self.running_child(name)?.1.write(data)?)
+        let (s, child) = self.running_child(name)?;
+        child.write(data)?;
+        if s.user_input(data) {
+            self.reg.notify();
+        }
+        Ok(())
+    }
+
+    /// An agent hook says the session waits for the user, or no longer does.
+    pub fn notify(&self, name: &str, kind: NotifyKind, message: &str) -> anyhow::Result<()> {
+        let s = self.reg.get(name)?;
+        let changed = match kind {
+            // shortcut: Stop shows as waiting; review needs the PR state, a later item
+            NotifyKind::Wait | NotifyKind::Stop => s.set_waiting(Some(message)),
+            NotifyKind::Clear => s.set_waiting(None),
+        };
+        if changed {
+            self.reg.notify();
+        }
+        Ok(())
     }
 
     pub fn session_resize(&self, name: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -721,6 +751,7 @@ fn build_command(
 mod tests {
     use super::*;
     use protoagent_core::budgets::wrap_command;
+    use protoagent_core::profiles::claude_hooks;
 
     fn claude() -> Profile {
         Profile::builtin("claude").expect("builtin claude profile")
@@ -744,7 +775,10 @@ mod tests {
         let p = claude();
         let (sid, cmd) = build_command(&p, "abc", None, None, |s| s == "abc").unwrap();
         assert_eq!(sid, "abc");
-        assert_eq!(cmd, wrapped(&p, "claude --resume 'abc'"));
+        assert_eq!(
+            cmd,
+            wrapped(&p, &format!("claude --resume 'abc' {}", claude_hooks()))
+        );
     }
 
     #[test]
@@ -752,7 +786,10 @@ mod tests {
         let p = claude();
         let (sid, cmd) = build_command(&p, "abc", None, None, |_| false).unwrap();
         assert_eq!(sid, "abc");
-        assert_eq!(cmd, wrapped(&p, "claude --session-id 'abc'"));
+        assert_eq!(
+            cmd,
+            wrapped(&p, &format!("claude --session-id 'abc' {}", claude_hooks()))
+        );
     }
 
     #[test]
@@ -760,7 +797,13 @@ mod tests {
         let p = claude();
         let (sid, cmd) = build_command(&p, "", None, None, |_| false).unwrap();
         assert!(!sid.is_empty(), "the profile assigns the id");
-        assert_eq!(cmd, wrapped(&p, &format!("claude --session-id '{sid}'")));
+        assert_eq!(
+            cmd,
+            wrapped(
+                &p,
+                &format!("claude --session-id '{sid}' {}", claude_hooks())
+            )
+        );
     }
 
     #[test]
@@ -770,18 +813,33 @@ mod tests {
         let (_, fresh) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
         assert_eq!(
             fresh,
-            wrapped(&p, "claude --session-id 'abc' '--model' 'opus' 'do it'")
+            wrapped(
+                &p,
+                &format!(
+                    "claude --session-id 'abc' {} '--model' 'opus' 'do it'",
+                    claude_hooks()
+                )
+            )
         );
         let (_, resumed) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
         assert_eq!(
             resumed,
-            wrapped(&p, "claude --resume 'abc' '--model' 'opus'")
+            wrapped(
+                &p,
+                &format!("claude --resume 'abc' {} '--model' 'opus'", claude_hooks())
+            )
         );
         let (sid, forked) = build_command(&p, "", Some("src"), Some(&a), |_| true).unwrap();
         assert_eq!(sid, "");
         assert_eq!(
             forked,
-            wrapped(&p, "claude --resume 'src' --fork-session '--model' 'opus'")
+            wrapped(
+                &p,
+                &format!(
+                    "claude --resume 'src' --fork-session {} '--model' 'opus'",
+                    claude_hooks()
+                )
+            )
         );
     }
 }

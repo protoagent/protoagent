@@ -303,8 +303,15 @@ fn claude_session_id_preassigned_and_quoted() {
     let id = p.preassigned_id().expect("claude назначает id сам");
     assert_eq!(id.len(), 36);
     assert_eq!(&id[14..15], "4"); // UUID v4
-    assert_eq!(p.launch_cmd(&id), format!("claude --session-id '{id}'"));
-    assert_eq!(p.resume_cmd("x; rm -rf ~"), "claude --resume 'x; rm -rf ~'");
+    let hooks = protoagent_core::profiles::claude_hooks();
+    assert_eq!(
+        p.launch_cmd(&id),
+        format!("claude --session-id '{id}' {hooks}")
+    );
+    assert_eq!(
+        p.resume_cmd("x; rm -rf ~"),
+        format!("claude --resume 'x; rm -rf ~' {hooks}")
+    );
     assert!(Profile::builtin("opencode")
         .unwrap()
         .preassigned_id()
@@ -496,6 +503,41 @@ fn extract_osc8_split_across_chunks_and_old_text_links_dropped() {
         "{arts:?}"
     );
     assert_eq!(arts[1].kind, "pr");
+}
+
+#[test]
+fn osc_notifications_found_across_chunks() {
+    use protoagent_core::extract::OscNotify;
+    let mut n = OscNotify::default();
+    // iTerm2 OSC 9, cut inside ESC ] and inside the body
+    assert_eq!(n.feed(b"working \x1b"), None);
+    assert_eq!(n.feed(b"]9;Claude needs"), None);
+    assert_eq!(
+        n.feed(b" your approval\x07 more"),
+        Some("Claude needs your approval".into())
+    );
+    assert_eq!(n.feed(b"plain output\r\n"), None);
+    // ConEmu progress and other numeric 9 commands are not notifications
+    assert_eq!(
+        n.feed(b"\x1b]9;4;1;50\x07\x1b]9;4;0\x1b\\\x1b]9;9;/tmp\x07"),
+        None
+    );
+    // OSC 8 hyperlink terminated by BEL, window title: not notifications
+    assert_eq!(
+        n.feed(b"\x1b]8;;https://x.io\x07x\x1b]8;;\x07\x1b]0;title\x07"),
+        None
+    );
+    // urxvt 777 and kitty 99, ST-terminated
+    assert_eq!(
+        n.feed(b"\x1b]777;notify;Claude;done\x1b\\"),
+        Some("Claude: done".into())
+    );
+    assert_eq!(
+        n.feed(b"\x1b]99;i=1:d=0;Task finished\x1b\\"),
+        Some("Task finished".into())
+    );
+    // the last one in a chunk wins
+    assert_eq!(n.feed(b"\x1b]9;a\x07\x1b]9;b\x07"), Some("b".into()));
 }
 
 #[test]

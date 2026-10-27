@@ -72,6 +72,14 @@ enum Cmd {
     },
     /// сверка глобального индекса
     Sync,
+    /// report from an agent hook that its session waits for the user (or no longer does);
+    /// the session comes from PROTOAGENT_SESSION, a Claude hook's JSON from stdin.
+    /// Always exits 0: a hook must never break the agent.
+    Notify {
+        #[arg(long, default_value = "wait", value_parser = ["wait", "stop", "clear"])]
+        kind: String,
+        message: Option<String>,
+    },
     /// запустить демон
     Daemon {
         /// перезапустить работающий демон (сессии поднимутся через resume)
@@ -82,10 +90,54 @@ enum Cmd {
 
 fn main() {
     let cli = Cli::parse();
+    if let Cmd::Notify { kind, message } = cli.command {
+        // the daemon may be gone or stuck: give up after 1 s either way
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(notify(&kind, message)));
+        if let Ok(Err(e)) = rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            eprintln!("protoagent notify: {e:#}");
+        }
+        std::process::exit(0);
+    }
     if let Err(e) = run(cli) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
+}
+
+fn notify(kind: &str, message: Option<String>) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+    let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
+        return Ok(()); // not started by protoagent
+    };
+    let message = match message {
+        Some(m) => m,
+        None if !std::io::stdin().is_terminal() => {
+            let mut raw = String::new();
+            std::io::stdin().read_to_string(&mut raw)?;
+            hook_message(&raw)
+        }
+        None => String::new(),
+    };
+    let kind = serde_json::from_value(serde_json::json!(kind))?;
+    // an old daemon rejects the request: nothing to do about it
+    Connection::connect()?.call(&protoagent_protocol::Request::Notify {
+        name,
+        kind,
+        message,
+    })?;
+    Ok(())
+}
+
+/// The text of a Claude hook's JSON: `message` (Notification) or the reply that ended the
+/// turn (Stop).
+fn hook_message(raw: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    v["message"]
+        .as_str()
+        .or(v["last_assistant_message"].as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn new_short() -> String {
@@ -288,6 +340,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("index: {kept} kept, {dropped} dropped");
             Ok(())
         }
+        Cmd::Notify { .. } => Ok(()), // handled in main: it always exits 0
         Cmd::Daemon { restart: true } => {
             protoagent_protocol::client::restart_daemon()?;
             println!("daemon restarted; running sessions resume");

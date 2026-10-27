@@ -84,9 +84,9 @@ pub struct ExtractPattern {
 pub const CLAUDE_TOML: &str = r#"
 name = "claude"
 description = "Claude Code"
-launch = "claude --session-id {session_id}"
-resume = "claude --resume {session_id}"
-fork = "claude --resume {session_id} --fork-session"
+launch = "claude --session-id {session_id} {hooks}"
+resume = "claude --resume {session_id} {hooks}"
+fork = "claude --resume {session_id} --fork-session {hooks}"
 
 [detect]
 kind = "file-glob"
@@ -189,6 +189,34 @@ fn fill(template: &str, session_id: &str) -> String {
     template
         .replace("{session_id}", &crate::budgets::shell_quote(session_id))
         .replace("{workdir}", "\"$PWD\"")
+        .replace("{hooks}", &claude_hooks())
+}
+
+/// `{hooks}`: Claude Code hooks that report waiting to the daemon (`protoagent notify`),
+/// passed as `--settings` so the user's settings files stay untouched; Claude merges hooks
+/// from `--settings` with the user's and the project's.
+pub fn claude_hooks() -> String {
+    // the CLI sits next to the daemon binary (protoagentd), as the daemon sits next to the CLI
+    let bin = std::env::current_exe()
+        .map(|e| e.with_file_name("protoagent"))
+        .ok()
+        .filter(|p| p.exists())
+        .map_or("protoagent".into(), |p| {
+            crate::budgets::shell_quote(&p.to_string_lossy())
+        });
+    let hook = |kind: &str| {
+        let command = format!("{bin} notify --kind {kind}");
+        serde_json::json!([{"hooks": [{"type": "command", "command": command}]}])
+    };
+    let settings = serde_json::json!({"hooks": {
+        "Notification": hook("wait"),
+        "Stop": hook("stop"),
+        "UserPromptSubmit": hook("clear"),
+    }});
+    format!(
+        "--settings {}",
+        crate::budgets::shell_quote(&settings.to_string())
+    )
 }
 
 fn protoagent_core_paths_claude_projects() -> String {

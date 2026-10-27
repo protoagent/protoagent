@@ -102,11 +102,61 @@ impl Session {
         self.info.lock().unwrap().status
     }
 
+    /// Marks the session as waiting for the user (`Some(message)`, "" keeps the last one) or
+    /// not (`None`). True if that changed anything clients see.
+    pub fn set_waiting(&self, message: Option<&str>) -> bool {
+        let mut info = self.info.lock().unwrap();
+        let Some(message) = message else {
+            let was = !info.waiting_since.is_empty();
+            info.waiting_since.clear();
+            info.waiting_msg.clear();
+            return was;
+        };
+        // only a running agent can wait for anything
+        if info.status != Status::Running {
+            return false;
+        }
+        // one line, bounded: it rides in every session list
+        let message: String = message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect();
+        let mut changed = false;
+        if info.waiting_since.is_empty() {
+            info.waiting_since = protoagent_protocol::now_rfc3339();
+            changed = true;
+        }
+        if !message.is_empty() && info.waiting_msg != message {
+            info.waiting_msg = message;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`):
+    /// the terminal sends those when its pane gains or loses focus, nobody typed anything.
+    pub fn user_input(&self, data: &[u8]) -> bool {
+        let mut rest = data;
+        while let Some(r) = rest
+            .strip_prefix(b"\x1b[I")
+            .or_else(|| rest.strip_prefix(b"\x1b[O"))
+        {
+            rest = r;
+        }
+        !rest.is_empty() && self.set_waiting(None)
+    }
+
     pub fn set_status(&self, s: Status, exit_code: i32) {
         {
             let mut info = self.info.lock().unwrap();
             info.status = s;
             info.exit_code = exit_code;
+            // a new run or an exit: whatever the agent waited for is gone
+            info.waiting_since.clear();
+            info.waiting_msg.clear();
             if s == Status::Running {
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();

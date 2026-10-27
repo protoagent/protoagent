@@ -6,13 +6,15 @@
 //! is a stream of escape sequences that puts a blank terminal into the same state: modes,
 //! history, screen cells with their colours, cursor and pen. Clients feed it like any output.
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Timeout};
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// History lines kept for the snapshot; the full history stays in the log. A cell is ~24 B,
@@ -50,9 +52,22 @@ impl Dimensions for Size {
     }
 }
 
+/// Remembers a bell (BEL outside a sequence; a BEL that ends an OSC is not one).
+#[derive(Clone, Default)]
+struct Bell(Arc<AtomicBool>);
+
+impl EventListener for Bell {
+    fn send_event(&self, event: Event) {
+        if let Event::Bell = event {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct Screen {
-    term: Term<VoidListener>,
+    term: Term<Bell>,
     parser: Processor<NoSync>,
+    bell: Bell,
 }
 
 impl Screen {
@@ -67,10 +82,17 @@ impl Screen {
             kitty_keyboard: true,
             ..Config::default()
         };
+        let bell = Bell::default();
         Self {
-            term: Term::new(config, &size, VoidListener),
+            term: Term::new(config, &size, bell.clone()),
             parser: Processor::new(),
+            bell,
         }
+    }
+
+    /// The output fed since the last call rang the bell.
+    pub fn take_bell(&self) -> bool {
+        self.bell.0.swap(false, Ordering::Relaxed)
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -324,6 +346,16 @@ mod tests {
         );
         let p = r.term.grid().cursor.point;
         assert_eq!((p.line.0, p.column.0), (1, 2));
+    }
+
+    #[test]
+    fn bell_outside_sequences_only() {
+        let mut s = Screen::new(10, 3);
+        s.feed(b"\x1b]8;;https://x.io\x07link\x1b]8;;\x07\x1b]0;title\x07");
+        assert!(!s.take_bell(), "BEL ending an OSC is not a bell");
+        s.feed(b"done\x07");
+        assert!(s.take_bell());
+        assert!(!s.take_bell(), "taken once");
     }
 
     #[test]

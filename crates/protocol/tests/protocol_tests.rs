@@ -96,3 +96,42 @@ fn session_status_keeps_its_wire_strings() {
     .unwrap();
     assert_eq!(info.status, Status::Stopped);
 }
+
+#[test]
+fn waiting_fields_are_optional_on_the_wire() {
+    use protoagent_protocol::SessionInfo;
+    // an old daemon does not send them
+    let old = r#"{"id":"1","name":"a","cmd":"c","workdir":"/","status":"running"}"#;
+    let info: SessionInfo = serde_json::from_str(old).unwrap();
+    assert!(info.waiting_since.is_empty() && info.waiting_msg.is_empty());
+    // not waiting: nothing extra is sent to old clients
+    let v = serde_json::to_value(&info).unwrap();
+    assert!(v.get("waiting_since").is_none() && v.get("waiting_msg").is_none());
+
+    let new = r#"{"id":"1","name":"a","cmd":"c","workdir":"/","status":"running",
+        "waiting_since":"2026-10-27T10:00:00+00:00","waiting_msg":"needs approval"}"#;
+    let info: SessionInfo = serde_json::from_str(new).unwrap();
+    assert_eq!(info.waiting_since, "2026-10-27T10:00:00+00:00");
+    assert_eq!(info.waiting_msg, "needs approval");
+}
+
+#[test]
+fn notify_request_wire_shape() {
+    use protoagent_protocol::NotifyKind;
+    let v = serde_json::to_value(Request::Notify {
+        name: "ab12".into(),
+        kind: NotifyKind::Wait,
+        message: String::new(),
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "notify", "name": "ab12", "kind": "wait"})
+    );
+    let w: WireRequest =
+        serde_json::from_str(r#"{"id":3,"action":"notify","name":"x","kind":"clear"}"#).unwrap();
+    assert!(matches!(
+        w.action,
+        Request::Notify { kind: NotifyKind::Clear, ref message, .. } if message.is_empty()
+    ));
+}

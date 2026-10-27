@@ -9,8 +9,6 @@ impl App {
                 // мигание остановилось (простой) — курсор не должен застыть погашенным
                 self.cursor_steady();
                 self.daemon_stale = client::daemon_stale();
-                // watch frames can be 5 s apart when nothing changes; the tick catches silence
-                self.notify_transitions();
                 self.refresh_working();
                 let sessions = self.sessions.clone();
                 let mut tasks = vec![perform(
