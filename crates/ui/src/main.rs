@@ -174,8 +174,9 @@ pub enum Msg {
     SessExit(String),
     RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
-    Sync,
     CopyText(String, &'static str),
+    /// open (Some(assignment id)) / close the `⋯` menu of a sessions table row
+    RowMenu(Option<String>),
     OpenUrl(String),
     /// fetched status of a GitHub PR/issue artifact (by url)
     GhStatus(String, Option<protoagent_core::github::Status>),
@@ -296,6 +297,8 @@ pub struct App {
     /// за этот перенос порядок уже менялся (тогда отпускание — не клик)
     pub sess_moved: bool,
     pub sess_hover: Option<String>,
+    /// assignment whose `⋯` row menu is open
+    pub row_menu: Option<String>,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     /// скорость вывода: id → (байт на прошлом опросе, когда, байт/с)
@@ -348,6 +351,7 @@ impl Default for App {
             sess_drag: None,
             sess_moved: false,
             sess_hover: None,
+            row_menu: None,
             selected: None,
             rates: HashMap::new(),
             window_w: 1440.0,
@@ -602,6 +606,10 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
+            Msg::RowMenu(id) => {
+                self.row_menu = id;
+                Task::none()
+            }
             Msg::GhStatus(url, st) => {
                 self.gh.insert(url, (std::time::Instant::now(), st));
                 Task::none()
@@ -611,8 +619,7 @@ impl App {
             | Msg::HomeLoaded(..)
             | Msg::StartDaemon
             | Msg::RestartDaemon
-            | Msg::DaemonReady(..)
-            | Msg::Sync) => self.handle_daemon(msg),
+            | Msg::DaemonReady(..)) => self.handle_daemon(msg),
             msg @ (Msg::WindowResized(..)
             | Msg::CtrlHeld(..)
             | Msg::WindowFocused(..)
@@ -1107,13 +1114,5 @@ mod tests {
             std::fs::read_to_string(dir.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
         assert!(f.contains("1280M"), "{f}");
         assert!(app.modal.is_none());
-    }
-
-    #[test]
-    fn chip_labels() {
-        assert_eq!(
-            views::chip_label("pr", "https://github.com/o/r/pull/123", 16),
-            "PR #123"
-        );
     }
 }

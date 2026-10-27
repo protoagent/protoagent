@@ -3,19 +3,15 @@ use iced::widget::column;
 
 // ═══ project ═══
 
-/// Ширины колонок таблицы сессий (FillPortion для гибких).
-/// Узкие фиксированные колонки + гибкие Session/Artifacts: таблица влезает
-/// в ~900px центра (рельс и инспектор открыты), длинное переносится как в прототипе.
-fn cols() -> [Length; 8] {
+/// Column widths of the live sessions table (mockup `.live .tr`):
+/// dot, name over line 2, CPU · RAM, activity, actions.
+fn cols() -> [Length; 5] {
     [
-        Length::Fixed(14.0),
-        Length::FillPortion(3),
+        Length::Fixed(10.0),
+        Length::Fill,
+        Length::Fixed(130.0),
         Length::Fixed(40.0),
-        Length::Fixed(72.0),
-        Length::Fixed(190.0),
-        Length::FillPortion(3),
-        Length::Fixed(76.0),
-        Length::Shrink,
+        Length::Fixed(96.0),
     ]
 }
 
@@ -82,7 +78,6 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 agent: app.new_agent.clone(),
             }),
             iced::widget::space::horizontal(),
-            icon_btn("⟳", "Синхронизация", Msg::Sync),
             icon_btn("⇱", "Открыть папку", Msg::OpenUrl(p.path.clone())),
         ]
         .spacing(8)
@@ -129,23 +124,19 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
 fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let c = cols();
-    let th =
-        |s: &str, i: usize| container(w::t(s.to_uppercase(), 10.0, theme::FG_FAINT)).width(c[i]);
+    let th = |s: &str, i: usize| {
+        container(w::t(s.to_uppercase(), 10.5, theme::FG_FAINT).font(theme::MONO)).width(c[i])
+    };
     let head = w::bar(
         row![
             th("", 0),
             th("Session", 1),
-            th("Agent", 2),
-            th("Session id", 3),
-            th("Resources", 4),
-            th("Artifacts", 5),
-            th("Opened", 6),
-            container(w::t("ACTIONS", 10.0, theme::FG_FAINT))
-                .width(ACTIONS_W)
-                .align_x(Alignment::End),
+            th("CPU · RAM", 2),
+            th("Active", 3),
+            th("", 4),
         ]
-        .spacing(10)
-        .padding([8, 12]),
+        .spacing(12)
+        .padding([8, 14]),
         theme::BG_DEEP,
     );
     let mut rows = Column::new().push(head).push(w::hline(theme::BORDER));
@@ -154,9 +145,9 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         if i > 0 {
             rows = rows.push(w::hline(theme::BORDER_SOFT));
         }
-        rows = rows.push(table_row(p, a, sel == Some(a.id.as_str())));
+        rows = rows.push(table_row(app, p, a, sel == Some(a.id.as_str())));
     }
-    w::panel(rows, theme::BG, theme::BORDER, 8.0)
+    w::panel(rows, theme::BG, theme::BORDER, 10.0)
         .width(Length::Fill)
         .into()
 }
@@ -172,164 +163,247 @@ pub(super) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option
     (title, (!a.adhoc).then(|| format!("role · {}", a.name)))
 }
 
-fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'a> {
+/// State word of line 2 and its color. The one place to swap for the shared
+/// five-state helper once it lands; colors come from `theme::status_color`.
+fn state_word(p: &ProjectState, a: &Assignment) -> (String, iced::Color) {
+    let s = p.dot_status(a);
+    let color = theme::status_color(&s);
+    match p.info_of(&a.id).filter(|i| !i.waiting_since.is_empty()) {
+        Some(i) => (format!("waiting {}", ago(&i.waiting_since)), color),
+        None => (s, color),
+    }
+}
+
+/// Compact age for the narrow Active column: "now", "5m", "3h", "2d".
+fn ago(rfc: &str) -> String {
+    let Some(t) = data::parse_rfc3339(rfc) else {
+        return "—".into();
+    };
+    match (data::now_secs() - t).max(0) {
+        0..=59 => "now".into(),
+        d @ 60..=3599 => format!("{}m", d / 60),
+        d @ 3600..=86_399 => format!("{}h", d / 3600),
+        d => format!("{}d", d / 86_400),
+    }
+}
+
+/// "⌥ #47 merged": the session's first PR artifact, once its GitHub status is known.
+fn pr_summary<'a>(app: &App, p: &ProjectState, a: &Assignment) -> Option<El<'a>> {
+    use protoagent_core::github::State;
+    let x = p
+        .artifacts
+        .iter()
+        .find(|x| x.assign == a.id && x.kind == "pr")?;
+    let Some((_, Some(st))) = app.gh.get(&x.url) else {
+        return None;
+    };
+    let (word, color) = match st.state {
+        State::Open => ("open", theme::GREEN),
+        State::Draft => ("draft", theme::FG_DIM),
+        State::Merged => ("merged", theme::MAGENTA),
+        State::Closed => ("closed", theme::RED),
+    };
+    Some(
+        row![
+            w::t(format!("⌥ #{}", st.number), 11.0, theme::FG_FAINT).font(theme::MONO),
+            w::t(word, 11.0, color).font(theme::MONO),
+        ]
+        .spacing(4)
+        .into(),
+    )
+}
+
+/// Row action icon (mockup `.ib`); `hot` is the amber one for a waiting session.
+fn ib<'a>(glyph: &'a str, hot: bool) -> iced::widget::Button<'a, Msg> {
+    let color = if hot { theme::AMBER_T } else { theme::FG_DIM };
+    let b = w::btn(
+        container(w::t(glyph, 13.0, color).font(theme::MONO)).center(Length::Fill),
+        B::Ghost,
+    )
+    .width(28)
+    .height(28)
+    .padding(0);
+    if !hot {
+        return b;
+    }
+    b.style(|_, st| iced::widget::button::Style {
+        background: Some(theme::AMBER_B.into()),
+        border: iced::Border {
+            color: theme::AMBER_E,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..w::button_style(B::Ghost, st)
+    })
+}
+
+/// The `⋯` popover: lifecycle, pin, limits, delete.
+fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
+    let (path, id) = (p.path.clone(), a.id.clone());
+    let item = |label: &str, color: iced::Color, m: Msg| -> El<'a> {
+        w::btn(
+            w::t(label.to_string(), 12.5, color),
+            B::Pick { active: false },
+        )
+        .padding([5, 10])
+        .width(Length::Fill)
+        .on_press(m)
+        .into()
+    };
+    let restart = Msg::RestartAssignment {
+        path: path.clone(),
+        id: id.clone(),
+    };
+    let lifecycle = if status == "running" {
+        item(
+            "Stop",
+            theme::FG,
+            Msg::StopAssignment {
+                path: path.clone(),
+                id: id.clone(),
+            },
+        )
+    } else if theme::is_failed(status) {
+        item("Restart (resume)", theme::FG, restart)
+    } else {
+        item("Start", theme::FG, restart)
+    };
+    let mut c = column![lifecycle].width(180).spacing(1);
+    if a.adhoc {
+        c = c.push(item(
+            "Pin as role…",
+            theme::FG,
+            Msg::ModalPin {
+                path: path.clone(),
+                id: id.clone(),
+            },
+        ));
+    }
+    c = c
+        .push(item(
+            "Set limits",
+            theme::FG,
+            Msg::ShowLimits {
+                path: path.clone(),
+                id: id.clone(),
+            },
+        ))
+        .push(container(w::hline(theme::BORDER)).padding([3, 0]))
+        .push(item(
+            "Delete…",
+            theme::RED,
+            Msg::ModalDelete {
+                path,
+                id,
+                name: a.name.clone(),
+            },
+        ));
+    w::panel(c, theme::BG_RAISE, theme::BORDER, 8.0)
+        .padding(4)
+        .into()
+}
+
+fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'a> {
     let c = cols();
-    let status = a.effective_status(&p.daemon_status);
+    let info = p.info_of(&a.id);
     let open = Msg::OpenTerminal {
         path: p.path.clone(),
         id: a.id.clone(),
     };
 
-    let name: El = {
-        let (title, role) = session_label(p, a);
-        // перенос по буквам в узкой колонке нечитаем — обрезка с «…»
-        let txt = w::bold(short(&title, 20), 12.5, theme::FG)
-            .wrapping(iced::widget::text::Wrapping::None);
-        let mut c = column![w::btn(txt, B::Link).on_press(open.clone())].spacing(1);
-        if let Some(role) = role {
-            c = c.push(w::t(short(&role, 24), 11.0, theme::FG_FAINT));
-        }
-        if !a.branch.is_empty() {
-            c = c.push(w::t(
-                format!("⎇ {}", short(&a.branch, 24)),
-                11.0,
-                theme::FG_FAINT,
-            ));
-        }
-        c.into()
-    };
-
-    let sid: El = if a.agent_session_id.is_empty() {
-        // «detecting…» — только если профиль умеет находить id (иначе его не будет)
-        let detects = p.profiles.iter().any(|x| x.name == a.agent && x.detects);
-        w::t(
-            if detects { "detecting…" } else { "—" },
+    // line 2: state word, subagents, agent, PR, role, branch (cut first)
+    let (word, color) = state_word(p, a);
+    let mut sub = row![w::t(word, 11.0, color).font(theme::MONO)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(i) = info.filter(|i| i.subagents_total > 0) {
+        let (n, all) = (i.subagents_active, i.subagents_total);
+        sub = sub.push(if n > 0 {
+            hinted(
+                w::t(format!("↳ {n}/{all}"), 11.0, theme::BLUE_T)
+                    .font(theme::MONO)
+                    .into(),
+                format!("{n} of {all} subagents running"),
+            )
+        } else {
+            hinted(
+                w::t(format!("↳ {all}"), 11.0, theme::S9)
+                    .font(theme::MONO)
+                    .into(),
+                format!("{all} subagents, all finished"),
+            )
+        });
+    }
+    sub = sub.push(agent_badge(&a.agent));
+    if let Some(pr) = pr_summary(app, p, a) {
+        sub = sub.push(pr);
+    }
+    if !a.adhoc {
+        sub = sub.push(w::t(format!("◆ {}", a.name), 11.0, theme::VIOLET_T).font(theme::MONO));
+    }
+    if !a.branch.is_empty() {
+        sub = sub.push(fit_text_font(
+            format!("⎇ {}", a.branch),
             11.0,
             theme::FG_FAINT,
-        )
-        .into()
-    } else {
-        w::link_mono(a.agent_session_id.chars().take(8).collect::<String>(), 11.0)
-            .on_press(Msg::CopyText(
-                a.agent_session_id.clone(),
-                "session id copied",
-            ))
-            .into()
-    };
+            theme::MONO,
+        ));
+    }
+    let name = column![
+        fit_text_font(session_label(p, a).0, 13.5, theme::FG, theme::SANS_MEDIUM),
+        container(sub).width(Length::Fill).clip(true),
+    ]
+    .spacing(2);
 
-    let peak_mb = p.peaks.get(&a.id).copied().unwrap_or(0) / 1024;
-    let limit = p
-        .info_of(&a.id)
-        .map(|i| i.mem_limit.clone())
-        .filter(|l| !l.is_empty())
-        .or_else(|| p.mem_max(&a.agent).map(String::from));
-    let peak = if peak_mb > 0 {
-        format!("peak {peak_mb} MB")
-    } else {
-        "no runs yet".into()
-    };
-    // барьер: горит, если лимит задан; клик — настройка лимитов в инспекторе
-    let barrier = hinted(
-        w::btn(
-            w::t(
-                "⊘",
-                15.0,
-                if limit.is_some() {
-                    theme::GREEN
-                } else {
-                    theme::FG_FAINT
-                },
-            ),
-            B::Ghost,
-        )
-        .padding([1, 4])
-        .on_press(Msg::ShowLimits {
-            path: p.path.clone(),
-            id: a.id.clone(),
-        })
-        .into(),
-        match &limit {
-            Some(l) => format!("limit ≤{l} · {peak} — set limits"),
-            None => format!("no limit · {peak} — set limits"),
-        },
-    );
-    let usage: El = match p
-        .info_of(&a.id)
-        .filter(|i| i.status == protoagent_protocol::Status::Running)
-    {
-        Some(i) => res_stats(i).wrap().into(),
+    let res: El = match info.filter(|i| i.status == protoagent_protocol::Status::Running) {
+        Some(i) => {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
+            column![
+                row![
+                    res_stat("◔", format!("{}%", i.cpu_pct), "CPU load, % of one core"),
+                    res_stat("▤", mb(i.rss_kb), "RAM (RSS of process tree)"),
+                ]
+                .spacing(8),
+                w::meter(i.cpu_pct as f32 / (100.0 * cores), theme::BLUE),
+            ]
+            .spacing(3)
+            .into()
+        }
         None => w::t("—", 12.0, theme::FG_FAINT).into(),
     };
-    let resources = row![barrier, usage].spacing(4).align_y(Alignment::Center);
 
-    let arts: Vec<El> = p
-        .artifacts
-        .iter()
-        .filter(|x| x.assign == a.id)
-        .take(3)
-        .map(|x| {
-            w::chip(
-                &x.kind,
-                chip_label(&x.kind, &x.text, 16),
-                x.count,
-                Msg::OpenUrl(x.url.clone()),
-            )
+    let active = info
+        .map(|i| i.waiting_since.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            [&a.last_opened_at, &a.updated_at, &a.created_at]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .map(String::as_str)
         })
-        .collect();
-    let arts: El = if arts.is_empty() {
-        w::t("—", 12.0, theme::FG_FAINT).into()
-    } else {
-        Row::with_children(arts).spacing(4).wrap().into()
-    };
-
-    let opened = [&a.last_opened_at, &a.updated_at, &a.created_at]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .map(|s| data::rel_time(s))
+        .map(ago)
         .unwrap_or_default();
 
-    let target = (p.path.clone(), a.id.clone());
-    let lifecycle: El = if status == "running" {
-        w::btn_text("Stop", 11.5, B::Normal)
-            .on_press(Msg::StopAssignment {
-                path: target.0.clone(),
-                id: target.1.clone(),
-            })
-            .into()
-    } else if theme::is_failed(&status) {
-        w::btn_text("⟳ Restart (resume)", 11.5, B::Primary)
-            .on_press(Msg::RestartAssignment {
-                path: target.0.clone(),
-                id: target.1.clone(),
-            })
-            .into()
-    } else {
-        w::btn_text("Start", 11.5, B::Normal)
-            .on_press(Msg::RestartAssignment {
-                path: target.0.clone(),
-                id: target.1.clone(),
-            })
-            .into()
-    };
-    let mut actions = row![
-        w::btn_text("Terminal", 11.5, B::Primary).on_press(open),
-        lifecycle,
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    if a.adhoc {
-        actions = actions.push(w::btn_text("Pin", 11.5, B::Normal).on_press(Msg::ModalPin {
-            path: target.0.clone(),
-            id: target.1.clone(),
-        }));
+    let status = a.effective_status(&p.daemon_status);
+    let menu_open = app.row_menu.as_deref() == Some(a.id.as_str());
+    let mut actions = Row::new().spacing(4).align_y(Alignment::Center);
+    if info.is_some_and(|i| !i.waiting_since.is_empty()) {
+        // shortcut: peek (look and reply in place) is phase C; until then it opens the terminal
+        actions = actions.push(hinted(
+            ib("◉", true).on_press(open.clone()).into(),
+            "Peek and reply",
+        ));
     }
-    actions = actions.push(
-        w::btn_text("✕", 11.5, B::Normal).on_press(Msg::ModalDelete {
-            path: target.0,
-            id: target.1,
-            name: a.name.clone(),
-        }),
-    );
+    actions = actions
+        .push(hinted(
+            ib(">_", false).on_press(open.clone()).into(),
+            "Open terminal",
+        ))
+        .push(w::popover(
+            ib("⋯", false).on_press(Msg::RowMenu((!menu_open).then(|| a.id.clone()))),
+            menu_open.then(|| row_menu(p, a, &status)),
+            Msg::RowMenu(None),
+        ));
 
     let select = Msg::SelectSession {
         path: p.path.clone(),
@@ -337,44 +411,33 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
     };
     let cells = row![
         container(w::dot(&p.dot_status(a))).width(c[0]),
-        // proportional text overflows its cell otherwise; clip until real text measuring
-        container(name).width(c[1]).clip(true),
-        container(hinted(
-            w::t(agent_glyph(&a.agent), 14.0, theme::FG_DIM).into(),
-            a.agent.clone()
-        ))
-        .width(c[2]),
-        container(sid).width(c[3]),
-        container(resources).width(c[4]),
-        container(arts).width(c[5]).clip(true),
-        container(w::t(opened, 12.0, theme::FG_DIM)).width(c[6]),
-        container(actions).width(ACTIONS_W).align_x(Alignment::End),
+        container(name).width(c[1]),
+        container(res).width(c[2]),
+        container(w::t(active, 11.5, theme::FG_FAINT).font(theme::MONO)).width(c[3]),
+        container(actions).width(c[4]).align_x(Alignment::End),
     ]
-    .spacing(10)
-    .padding([9, 12])
+    .spacing(12)
+    .padding([10, 14])
     .align_y(Alignment::Center);
-    // кнопки внутри перехватывают клик сами; клик по остальной строке — выбор для инспектора
+    let lit = selected || menu_open;
+    // buttons take their own clicks; a click elsewhere selects, a double click opens
     iced::widget::mouse_area(container(cells).style(move |_| container::Style {
-        background: selected.then_some(theme::BG_ROW_HOVER.into()),
+        background: lit.then_some(theme::BG_ROW_HOVER.into()),
         ..Default::default()
     }))
     .on_press(select)
+    .on_double_click(open)
     .interaction(iced::mouse::Interaction::Pointer)
     .into()
 }
 
-/// Подпись чипа: `PR #123`, `issue #45`, короткий хост+путь для ссылок.
-pub fn chip_label(kind: &str, text: &str, max: usize) -> String {
-    let num = text.rsplit('/').next().unwrap_or("");
-    match kind {
-        "pr" => format!("PR #{num}"),
-        "issue" => format!("issue #{num}"),
-        "file" => short(num, max),
-        _ => {
-            let t = text
-                .trim_start_matches("https://")
-                .trim_start_matches("http://");
-            short(t, max)
-        }
+#[cfg(test)]
+mod tests {
+    use super::ago;
+
+    #[test]
+    fn ago_is_compact() {
+        assert_eq!(ago(&protoagent_protocol::now_rfc3339()), "now");
+        assert_eq!(ago("not a time"), "—");
     }
 }
