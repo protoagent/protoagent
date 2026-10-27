@@ -1367,8 +1367,23 @@ fn kv<'a>(k: &str, v: String, color: iced::Color) -> El<'a> {
     .into()
 }
 
+/// Artifact kinds in filter order: (kind, icon, filter label). Unknown kinds go last.
+const ART_KINDS: [(&str, &str, &str); 4] = [
+    ("pr", "⌥", "PRs"),
+    ("issue", "◎", "Issues"),
+    ("link", "↗", "Links"),
+    ("todo", "□", "TODO"),
+];
+
+fn art_icon(kind: &str) -> &'static str {
+    ART_KINDS
+        .iter()
+        .find(|(k, ..)| *k == kind)
+        .map_or("◇", |(_, i, _)| *i)
+}
+
 fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
-    let mut col = column![].spacing(8);
+    let mut col = column![].spacing(6);
     let Some((p, a)) = sel else {
         return col
             .push(w::t("select a session", 12.0, theme::FG_FAINT))
@@ -1376,59 +1391,156 @@ fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
     };
     let arts: Vec<_> = p.artifacts.iter().filter(|x| x.assign == a.id).collect();
     if arts.is_empty() {
-        col = col.push(w::t(
-            "no artifacts yet — the agent has not produced any",
-            11.5,
-            theme::FG_FAINT,
-        ));
+        return col
+            .push(w::t(
+                "no artifacts yet — the agent has not produced any",
+                11.5,
+                theme::FG_FAINT,
+            ))
+            .into();
     }
-    for x in arts {
-        // обычная ссылка: полный адрес с переносом
-        let label = x.url.clone();
-        let link =
-            w::t(label, 12.0, theme::BLUE).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
-        let link = w::btn(link, B::Link).on_press(Msg::OpenUrl(x.url.clone()));
-        col = col.push(match app.gh.get(&x.url) {
-            Some((_, Some(st))) => row![gh_badge(st), link]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
-            _ => El::from(link),
-        });
+
+    // kinds present, in ART_KINDS order, then the rest by name
+    let mut kinds: Vec<&str> = arts.iter().map(|x| x.kind.as_str()).collect();
+    kinds.sort_by_key(|k| {
+        (
+            ART_KINDS
+                .iter()
+                .position(|(n, ..)| n == k)
+                .unwrap_or(usize::MAX),
+            *k,
+        )
+    });
+    kinds.dedup();
+    // a filter for a kind this session doesn't have shows everything
+    let filter = app.art_filter.as_deref().filter(|f| kinds.contains(f));
+    if kinds.len() > 1 {
+        let chip = |label: String, k: Option<&str>| -> El<'a> {
+            let active = filter == k;
+            w::btn_text(label, 11.0, B::Item { active })
+                .padding([2, 8])
+                .on_press(Msg::ArtFilter(k.map(str::to_string)))
+                .into()
+        };
+        let mut chips = row![chip(format!("All {}", arts.len()), None)].spacing(2);
+        for k in &kinds {
+            let n = arts.iter().filter(|x| x.kind == *k).count();
+            let name = ART_KINDS
+                .iter()
+                .find(|(n, ..)| n == k)
+                .map_or(*k, |(.., l)| *l);
+            chips = chips.push(chip(format!("{} {name} {n}", art_icon(k)), Some(k)));
+        }
+        col = col
+            .push(row![chips].wrap())
+            .push(container(w::hline(theme::BORDER_SOFT)).padding([4, 0]));
+    }
+
+    for x in arts
+        .into_iter()
+        .filter(|x| filter.is_none_or(|f| x.kind == f))
+    {
+        let st = match app.gh.get(&x.url) {
+            Some((_, Some(st))) => Some(st),
+            _ => None,
+        };
+        col = col.push(art_card(x, st));
     }
     col.into()
 }
 
-/// PR/issue state pill plus CI dot (`●`) and review mark (`✓` / `✗`).
-fn gh_badge<'a>(st: &protoagent_core::github::Status) -> El<'a> {
-    use protoagent_core::github::{Checks, Review, State};
+/// One artifact as a clickable card: icon, short title, details underneath.
+fn art_card<'a>(
+    x: &'a crate::data::UiArtifact,
+    st: Option<&'a protoagent_core::github::Status>,
+) -> El<'a> {
+    use iced::widget::text::Wrapping;
+    let (head, sub): (El<'a>, Option<El<'a>>) = match protoagent_core::github::short_ref(&x.url) {
+        Some(r) if x.kind == "pr" || x.kind == "issue" => {
+            let mut c = column![w::t(
+                st.map_or(String::new(), |s| s.title.clone()),
+                11.5,
+                theme::FG_DIM
+            )
+            .wrapping(Wrapping::WordOrGlyph)]
+            .spacing(4);
+            c = c.push(match st {
+                Some(st) => gh_status_row(st),
+                None => w::t("loading…", 10.5, theme::FG_FAINT).into(),
+            });
+            (w::bold(r, 12.5, theme::FG).into(), Some(c.into()))
+        }
+        _ if x.url.starts_with("http") => {
+            let rest = x.url.split_once("://").map_or(x.url.as_str(), |(_, r)| r);
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let path = (!path.is_empty()).then(|| {
+                El::from(
+                    w::t(format!("/{path}"), 11.0, theme::FG_DIM).wrapping(Wrapping::WordOrGlyph),
+                )
+            });
+            (w::bold(host.to_string(), 12.0, theme::FG).into(), path)
+        }
+        _ => (
+            w::t(x.text.clone(), 12.0, theme::FG)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into(),
+            None,
+        ),
+    };
+    let icon_color = match st.map(|s| s.state) {
+        Some(protoagent_core::github::State::Open) => theme::GREEN,
+        Some(protoagent_core::github::State::Merged) => theme::MAGENTA,
+        Some(protoagent_core::github::State::Closed) => theme::RED,
+        _ => theme::FG_FAINT,
+    };
+    let mut body = column![head].spacing(3).width(Length::Fill);
+    if let Some(sub) = sub {
+        body = body.push(sub);
+    }
+    let card = row![
+        container(w::t(art_icon(&x.kind), 14.0, icon_color)).padding([1, 0]),
+        body
+    ]
+    .spacing(10);
+    let b = w::btn(card, B::Card { default: false }).padding([8, 10]);
+    if x.url.is_empty() {
+        b.into()
+    } else {
+        hinted(b.on_press(Msg::OpenUrl(x.url.clone())).into(), &x.url)
+    }
+}
+
+/// PR/issue state pill, CI result, approvals and change requests with counts.
+fn gh_status_row<'a>(st: &protoagent_core::github::Status) -> El<'a> {
+    use protoagent_core::github::{Checks, State};
     let (label, fg, edge) = match st.state {
         State::Open => ("open", theme::GREEN, theme::EDGE_GREEN),
         State::Draft => ("draft", theme::FG_DIM, theme::BORDER),
         State::Merged => ("merged", theme::MAGENTA, theme::EDGE_MAGENTA),
         State::Closed => ("closed", theme::RED, theme::EDGE_RED),
     };
-    let mut r = row![w::t(label, 10.0, fg)].spacing(4);
-    if let Some(c) = st.checks {
-        let c = match c {
-            Checks::Pass => theme::GREEN,
-            Checks::Fail => theme::RED,
-            Checks::Pending => theme::YELLOW,
-        };
-        r = r.push(w::t("●", 10.0, c));
-    }
-    match st.review {
-        Some(Review::Approved) => r = r.push(w::t("✓", 10.0, theme::GREEN)),
-        Some(Review::ChangesRequested) => r = r.push(w::t("✗", 10.0, theme::RED)),
-        _ => {}
-    }
-    container(r)
+    let pill = container(w::t(label, 10.0, fg))
         .padding([1, 6])
         .style(move |_| container::Style {
             border: iced::border::rounded(999).color(edge).width(1),
             ..Default::default()
-        })
-        .into()
+        });
+    let mut r = row![pill].spacing(10).align_y(Alignment::Center);
+    if let Some(c) = st.checks {
+        let (c, l) = match c {
+            Checks::Pass => (theme::GREEN, "CI passed"),
+            Checks::Fail => (theme::RED, "CI failed"),
+            Checks::Pending => (theme::YELLOW, "CI running"),
+        };
+        r = r.push(row![w::t("●", 10.0, c), w::t(l, 10.5, theme::FG_DIM)].spacing(3));
+    }
+    if st.approvals > 0 {
+        r = r.push(w::t(format!("✓ {}", st.approvals), 11.0, theme::GREEN));
+    }
+    if st.changes > 0 {
+        r = r.push(w::t(format!("✗ {}", st.changes), 11.0, theme::RED));
+    }
+    r.into()
 }
 
 fn mb(kb: u64) -> String {

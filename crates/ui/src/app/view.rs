@@ -66,6 +66,10 @@ impl App {
                 self.inspector_tab = t;
                 Task::none()
             }
+            Msg::ArtFilter(k) => {
+                self.art_filter = k;
+                Task::none()
+            }
             Msg::ShowLimits { path, id } => {
                 self.selected = Some((path, id));
                 self.inspector_open = true;

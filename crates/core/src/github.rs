@@ -33,6 +33,10 @@ pub struct Status {
     pub checks: Option<Checks>,
     /// PR only; None when the repo needs no review
     pub review: Option<Review>,
+    pub title: String,
+    /// PR only: reviewers whose latest review approves / requests changes
+    pub approvals: u32,
+    pub changes: u32,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +49,16 @@ struct Raw {
     review_decision: Option<String>,
     #[serde(default)]
     status_check_rollup: Vec<Check>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    latest_reviews: Vec<ReviewEntry>,
+}
+
+#[derive(Deserialize)]
+struct ReviewEntry {
+    #[serde(default)]
+    state: String,
 }
 
 /// One rollup entry: a CheckRun (`status` + `conclusion`) or a StatusContext (`state`).
@@ -58,8 +72,8 @@ struct Check {
     state: Option<String>,
 }
 
-/// Parses `gh pr view --json state,isDraft,statusCheckRollup,reviewDecision`
-/// or `gh issue view --json state` output.
+/// Parses `gh pr view --json state,isDraft,statusCheckRollup,reviewDecision,title,latestReviews`
+/// or `gh issue view --json state,title` output.
 pub fn parse(json: &str) -> Option<Status> {
     let raw: Raw = serde_json::from_str(json).ok()?;
     let state = match raw.state.as_str() {
@@ -96,10 +110,14 @@ pub fn parse(json: &str) -> Option<Status> {
     } else {
         Some(Checks::Pass)
     };
+    let count = |st: &str| raw.latest_reviews.iter().filter(|r| r.state == st).count() as u32;
     Some(Status {
         state,
         checks,
         review,
+        approvals: count("APPROVED"),
+        changes: count("CHANGES_REQUESTED"),
+        title: raw.title,
     })
 }
 
@@ -112,9 +130,9 @@ pub fn fetch(kind: &str, url: &str) -> Option<Status> {
             "view",
             url,
             "--json",
-            "state,isDraft,statusCheckRollup,reviewDecision",
+            "state,isDraft,statusCheckRollup,reviewDecision,title,latestReviews",
         ],
-        "issue" => &["issue", "view", url, "--json", "state"],
+        "issue" => &["issue", "view", url, "--json", "state,title"],
         _ => return None,
     };
     let out = Command::new("gh")
@@ -129,6 +147,16 @@ pub fn fetch(kind: &str, url: &str) -> Option<Status> {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| eprintln!("[github] no PR/issue status (gh {kind} view {url}): {err}"));
     None
+}
+
+/// `https://github.com/<owner>/<repo>/(pull|issues)/<n>…` → `repo#n`.
+pub fn short_ref(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut it = rest.split(['/', '#', '?']);
+    let (_owner, repo, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    let ok =
+        matches!(kind, "pull" | "issues") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| format!("{repo}#{n}"))
 }
 
 #[cfg(test)]
@@ -153,6 +181,32 @@ mod tests {
         assert_eq!(s.state, State::Draft);
         assert_eq!(s.checks, Some(Checks::Fail));
         assert_eq!(s.review, Some(Review::ChangesRequested));
+        assert_eq!((s.approvals, s.changes), (0, 0));
+    }
+
+    #[test]
+    fn title_and_review_counts() {
+        let j = r#"{"state":"OPEN","isDraft":false,"title":"Fix it","latestReviews":[
+            {"author":{"login":"a"},"state":"APPROVED"},
+            {"author":{"login":"b"},"state":"APPROVED"},
+            {"author":{"login":"c"},"state":"CHANGES_REQUESTED"},
+            {"author":{"login":"d"},"state":"COMMENTED"}]}"#;
+        let s = parse(j).expect("valid");
+        assert_eq!(s.title, "Fix it");
+        assert_eq!((s.approvals, s.changes), (2, 1));
+    }
+
+    #[test]
+    fn short_refs() {
+        assert_eq!(
+            short_ref("https://github.com/mikeshukshin/protoagent/pull/45").as_deref(),
+            Some("protoagent#45")
+        );
+        assert_eq!(
+            short_ref("https://github.com/o/r/issues/7#issuecomment-1").as_deref(),
+            Some("r#7")
+        );
+        assert_eq!(short_ref("https://example.com/x"), None);
     }
 
     #[test]
