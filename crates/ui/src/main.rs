@@ -354,7 +354,7 @@ impl Default for App {
             scale: theme::UI_SCALE,
             ctrl_scroll: data::default_ctrl_scroll(),
             gh: HashMap::new(),
-            notify: true,
+            notify: false,
             notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
