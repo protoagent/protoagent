@@ -306,7 +306,7 @@ pub fn view<'a>(
             let mut scales = row![w::t("Interface size", 12.5, theme::FG_DIM), iced::widget::space::horizontal()]
                 .spacing(6)
                 .align_y(Alignment::Center);
-            for (x, label) in [(1.0, "S"), (1.15, "M"), (1.3, "L"), (1.5, "XL")] {
+            for (x, label) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")] {
                 let on = (scale - x).abs() < 0.01;
                 scales = scales.push(w::btn_text(label, 12.0, if on { B::Primary } else { B::Normal }).on_press(Msg::SetScale(x)));
             }

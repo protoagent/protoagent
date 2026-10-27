@@ -351,7 +351,7 @@ impl Default for App {
             selected: None,
             rates: HashMap::new(),
             window_w: 1440.0,
-            scale: theme::UI_SCALE,
+            scale: data::default_scale(),
             ctrl_scroll: data::default_ctrl_scroll(),
             gh: HashMap::new(),
             notify: false,
@@ -957,8 +957,12 @@ fn main() -> iced::Result {
         .font(theme::FONT_REGULAR)
         .font(theme::FONT_BOLD)
         .font(theme::FONT_ITALIC)
-        .default_font(theme::MONO)
-        // весь UI крупнее (читаемость как в Warp); терминал 13px × 1.15 ≈ 15px
+        .font(theme::FONTS_SANS[0])
+        .font(theme::FONTS_SANS[1])
+        .font(theme::FONTS_SANS[2])
+        .font(theme::FONTS_SANS[3])
+        .default_font(theme::SANS)
+        // UI scale: a setting (Settings → Interface size)
         .scale_factor(|app: &App| app.scale as f32)
         .window(iced::window::Settings {
             size: iced::Size::new(1440.0, 900.0),

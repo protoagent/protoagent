@@ -47,8 +47,8 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     ]
     .spacing(12)
     .align_y(Alignment::Center);
-    let path = w::btn_text(path_shown, 12.0, B::Link)
-        .on_press(Msg::CopyText(p.path.clone(), "path copied"));
+    let path =
+        w::link_mono(path_shown, 12.0).on_press(Msg::CopyText(p.path.clone(), "path copied"));
 
     let names: Vec<String> = p.profiles.iter().map(|x| x.name.clone()).collect();
     let selected = Some(app.new_agent.clone()).filter(|a| names.contains(a));
@@ -209,16 +209,12 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
         )
         .into()
     } else {
-        w::btn_text(
-            a.agent_session_id.chars().take(8).collect::<String>(),
-            11.0,
-            B::Link,
-        )
-        .on_press(Msg::CopyText(
-            a.agent_session_id.clone(),
-            "session id copied",
-        ))
-        .into()
+        w::link_mono(a.agent_session_id.chars().take(8).collect::<String>(), 11.0)
+            .on_press(Msg::CopyText(
+                a.agent_session_id.clone(),
+                "session id copied",
+            ))
+            .into()
     };
 
     let peak_mb = p.peaks.get(&a.id).copied().unwrap_or(0) / 1024;
@@ -341,7 +337,8 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
     };
     let cells = row![
         container(w::dot(&p.dot_status(a))).width(c[0]),
-        container(name).width(c[1]),
+        // proportional text overflows its cell otherwise; clip until real text measuring
+        container(name).width(c[1]).clip(true),
         container(hinted(
             w::t(agent_glyph(&a.agent), 14.0, theme::FG_DIM).into(),
             a.agent.clone()
@@ -349,7 +346,7 @@ fn table_row<'a>(p: &'a ProjectState, a: &'a Assignment, selected: bool) -> El<'
         .width(c[2]),
         container(sid).width(c[3]),
         container(resources).width(c[4]),
-        container(arts).width(c[5]),
+        container(arts).width(c[5]).clip(true),
         container(w::t(opened, 12.0, theme::FG_DIM)).width(c[6]),
         container(actions).width(ACTIONS_W).align_x(Alignment::End),
     ]

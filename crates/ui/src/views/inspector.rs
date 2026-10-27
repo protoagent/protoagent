@@ -351,8 +351,7 @@ fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
         col = col
             .push(kv("Temp folder", bytes(i.tmp_bytes), theme::YELLOW))
             .push(
-                w::btn_text(short(&i.tmp_dir, 48), 11.0, B::Link)
-                    .on_press(Msg::OpenUrl(i.tmp_dir.clone())),
+                w::link_mono(short(&i.tmp_dir, 48), 11.0).on_press(Msg::OpenUrl(i.tmp_dir.clone())),
             );
     }
 

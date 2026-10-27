@@ -557,8 +557,9 @@ impl LaunchOpts {
     }
 }
 
-fn default_scale() -> f64 {
-    protoagent_ui_lib::theme::UI_SCALE
+/// UI scale setting (90/100/115/130 %); sizes in code are mockup pixels.
+pub fn default_scale() -> f64 {
+    1.0
 }
 
 impl Default for UiState {
