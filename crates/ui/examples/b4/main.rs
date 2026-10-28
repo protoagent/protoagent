@@ -593,7 +593,7 @@ fn main() -> iced::Result {
         .font(theme::FONT_REGULAR)
         .font(theme::FONT_BOLD)
         .font(theme::FONTS_SANS[0])
-        .font(theme::FONTS_SANS[2])
+        .font(theme::FONTS_SANS[1])
         .default_font(SANS)
         .subscription(App::subscription)
         .window(iced::window::Settings {
