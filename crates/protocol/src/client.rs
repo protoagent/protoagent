@@ -38,10 +38,38 @@ fn daemon_pid_file() -> PathBuf {
     sock_path().with_file_name("daemon.pid")
 }
 
+/// Identity of a binary file: replacing it (install, rebuild) changes it.
+fn exe_id(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some(format!(
+        "{}:{}:{}.{}",
+        m.dev(),
+        m.ino(),
+        m.mtime(),
+        m.mtime_nsec()
+    ))
+}
+
+/// Daemon side: `daemon.pid` = pid, then the identity and path of its own binary, so clients
+/// can tell it runs old code without `/proc/<pid>/exe`.
+pub fn write_daemon_pid(pid: i32) -> std::io::Result<()> {
+    let exe = std::env::current_exe().ok();
+    let id = exe.as_deref().and_then(exe_id);
+    let line = match (id, exe) {
+        (Some(id), Some(exe)) => format!("{id} {}", exe.display()),
+        // unknown identity: never report stale, or clients would restart it in a loop
+        _ => "-".into(),
+    };
+    std::fs::write(daemon_pid_file(), format!("{pid}\n{line}\n"))
+}
+
 /// pid живого демона из daemon.pid.
 pub fn daemon_pid() -> Option<i32> {
     let pid: i32 = std::fs::read_to_string(daemon_pid_file())
         .ok()?
+        .lines()
+        .next()?
         .trim()
         .parse()
         .ok()?;
@@ -51,12 +79,25 @@ pub fn daemon_pid() -> Option<i32> {
         .map(|p| p.pid)
 }
 
-/// Демон работает на старом коде: его бинарь с тех пор пересобрали
-/// (`/proc/<pid>/exe` → "… (deleted)"). Работает с демоном любой версии.
+/// Демон работает на старом коде: его бинарь с тех пор заменили (пересборка, install).
 pub fn daemon_stale() -> bool {
-    daemon_pid()
-        .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
-        .is_some_and(|exe| exe.to_string_lossy().ends_with(" (deleted)"))
+    daemon_pid().is_some()
+        && std::fs::read_to_string(daemon_pid_file()).is_ok_and(|s| stale_record(&s))
+}
+
+/// `daemon.pid` contents → the recorded binary has been replaced since the daemon started.
+fn stale_record(s: &str) -> bool {
+    match s.lines().nth(1).map(str::trim) {
+        // pid only: written by a build older than this check
+        None | Some("") => true,
+        Some("-") => false,
+        Some(line) => {
+            let Some((id, path)) = line.split_once(' ') else {
+                return false;
+            };
+            exe_id(std::path::Path::new(path)).as_deref() != Some(id)
+        }
+    }
 }
 
 /// Запуск protoagentd, лежащего рядом с текущим бинарём (cli/ui).
@@ -533,5 +574,34 @@ impl WatchStream {
     pub fn next_update(&mut self) -> Result<Vec<SessionInfo>> {
         let update: super::SessionsUpdate = read_json(&mut self.stream)?;
         Ok(update.sessions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_when_the_binary_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("pa-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("protoagent d");
+        std::fs::write(&bin, "v1").unwrap();
+        let record = |p: &std::path::Path| format!("42\n{} {}\n", exe_id(p).unwrap(), p.display());
+        let before = record(&bin);
+        assert!(!stale_record(&before));
+        // install: a new file renamed over the old one
+        let tmp = dir.join("new");
+        std::fs::write(&tmp, "v2").unwrap();
+        std::fs::rename(&tmp, &bin).unwrap();
+        assert!(stale_record(&before));
+        assert!(!stale_record(&record(&bin)));
+        // removed binary is stale too
+        std::fs::remove_file(&bin).unwrap();
+        assert!(stale_record(&before));
+        // pid-only file comes from an older build; "-" means identity unknown
+        assert!(stale_record("42\n"));
+        assert!(!stale_record("42\n-\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
