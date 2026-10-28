@@ -509,23 +509,41 @@ pub struct WireRequest {
 /// дочерними — Claude тогда выключает сохранение истории («Transcript saving
 /// is off — inherited CLAUDE_CODE_CHILD_SESSION»). Пользовательская
 /// конфигурация (CLAUDE_CONFIG_DIR, ANTHROPIC_*, CLAUDE_CODE_USE_* …) не трогается.
+///
+/// Also the identity of the terminal the daemon was started from: agents run in protoagent's
+/// terminal, not there. Inherited `TERM_PROGRAM=WarpTerminal` + `WARP_*` made Claude's Warp
+/// plugin print an OSC 777 for every agent event.
 pub fn is_foreign_session_var(name: &str) -> bool {
     matches!(
         name,
-        "CLAUDECODE" | "AI_AGENT" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "OPENCODE" | "OPENCODE_PID"
-    ) || (name.starts_with("CLAUDE_CODE_")
-        && [
-            "SESSION",
-            "ENTRYPOINT",
-            "MESSAGING",
-            "BRIDGE",
-            "EXECPATH",
-            "VERSION",
-            "SSE_PORT",
-            "CHILD",
-        ]
-        .iter()
-        .any(|m| name.contains(m)))
+        "CLAUDECODE"
+            | "AI_AGENT"
+            | "CLAUDE_PID"
+            | "CLAUDE_EFFORT"
+            | "OPENCODE"
+            | "OPENCODE_PID"
+            | "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+            | "TERM_SESSION_ID"
+            | "ITERM_SESSION_ID"
+            | "KITTY_WINDOW_ID"
+            | "KITTY_PID"
+            | "WT_SESSION"
+    ) || name.starts_with("WARP_")
+        || name.starts_with("GHOSTTY_")
+        || (name.starts_with("CLAUDE_CODE_")
+            && [
+                "SESSION",
+                "ENTRYPOINT",
+                "MESSAGING",
+                "BRIDGE",
+                "EXECPATH",
+                "VERSION",
+                "SSE_PORT",
+                "CHILD",
+            ]
+            .iter()
+            .any(|m| name.contains(m)))
 }
 
 /// Имена таких переменных в текущем окружении.

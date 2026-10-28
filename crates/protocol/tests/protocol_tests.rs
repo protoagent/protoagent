@@ -66,6 +66,8 @@ fn foreign_session_markers() {
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CLAUDE_CODE_ENTRYPOINT",
         "AI_AGENT",
+        "TERM_PROGRAM",
+        "WARP_CLIENT_VERSION",
     ] {
         assert!(f(k), "{k}");
     }
@@ -75,6 +77,7 @@ fn foreign_session_markers() {
         "CLAUDE_CODE_USE_BEDROCK",
         "PATH",
         "HOME",
+        "TERM",
     ] {
         assert!(!f(k), "{k}");
     }

@@ -226,17 +226,6 @@ fn info<'a>(app: &'a App, id: &str) -> Option<&'a protoagent_protocol::SessionIn
     app.sessions.iter().find(|i| i.name == id)
 }
 
-/// "45s" / "4m" / "2h" / "3d": how long a session has been waiting.
-fn waited(since: &str) -> String {
-    let d = data::parse_rfc3339(since).map_or(0, |t| (data::now_secs() - t).max(0));
-    match d {
-        0..=59 => format!("{d}s"),
-        60..=3599 => format!("{}m", d / 60),
-        3600..=86_399 => format!("{}h", d / 3600),
-        _ => format!("{}d", d / 86_400),
-    }
-}
-
 /// Session row: dot, name, one signal (waiting time or `exit N`) or its Ctrl number;
 /// a second line only when there are subagents, a PR or a role.
 fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: bool) -> El<'a> {
@@ -250,11 +239,6 @@ fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, o
         w::kbd(&((n + 1) % 10).to_string())
     } else {
         match i {
-            Some(i) if !i.waiting_since.is_empty() => {
-                w::t(waited(&i.waiting_since), 11.0, theme::AMBER_T)
-                    .font(theme::MONO)
-                    .into()
-            }
             Some(i) if i.exit_code != 0 && i.status != protoagent_protocol::Status::Running => {
                 w::t(format!("exit {}", i.exit_code), 11.0, theme::RED_T)
                     .font(theme::MONO)

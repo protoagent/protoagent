@@ -168,7 +168,7 @@ pub(super) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option
 fn state_word(p: &ProjectState, a: &Assignment) -> (String, iced::Color) {
     let s = p.dot_status(a);
     (
-        data::state_word(s, p.info_of(&a.id), data::now_secs()),
+        data::state_word(s, p.info_of(&a.id)),
         theme::status_color(s),
     )
 }

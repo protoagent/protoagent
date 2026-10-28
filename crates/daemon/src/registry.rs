@@ -16,6 +16,12 @@ pub use protoagent_protocol::Status;
 #[error("session \"{0}\" not found")]
 pub struct SessionNotFound(pub String);
 
+/// With Claude hooks (`{hooks}`) the agent reports its turns, so a fresh run starts idle:
+/// nothing to do until the first prompt.
+pub fn reports_turns(cmd: &str) -> bool {
+    cmd.contains(" notify --kind stop")
+}
+
 /// Сессия демона. name = assignment id.
 pub struct Session {
     pub name: String,
@@ -156,7 +162,13 @@ impl Session {
         {
             rest = r;
         }
-        !rest.is_empty() && self.set_waiting(None)
+        let cleared = !rest.is_empty() && self.set_waiting(None);
+        if cleared {
+            // which bytes count as an answer: the one thing a log can't reconstruct later
+            let head = String::from_utf8_lossy(&rest[..rest.len().min(24)]);
+            eprintln!("[state] {}: waiting cleared by input {head:?}", self.name);
+        }
+        cleared
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {
@@ -168,8 +180,7 @@ impl Session {
             info.waiting_since.clear();
             info.waiting_msg.clear();
             if s == Status::Running {
-                // with Claude hooks the agent reports its turns: idle until the first prompt
-                info.idle = self.cmd.contains(" notify --kind stop");
+                info.idle = reports_turns(&self.cmd);
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
                 info.pid = self

@@ -13,7 +13,7 @@ pub(super) fn inspector(app: &App) -> El<'_> {
             row![
                 w::dot(p.dot_status(a)),
                 w::t(
-                    data::state_word(p.dot_status(a), p.info_of(&a.id), data::now_secs()),
+                    data::state_word(p.dot_status(a), p.info_of(&a.id)),
                     11.0,
                     theme::status_color(p.dot_status(a))
                 ),

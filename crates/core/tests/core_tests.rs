@@ -532,6 +532,11 @@ fn osc_notifications_found_across_chunks() {
         n.feed(b"\x1b]777;notify;Claude;done\x1b\\"),
         Some("Claude: done".into())
     );
+    // Warp's structured agent events are not notifications
+    assert_eq!(
+        n.feed(b"\x1b]777;notify;warp://cli-agent;{\"event\":\"tool_complete\"}\x07"),
+        None
+    );
     assert_eq!(
         n.feed(b"\x1b]99;i=1:d=0;Task finished\x1b\\"),
         Some("Task finished".into())
