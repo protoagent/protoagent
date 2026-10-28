@@ -25,7 +25,7 @@ pub struct Stats {
 }
 
 /// Ресурсы деревьев процессов по session id: агент — лидер своей сессии
-/// (setsid), его шеллы/сборки/dev-серверы наследуют sid. Один проход по /proc на все сессии.
+/// (setsid), его шеллы/сборки/dev-серверы наследуют sid. Один проход по процессам на все сессии.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
     /// RAM, КБ: сумма RSS по sid; в cgroup — anon+shmem (как считает лимит ядра)
@@ -34,7 +34,7 @@ pub struct Usage {
     pub shmem_kb: u64,
     pub pids: u64,
     pub cpu_ms: u64,
-    /// байты с/на диск (read_bytes/write_bytes из `/proc/<pid>/io`)
+    /// байты с/на диск
     pub disk_read: u64,
     pub disk_write: u64,
 }
@@ -50,38 +50,20 @@ impl Usage {
     }
 }
 
-/// Один процесс из /proc/<pid>: (sid, его ресурсы).
-fn proc_usage(dir: &std::path::Path) -> Option<(i32, Usage)> {
-    // SAFETY: sysconf only reads a system constant; no pointers involved.
-    let tick_ms = 1000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
-    // SAFETY: as above.
-    let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
-    let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
-    // после "(comm)": [0]=state [3]=session [11..=14]=utime,stime,cutime,cstime [21]=rss
-    let (_, rest) = stat.rsplit_once(')')?;
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let sid = f.get(3)?.parse::<i32>().ok()?;
-    let rss = f.get(21)?.parse::<u64>().ok()?;
-    let mut u = Usage {
-        rss_kb: rss * page_kb,
-        pids: 1,
-        // cutime/cstime — уже завершённые потомки, с живыми не пересекаются
-        cpu_ms: f[11..=14]
-            .iter()
-            .filter_map(|x| x.parse::<u64>().ok())
-            .sum::<u64>()
-            * tick_ms,
-        ..Default::default()
-    };
-    // io тоже включает reaped-потомков; чужие процессы не читаются — пропуск
-    if let Ok(io) = std::fs::read_to_string(dir.join("io")) {
-        u.disk_read = kv_u64(&io, "read_bytes").unwrap_or(0);
-        u.disk_write = kv_u64(&io, "write_bytes").unwrap_or(0);
+impl From<&protoagent_sys::ProcInfo> for Usage {
+    fn from(p: &protoagent_sys::ProcInfo) -> Self {
+        Usage {
+            rss_kb: p.rss_kb,
+            pids: 1,
+            cpu_ms: p.cpu_ms,
+            disk_read: p.disk_read,
+            disk_write: p.disk_write,
+            ..Default::default()
+        }
     }
-    Some((sid, u))
 }
 
-/// Значение `key: N` / `key N` из файлов /proc и cgroup.
+/// Значение `key: N` / `key N` из файлов cgroup.
 fn kv_u64(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| {
         let (k, v) = l.split_once([':', ' '])?;
@@ -91,17 +73,8 @@ fn kv_u64(text: &str, key: &str) -> Option<u64> {
 
 pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
     let mut out: std::collections::HashMap<i32, Usage> = Default::default();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for e in dir.flatten() {
-        let name = e.file_name();
-        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Some((sid, u)) = proc_usage(&e.path()) {
-            out.entry(sid).or_default().add(&u);
-        }
+    for p in protoagent_sys::processes() {
+        out.entry(p.sid).or_default().add(&Usage::from(&p));
     }
     out
 }
@@ -132,9 +105,9 @@ pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
     let mem = std::fs::read_to_string(cg.join("memory.stat")).ok()?;
     let procs = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap_or_default();
     let mut u = Usage::default();
-    for pid in procs.split_whitespace() {
-        if let Some((_, p)) = proc_usage(&std::path::Path::new("/proc").join(pid)) {
-            u.add(&p);
+    for pid in procs.split_whitespace().filter_map(|p| p.parse().ok()) {
+        if let Some(p) = protoagent_sys::proc_info(pid) {
+            u.add(&Usage::from(&p));
         }
     }
     let shmem = kv_u64(&mem, "shmem").unwrap_or(0) / 1024;
@@ -211,18 +184,6 @@ pub fn dir_size(path: &std::path::Path) -> u64 {
             _ => 0,
         })
         .sum()
-}
-
-/// VmHWM из `/proc/<pid>/status` — пик RSS процесса (КБ).
-pub fn peak_rss_kb(pid: i32) -> Option<u64> {
-    let data = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in data.lines() {
-        if let Some(v) = line.strip_prefix("VmHWM:") {
-            let kb: u64 = v.split_whitespace().next()?.parse().ok()?;
-            return Some(kb);
-        }
-    }
-    None
 }
 
 pub fn append_run(path: &std::path::Path, run: &Run) -> Result<()> {

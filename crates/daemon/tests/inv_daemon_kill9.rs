@@ -14,15 +14,9 @@ use std::time::{Duration, Instant};
 
 /// Any live process in the agent's process group (the agent leads it: setsid on the PTY).
 fn alive(pgid: i32) -> bool {
-    std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
-        std::fs::read_to_string(e.path().join("stat"))
-            .ok()
-            .and_then(|s| {
-                let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
-                Some(f[0] != "Z" && f[2].parse() == Ok(pgid))
-            })
-            .unwrap_or(false)
-    })
+    protoagent_sys::processes()
+        .iter()
+        .any(|p| !p.zombie && p.pgid == pgid)
 }
 
 fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {

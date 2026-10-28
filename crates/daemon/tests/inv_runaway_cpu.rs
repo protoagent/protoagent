@@ -10,17 +10,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// utime + stime of a process group (the agent may run under a wrapper), in clock ticks.
-fn cpu_ticks(pgid: i32) -> u64 {
-    std::fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .filter_map(|e| {
-            let s = std::fs::read_to_string(e.path().join("stat")).ok()?;
-            let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
-            (f[2].parse() == Ok(pgid))
-                .then(|| f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap())
-        })
+/// CPU time of a process group (the agent may run under a wrapper), ms.
+fn cpu_ms(pgid: i32) -> u64 {
+    protoagent_sys::processes()
+        .iter()
+        .filter(|p| p.pgid == pgid)
+        .map(|p| p.cpu_ms)
         .sum()
 }
 
@@ -62,7 +57,7 @@ fn busy_loops_do_not_starve_a_neighbour() {
     let spin_pid = spin0.child.lock().unwrap().as_ref().unwrap().pid;
     std::thread::sleep(Duration::from_millis(500)); // let the loops saturate the CPUs
 
-    let ticks0 = cpu_ticks(spin_pid);
+    let ms0 = cpu_ms(spin_pid);
     let t0 = Instant::now();
     let mut rtts = Vec::new();
     for n in 0..30 {
@@ -87,18 +82,17 @@ fn busy_loops_do_not_starve_a_neighbour() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let window = t0.elapsed();
-    let spun = cpu_ticks(spin_pid) - ticks0;
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let spun = (cpu_ms(spin_pid) - ms0) as f64 / 1000.0;
     rtts.sort();
     eprintln!(
         "{cpus} busy loops; echo round-trip median {:?}, worst {:?}; spin0 used {:.0}% CPU",
         rtts[rtts.len() / 2],
         rtts[rtts.len() - 1],
-        spun as f64 / hz / window.as_secs_f64() * 100.0
+        spun / window.as_secs_f64() * 100.0
     );
     // the load is real: a busy loop got a good share of a CPU during the measurement
     assert!(
-        spun as f64 / hz > window.as_secs_f64() * 0.25,
+        spun > window.as_secs_f64() * 0.25,
         "the busy loop did not run"
     );
 

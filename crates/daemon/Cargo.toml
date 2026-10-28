@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 alacritty_terminal = "0.26"
 protoagent-protocol = { path = "../protocol" }
+protoagent-sys = { path = "../sys" }
 protoagent-core = { path = "../core" }
 serde = { workspace = true }
 serde_json = { workspace = true }

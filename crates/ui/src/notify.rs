@@ -1,5 +1,5 @@
 //! Desktop notifications: session finished/failed, or started waiting for the user (the
-//! daemon's `waiting_since`). Transition logic is pure; sending is `notify-send`.
+//! daemon's `waiting_since`). Transition logic is pure; sending is `protoagent_sys::notify`.
 
 use protoagent_protocol::{SessionInfo, Status};
 use std::collections::HashMap;
@@ -57,20 +57,6 @@ pub fn transitions(seen: &mut HashMap<String, Seen>, sessions: &[SessionInfo]) -
         prev.waiting = waiting;
     }
     notes
-}
-
-/// Fire-and-forget; no notification daemon or no `notify-send` just means no popup.
-pub fn send(summary: &str) {
-    let child = std::process::Command::new("notify-send")
-        .args(["--app-name=protoagent", summary])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    // reap off the UI thread so finished notify-send processes do not linger as zombies
-    if let Ok(mut c) = child {
-        std::thread::spawn(move || c.wait());
-    }
 }
 
 #[cfg(test)]

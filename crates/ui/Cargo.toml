@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 crossbeam-channel = { workspace = true }
 protoagent-protocol = { path = "../protocol" }
+protoagent-sys = { path = "../sys" }
 protoagent-core = { path = "../core" }
 anyhow = { workspace = true }
 iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced"] }

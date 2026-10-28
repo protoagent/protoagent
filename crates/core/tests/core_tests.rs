@@ -461,6 +461,7 @@ fn usage_by_session_counts_cpu() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn cgroup_usage_and_tmp_dir() {
     use protoagent_core::stats::*;
     // своя cgroup не считается «собственным scope» ребёнка
