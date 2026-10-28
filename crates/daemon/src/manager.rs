@@ -444,6 +444,7 @@ impl Manager {
             cmd: cmdline.clone(),
             workdir: workdir.to_string(),
             status: Status::Running,
+            idle: crate::registry::reports_turns(&cmdline),
             exit_code: 0,
             pid: child.pid,
             started_at: protoagent_protocol::now_rfc3339(),
@@ -538,6 +539,11 @@ impl Manager {
                             if (bell || note.is_some())
                                 && session.set_waiting(Some(note.as_deref().unwrap_or("")))
                             {
+                                eprintln!(
+                                    "[state] {}: waiting by {}",
+                                    session.name,
+                                    if bell { "BEL" } else { "OSC notification" }
+                                );
                                 reg.notify();
                             }
                             let added = extractor.feed(&buf[..n]);
@@ -677,10 +683,11 @@ impl Manager {
     /// An agent hook says the session waits for the user, or no longer does.
     pub fn notify(&self, name: &str, kind: NotifyKind, message: &str) -> anyhow::Result<()> {
         let s = self.reg.get(name)?;
+        eprintln!("[state] {name}: hook {kind:?} {message:.80?}");
         let changed = match kind {
-            // shortcut: Stop shows as waiting; review needs the PR state, a later item
-            NotifyKind::Wait | NotifyKind::Stop => s.set_waiting(Some(message)),
-            NotifyKind::Clear => s.set_waiting(None),
+            NotifyKind::Wait => s.set_waiting(Some(message)),
+            NotifyKind::Stop => s.set_idle(true) | s.set_waiting(Some(message)),
+            NotifyKind::Clear => s.set_idle(false) | s.set_waiting(None),
         };
         if changed {
             self.reg.notify();

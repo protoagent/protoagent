@@ -65,7 +65,7 @@ impl ProjectState {
     }
 }
 
-/// Five session states: running / waiting / review / done / error. `info` is the daemon's view
+/// Session states: running / waiting / idle / review / done / error. `info` is the daemon's view
 /// (None = not running); `in_review` = the session has an open PR waiting for review.
 pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> &'static str {
     use protoagent_protocol::Status;
@@ -74,34 +74,20 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> &'static st
     };
     match i.status {
         Status::Failed => "error",
-        Status::Running | Status::Restarting if i.waiting_since.is_empty() => "running",
+        Status::Running | Status::Restarting if i.waiting_since.is_empty() && !i.idle => "running",
         // an agent that stopped work with a PR open waits for the review rather than for us
         _ if in_review => "review",
+        Status::Running | Status::Restarting if i.waiting_since.is_empty() => "idle",
         Status::Running | Status::Restarting => "waiting",
         Status::Stopped => "done",
     }
 }
 
-/// The word next to the dot: "running", "waiting 4m", "review", "done", "exit 1".
-pub fn state_word(state: &str, info: Option<&SessionInfo>, now: i64) -> String {
+/// The word next to the dot: "running", "waiting", "idle", "review", "done", "exit 1".
+pub fn state_word(state: &str, info: Option<&SessionInfo>) -> String {
     match (state, info) {
-        ("waiting", Some(i)) => match parse_rfc3339(&i.waiting_since) {
-            Some(t) => format!("waiting {}", short_dur(now - t)),
-            None => "waiting".into(),
-        },
         ("error", Some(i)) => format!("exit {}", i.exit_code),
         _ => state.into(),
-    }
-}
-
-/// "42s" / "4m" / "3h" / "2d".
-fn short_dur(secs: i64) -> String {
-    let d = secs.max(0);
-    match d {
-        0..=59 => format!("{d}s"),
-        60..=3599 => format!("{}m", d / 60),
-        3600..=86_399 => format!("{}h", d / 3600),
-        _ => format!("{}d", d / 86_400),
     }
 }
 
@@ -732,6 +718,11 @@ mod tests {
             ..Default::default()
         };
         let w = "2026-10-27T10:00:00Z";
+        // between turns of a hooked agent
+        let idle = SessionInfo {
+            idle: true,
+            ..info(Status::Running, 0, "")
+        };
         let cases = [
             (Some(info(Status::Running, 0, "")), false, "running"),
             (Some(info(Status::Restarting, 0, "")), false, "running"),
@@ -747,6 +738,16 @@ mod tests {
             (Some(info(Status::Failed, 1, w)), true, "error"),
             (None, false, "done"),
             (None, true, "review"),
+            (Some(idle.clone()), false, "idle"),
+            (Some(idle.clone()), true, "review"),
+            (
+                Some(SessionInfo {
+                    waiting_since: w.into(),
+                    ..idle.clone()
+                }),
+                false,
+                "waiting",
+            ),
         ];
         for (i, review, want) in cases {
             assert_eq!(
@@ -768,27 +769,15 @@ mod tests {
     }
 
     #[test]
-    fn state_word_and_duration() {
-        let t0 = parse_rfc3339("2026-10-27T10:00:00Z").expect("valid date");
-        let waiting = SessionInfo {
-            waiting_since: "2026-10-27T10:00:00Z".into(),
-            ..Default::default()
-        };
-        let word = |secs| state_word("waiting", Some(&waiting), t0 + secs);
-        assert_eq!(word(5), "waiting 5s");
-        assert_eq!(word(4 * 60 + 59), "waiting 4m");
-        assert_eq!(word(3 * 3600), "waiting 3h");
-        assert_eq!(word(2 * 86_400), "waiting 2d");
-        // clock skew never gives a negative duration
-        assert_eq!(word(-10), "waiting 0s");
+    fn state_word_texts() {
         let failed = SessionInfo {
             status: protoagent_protocol::Status::Failed,
             exit_code: 1,
             ..Default::default()
         };
-        assert_eq!(state_word("error", Some(&failed), t0), "exit 1");
-        for st in ["running", "review", "done"] {
-            assert_eq!(state_word(st, None, t0), st);
+        assert_eq!(state_word("error", Some(&failed)), "exit 1");
+        for st in ["running", "waiting", "idle", "review", "done"] {
+            assert_eq!(state_word(st, None), st);
         }
     }
 

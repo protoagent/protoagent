@@ -157,20 +157,30 @@ fn project_header<'a>(app: &App, c: &'a HomeCard, open: bool, current: bool) -> 
             true,
             Msg::ToggleProject(c.path.clone())
         ),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    // ★ only when pinned (no empty slot before the name); ☆ to pin shows on hover, at the end
+    let star = |shown| {
         glyph(
             if pinned { "★" } else { "☆" },
             11.0,
             if pinned { theme::AMBER_9 } else { theme::S8 },
-            pinned || hover,
-            Msg::PinProject(c.path.clone())
-        ),
-        fit_text(
+            shown,
+            Msg::PinProject(c.path.clone()),
+        )
+    };
+    let r = if pinned { r.push(star(true)) } else { r };
+    let r = r
+        .push(fit_text_font(
             c.name.clone(),
             12.0,
-            if current { theme::FG } else { theme::FG_DIM }
-        ),
-        cnt,
-        glyph(
+            if current { theme::FG } else { theme::FG_DIM },
+            theme::SANS_SEMI,
+        ))
+        .push(cnt)
+        .push(star(hover && !pinned))
+        .push(glyph(
             "+",
             13.0,
             theme::S8,
@@ -178,11 +188,8 @@ fn project_header<'a>(app: &App, c: &'a HomeCard, open: bool, current: bool) -> 
             Msg::NewAdhoc {
                 path: c.path.clone(),
                 agent: app.new_agent.clone(),
-            }
-        ),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
+            },
+        ));
     let dragging = app.proj_drag.is_some();
     let head = mouse_area(
         container(r)
@@ -219,17 +226,6 @@ fn info<'a>(app: &'a App, id: &str) -> Option<&'a protoagent_protocol::SessionIn
     app.sessions.iter().find(|i| i.name == id)
 }
 
-/// "45s" / "4m" / "2h" / "3d": how long a session has been waiting.
-fn waited(since: &str) -> String {
-    let d = data::parse_rfc3339(since).map_or(0, |t| (data::now_secs() - t).max(0));
-    match d {
-        0..=59 => format!("{d}s"),
-        60..=3599 => format!("{}m", d / 60),
-        3600..=86_399 => format!("{}h", d / 3600),
-        _ => format!("{}d", d / 86_400),
-    }
-}
-
 /// Session row: dot, name, one signal (waiting time or `exit N`) or its Ctrl number;
 /// a second line only when there are subagents, a PR or a role.
 fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: bool) -> El<'a> {
@@ -243,11 +239,6 @@ fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, o
         w::kbd(&((n + 1) % 10).to_string())
     } else {
         match i {
-            Some(i) if !i.waiting_since.is_empty() => {
-                w::t(waited(&i.waiting_since), 11.0, theme::AMBER_T)
-                    .font(theme::MONO)
-                    .into()
-            }
             Some(i) if i.exit_code != 0 && i.status != protoagent_protocol::Status::Running => {
                 w::t(format!("exit {}", i.exit_code), 11.0, theme::RED_T)
                     .font(theme::MONO)
@@ -258,7 +249,7 @@ fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, o
     };
     let mut body = column![row![
         w::dot(status),
-        fit_text(title, 13.0, if on { theme::FG } else { theme::FG_DIM }),
+        fit_text_font(title, 13.0, theme::FG, theme::SANS_MEDIUM),
         signal,
     ]
     .spacing(10)
@@ -330,7 +321,7 @@ fn meta_line<'a>(
             p.artifacts
                 .iter()
                 .filter(|x| x.assign == a.id && x.kind == "pr")
-                .filter_map(|x| Some((x.url.as_str(), app.gh.get(&x.url)?.1.as_ref()?)))
+                .filter_map(|x| Some((x.url.as_str(), app.gh.get(&x.url)?.1.as_ref()?.as_ref()?)))
                 .collect()
         })
         .unwrap_or_default();

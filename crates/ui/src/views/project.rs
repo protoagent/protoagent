@@ -168,7 +168,7 @@ pub(super) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option
 fn state_word(p: &ProjectState, a: &Assignment) -> (String, iced::Color) {
     let s = p.dot_status(a);
     (
-        data::state_word(s, p.info_of(&a.id), data::now_secs()),
+        data::state_word(s, p.info_of(&a.id)),
         theme::status_color(s),
     )
 }
@@ -193,7 +193,7 @@ fn pr_summary<'a>(app: &App, p: &ProjectState, a: &Assignment) -> Option<El<'a>>
         .artifacts
         .iter()
         .find(|x| x.assign == a.id && x.kind == "pr")?;
-    let Some((_, Some(st))) = app.gh.get(&x.url) else {
+    let Some((_, Some(Some(st)))) = app.gh.get(&x.url) else {
         return None;
     };
     let (word, color) = match st.state {

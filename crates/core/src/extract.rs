@@ -141,8 +141,12 @@ fn notification(body: &[u8]) -> Option<String> {
         "9" => Some(rest.to_string()),
         // kitty: `99;metadata;payload`
         "99" => Some(rest.split_once(';').map_or("", |(_, p)| p).to_string()),
-        // `777;notify;title;body`
-        "777" => Some(rest.strip_prefix("notify;")?.replacen(';', ": ", 1)),
+        // `777;notify;title;body`; Warp's Claude plugin sends every agent event (session start,
+        // tool done, prompt) as `warp://cli-agent` — telemetry for Warp, not a question
+        "777" => {
+            let body = rest.strip_prefix("notify;")?;
+            (!body.starts_with("warp://")).then(|| body.replacen(';', ": ", 1))
+        }
         _ => None,
     }
 }

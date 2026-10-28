@@ -16,6 +16,12 @@ pub use protoagent_protocol::Status;
 #[error("session \"{0}\" not found")]
 pub struct SessionNotFound(pub String);
 
+/// With Claude hooks (`{hooks}`) the agent reports its turns, so a fresh run starts idle:
+/// nothing to do until the first prompt.
+pub fn reports_turns(cmd: &str) -> bool {
+    cmd.contains(" notify --kind stop")
+}
+
 /// Сессия демона. name = assignment id.
 pub struct Session {
     pub name: String,
@@ -136,6 +142,14 @@ impl Session {
         changed
     }
 
+    /// The agent finished its turn (`true`) or got a prompt (`false`). True if that changed.
+    pub fn set_idle(&self, idle: bool) -> bool {
+        let mut info = self.info.lock().unwrap();
+        let changed = info.idle != idle;
+        info.idle = idle;
+        changed
+    }
+
     /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`)
     /// and SGR mouse wheel/motion reports: the terminal sends those when its pane gains focus
     /// or the pointer scrolls over it, nobody answered anything. Clicks still count.
@@ -148,7 +162,13 @@ impl Session {
         {
             rest = r;
         }
-        !rest.is_empty() && self.set_waiting(None)
+        let cleared = !rest.is_empty() && self.set_waiting(None);
+        if cleared {
+            // which bytes count as an answer: the one thing a log can't reconstruct later
+            let head = String::from_utf8_lossy(&rest[..rest.len().min(24)]);
+            eprintln!("[state] {}: waiting cleared by input {head:?}", self.name);
+        }
+        cleared
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {
@@ -160,6 +180,7 @@ impl Session {
             info.waiting_since.clear();
             info.waiting_msg.clear();
             if s == Status::Running {
+                info.idle = reports_turns(&self.cmd);
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
                 info.pid = self

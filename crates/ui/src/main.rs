@@ -328,7 +328,14 @@ pub struct App {
     /// строк за щелчок колеса с Ctrl (настройки)
     pub ctrl_scroll: u32,
     /// GitHub PR/issue status by url: (fetched or requested at, last status)
-    pub gh: HashMap<String, (std::time::Instant, Option<protoagent_core::github::Status>)>,
+    /// GitHub status by url: `None` while the first fetch runs, `Some(None)` if it failed.
+    pub gh: HashMap<
+        String,
+        (
+            std::time::Instant,
+            Option<Option<protoagent_core::github::Status>>,
+        ),
+    >,
     /// desktop notifications on (settings)
     pub notify: bool,
     pub notify_seen: HashMap<String, notify::Seen>,
@@ -658,7 +665,7 @@ impl App {
                 Task::none()
             }
             Msg::GhStatus(url, st) => {
-                self.gh.insert(url, (std::time::Instant::now(), st));
+                self.gh.insert(url, (std::time::Instant::now(), Some(st)));
                 Task::none()
             }
             msg @ (Msg::Tick

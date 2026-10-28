@@ -106,7 +106,7 @@ fn pane_head<'a>(app: &'a App, id: &'a str, focused: bool) -> El<'a> {
     let (dot, word) = match found {
         Some((p, a)) if cs == "running" => {
             let st = p.dot_status(a);
-            (st, data::state_word(st, p.info_of(&a.id), data::now_secs()))
+            (st, data::state_word(st, p.info_of(&a.id)))
         }
         _ => (cs, String::new()),
     };

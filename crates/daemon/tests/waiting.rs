@@ -106,5 +106,13 @@ kind = "none"
     let s = wait("Notify wait", &waiting);
     assert_eq!(s.waiting_msg, "Claude needs your permission");
 
+    // Stop: the turn ended — waiting, and idle once the user answers; a prompt makes it busy
+    notify(&mut c, NotifyKind::Clear, "");
+    wait("prompt: busy", &|s| !waiting(s) && !s.idle);
+    notify(&mut c, NotifyKind::Stop, "done");
+    wait("Stop: waiting and idle", &|s| waiting(s) && s.idle);
+    c.input("w", b"\x15\r").unwrap();
+    wait("answered: idle", &|s| !waiting(s) && s.idle);
+
     manager.delete("w").unwrap();
 }

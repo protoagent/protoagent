@@ -139,6 +139,9 @@ pub struct SessionInfo {
     /// What the agent said when it started waiting (hook message, OSC notification).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waiting_msg: String,
+    /// The agent reports its turns (Claude hooks) and sits between them: alive, not working.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
     /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_total: u64,
@@ -272,7 +275,7 @@ pub enum Request {
 pub enum NotifyKind {
     /// the agent asks for something (Claude `Notification` hook)
     Wait,
-    /// the agent finished its turn (Claude `Stop` hook); shown as waiting for now
+    /// the agent finished its turn (Claude `Stop` hook): waiting, then idle once answered
     Stop,
     /// the user answered (Claude `UserPromptSubmit` hook)
     Clear,
@@ -506,23 +509,41 @@ pub struct WireRequest {
 /// дочерними — Claude тогда выключает сохранение истории («Transcript saving
 /// is off — inherited CLAUDE_CODE_CHILD_SESSION»). Пользовательская
 /// конфигурация (CLAUDE_CONFIG_DIR, ANTHROPIC_*, CLAUDE_CODE_USE_* …) не трогается.
+///
+/// Also the identity of the terminal the daemon was started from: agents run in protoagent's
+/// terminal, not there. Inherited `TERM_PROGRAM=WarpTerminal` + `WARP_*` made Claude's Warp
+/// plugin print an OSC 777 for every agent event.
 pub fn is_foreign_session_var(name: &str) -> bool {
     matches!(
         name,
-        "CLAUDECODE" | "AI_AGENT" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "OPENCODE" | "OPENCODE_PID"
-    ) || (name.starts_with("CLAUDE_CODE_")
-        && [
-            "SESSION",
-            "ENTRYPOINT",
-            "MESSAGING",
-            "BRIDGE",
-            "EXECPATH",
-            "VERSION",
-            "SSE_PORT",
-            "CHILD",
-        ]
-        .iter()
-        .any(|m| name.contains(m)))
+        "CLAUDECODE"
+            | "AI_AGENT"
+            | "CLAUDE_PID"
+            | "CLAUDE_EFFORT"
+            | "OPENCODE"
+            | "OPENCODE_PID"
+            | "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+            | "TERM_SESSION_ID"
+            | "ITERM_SESSION_ID"
+            | "KITTY_WINDOW_ID"
+            | "KITTY_PID"
+            | "WT_SESSION"
+    ) || name.starts_with("WARP_")
+        || name.starts_with("GHOSTTY_")
+        || (name.starts_with("CLAUDE_CODE_")
+            && [
+                "SESSION",
+                "ENTRYPOINT",
+                "MESSAGING",
+                "BRIDGE",
+                "EXECPATH",
+                "VERSION",
+                "SSE_PORT",
+                "CHILD",
+            ]
+            .iter()
+            .any(|m| name.contains(m)))
 }
 
 /// Имена таких переменных в текущем окружении.
