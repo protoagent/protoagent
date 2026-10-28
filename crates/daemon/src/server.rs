@@ -74,10 +74,7 @@ pub fn run() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         sock.display()
     );
-    let _ = std::fs::write(
-        protoagent_core::paths::home().join("daemon.pid"),
-        daemon_pid.to_string(),
-    );
+    let _ = protoagent_protocol::client::write_daemon_pid(daemon_pid);
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
