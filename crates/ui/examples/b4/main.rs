@@ -105,7 +105,7 @@ pub struct App {
 impl App {
     fn new() -> (Self, Task<Msg>) {
         let mut app = App::fresh();
-        app.pulse = std::env::var("B4_PULSE").as_deref() != Ok("off");
+        app.pulse = !matches!(c::pulse_mode(), "off" | "canvas" | "canvas15");
         let task = if std::env::var_os("B4_SHOT").is_some() {
             app.shots = shot_plan();
             app.pulse = false;
@@ -352,6 +352,13 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
+        let t0 = Instant::now();
+        let v = self.view_inner();
+        c::prof::add(&c::prof::VIEW_NS, &c::prof::VIEW_N, t0);
+        v
+    }
+
+    fn view_inner(&self) -> Element<'_, Msg> {
         let main: El<'_> = match self.screen {
             Screen::Today => self.today(),
             Screen::Project => self.project(),
@@ -466,7 +473,7 @@ impl App {
                     ]
                 ),
                 grp(
-                    "Pulse",
+                    "App tick",
                     vec![
                         b("on", self.pulse, Msg::Pulse(true)),
                         b("off", !self.pulse, Msg::Pulse(false))
@@ -555,6 +562,30 @@ fn shot_plan() -> Vec<Shot> {
 }
 
 fn main() -> iced::Result {
+    if std::env::var_os("B4_PROF").is_some() {
+        std::thread::spawn(|| {
+            use c::prof::*;
+            use std::sync::atomic::Ordering::Relaxed;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let (vn, vt, cn, ct, dn) = (
+                    VIEW_N.swap(0, Relaxed),
+                    VIEW_NS.swap(0, Relaxed),
+                    CUT_N.swap(0, Relaxed),
+                    CUT_NS.swap(0, Relaxed),
+                    DRAW_N.swap(0, Relaxed),
+                );
+                eprintln!(
+                    "per s: view {:.0}× {:.2} ms each, of it cut {:.0}× ({:.2} ms per view) | mark draws {:.0}",
+                    vn as f64 / 2.0,
+                    vt as f64 / vn.max(1) as f64 / 1e6,
+                    cn as f64 / 2.0,
+                    ct as f64 / vn.max(1) as f64 / 1e6,
+                    dn as f64 / 2.0
+                );
+            }
+        });
+    }
     use protoagent_ui_lib::theme;
     iced::application(App::new, App::update, App::view)
         .title("protoagent · B4 gallery")

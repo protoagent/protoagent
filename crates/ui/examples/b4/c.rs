@@ -56,7 +56,52 @@ pub fn fit<'a>(s: impl Into<String>, size: f32, color: Color, font: iced::Font) 
     .into()
 }
 
+/// profiling counters: view() and cut() time / calls, printed by main every 2 s (B4_PROF=1)
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static VIEW_NS: AtomicU64 = AtomicU64::new(0);
+    pub static VIEW_N: AtomicU64 = AtomicU64::new(0);
+    pub static CUT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CUT_N: AtomicU64 = AtomicU64::new(0);
+    pub static DRAW_N: AtomicU64 = AtomicU64::new(0);
+    pub fn add(ns: &AtomicU64, n: &AtomicU64, t: std::time::Instant) {
+        ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        n.fetch_add(1, Relaxed);
+    }
+}
+
+/// Animation mode from B4_PULSE (CPU measured at 144 Hz, docs in the PR):
+/// canvas15 (default) — the mark redraws itself at 15 Hz, the app gets no message: ~1.8 %;
+/// canvas — same on every frame: ~12 % (full-window redraws); on — app tick at 15 Hz: ~3.6 %;
+/// frames — app message every frame: ~29 %; off — static ring: 0.
+pub fn pulse_mode() -> &'static str {
+    static M: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::env::var("B4_PULSE").unwrap_or_else(|_| "canvas15".into()))
+}
+
 fn cut(s: &str, max: f32, size: f32, font: iced::Font) -> String {
+    let t0 = std::time::Instant::now();
+    // B4_FITCACHE=0 turns the cache off for comparison: layout then re-measures every visible
+    // line by binary search on every frame (0.9 ms per frame here vs 0.02 ms cached)
+    let r = if std::env::var("B4_FITCACHE").as_deref() != Ok("0") {
+        // same text, width and size give the same cut: measure once
+        type Key = (String, u32, u32, iced::Font);
+        thread_local!(static CACHE: std::cell::RefCell<std::collections::HashMap<Key, String>> = Default::default());
+        let k = (s.to_string(), max.to_bits(), size.to_bits(), font);
+        CACHE.with(|c| {
+            c.borrow_mut()
+                .entry(k)
+                .or_insert_with(|| cut_measured(s, max, size, font))
+                .clone()
+        })
+    } else {
+        cut_measured(s, max, size, font)
+    };
+    prof::add(&prof::CUT_NS, &prof::CUT_N, t0);
+    r
+}
+
+fn cut_measured(s: &str, max: f32, size: f32, font: iced::Font) -> String {
     use iced::advanced::text::{self as at, Paragraph as _};
     let width = |t: &str| {
         <iced::Renderer as at::Renderer>::Paragraph::with_text(at::Text {
@@ -151,8 +196,35 @@ struct Mark {
     phase: f32,
 }
 
+fn self_animated() -> bool {
+    pulse_mode().starts_with("canvas")
+}
+
 impl canvas::Program<Msg> for Mark {
     type State = ();
+    /// canvas modes: the waiting mark animates itself by asking for redraws; the app gets no
+    /// message, so view() and layout do not run, only drawing
+    fn update(
+        &self,
+        _: &mut (),
+        event: &canvas::Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<Msg>> {
+        if !(self_animated() && matches!(self.kind, MarkKind::S(St::Wait))) {
+            return None;
+        }
+        match event {
+            canvas::Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                Some(if pulse_mode() == "canvas15" {
+                    canvas::Action::request_redraw_at(*now + std::time::Duration::from_millis(66))
+                } else {
+                    canvas::Action::request_redraw()
+                })
+            }
+            _ => None,
+        }
+    }
     fn draw(
         &self,
         _: &(),
@@ -162,6 +234,17 @@ impl canvas::Program<Msg> for Mark {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         use canvas::{Path, Stroke};
+        prof::DRAW_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let phase = if self_animated() {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            T0.get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs_f32()
+                / 1.6
+                % 1.0
+        } else {
+            self.phase
+        };
         let mut f = canvas::Frame::new(renderer, b.size());
         let c = f.center();
         match self.kind {
@@ -170,7 +253,7 @@ impl canvas::Program<Msg> for Mark {
             MarkKind::S(St::Wait) => {
                 // canvas clips to its 8 px box, so the pulse breathes inside the ring instead
                 // of the CSS halo outside it
-                let a = 0.35 * (1.0 - (self.phase * std::f32::consts::TAU).cos()) / 2.0;
+                let a = 0.35 * (1.0 - (phase * std::f32::consts::TAU).cos()) / 2.0;
                 f.fill(&Path::circle(c, 3.0), Color { a, ..WAIT });
                 f.stroke(
                     &Path::circle(c, 3.0),
