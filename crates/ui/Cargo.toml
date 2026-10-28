@@ -27,3 +27,7 @@ libc = { workspace = true }
 regex = { workspace = true }
 arboard = "3"
 tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }
+
+[dev-dependencies]
+# the B4 gallery (examples/b4) draws octicons; the app does not need svg yet
+iced = { version = "0.14", features = ["svg"] }

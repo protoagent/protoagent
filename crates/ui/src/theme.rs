@@ -269,13 +269,13 @@ impl Density {
     }
 }
 
-/// Status dot colour: the five session states (`data::session_state`; "review" is B4's
-/// ready, anything else is done), plus "ok" and "restarting" for the daemon and node dots.
+/// Status dot colour: the five session states (`SessionState::label`; anything else is
+/// done), plus "ok" and "restarting" for the daemon and node dots.
 pub fn status_color(status: &str) -> Color {
     match status {
         "running" => RUN,
         "waiting" | "restarting" => WAIT,
-        "review" => READY,
+        "ready" => READY,
         "error" | "failed" | "oom-killed" => ERR,
         "ok" => OK,
         _ => DONE,

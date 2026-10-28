@@ -91,15 +91,6 @@ impl App {
                 term_cmd(&id, TermCmd::Input(bytes));
                 Task::none()
             }
-            Msg::Blink => {
-                for t in self.ws.terms.values() {
-                    let mut s = t.shared.lock().unwrap();
-                    let on = !s.blink_on;
-                    s.set_blink(on);
-                }
-                Task::none()
-            }
-
             _ => Task::none(),
         }
     }

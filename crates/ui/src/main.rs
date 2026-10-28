@@ -248,7 +248,6 @@ pub enum Msg {
     TermCopy,
     /// второй шаг отправки из редактора: Enter отдельной записью
     TermSendRaw(String, Vec<u8>),
-    Blink,
     // вкладки и панели
     ShowTerminals,
     SelectTab(usize),
@@ -289,9 +288,8 @@ pub struct App {
     pub inspector_open: bool,
     /// Ctrl зажат — в списке сессий подсказки Ctrl+1…0
     pub ctrl_held: bool,
-    /// курсор мигает, только пока окно в фокусе и недавно был ввод
+    /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
-    pub last_input: std::time::Instant,
     pub inspector_tab: InspectorTab,
     pub art_filter: Option<String>,
     pub palette: palette::Palette,
@@ -312,6 +310,8 @@ pub struct App {
     pub project_order: Vec<String>,
     pub pinned: std::collections::BTreeSet<String>,
     pub collapsed: std::collections::BTreeSet<String>,
+    /// ready sessions already looked at (`UiState::seen_ready`)
+    pub seen_ready: std::collections::BTreeMap<String, String>,
     /// project header being dragged, the header under the cursor (drop goes before it)
     pub proj_drag: Option<String>,
     pub proj_drop: Option<String>,
@@ -362,7 +362,6 @@ impl Default for App {
             inspector_open: true,
             ctrl_held: false,
             window_focused: true,
-            last_input: std::time::Instant::now(),
             inspector_tab: InspectorTab::default(),
             art_filter: None,
             palette: palette::Palette::default(),
@@ -380,6 +379,7 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
+            seen_ready: Default::default(),
             proj_drag: None,
             proj_drop: None,
             proj_hover: None,
@@ -438,6 +438,7 @@ impl App {
             project_order: ui.project_order.clone(),
             pinned: ui.pinned.clone(),
             collapsed: ui.collapsed.clone(),
+            seen_ready: ui.seen_ready.clone(),
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             notify: ui.notify,
@@ -548,6 +549,7 @@ impl App {
                 project_order: self.project_order.clone(),
                 pinned: self.pinned.clone(),
                 collapsed: self.collapsed.clone(),
+                seen_ready: self.seen_ready.clone(),
                 ..self.saved.clone()
             };
         }
@@ -569,6 +571,7 @@ impl App {
             project_order: self.project_order.clone(),
             pinned: self.pinned.clone(),
             collapsed: self.collapsed.clone(),
+            seen_ready: self.seen_ready.clone(),
         }
     }
 
@@ -634,9 +637,6 @@ impl App {
                 None
             }));
         }
-        if self.blinking() {
-            subs.push(iced::time::every(std::time::Duration::from_millis(530)).map(|_| Msg::Blink));
-        }
         for t in self.ws.terms.values() {
             subs.push(termworker::subscription(t));
         }
@@ -644,9 +644,6 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        if matches!(msg, Msg::KeyInput(..) | Msg::Term(..)) {
-            self.last_input = std::time::Instant::now();
-        }
         let task = Task::batch([self.handle(msg), self.gh_poll()]);
         self.sync_visible();
         let ui = self.ui_state();
@@ -754,8 +751,7 @@ impl App {
             | Msg::TermKey(..)
             | Msg::TermPaste
             | Msg::TermCopy
-            | Msg::TermSendRaw(..)
-            | Msg::Blink) => self.handle_term(msg),
+            | Msg::TermSendRaw(..)) => self.handle_term(msg),
             msg @ (Msg::ShowTerminals
             | Msg::SelectTab(..)
             | Msg::CloseTab(..)
@@ -833,14 +829,6 @@ impl App {
         }
     }
 
-    /// Подписка Blink: в простое (окно без фокуса, 10 с без ввода) окно не перерисовывается 2 раза/с.
-    fn blinking(&self) -> bool {
-        self.screen == Screen::Terminal
-            && !self.ws.is_empty()
-            && self.window_focused
-            && self.last_input.elapsed() < std::time::Duration::from_secs(10)
-    }
-
     /// Видимы панели активной вкладки на экране терминалов.
     /// Refreshes GitHub status of PR/issue artifacts the inspector shows, at most
     /// once per TTL per url; the in-flight request is marked by bumping the time.
@@ -881,17 +869,6 @@ impl App {
             let mut s = t.shared.lock().unwrap();
             if s.visible != on {
                 s.visible = on;
-            }
-        }
-    }
-
-    fn cursor_steady(&mut self) {
-        if !self.blinking() {
-            for t in self.ws.terms.values() {
-                let mut s = t.shared.lock().unwrap();
-                if !s.blink_on {
-                    s.set_blink(true);
-                }
             }
         }
     }
