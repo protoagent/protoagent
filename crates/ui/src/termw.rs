@@ -103,8 +103,6 @@ pub struct TermShared {
     pub gen: u64,
     /// панель в фокусе: сплошной курсор (иначе — контур)
     pub focused: bool,
-    /// фаза мигания курсора (переключает подписка окна)
-    pub blink_on: bool,
     pub hover_link: Option<Link>,
     /// панель на экране; вывод скрытой не будит UI (окно пересобирается и рисует кадр впустую)
     pub visible: bool,
@@ -126,7 +124,6 @@ impl TermShared {
             pending_pty: None,
             gen: 0,
             focused: true,
-            blink_on: true,
             hover_link: None,
             visible: true,
         }
@@ -250,10 +247,6 @@ impl TermShared {
         if self.term.selection.take().is_some() {
             self.touch();
         }
-    }
-
-    pub fn set_blink(&mut self, on: bool) {
-        self.blink_on = on;
     }
 
     fn wraps(&self, row: usize) -> bool {

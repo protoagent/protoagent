@@ -6,6 +6,15 @@ impl App {
     pub(crate) fn handle_sessions(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::SelectSession { path, id } => {
+                // opening a ready session in the inspector takes it out of `needs_me`
+                let ready = self.find(&id).and_then(|(_, a)| {
+                    (self.live.dot_status(a) == data::SessionState::Ready).then(|| {
+                        protoagent_ui_lib::model::state_since(self.live.info_of(&id)).to_string()
+                    })
+                });
+                if let Some(since) = ready {
+                    self.seen_ready.insert(id.clone(), since);
+                }
                 self.selected = Some((path, id));
                 self.inspector_open = true;
                 Task::none()

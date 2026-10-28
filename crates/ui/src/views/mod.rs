@@ -169,7 +169,7 @@ fn agent_glyph(agent: &str) -> String {
 /// claude terracotta, opencode light, others grey. Name in the tooltip.
 fn agent_badge<'a>(agent: &str) -> El<'a> {
     let (bg, fg) = if agent.starts_with("claude") {
-        (iced::Color::from_rgb8(0xd9, 0x77, 0x57), iced::Color::WHITE)
+        (theme::AGENT_CLAUDE, theme::AGENT_CLAUDE_FG)
     } else if agent.starts_with("opencode") {
         (theme::S12, theme::S1)
     } else {

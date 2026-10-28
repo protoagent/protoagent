@@ -65,8 +65,12 @@ pub(super) fn rail(app: &App) -> El<'_> {
             theme::FG_FAINT
         ),
         space::horizontal(),
-        w::kbd("Alt ↑↓"),
-        w::kbd("Ctrl 1–9"),
+        w::kbd(crate::keys_table::key_of(
+            crate::keys_table::Action::StepSession
+        )),
+        w::kbd(crate::keys_table::key_of(
+            crate::keys_table::Action::SessionByNumber
+        )),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
@@ -248,7 +252,7 @@ fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, o
         }
     };
     let mut body = column![row![
-        w::dot(status),
+        w::dot(status.label()),
         fit_text_font(title, 13.0, theme::FG, theme::SANS_MEDIUM),
         signal,
     ]

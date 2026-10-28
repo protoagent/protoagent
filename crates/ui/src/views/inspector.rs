@@ -11,11 +11,11 @@ pub(super) fn inspector(app: &App) -> El<'_> {
             // полный заголовок с переносом, без обрезки
             w::bold(session_label(p, a).0, 12.5, theme::FG),
             row![
-                w::dot(p.dot_status(a)),
+                w::dot(p.dot_status(a).label()),
                 w::t(
                     data::state_word(p.dot_status(a), p.info_of(&a.id)),
                     11.0,
-                    theme::status_color(p.dot_status(a))
+                    theme::status_color(p.dot_status(a).label())
                 ),
                 w::t(short(&p.info.name, fit(220.0, 11.0)), 11.0, theme::FG_DIM),
                 w::tag(&a.agent, false),
