@@ -12,6 +12,7 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Timeout};
+use protoagent_protocol::{ScreenLine, Segment, TermColor};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -105,6 +106,68 @@ impl Screen {
             cols: cols.max(1) as usize,
             rows: rows.max(1) as usize,
         });
+    }
+
+    /// The last `n` rows down to the last non-blank one on the screen (blank rows under a
+    /// short output are not a tail), history included when `n` reaches past the screen. Reads
+    /// the grid as it is: a peek must not resize the PTY, or the agent's TUI redraws.
+    pub fn styled_tail(&self, n: usize) -> Vec<ScreenLine> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let trailing = |line: i32| {
+            let row = &grid[Line(line)];
+            (0..cols)
+                .rev()
+                .find(|&c| !is_blank(&row[Column(c)]))
+                .map_or(0, |c| c + 1)
+        };
+        let Some(last) = (0..grid.screen_lines() as i32)
+            .rev()
+            .find(|&l| trailing(l) > 0)
+        else {
+            return Vec::new();
+        };
+        let first = (last + 1 - n as i32).max(-(grid.history_size() as i32));
+        (first..=last)
+            .map(|line| {
+                let row = &grid[Line(line)];
+                let mut segs: Vec<Segment> = Vec::new();
+                for c in 0..trailing(line) {
+                    let cell = &row[Column(c)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let style = Segment {
+                        text: String::new(),
+                        fg: term_color(cell.fg),
+                        bg: term_color(cell.bg),
+                        bold: cell.flags.contains(Flags::BOLD),
+                        inverse: cell.flags.contains(Flags::INVERSE),
+                    };
+                    let seg = match segs.last_mut() {
+                        Some(l)
+                            if (l.fg, l.bg, l.bold, l.inverse)
+                                == (style.fg, style.bg, style.bold, style.inverse) =>
+                        {
+                            l
+                        }
+                        _ => {
+                            segs.push(style);
+                            segs.last_mut().expect("just pushed")
+                        }
+                    };
+                    seg.text.push(if cell.flags.contains(Flags::HIDDEN) {
+                        ' '
+                    } else {
+                        cell.c
+                    });
+                    if let Some(zw) = cell.zerowidth() {
+                        seg.text.extend(zw);
+                    }
+                }
+                segs
+            })
+            .collect()
     }
 
     /// Escape sequences that recreate the current state in a blank terminal of the same size.
@@ -289,6 +352,19 @@ impl Pen {
     }
 }
 
+/// The wire colour of a cell; the terminal's defaults are `None`.
+fn term_color(c: Color) -> Option<TermColor> {
+    match c {
+        Color::Named(n) if (n as usize) < 16 => Some(TermColor::Index(n as u8)),
+        Color::Named(n) if (NamedColor::DimBlack..=NamedColor::DimWhite).contains(&n) => Some(
+            TermColor::Index((n as usize - NamedColor::DimBlack as usize) as u8),
+        ),
+        Color::Named(_) => None,
+        Color::Indexed(i) => Some(TermColor::Index(i)),
+        Color::Spec(rgb) => Some(TermColor::Rgb([rgb.r, rgb.g, rgb.b])),
+    }
+}
+
 fn sgr_color(out: &mut String, c: Color, fg: bool) {
     let base = if fg { 30 } else { 40 };
     match c {
@@ -346,6 +422,36 @@ mod tests {
         );
         let p = r.term.grid().cursor.point;
         assert_eq!((p.line.0, p.column.0), (1, 2));
+    }
+
+    #[test]
+    fn styled_tail_merges_cells_of_one_style() {
+        let mut s = Screen::new(20, 6);
+        s.feed(b"one\r\n\x1b[1;32mgr\x1b[22meen\x1b[0m \x1b[48;5;200mx\x1b[0m\r\n\x1b[7m\xe2\x9d\xaf 1. Yes\x1b[0m");
+        let tail = s.styled_tail(2);
+        let seg = |text: &str, fg, bg, bold| Segment {
+            text: text.into(),
+            fg,
+            bg,
+            bold,
+            inverse: false,
+        };
+        let green = Some(TermColor::Index(2));
+        assert_eq!(
+            tail[0],
+            vec![
+                seg("gr", green, None, true),
+                seg("een", green, None, false),
+                seg(" ", None, None, false),
+                seg("x", None, Some(TermColor::Index(200)), false),
+            ]
+        );
+        assert_eq!(tail[1].len(), 1);
+        assert!(tail[1][0].inverse);
+        assert_eq!(tail[1][0].text, "\u{276f} 1. Yes");
+        // blank rows under the output are not part of the tail; history is
+        assert_eq!(s.styled_tail(10).len(), 3);
+        assert!(Screen::new(5, 2).styled_tail(3).is_empty());
     }
 
     #[test]

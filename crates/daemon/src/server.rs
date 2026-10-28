@@ -241,6 +241,13 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             Ok(v) => json_ok(v),
             Err(e) => error_response(&e),
         },
+        Request::Screen { name, lines } => match manager.reg.get(&name) {
+            Ok(s) => json_ok(
+                serde_json::to_value(s.screen.lock().unwrap().styled_tail(lines as usize))
+                    .unwrap_or_default(),
+            ),
+            Err(e) => error_response(&e),
+        },
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => wrap_ok(manager.restart(&name, profile)),
         Request::Delete { name } => wrap_ok(manager.delete(&name)),

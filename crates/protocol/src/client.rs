@@ -210,7 +210,9 @@ impl Connection {
                 Ok(r) => r,
                 Err(_) => continue, // неизвестные события игнорируем
             };
-            if resp.id != want_id {
+            // id 0: the daemon could not parse the request (an action an old daemon does not
+            // know); requests on a connection are sequential, so it answers this one
+            if resp.id != want_id && !(resp.id == 0 && !resp.ok) {
                 continue;
             }
             if !resp.ok {
@@ -339,6 +341,19 @@ impl Connection {
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;
         Ok(resp.data.unwrap_or(serde_json::json!([])))
+    }
+
+    /// The last `lines` rows of the session's screen as styled segments. An old daemon
+    /// answers with an error.
+    pub fn screen(&mut self, name: &str, lines: u16) -> Result<Vec<crate::ScreenLine>> {
+        let resp = self.call(&Request::Screen {
+            name: name.into(),
+            lines,
+        })?;
+        Ok(match resp.data {
+            Some(d) => serde_json::from_value(d)?,
+            None => Vec::new(),
+        })
     }
 
     /// Sends signal `sig` to the session's process.
@@ -603,5 +618,24 @@ mod tests {
         assert!(stale_record("42\n"));
         assert!(!stale_record("42\n-\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unparsed_request_error_answers_the_call() {
+        // an old daemon answers an action it does not know with id 0
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let _ = read_frame(&mut daemon);
+            write_json(
+                &mut daemon,
+                &super::super::Response {
+                    error: Some("unknown variant".into()),
+                    ..Default::default()
+                },
+            )
+        });
+        let mut conn = Connection { stream, next: 0 };
+        let e = conn.screen("s", 5).unwrap_err();
+        assert!(e.to_string().contains("unknown variant"));
     }
 }

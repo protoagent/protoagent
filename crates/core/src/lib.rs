@@ -3,6 +3,7 @@ pub mod daemon;
 pub mod detect;
 pub mod extract;
 pub mod github;
+pub mod menu;
 pub mod paths;
 pub mod profiles;
 pub mod stats;

@@ -261,12 +261,57 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
     },
+    /// The last `lines` rows of the session's screen as styled text ([`ScreenLine`]s), read
+    /// from the daemon's grid without resizing it. An old daemon rejects it.
+    Screen {
+        name: String,
+        lines: u16,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail
         #[serde(default)]
         after_off: u64,
     },
+}
+
+/// One row of a [`Request::Screen`] answer: adjacent cells with the same style are one segment.
+pub type ScreenLine = Vec<Segment>;
+
+/// Text of one style. On the wire `{"text":"Yes","fg":2,"bold":true}`; default fields are
+/// left out, so plain text is `{"text":"…"}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Segment {
+    pub text: String,
+    /// `None` = the terminal's default foreground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<TermColor>,
+    /// `None` = the terminal's default background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<TermColor>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bold: bool,
+    /// SGR 7: draw with `fg` and `bg` swapped (defaults included).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inverse: bool,
+}
+
+/// A cell colour. On the wire a number is an xterm palette index — 0–7 the ANSI colours,
+/// 8–15 their bright variants (the UI maps both to its terminal palette), 16–255 the 6×6×6
+/// cube and grey ramp — and `[r, g, b]` is a true colour. Dim named colours arrive as their
+/// base index.
+///
+/// ```
+/// use protoagent_protocol::{Segment, TermColor};
+///
+/// let s = Segment { text: "ok".into(), fg: Some(TermColor::Index(2)), bg: Some(TermColor::Rgb([1, 2, 3])), ..Default::default() };
+/// assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"text":"ok","fg":2,"bg":[1,2,3]}"#);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TermColor {
+    Index(u8),
+    Rgb([u8; 3]),
 }
 
 /// What a [`Request::Notify`] reports.
