@@ -179,13 +179,10 @@ kind = "none"
 
     // ноль зомби после остановки
     std::thread::sleep(Duration::from_millis(100));
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", info.pid)).ok();
-    if let Some(s) = stat {
-        if let Some(rest) = s.rsplit_once(')') {
-            let f: Vec<&str> = rest.1.split_whitespace().collect();
-            assert!(f.first() != Some(&"Z"), "зомби-процесс после stop");
-        }
-    }
+    assert!(
+        !protoagent_sys::proc_info(info.pid).is_some_and(|p| p.zombie),
+        "зомби-процесс после stop"
+    );
 
     // лог сохранился
     let tail = session.log.lock().unwrap().tail(4096);

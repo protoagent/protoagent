@@ -17,12 +17,9 @@ const BYTES: u64 = if cfg!(debug_assertions) {
 };
 
 fn rss_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap()
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
-        .and_then(|v| v.split_whitespace().next()?.parse().ok())
-        .unwrap()
+    protoagent_sys::proc_info(std::process::id() as i32)
+        .expect("own process is readable")
+        .rss_kb
 }
 
 #[test]

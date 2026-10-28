@@ -1,6 +1,7 @@
 //! Invariant 3 (PLAN §4.5.7): `kill -9` of the agent → zero zombies, the process group is
 //! clean (even children that ignore SIGHUP), status failed, resume brings it back.
-//! Separate file: PROTOAGENT_HOME is process-global.
+//! Separate file: PROTOAGENT_HOME is process-global. Linux-only: needs a subreaper.
+#![cfg(target_os = "linux")]
 
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
@@ -9,18 +10,12 @@ use std::time::{Duration, Instant};
 
 fn stat(pid: i32) -> Option<(char, i32, i32)> {
     // (state, ppid, pgrp)
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = s.rsplit_once(')')?.1;
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    Some((f[0].chars().next()?, f[1].parse().ok()?, f[2].parse().ok()?))
+    let p = protoagent_sys::proc_info(pid)?;
+    Some((if p.zombie { 'Z' } else { 'S' }, p.ppid, p.pgid))
 }
 
 fn procs() -> Vec<i32> {
-    std::fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .collect()
+    protoagent_sys::pids()
 }
 
 fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
@@ -38,7 +33,7 @@ fn kill9_leaves_no_zombies_and_resume_works() {
     std::fs::create_dir_all(home.join("logs")).unwrap();
     std::env::set_var("PROTOAGENT_HOME", &home);
     // like the daemon: grandchildren reparent to us, not to init
-    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    protoagent_sys::become_subreaper().expect("subreaper");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

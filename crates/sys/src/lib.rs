@@ -1,0 +1,94 @@
+//! The only place with `#[cfg(target_os)]`: process table, reaping, desktop helpers.
+//! Each build has exactly one implementation (`linux.rs` or `macos.rs`) with the same free
+//! functions; this crate knows OS facts only, policy stays in the crates above it.
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+/// One process as the OS reports it.
+#[derive(Debug, Clone, Default)]
+pub struct ProcInfo {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub sid: i32,
+    pub zombie: bool,
+    pub comm: String,
+    pub rss_kb: u64,
+    /// user + system time, reaped children included
+    pub cpu_ms: u64,
+    /// bytes read from / written to storage, reaped children included; 0 if unreadable
+    pub disk_read: u64,
+    pub disk_write: u64,
+}
+
+/// All processes that can be read (one pass: stats, detect, health).
+pub fn processes() -> Vec<ProcInfo> {
+    pids().into_iter().filter_map(proc_info).collect()
+}
+
+/// `waitid(P_ALL, WEXITED | WNOWAIT)`: blocks until a child exits and returns its pid
+/// without reaping it, so the caller can leave children it does not own to their waiter.
+pub fn peek_exited() -> std::io::Result<Option<i32>> {
+    // SAFETY: siginfo_t is plain data, all-zero is a valid value.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, writable siginfo_t that outlives the call.
+    let rc = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid succeeded with WEXITED, so the kernel filled the child fields.
+    let pid = unsafe { info.si_pid() };
+    Ok((pid > 0).then_some(pid))
+}
+
+/// Run a helper without waiting for it; reap it off-thread so it does not linger as a zombie.
+fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sees_itself() {
+        let me = std::process::id() as i32;
+        let p = super::proc_info(me).expect("own process is readable");
+        // SAFETY: getsid/getpgid only read process attributes.
+        let (sid, pgid) = unsafe { (libc::getsid(0), libc::getpgid(0)) };
+        assert_eq!((p.pid, p.sid, p.pgid, p.zombie), (me, sid, pgid, false));
+        assert!(p.ppid > 0 && p.rss_kb > 0 && !p.comm.is_empty(), "{p:?}");
+        assert!(super::pids().contains(&me));
+        assert!(super::processes().iter().any(|p| p.pid == me));
+        assert!(!super::args(me).expect("own argv").is_empty());
+        assert!(super::env(me)
+            .expect("own env")
+            .iter()
+            .any(|kv| kv.contains('=')));
+    }
+
+    #[test]
+    fn peek_exited_leaves_the_child_to_its_waiter() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id() as i32;
+        // other tests may spawn children too; wait until ours shows up
+        loop {
+            match super::peek_exited() {
+                Ok(Some(p)) if p == pid => break,
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => panic!("waitid: {e}"),
+            }
+        }
+        // not reaped: wait() still gets the status
+        assert!(child.wait().expect("child still waitable").success());
+    }
+}

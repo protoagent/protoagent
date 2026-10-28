@@ -46,9 +46,9 @@ pub fn daemon_pid() -> Option<i32> {
         .parse()
         .ok()?;
     // зомби (вышел, но родитель ещё не собрал) — уже не демон
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
-    (state != "Z").then_some(pid)
+    protoagent_sys::proc_info(pid)
+        .filter(|p| !p.zombie)
+        .map(|p| p.pid)
 }
 
 /// Демон работает на старом коде: его бинарь с тех пор пересобрали

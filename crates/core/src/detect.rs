@@ -401,22 +401,12 @@ fn scan_live() -> std::collections::HashMap<String, String> {
         }
     };
     let me = std::process::id() as i32;
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for e in dir.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
+    for pid in protoagent_sys::pids() {
         if pid == me {
             continue; // сам читатель (UI/CLI) мог унаследовать id — он не владелец
         }
         // аргументы агента
-        if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-            let args: Vec<String> = cmd
-                .split(|b| *b == 0)
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
+        if let Some(args) = protoagent_sys::args(pid) {
             let prog = args
                 .first()
                 .and_then(|a| a.rsplit('/').next())
@@ -436,15 +426,13 @@ fn scan_live() -> std::collections::HashMap<String, String> {
             }
         }
         // дочерние процессы claude: id сессии в окружении
-        if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
-            for kv in env.split(|b| *b == 0) {
-                if let Some(id) = kv.strip_prefix(b"CLAUDE_CODE_SESSION_ID=") {
-                    let id = String::from_utf8_lossy(id).into_owned();
-                    if !id.is_empty() {
-                        put(id, host_of(pid));
-                    }
-                    break;
-                }
+        let env = protoagent_sys::env(pid).unwrap_or_default();
+        if let Some(id) = env
+            .iter()
+            .find_map(|kv| kv.strip_prefix("CLAUDE_CODE_SESSION_ID="))
+        {
+            if !id.is_empty() {
+                put(id.to_string(), host_of(pid));
             }
         }
     }
@@ -455,13 +443,10 @@ fn scan_live() -> std::collections::HashMap<String, String> {
 fn host_of(pid: i32) -> String {
     let mut p = pid;
     for _ in 0..24 {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+        let Some(info) = protoagent_sys::proc_info(p) else {
             break;
         };
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-            break;
-        };
-        let comm = &stat[open + 1..close];
+        let comm = info.comm.as_str();
         let name = match comm {
             c if c.starts_with("warp") => Some("Warp"),
             "protoagentd" => Some("protoagent"),
@@ -478,11 +463,7 @@ fn host_of(pid: i32) -> String {
         if let Some(n) = name {
             return n.into();
         }
-        let ppid = stat[close + 1..]
-            .split_whitespace()
-            .nth(1)
-            .and_then(|x| x.parse::<i32>().ok())
-            .unwrap_or(0);
+        let ppid = info.ppid;
         if ppid <= 1 {
             break;
         }

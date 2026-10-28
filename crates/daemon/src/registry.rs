@@ -341,28 +341,14 @@ impl Registry {
             let mut zombies = 0usize;
             for s in sessions.values() {
                 if let Some(c) = s.child.lock().unwrap().as_ref() {
-                    if let Ok(data) = std::fs::read_to_string(format!("/proc/{}/stat", c.pid)) {
-                        if let Some(rest) = data.rsplit_once(')') {
-                            let f: Vec<&str> = rest.1.split_whitespace().collect();
-                            if !f.is_empty() && f[0] == "Z" {
-                                zombies += 1;
-                            }
-                        }
+                    if protoagent_sys::proc_info(c.pid).is_some_and(|p| p.zombie) {
+                        zombies += 1;
                     }
                 }
             }
             (sessions.len(), zombies)
         };
-        let daemon_rss_kb = std::fs::read_to_string(format!("/proc/{daemon_pid}/statm"))
-            .ok()
-            .and_then(|d| {
-                // statm: size resident shared … — RSS это второе поле
-                d.split_whitespace()
-                    .nth(1)
-                    .and_then(|p| p.parse::<u64>().ok())
-            })
-            .map(|pages| pages * 4096 / 1024)
-            .unwrap_or(0);
+        let daemon_rss_kb = protoagent_sys::proc_info(daemon_pid).map_or(0, |p| p.rss_kb);
         Health {
             pid: daemon_pid,
             budget_mode: protoagent_core::budgets::mode_str().into(),

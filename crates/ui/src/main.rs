@@ -828,7 +828,7 @@ impl App {
             .flatten();
         for n in notes {
             if watched != Some(n.session.as_str()) {
-                notify::send(&format!("{}: {}", self.name_of(&n.session), n.what));
+                protoagent_sys::notify(&format!("{}: {}", self.name_of(&n.session), n.what));
             }
         }
     }

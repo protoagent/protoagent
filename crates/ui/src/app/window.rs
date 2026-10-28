@@ -14,12 +14,8 @@ impl App {
             }
             Msg::OpenUrl(url) => {
                 if !url.is_empty() {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&url)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                    self.push_event(&format!("xdg-open {url}"), None);
+                    let _ = protoagent_sys::open_url(&url);
+                    self.push_event(&format!("open {url}"), None);
                 }
                 Task::none()
             }

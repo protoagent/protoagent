@@ -2866,6 +2866,7 @@ dependencies = [
  "anyhow",
  "libc",
  "protoagent-protocol",
+ "protoagent-sys",
  "regex",
  "rusqlite",
  "serde",
@@ -2885,6 +2886,7 @@ dependencies = [
  "portable-pty",
  "protoagent-core",
  "protoagent-protocol",
+ "protoagent-sys",
  "serde",
  "serde_json",
  "signal-hook 0.3.18",
@@ -2898,9 +2900,17 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "libc",
+ "protoagent-sys",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "protoagent-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2915,6 +2925,7 @@ dependencies = [
  "libc",
  "protoagent-core",
  "protoagent-protocol",
+ "protoagent-sys",
  "regex",
  "serde",
  "serde_json",

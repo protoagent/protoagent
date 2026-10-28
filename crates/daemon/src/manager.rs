@@ -70,16 +70,16 @@ impl Manager {
         std::thread::Builder::new()
             .name("reaper".into())
             .spawn(move || {
-                use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
+                use nix::sys::wait::{waitpid, WaitStatus};
+                use nix::unistd::Pid;
                 loop {
                     // Peek without reaping; children of `output()` are left to its own wait.
-                    let peeked = waitid(Id::All, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT);
-                    let exited = match peeked.map(|st| st.pid()) {
-                        Ok(Some(pid)) if OWN.lock().unwrap().contains(&pid.as_raw()) => {
+                    let exited = match protoagent_sys::peek_exited() {
+                        Ok(Some(pid)) if OWN.lock().unwrap().contains(&pid) => {
                             std::thread::sleep(Duration::from_millis(5));
                             None
                         }
-                        Ok(Some(pid)) => match waitpid(pid, None) {
+                        Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
                             Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
                             Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),
                             _ => None,
@@ -87,7 +87,7 @@ impl Manager {
                         Ok(None) => None,
                         // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
                         // 500 мс < таймаута wait_exit_code (1500 мс)
-                        Err(nix::errno::Errno::ECHILD) => {
+                        Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                             std::thread::sleep(Duration::from_millis(500));
                             None
                         }
@@ -129,7 +129,7 @@ impl Manager {
                     let mut sub_jobs = Vec::new();
                     {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
-                        // обход всего /proc (~100 мс/с при сотнях процессов) — только для сессий без scope
+                        // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
                         let mut usage = None;
                         let sessions = reg.sessions.lock().unwrap();
                         for s in sessions.values() {
