@@ -33,6 +33,16 @@ pub fn processes() -> Vec<ProcInfo> {
     pids().into_iter().filter_map(proc_info).collect()
 }
 
+/// Pids of every process in session `sid`: descendants that moved to their own process group
+/// (job control in a shell) are still members, so a group kill alone misses them.
+pub fn session_members(sid: i32) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|p| p.sid == sid && !p.zombie)
+        .map(|p| p.pid)
+        .collect()
+}
+
 /// `waitid(P_ALL, WEXITED | WNOWAIT)`: blocks until a child exits and returns its pid
 /// without reaping it, so the caller can leave children it does not own to their waiter.
 pub fn peek_exited() -> std::io::Result<Option<i32>> {
@@ -76,6 +86,37 @@ mod tests {
             .expect("own env")
             .iter()
             .any(|kv| kv.contains('=')));
+    }
+
+    #[test]
+    fn session_members_cover_leader_and_descendants() {
+        use std::os::unix::process::CommandExt;
+        // a session leader with a descendant: both are members of the session
+        let mut leader = std::process::Command::new("sh");
+        leader.args(["-c", "sleep 30 & wait"]);
+        // SAFETY: setsid is async-signal-safe and runs between fork and exec.
+        unsafe {
+            leader.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+        let mut child = leader.spawn().expect("spawn");
+        let sid = child.id() as i32;
+        let mut members = Vec::new();
+        for _ in 0..100 {
+            members = super::session_members(sid);
+            if members.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for pid in &members {
+            // SAFETY: kill takes plain integers.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+        assert!(members.len() >= 2, "{members:?}");
     }
 
     #[test]
