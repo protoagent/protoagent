@@ -1,0 +1,210 @@
+//! macOS: `libproc` (`proc_*`), `sysctl(KERN_PROCARGS2)`, `open`, `osascript`.
+//! No subreaper and no cgroups here: orphans go to launchd, and callers sweep by session id.
+
+use crate::ProcInfo;
+use std::ffi::c_void;
+
+pub fn pids() -> Vec<i32> {
+    // SAFETY: a null buffer with size 0 only asks for the size needed.
+    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    // the table can grow between the two calls: leave room
+    let mut buf = vec![0i32; bytes as usize / size_of::<i32>() + 64];
+    // SAFETY: `buf` is writable for exactly the byte count passed.
+    let got = unsafe {
+        libc::proc_listallpids(
+            buf.as_mut_ptr().cast::<c_void>(),
+            (buf.len() * size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return Vec::new();
+    }
+    buf.truncate(got as usize / size_of::<i32>());
+    buf.retain(|p| *p > 0);
+    buf
+}
+
+/// Mach absolute time → milliseconds. Apple Silicon ticks are not nanoseconds (125/3).
+// libc deprecates mach_timebase_info in favour of the mach2 crate; one call is not worth a dependency
+#[allow(deprecated)]
+fn mach_to_ms(ticks: u64) -> u64 {
+    static TB: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (numer, denom) = *TB.get_or_init(|| {
+        let mut tb = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+        // SAFETY: `tb` is a valid, writable out-parameter.
+        unsafe { libc::mach_timebase_info(&mut tb) };
+        (tb.numer.max(1), tb.denom.max(1))
+    });
+    (ticks as u128 * numer as u128 / denom as u128 / 1_000_000) as u64
+}
+
+pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    // SAFETY: proc_bsdinfo is plain data, all-zero is a valid value.
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let want = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `bsd` is writable for `want` bytes.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd as *mut libc::proc_bsdinfo).cast::<c_void>(),
+            want,
+        )
+    };
+    if got != want {
+        return None; // gone, or not ours to read
+    }
+    // SAFETY: getsid only reads a process attribute; -1 (EPERM/ESRCH) is handled below.
+    let sid = unsafe { libc::getsid(pid) };
+    let comm = {
+        let name: &[libc::c_char] = if bsd.pbi_name[0] != 0 {
+            &bsd.pbi_name
+        } else {
+            &bsd.pbi_comm
+        };
+        let bytes: Vec<u8> = name
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut p = ProcInfo {
+        pid,
+        ppid: bsd.pbi_ppid as i32,
+        pgid: bsd.pbi_pgid as i32,
+        sid: if sid > 0 { sid } else { 0 },
+        zombie: bsd.pbi_status == libc::SZOMB,
+        comm,
+        ..Default::default()
+    };
+    // SAFETY: rusage_info_v4 is plain data, all-zero is a valid value.
+    let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: for RUSAGE_INFO_V4 the kernel writes one rusage_info_v4 at the address passed
+    // (the C type is `rusage_info_t *`, callers cast the struct's address).
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut ru as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc == 0 {
+        p.rss_kb = ru.ri_resident_size / 1024;
+        // v4 carries reaped children too, like the Linux cutime/cstime sum
+        p.cpu_ms = mach_to_ms(
+            ru.ri_user_time + ru.ri_system_time + ru.ri_child_user_time + ru.ri_child_system_time,
+        );
+        p.disk_read = ru.ri_diskio_bytesread;
+        p.disk_write = ru.ri_diskio_byteswritten;
+    }
+    Some(p)
+}
+
+/// Raw `KERN_PROCARGS2` buffer: `argc: i32`, exec path, NUL padding, argv, env.
+fn procargs2(pid: i32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = 0usize;
+    // SAFETY: a null buffer asks sysctl for the size only.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` is writable for `size` bytes; the kernel updates `size` to what it wrote.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(size);
+    Some(buf)
+}
+
+/// (argv, env) out of a `KERN_PROCARGS2` buffer.
+fn parse_procargs2(buf: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?).max(0) as usize;
+    let mut rest = buf.get(4..)?;
+    // exec path, then the NUL padding before argv[0]
+    let end = rest.iter().position(|b| *b == 0)?;
+    rest = &rest[end..];
+    let start = rest.iter().position(|b| *b != 0).unwrap_or(rest.len());
+    rest = &rest[start..];
+    let mut strings = rest
+        .split(|b| *b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned());
+    let argv: Vec<String> = strings.by_ref().take(argc).collect();
+    let env: Vec<String> = strings.filter(|s| !s.is_empty()).collect();
+    Some((argv, env))
+}
+
+pub fn args(pid: i32) -> Option<Vec<String>> {
+    parse_procargs2(&procargs2(pid)?).map(|(a, _)| a)
+}
+
+/// Environment as `KEY=value` (own user's processes only).
+pub fn env(pid: i32) -> Option<Vec<String>> {
+    parse_procargs2(&procargs2(pid)?).map(|(_, e)| e)
+}
+
+/// macOS has no subreaper: orphans are re-parented to launchd. `Ok(false)`: not supported.
+pub fn become_subreaper() -> std::io::Result<bool> {
+    Ok(false)
+}
+
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    crate::spawn_detached(std::process::Command::new("open").arg(url))
+}
+
+/// Notification Center banner through `osascript`; failure just means no banner.
+pub fn notify(summary: &str) {
+    let text = summary.replace('\\', "\\\\").replace('"', "\\\"");
+    let _ = crate::spawn_detached(std::process::Command::new("osascript").args([
+        "-e",
+        &format!("display notification \"{text}\" with title \"protoagent\""),
+    ]));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn procargs2_splits_argv_and_env() {
+        let mut b = 3i32.to_ne_bytes().to_vec();
+        b.extend(b"/bin/claude\0\0\0claude\0--resume\0abc\0HOME=/h\0A=b\0");
+        let (argv, env) = super::parse_procargs2(&b).expect("parses");
+        // the exec path and its NUL padding are skipped, argv starts at argv[0]
+        assert_eq!(argv, ["claude", "--resume", "abc"]);
+        assert_eq!(env, ["HOME=/h", "A=b"]);
+    }
+
+    #[test]
+    fn cpu_time_is_nonzero_for_a_busy_process() {
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_millis(50) {
+            std::hint::black_box(0);
+        }
+        let p = super::proc_info(std::process::id() as i32).expect("self");
+        assert!(p.cpu_ms > 0, "{p:?}");
+    }
+}

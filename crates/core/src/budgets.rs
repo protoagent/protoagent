@@ -154,7 +154,9 @@ mod tests {
                 assert!(cmd.contains("systemd-run"));
                 assert!(cmd.contains("MemoryMax="));
             }
-            _ => assert!(cmd.starts_with("prlimit")),
+            "prlimit" => assert!(cmd.starts_with("prlimit")),
+            // no limits available (macOS): the command runs as is
+            _ => assert_eq!(cmd, "echo hi"),
         }
     }
 }

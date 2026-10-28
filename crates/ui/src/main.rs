@@ -947,17 +947,22 @@ fn main() -> iced::Result {
         .default_font(theme::SANS)
         // UI scale: a setting (Settings → Interface size)
         .scale_factor(|app: &App| app.scale as f32)
-        .window(iced::window::Settings {
-            size: iced::Size::new(1440.0, 900.0),
-            // Wayland app_id = the .desktop file name: the dock shows its name and icon
-            platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: "protoagent".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        .window(window_settings())
         .subscription(App::subscription)
         .run()
+}
+
+fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1440.0, 900.0),
+        // Wayland app_id = the .desktop file name: the dock shows its name and icon
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "protoagent".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
