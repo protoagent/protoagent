@@ -190,13 +190,13 @@ impl Density {
     }
 }
 
-/// Status dot colour (mockup b2 `.dot.*`): the five session states (`data::session_state`),
+/// Status dot colour (mockup b2 `.dot.*`): the five session states (`SessionState::label`),
 /// plus "ok" (green) and "restarting" (amber) for the daemon and node dots.
 pub fn status_color(status: &str) -> Color {
     match status {
         "running" => BLUE_9,
         "waiting" | "restarting" => AMBER_9,
-        "review" => ORANGE_9,
+        "ready" => ORANGE_9,
         "error" | "failed" | "oom-killed" => RED_9,
         "ok" => GREEN_9,
         _ => S8,
