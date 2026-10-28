@@ -193,7 +193,7 @@ fn pr_summary<'a>(app: &App, p: &ProjectState, a: &Assignment) -> Option<El<'a>>
         .artifacts
         .iter()
         .find(|x| x.assign == a.id && x.kind == "pr")?;
-    let Some((_, Some(Some(st)))) = app.gh.get(&x.url) else {
+    let Some(Some(st)) = app.gh_status(&x.url) else {
         return None;
     };
     let (word, color) = match st.state {

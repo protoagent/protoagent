@@ -46,14 +46,14 @@ pub struct ProjectState {
     pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
     /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
     pub titles: HashMap<String, String>,
+    /// assignment ids with an open PR of their own (`App::gh`, all sessions)
+    pub review: std::collections::HashSet<String>,
 }
 
 impl ProjectState {
     /// One of the five session states for the status dot and the state word.
     pub fn dot_status(&self, a: &Assignment) -> SessionState {
-        // shortcut: ready is unreachable, PR status is only fetched for the inspected session;
-        // pass "has an open PR in review" here once PR data is wired for all sessions (stage 3)
-        session_state(self.info_of(&a.id), false)
+        session_state(self.info_of(&a.id), self.review.contains(&a.id))
     }
     pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
         self.daemon_status.iter().find(|i| i.name == id)
@@ -271,6 +271,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         profiles,
         history,
         titles,
+        review: Default::default(),
     })
 }
 
@@ -714,6 +715,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.dot_status(&a), SessionState::Waiting);
+        let p = ProjectState {
+            review: ["a1".to_string()].into(),
+            ..p
+        };
+        assert_eq!(p.dot_status(&a), SessionState::Ready);
     }
 
     #[test]

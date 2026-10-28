@@ -169,14 +169,10 @@ fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
         .into_iter()
         .filter(|x| filter.is_none_or(|f| x.kind == f))
     {
-        let st = app
-            .gh
-            .get(&x.url)
-            .and_then(|(_, s)| s.as_ref())
-            .map(Option::as_ref);
-        col = col.push(art_card(x, st));
+        col = col.push(art_card(x, app.gh_status(&x.url)));
     }
-    col.into()
+    col.push(w::t(app.gh.status_line(), 10.5, theme::FG_FAINT))
+        .into()
 }
 
 /// One artifact as a clickable card: icon, short title, details underneath.
@@ -196,7 +192,7 @@ fn art_card<'a>(
             .spacing(4);
             c = c.push(match st {
                 Some(Some(st)) => gh_status_row(st),
-                // gh failed: an example link from the transcript, a deleted repo or no network
+                // fetch failed: an example link from the transcript, a deleted repo, no access
                 Some(None) => w::t("status unavailable", 10.5, theme::FG_FAINT).into(),
                 None => w::t("loading…", 10.5, theme::FG_FAINT).into(),
             });

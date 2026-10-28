@@ -1,10 +1,18 @@
-//! Live status of GitHub PR / issue artifacts via the `gh` CLI (see
-//! `docs/components/github.md`, "v0" section). Blocking: call off the UI thread.
+//! Live status of GitHub PRs and issues: artifact URLs and the PRs opened from each session's
+//! branch, fetched with one batched GitHub GraphQL query per refresh (see
+//! `docs/components/github.md` §2–§5). Blocking: call off the UI thread.
+//! The token stays in this process's memory: never logged, never written to disk. Read-only.
 
-use serde::Deserialize;
-use std::process::Command;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::process::{Command, Stdio};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const API: &str = "https://api.github.com/graphql";
+/// Aliases per request (github.md §4); more targets → several requests.
+pub const MAX_ALIASES: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Open,
     Draft,
@@ -12,21 +20,21 @@ pub enum State {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Checks {
     Pass,
     Fail,
     Pending,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Review {
     Approved,
     ChangesRequested,
     Required,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub state: State,
     /// PR only; None when there are no checks
@@ -37,7 +45,6 @@ pub struct Status {
     /// PR only: reviewers whose latest review approves / requests changes
     pub approvals: u32,
     pub changes: u32,
-    /// PR only (empty / 0 for issues)
     pub number: u64,
     pub url: String,
     pub head_ref: String,
@@ -45,15 +52,17 @@ pub struct Status {
     pub additions: u64,
     pub deletions: u64,
     pub updated_at: String,
+    /// conversation comments (not review comments)
+    pub comments: u64,
     /// logins (or team names) asked to review
     pub review_requests: Vec<String>,
-    /// every submitted review, as gh lists them
+    /// the last 20 submitted reviews
     pub reviews: Vec<ReviewBy>,
     /// committedDate of the newest commit
     pub last_commit: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewBy {
     pub author: String,
     /// APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED | PENDING
@@ -61,59 +70,62 @@ pub struct ReviewBy {
     pub submitted_at: String,
 }
 
+// A `PullRequest` / `Issue` node of the GraphQL response. GraphQL sends `null` for absent
+// values, so everything but `state` is optional.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Raw {
+struct Node {
     state: String,
-    #[serde(default)]
-    is_draft: bool,
-    #[serde(default)]
+    is_draft: Option<bool>,
     review_decision: Option<String>,
-    #[serde(default)]
-    status_check_rollup: Vec<Check>,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    latest_reviews: Vec<ReviewEntry>,
-    #[serde(default)]
-    number: u64,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    head_ref_name: String,
-    #[serde(default)]
+    title: Option<String>,
+    number: Option<u64>,
+    url: Option<String>,
+    head_ref_name: Option<String>,
     author: Option<Login>,
-    #[serde(default)]
-    additions: u64,
-    #[serde(default)]
-    deletions: u64,
-    #[serde(default)]
-    updated_at: String,
-    #[serde(default)]
-    review_requests: Vec<Login>,
-    #[serde(default)]
-    reviews: Vec<ReviewEntry>,
-    #[serde(default)]
-    commits: Vec<Commit>,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    updated_at: Option<String>,
+    comments: Option<Count>,
+    latest_reviews: Option<Nodes<ReviewNode>>,
+    reviews: Option<Nodes<ReviewNode>>,
+    review_requests: Option<Nodes<Request>>,
+    commits: Option<Nodes<CommitNode>>,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Option<Vec<Option<T>>>,
+}
+
+fn items<T>(n: Option<Nodes<T>>) -> impl Iterator<Item = T> {
+    n.and_then(|n| n.nodes).into_iter().flatten().flatten()
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReviewEntry {
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
+struct Count {
+    total_count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewNode {
+    state: Option<String>,
     author: Option<Login>,
-    #[serde(default)]
     submitted_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Request {
+    requested_reviewer: Option<Login>,
 }
 
 /// A user (`login`) or, in review requests, a team (`name`).
 #[derive(Deserialize)]
 struct Login {
-    #[serde(default)]
     login: Option<String>,
-    #[serde(default)]
     name: Option<String>,
 }
 
@@ -124,42 +136,34 @@ impl Login {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Commit {
-    #[serde(default)]
-    committed_date: String,
+struct CommitNode {
+    commit: Option<CommitInfo>,
 }
 
-/// `--json` fields for a PR: everything `parse` and `classify` read.
-const PR_FIELDS: &str = "state,isDraft,statusCheckRollup,reviewDecision,title,latestReviews,\
-number,url,headRefName,author,additions,deletions,updatedAt,reviewRequests,reviews,commits";
-
-/// One rollup entry: a CheckRun (`status` + `conclusion`) or a StatusContext (`state`).
 #[derive(Deserialize)]
-struct Check {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
+#[serde(rename_all = "camelCase")]
+struct CommitInfo {
+    committed_date: Option<String>,
+    status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Deserialize)]
+struct Rollup {
     state: Option<String>,
 }
 
-/// Parses `gh pr view --json <PR_FIELDS>` or `gh issue view --json state,title` output.
+/// Parses one `PullRequest` (fragment `Pr`) or `Issue` (fragment `Issue`) node.
 pub fn parse(json: &str) -> Option<Status> {
-    from_raw(serde_json::from_str(json).ok()?)
+    from_node(serde_json::from_str(json).ok()?)
 }
 
-/// Parses `gh pr list --json <PR_FIELDS>` output; entries that don't parse are dropped.
-pub fn parse_list(json: &str) -> Vec<Status> {
-    serde_json::from_str::<Vec<Raw>>(json)
-        .map(|v| v.into_iter().filter_map(from_raw).collect())
-        .unwrap_or_default()
+fn parse_value(v: &Value) -> Option<Status> {
+    from_node(Node::deserialize(v).ok()?)
 }
 
-fn from_raw(raw: Raw) -> Option<Status> {
+fn from_node(raw: Node) -> Option<Status> {
     let state = match raw.state.as_str() {
-        "OPEN" if raw.is_draft => State::Draft,
+        "OPEN" if raw.is_draft == Some(true) => State::Draft,
         "OPEN" => State::Open,
         "MERGED" => State::Merged,
         "CLOSED" => State::Closed,
@@ -171,58 +175,45 @@ fn from_raw(raw: Raw) -> Option<Status> {
         Some("REVIEW_REQUIRED") => Some(Review::Required),
         _ => None,
     };
-    let verdict = |c: &Check| -> Checks {
-        let s = c.conclusion.as_deref().or(c.state.as_deref()).unwrap_or("");
-        match s {
-            "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
-            | "STARTUP_FAILURE" => Checks::Fail,
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" if c.status.as_deref() != Some("IN_PROGRESS") => {
-                Checks::Pass
-            }
-            _ => Checks::Pending,
-        }
+    let last = items(raw.commits).last().and_then(|c| c.commit);
+    let checks = match last
+        .as_ref()
+        .and_then(|c| c.status_check_rollup.as_ref()?.state.as_deref())
+    {
+        Some("SUCCESS") => Some(Checks::Pass),
+        Some("FAILURE" | "ERROR") => Some(Checks::Fail),
+        Some(_) => Some(Checks::Pending),
+        None => None,
     };
-    let all: Vec<Checks> = raw.status_check_rollup.iter().map(verdict).collect();
-    let checks = if all.is_empty() {
-        None
-    } else if all.contains(&Checks::Fail) {
-        Some(Checks::Fail)
-    } else if all.contains(&Checks::Pending) {
-        Some(Checks::Pending)
-    } else {
-        Some(Checks::Pass)
-    };
-    let count = |st: &str| raw.latest_reviews.iter().filter(|r| r.state == st).count() as u32;
+    let latest: Vec<String> = items(raw.latest_reviews).filter_map(|r| r.state).collect();
+    let count = |st: &str| latest.iter().filter(|s| *s == st).count() as u32;
     Some(Status {
         state,
         checks,
         review,
         approvals: count("APPROVED"),
         changes: count("CHANGES_REQUESTED"),
-        title: raw.title,
-        number: raw.number,
-        url: raw.url,
-        head_ref: raw.head_ref_name,
+        title: raw.title.unwrap_or_default(),
+        number: raw.number.unwrap_or_default(),
+        url: raw.url.unwrap_or_default(),
+        head_ref: raw.head_ref_name.unwrap_or_default(),
         author: raw.author.map(Login::id).unwrap_or_default(),
-        additions: raw.additions,
-        deletions: raw.deletions,
-        updated_at: raw.updated_at,
-        review_requests: raw.review_requests.into_iter().map(Login::id).collect(),
-        reviews: raw
-            .reviews
-            .into_iter()
+        additions: raw.additions.unwrap_or_default(),
+        deletions: raw.deletions.unwrap_or_default(),
+        updated_at: raw.updated_at.unwrap_or_default(),
+        comments: raw.comments.map_or(0, |c| c.total_count),
+        review_requests: items(raw.review_requests)
+            .filter_map(|r| r.requested_reviewer)
+            .map(Login::id)
+            .collect(),
+        reviews: items(raw.reviews)
             .map(|r| ReviewBy {
                 author: r.author.map(Login::id).unwrap_or_default(),
-                state: r.state,
+                state: r.state.unwrap_or_default(),
                 submitted_at: r.submitted_at.unwrap_or_default(),
             })
             .collect(),
-        last_commit: raw
-            .commits
-            .into_iter()
-            .map(|c| c.committed_date)
-            .max_by(|a, b| utc(a).cmp(utc(b)))
-            .unwrap_or_default(),
+        last_commit: last.and_then(|c| c.committed_date).unwrap_or_default(),
     })
 }
 
@@ -340,83 +331,550 @@ fn utc(s: &str) -> &str {
     s.get(..19).unwrap_or(s)
 }
 
-/// Runs `gh` (in `cwd` when given): stdout, or stderr / spawn error.
-fn gh(args: &[&str], cwd: Option<&std::path::Path>) -> Result<String, String> {
-    let mut cmd = Command::new("gh");
-    cmd.args(args).env("GH_PROMPT_DISABLED", "1");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+// ——— what to fetch ———
+
+/// One alias of the batched query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Pr {
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+    Issue {
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+    /// PRs opened from `branch` (open or merged): a session's own PRs.
+    Head {
+        owner: String,
+        repo: String,
+        branch: String,
+    },
+}
+
+impl Target {
+    /// `https://github.com/<owner>/<repo>/(pull|issues)/<n>…` → a PR / issue target.
+    pub fn from_url(url: &str) -> Option<Self> {
+        let rest = url.strip_prefix("https://github.com/")?;
+        let mut it = rest.split(['/', '#', '?']);
+        let (owner, repo, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        let (owner, repo) = (owner.to_string(), repo.to_string());
+        if owner.is_empty() || repo.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let number = n.parse().ok()?;
+        match kind {
+            "pull" => Some(Self::Pr {
+                owner,
+                repo,
+                number,
+            }),
+            "issues" => Some(Self::Issue {
+                owner,
+                repo,
+                number,
+            }),
+            _ => None,
+        }
     }
-    match cmd.output() {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
-        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-        Err(e) => Err(e.to_string()),
+
+    /// Cache key: the canonical URL (for PR / issue artifacts, the artifact URL itself).
+    pub fn key(&self) -> String {
+        match self {
+            Self::Pr {
+                owner,
+                repo,
+                number,
+            } => format!("https://github.com/{owner}/{repo}/pull/{number}"),
+            Self::Issue {
+                owner,
+                repo,
+                number,
+            } => format!("https://github.com/{owner}/{repo}/issues/{number}"),
+            Self::Head {
+                owner,
+                repo,
+                branch,
+            } => format!("https://github.com/{owner}/{repo}/tree/{branch}"),
+        }
     }
-}
-
-/// The login `gh` is authenticated as; None when gh is missing or not authed.
-pub fn fetch_login() -> Option<String> {
-    let out = gh(&["api", "user", "--jq", ".login"], None).ok()?;
-    let login = out.trim();
-    (!login.is_empty()).then(|| login.to_string())
-}
-
-/// PRs in any state opened from `branch` in the repo checked out at `cwd`. Errors → empty.
-pub fn list_by_head(cwd: &std::path::Path, branch: &str) -> Vec<Status> {
-    let args = [
-        "pr", "list", "--head", branch, "--state", "all", "--json", PR_FIELDS,
-    ];
-    gh(&args, Some(cwd))
-        .map(|out| parse_list(&out))
-        .unwrap_or_default()
-}
-
-/// Fetches the status of a `pr` / `issue` artifact. Any failure (gh missing,
-/// not authed, no access) → None; the first one is logged, the rest are silent.
-pub fn fetch(kind: &str, url: &str) -> Option<Status> {
-    let args: &[&str] = match kind {
-        "pr" => &["pr", "view", url, "--json", PR_FIELDS],
-        "issue" => &["issue", "view", url, "--json", "state,title"],
-        _ => return None,
-    };
-    let err = match gh(args, None) {
-        Ok(out) => return parse(&out),
-        Err(e) => e,
-    };
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| eprintln!("[github] no PR/issue status (gh {kind} view {url}): {err}"));
-    None
 }
 
 /// `https://github.com/<owner>/<repo>/(pull|issues)/<n>…` → `repo#n`.
 pub fn short_ref(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://github.com/")?;
-    let mut it = rest.split(['/', '#', '?']);
-    let (_owner, repo, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
-    let ok =
-        matches!(kind, "pull" | "issues") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-    ok.then(|| format!("{repo}#{n}"))
+    match Target::from_url(url)? {
+        Target::Pr { repo, number, .. } | Target::Issue { repo, number, .. } => {
+            Some(format!("{repo}#{number}"))
+        }
+        Target::Head { .. } => None,
+    }
+}
+
+/// `origin` remote URL (ssh, https, `ssh://`) → (owner, repo) when it is on github.com.
+pub fn parse_remote(url: &str) -> Option<(String, String)> {
+    let (_, rest) = url.trim().split_once("github.com")?;
+    let rest = rest.strip_prefix([':', '/'])?.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    let ok = !owner.is_empty() && !repo.is_empty() && !repo.contains('/');
+    ok.then(|| (owner.to_string(), repo.to_string()))
+}
+
+/// GitHub (owner, repo) of the git checkout at `dir`, from its `origin` remote.
+/// shortcut: `origin` only; a fork whose PRs go to `upstream` is not found — read the
+/// other remotes if that comes up.
+pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(())?;
+    parse_remote(&String::from_utf8_lossy(&out.stdout))
+}
+
+const PR_FRAGMENT: &str = "fragment Pr on PullRequest {
+  number url title state isDraft updatedAt headRefName additions deletions
+  author { login }
+  reviewDecision
+  comments { totalCount }
+  latestReviews(first: 20) { nodes { author { login } state } }
+  reviews(last: 20) { nodes { author { login } state submittedAt } }
+  reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
+  commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+}
+";
+
+const ISSUE_FRAGMENT: &str = "fragment Issue on Issue {
+  number url title state updatedAt
+  author { login }
+  comments { totalCount }
+}
+";
+
+/// One GraphQL query per `MAX_ALIASES` targets; target `i` of a chunk is alias `a<i>`.
+pub fn queries(targets: &[Target]) -> Vec<String> {
+    targets.chunks(MAX_ALIASES).map(query).collect()
+}
+
+fn query(chunk: &[Target]) -> String {
+    // a JSON string is a valid GraphQL string literal: names can't break out of the quotes
+    let lit = |s: &str| serde_json::to_string(s).expect("a string serializes");
+    let repo = |o: &str, r: &str| format!("repository(owner: {}, name: {})", lit(o), lit(r));
+    let (mut pr, mut issue) = (false, false);
+    let mut q = String::from("query {\n");
+    for (i, t) in chunk.iter().enumerate() {
+        let body = match t {
+            Target::Pr {
+                owner,
+                repo: r,
+                number,
+            } => {
+                pr = true;
+                format!(
+                    "{} {{ pullRequest(number: {number}) {{ ...Pr }} }}",
+                    repo(owner, r)
+                )
+            }
+            Target::Issue {
+                owner,
+                repo: r,
+                number,
+            } => {
+                issue = true;
+                format!(
+                    "{} {{ issue(number: {number}) {{ ...Issue }} }}",
+                    repo(owner, r)
+                )
+            }
+            Target::Head {
+                owner,
+                repo: r,
+                branch,
+            } => {
+                pr = true;
+                format!(
+                    "{} {{ pullRequests(headRefName: {}, first: 5, states: [OPEN, MERGED], \
+                     orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ ...Pr }} }} }}",
+                    repo(owner, r),
+                    lit(branch)
+                )
+            }
+        };
+        q += &format!("  a{i}: {body}\n");
+    }
+    q += "  rateLimit { cost remaining resetAt }\n}\n";
+    // GraphQL rejects a query that defines a fragment it does not use
+    if pr {
+        q += PR_FRAGMENT;
+    }
+    if issue {
+        q += ISSUE_FRAGMENT;
+    }
+    q
+}
+
+// ——— results and cache ———
+
+/// What the last fetch of a target returned.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// unix seconds
+    pub fetched_at: u64,
+    /// the PR / issue (one), or the PRs opened from a branch (any number)
+    #[serde(default)]
+    pub prs: Vec<Status>,
+    /// why there is no data: no access, not found, …; empty = ok
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// Fetched targets by `Target::key`.
+pub type Cache = BTreeMap<String, Entry>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rate {
+    pub cost: u64,
+    pub remaining: u64,
+    /// RFC3339
+    pub reset_at: String,
+}
+
+/// Below this many points left the poller waits for `reset_at` (github.md §5).
+pub const RATE_FLOOR: u64 = 100;
+
+/// Splits one response into entries for `chunk` (alias `a<i>` = `chunk[i]`). An alias that
+/// failed (no access, not found) gets its error; the other aliases keep their data.
+pub fn parse_response(
+    chunk: &[Target],
+    body: &str,
+    now: u64,
+) -> (Vec<(String, Entry)>, Option<Rate>) {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let errors = v["errors"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let message = |e: &Value| e["message"].as_str().unwrap_or("error").to_string();
+    // an error without a path broke the whole query
+    let global = errors
+        .iter()
+        .find(|e| e["path"].as_array().is_none_or(|p| p.is_empty()))
+        .map(message)
+        .or_else(|| {
+            v["data"]
+                .is_null()
+                .then(|| "no data in the response".to_string())
+        });
+    let entries = chunk
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let alias = format!("a{i}");
+            let node = &v["data"][&alias];
+            let prs: Vec<Status> = match t {
+                Target::Pr { .. } => parse_value(&node["pullRequest"]).into_iter().collect(),
+                Target::Issue { .. } => parse_value(&node["issue"]).into_iter().collect(),
+                Target::Head { .. } => node["pullRequests"]["nodes"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(parse_value)
+                    .collect(),
+            };
+            let err = errors
+                .iter()
+                .find(|e| e["path"][0].as_str() == Some(alias.as_str()))
+                .map(message)
+                .or_else(|| global.clone());
+            let error = match err {
+                _ if !prs.is_empty() => String::new(),
+                Some(e) => e,
+                // a branch without a PR is no error
+                None if matches!(t, Target::Head { .. }) => String::new(),
+                None => "not found".into(),
+            };
+            let entry = Entry {
+                fetched_at: now,
+                prs,
+                error,
+            };
+            (t.key(), entry)
+        })
+        .collect();
+    let r = &v["data"]["rateLimit"];
+    let rate = r["remaining"].as_u64().map(|remaining| Rate {
+        cost: r["cost"].as_u64().unwrap_or_default(),
+        remaining,
+        reset_at: r["resetAt"].as_str().unwrap_or_default().to_string(),
+    });
+    (entries, rate)
+}
+
+/// Seconds between refreshes of an entry, None = never again (github.md §5).
+fn interval(e: &Entry) -> Option<u64> {
+    if !e.error.is_empty() {
+        return Some(600);
+    }
+    // merged / closed is final
+    // shortcut: §5 also wants a daily re-check while the inspector shows it; add with the card
+    let done = |s: &Status| matches!(s.state, State::Merged | State::Closed);
+    if !e.prs.is_empty() && e.prs.iter().all(done) {
+        return None;
+    }
+    Some(60)
+}
+
+/// The keys to fetch now: never fetched, or older than their interval (×5 while the window is
+/// unfocused). Nothing while `paused` (rate limit). Keeps the order of `keys`, without repeats.
+pub fn plan(cache: &Cache, keys: &[String], now: u64, focused: bool, paused: bool) -> Vec<String> {
+    if paused {
+        return Vec::new();
+    }
+    let mut due: Vec<String> = Vec::new();
+    for k in keys {
+        let stale = cache.get(k).is_none_or(|e| {
+            interval(e).is_some_and(|i| now >= e.fetched_at + if focused { i } else { i * 5 })
+        });
+        if stale && !due.contains(k) {
+            due.push(k.clone());
+        }
+    }
+    due
+}
+
+/// `~/.protoagent/cache/github.json`: derived data, safe to delete.
+pub fn cache_path() -> std::path::PathBuf {
+    crate::paths::home().join("cache").join("github.json")
+}
+
+/// The disk cache; a missing or damaged file is an empty cache (it refills on the next poll).
+pub fn load_cache() -> Cache {
+    std::fs::read(cache_path())
+        .ok()
+        .and_then(|d| serde_json::from_slice(&d).ok())
+        .unwrap_or_default()
+}
+
+/// Writes the cache, dropping entries not refreshed for 30 days.
+/// shortcut: §5 drops only entries no artifact refers to; age alone is close enough while
+/// final (merged) entries are the only ones that stop refreshing.
+pub fn save_cache(cache: &mut Cache, now: u64) {
+    cache.retain(|_, e| now.saturating_sub(e.fetched_at) < 30 * 86_400);
+    if let Ok(data) = serde_json::to_vec(cache) {
+        if let Err(e) = crate::paths::atomic_write(&cache_path(), &data) {
+            eprintln!("[github] cache not saved: {e}");
+        }
+    }
+}
+
+// ——— token and requests ———
+
+/// Token sources in the order they are tried (github.md §3; device flow comes later).
+pub const SOURCES: [&str; 4] = ["GITHUB_TOKEN", "GH_TOKEN", "gh CLI", "git credentials"];
+
+/// Why there is no GitHub data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// no source had a token
+    NoToken,
+    /// every token found was rejected (401)
+    BadToken,
+    /// network, TLS, an HTTP error other than 401
+    Unreachable(String),
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoToken => write!(f, "no token: set GITHUB_TOKEN or run `gh auth login`"),
+            Self::BadToken => write!(f, "token rejected (401)"),
+            Self::Unreachable(why) => write!(f, "unreachable: {why}"),
+        }
+    }
+}
+
+/// A validated token and whose it is.
+#[derive(Clone)]
+pub struct Client {
+    token: String,
+    /// `viewer.login`: the `me` of `classify`
+    pub login: String,
+    /// one of `SOURCES`
+    pub source: &'static str,
+}
+
+impl std::fmt::Debug for Client {
+    // the token never reaches a log
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("login", &self.login)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The token of `source`, if it has one. `env` reads environment variables; its `PATH` is
+/// where `gh` and `git` are looked up (tests point it at fakes).
+pub fn token_from(source: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let run = |prog: &str, args: &[&str], input: Option<&str>| -> Option<String> {
+        use std::io::Write;
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            // git must not ask: no terminal prompt, no askpass window
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(path) = env("PATH") {
+            cmd.env("PATH", path);
+        }
+        let mut child = cmd.spawn().ok()?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(input.as_bytes()).ok()?;
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let token = match source {
+        "GITHUB_TOKEN" | "GH_TOKEN" => env(source)?,
+        "gh CLI" => run("gh", &["auth", "token", "--hostname", "github.com"], None)?,
+        "git credentials" => run(
+            "git",
+            &["-c", "credential.interactive=false", "credential", "fill"],
+            Some("protocol=https\nhost=github.com\n\n"),
+        )?
+        .lines()
+        .find_map(|l| l.strip_prefix("password="))?
+        .to_string(),
+        _ => return None,
+    };
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Walks the token chain and validates each token with `viewer { login }`; a rejected token
+/// passes to the next source, a network failure stops the walk.
+pub fn connect() -> Result<Client, Problem> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let mut found = false;
+    for source in SOURCES {
+        let Some(token) = token_from(source, &env) else {
+            continue;
+        };
+        found = true;
+        let body = match post(&token, "query { viewer { login } }") {
+            Ok(body) => body,
+            Err(Problem::BadToken) => continue,
+            Err(e) => return Err(e),
+        };
+        let v: Value = serde_json::from_str(&body).unwrap_or_default();
+        if let Some(login) = v["data"]["viewer"]["login"].as_str() {
+            let login = login.to_string();
+            return Ok(Client {
+                token,
+                login,
+                source,
+            });
+        }
+    }
+    Err(if found {
+        Problem::BadToken
+    } else {
+        Problem::NoToken
+    })
+}
+
+/// POSTs one GraphQL query; the response body on HTTP 200.
+fn post(token: &str, query: &str) -> Result<String, Problem> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .user_agent("protoagent")
+        .build()
+        .into();
+    let body = serde_json::json!({ "query": query }).to_string();
+    let mut resp = agent
+        .post(API)
+        .header("Authorization", format!("bearer {token}"))
+        .content_type("application/json")
+        .send(body)
+        .map_err(|e| Problem::Unreachable(e.to_string()))?;
+    match resp.status().as_u16() {
+        200 => resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| Problem::Unreachable(e.to_string())),
+        401 => Err(Problem::BadToken),
+        s => Err(Problem::Unreachable(format!("HTTP {s}"))),
+    }
+}
+
+/// Result of one refresh: an entry per target and the last rate limit seen.
+#[derive(Debug, Clone, Default)]
+pub struct Fetched {
+    pub entries: Vec<(String, Entry)>,
+    pub rate: Option<Rate>,
+}
+
+/// Fetches `targets` in requests of `MAX_ALIASES`. A failed request fails the whole fetch.
+/// shortcut: entries of the requests that did succeed are dropped then; keep them if
+/// refreshes of more than 50 targets turn out to fail halfway.
+pub fn fetch(client: &Client, targets: &[Target], now: u64) -> Result<Fetched, Problem> {
+    let mut out = Fetched::default();
+    for (chunk, q) in targets.chunks(MAX_ALIASES).zip(queries(targets)) {
+        let body = post(&client.token, &q)?;
+        let (entries, rate) = parse_response(chunk, &body, now);
+        out.entries.extend(entries);
+        out.rate = rate.or(out.rate);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `commits(last: 1)` with a check rollup in `state`.
+    fn ci(state: &str) -> String {
+        format!(
+            r#""commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"{state}"}}}}}}]}}"#
+        )
+    }
+
     #[test]
     fn merged_pr_with_passing_check() {
-        let j = r#"{"isDraft":false,"reviewDecision":"","state":"MERGED","statusCheckRollup":[{"__typename":"CheckRun","conclusion":"SUCCESS","name":"check","status":"COMPLETED"}]}"#;
-        let s = parse(j).expect("valid");
+        let j = format!(
+            r#"{{"isDraft":false,"reviewDecision":null,"state":"MERGED",{}}}"#,
+            ci("SUCCESS")
+        );
+        let s = parse(&j).expect("valid");
         assert_eq!(s.state, State::Merged);
         assert_eq!(s.checks, Some(Checks::Pass));
         assert_eq!(s.review, None);
     }
 
     #[test]
-    fn draft_pr_failing_and_pending_checks() {
-        let j = r#"{"isDraft":true,"reviewDecision":"CHANGES_REQUESTED","state":"OPEN","statusCheckRollup":[
-            {"__typename":"CheckRun","conclusion":"","status":"IN_PROGRESS"},
-            {"__typename":"StatusContext","state":"FAILURE"}]}"#;
-        let s = parse(j).expect("valid");
+    fn draft_pr_failing_checks() {
+        let j = format!(
+            r#"{{"isDraft":true,"reviewDecision":"CHANGES_REQUESTED","state":"OPEN",{}}}"#,
+            ci("FAILURE")
+        );
+        let s = parse(&j).expect("valid");
         assert_eq!(s.state, State::Draft);
         assert_eq!(s.checks, Some(Checks::Fail));
         assert_eq!(s.review, Some(Review::ChangesRequested));
@@ -425,18 +883,30 @@ mod tests {
 
     #[test]
     fn title_and_review_counts() {
-        let j = r#"{"state":"OPEN","isDraft":false,"title":"Fix it","latestReviews":[
+        let j = r#"{"state":"OPEN","isDraft":false,"title":"Fix it","latestReviews":{"nodes":[
             {"author":{"login":"a"},"state":"APPROVED"},
             {"author":{"login":"b"},"state":"APPROVED"},
             {"author":{"login":"c"},"state":"CHANGES_REQUESTED"},
-            {"author":{"login":"d"},"state":"COMMENTED"}]}"#;
+            {"author":null,"state":"COMMENTED"}, null]}}"#;
         let s = parse(j).expect("valid");
         assert_eq!(s.title, "Fix it");
         assert_eq!((s.approvals, s.changes), (2, 1));
     }
 
     #[test]
-    fn short_refs() {
+    fn urls_targets_and_short_refs() {
+        assert_eq!(
+            Target::from_url("https://github.com/mikeshukshin/protoagent/pull/45"),
+            Some(Target::Pr {
+                owner: "mikeshukshin".into(),
+                repo: "protoagent".into(),
+                number: 45
+            })
+        );
+        let issue = Target::from_url("https://github.com/o/r/issues/7#issuecomment-1").expect("ok");
+        assert_eq!(issue.key(), "https://github.com/o/r/issues/7");
+        assert_eq!(Target::from_url("https://github.com/o/r/pull/x"), None);
+        assert_eq!(Target::from_url("https://github.com/o/r/tree/main"), None);
         assert_eq!(
             short_ref("https://github.com/mikeshukshin/protoagent/pull/45").as_deref(),
             Some("protoagent#45")
@@ -449,15 +919,28 @@ mod tests {
     }
 
     #[test]
-    fn open_pr_pending_no_checks_review_required() {
-        let pending = r#"{"isDraft":false,"reviewDecision":"REVIEW_REQUIRED","state":"OPEN","statusCheckRollup":[
-            {"__typename":"CheckRun","conclusion":"SUCCESS","status":"COMPLETED"},
-            {"__typename":"StatusContext","state":"PENDING"}]}"#;
-        let s = parse(pending).expect("valid");
+    fn remotes() {
+        let want = Some(("o".to_string(), "r".to_string()));
+        assert_eq!(parse_remote("git@github.com:o/r.git\n"), want);
+        assert_eq!(parse_remote("https://github.com/o/r"), want);
+        assert_eq!(parse_remote("https://x@github.com/o/r.git/"), want);
+        assert_eq!(parse_remote("ssh://git@github.com/o/r.git"), want);
+        assert_eq!(parse_remote("git@gitlab.com:o/r.git"), None);
+        assert_eq!(parse_remote("https://github.com/o"), None);
+    }
+
+    #[test]
+    fn open_pr_pending_review_required_and_closed() {
+        let pending = format!(
+            r#"{{"isDraft":false,"reviewDecision":"REVIEW_REQUIRED","state":"OPEN",{}}}"#,
+            ci("PENDING")
+        );
+        let s = parse(&pending).expect("valid");
         assert_eq!(s.state, State::Open);
         assert_eq!(s.checks, Some(Checks::Pending));
         assert_eq!(s.review, Some(Review::Required));
-        let none = r#"{"isDraft":false,"reviewDecision":"APPROVED","state":"CLOSED","statusCheckRollup":[]}"#;
+        let none = r#"{"isDraft":false,"reviewDecision":"APPROVED","state":"CLOSED",
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}"#;
         let s = parse(none).expect("valid");
         assert_eq!((s.state, s.checks), (State::Closed, None));
         assert_eq!(s.review, Some(Review::Approved));
@@ -465,10 +948,8 @@ mod tests {
 
     #[test]
     fn issue_states_and_garbage() {
-        assert_eq!(
-            parse(r#"{"state":"OPEN"}"#).map(|s| s.state),
-            Some(State::Open)
-        );
+        let open = parse(r#"{"state":"OPEN","comments":{"totalCount":3}}"#).expect("valid");
+        assert_eq!((open.state, open.comments), (State::Open, 3));
         assert_eq!(
             parse(r#"{"state":"CLOSED"}"#).map(|s| s.state),
             Some(State::Closed)
@@ -477,50 +958,219 @@ mod tests {
         assert_eq!(parse("not json"), None);
     }
 
-    /// Trimmed `gh pr list --head feat/x --state all --json <PR_FIELDS>` output.
-    const LIST: &str = r#"[{
+    /// A trimmed `...Pr` node as GitHub returns it.
+    const PR47: &str = r#"{
         "number":47,"url":"https://github.com/o/r/pull/47","title":"Batch PTY writes",
         "state":"OPEN","isDraft":false,"reviewDecision":"CHANGES_REQUESTED","headRefName":"feat/x",
-        "author":{"id":"U1","is_bot":false,"login":"me","name":"Me"},
-        "additions":18,"deletions":6,"updatedAt":"2026-10-27T12:39:27Z",
-        "reviewRequests":[{"__typename":"User","login":"alice"},{"__typename":"Team","name":"core"}],
-        "reviews":[{"author":{"login":"bob"},"state":"CHANGES_REQUESTED","submittedAt":"2026-10-27T10:00:00Z"}],
-        "latestReviews":[{"author":{"login":"bob"},"state":"CHANGES_REQUESTED"}],
-        "statusCheckRollup":[{"__typename":"CheckRun","conclusion":"SUCCESS","status":"COMPLETED"}],
-        "commits":[{"committedDate":"2026-10-27T11:00:00Z"},{"committedDate":"2026-10-27T08:00:00Z"}]
-    },{"state":"BOGUS"}]"#;
+        "author":{"login":"me"},"additions":18,"deletions":6,"updatedAt":"2026-10-27T12:39:27Z",
+        "comments":{"totalCount":4},
+        "reviewRequests":{"nodes":[{"requestedReviewer":{"login":"alice"}},{"requestedReviewer":{"name":"core"}},{"requestedReviewer":null}]},
+        "reviews":{"nodes":[{"author":{"login":"bob"},"state":"CHANGES_REQUESTED","submittedAt":"2026-10-27T10:00:00Z"}]},
+        "latestReviews":{"nodes":[{"author":{"login":"bob"},"state":"CHANGES_REQUESTED"}]},
+        "commits":{"nodes":[{"commit":{"committedDate":"2026-10-27T11:00:00Z","statusCheckRollup":{"state":"SUCCESS"}}}]}
+    }"#;
 
     fn pr(json: &str) -> Status {
         parse(json).expect("valid")
     }
 
     #[test]
-    fn list_parses_new_fields() {
-        let v = parse_list(LIST);
-        assert_eq!(v.len(), 1, "bad entries are dropped");
-        let p = &v[0];
+    fn parses_all_fields() {
+        let p = pr(PR47);
         assert_eq!((p.number, p.head_ref.as_str()), (47, "feat/x"));
         assert_eq!((p.author.as_str(), p.additions, p.deletions), ("me", 18, 6));
         assert_eq!(p.updated_at, "2026-10-27T12:39:27Z");
+        assert_eq!(p.comments, 4);
         assert_eq!(p.review_requests, ["alice", "core"]);
         assert_eq!(p.reviews[0].author, "bob");
         assert_eq!(p.reviews[0].submitted_at, "2026-10-27T10:00:00Z");
         assert_eq!(p.last_commit, "2026-10-27T11:00:00Z");
-        assert_eq!(parse_list("nope"), vec![]);
+        assert_eq!(p.checks, Some(Checks::Pass));
+    }
+
+    fn head(branch: &str) -> Target {
+        Target::Head {
+            owner: "o".into(),
+            repo: "r".into(),
+            branch: branch.into(),
+        }
+    }
+
+    #[test]
+    fn queries_alias_escape_and_split() {
+        let mut targets: Vec<Target> = (0..120).map(|i| head(&format!("b{i}"))).collect();
+        targets[0] = head(r#"evil" } x"#);
+        let qs = queries(&targets);
+        assert_eq!(qs.len(), 3, "50 + 50 + 20");
+        assert!(qs[0].contains("a49: repository") && !qs[0].contains("a50:"));
+        assert!(qs[2].contains("a19: ") && !qs[2].contains("a20: "));
+        assert!(qs[0].contains(r#"headRefName: "evil\" } x""#), "{}", qs[0]);
+        assert!(qs[0].contains("fragment Pr ") && !qs[0].contains("fragment Issue"));
+        let mixed = queries(&[
+            Target::from_url("https://github.com/o/r/issues/3").expect("ok"),
+            Target::from_url("https://github.com/o/r/pull/4").expect("ok"),
+        ]);
+        assert!(mixed[0].contains("a0: repository(owner: \"o\", name: \"r\") { issue(number: 3)"));
+        assert!(
+            mixed[0].contains("a1: repository(owner: \"o\", name: \"r\") { pullRequest(number: 4)")
+        );
+        assert!(mixed[0].contains("fragment Issue ") && mixed[0].contains("rateLimit {"));
+        assert!(queries(&[]).is_empty());
+    }
+
+    #[test]
+    fn response_with_partial_errors() {
+        let chunk = [
+            Target::from_url("https://github.com/o/r/pull/47").expect("ok"),
+            Target::from_url("https://github.com/o/gone/pull/1").expect("ok"),
+            head("feat/x"),
+            head("no-pr-yet"),
+            Target::from_url("https://github.com/o/r/issues/9").expect("ok"),
+        ];
+        let body = format!(
+            r#"{{"data":{{
+                "a0":{{"pullRequest":{PR47}}},
+                "a1":null,
+                "a2":{{"pullRequests":{{"nodes":[{PR47},{{"state":"MERGED","number":12}}]}}}},
+                "a3":{{"pullRequests":{{"nodes":[]}}}},
+                "a4":{{"issue":null}},
+                "rateLimit":{{"cost":1,"remaining":4990,"resetAt":"2026-10-28T12:00:00Z"}}}},
+              "errors":[{{"type":"NOT_FOUND","path":["a1"],
+                "message":"Could not resolve to a Repository with the name 'o/gone'."}}]}}"#
+        );
+        let (entries, rate) = parse_response(&chunk, &body, 100);
+        let e: BTreeMap<_, _> = entries.into_iter().collect();
+        let get = |k: &str| e.get(k).expect(k);
+        let a0 = get("https://github.com/o/r/pull/47");
+        assert_eq!(
+            (a0.prs.len(), a0.error.as_str(), a0.fetched_at),
+            (1, "", 100)
+        );
+        let a1 = get("https://github.com/o/gone/pull/1");
+        assert!(a1.prs.is_empty() && a1.error.contains("o/gone"));
+        let a2 = get("https://github.com/o/r/tree/feat/x");
+        assert_eq!(
+            a2.prs.iter().map(|p| p.number).collect::<Vec<_>>(),
+            [47, 12]
+        );
+        let a3 = get("https://github.com/o/r/tree/no-pr-yet");
+        assert!(a3.prs.is_empty() && a3.error.is_empty());
+        assert_eq!(get("https://github.com/o/r/issues/9").error, "not found");
+        assert_eq!(
+            rate,
+            Some(Rate {
+                cost: 1,
+                remaining: 4990,
+                reset_at: "2026-10-28T12:00:00Z".into()
+            })
+        );
+        // the whole query failed: every alias carries the reason
+        let (bad, rate) = parse_response(
+            &chunk[..1],
+            r#"{"errors":[{"message":"Bad credentials"}]}"#,
+            5,
+        );
+        assert_eq!((bad[0].1.error.as_str(), rate), ("Bad credentials", None));
+    }
+
+    #[test]
+    fn planner() {
+        let entry = |at, state: Option<State>, error: &str| Entry {
+            fetched_at: at,
+            prs: state
+                .map(|s| Status {
+                    state: s,
+                    ..pr(r#"{"state":"OPEN"}"#)
+                })
+                .into_iter()
+                .collect(),
+            error: error.into(),
+        };
+        let cache: Cache = [
+            ("open", entry(1000, Some(State::Open), "")),
+            ("merged", entry(0, Some(State::Merged), "")),
+            ("closed", entry(0, Some(State::Closed), "")),
+            ("failed", entry(1000, None, "no access")),
+            ("empty", entry(1000, None, "")),
+        ]
+        .into_iter()
+        .map(|(k, e)| (k.to_string(), e))
+        .collect();
+        let keys: Vec<String> = ["new", "open", "merged", "closed", "failed", "empty", "new"]
+            .map(String::from)
+            .to_vec();
+        let at = |now, focused| plan(&cache, &keys, now, focused, false);
+        assert_eq!(at(1059, true), ["new"], "merged/closed never, open not yet");
+        assert_eq!(at(1060, true), ["new", "open", "empty"]);
+        assert_eq!(at(1299, false), ["new"], "unfocused: ×5");
+        assert_eq!(at(1300, false), ["new", "open", "empty"]);
+        assert_eq!(
+            at(1600, true),
+            ["new", "open", "failed", "empty"],
+            "errors: 10 min"
+        );
+        assert!(
+            plan(&cache, &keys, 9999, true, true).is_empty(),
+            "rate-limit pause"
+        );
+    }
+
+    #[test]
+    fn token_chain_from_env_and_fake_binaries() {
+        let dir = std::env::temp_dir().join(format!("protoagent-gh-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+        script("gh", r#"[ "$1 $2" = "auth token" ] && echo gho_fake"#);
+        // `git credential fill` gets the request on stdin
+        script(
+            "git",
+            r#"grep -q host=github.com && printf 'protocol=https\nhost=github.com\nusername=u\npassword=ghp_cred\n'"#,
+        );
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let env = |k: &str| match k {
+            "PATH" => Some(path.clone()),
+            "GH_TOKEN" => Some(" ght_env \n".to_string()),
+            _ => None,
+        };
+        assert_eq!(token_from("GITHUB_TOKEN", &env), None);
+        assert_eq!(token_from("GH_TOKEN", &env).as_deref(), Some("ght_env"));
+        assert_eq!(token_from("gh CLI", &env).as_deref(), Some("gho_fake"));
+        assert_eq!(
+            token_from("git credentials", &env).as_deref(),
+            Some("ghp_cred")
+        );
+        // gh logged out (exit 1) → no token from it
+        script("gh", "exit 1");
+        assert_eq!(token_from("gh CLI", &env), None);
+        let nothing = |k: &str| (k == "PATH").then(|| dir.join("none").display().to_string());
+        assert_eq!(token_from("gh CLI", &nothing), None, "gh missing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Client {
+            token: "secret".into(),
+            login: "me".into(),
+            source: "gh CLI",
+        };
+        assert!(!format!("{c:?}").contains("secret"));
     }
 
     #[test]
     fn classify_groups() {
         let c = |j: &str| classify(&pr(j), "me", "", "").group;
-        let listed = &parse_list(LIST)[0];
         assert_eq!(
-            classify(listed, "me", "", "").group,
+            classify(&pr(PR47), "me", "", "").group,
             Group::ChangesRequested
         );
+        let ci_failing = format!(
+            r#"{{"state":"OPEN","reviewDecision":"CHANGES_REQUESTED",{}}}"#,
+            ci("FAILURE")
+        );
         assert_eq!(
-            c(
-                r#"{"state":"OPEN","reviewDecision":"CHANGES_REQUESTED","statusCheckRollup":[{"state":"FAILURE"}]}"#
-            ),
+            c(&ci_failing),
             Group::CiFailing,
             "CI failing outranks changes requested"
         );
@@ -534,7 +1184,10 @@ mod tests {
         );
         assert_eq!(c(r#"{"state":"OPEN"}"#), Group::InReview);
         assert_eq!(
-            c(r#"{"state":"OPEN","isDraft":true,"statusCheckRollup":[{"state":"FAILURE"}]}"#),
+            c(&format!(
+                r#"{{"state":"OPEN","isDraft":true,{}}}"#,
+                ci("FAILURE")
+            )),
             Group::Draft
         );
         assert_eq!(
@@ -547,9 +1200,9 @@ mod tests {
     #[test]
     fn classify_relation_and_re_review() {
         let reviewed = r#"{"state":"OPEN","headRefName":"other","author":{"login":"ivan"},
-            "reviews":[{"author":{"login":"me"},"state":"COMMENTED","submittedAt":"2026-10-27T09:00:00Z"},
-                       {"author":{"login":"me"},"state":"APPROVED","submittedAt":"2026-10-27T10:00:00Z"}],
-            "commits":[{"committedDate":"2026-10-27T11:00:00Z"}]}"#;
+            "reviews":{"nodes":[{"author":{"login":"me"},"state":"COMMENTED","submittedAt":"2026-10-27T09:00:00Z"},
+                       {"author":{"login":"me"},"state":"APPROVED","submittedAt":"2026-10-27T10:00:00Z"}]},
+            "commits":{"nodes":[{"commit":{"committedDate":"2026-10-27T11:00:00Z"}}]}}"#;
         let since = "2026-10-27T08:00:00+00:00";
         // own branch wins over anything else
         let own = classify(&pr(reviewed), "me", "other", since);
@@ -569,7 +1222,8 @@ mod tests {
         let merged = reviewed.replace(r#""OPEN""#, r#""MERGED""#);
         assert!(!classify(&pr(&merged), "me", "feat/x", since).re_review);
         // a pending (unsubmitted) review doesn't count
-        let pending = r#"{"state":"OPEN","reviews":[{"author":{"login":"me"},"state":"PENDING"}]}"#;
+        let pending =
+            r#"{"state":"OPEN","reviews":{"nodes":[{"author":{"login":"me"},"state":"PENDING"}]}}"#;
         assert_eq!(
             classify(&pr(pending), "me", "x", "").relation,
             Relation::Viewed
@@ -599,10 +1253,5 @@ mod tests {
         assert!(!s.reviewer);
         let r = summarize(&[c(InReview, Reviewed, false), c(Merged, Viewed, false)]);
         assert!(r.reviewer && r.needs_action.is_empty() && r.counts.is_empty());
-    }
-
-    #[test]
-    fn fetch_skips_non_github_kinds() {
-        assert_eq!(fetch("link", "https://example.com"), None);
     }
 }
