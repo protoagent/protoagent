@@ -189,8 +189,13 @@ pub enum Msg {
     /// open (Some(assignment id)) / close the `⋯` menu of a sessions table row
     RowMenu(Option<String>),
     OpenUrl(String),
-    /// fetched status of a GitHub PR/issue artifact (by url)
-    GhStatus(String, Option<protoagent_core::github::Status>),
+    /// GitHub token chain walked (+ the disk cache on the first run)
+    GhConnected(
+        Result<protoagent_core::github::Client, protoagent_core::github::Problem>,
+        Option<protoagent_core::github::Cache>,
+    ),
+    /// one batched GitHub refresh finished
+    GhFetched(Box<app::GhFetch>),
     // демон
     StartDaemon,
     RestartDaemon,
@@ -327,15 +332,8 @@ pub struct App {
     pub scale: f64,
     /// строк за щелчок колеса с Ctrl (настройки)
     pub ctrl_scroll: u32,
-    /// GitHub PR/issue status by url: (fetched or requested at, last status)
-    /// GitHub status by url: `None` while the first fetch runs, `Some(None)` if it failed.
-    pub gh: HashMap<
-        String,
-        (
-            std::time::Instant,
-            Option<Option<protoagent_core::github::Status>>,
-        ),
-    >,
+    /// GitHub PRs of all sessions, connection state (`app/gh.rs`)
+    pub gh: app::Gh,
     /// desktop notifications on (settings)
     pub notify: bool,
     pub notify_seen: HashMap<String, notify::Seen>,
@@ -389,7 +387,7 @@ impl Default for App {
             window_w: 1440.0,
             scale: data::default_scale(),
             ctrl_scroll: data::default_ctrl_scroll(),
-            gh: HashMap::new(),
+            gh: app::Gh::default(),
             notify: false,
             notify_seen: HashMap::new(),
             restore: None,
@@ -647,7 +645,16 @@ impl App {
         if matches!(msg, Msg::KeyInput(..) | Msg::Term(..)) {
             self.last_input = std::time::Instant::now();
         }
-        let task = Task::batch([self.handle(msg), self.gh_poll()]);
+        let tick = matches!(msg, Msg::Tick);
+        let mut task = self.handle(msg);
+        if tick {
+            task = Task::batch([task, self.gh_poll()]);
+        }
+        for st in self.states.values_mut().chain([&mut self.live]) {
+            if st.review != self.gh.review {
+                st.review = self.gh.review.clone();
+            }
+        }
         self.sync_visible();
         let ui = self.ui_state();
         if ui != self.saved {
@@ -664,10 +671,7 @@ impl App {
                 self.row_menu = id;
                 Task::none()
             }
-            Msg::GhStatus(url, st) => {
-                self.gh.insert(url, (std::time::Instant::now(), Some(st)));
-                Task::none()
-            }
+            msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
             msg @ (Msg::Tick
             | Msg::Sessions(..)
             | Msg::HomeLoaded(..)
@@ -842,36 +846,6 @@ impl App {
     }
 
     /// Видимы панели активной вкладки на экране терминалов.
-    /// Refreshes GitHub status of PR/issue artifacts the inspector shows, at most
-    /// once per TTL per url; the in-flight request is marked by bumping the time.
-    fn gh_poll(&mut self) -> Task<Msg> {
-        const TTL: std::time::Duration = std::time::Duration::from_secs(60);
-        if !self.inspector_open || self.inspector_tab != InspectorTab::Artifacts {
-            return Task::none();
-        }
-        let Some((p, a)) = self.inspected() else {
-            return Task::none();
-        };
-        let due: Vec<(String, String)> = p
-            .artifacts
-            .iter()
-            .filter(|x| x.assign == a.id && (x.kind == "pr" || x.kind == "issue"))
-            .filter(|x| self.gh.get(&x.url).is_none_or(|(t, _)| t.elapsed() >= TTL))
-            .map(|x| (x.kind.clone(), x.url.clone()))
-            .collect();
-        let now = std::time::Instant::now();
-        Task::batch(due.into_iter().map(|(kind, url)| {
-            self.gh.entry(url.clone()).or_insert((now, None)).0 = now;
-            perform(
-                {
-                    let url = url.clone();
-                    move || protoagent_core::github::fetch(&kind, &url)
-                },
-                move |st| Msg::GhStatus(url, st),
-            )
-        }))
-    }
-
     fn sync_visible(&self) {
         let tab = (self.screen == Screen::Terminal)
             .then(|| self.ws.tab())

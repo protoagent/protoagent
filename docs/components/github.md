@@ -1,11 +1,18 @@
 # План: интеграция с GitHub — расширенные артефакты PR/issue
 
-Версия: 1.1 (2026-10-27) · Статус: v0 (gh CLI) сделан, остальное — план
+Версия: 1.2 (2026-10-28) · Статус: фазы 1–2 сделаны (GraphQL, цепочка токенов без device flow, кэш), остальное — план
 Основание: обсуждение 2026-10-25 (метаданные в рельсе, diff→PR), код артефактов `crates/core/src/extract.rs`.
 
 ---
 
 ## 0. v0 — implemented (gh CLI, no token chain)
+
+**Superseded (2026-10-28):** `github.rs` now talks to GraphQL directly (`ureq` + `rustls`):
+token chain env → `gh auth token` → `git credential fill`, one batched query per refresh
+(an alias per PR/issue artifact and per session branch, ≤ 50 per request), cache
+`~/.protoagent/cache/github.json`, refresh planner `github::plan` (§5). The UI poller is
+`crates/ui/src/app/gh.rs` and covers every session, not just the inspected one.
+The v0 notes below are history.
 
 The smallest useful slice, shipped before phases 1–5:
 

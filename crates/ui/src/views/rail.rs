@@ -255,7 +255,7 @@ fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, o
     .spacing(10)
     .align_y(Alignment::Center)]
     .spacing(1);
-    let meta = meta_line(app, c, a, i);
+    let meta = meta_line(app, a, i);
     if !meta.is_empty() {
         body = body.push(
             Row::with_children(meta)
@@ -295,7 +295,6 @@ fn session_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, o
 /// Second rail line: subagents, PR state in words, failing CI, role.
 fn meta_line<'a>(
     app: &App,
-    c: &HomeCard,
     a: &Assignment,
     i: Option<&protoagent_protocol::SessionInfo>,
 ) -> Vec<El<'a>> {
@@ -312,22 +311,10 @@ fn meta_line<'a>(
             mono(format!("↳ {}", i.subagents_total), theme::S9)
         });
     }
-    // shortcut: only PR statuses already in `App::gh` (fetched for the inspected session);
-    // upgrade with the phase C gh cache that keeps every session's PRs fresh
-    let prs: Vec<(&str, &github::Status)> = app
-        .states
-        .get(&c.path)
-        .map(|p| {
-            p.artifacts
-                .iter()
-                .filter(|x| x.assign == a.id && x.kind == "pr")
-                .filter_map(|x| Some((x.url.as_str(), app.gh.get(&x.url)?.1.as_ref()?.as_ref()?)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let prs = app.session_prs(a);
     let classes: Vec<github::Class> = prs
         .iter()
-        .map(|(_, st)| github::classify(st, "", &a.branch, &a.created_at))
+        .map(|st| github::classify(st, app.gh.login(), &a.branch, &a.created_at))
         .collect();
     let own: Vec<usize> = (0..classes.len())
         .filter(|&k| classes[k].relation == github::Relation::Authored)
@@ -344,7 +331,7 @@ fn meta_line<'a>(
             G::Closed => ("closed", theme::S8),
             G::CiFailing | G::InReview => ("in review", theme::S8),
         };
-        let num = prs[k].0.rsplit('/').next().unwrap_or_default();
+        let num = prs[k].number;
         r.push(
             row![
                 mono(format!("⌥ #{num}"), theme::S8),

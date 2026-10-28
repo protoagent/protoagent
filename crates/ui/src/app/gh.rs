@@ -1,0 +1,266 @@
+//! GitHub poller: PRs of every session (own branch + PR/issue artifacts) in one batched
+//! GraphQL request at a time, the disk cache, and the "has a PR in review" set that makes
+//! the `review` state reachable. Network and disk work run off the UI thread.
+
+use crate::*;
+use protoagent_core::github::{self, Cache, Client, Problem, Rate, Status, Target};
+use std::collections::HashSet;
+
+/// What the views read: the cache, who we are, and why GitHub may be unavailable.
+#[derive(Default)]
+pub struct Gh {
+    pub cache: Cache,
+    /// validated token; None until the chain finds one
+    pub client: Option<Client>,
+    /// the last failure (connect or fetch); None = fine or still connecting
+    pub problem: Option<Problem>,
+    pub rate: Option<Rate>,
+    /// assignment ids with an open PR of their own (feeds `session_state`)
+    pub review: HashSet<String>,
+    /// one request in flight at most
+    busy: bool,
+    /// unix seconds; nothing is sent before it (after a failure)
+    retry_at: u64,
+    /// GitHub (owner, repo) of a session's cwd; None = not a GitHub checkout
+    remotes: HashMap<String, Option<(String, String)>>,
+    /// the disk cache has been read
+    loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GhFetch {
+    remotes: Vec<(String, Option<(String, String)>)>,
+    /// the rate limit of the last response
+    result: Result<Option<Rate>, Problem>,
+    cache: Cache,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Gh {
+    /// "@login via gh CLI", the problem, or "connecting…": a line for the views.
+    pub fn status_line(&self) -> String {
+        match (&self.problem, &self.client) {
+            (Some(p), _) => format!("GitHub {p}"),
+            (None, Some(c)) => {
+                let left = self.rate.as_ref().map_or(String::new(), |r| {
+                    format!(" · {} API points left", r.remaining)
+                });
+                format!("GitHub @{} via {}{left}", c.login, c.source)
+            }
+            (None, None) => "GitHub connecting…".into(),
+        }
+    }
+
+    pub fn login(&self) -> &str {
+        self.client.as_ref().map_or("", |c| c.login.as_str())
+    }
+
+    fn head(&self, a: &Assignment) -> Option<Target> {
+        let (owner, repo) = self.remotes.get(a.cwd())?.clone()?;
+        (!a.branch.is_empty()).then(|| Target::Head {
+            owner,
+            repo,
+            branch: a.branch.clone(),
+        })
+    }
+}
+
+impl App {
+    /// Status of a PR / issue artifact: None = not fetched yet, Some(None) = failed.
+    pub fn gh_status(&self, url: &str) -> Option<Option<&Status>> {
+        let e = self.gh.cache.get(url)?;
+        Some(e.prs.first().filter(|_| e.error.is_empty()))
+    }
+
+    /// The session's PRs: opened from its branch, then its PR artifacts; each PR once.
+    pub fn session_prs(&self, a: &Assignment) -> Vec<&Status> {
+        let head = self.gh.head(a).map(|t| t.key());
+        let urls = self
+            .states
+            .values()
+            .flat_map(|p| &p.artifacts)
+            .filter(|x| x.assign == a.id && x.kind == "pr")
+            .map(|x| x.url.clone());
+        let mut out: Vec<&Status> = Vec::new();
+        for key in head.into_iter().chain(urls) {
+            for st in self
+                .gh
+                .cache
+                .get(&key)
+                .map(|e| &e.prs[..])
+                .unwrap_or_default()
+            {
+                if !out.iter().any(|o| o.url == st.url) {
+                    out.push(st);
+                }
+            }
+        }
+        out
+    }
+
+    fn all_assignments(&self) -> impl Iterator<Item = &Assignment> {
+        self.home.cards.iter().flat_map(|c| &c.assignments)
+    }
+
+    /// Recomputes `gh.review`: sessions with an open (not draft) PR from their own branch.
+    fn gh_review(&mut self) {
+        let me = self.gh.login();
+        let review: HashSet<String> = self
+            .all_assignments()
+            .filter(|a| {
+                self.session_prs(a).iter().any(|s| {
+                    s.state == github::State::Open
+                        && github::classify(s, me, &a.branch, &a.created_at).relation
+                            == github::Relation::Authored
+                })
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        self.gh.review = review;
+    }
+
+    /// Called on every tick: connects (token chain) or sends one batched refresh of what
+    /// `github::plan` says is due. Never more than one request in flight.
+    pub(crate) fn gh_poll(&mut self) -> Task<Msg> {
+        let now = unix_now();
+        if self.gh.busy || now < self.gh.retry_at {
+            return Task::none();
+        }
+        let Some(client) = self.gh.client.clone() else {
+            self.gh.busy = true;
+            let load = !self.gh.loaded;
+            return perform(
+                move || (github::connect(), load.then(github::load_cache)),
+                |(r, cache)| Msg::GhConnected(r, cache),
+            );
+        };
+        let mut targets: Vec<Target> = Vec::new();
+        // cwds whose remote is unknown yet, with their branches
+        let mut unresolved: Vec<(String, Vec<String>)> = Vec::new();
+        for a in self.all_assignments().filter(|a| !a.branch.is_empty()) {
+            if let Some(t) = self.gh.head(a) {
+                targets.push(t);
+            } else if !self.gh.remotes.contains_key(a.cwd()) {
+                match unresolved.iter_mut().find(|(d, _)| d == a.cwd()) {
+                    Some((_, b)) => b.push(a.branch.clone()),
+                    None => unresolved.push((a.cwd().to_string(), vec![a.branch.clone()])),
+                }
+            }
+        }
+        // shortcut: artifacts only of projects opened in this window (`states`); loading
+        // every project's artifacts belongs to the Today screen (stage 10)
+        targets.extend(
+            self.states
+                .values()
+                .flat_map(|p| &p.artifacts)
+                .filter(|x| x.kind == "pr" || x.kind == "issue")
+                .filter_map(|x| Target::from_url(&x.url)),
+        );
+        let keys: Vec<String> = targets.iter().map(Target::key).collect();
+        let paused = self.gh.rate.as_ref().is_some_and(|r| {
+            r.remaining < github::RATE_FLOOR && r.reset_at.get(..19) > now_utc().get(..19)
+        });
+        let due = github::plan(&self.gh.cache, &keys, now, self.window_focused, paused);
+        let mut due_targets: Vec<Target> = Vec::new();
+        for t in targets {
+            if due.contains(&t.key()) && !due_targets.contains(&t) {
+                due_targets.push(t);
+            }
+        }
+        if due_targets.is_empty() && unresolved.is_empty() {
+            return Task::none();
+        }
+        self.gh.busy = true;
+        let mut cache = self.gh.cache.clone();
+        perform(
+            move || {
+                let mut targets = due_targets;
+                let mut remotes = Vec::new();
+                for (dir, branches) in unresolved {
+                    let remote = github::repo_of(std::path::Path::new(&dir));
+                    if let Some((owner, repo)) = &remote {
+                        targets.extend(branches.into_iter().map(|branch| Target::Head {
+                            owner: owner.clone(),
+                            repo: repo.clone(),
+                            branch,
+                        }));
+                    }
+                    remotes.push((dir, remote));
+                }
+                let result = github::fetch(&client, &targets, now).map(|f| {
+                    if !f.entries.is_empty() {
+                        cache.extend(f.entries);
+                        github::save_cache(&mut cache, now);
+                    }
+                    f.rate
+                });
+                GhFetch {
+                    remotes,
+                    result,
+                    cache,
+                }
+            },
+            |f| Msg::GhFetched(Box::new(f)),
+        )
+    }
+
+    pub(crate) fn handle_gh(&mut self, msg: Msg) -> Task<Msg> {
+        let now = unix_now();
+        match msg {
+            Msg::GhConnected(r, cache) => {
+                self.gh.busy = false;
+                if let Some(cache) = cache {
+                    self.gh.cache = cache;
+                    self.gh.loaded = true;
+                }
+                match r {
+                    Ok(c) => {
+                        self.gh.client = Some(c);
+                        self.gh.problem = None;
+                    }
+                    Err(p) => {
+                        // a missing or rejected token changes rarely; the network comes back
+                        let wait = if matches!(p, Problem::Unreachable(_)) {
+                            60
+                        } else {
+                            600
+                        };
+                        self.gh.retry_at = now + wait;
+                        self.gh.problem = Some(p);
+                    }
+                }
+            }
+            Msg::GhFetched(f) => {
+                self.gh.busy = false;
+                self.gh.remotes.extend(f.remotes);
+                match f.result {
+                    Ok(rate) => {
+                        self.gh.cache = f.cache;
+                        self.gh.rate = rate.or(self.gh.rate.take());
+                        self.gh.problem = None;
+                    }
+                    Err(p) => {
+                        if p == Problem::BadToken {
+                            // revoked since connect: walk the chain again
+                            self.gh.client = None;
+                        }
+                        self.gh.retry_at = now + 60;
+                        self.gh.problem = Some(p);
+                    }
+                }
+            }
+            _ => return Task::none(),
+        }
+        self.gh_review();
+        self.gh_poll()
+    }
+}
+
+fn now_utc() -> String {
+    protoagent_protocol::now_rfc3339()
+}
