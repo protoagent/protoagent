@@ -312,6 +312,8 @@ pub struct App {
     pub project_order: Vec<String>,
     pub pinned: std::collections::BTreeSet<String>,
     pub collapsed: std::collections::BTreeSet<String>,
+    /// ready sessions already looked at (`UiState::seen_ready`)
+    pub seen_ready: std::collections::BTreeMap<String, String>,
     /// project header being dragged, the header under the cursor (drop goes before it)
     pub proj_drag: Option<String>,
     pub proj_drop: Option<String>,
@@ -380,6 +382,7 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
+            seen_ready: Default::default(),
             proj_drag: None,
             proj_drop: None,
             proj_hover: None,
@@ -438,6 +441,7 @@ impl App {
             project_order: ui.project_order.clone(),
             pinned: ui.pinned.clone(),
             collapsed: ui.collapsed.clone(),
+            seen_ready: ui.seen_ready.clone(),
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             notify: ui.notify,
@@ -548,6 +552,7 @@ impl App {
                 project_order: self.project_order.clone(),
                 pinned: self.pinned.clone(),
                 collapsed: self.collapsed.clone(),
+                seen_ready: self.seen_ready.clone(),
                 ..self.saved.clone()
             };
         }
@@ -569,6 +574,7 @@ impl App {
             project_order: self.project_order.clone(),
             pinned: self.pinned.clone(),
             collapsed: self.collapsed.clone(),
+            seen_ready: self.seen_ready.clone(),
         }
     }
 

@@ -163,13 +163,13 @@ pub(super) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option
     (title, (!a.adhoc).then(|| format!("role · {}", a.name)))
 }
 
-/// State word of line 2 and its color. The one place to swap for the shared
-/// five-state helper once it lands; colors come from `theme::status_color`.
+/// State word of line 2 and its color, from the shared
+/// `model::SessionState`; colors come from `theme::status_color`.
 fn state_word(p: &ProjectState, a: &Assignment) -> (String, iced::Color) {
     let s = p.dot_status(a);
     (
         data::state_word(s, p.info_of(&a.id)),
-        theme::status_color(s),
+        theme::status_color(s.label()),
     )
 }
 
@@ -409,7 +409,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, selected:
         id: a.id.clone(),
     };
     let cells = row![
-        container(w::dot(p.dot_status(a))).width(c[0]),
+        container(w::dot(p.dot_status(a).label())).width(c[0]),
         container(name).width(c[1]),
         container(res).width(c[2]),
         container(w::t(active, 11.5, theme::FG_FAINT).font(theme::MONO)).width(c[3]),

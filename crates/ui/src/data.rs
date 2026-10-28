@@ -3,8 +3,9 @@
 
 use protoagent_core::store::{project_exists, Assignment, ProjectInfo, Store};
 use protoagent_protocol::SessionInfo;
+pub use protoagent_ui_lib::model::{session_state, SessionState};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone)]
 pub struct UiArtifact {
@@ -49,9 +50,9 @@ pub struct ProjectState {
 
 impl ProjectState {
     /// One of the five session states for the status dot and the state word.
-    pub fn dot_status(&self, a: &Assignment) -> &'static str {
-        // shortcut: review is unreachable, PR status is only fetched for the inspected session;
-        // pass "has an open PR in review" here once PR data is wired for all sessions (phase C)
+    pub fn dot_status(&self, a: &Assignment) -> SessionState {
+        // shortcut: ready is unreachable, PR status is only fetched for the inspected session;
+        // pass "has an open PR in review" here once PR data is wired for all sessions (stage 3)
         session_state(self.info_of(&a.id), false)
     }
     pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
@@ -65,29 +66,11 @@ impl ProjectState {
     }
 }
 
-/// Session states: running / waiting / idle / review / done / error. `info` is the daemon's view
-/// (None = not running); `in_review` = the session has an open PR waiting for review.
-pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> &'static str {
-    use protoagent_protocol::Status;
-    let Some(i) = info else {
-        return if in_review { "review" } else { "done" };
-    };
-    match i.status {
-        Status::Failed => "error",
-        Status::Running | Status::Restarting if i.waiting_since.is_empty() && !i.idle => "running",
-        // an agent that stopped work with a PR open waits for the review rather than for us
-        _ if in_review => "review",
-        Status::Running | Status::Restarting if i.waiting_since.is_empty() => "idle",
-        Status::Running | Status::Restarting => "waiting",
-        Status::Stopped => "done",
-    }
-}
-
-/// The word next to the dot: "running", "waiting", "idle", "review", "done", "exit 1".
-pub fn state_word(state: &str, info: Option<&SessionInfo>) -> String {
+/// The word next to the dot: the state's label, or "exit N" for an error.
+pub fn state_word(state: SessionState, info: Option<&SessionInfo>) -> String {
     match (state, info) {
-        ("error", Some(i)) => format!("exit {}", i.exit_code),
-        _ => state.into(),
+        (SessionState::Error, Some(i)) => format!("exit {}", i.exit_code),
+        _ => state.label().into(),
     }
 }
 
@@ -212,7 +195,10 @@ fn card(
         running: statuses.iter().filter(|s| *s == "running").count(),
         waiting: list
             .iter()
-            .filter(|a| session_state(daemon.iter().find(|i| i.name == a.id), false) == "waiting")
+            .filter(|a| {
+                session_state(daemon.iter().find(|i| i.name == a.id), false)
+                    == SessionState::Waiting
+            })
             .count(),
         failed: statuses
             .iter()
@@ -545,6 +531,9 @@ pub struct UiState {
     /// projects collapsed in the rail
     #[serde(default)]
     pub collapsed: BTreeSet<String>,
+    /// session id → the ready time (`model::state_since`) last seen; `model::needs_me` skips it
+    #[serde(default)]
+    pub seen_ready: BTreeMap<String, String>,
 }
 
 /// Rail/Home project order: pinned first, then the manual order, then projects not in it
@@ -675,6 +664,7 @@ impl Default for UiState {
             project_order: Vec::new(),
             pinned: BTreeSet::new(),
             collapsed: BTreeSet::new(),
+            seen_ready: BTreeMap::new(),
         }
     }
 }
@@ -707,65 +697,30 @@ pub fn save_ui_state(s: &UiState) {
 mod tests {
     use super::*;
 
+    // the session_state table lives in protoagent_ui_lib::model
     #[test]
-    fn session_state_table() {
-        use protoagent_protocol::Status;
-        let info = |status, exit_code, since: &str| SessionInfo {
-            name: "a1".into(),
-            status,
-            exit_code,
-            waiting_since: since.into(),
-            ..Default::default()
-        };
-        let w = "2026-10-27T10:00:00Z";
-        // between turns of a hooked agent
-        let idle = SessionInfo {
-            idle: true,
-            ..info(Status::Running, 0, "")
-        };
-        let cases = [
-            (Some(info(Status::Running, 0, "")), false, "running"),
-            (Some(info(Status::Restarting, 0, "")), false, "running"),
-            // waiting beats running
-            (Some(info(Status::Running, 0, w)), false, "waiting"),
-            (Some(info(Status::Running, 0, w)), true, "review"),
-            (Some(info(Status::Running, 0, "")), true, "running"),
-            (Some(info(Status::Stopped, 0, "")), false, "done"),
-            (Some(info(Status::Stopped, 0, "")), true, "review"),
-            // the daemon keeps a user stop (SIGTERM) Stopped: not an error
-            (Some(info(Status::Stopped, 143, "")), false, "done"),
-            (Some(info(Status::Failed, 1, "")), false, "error"),
-            (Some(info(Status::Failed, 1, w)), true, "error"),
-            (None, false, "done"),
-            (None, true, "review"),
-            (Some(idle.clone()), false, "idle"),
-            (Some(idle.clone()), true, "review"),
-            (
-                Some(SessionInfo {
-                    waiting_since: w.into(),
-                    ..idle.clone()
-                }),
-                false,
-                "waiting",
-            ),
-        ];
-        for (i, review, want) in cases {
-            assert_eq!(
-                session_state(i.as_ref(), review),
-                want,
-                "{i:?} review={review}"
-            );
-        }
-
+    fn dot_status_reads_the_daemon() {
         let a = Assignment {
             id: "a1".into(),
             ..Default::default()
         };
         let p = ProjectState {
-            daemon_status: vec![info(Status::Running, 0, w)],
+            daemon_status: vec![SessionInfo {
+                name: "a1".into(),
+                status: protoagent_protocol::Status::Running,
+                waiting_since: "2026-10-27T10:00:00Z".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
-        assert_eq!(p.dot_status(&a), "waiting");
+        assert_eq!(p.dot_status(&a), SessionState::Waiting);
+    }
+
+    #[test]
+    fn ui_state_without_seen_ready() {
+        let ui: UiState = serde_json::from_str(r#"{"rail_open":false}"#).expect("old ui.json");
+        assert!(ui.seen_ready.is_empty());
+        assert!(!ui.rail_open);
     }
 
     #[test]
@@ -775,10 +730,8 @@ mod tests {
             exit_code: 1,
             ..Default::default()
         };
-        assert_eq!(state_word("error", Some(&failed)), "exit 1");
-        for st in ["running", "waiting", "idle", "review", "done"] {
-            assert_eq!(state_word(st, None), st);
-        }
+        assert_eq!(state_word(SessionState::Error, Some(&failed)), "exit 1");
+        assert_eq!(state_word(SessionState::Ready, None), "ready");
     }
 
     fn card(path: &str, ids: &[&str]) -> HomeCard {
