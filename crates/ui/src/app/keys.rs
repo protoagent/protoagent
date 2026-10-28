@@ -1,5 +1,7 @@
-//! Keyboard: the hotkey table (used by the handler and by the settings list) and `handle_key`.
+//! Keyboard: `handle_key`. B4 keys come from `keys_table::KEYS`; `HOTKEYS` holds the older
+//! shortcuts that are not in B4's table (panes, tabs, copy / paste).
 
+use crate::keys_table::{self, Action, Ctx, Hit, KEYS};
 use crate::*;
 use keyboard::key::Named;
 use keyboard::Key;
@@ -13,8 +15,6 @@ pub(crate) enum Mods {
     CtrlShift,
     /// Alt without Ctrl/Shift, terminal screen only.
     Alt,
-    /// Alt without Ctrl/Shift, everywhere but the terminal screen.
-    AltOff,
     /// Alt+Shift without Ctrl, any screen.
     AltShift,
 }
@@ -51,23 +51,13 @@ const fn hk(
 }
 
 use pane_grid::{Axis, Direction};
-use Mods::{Alt, AltOff, AltShift, Ctrl, CtrlShift};
+use Mods::{Alt, AltShift, Ctrl, CtrlShift};
 use K::{Char, Named as N};
 
 pub(crate) const HOTKEYS: &[Hotkey] = &[
-    hk("Ctrl P", "command palette", Ctrl, Char("p"), |_| {
-        Msg::PaletteOpen
-    }),
     hk("Ctrl ,", "settings & shortcuts", Ctrl, Char(","), |_| {
         Msg::OpenSettings
     }),
-    hk(
-        "Ctrl T",
-        "new terminal (current project)",
-        Ctrl,
-        Char("t"),
-        App::new_terminal_msg,
-    ),
     hk(
         "Ctrl B",
         "show / hide sessions rail",
@@ -75,9 +65,6 @@ pub(crate) const HOTKEYS: &[Hotkey] = &[
         Char("b"),
         |_| Msg::ToggleRail,
     ),
-    hk("Ctrl I", "show / hide inspector", Ctrl, Char("i"), |_| {
-        Msg::ToggleInspector
-    }),
     // Warp-раскладка (Linux): Ctrl+Shift+D/E — сплиты, W — закрыть панель
     hk(
         "Ctrl Shift D",
@@ -127,14 +114,6 @@ pub(crate) const HOTKEYS: &[Hotkey] = &[
         Msg::FocusAdjacent(Direction::Down)
     }),
     hk(
-        "Alt ↑ ↓",
-        "next / previous session (outside the terminal)",
-        AltOff,
-        N(Named::ArrowDown),
-        |_| Msg::StepSession(1),
-    ),
-    hk("", "", AltOff, N(Named::ArrowUp), |_| Msg::StepSession(-1)),
-    hk(
         "Alt Shift ↑ ↓",
         "next / previous session (terminal: open panes)",
         AltShift,
@@ -167,12 +146,27 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Esc", "close palette / dialog"),
 ];
 
+/// `KEYS` actions that work today; the rest belong to later stages (peek, PR screen, `?` sheet)
+/// and their keys still reach the terminal or nothing.
+const BOUND: &[Action] = &[
+    Action::StepSession,
+    Action::SessionByNumber,
+    Action::OpenTerminal,
+    Action::ToggleInspector,
+    Action::Search,
+];
+
 /// Rows of the "Keyboard shortcuts" list in the settings modal.
 pub(crate) fn hotkey_list() -> impl Iterator<Item = (&'static str, &'static str)> {
-    HOTKEYS
-        .iter()
-        .filter(|h| !h.keys.is_empty())
-        .map(|h| (h.keys, h.what))
+    KEYS.iter()
+        .filter(|k| BOUND.contains(&k.2))
+        .map(|k| (k.1, k.2.what()))
+        .chain(
+            HOTKEYS
+                .iter()
+                .filter(|h| !h.keys.is_empty())
+                .map(|h| (h.keys, h.what)),
+        )
         .chain(OTHER_KEYS.iter().copied())
 }
 
@@ -184,7 +178,6 @@ impl Hotkey {
             Ctrl => (ctrl && !m.shift(), false),
             CtrlShift => (term && ctrl && m.shift(), true),
             Alt => (term && m.alt() && !ctrl && !m.shift(), false),
-            AltOff => (!term && m.alt() && !ctrl && !m.shift(), false),
             AltShift => (m.alt() && m.shift() && !ctrl, false),
         };
         mods_ok
@@ -204,6 +197,33 @@ impl App {
             .iter()
             .find(|h| h.matches(key, m, &self.screen))
             .map(|h| (h.msg)(self))
+    }
+
+    /// The message for a `BOUND` table action; None — nothing to do (no such session number).
+    fn action_msg(&self, h: Hit) -> Option<Msg> {
+        match h.action {
+            Action::StepSession => Some(Msg::StepSession(h.n)),
+            Action::SessionByNumber => {
+                let (path, id) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
+                Some(Msg::OpenTerminal { path, id })
+            }
+            Action::OpenTerminal => Some(self.open_terminal_msg()),
+            Action::ToggleInspector => Some(Msg::ToggleInspector),
+            Action::Search => Some(Msg::PaletteOpen),
+            _ => None,
+        }
+    }
+
+    /// Ctrl T: the selected session's terminal; in the terminal or with nothing selected,
+    /// a new terminal in the current project (the old Ctrl T).
+    fn open_terminal_msg(&self) -> Msg {
+        match &self.selected {
+            Some((path, id)) if self.screen != Screen::Terminal => Msg::OpenTerminal {
+                path: path.clone(),
+                id: id.clone(),
+            },
+            _ => self.new_terminal_msg(),
+        }
     }
 
     pub(crate) fn handle_key(&mut self, key: Key, typed: Key, m: keyboard::Modifiers) -> Task<Msg> {
@@ -229,22 +249,17 @@ impl App {
             }
             return Task::none();
         }
+        let ctx = if self.screen == Screen::Terminal {
+            Ctx::Terminal
+        } else {
+            Ctx::Screen
+        };
+        if let Some(h) = keys_table::hit(&key, &typed, m, ctx).filter(|h| BOUND.contains(&h.action))
+        {
+            return self.action_msg(h).map_or(Task::none(), Task::done);
+        }
         if let Some(msg) = self.hotkey(&key, m) {
             return Task::done(msg);
-        }
-        if ctrl && !m.shift() {
-            // Ctrl+1…9, 0: the session by its number in the rail tree (all projects)
-            if let Key::Character(d) = &key {
-                let d = d.as_str();
-                if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() {
-                    let n = (d.as_bytes()[0] - b'0') as usize;
-                    let idx = if n == 0 { 9 } else { n - 1 };
-                    if let Some((path, id)) = self.flat_sessions().into_iter().nth(idx) {
-                        return Task::done(Msg::OpenTerminal { path, id });
-                    }
-                    return Task::none();
-                }
-            }
         }
         if self.screen == Screen::Terminal {
             if ctrl && m.shift() {
@@ -272,7 +287,7 @@ mod tests {
         match m {
             Ctrl => M::CTRL,
             CtrlShift => M::CTRL | M::SHIFT,
-            Alt | AltOff => M::ALT,
+            Alt => M::ALT,
             AltShift => M::ALT | M::SHIFT,
         }
     }
@@ -292,17 +307,11 @@ mod tests {
             screen: Screen::Terminal,
             ..App::default()
         };
-        let home = App::default();
         for h in HOTKEYS {
-            let app = if matches!(h.mods, AltOff) {
-                &home
-            } else {
-                &term
-            };
-            let got = app.hotkey(&key(h), mods(h.mods));
+            let got = term.hotkey(&key(h), mods(h.mods));
             assert_eq!(
                 format!("{got:?}"),
-                format!("{:?}", Some((h.msg)(app))),
+                format!("{:?}", Some((h.msg)(&term))),
                 "{} / {}",
                 h.keys,
                 h.what
@@ -315,23 +324,18 @@ mod tests {
         let app = App::default();
         assert_ne!(app.screen, Screen::Terminal);
         for h in HOTKEYS {
-            // off the terminal, Alt ↑↓ is the session step (AltOff), not a pane move
+            // off the terminal, Alt ↑↓ is the session step (keys_table), not a pane move
             let got = app.hotkey(&key(h), mods(h.mods)).map(|m| format!("{m:?}"));
             let own = Some(format!("{:?}", (h.msg)(&app)));
-            assert_eq!(
-                got == own,
-                matches!(h.mods, Ctrl | AltOff | AltShift),
-                "{}",
-                h.keys
-            );
+            assert_eq!(got == own, matches!(h.mods, Ctrl | AltShift), "{}", h.keys);
         }
     }
 
     #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 17);
-        assert_eq!(list[0], ("Ctrl P", "command palette"));
-        assert_eq!(list[16], ("Esc", "close palette / dialog"));
+        assert_eq!(list.len(), 18);
+        assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
+        assert_eq!(list[17], ("Esc", "close palette / dialog"));
     }
 }

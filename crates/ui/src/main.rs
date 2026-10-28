@@ -3,6 +3,7 @@
 
 mod app;
 mod data;
+mod keys_table;
 mod modal;
 mod notify;
 mod palette;
