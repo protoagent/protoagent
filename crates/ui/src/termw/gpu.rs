@@ -165,17 +165,13 @@ fn build_frame(s: &TermShared, size: Size) -> Frame {
 
 /// Port of the canvas `draw_cursor`: DECSCUSR shapes, hollow when the pane is unfocused,
 /// the glyph under a block cursor in the background color.
+/// Blinking shapes draw steady: a blink timer would repaint the whole window twice a second.
 fn cursor(s: &TermShared) -> Cursor {
     let mut out = Cursor::default();
     let rc = s.term.renderable_content();
     let shape = rc.cursor.shape;
     let row = rc.cursor.point.line.0 + rc.display_offset as i32;
-    let blinking = s.term.cursor_style().blinking;
-    if shape == CursorShape::Hidden
-        || row < 0
-        || row as usize >= s.rows()
-        || (s.focused && blinking && !s.blink_on)
-    {
+    if shape == CursorShape::Hidden || row < 0 || row as usize >= s.rows() {
         return out;
     }
     let (x, y) = (
