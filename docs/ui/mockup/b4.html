@@ -26,6 +26,8 @@
   --ok: #30a46c; /* system healthy (daemon) — a state too */
   /* terminal surface: the agent's own output, slightly darker than the canvas */
   --term-bg: #0b0b0c; --term-fg: #e6e6e6; --term-ask: #15120a;
+  /* GitHub palette (dark): used ONLY inside PR components (.gh*, .pb-*), see SYSTEM.md § 1a */
+  --gh-open: #3fb950; --gh-merged: #ab7df8; --gh-closed: #f85149; --gh-draft: #9198a1; --gh-pending: #d29922; --gh-link: #4493f8;
   /* diff signal: muted, so it never reads as a session state */
   --pos: #6cc596; --neg: #d99a9a;
   /* type */
@@ -238,10 +240,31 @@ input:invalid { border-color: var(--err); }
 .marks span { display: inline-flex; align-items: center; gap: 6px; }
 
 /* PR screen */
-.pvt .row { grid-template-columns: 20px 172px 56px minmax(0, 1fr) 96px 48px 96px; }
-.pvt .th { grid-template-columns: 20px 172px 56px minmax(0, 1fr) 96px 48px 96px; }
-.prs-st { font-size: var(--t-meta); color: var(--fg-2); white-space: nowrap; }
-.prs-st.hot { color: var(--fg); font-weight: 600; }
+/* ── PR, GitHub look: octicons, GitHub's state colours and wording, a bordered list with dividers ── */
+.ghbox { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--canvas); overflow: hidden; }
+.ghbox-h { display: flex; align-items: center; gap: var(--s4); padding: var(--s3) var(--s4); background: var(--raised); border-bottom: 1px solid var(--line); }
+.ghbox-h button { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-3); font-weight: 600; }
+.ghbox-h button:hover, .ghbox-h button.on { color: var(--fg); }
+.ghbox-h .oi { margin: 0; }
+.gh { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; column-gap: var(--s2); align-items: start; padding: var(--s2) var(--s3); border-top: 1px solid var(--line); width: 100%; }
+.ghbox > .gh:first-child, .ghbox-h + .gh { border-top: 0; }
+.gh:hover { background: var(--hover); }
+.oi { width: 16px; height: 16px; flex: none; fill: currentColor; }
+.gh > .oi { margin-top: 1px; }
+.oi.open { color: var(--gh-open); } .oi.merged { color: var(--gh-merged); } .oi.draft { color: var(--gh-draft); }
+.gh .gb { display: grid; gap: 2px; min-width: 0; }
+.gh .gt { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gh .gtt { font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gh .gtt:hover { color: var(--gh-link); text-decoration: underline; }
+.gh .ci { width: 14px; height: 14px; } .ci.ok { color: var(--gh-open); } .ci.fail { color: var(--gh-closed); } .ci.run { color: var(--gh-pending); }
+.gh .gm { font-size: var(--t-meta); line-height: var(--lh-meta); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gh .gm b { font-weight: 400; color: var(--fg-2); }
+.rv { display: inline-flex; align-items: center; gap: 4px; vertical-align: bottom; } .rv .oi { width: 12px; height: 12px; }
+.rv.ok { color: var(--gh-open); } .rv.ch { color: var(--gh-closed); } .rv.new { color: var(--gh-pending); }
+.gh .gr { display: flex; align-items: center; gap: var(--s3); align-self: center; color: var(--fg-3); font-size: var(--t-meta); }
+.gh .gr .cm { display: inline-flex; align-items: center; gap: 4px; } .gh .gr .cm .oi { width: 14px; height: 14px; }
+.avs { display: inline-flex; } .av { width: 20px; height: 20px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 9px; font-weight: 600; background: var(--line-2); color: var(--fg); box-shadow: 0 0 0 2px var(--canvas); }
+.avs .av + .av { margin-left: -4px; }
 
 /* terminal */
 .ttabs { display: flex; align-items: center; gap: var(--s1); height: 40px; padding: 0 var(--s2); border-bottom: 1px solid var(--line); }
@@ -276,8 +299,8 @@ input:invalid { border-color: var(--err); }
 /* PR stack bar: brightness = urgency, hatching tells changes-requested from CI failing */
 .pbar { display: flex; gap: 2px; height: 8px; }
 .pbar i { flex: 1; border-radius: 2px; min-width: 3px; }
-.pb-m { background: var(--line-2); } .pb-ok { background: var(--fg-3); } .pb-rv { background: var(--decor); } .pb-dr { background: var(--line); }
-.pb-fail { background: var(--fg); } .pb-ch { background: repeating-linear-gradient(135deg, var(--fg) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--fg); }
+.pb-m { background: var(--gh-merged); } .pb-ok { background: var(--gh-open); } .pb-rv { background: var(--gh-draft); } .pb-dr { background: var(--line-2); }
+.pb-fail { background: var(--gh-closed); } .pb-ch { background: repeating-linear-gradient(135deg, var(--gh-closed) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--gh-closed); }
 .legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); font-size: var(--t-meta); color: var(--fg-2); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
@@ -352,7 +375,7 @@ input:invalid { border-color: var(--err); }
         <div class="ph2"><h2>Today</h2><span class="m3" id="today-sub"></span><span class="r"><button class="btn">Add project</button></span></div>
         <div class="today">
           <div class="col"><div class="lhead"><span class="label" id="t-need-h">Needs you</span></div><div class="list boxed" id="t-need"></div>
-            <div class="lhead"><span class="label">Pull requests for you</span></div><div class="list boxed" id="t-prs"></div></div>
+            <div class="lhead"><span class="label">Pull requests for you</span></div><div class="ghbox" id="t-prs"></div></div>
           <div class="col"><div class="lhead"><span class="label">Projects</span></div><div class="list boxed" id="t-proj"></div></div>
         </div>
       </section>
@@ -395,7 +418,7 @@ input:invalid { border-color: var(--err); }
       <section class="page" data-view="prs" hidden>
         <div class="ph2"><button class="btn quiet" data-screen="project">← Back</button><h2>Pull requests</h2><span class="m3" id="pv-name"></span></div>
         <div class="toolbar"><div class="chips" id="pv-f"></div><input id="prq" placeholder="Filter by title or #number"></div>
-        <div class="tbl pvt" id="pv-rows"></div>
+        <div class="ghbox" id="pv-rows"></div>
         <div class="foot" id="pv-keys" style="border:0;padding:0"></div>
       </section>
 
@@ -462,9 +485,7 @@ input:invalid { border-color: var(--err); }
 
   // ── vocabulary: every user-visible state name comes from here (docs/ui/SYSTEM.md § Vocabulary) ──
   const SESSION = { run: 'running', wait: 'waiting', ready: 'ready', err: 'error', done: 'done' };
-  const PR = { dr: 'draft', fail: 'CI failing', ch: 'changes requested', rv: 'awaiting review', ok: 'approved', m: 'merged' };
-  const PR_GLYPH = { dr: '○', fail: '✗', ch: '✎', rv: '◌', ok: '✓', m: '⊙' };
-  const PR_HOT = { fail: 1, ch: 1 };   // what makes the PR need you: bright + bold
+  const PR = { dr: 'draft', fail: 'CI failing', ch: 'changes requested', rv: 'review required', ok: 'approved', m: 'merged' };
   const PR_ACT = { fail: ['Send log', 'L'], ch: ['Open', 'Enter'], rv: ['Review', 'R'], ok: ['Merge', 'M'], dr: ['Open', 'Enter'] };
   const AGENT = { claude: ['✻', ''], opencode: ['oc', 'oc'] };
   const ag = a => `<span class="ag ${AGENT[a] ? AGENT[a][1] : ''}" title="${a}">${AGENT[a] ? AGENT[a][0] : a[0].toUpperCase()}</span>`;
@@ -500,7 +521,7 @@ input:invalid { border-color: var(--err); }
     { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', prs: true, sub: [2, 3], cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'] },
     { id: 'wt', pid: 'protoagent', name: 'Тесты для worktree', st: 'wait', age: '6m', why: 'Какой вариант выбрать? A / B / C', agent: 'claude', branch: 'pa/worktree-tests', role: 'Test writer', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'] },
     { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', role: 'Resource tracker', sub: [0, 2], cpu: 412, ram: '176 MB' },
-    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'ready', age: '1h', why: 'PR #47 awaiting review', agent: 'claude', branch: 'pa/warp-latency', seen: false, prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, age: '1h' }], cpu: 0, ram: '96 MB' },
+    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'ready', age: '1h', why: 'PR #47 review required', agent: 'claude', branch: 'pa/warp-latency', seen: false, prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, age: '1h' }], cpu: 0, ram: '96 MB' },
     { id: 'ap', pid: 'protoagent', name: 'Запуск приложения', st: 'done', age: '3h', why: 'No changes', agent: 'opencode', branch: 'main', cpu: 0, ram: '—' },
     { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'] },
     { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', audit: true, sub: [4, 6], cpu: 22, ram: '310 MB' },
@@ -540,21 +561,39 @@ input:invalid { border-color: var(--err); }
   }
   const prsOf = s => s.prs ? (s.id === 'cc' ? makePRs(st.prmode) : s.prs) : [];
   const prState = p => p.s === 'm' ? 'm' : p.ci === 'fail' ? 'fail' : p.s;
-  const CI_GLYPH = { ok: '✓', fail: '✗', run: '◌', '': '—' };
   const ORDER = ['fail', 'ch', 'rv', 'ok', 'dr'];
 
-  const prRow = (p, diff) => {
-    const k = prState(p), act = PR_ACT[k];
-    return `<div class="row"><span class="ic ${PR_HOT[k] ? 'hot' : ''}" title="${PR[k]}">${PR_GLYPH[k]}</span>
-      <span class="tx"><span class="tt">${esc(p.t)}</span><span class="st"><span class="id">#${p.n}</span><span class="${PR_HOT[k] ? '' : ''}">${PR[k]}${p.who && k === 'ch' ? ' by ' + p.who : ''}</span>${diff ? `<span class="pos">+${p.add}</span><span class="neg">−${p.del}</span>` : ''}<span>${p.age}</span></span></span>
-      ${act ? `<button class="btn s" title="${act[0]} (${act[1]})">${act[0]}</button>` : '<span></span>'}</div>`;
+  // octicons (16px, MIT, github.com/primer/octicons)
+  const OCT = {
+    pr: 'M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z',
+    merged: 'M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z',
+    draft: 'M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z',
+    check: 'M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z',
+    x: 'M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z',
+    diff: 'M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z',
+    comment: 'M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z',
+  };
+  const oi = (name, cls = '') => `<svg class="oi ${cls}" viewBox="0 0 16 16" aria-hidden="true">${name === 'dot' ? '<circle cx="8" cy="8" r="4"/>' : `<path d="${OCT[name]}"/>`}</svg>`;
+  const ME = 'mikeshukshin';
+  const prIcon = p => p.s === 'm' ? oi('merged', 'merged') : p.s === 'dr' ? oi('draft', 'draft') : oi('pr', 'open');
+  const ciIcon = ci => ci === 'ok' ? `<span title="All checks have passed">${oi('check', 'ci ok')}</span>` : ci === 'fail' ? `<span title="Some checks were not successful">${oi('x', 'ci fail')}</span>` : ci === 'run' ? `<span title="Checks are running">${oi('dot', 'ci run')}</span>` : '';
+  const reviewState = p => p.s === 'ok' ? `<span class="rv ok">${oi('check')}Approved</span>` : p.s === 'ch' ? `<span class="rv ch">${oi('diff')}Changes requested</span>` : p.s === 'rv' ? 'Review required' : p.s === 'dr' ? 'Draft' : '';
+  // the PR row, GitHub's list item: state icon · title + CI · "#n opened … by …" · review state · comments, reviewers, our action
+  const prRow = (p, opt = {}) => {
+    const act = PR_ACT[prState(p)], rs = reviewState(p);
+    // narrow (inspector): the author is always you, so the review state comes first and nothing else competes
+    const meta = opt.narrow ? `#${p.n}${rs ? '' : ' · ' + (p.s === 'm' ? 'merged' : 'open')} ${p.age} ago` : p.s === 'm' ? `#${p.n} by ${ME} was merged ${p.age} ago` : `#${p.n} opened ${p.age} ago by ${ME}`;
+    const comments = parseInt(p.note) || 0;
+    return `<div class="gh">${prIcon(p)}<span class="gb"><span class="gt"><span class="gtt">${esc(p.t)}</span>${ciIcon(p.ci)}</span>
+      <span class="gm">${opt.narrow && rs ? rs + ' · ' : ''}${meta}${!opt.narrow && rs ? ' · ' + rs : ''}${opt.diff ? ` · <span class="pos">+${p.add}</span> <span class="neg">−${p.del}</span>` : ''}</span></span>
+      <span class="gr">${comments ? `<span class="cm">${oi('comment')}${comments}</span>` : ''}${p.who && !opt.narrow ? `<span class="avs"><span class="av" title="${p.who}">${p.who}</span></span>` : ''}${act ? `<button class="btn s" title="${act[0]} (${act[1]})">${act[0]}${opt.kbd ? `<span class="kbd">${act[1]}</span>` : ''}</button>` : ''}</span></div>`;
   };
 
   // reviewer session: PRs it did not author
   const REPOS = ['cancore/api', 'cancore/web', 'cancore/contracts', 'cancore/infra'];
   const AUTHORS = ['ivanov', 'petrova', 'k.smirnov', 'dmitry-l', 'olga.v', 'tsar-bomba'];
   const ATITLES = ['Add rate limiter to /orders', 'Fix race in settlement worker', 'Bump viem to 2.21', 'Refactor fee calculator', 'Arbitrum HTLC refund path', 'Retry policy for RPC calls'];
-  const VERDICT = { ok: ['✓', 'approved'], ch: ['✎', 'changes requested'], cm: ['○', 'commented'] };
+  const VERDICT = { ok: ['ok', 'check', 'You approved'], ch: ['ch', 'diff', 'You requested changes'], cm: ['', 'comment', 'You commented'] };
   const reviewed = ['ok', 'ch', 'ch', 'cm', 'ok', 'ch'].map((v, i) => ({ n: 812 + i * 7, repo: REPOS[i % 4], t: ATITLES[i], author: AUTHORS[i % 6], v, pushed: i === 1 || i === 3, merged: i === 4, age: `${i * 2 + 1}h` }));
   const VIEWED = 28;
 
@@ -641,10 +680,10 @@ input:invalid { border-color: var(--err); }
     for (const k of ORDER) {
       const g = by(k); if (!g.length) continue;
       const open = st.expanded.has(k), shown = open ? g : g.slice(0, 3);
-      html += `<div class="lhead"><span class="label">${PR[k][0].toUpperCase() + PR[k].slice(1)}</span><span class="m3" style="font-size:var(--t-meta)">${g.length}</span></div><div class="list">${shown.map(p => prRow(p)).join('')}</div>`;
+      html += `<div class="lhead"><span class="label">${PR[k][0].toUpperCase() + PR[k].slice(1)}</span><span class="m3" style="font-size:var(--t-meta)">${g.length}</span></div><div class="ghbox">${shown.map(p => prRow(p, { narrow: true })).join('')}</div>`;
       if (g.length > 3) html += `<button class="link" data-grp="${k}" style="justify-self:start">${open ? 'Show less' : `Show all ${g.length}`}</button>`;
     }
-    if (m.length) html += `<div class="list"><button class="row" data-prs-open="1"><span class="ic">${PR_GLYPH.m}</span><span class="tx"><span class="tt">${m.length} merged</span><span class="st"><span class="id">${m.slice(-3).map(p => '#' + p.n).join(' ')}</span></span></span><span class="m3">›</span></button></div>`;
+    if (m.length) html += `<div class="ghbox"><button class="gh" data-prs-open="1">${oi('merged', 'merged')}<span class="gb"><span class="gt"><span class="gtt">${m.length} merged</span></span><span class="gm">${m.slice(-3).map(p => '#' + p.n).join(' ')}${m.length > 3 ? ' …' : ''}</span></span><span class="gr">›</span></button></div>`;
     area.innerHTML = html;
   }
 
@@ -654,10 +693,11 @@ input:invalid { border-color: var(--err); }
     const again = reviewed.filter(r => r.pushed);
     const c = v => reviewed.filter(r => r.v === v).length;
     let html = `<div class="card psum"><div class="h"><b>Reviewer session</b><span class="m3">no PRs authored here</span></div>
-      <div class="legend"><span>✓ ${c('ok')} approved</span><span>✎ ${c('ch')} changes requested</span><span>○ ${c('cm')} commented</span></div>
+      <div class="legend"><span class="rv ok">${oi('check')}${c('ok')} approved</span><span class="rv ch">${oi('diff')}${c('ch')} changes requested</span><span>${oi('comment')}${c('cm')} commented</span></div>
       ${again.length ? `<div class="next"><span class="label">Re-review</span>${again.map(r => `<span><b>${r.repo}#${r.n}</b> ${r.author} pushed after the review</span>`).join('')}</div>` : ''}</div>`;
-    html += `<div class="lhead"><span class="label">Reviewed</span><span class="m3" style="font-size:var(--t-meta)">${reviewed.length}</span></div><div class="list">` + reviewed.map(r => `<div class="row"><span class="ic ${r.pushed ? 'hot' : ''}">${VERDICT[r.v][0]}</span>
-      <span class="tx"><span class="tt">${esc(r.t)}</span><span class="st">${r.pushed ? '<span style="color:var(--fg);font-weight:600">re-review</span>' : ''}<span class="id">${r.repo.split('/')[1]}#${r.n}</span><span>${VERDICT[r.v][1]}${r.merged ? ' · merged' : ''}</span><span>@${r.author} · ${r.age}</span></span></span><span></span></div>`).join('') + '</div>';
+    html += `<div class="lhead"><span class="label">Reviewed</span><span class="m3" style="font-size:var(--t-meta)">${reviewed.length}</span></div><div class="ghbox">` + reviewed.map(r => `<div class="gh">${r.merged ? oi('merged', 'merged') : oi('pr', 'open')}<span class="gb"><span class="gt"><span class="gtt">${esc(r.t)}</span></span>
+      <span class="gm"><span class="rv ${VERDICT[r.v][0]}">${oi(VERDICT[r.v][1])}${VERDICT[r.v][2]}</span> ${r.age} ago · <b>${r.repo}#${r.n}</b> by ${r.author}</span></span>
+      <span class="gr">${r.pushed ? '<span class="rv new" title="The author pushed after your review">New commits</span>' : ''}</span></div>`).join('') + '</div>';
     html += `<div class="lhead"><span class="label">Viewed</span><span class="m3" style="font-size:var(--t-meta)">${VIEWED}</span></div><div class="list">` + REPOS.map(rp => `<button class="row"><span class="ic">›</span><span class="tx"><span class="tt id" style="font-size:var(--t-body)">${rp}</span></span><span class="m3">7</span></button>`).join('') + '</div>';
     area.innerHTML = html;
   }
@@ -728,9 +768,10 @@ input:invalid { border-color: var(--err); }
     const labels = [['all', 'All'], ['open', 'Open'], ...ORDER.map(k => [k, PR[k][0].toUpperCase() + PR[k].slice(1)]), ['m', 'Merged']];
     $('#pv-f').innerHTML = labels.filter(([k]) => k === 'all' || k === 'open' || list.some(tests[k])).map(([k, l]) => `<button class="chip ${st.pf === k ? 'on' : ''}" data-pf="${k}">${l} <span class="n">${list.filter(tests[k]).length}</span></button>`).join('');
     const rows = list.filter(tests[st.pf]).filter(p => !q || p.t.toLowerCase().includes(q) || String(p.n).includes(q)).sort((a, b) => ORDER.indexOf(prState(a)) - ORDER.indexOf(prState(b)) || b.n - a.n);
-    const head = '<div class="th"><span></span><span>State</span><span>#</span><span>Title</span><span>Diff</span><span>Age</span><span></span></div>';
-    $('#pv-rows').innerHTML = head + (rows.map(p => { const k = prState(p), act = PR_ACT[k]; return `<div class="row"><span class="ic ${PR_HOT[k] ? 'hot' : ''}">${PR_GLYPH[k]}</span><span class="prs-st ${PR_HOT[k] ? 'hot' : ''}">${PR[k]}</span><span class="id m3">#${p.n}</span><span class="tt">${esc(p.t)}</span><span class="id"><span class="pos">+${p.add}</span> <span class="neg">−${p.del}</span></span><span class="m3" style="font-size:var(--t-meta)">${p.age}</span><span class="rt" style="justify-content:flex-end">${act ? `<button class="btn s">${act[0]}<span class="kbd">${act[1]}</span></button>` : ''}</span></div>`; }).join('')
-      || `<div class="sb"><b>No pull requests match</b><span>Clear the filter to see all ${list.length}.</span></div>`);
+    const nOpen = list.filter(tests.open).length, nM = list.filter(tests.m).length;
+    const head = `<div class="ghbox-h"><button class="${st.pf !== 'm' ? 'on' : ''}" data-pf="open">${oi('pr')}${nOpen} Open</button><button class="${st.pf === 'm' ? 'on' : ''}" data-pf="m">${oi('merged')}${nM} Merged</button></div>`;
+    $('#pv-rows').innerHTML = head + (rows.map(p => prRow(p, { diff: true, kbd: true })).join('')
+      || `<div class="sb" style="border:0">No pull requests match. Clear the filter to see all ${list.length}.</div>`);
     $('#pv-keys').innerHTML = hints(['Merge', 'Review', 'Send CI log to agent', 'Open']);
   }
 
@@ -750,7 +791,7 @@ input:invalid { border-color: var(--err); }
     $('#t-need').innerHTML = nm.map((s, i) => sessionRow(s, 'q', { qi: i })).join('') || `<div class="sb"><b>Nothing needs you</b><span>Agents that ask, fail or finish show up here.</span></div>`;
     const forMe = sessions.flatMap(s => prsOf(s).filter(p => PR_ACT[prState(p)] && prState(p) !== 'dr').map(p => ({ p, s })))
       .sort((a, b) => ORDER.indexOf(prState(a.p)) - ORDER.indexOf(prState(b.p))).slice(0, 5);
-    $('#t-prs').innerHTML = forMe.map(({ p }) => prRow(p, true)).join('');
+    $('#t-prs').innerHTML = forMe.map(({ p }) => prRow(p, { diff: true })).join('');
     $('#t-proj').innerHTML = order().map(p => {
       const ss = sessions.filter(s => s.pid === p.id);
       const t = ['wait', 'err', 'ready', 'run'].map(k => [k, ss.filter(s => s.st === k).length]).filter(([, n]) => n);
@@ -786,7 +827,7 @@ input:invalid { border-color: var(--err); }
       keys = ['Next that needs you', 'Open terminal', 'Close'];
     } else {
       s.seen = true;   // looking at a ready session is the review of its state; it leaves the set after this
-      body = `<div class="body2"><div class="list boxed">${prsOf(s).map(p => prRow(p, true)).join('')}</div></div>`;
+      body = `<div class="body2"><div class="ghbox">${prsOf(s).map(p => prRow(p, { diff: true, kbd: true })).join('')}</div></div>`;
       keys = ['Review', 'Next that needs you', 'Open terminal', 'Close'];
     }
     $('#pk-body').innerHTML = body;
