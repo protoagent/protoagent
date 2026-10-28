@@ -1,0 +1,955 @@
+<title>protoagent UI proposal B4</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* B4 — the strict system. Every value below is a token; components only read tokens.
+   The rules are in docs/ui/SYSTEM.md. Summary:
+   - hue means a state (session or system) and nothing else; PR/CI states are glyphs + brightness
+   - 4 text sizes, 2 weights; mono only for identifiers (paths, branches, commands, #numbers, hashes)
+   - 4px grid; radii 4/6/10/pill; surfaces canvas/raised/overlay, hover is a tint
+   - one SessionRow (compact | standard | header) and one Row for everything else */
+:root {
+  color-scheme: dark;
+  /* surfaces */
+  --page: #0c0c0d; --canvas: #111113; --raised: #18191b; --overlay: #212225;
+  --hover: rgba(255,255,255,.04); --press: rgba(255,255,255,.07);
+  --line: #2e3135; --line-2: #363a3f; --decor: #5a6169;
+  /* text: never dimmer than --fg-3 (>=4.8:1 on every surface above) */
+  --fg: #edeef0; --fg-2: #b0b4ba; --fg-3: #8b8d98;
+  /* state: the only hues in the app. -t = text on dark, -b = tint behind */
+  --run: #0090ff; --run-t: #70b8ff; --run-b: #0d2847;
+  --wait: #ffc53d; --wait-t: #ffca16; --wait-b: #302008;
+  --ready: #f76b15; --ready-t: #ff801f; --ready-b: #331e0b;
+  --err: #e5484d; --err-t: #ff9592; --err-b: #3b1219;
+  --done: #696e77;
+  --ok: #30a46c; /* system healthy (daemon) — a state too */
+  /* terminal surface: the agent's own output, slightly darker than the canvas */
+  --term-bg: #0b0b0c; --term-fg: #e6e6e6; --term-ask: #15120a;
+  /* diff signal: muted, so it never reads as a session state */
+  --pos: #6cc596; --neg: #d99a9a;
+  /* type */
+  --sans: "Geist", "Inter", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --t-meta: 12px; --t-body: 13px; --t-title: 15px; --t-page: 20px;
+  --lh-meta: 16px; --lh-body: 18px; --lh-title: 20px; --lh-page: 26px;
+  /* space, radius, size */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px;
+  --r-s: 4px; --r-m: 6px; --r-l: 10px; --r-pill: 999px;
+  --h-ctl: 28px; --h-ctl-s: 24px; --h-row-c: 32px; --h-row: 52px;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--fg); font: 400 var(--t-body)/var(--lh-body) var(--sans); font-variant-numeric: tabular-nums;
+  padding-block: var(--s4) 32px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; text-align: left; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.id { font-family: var(--mono); font-size: var(--t-meta); }   /* identifiers only */
+.m3 { color: var(--fg-3); } .m2 { color: var(--fg-2); }
+.pos { color: var(--pos); } .neg { color: var(--neg); }
+
+/* mockup strip (outside the app) */
+.strip { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); align-items: center; margin-bottom: var(--s3); font-size: var(--t-meta); color: var(--fg-2); }
+.strip h1 { font-size: var(--t-body); margin: 0; font-weight: 600; color: var(--fg); }
+.strip .grp { display: flex; gap: var(--s1); flex-wrap: wrap; align-items: center; }
+.strip .grp > span { color: var(--fg-3); margin-right: var(--s1); }
+.strip button { border: 1px solid var(--line-2); border-radius: var(--r-m); padding: 2px var(--s2); background: var(--raised); color: var(--fg-2); }
+.strip button[aria-pressed="true"] { background: var(--fg); color: var(--canvas); border-color: var(--fg); }
+.stage { overflow-x: auto; border: 1px solid var(--line-2); border-radius: var(--r-l); }
+
+/* ── primitives ── */
+.app { width: 1440px; height: 1000px; background: var(--canvas); position: relative; display: grid; grid-template-rows: 48px 1fr; overflow: hidden; }
+.body { display: grid; grid-template-columns: 264px minmax(0, 1fr) 344px; min-height: 0; }
+.body.wide { grid-template-columns: 264px minmax(0, 1fr); } .body.wide .insp { display: none; }
+
+/* StateMark: hue + shape. run ●  wait ◯  ready ■  err ◆  done · */
+.sm { width: 8px; height: 8px; flex: none; display: inline-block; border-radius: 50%; }
+.sm.run { background: var(--run); }
+.sm.wait { box-shadow: inset 0 0 0 2px var(--wait); animation: pulse 1.6s ease-out infinite; }
+.sm.ready { background: var(--ready); border-radius: 2px; }
+.sm.err { background: var(--err); border-radius: 1px; transform: rotate(45deg) scale(.85); }
+.sm.done { background: var(--done); transform: scale(.6); }
+.sm.ok { background: var(--ok); }
+@keyframes pulse { 50% { box-shadow: inset 0 0 0 2px var(--wait), 0 0 0 4px rgba(255,197,61,0); } 0%,100% { box-shadow: inset 0 0 0 2px var(--wait), 0 0 0 0 rgba(255,197,61,.4); } }
+@media (prefers-reduced-motion: reduce) { .sm.wait { animation: none; } }
+/* StateWord: the state label, the only coloured text */
+.sw { font-size: var(--t-meta); line-height: var(--lh-meta); font-weight: 600; white-space: nowrap; }
+.sw.run { color: var(--run-t); } .sw.wait { color: var(--wait-t); } .sw.ready { color: var(--ready-t); } .sw.err { color: var(--err-t); } .sw.done { color: var(--fg-3); }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--s2); height: var(--h-ctl); padding: 0 var(--s3); border-radius: var(--r-m); border: 1px solid var(--line-2); background: var(--raised); font-size: var(--t-body); font-weight: 600; white-space: nowrap; transition: background-color .12s ease-out, border-color .12s ease-out; }
+.btn:hover { background: var(--overlay); border-color: var(--decor); }
+.btn:active { transform: scale(.97); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--fg); color: var(--canvas); border-color: var(--fg); } .btn.primary:hover { background: #fff; }
+.btn.quiet { background: none; border-color: transparent; color: var(--fg-2); padding: 0 var(--s2); } .btn.quiet:hover { background: var(--hover); color: var(--fg); }
+.btn.s { height: var(--h-ctl-s); font-size: var(--t-meta); padding: 0 var(--s2); }
+.btn .kbd { margin-right: -2px; }
+.kbd { font-family: var(--mono); font-size: var(--t-meta); line-height: 16px; color: var(--fg-2); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: var(--r-s); padding: 0 var(--s1); background: var(--canvas); white-space: nowrap; }
+.ag { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--r-s); flex: none; background: var(--line-2); color: var(--fg); font-size: var(--t-meta); font-weight: 600; line-height: 1; }
+.ag.oc { font-family: var(--mono); font-size: 9px; letter-spacing: -.04em; }
+.chips { display: flex; gap: var(--s1); flex-wrap: wrap; }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: var(--h-ctl-s); padding: 0 var(--s2); border-radius: var(--r-pill); border: 1px solid var(--line); color: var(--fg-2); font-size: var(--t-meta); }
+.chip:hover { color: var(--fg); border-color: var(--decor); }
+.chip.on { background: var(--fg); color: var(--canvas); border-color: var(--fg); }
+.chip .n { opacity: .75; }
+.label { font-size: var(--t-meta); line-height: var(--lh-meta); font-weight: 600; color: var(--fg-3); }
+.card { background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-l); }
+input, select, textarea { font: var(--t-body)/var(--lh-body) var(--sans); color: var(--fg); background: var(--canvas); border: 1px solid var(--line-2); border-radius: var(--r-m); padding: 0 var(--s3); height: var(--h-ctl); }
+textarea { font-family: var(--mono); font-size: var(--t-meta); line-height: 18px; padding: var(--s2) var(--s3); height: auto; resize: vertical; }
+input::placeholder, textarea::placeholder { color: var(--fg-3); }
+select { appearance: none; padding-right: 28px; background: var(--canvas) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238b8d98' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--fg-2); outline-offset: -1px; border-color: transparent; }
+input:invalid { border-color: var(--err); }
+.fld { display: grid; gap: var(--s1); }
+.fld > label { font-size: var(--t-meta); font-weight: 600; color: var(--fg-2); }
+.fld .hint { font-size: var(--t-meta); color: var(--fg-3); }
+.unit { display: flex; gap: var(--s2); } .unit input { flex: 1; min-width: 0; } .unit select { width: 64px; }
+.check { display: flex; gap: var(--s2); align-items: center; color: var(--fg-2); }
+.link { color: var(--fg); text-decoration: underline; text-decoration-color: var(--decor); text-underline-offset: 3px; font-size: var(--t-meta); }
+.link:hover { text-decoration-color: var(--fg-2); }
+
+/* ── SessionRow: one component, three variants. Slots, in truncation order:
+   1 mark · 2 name · 3 state word + age · 4 why (one token) · 5 secondary · 6 Ctrl number · 7 actions ── */
+.sr { position: relative; display: grid; align-items: center; column-gap: var(--s3); width: 100%; border-radius: var(--r-m); color: var(--fg); }
+.sr:hover { background: var(--hover); }
+.sr.on { background: var(--raised); box-shadow: inset 2px 0 0 var(--fg); }
+.sr .nm { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr .l2 { display: flex; align-items: baseline; gap: var(--s2); min-width: 0; font-size: var(--t-meta); line-height: var(--lh-meta); color: var(--fg-2); white-space: nowrap; overflow: hidden; }
+.sr .l2 .why { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sr .age { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.sr .num { display: none; }
+.app.ctrl .sr .num { display: inline-block; }
+/* compact: rail — slots 1, 2, 3 (age only while it needs you), 6 */
+.sr.c { grid-template-columns: 8px minmax(0, 1fr) auto auto; height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s3); column-gap: var(--s2); }
+.sr.c .age.need { color: var(--fg-2); }
+/* standard: table, queue, Today — all slots */
+.sr.s { grid-template-columns: 8px minmax(0, 1fr) 150px 96px 116px; min-height: var(--h-row); padding: var(--s2) var(--s3); }
+.sr.s .main { display: grid; gap: 2px; min-width: 0; }
+.sr.s .sec { display: flex; gap: var(--s2); align-items: center; min-width: 0; color: var(--fg-3); font-size: var(--t-meta); white-space: nowrap; overflow: hidden; }
+.sr.s .sec .id { overflow: hidden; text-overflow: ellipsis; }
+.sr.s .res { display: grid; gap: var(--s1); font-size: var(--t-meta); color: var(--fg-2); }
+.sr.s .bar { height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; } .sr.s .bar i { display: block; height: 100%; background: var(--fg-3); } .sr.s .bar i.hi { background: var(--fg); }
+.sr.s .acts { display: flex; gap: var(--s1); justify-content: flex-end; }
+.sr.q { grid-template-columns: 8px minmax(0, 1fr) auto; }   /* standard without secondary/resources: queue */
+/* header: inspector, peek, terminal pane — always two lines, fixed height */
+.sr.h { grid-template-columns: 8px minmax(0, 1fr) auto; height: 52px; padding: 0; align-content: center; }
+.sr.h:hover { background: none; }
+.sr.h .nm { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+.sr.h .main { display: grid; gap: 2px; min-width: 0; }
+
+/* ── Row: everything that is not a session (PRs, roles, history, links, reviews) ── */
+.row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s3); min-height: 44px; padding: var(--s2) var(--s3); border-radius: var(--r-m); width: 100%; }
+.row:hover { background: var(--hover); }
+.row .ic { display: grid; place-items: center; color: var(--fg-2); font-size: var(--t-body); }
+.row .ic.hot { color: var(--fg); font-weight: 600; }
+.row .tx { display: grid; gap: 2px; min-width: 0; }
+.row .tt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .st { display: flex; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; overflow: hidden; }
+.row .st > * { flex: none; } .row .st > :last-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row .rt { display: flex; gap: var(--s2); align-items: center; }
+.list { display: grid; gap: 2px; }
+.list.boxed { background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-l); padding: var(--s1); }
+.lhead { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s2); padding: var(--s3) var(--s1) var(--s1); }
+
+/* ── StateBlock: empty | loading | error — icon, one line why, one action ── */
+.sb { display: grid; justify-items: start; gap: var(--s2); padding: var(--s4); border-radius: var(--r-l); border: 1px dashed var(--line-2); color: var(--fg-2); }
+.sb b { color: var(--fg); font-weight: 600; }
+.sb .sbh { display: flex; align-items: center; gap: var(--s2); }
+.sb.error { border-style: solid; border-color: var(--err-b); background: var(--err-b); }
+.sb.error b { color: var(--err-t); }
+.sb.error pre { margin: 0; width: 100%; padding: var(--s2) var(--s3); background: var(--canvas); border-radius: var(--r-m); font: var(--t-meta)/18px var(--mono); color: var(--fg-2); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.sb.error pre b { color: var(--fg); font-weight: 400; }
+.sb .acts { display: flex; gap: var(--s2); }
+.sk { display: grid; gap: var(--s2); }
+.sk i { display: block; height: 10px; border-radius: var(--r-s); background: linear-gradient(90deg, var(--raised), var(--overlay), var(--raised)); background-size: 200% 100%; animation: sk 1.2s ease-in-out infinite; }
+@keyframes sk { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .sk i { animation: none; } }
+
+/* ── header ── */
+.top { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3) 0 var(--s4); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: var(--s2); width: 232px; font-weight: 600; }
+.brand .logo { width: 20px; height: 20px; border-radius: var(--r-s); background: var(--fg); color: var(--canvas); display: grid; place-items: center; font: 600 var(--t-meta) var(--mono); }
+.search { flex: 0 1 400px; height: var(--h-ctl); display: flex; align-items: center; gap: var(--s2); padding: 0 var(--s2) 0 var(--s3); border: 1px solid var(--line); border-radius: var(--r-m); color: var(--fg-3); }
+.search .kbd { margin-left: auto; }
+.top .right { margin-left: auto; display: flex; align-items: center; gap: var(--s2); }
+/* attention: neutral surface, the marks inside carry the states */
+.attn { display: inline-flex; align-items: center; gap: var(--s3); height: var(--h-ctl); padding: 0 var(--s2) 0 var(--s3); border-radius: var(--r-m); border: 1px solid var(--line-2); background: var(--raised); font-weight: 600; }
+.attn:hover { border-color: var(--decor); }
+.attn .c { display: inline-flex; align-items: center; gap: 6px; }
+.attn.zero { color: var(--fg-2); font-weight: 400; }
+.daemon { display: inline-flex; align-items: center; gap: var(--s2); color: var(--fg-2); font-size: var(--t-meta); padding: 0 var(--s2); }
+
+/* ── rail ── */
+.rail { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.rhead { display: flex; align-items: center; justify-content: space-between; padding: var(--s3) var(--s3) var(--s1) var(--s4); }
+.tree { flex: 1; min-height: 0; overflow: hidden; padding: 0 var(--s2) var(--s2); display: grid; align-content: start; gap: var(--s2); }
+.pgrp { position: relative; display: grid; gap: 0; }
+.pgrp.dragging { opacity: .35; }
+.pgrp.drop-before::before { content: ""; position: absolute; left: var(--s1); right: var(--s1); top: -5px; height: 2px; background: var(--fg); border-radius: 1px; }
+.ph { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s2); height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s1); border-radius: var(--r-m); width: 100%; color: var(--fg-2); }
+.ph:hover { background: var(--hover); }
+.ph.cur { color: var(--fg); }
+.ph .chev { color: var(--fg-3); font-size: 9px; text-align: center; transition: transform .12s ease-out; }
+.pgrp.closed .ph .chev { transform: rotate(-90deg); }
+.pgrp.closed .sr { display: none; }
+.ph .nm { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph .star { margin-right: var(--s1); }
+/* project badge: needs_me count + the shape of the most urgent state */
+.ph .need { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-meta); font-weight: 600; color: var(--fg); }
+.ph .cnt { font-size: var(--t-meta); color: var(--fg-3); }
+.ph .plus { color: var(--fg-3); opacity: 0; padding: 0 var(--s1); border-radius: var(--r-s); } .ph:hover .plus { opacity: 1; } .ph .plus:hover { background: var(--press); color: var(--fg); }
+.rfoot { padding: var(--s2) var(--s4); border-top: 1px solid var(--line); display: flex; gap: var(--s2); align-items: center; color: var(--fg-3); font-size: var(--t-meta); }
+
+/* ── main ── */
+.main { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.page { padding: var(--s5); display: flex; flex-direction: column; gap: var(--s4); min-height: 0; overflow: hidden; }
+.ph2 { display: flex; align-items: baseline; gap: var(--s3); }
+.ph2 h2 { margin: 0; font-size: var(--t-page); line-height: var(--lh-page); font-weight: 600; letter-spacing: -.01em; }
+.ph2 .r { margin-left: auto; display: flex; gap: var(--s2); align-self: center; }
+.tabs { display: flex; gap: var(--s1); border-bottom: 1px solid var(--line); }
+.tabs button { padding: var(--s2) var(--s3); font-weight: 600; color: var(--fg-3); border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; gap: 6px; }
+.tabs button:hover { color: var(--fg-2); }
+.tabs button.on { color: var(--fg); border-bottom-color: var(--fg); }
+.tabs .n { font-weight: 400; color: var(--fg-3); }
+.newbar { position: relative; display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s2) var(--s2) var(--s3); border: 1px solid var(--line); background: var(--raised); border-radius: var(--r-l); color: var(--fg-2); }
+.newbar select { width: 132px; }
+.lsum { display: inline-flex; gap: var(--s1); flex-wrap: wrap; }
+.lsum span { font-size: var(--t-meta); color: var(--fg-2); border: 1px solid var(--line-2); border-radius: var(--r-pill); padding: 0 var(--s2); line-height: 20px; }
+.lsum span.risk { color: var(--fg); border-color: var(--decor); }
+.lsum span.risk::before { content: "⚠ "; }
+.ib { width: var(--h-ctl); height: var(--h-ctl); border-radius: var(--r-m); display: inline-grid; place-items: center; color: var(--fg-2); border: 1px solid transparent; }
+.ib:hover { background: var(--hover); color: var(--fg); }
+.ib:active { transform: scale(.97); }
+.ib.on { background: var(--overlay); color: var(--fg); border-color: var(--line-2); }
+.ib svg { width: 15px; height: 15px; }
+.lspop { position: absolute; z-index: 7; top: 44px; left: 120px; width: 380px; padding: var(--s4); display: grid; gap: var(--s3); background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); box-shadow: 0 16px 40px rgba(0,0,0,.55); }
+.tbl { background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; padding: var(--s1); display: grid; gap: 2px; }
+.th { display: grid; align-items: center; column-gap: var(--s3); padding: var(--s1) var(--s3); font-size: var(--t-meta); color: var(--fg-3); font-weight: 600; }
+.th.s { grid-template-columns: 8px minmax(0, 1fr) 150px 96px 116px; }
+.toolbar { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; }
+.toolbar input { width: 260px; }
+.hist .row { grid-template-columns: 20px minmax(0, 1fr) 120px auto; }
+
+/* Today */
+.today { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--s5); min-height: 0; }
+.today .col { display: grid; align-content: start; gap: var(--s2); min-width: 0; }
+.today .proj { grid-template-columns: 20px minmax(0, 1fr) auto auto; }
+.marks { display: inline-flex; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-2); }
+.marks span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* PR screen */
+.pvt .row { grid-template-columns: 20px 172px 56px minmax(0, 1fr) 96px 48px 96px; }
+.pvt .th { grid-template-columns: 20px 172px 56px minmax(0, 1fr) 96px 48px 96px; }
+.prs-st { font-size: var(--t-meta); color: var(--fg-2); white-space: nowrap; }
+.prs-st.hot { color: var(--fg); font-weight: 600; }
+
+/* terminal */
+.ttabs { display: flex; align-items: center; gap: var(--s1); height: 40px; padding: 0 var(--s2); border-bottom: 1px solid var(--line); }
+.ttab { display: flex; align-items: center; gap: var(--s2); height: var(--h-ctl); padding: 0 var(--s3); border-radius: var(--r-m); color: var(--fg-2); max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ttab:hover { background: var(--hover); } .ttab.on { background: var(--raised); color: var(--fg); }
+.ttabs .r { margin-left: auto; }
+.panes { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); padding: var(--s2); }
+.pane { border: 1px solid var(--line); border-radius: var(--r-l); display: flex; flex-direction: column; min-height: 0; overflow: hidden; position: relative; background: var(--term-bg); }
+.pane.focus { border-color: var(--fg-3); }
+.pane .phd { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3); border-bottom: 1px solid var(--line); background: var(--canvas); }
+.pane .phd .sr.h { height: 44px; flex: 1; min-width: 0; }
+.pane .phd .sr.h .nm { font-size: var(--t-body); line-height: var(--lh-body); }
+.pane .res { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.progress { position: absolute; left: 0; right: 0; top: 44px; height: 2px; overflow: hidden; }
+.progress i { position: absolute; top: 0; bottom: 0; width: 30%; background: var(--run); animation: slide 1.4s linear infinite; }
+@keyframes slide { from { left: -30%; } to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .progress i { animation: none; left: 0; width: 60%; } }
+.term { margin: 0; padding: var(--s3); font: var(--t-body)/19px var(--mono); white-space: pre-wrap; color: var(--term-fg); flex: 1; overflow: hidden; }
+.term .g { color: var(--fg-3); } .term .b { font-weight: 600; color: #fff; } .term .c { color: var(--fg); text-decoration: underline; text-decoration-color: var(--decor); } .term .o { color: var(--fg-2); }
+.term .q { display: block; border: 1px solid var(--wait-b); border-left: 2px solid var(--wait); border-radius: var(--r-m); padding: var(--s2) var(--s3); margin: 6px 0; background: var(--term-ask); }
+.term .sel { color: var(--fg); font-weight: 600; }
+
+/* inspector */
+.insp { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.ihead { padding: var(--s2) var(--s4); border-bottom: 1px solid var(--line); }
+.insp .tabs { padding: 0 var(--s3); }
+.ipane { padding: var(--s3); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s2); min-height: 0; scrollbar-width: thin; }
+.ipane > * { flex: none; }
+.psum { padding: var(--s3); display: grid; gap: var(--s3); }
+.psum .h { display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; }
+.psum .h b { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+/* PR stack bar: brightness = urgency, hatching tells changes-requested from CI failing */
+.pbar { display: flex; gap: 2px; height: 8px; }
+.pbar i { flex: 1; border-radius: 2px; min-width: 3px; }
+.pb-m { background: var(--line-2); } .pb-ok { background: var(--fg-3); } .pb-rv { background: var(--decor); } .pb-dr { background: var(--line); }
+.pb-fail { background: var(--fg); } .pb-ch { background: repeating-linear-gradient(135deg, var(--fg) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--fg); }
+.legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); font-size: var(--t-meta); color: var(--fg-2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.next { border-top: 1px solid var(--line); padding-top: var(--s3); display: grid; gap: var(--s1); font-size: var(--t-meta); color: var(--fg-2); }
+.next b { color: var(--fg); font-weight: 600; }
+
+/* overlays */
+.scrim { position: absolute; inset: 0; background: rgba(5,5,6,.6); z-index: 5; }
+.ov { position: absolute; z-index: 6; background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); box-shadow: 0 16px 40px rgba(0,0,0,.55); overflow: hidden; }
+.queue { top: 44px; right: 220px; width: 460px; }
+.queue .qh { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); border-bottom: 1px solid var(--line-2); }
+.queue .list { padding: var(--s1); }
+.queue .sr.on { background: var(--press); }
+.foot { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); padding: var(--s2) var(--s3); border-top: 1px solid var(--line-2); font-size: var(--t-meta); color: var(--fg-3); }
+.foot span { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.peek { left: 50%; top: 88px; transform: translateX(-50%); width: 800px; }
+.peek .pkh { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s4); border-bottom: 1px solid var(--line-2); }
+.peek .pkh .sr.h { flex: 1; min-width: 0; }
+.peek .pos { font-size: var(--t-meta); color: var(--fg-2); white-space: nowrap; }
+.peek .term { background: var(--term-bg); height: 280px; font-size: var(--t-meta); line-height: 18px; flex: none; }
+.peek .body2 { padding: var(--s3) var(--s4); display: grid; gap: var(--s3); }
+.peek .answers { display: flex; gap: var(--s2); flex-wrap: wrap; }
+.peek .reply { display: flex; gap: var(--s2); } .peek .reply input { flex: 1; height: 32px; }
+.keys { left: 50%; top: 120px; transform: translateX(-50%); width: 640px; }
+.keys .kg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s4) var(--s5); padding: var(--s4); }
+.keys .kr { display: flex; justify-content: space-between; gap: var(--s3); font-size: var(--t-meta); color: var(--fg-2); padding: 2px 0; }
+.drawer { position: absolute; z-index: 6; top: 48px; right: 0; bottom: 0; width: 520px; background: var(--overlay); border-left: 1px solid var(--line-2); box-shadow: -16px 0 40px rgba(0,0,0,.45); display: flex; flex-direction: column; }
+.drawer .dh { display: flex; align-items: baseline; gap: var(--s2); padding: var(--s4) var(--s5); border-bottom: 1px solid var(--line-2); }
+.drawer .dh b { font-size: var(--t-title); font-weight: 600; }
+.drawer .db { padding: var(--s4) var(--s5); display: flex; flex-direction: column; gap: var(--s4); overflow-y: auto; flex: 1; }
+.drawer .df { display: flex; gap: var(--s2); padding: var(--s3) var(--s5); border-top: 1px solid var(--line-2); }
+.banner { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) var(--s5); background: var(--err-b); color: var(--fg); border-bottom: 1px solid var(--line); }
+.banner b { color: var(--err-t); font-weight: 600; }
+.banner .btn { margin-left: auto; }
+.app.offline .tree, .app.offline .page .tbl { opacity: .5; }
+.toast { position: absolute; z-index: 8; right: var(--s4); bottom: var(--s4); background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); padding: var(--s2) var(--s3); box-shadow: 0 12px 30px rgba(0,0,0,.5); display: flex; gap: var(--s2); align-items: center; }
+</style>
+
+<div class="strip">
+  <h1>protoagent · variant B4 (strict system)</h1>
+  <div class="grp" id="g-screen"><span>Screen</span><button data-screen="home">Today</button><button data-screen="project">Project</button><button data-screen="prs">PRs</button><button data-screen="terminal">Terminal</button></div>
+  <div class="grp" id="g-ov"><span>Overlay</span><button data-ov="none">None</button><button data-ov="queue">Queue</button><button data-ov="peek">Peek</button><button data-ov="keys">Keys</button></div>
+  <div class="grp" id="g-prm"><span>PRs</span><button data-prmode="10">10</button><button data-prmode="47">47</button></div>
+  <div class="grp" id="g-sys"><span>System</span><button data-sys="ok">ok</button><button data-sys="offline">daemon offline</button><button data-sys="ghload">GitHub loading</button><button data-sys="ghdown">GitHub down</button></div>
+</div>
+
+<div class="stage">
+<div class="app" id="app">
+  <header class="top">
+    <span class="brand"><span class="logo">p</span>protoagent</span>
+    <button class="search">⌕ Search sessions, projects, commands<span class="kbd">Ctrl P</span></button>
+    <div class="right">
+      <button class="attn" id="attn" data-ov="queue" title="Needs you"></button>
+      <span class="daemon" id="daemon"></span>
+      <button class="btn primary">+ New session</button>
+      <button class="btn quiet" data-ov="keys" title="Keyboard shortcuts (?)">?</button>
+    </div>
+  </header>
+
+  <div class="body" id="body">
+    <nav class="rail">
+      <div class="rhead"><span class="label">Workspace</span><span style="display:flex;gap:2px"><button class="btn quiet s" data-collapse="1" title="Collapse projects that do not need you">⊟</button><button class="btn quiet s" title="Add project">+</button></span></div>
+      <div class="tree" id="tree"></div>
+      <div class="rfoot" id="rfoot"></div>
+    </nav>
+
+    <main class="main">
+      <div class="banner" id="banner" hidden><span class="sm err"></span><b>Daemon is not running</b><span class="m2">Sessions keep their state on disk and resume on start.</span><button class="btn s">Start daemon</button></div>
+
+      <!-- TODAY: everything that needs you, across projects -->
+      <section class="page" data-view="home" hidden>
+        <div class="ph2"><h2>Today</h2><span class="m3" id="today-sub"></span><span class="r"><button class="btn">Add project</button></span></div>
+        <div class="today">
+          <div class="col"><div class="lhead"><span class="label" id="t-need-h">Needs you</span></div><div class="list boxed" id="t-need"></div>
+            <div class="lhead"><span class="label">Pull requests for you</span></div><div class="list boxed" id="t-prs"></div></div>
+          <div class="col"><div class="lhead"><span class="label">Projects</span></div><div class="list boxed" id="t-proj"></div></div>
+        </div>
+      </section>
+
+      <!-- PROJECT -->
+      <section class="page" data-view="project">
+        <div class="ph2"><h2 id="pj-name"></h2><span class="id m3" id="pj-path"></span><span class="r"><button class="btn quiet">Open folder</button></span></div>
+        <div class="tabs" id="ptabs"><button data-ptab="sessions">Sessions<span class="n" id="pt-sess"></span></button><button data-ptab="roles">Roles<span class="n" id="pt-roles"></span></button><button data-ptab="history">History<span class="n" id="pt-hist"></span></button></div>
+        <div data-pane="sessions" style="display:grid;gap:var(--s4);min-height:0">
+          <div class="newbar">New session
+            <select id="nb-agent" aria-label="Agent"><option>claude</option><option>opencode</option></select>
+            <button class="ib" id="ls-btn" data-ls="1" title="Launch settings"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.8M8 12.7v1.8M14.5 8h-1.8M3.3 8H1.5M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3M12.6 12.6l-1.3-1.3M4.7 4.7L3.4 3.4"/></svg></button>
+            <span class="lsum" id="lsum"></span>
+            <button class="btn primary" style="margin-left:auto">Start</button>
+            <div class="lspop" id="lspop" hidden>
+              <div class="fld"><label for="ls-model">Model</label><select id="ls-model"><option>default</option><option>opus</option><option>sonnet</option><option>haiku</option></select></div>
+              <div class="fld"><label for="ls-perm">Permissions</label><select id="ls-perm"><option value="ask">ask every time</option><option value="edits">accept edits</option><option value="bypass" selected>bypass (no prompts)</option></select></div>
+              <label class="check"><input type="checkbox" id="ls-wt" checked style="height:auto"> Run in its own git worktree <span class="id m3">pa/&lt;name&gt;</span></label>
+              <div class="fld"><label for="ls-mem">Memory limit</label><span class="unit"><input id="ls-mem" type="number" min="1" step="1" placeholder="no limit"><select id="ls-memu" aria-label="Unit"><option>G</option><option>M</option></select></span></div>
+              <div class="fld"><label for="ls-prompt">First message</label><textarea id="ls-prompt" rows="3" placeholder="Optional: sent to the agent right after start"></textarea></div>
+              <div class="fld"><label for="ls-args">Extra arguments</label><input id="ls-args" class="id" placeholder="--add-dir ../shared"></div>
+              <div style="display:flex;align-items:center"><button class="link" data-lsreset="1">Reset to project defaults</button><button class="btn s" data-lsclose="1" style="margin-left:auto">Done</button></div>
+            </div>
+          </div>
+          <div class="tbl" id="live"></div>
+          <div id="pj-empty"></div>
+          <div><div class="lhead"><span class="label">Recent</span><button class="link" data-ptab="history">All history</button></div><div class="list hist" id="recent"></div></div>
+        </div>
+        <div data-pane="roles" style="display:grid;gap:var(--s3);min-height:0" hidden>
+          <div class="toolbar"><input id="rq" placeholder="Search roles by name or prompt"><span class="m3" style="font-size:var(--t-meta)">running first, then ★</span><button class="btn primary" data-rnew="1" style="margin-left:auto">+ New role</button></div>
+          <div class="list" id="roles" style="overflow:hidden"></div>
+        </div>
+        <div data-pane="history" style="display:grid;gap:var(--s3);min-height:0" hidden>
+          <div class="toolbar"><input id="hq" placeholder="Search past conversations"><span class="m3" style="font-size:var(--t-meta)">Open resumes it here · Fork copies a live one</span></div>
+          <div class="list hist" id="hist-all"></div>
+        </div>
+      </section>
+
+      <!-- PRS OF A SESSION -->
+      <section class="page" data-view="prs" hidden>
+        <div class="ph2"><button class="btn quiet" data-screen="project">← Back</button><h2>Pull requests</h2><span class="m3" id="pv-name"></span></div>
+        <div class="toolbar"><div class="chips" id="pv-f"></div><input id="prq" placeholder="Filter by title or #number"></div>
+        <div class="tbl pvt" id="pv-rows"></div>
+        <div class="foot" id="pv-keys" style="border:0;padding:0"></div>
+      </section>
+
+      <!-- TERMINAL -->
+      <section data-view="terminal" style="display:flex;flex-direction:column;min-height:0;flex:1" hidden>
+        <div class="ttabs" id="ttabs"></div>
+        <div class="panes">
+          <div class="pane focus" id="pane-a"></div>
+          <div class="pane" id="pane-b"></div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="insp">
+      <div class="ihead" id="ihead"></div>
+      <div class="tabs"><button class="on">Artifacts<span class="n" id="art-tab"></span></button><button>Resources</button><button>Events<span class="n">12</span></button></div>
+      <div class="ipane">
+        <div class="chips" id="art-f"></div>
+        <div id="pr-area" style="display:grid;gap:var(--s2)"></div>
+        <div class="list"><div class="row"><span class="ic">↗</span><span class="tx"><span class="tt">claude.ai</span><span class="st"><span class="id">/code/session_01DbXtiJr8CHHyX4GC9nWyyR</span></span></span><span></span></div></div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="scrim" id="scrim" hidden></div>
+
+  <div class="ov queue" data-overlay="queue" hidden>
+    <div class="qh"><div class="chips" id="q-f" style="flex:1"></div></div>
+    <div class="list" id="q-list"></div>
+    <div class="foot" id="q-keys"></div>
+  </div>
+
+  <div class="ov peek" data-overlay="peek" hidden>
+    <div class="pkh"><div id="pk-head" style="flex:1;min-width:0"></div><span class="pos" id="pk-pos"></span></div>
+    <div id="pk-body"></div>
+    <div class="foot" id="pk-keys"></div>
+  </div>
+
+  <div class="ov keys" data-overlay="keys" hidden>
+    <div class="qh" style="display:flex;padding:var(--s3) var(--s4);border-bottom:1px solid var(--line-2)"><b style="font-size:var(--t-title)">Keyboard</b><button class="btn quiet s" data-ov="none" style="margin-left:auto">Esc</button></div>
+    <div class="kg" id="keys-all"></div>
+  </div>
+
+  <aside class="drawer" data-overlay="role" hidden>
+    <div class="dh"><b id="re-title">Edit role</b><span class="m3" style="font-size:var(--t-meta)">protoagent</span><button class="btn quiet s" data-ov="none" style="margin-left:auto">Esc</button></div>
+    <div class="db">
+      <div class="fld"><label for="re-name">Name</label><input id="re-name" placeholder="e.g. PR reviewer"></div>
+      <div class="fld"><label for="re-agent">Agent</label><select id="re-agent"><option value="claude">claude</option><option value="opencode">opencode</option></select></div>
+      <div class="fld"><label for="re-prompt">Prompt</label><textarea id="re-prompt" rows="12" placeholder="What this agent does every time it starts"></textarea><span class="hint">Sent as the first message when a session starts from this role.</span></div>
+      <label class="check"><input type="checkbox" id="re-wt" style="height:auto"> Run in its own git worktree</label>
+      <div class="fld"><label for="re-mem">Memory limit</label><span class="unit"><input id="re-mem" type="number" min="1" step="1" placeholder="no limit"><select id="re-memu" aria-label="Unit"><option>G</option><option>M</option></select></span></div>
+    </div>
+    <div class="df"><button class="btn quiet" id="re-del" data-rdel="1">Delete role</button><span style="margin-left:auto"></span><button class="btn" data-rsave="0">Save</button><button class="btn primary" data-rsave="1">Save &amp; start</button></div>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+</div>
+</div>
+
+<script>
+(() => {
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  // ── vocabulary: every user-visible state name comes from here (docs/ui/SYSTEM.md § Vocabulary) ──
+  const SESSION = { run: 'running', wait: 'waiting', ready: 'ready', err: 'error', done: 'done' };
+  const PR = { dr: 'draft', fail: 'CI failing', ch: 'changes requested', rv: 'awaiting review', ok: 'approved', m: 'merged' };
+  const PR_GLYPH = { dr: '○', fail: '✗', ch: '✎', rv: '◌', ok: '✓', m: '⊙' };
+  const PR_HOT = { fail: 1, ch: 1 };   // what makes the PR need you: bright + bold
+  const PR_ACT = { fail: ['Send log', 'L'], ch: ['Open', 'Enter'], rv: ['Review', 'R'], ok: ['Merge', 'M'], dr: ['Open', 'Enter'] };
+  const AGENT = { claude: ['✻', ''], opencode: ['oc', 'oc'] };
+  const ag = a => `<span class="ag ${AGENT[a] ? AGENT[a][1] : ''}" title="${a}">${AGENT[a] ? AGENT[a][0] : a[0].toUpperCase()}</span>`;
+  const mark = k => `<span class="sm ${k}"></span>`;
+  const word = k => `<span class="sw ${k}">${SESSION[k]}</span>`;
+
+  // ── keymap: every hint in the UI is rendered from this table (one action = one key) ──
+  const KEYS = [
+    ['nav', 'Alt ↑↓', 'Previous / next session'], ['nav', 'Ctrl 1–0', 'Session by number'],
+    ['nav', 'Ctrl ⇧ J', 'Next that needs you'], ['nav', 'Ctrl ⇧ K', 'Previous that needs you'],
+    ['sel', 'Space', 'Peek'], ['sel', 'Ctrl T', 'Open terminal'], ['sel', 'Ctrl I', 'Show / hide inspector'], ['sel', 'Esc', 'Close'],
+    ['peek', '1 2 3', 'Pick an answer'], ['peek', 'Enter', 'Send the reply'],
+    ['pr', 'M', 'Merge'], ['pr', 'R', 'Review'], ['pr', 'L', 'Send CI log to agent'], ['pr', 'Enter', 'Open'],
+    ['app', 'Ctrl P', 'Search'], ['app', '?', 'This list'],
+  ];
+  const KG = { nav: 'Navigate', sel: 'Selected session', peek: 'Peek', pr: 'Pull requests', app: 'App' };
+  const keyOf = a => KEYS.find(k => k[2] === a)[1];
+  const hints = acts => acts.map(a => `<span><span class="kbd">${keyOf(a)}</span>${esc(a[0].toLowerCase() + a.slice(1))}</span>`).join('');
+
+  // ── data ──
+  const projects = [
+    { id: 'protoagent', name: 'protoagent', path: '~/projects/mike/protoagent · main', pinned: true, open: true },
+    { id: 'meta', name: 'cancore-meta', path: '~/projects/cancore-meta · dev', pinned: false, open: true },
+    { id: 'general', name: 'General', path: '~ · one-off questions', pinned: false, open: true },
+    { id: 'xyro', name: 'xyro', path: '~/projects/xyro · main', pinned: false, open: false },
+  ];
+  const Q_CC = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Теперь прогоню тесты и clippy по UI.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const Q_WT = '● Тест удаления грязного worktree проходит. Остался вопрос по поведению.\n\n<span class="q">  Если в ветке задания есть коммиты, которых нет на remote,\n  сейчас worktree <span class="b">остаётся</span> на диске. Варианты:\n\n  <span class="b">A.</span> оставить как есть и писать причину в лог\n  <span class="b">B.</span> спрашивать пользователя в UI перед удалением\n  <span class="b">C.</span> пушить ветку и удалять worktree</span>';
+  const Q_MG = '<span class="g">● Write(migrations/0042_events_v2.sql)</span>\n  ⎿  Wrote 64 lines\n\n● Миграция готова. Для проверки нужно применить её к dev-базе.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</span>\n  Apply migration to the dev database\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const T_SSH = '$ ssh-add ~/.ssh/id_ed25519\n<b>Could not open a connection to your authentication agent.</b>\n$ eval $(ssh-agent -s)\n<b>ssh-agent: /run/user/1000/ssh-agent.sock: Permission denied</b>';
+  // why = slot 4: the one token that says why this session is in its state
+  const sessions = [
+    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', prs: true, sub: [2, 3], cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'] },
+    { id: 'wt', pid: 'protoagent', name: 'Тесты для worktree', st: 'wait', age: '6m', why: 'Какой вариант выбрать? A / B / C', agent: 'claude', branch: 'pa/worktree-tests', role: 'Test writer', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'] },
+    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', role: 'Resource tracker', sub: [0, 2], cpu: 412, ram: '176 MB' },
+    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'ready', age: '1h', why: 'PR #47 awaiting review', agent: 'claude', branch: 'pa/warp-latency', seen: false, prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, age: '1h' }], cpu: 0, ram: '96 MB' },
+    { id: 'ap', pid: 'protoagent', name: 'Запуск приложения', st: 'done', age: '3h', why: 'No changes', agent: 'opencode', branch: 'main', cpu: 0, ram: '—' },
+    { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'] },
+    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', audit: true, sub: [4, 6], cpu: 22, ram: '310 MB' },
+    { id: 'idx', pid: 'meta', name: 'Индексы для отчётов', st: 'run', age: '4m', why: 'Bash cargo test -p reports', agent: 'opencode', branch: 'pa/report-indexes', cpu: 96, ram: '240 MB' },
+    { id: 'ssh', pid: 'general', name: 'Почему не стартует ssh-agent', st: 'err', age: '40s', why: 'Exited with code 1 after 40s', agent: 'claude', branch: '~', cpu: 0, ram: '—', tail: T_SSH },
+  ];
+  const CORES = 16;
+  const st = { screen: 'project', ov: 'none', sel: 'cc', peek: 0, qf: 'all', prmode: 10, expanded: new Set(), pf: 'open', prq: '', ptab: 'sessions', rq: '', editRole: '', insp: false, sys: 'ok' };
+
+  // ── attention: ONE definition, read by the header, rail badges, queue, Ctrl ⇧ J/K and peek ──
+  const RANK = { wait: 0, err: 1, ready: 2 };
+  const ageSec = a => { const m = /^(\d+)([smhd])$/.exec(a); return m ? +m[1] * { s: 1, m: 60, h: 3600, d: 86400 }[m[2]] : 0; };
+  const needsMe = s => s.st === 'wait' || s.st === 'err' || (s.st === 'ready' && !s.seen);
+  const needs = () => sessions.filter(needsMe).sort((a, b) => RANK[a.st] - RANK[b.st] || ageSec(b.age) - ageSec(a.age));
+  const tally = list => ['wait', 'err', 'ready'].map(k => [k, list.filter(s => s.st === k).length]).filter(([, n]) => n);
+
+  // ── PRs ──
+  const TITLES = ['Five session states', 'Agent icons instead of names', 'Peek: answer a waiting agent inline', 'Attention queue', 'Rail: project → sessions tree',
+    'UI: show when an agent is working vs waiting', 'Notifications off by default', 'Artifact cards with kind filter', 'GitHub PR/issue status badges', 'Kitty keyboard encoder',
+    'Worktree per assignment', 'Inspector scrolls on overflow', 'PR stack summary', 'Project reorder by drag', 'Pin projects to the top', 'Through-going hotkeys',
+    'Daemon: OSC 9 notifications', 'Hooks: protoagent notify', 'Archive removes worktree', 'Auto-archive on merge', 'Diff panel with line comments', 'Send CI log to agent',
+    'Ready-to-merge checklist', 'Session tree for forks', 'Theme tokens', 'Geist for UI text', 'Status bar totals', 'Waiting pane ring', 'OSC 9;4 progress bar',
+    'Compact density mode', 'Search across sessions', 'Command palette actions', 'Settings: per-project agent', 'Budget presets', 'cgroup cpu.weight', 'Snapshot history trim',
+    'Home from watch', 'Termworker without polling', 'Release artifacts in CI', 'Packaging: AppImage', 'Fleet: node pairing', 'Fleet: TLS transport', 'Fleet: node rail',
+    'Docs: UI research', 'Docs: mockup variants', 'Fix flaky daemon lock test', 'Clippy 1.99 lints'];
+  function makePRs(total) {
+    const plan = total === 10 ? { m: 5, fail: 1, ch: 1, rv: 1, ok: 2, dr: 0 } : { m: 31, fail: 3, ch: 2, rv: 7, ok: 3, dr: 1 };
+    const out = []; let n = 101 - total;
+    const push = (s, ci, extra) => out.push({ n: n++, t: TITLES[out.length % TITLES.length], s, ci, add: 20 + (out.length * 37) % 380, del: 3 + (out.length * 13) % 90, ...extra });
+    for (let i = 0; i < plan.m; i++) push('m', 'ok', { age: `${i + 1}h` });
+    for (let i = 0; i < plan.fail; i++) push('rv', 'fail', { age: '6m' });
+    for (let i = 0; i < plan.ch; i++) push('ch', 'ok', { who: 'AK', age: `${20 + i * 5}m`, note: `${2 + i} comments` });
+    for (let i = 0; i < plan.rv; i++) push('rv', i % 3 ? 'ok' : 'run', { age: `${10 + i * 7}m` });
+    for (let i = 0; i < plan.ok; i++) push('ok', 'ok', { who: 'MS', age: '1h' });
+    for (let i = 0; i < plan.dr; i++) push('dr', '', { age: '2d' });
+    return out;
+  }
+  const prsOf = s => s.prs ? (s.id === 'cc' ? makePRs(st.prmode) : s.prs) : [];
+  const prState = p => p.s === 'm' ? 'm' : p.ci === 'fail' ? 'fail' : p.s;
+  const CI_GLYPH = { ok: '✓', fail: '✗', run: '◌', '': '—' };
+  const ORDER = ['fail', 'ch', 'rv', 'ok', 'dr'];
+
+  const prRow = (p, diff) => {
+    const k = prState(p), act = PR_ACT[k];
+    return `<div class="row"><span class="ic ${PR_HOT[k] ? 'hot' : ''}" title="${PR[k]}">${PR_GLYPH[k]}</span>
+      <span class="tx"><span class="tt">${esc(p.t)}</span><span class="st"><span class="id">#${p.n}</span><span class="${PR_HOT[k] ? '' : ''}">${PR[k]}${p.who && k === 'ch' ? ' by ' + p.who : ''}</span>${diff ? `<span class="pos">+${p.add}</span><span class="neg">−${p.del}</span>` : ''}<span>${p.age}</span></span></span>
+      ${act ? `<button class="btn s" title="${act[0]} (${act[1]})">${act[0]}</button>` : '<span></span>'}</div>`;
+  };
+
+  // reviewer session: PRs it did not author
+  const REPOS = ['cancore/api', 'cancore/web', 'cancore/contracts', 'cancore/infra'];
+  const AUTHORS = ['ivanov', 'petrova', 'k.smirnov', 'dmitry-l', 'olga.v', 'tsar-bomba'];
+  const ATITLES = ['Add rate limiter to /orders', 'Fix race in settlement worker', 'Bump viem to 2.21', 'Refactor fee calculator', 'Arbitrum HTLC refund path', 'Retry policy for RPC calls'];
+  const VERDICT = { ok: ['✓', 'approved'], ch: ['✎', 'changes requested'], cm: ['○', 'commented'] };
+  const reviewed = ['ok', 'ch', 'ch', 'cm', 'ok', 'ch'].map((v, i) => ({ n: 812 + i * 7, repo: REPOS[i % 4], t: ATITLES[i], author: AUTHORS[i % 6], v, pushed: i === 1 || i === 3, merged: i === 4, age: `${i * 2 + 1}h` }));
+  const VIEWED = 28;
+
+  // ── renderers ──
+  const proj = id => projects.find(p => p.id === id);
+  const order = () => { projects.sort((a, b) => b.pinned - a.pinned); return projects; };
+  const flat = () => order().flatMap(p => sessions.filter(s => s.pid === p.id));
+  const sel = () => sessions.find(s => s.id === st.sel);
+  const cpuPct = s => { const v = s.cpu / CORES; return `${v >= 10 ? Math.round(v) : v.toFixed(1)}%`; };
+  const subs = s => s.sub ? `<span title="${s.sub[0]} of ${s.sub[1]} subagents running">↳ ${s.sub[0] ? s.sub[0] + '/' : ''}${s.sub[1]}</span>` : '';
+  const ICON_TERM = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2 1.5-2 1.5M8.5 10h3"/></svg>';
+  // the row's primary verb follows its state
+  const verb = s => s.st === 'wait' ? `<button class="btn s" data-peek="${s.id}" title="Peek (Space)">Answer</button>`
+    : s.st === 'err' ? `<button class="btn s" data-restart="${s.id}">Restart</button>`
+    : s.st === 'ready' ? `<button class="btn s" data-peek="${s.id}" title="Peek (Space)">Review</button>` : '';
+
+  // SessionRow, one function, three variants
+  function sessionRow(s, v, opt = {}) {
+    if (v === 'c') {
+      const i = flat().indexOf(s);
+      return `<button class="sr c ${s.id === st.sel ? 'on' : ''}" data-sid="${s.id}" title="${esc(s.name)} · ${SESSION[s.st]}">${mark(s.st)}<span class="nm">${esc(s.name)}</span>
+        <span class="age ${needsMe(s) ? 'need' : ''}">${s.st === 'wait' || s.st === 'err' ? s.age : ''}</span>${i < 10 ? `<span class="kbd num">${(i + 1) % 10}</span>` : '<span></span>'}</button>`;
+    }
+    const l2 = `<span class="l2">${word(s.st)}<span class="age">${s.age}</span><span class="why">${esc(s.why)}</span></span>`;
+    if (v === 'h') return `<div class="sr h">${mark(s.st)}<span class="main"><span class="nm">${esc(s.name)}</span>${l2}</span>${opt.right || ''}</div>`;
+    if (v === 'q') return `<button class="sr s q ${opt.on ? 'on' : ''}" data-sid="${s.id}" data-qi="${opt.qi}">${mark(s.st)}<span class="main"><span class="nm">${esc(s.name)}</span>${l2}</span><span class="id m3">${esc(proj(s.pid).name)}</span></button>`;
+    const hi = s.cpu / CORES > 50;
+    return `<div class="sr s ${s.id === st.sel ? 'on' : ''}" data-sid="${s.id}">${mark(s.st)}<span class="main"><span class="nm">${esc(s.name)}</span>${l2}</span>
+      <span class="sec">${ag(s.agent)}<span class="id">${esc(s.branch)}</span>${subs(s)}</span>
+      <span class="res" title="${s.cpu}% of one core · ${CORES} cores"><span>${cpuPct(s)} · ${s.ram}</span><span class="bar"><i class="${hi ? 'hi' : ''}" style="width:${Math.min(100, s.cpu / CORES)}%"></i></span></span>
+      <span class="acts">${verb(s)}<button class="ib" data-term="${s.id}" title="Open terminal (Ctrl T)">${ICON_TERM}</button></span></div>`;
+  }
+
+  function renderHeader() {
+    const t = tally(needs());
+    const a = $('#attn');
+    a.classList.toggle('zero', !t.length);
+    a.innerHTML = (t.length ? t.map(([k, n]) => `<span class="c">${mark(k)}${n} ${SESSION[k]}</span>`).join('') : 'Nothing needs you') + `<span class="kbd">${keyOf('Next that needs you')}</span>`;
+    $('#daemon').innerHTML = st.sys === 'offline' ? `${mark('err')}daemon stopped` : `${mark('ok')}daemon · 36 MB`;
+    $('#banner').hidden = st.sys !== 'offline';
+    $('#app').classList.toggle('offline', st.sys === 'offline');
+  }
+
+  function renderTree() {
+    $('#tree').innerHTML = order().map(p => {
+      const ss = sessions.filter(s => s.pid === p.id), nm = ss.filter(needsMe);
+      const top = nm.sort((a, b) => RANK[a.st] - RANK[b.st])[0];
+      return `<div class="pgrp ${p.open ? '' : 'closed'}" draggable="true" data-pid="${p.id}">
+        <button class="ph ${sel() && sel().pid === p.id ? 'cur' : ''}" data-toggle="${p.id}" title="Drag to reorder"><span class="chev">▼</span>
+          <span class="nm">${p.pinned ? '<span class="star">★</span>' : ''}${esc(p.name)}</span>
+          ${top ? `<span class="need" title="${nm.length} need you">${mark(top.st)}${nm.length}</span>` : !p.open && ss.length ? `<span class="cnt">${ss.length}</span>` : '<span></span>'}
+          <span class="plus" title="New session in ${esc(p.name)}">+</span></button>
+        ${ss.map(s => sessionRow(s, 'c')).join('')}</div>`;
+    }).join('');
+    const run = sessions.filter(s => s.st === 'run').length;
+    $('#rfoot').innerHTML = `${run} running<span style="margin-left:auto;display:flex;gap:var(--s1)"><span class="kbd">Alt ↑↓</span><span class="kbd">Ctrl 1–0</span></span>`;
+  }
+
+  function renderInspector() {
+    const s = sel(); if (!s) return;
+    $('#ihead').innerHTML = sessionRow(s, 'h', { right: ag(s.agent) });
+    const area = $('#pr-area');
+    const errBlock = s.st === 'err' ? `<div class="sb error"><span class="sbh">${mark('err')}<b>${esc(s.why)}</b></span><pre>${s.tail}</pre><span class="acts"><button class="btn s primary" data-restart="${s.id}">Restart</button><button class="btn s" data-term="${s.id}">Open terminal</button><button class="btn s quiet">Fork</button></span></div>` : '';
+    if (s.audit) { renderAudit(area); return; }
+    const list = prsOf(s);
+    const n = list.length + 1;
+    $('#art-tab').textContent = n;
+    $('#art-f').innerHTML = `<button class="chip on">All <span class="n">${n}</span></button><button class="chip">Pull requests <span class="n">${list.length}</span></button><button class="chip">Links <span class="n">1</span></button>`;
+    if (st.sys === 'ghload' && list.length) { area.innerHTML = errBlock + `<div class="card psum"><span class="label">Loading pull requests…</span><div class="sk"><i style="width:60%"></i><i></i><i style="width:80%"></i></div></div>`; return; }
+    if (st.sys === 'ghdown' && list.length) { area.innerHTML = errBlock + `<div class="sb"><b>GitHub is unreachable</b><span>PR state is from 12 minutes ago.</span><span class="acts"><button class="btn s">Retry</button></span></div>`; return; }
+    if (!list.length) { area.innerHTML = errBlock + `<div class="sb"><b>No pull requests yet</b><span>They show up here when the agent opens one.</span></div>`; return; }
+    const by = k => list.filter(p => prState(p) === k);
+    const m = by('m');
+    const parts = ['m', ...ORDER].map(k => [k, by(k).length]).filter(([, c]) => c);
+    const todo = [...by('fail').map(p => `<span><b>#${p.n}</b> CI failing → send log <span class="kbd">L</span></span>`), ...by('ch').map(p => `<span><b>#${p.n}</b> changes requested by ${p.who} <span class="kbd">Enter</span></span>`)];
+    if (by('ok').length) todo.push(`<span><b>${by('ok').map(p => '#' + p.n).join(', ')}</b> approved → merge <span class="kbd">M</span></span>`);
+    let html = errBlock + `<div class="card psum">
+      <div class="h"><b>${list.length} pull request${list.length > 1 ? 's' : ''}</b><span class="m3">${m.length ? m.length + ' merged · ' : ''}${list.length - m.length} open</span></div>
+      <div class="pbar">${list.length <= 24 ? list.map(p => `<i class="pb-${prState(p)}"></i>`).join('') : parts.map(([k, c]) => `<i class="pb-${k}" style="flex:${c}"></i>`).join('')}</div>
+      <div class="legend">${parts.map(([k, c]) => `<span><i class="pb-${k}"></i>${c} ${PR[k]}</span>`).join('')}</div>
+      ${todo.length ? `<div class="next"><span class="label">Needs action</span>${todo.slice(0, 3).join('')}${todo.length > 3 ? `<button class="link" data-prs-open="1">${todo.length - 3} more</button>` : ''}</div>` : ''}
+      ${list.length > 12 ? `<button class="btn s" data-prs-open="1" style="justify-self:start">All ${list.length} pull requests</button>` : ''}
+    </div>`;
+    for (const k of ORDER) {
+      const g = by(k); if (!g.length) continue;
+      const open = st.expanded.has(k), shown = open ? g : g.slice(0, 3);
+      html += `<div class="lhead"><span class="label">${PR[k][0].toUpperCase() + PR[k].slice(1)}</span><span class="m3" style="font-size:var(--t-meta)">${g.length}</span></div><div class="list">${shown.map(p => prRow(p)).join('')}</div>`;
+      if (g.length > 3) html += `<button class="link" data-grp="${k}" style="justify-self:start">${open ? 'Show less' : `Show all ${g.length}`}</button>`;
+    }
+    if (m.length) html += `<div class="list"><button class="row" data-prs-open="1"><span class="ic">${PR_GLYPH.m}</span><span class="tx"><span class="tt">${m.length} merged</span><span class="st"><span class="id">${m.slice(-3).map(p => '#' + p.n).join(' ')}</span></span></span><span class="m3">›</span></button></div>`;
+    area.innerHTML = html;
+  }
+
+  function renderAudit(area) {
+    $('#art-tab').textContent = reviewed.length + VIEWED + 1;
+    $('#art-f').innerHTML = `<button class="chip on">All <span class="n">${reviewed.length + VIEWED + 1}</span></button><button class="chip">Reviewed <span class="n">${reviewed.length}</span></button><button class="chip">Viewed <span class="n">${VIEWED}</span></button>`;
+    const again = reviewed.filter(r => r.pushed);
+    const c = v => reviewed.filter(r => r.v === v).length;
+    let html = `<div class="card psum"><div class="h"><b>Reviewer session</b><span class="m3">no PRs authored here</span></div>
+      <div class="legend"><span>✓ ${c('ok')} approved</span><span>✎ ${c('ch')} changes requested</span><span>○ ${c('cm')} commented</span></div>
+      ${again.length ? `<div class="next"><span class="label">Re-review</span>${again.map(r => `<span><b>${r.repo}#${r.n}</b> ${r.author} pushed after the review</span>`).join('')}</div>` : ''}</div>`;
+    html += `<div class="lhead"><span class="label">Reviewed</span><span class="m3" style="font-size:var(--t-meta)">${reviewed.length}</span></div><div class="list">` + reviewed.map(r => `<div class="row"><span class="ic ${r.pushed ? 'hot' : ''}">${VERDICT[r.v][0]}</span>
+      <span class="tx"><span class="tt">${esc(r.t)}</span><span class="st">${r.pushed ? '<span style="color:var(--fg);font-weight:600">re-review</span>' : ''}<span class="id">${r.repo.split('/')[1]}#${r.n}</span><span>${VERDICT[r.v][1]}${r.merged ? ' · merged' : ''}</span><span>@${r.author} · ${r.age}</span></span></span><span></span></div>`).join('') + '</div>';
+    html += `<div class="lhead"><span class="label">Viewed</span><span class="m3" style="font-size:var(--t-meta)">${VIEWED}</span></div><div class="list">` + REPOS.map(rp => `<button class="row"><span class="ic">›</span><span class="tx"><span class="tt id" style="font-size:var(--t-body)">${rp}</span></span><span class="m3">7</span></button>`).join('') + '</div>';
+    area.innerHTML = html;
+  }
+
+  function renderProject() {
+    const s0 = sel(); const p = proj(s0 ? s0.pid : 'protoagent');
+    $('#pj-name').textContent = p.name; $('#pj-path').textContent = p.path;
+    const ss = sessions.filter(s => s.pid === p.id);
+    $('#pt-sess').textContent = ss.length;
+    $('#live').hidden = !ss.length;
+    $('#live').innerHTML = `<div class="th s"><span></span><span>Session</span><span>Agent · branch</span><span>CPU · RAM</span><span></span></div>` + ss.map(s => sessionRow(s, 's')).join('');
+    $('#pj-empty').innerHTML = ss.length ? '' : `<div class="sb"><b>No sessions in ${esc(p.name)}</b><span>Start one above, or from a role.</span></div>`;
+    document.querySelectorAll('#ptabs button').forEach(b => b.classList.toggle('on', b.dataset.ptab === st.ptab));
+    document.querySelectorAll('[data-pane]').forEach(x => { x.hidden = x.dataset.pane !== st.ptab; });
+  }
+
+  const HIST = [['claude', 'Задержка при наборе текста в Warp', '7e5555eb-651b', 'live'], ['claude', 'Задержка при наборе · fork', '49ebcef2-7fdd', 'yesterday', 1], ['claude', 'Конфликт в PR protoagent #6', '12e6243b-fd43', 'yesterday'],
+    ['claude', 'Дублирование сессий при спаме', '55bcb339-73f4', '2 days ago'], ['opencode', 'Update command request', 'ses_e96951c71', '3 days ago'], ['claude', 'Замена видеокарты на RTX 3090', '6aef6230-5acc', '4 days ago'],
+    ['opencode', 'Проверка работы', 'ses_e96ad134f', '4 days ago'], ['claude', 'Командный центр для терминала и сессий Claude', 'a80d9971-3aa1', '5 days ago'], ['claude', 'Рефакторинг handle по доменам', '1b77c0de-91fa', 'last week'],
+    ['claude', 'Watch-подписка демона', 'c3e1a2b4-77d0', 'last week'], ['opencode', 'Проверка', 'ses_e978b3a54', 'last week'], ['claude', 'Снимок экрана при attach', '9f0e1d2c-3b4a', '2 weeks ago']];
+  const histRow = ([a, t, id, when, fork]) => `<div class="row" title="${id}">${ag(a)}<span class="tt">${fork ? '<span class="m3">└ </span>' : ''}${esc(t)}</span>
+    <span class="m3" style="font-size:var(--t-meta)">${when === 'live' ? `${mark('run')} running in Warp` : when}</span><button class="btn s">${when === 'live' ? 'Fork' : 'Open'}</button></div>`;
+  function renderHistory() {
+    $('#recent').innerHTML = HIST.slice(0, 4).map(histRow).join('');
+    const q = ($('#hq').value || '').toLowerCase();
+    const rows = HIST.filter(h => !q || h[1].toLowerCase().includes(q));
+    $('#hist-all').innerHTML = rows.map(histRow).join('') || `<div class="sb"><b>Nothing matches “${esc(q)}”</b><span>Search looks at titles only.</span></div>`;
+    $('#pt-hist').textContent = HIST.length;
+  }
+
+  const roles = [
+    ['Test writer', 'claude', 'Покрывай тестами изменения в текущей ветке. Сначала интеграционные тесты демона, затем юнит-тесты. Не меняй прод-код без вопроса.', true, 'wt'],
+    ['Resource tracker', 'claude', 'Следи за затратами CPU/RAM сессий, собирай статистику по запускам в stats.json и предлагай лимиты.', true, 'rc'],
+    ['PR reviewer', 'claude', 'Проверь открытые PR проекта: корректность, тесты, CLAUDE.md. Оставляй ревью через gh pr review, не мержи.', true, null],
+    ['Release manager', 'claude', 'Собери changelog с прошлого тега, проверь CI на main, подготовь тег и черновик релиза.', true, null],
+    ['Refactor: UI', 'claude', 'Дроби большие функции в crates/ui, логику не меняй. Один PR на домен.', false, null],
+    ['Docs keeper', 'opencode', 'Синхронизируй docs/components с кодом после каждого мержа в main.', false, null],
+    ['Clippy fixer', 'claude', 'Прогоняй clippy на новом stable и чини предупреждения отдельными PR.', false, null],
+    ['Flaky hunter', 'claude', 'Прогоняй тесты демона в цикле, находи нестабильные, чини корень.', false, null],
+    ['Security audit', 'claude', 'Проверь unsafe, обработку путей, права файлов в ~/.protoagent. Отчёт в issue.', false, null],
+    ['Perf: terminal', 'claude', 'Профилируй рендер терминала при потоке 1 ГБ вывода, найди узкие места.', false, null],
+    ['Dependency bumps', 'opencode', 'Обнови зависимости workspace, прогоняй тесты, один PR на крейт.', false, null],
+    ['Issue triage', 'claude', 'Разбери новые issue: метки, дубли, воспроизведение.', false, null],
+    ['macOS port', 'claude', 'Работай по docs/PLAN.md M7: сборка и PTY на macOS.', false, null],
+    ['Fleet: TLS', 'claude', 'M6: транспорт TLS между нодами, pairing по коду.', false, null],
+  ].map(([name, agent, prompt, star, sid], i) => ({ id: 'r' + i, name, agent, prompt, star, sid, last: ['yesterday', '2 days ago', '5 days ago', 'last week', 'never'][i % 5], worktree: i % 3 !== 2, mem: i % 4 === 0 ? '4G' : '' }));
+  const PLAY = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5v9l7-4.5z"/></svg>';
+  const PEN = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 2.5l3 3-8 8H2.5v-3z"/></svg>';
+  function renderRoles() {
+    const q = (st.rq || '').toLowerCase();
+    const live = r => r.sid && sessions.find(s => s.id === r.sid);
+    $('#pt-roles').textContent = roles.length;
+    const list = roles.filter(r => !q || r.name.toLowerCase().includes(q) || r.prompt.toLowerCase().includes(q)).sort((a, b) => !!live(b) - !!live(a) || b.star - a.star);
+    $('#roles').innerHTML = list.map(r => {
+      const s = live(r);
+      return `<div class="row" style="grid-template-columns:20px 20px minmax(0,1fr) 120px auto"><button class="ic" data-rstar="${r.id}" title="${r.star ? 'Unstar' : 'Star'}">${r.star ? '★' : '☆'}</button>${ag(r.agent)}
+        <span class="tx"><span class="tt">${esc(r.name)}</span><span class="st"><span>${esc(r.prompt)}</span></span></span>
+        <span style="font-size:var(--t-meta)">${s ? `<span style="display:inline-flex;gap:6px;align-items:center">${mark(s.st)}${word(s.st)}</span>` : `<span class="m3">${r.last === 'never' ? 'never run' : 'ran ' + r.last}</span>`}</span>
+        <span class="rt">${s ? `<button class="ib" data-goto="${s.id}" title="Go to session">→</button>` : `<button class="ib" data-rstart="${r.id}" title="Start a session">${PLAY}</button>`}<button class="ib" data-redit="${r.id}" title="Edit role">${PEN}</button></span></div>`;
+    }).join('') || `<div class="sb"><b>No roles match “${esc(q)}”</b><span>Search looks at names and prompts.</span><span class="acts"><button class="btn s" data-rnew="1">+ New role</button></span></div>`;
+  }
+
+  function renderPRView() {
+    const s = sel(); const list = s ? prsOf(s) : [];
+    $('#pv-name').textContent = s ? s.name : '';
+    const q = (st.prq || '').toLowerCase();
+    const tests = { all: () => true, open: p => p.s !== 'm', ...Object.fromEntries([...ORDER, 'm'].map(k => [k, p => prState(p) === k])) };
+    const labels = [['all', 'All'], ['open', 'Open'], ...ORDER.map(k => [k, PR[k][0].toUpperCase() + PR[k].slice(1)]), ['m', 'Merged']];
+    $('#pv-f').innerHTML = labels.filter(([k]) => k === 'all' || k === 'open' || list.some(tests[k])).map(([k, l]) => `<button class="chip ${st.pf === k ? 'on' : ''}" data-pf="${k}">${l} <span class="n">${list.filter(tests[k]).length}</span></button>`).join('');
+    const rows = list.filter(tests[st.pf]).filter(p => !q || p.t.toLowerCase().includes(q) || String(p.n).includes(q)).sort((a, b) => ORDER.indexOf(prState(a)) - ORDER.indexOf(prState(b)) || b.n - a.n);
+    const head = '<div class="th"><span></span><span>State</span><span>#</span><span>Title</span><span>Diff</span><span>Age</span><span></span></div>';
+    $('#pv-rows').innerHTML = head + (rows.map(p => { const k = prState(p), act = PR_ACT[k]; return `<div class="row"><span class="ic ${PR_HOT[k] ? 'hot' : ''}">${PR_GLYPH[k]}</span><span class="prs-st ${PR_HOT[k] ? 'hot' : ''}">${PR[k]}</span><span class="id m3">#${p.n}</span><span class="tt">${esc(p.t)}</span><span class="id"><span class="pos">+${p.add}</span> <span class="neg">−${p.del}</span></span><span class="m3" style="font-size:var(--t-meta)">${p.age}</span><span class="rt" style="justify-content:flex-end">${act ? `<button class="btn s">${act[0]}<span class="kbd">${act[1]}</span></button>` : ''}</span></div>`; }).join('')
+      || `<div class="sb"><b>No pull requests match</b><span>Clear the filter to see all ${list.length}.</span></div>`);
+    $('#pv-keys').innerHTML = hints(['Merge', 'Review', 'Send CI log to agent', 'Open']);
+  }
+
+  function renderTerminal() {
+    const a = sessions.find(s => s.id === 'cc'), b = sessions.find(s => s.id === 'rc');
+    $('#ttabs').innerHTML = [a, sessions.find(s => s.id === 'wp'), sessions.find(s => s.id === 'ssh')].map((s, i) => `<button class="ttab ${i ? '' : 'on'}">${mark(s.st)}${esc(s.name)}</button>`).join('')
+      + `<button class="btn quiet s r" data-insp="1">${st.insp ? 'Hide inspector' : 'Inspector'}<span class="kbd">Ctrl I</span></button>`;
+    const head = s => `<div class="phd">${sessionRow(s, 'h', { right: `<span class="res" title="${s.cpu}% of one core">CPU ${cpuPct(s)} · RAM ${s.ram}</span>` })}</div>`;
+    $('#pane-a').innerHTML = head(a) + `<pre class="term">${a.q}</pre>`;
+    $('#pane-b').innerHTML = head(b) + `<div class="progress"><i></i></div><pre class="term"><span class="g">● Read(crates/daemon/src/registry.rs)</span>\n  ⎿  Read 412 lines\n\n● Счётчики CPU берутся из cgroup <span class="c">cpu.stat</span>, добавлю\n  накопление по запускам в stats.json.\n\n<span class="g">● Update(crates/core/src/stats.rs)</span>\n  ⎿  Updated with 58 additions and 3 removals\n\n<span class="o">✻ Brewing… (1m 12s · ↓ 2.1k tokens)</span></pre>`;
+  }
+
+  function renderToday() {
+    const nm = needs();
+    $('#today-sub').textContent = nm.length ? `${nm.length} need you across ${new Set(nm.map(s => s.pid)).size} projects` : 'Nothing needs you';
+    $('#t-need-h').textContent = `Needs you · ${nm.length}`;
+    $('#t-need').innerHTML = nm.map((s, i) => sessionRow(s, 'q', { qi: i })).join('') || `<div class="sb"><b>Nothing needs you</b><span>Agents that ask, fail or finish show up here.</span></div>`;
+    const forMe = sessions.flatMap(s => prsOf(s).filter(p => PR_ACT[prState(p)] && prState(p) !== 'dr').map(p => ({ p, s })))
+      .sort((a, b) => ORDER.indexOf(prState(a.p)) - ORDER.indexOf(prState(b.p))).slice(0, 5);
+    $('#t-prs').innerHTML = forMe.map(({ p }) => prRow(p, true)).join('');
+    $('#t-proj').innerHTML = order().map(p => {
+      const ss = sessions.filter(s => s.pid === p.id);
+      const t = ['wait', 'err', 'ready', 'run'].map(k => [k, ss.filter(s => s.st === k).length]).filter(([, n]) => n);
+      return `<div class="row proj" draggable="true" data-pid="${p.id}"><button class="ic" data-pin="${p.id}" title="${p.pinned ? 'Unpin' : 'Pin to the top'}">${p.pinned ? '★' : '☆'}</button>
+        <span class="tx"><span class="tt" style="font-weight:600">${esc(p.name)}</span><span class="st"><span class="id">${esc(p.path)}</span></span></span>
+        <span class="marks">${t.map(([k, n]) => `<span title="${n} ${SESSION[k]}">${mark(k)}${n}</span>`).join('') || '<span class="m3">no sessions</span>'}</span><button class="btn s" data-open="${p.id}">Open</button></div>`;
+    }).join('');
+  }
+
+  function renderQueue() {
+    const all = needs();
+    const items = all.filter(s => st.qf === 'all' || s.st === st.qf);
+    $('#q-f').innerHTML = [['all', 'All', all.length], ...tally(all).map(([k, n]) => [k, SESSION[k][0].toUpperCase() + SESSION[k].slice(1), n])]
+      .map(([k, l, n]) => `<button class="chip ${st.qf === k ? 'on' : ''}" data-qf="${k}">${k !== 'all' ? mark(k) : ''}${l} <span class="n">${n}</span></button>`).join('');
+    $('#q-list').innerHTML = items.map(s => sessionRow(s, 'q', { qi: all.indexOf(s), on: s.id === st.sel })).join('') || `<div class="sb"><b>Nothing needs you</b></div>`;
+    $('#q-keys').innerHTML = hints(['Peek', 'Next that needs you', 'Open terminal', 'Close']);
+  }
+
+  function renderPeek() {
+    const all = needs();
+    if (!all.length) { st.ov = 'none'; return; }
+    st.peek = ((st.peek % all.length) + all.length) % all.length;
+    const s = all[st.peek]; st.sel = s.id;
+    $('#pk-head').innerHTML = sessionRow(s, 'h', { right: `<span class="id m3">${esc(proj(s.pid).name)}</span>` });
+    $('#pk-pos').textContent = `${st.peek + 1} of ${all.length} · ${SESSION[s.st]}`;
+    let body, keys;
+    if (s.st === 'wait') {
+      body = `<pre class="term">${s.q}</pre><div class="body2"><div class="answers">${s.ans.map((a, i) => `<button class="btn" data-ans="${i}"><span class="kbd">${i + 1}</span>${esc(a)}</button>`).join('')}</div>
+        <div class="reply"><input id="pk-input" placeholder="Type a reply"><button class="btn primary" id="pk-send">Send</button></div></div>`;
+      keys = ['Pick an answer', 'Send the reply', 'Next that needs you', 'Open terminal', 'Close'];
+    } else if (s.st === 'err') {
+      body = `<div class="body2"><div class="sb error"><span class="sbh">${mark('err')}<b>${esc(s.why)}</b></span><pre>${s.tail}</pre><span class="acts"><button class="btn s primary" data-restart="${s.id}">Restart</button><button class="btn s" data-term="${s.id}">Open terminal</button></span></div></div>`;
+      keys = ['Next that needs you', 'Open terminal', 'Close'];
+    } else {
+      s.seen = true;   // looking at a ready session is the review of its state; it leaves the set after this
+      body = `<div class="body2"><div class="list boxed">${prsOf(s).map(p => prRow(p, true)).join('')}</div></div>`;
+      keys = ['Review', 'Next that needs you', 'Open terminal', 'Close'];
+    }
+    $('#pk-body').innerHTML = body;
+    $('#pk-keys').innerHTML = hints(keys);
+  }
+
+  function renderKeys() {
+    $('#keys-all').innerHTML = Object.entries(KG).map(([g, title]) => `<div><div class="label" style="margin-bottom:var(--s1)">${title}</div>${KEYS.filter(k => k[0] === g).map(k => `<div class="kr"><span>${k[2]}</span><span class="kbd">${k[1]}</span></div>`).join('')}</div>`).join('');
+  }
+
+  function renderLaunch() {
+    const tags = [];
+    if ($('#ls-model').value !== 'default') tags.push(`<span>${$('#ls-model').value}</span>`);
+    const perm = $('#ls-perm').value;
+    if (perm !== 'ask') tags.push(`<span class="${perm === 'bypass' ? 'risk' : ''}">${perm === 'bypass' ? 'bypass' : 'accept edits'}</span>`);
+    if ($('#ls-wt').checked) tags.push('<span>worktree</span>');
+    if ($('#ls-mem').value) tags.push(`<span>RAM ${esc($('#ls-mem').value + $('#ls-memu').value)}</span>`);
+    if ($('#ls-prompt').value.trim()) tags.push('<span>first message</span>');
+    if ($('#ls-args').value.trim()) tags.push('<span>+args</span>');
+    $('#lsum').innerHTML = tags.join('');
+  }
+
+  function render() {
+    if (st.ov === 'peek') renderPeek();
+    renderHeader(); renderTree(); renderProject(); renderInspector(); renderHistory(); renderRoles(); renderPRView(); renderTerminal(); renderToday(); renderQueue(); renderKeys(); renderLaunch();
+    document.querySelectorAll('[data-view]').forEach(v => { v.hidden = v.dataset.view !== st.screen; });
+    document.querySelectorAll('[data-overlay]').forEach(o => { o.hidden = o.dataset.overlay !== st.ov; });
+    $('#scrim').hidden = st.ov === 'none' || st.ov === 'role';
+    // the inspector belongs to the session list; elsewhere it is hidden unless asked for
+    $('#body').classList.toggle('wide', !(st.screen === 'project' && st.ptab === 'sessions') && !(st.screen === 'terminal' && st.insp));
+    const press = (g, f) => document.querySelectorAll(`${g} button`).forEach(b => b.setAttribute('aria-pressed', String(f(b))));
+    press('#g-screen', b => b.dataset.screen === st.screen); press('#g-ov', b => b.dataset.ov === st.ov);
+    press('#g-prm', b => +b.dataset.prmode === st.prmode); press('#g-sys', b => b.dataset.sys === st.sys);
+  }
+
+  let toastT;
+  function toast(msg) { const t = $('#toast'); t.innerHTML = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 2600); }
+  function go(id) { const s = sessions.find(x => x.id === id); if (!s) return; st.sel = id; proj(s.pid).open = true; }
+  function answer(text) {
+    const s = needs()[st.peek]; if (!s || s.st !== 'wait') return;
+    s.st = 'run'; s.age = 'now'; s.why = 'Working on the answer'; s.cpu = 180;
+    toast(`${mark('run')}Sent “${esc(text)}” to <b>${esc(s.name)}</b>`);
+    if (!needs().length) st.ov = 'none';
+    render();
+  }
+  function openRole(id) {
+    const r = roles.find(x => x.id === id) || { id: '', name: '', agent: 'claude', prompt: '', worktree: true, mem: '' };
+    st.editRole = r.id;
+    $('#re-title').textContent = r.id ? 'Edit role' : 'New role';
+    $('#re-name').value = r.name; $('#re-agent').value = r.agent; $('#re-prompt').value = r.prompt;
+    $('#re-wt').checked = !!r.worktree; $('#re-mem').value = parseInt(r.mem) || ''; $('#re-memu').value = /m$/i.test(r.mem) ? 'M' : 'G';
+    $('#re-del').hidden = !r.id; st.ov = 'role'; render();
+  }
+  function saveRole(start) {
+    const name = $('#re-name').value.trim();
+    if (!name) { $('#re-name').focus(); toast('Give the role a name'); return; }
+    let r = roles.find(x => x.id === st.editRole);
+    if (!r) { r = { id: 'r' + Date.now(), star: false, sid: null, last: 'never' }; roles.push(r); }
+    Object.assign(r, { name, agent: $('#re-agent').value, prompt: $('#re-prompt').value, worktree: $('#re-wt').checked, mem: $('#re-mem').value ? $('#re-mem').value + $('#re-memu').value : '' });
+    st.ov = 'none';
+    if (start) startRole(r.id); else { toast(`Saved role <b>${esc(name)}</b>`); render(); }
+  }
+  function startRole(id) {
+    const r = roles.find(x => x.id === id);
+    const s = { id: 's' + Date.now(), pid: 'protoagent', name: r.name, role: r.name, st: 'run', age: 'now', why: 'Starting', agent: r.agent, branch: r.worktree ? 'pa/' + r.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') : 'main', cpu: 140, ram: '120 MB' };
+    sessions.push(s); r.sid = s.id; st.sel = s.id;
+    toast(`${mark('run')}Started <b>${esc(r.name)}</b>`); render();
+  }
+  const prAction = key => {
+    const a = Object.entries(PR_ACT).find(([, v]) => v[1] === key); if (!a) return false;
+    const p = prsOf(sel() || {}).find(x => prState(x) === a[0]);
+    toast(p ? `${a[1][0]} · #${p.n} ${esc(p.t)}` : `Nothing to ${a[1][0].toLowerCase()}`); return true;
+  };
+
+  document.addEventListener('click', e => {
+    const t = e.target;
+    const d = k => t.closest(`[data-${k}]`);
+    if (t.closest('.plus')) { toast('New session in ' + esc(proj(t.closest('[data-toggle]').dataset.toggle).name)); return; }
+    if (d('prmode')) { st.prmode = +d('prmode').dataset.prmode; st.expanded.clear(); render(); return; }
+    if (d('sys')) { st.sys = d('sys').dataset.sys; render(); return; }
+    if (d('grp')) { const k = d('grp').dataset.grp; st.expanded.has(k) ? st.expanded.delete(k) : st.expanded.add(k); render(); return; }
+    if (d('insp')) { st.insp = !st.insp; render(); return; }
+    if (d('prs-open')) { st.screen = 'prs'; st.ov = 'none'; render(); return; }
+    if (d('pf')) { st.pf = d('pf').dataset.pf; render(); return; }
+    if (d('qf')) { st.qf = d('qf').dataset.qf; render(); return; }
+    if (d('ls')) { const pop = $('#lspop'); pop.hidden = !pop.hidden; $('#ls-btn').classList.toggle('on', !pop.hidden); return; }
+    if (d('lsclose')) { $('#lspop').hidden = true; $('#ls-btn').classList.remove('on'); return; }
+    if (d('lsreset')) { $('#ls-model').value = 'default'; $('#ls-perm').value = 'bypass'; $('#ls-wt').checked = true; ['#ls-mem', '#ls-prompt', '#ls-args'].forEach(q => { $(q).value = ''; }); renderLaunch(); return; }
+    if (!t.closest('#lspop') && !$('#lspop').hidden) { $('#lspop').hidden = true; $('#ls-btn').classList.remove('on'); }
+    if (d('ptab')) { st.ptab = d('ptab').dataset.ptab; render(); return; }
+    if (d('rstar')) { const r = roles.find(x => x.id === d('rstar').dataset.rstar); r.star = !r.star; render(); return; }
+    if (d('rstart')) { startRole(d('rstart').dataset.rstart); return; }
+    if (d('redit')) { openRole(d('redit').dataset.redit); return; }
+    if (d('rnew')) { openRole(''); return; }
+    if (d('rsave')) { saveRole(d('rsave').dataset.rsave === '1'); return; }
+    if (d('rdel')) { const i = roles.findIndex(x => x.id === st.editRole); if (i >= 0) { toast(`Deleted role <b>${esc(roles[i].name)}</b>`); roles.splice(i, 1); } st.ov = 'none'; render(); return; }
+    if (d('goto')) { go(d('goto').dataset.goto); st.ptab = 'sessions'; render(); return; }
+    if (d('restart')) { const s = sessions.find(x => x.id === d('restart').dataset.restart); s.st = 'run'; s.age = 'now'; s.why = 'Restarted'; toast(`${mark('run')}Restarted <b>${esc(s.name)}</b>`); render(); return; }
+    if (d('term')) { go(d('term').dataset.term); st.screen = 'terminal'; st.ov = 'none'; render(); return; }
+    if (d('collapse')) { projects.forEach(p => { p.open = sessions.some(s => s.pid === p.id && needsMe(s)); }); render(); return; }
+    if (d('toggle')) { const p = proj(d('toggle').dataset.toggle); p.open = !p.open; render(); return; }
+    if (d('pin')) { const p = proj(d('pin').dataset.pin); p.pinned = !p.pinned; render(); return; }
+    if (d('open')) { const s = sessions.find(x => x.pid === d('open').dataset.open); if (s) go(s.id); st.screen = 'project'; st.ptab = 'sessions'; render(); return; }
+    if (d('ans')) { answer(needs()[st.peek].ans[+d('ans').dataset.ans]); return; }
+    if (t.closest('#pk-send')) { const v = $('#pk-input').value.trim(); if (v) answer(v); return; }
+    if (t.id === 'scrim') { st.ov = 'none'; render(); return; }
+    if (d('peek')) { st.peek = Math.max(0, needs().findIndex(s => s.id === d('peek').dataset.peek)); st.ov = 'peek'; render(); return; }
+    if (d('qi')) { st.peek = +d('qi').dataset.qi; st.ov = 'peek'; render(); return; }
+    if (d('sid') && !d('screen')) { go(d('sid').dataset.sid); if (st.screen === 'home') st.screen = 'project'; st.ptab = 'sessions'; render(); return; }
+    const b = t.closest('[data-screen],[data-ov]');
+    if (b) { if (b.dataset.screen) { st.screen = b.dataset.screen; st.ov = 'none'; } if (b.dataset.ov) st.ov = b.dataset.ov; render(); }
+  });
+  document.addEventListener('change', e => { if (e.target.closest('#lspop')) renderLaunch(); });
+  document.addEventListener('input', e => {
+    if (e.target.closest('#lspop')) renderLaunch();
+    if (e.target.id === 'prq') { st.prq = e.target.value; renderPRView(); }
+    if (e.target.id === 'rq') { st.rq = e.target.value; renderRoles(); }
+    if (e.target.id === 'hq') renderHistory();
+  });
+  const app = $('#app');
+  document.addEventListener('keyup', e => { if (e.key === 'Control') app.classList.remove('ctrl'); });
+  window.addEventListener('blur', () => app.classList.remove('ctrl'));
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Control') { app.classList.add('ctrl'); return; }
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName);
+    const k = e.key.toLowerCase();
+    if (e.key === 'Escape' && st.ov !== 'none') { st.ov = 'none'; render(); return; }
+    if (e.ctrlKey && e.shiftKey && (k === 'j' || k === 'k')) {
+      const all = needs(); if (!all.length) return;
+      const cur = all.findIndex(s => s.id === st.sel);
+      st.peek = st.ov === 'peek' || cur >= 0 ? cur + (k === 'j' ? 1 : -1) : 0; st.ov = 'peek'; render(); e.preventDefault(); return;
+    }
+    if (e.ctrlKey && k === 't') { st.screen = 'terminal'; st.ov = 'none'; render(); e.preventDefault(); return; }
+    if (e.ctrlKey && k === 'i') { st.insp = !st.insp; render(); e.preventDefault(); return; }
+    if (st.ov === 'peek') {
+      if (typing) { if (e.key === 'Enter') $('#pk-send').click(); return; }
+      if (['1', '2', '3'].includes(e.key) && !e.ctrlKey) { const s = needs()[st.peek]; if (s.ans && s.ans[+e.key - 1]) answer(s.ans[+e.key - 1]); e.preventDefault(); return; }
+    }
+    if (typing) return;
+    if (e.key === '?') { st.ov = 'keys'; render(); return; }
+    if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      const all = flat(); let i = all.findIndex(s => s.id === st.sel);
+      i = (i + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length; go(all[i].id); render(); e.preventDefault(); return;
+    }
+    if (e.ctrlKey && /^[0-9]$/.test(e.key)) { const s = flat()[(+e.key + 9) % 10]; if (s) { go(s.id); render(); } e.preventDefault(); return; }
+    if (e.key === ' ' && st.ov === 'none') { const i = needs().findIndex(s => s.id === st.sel); if (i >= 0) { st.peek = i; st.ov = 'peek'; render(); e.preventDefault(); } return; }
+    if (!e.ctrlKey && !e.altKey && (st.screen === 'prs' || st.screen === 'project') && prAction(e.key.toUpperCase())) e.preventDefault();
+  });
+
+  // project reorder: drag a project in the rail or on Today (one shared order)
+  let dragId = null;
+  document.addEventListener('dragstart', e => { const el = e.target.closest('[data-pid]'); if (!el) return; dragId = el.dataset.pid; el.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {} });
+  document.addEventListener('dragover', e => { const el = e.target.closest('[data-pid]'); if (!el || !dragId) return; e.preventDefault(); document.querySelectorAll('.drop-before').forEach(x => x.classList.remove('drop-before')); if (el.dataset.pid !== dragId) el.classList.add('drop-before'); });
+  document.addEventListener('drop', e => {
+    const el = e.target.closest('[data-pid]'); if (!el || !dragId) return; e.preventDefault();
+    const from = projects.findIndex(p => p.id === dragId); const [p] = projects.splice(from, 1);
+    const to = projects.findIndex(x => x.id === el.dataset.pid); projects.splice(to, 0, p);
+    // landing among pinned projects pins it, among unpinned ones unpins it
+    p.pinned = to === 0 ? true : projects[to + 1] ? projects[to + 1].pinned : false;
+    dragId = null; render();
+  });
+  document.addEventListener('dragend', () => { dragId = null; document.querySelectorAll('.dragging,.drop-before').forEach(x => x.classList.remove('dragging', 'drop-before')); });
+
+  render();
+})();
+</script>
