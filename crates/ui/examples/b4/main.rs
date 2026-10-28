@@ -105,7 +105,7 @@ pub struct App {
 impl App {
     fn new() -> (Self, Task<Msg>) {
         let mut app = App::fresh();
-        app.pulse = !matches!(c::pulse_mode(), "off" | "canvas" | "canvas15");
+        app.pulse = matches!(c::pulse_mode(), "on" | "frames");
         let task = if std::env::var_os("B4_SHOT").is_some() {
             app.shots = shot_plan();
             app.pulse = false;
@@ -337,7 +337,7 @@ impl App {
             _ => None,
         })];
         // the pulse and the progress bar need frames; only while something animates
-        if self.pulse && (self.waiting() || self.screen == Screen::Terminal) {
+        if self.pulse && self.waiting() {
             // 15 Hz is enough for a 1.6 s pulse; every frame (window::frames) costs ~14 % of a core
             if std::env::var("B4_PULSE").as_deref() == Ok("frames") {
                 subs.push(iced::window::frames().map(Msg::Frame));
@@ -409,7 +409,7 @@ impl App {
             }
             r.into()
         };
-        let fps = if self.pulse && (self.waiting() || self.screen == Screen::Terminal) {
+        let fps = if self.pulse && self.waiting() {
             format!("{:.0} fps", self.frames.2)
         } else {
             "idle".into()

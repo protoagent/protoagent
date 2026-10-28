@@ -71,12 +71,13 @@ pub mod prof {
 }
 
 /// Animation mode from B4_PULSE (CPU measured at 144 Hz, docs in the PR):
-/// canvas15 (default) — the mark redraws itself at 15 Hz, the app gets no message: ~1.8 %;
-/// canvas — same on every frame: ~12 % (full-window redraws); on — app tick at 15 Hz: ~3.6 %;
-/// frames — app message every frame: ~29 %; off — static ring: 0.
+/// off (default) — static ring, no redraws: 0; canvas15 — the mark redraws itself at 15 Hz,
+/// the app gets no message: ~1.8 %; canvas — same on every frame: ~12 %; on — app tick at
+/// 15 Hz: ~3.6 %; frames — app message every frame: ~29 %. iced_wgpu has no damage
+/// tracking, so every redraw repaints the whole window: SYSTEM.md § 9 keeps the UI still.
 pub fn pulse_mode() -> &'static str {
     static M: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    M.get_or_init(|| std::env::var("B4_PULSE").unwrap_or_else(|_| "canvas15".into()))
+    M.get_or_init(|| std::env::var("B4_PULSE").unwrap_or_else(|_| "off".into()))
 }
 
 fn cut(s: &str, max: f32, size: f32, font: iced::Font) -> String {

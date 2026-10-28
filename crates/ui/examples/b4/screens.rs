@@ -703,16 +703,14 @@ impl App {
             });
             let mut col = column![head, hline()];
             if progress {
-                // running: a 30 % bar sliding across, driven by the same frame clock as the pulse
-                let x = (self.phase * 130.0) as u16;
-                col = col.push(row![
-                    space::horizontal().width(Length::FillPortion(x.max(1))),
+                // running: a still 2 px RUN line under the header (SYSTEM.md § 9: no endless
+                // animation; any redraw in iced repaints the whole window)
+                col = col.push(
                     container(space::horizontal())
-                        .width(Length::FillPortion(30))
+                        .width(Length::Fill)
                         .height(2)
                         .style(|_| surface(RUN, RUN, 0.0)),
-                    space::horizontal().width(Length::FillPortion((130 - x.min(129)).max(1)))
-                ]);
+                );
             }
             col = col.push(
                 container(term_text(s.term, T_BODY, 19.0))
