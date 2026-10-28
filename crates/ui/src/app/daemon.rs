@@ -6,8 +6,6 @@ impl App {
     pub(crate) fn handle_daemon(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Tick => {
-                // мигание остановилось (простой) — курсор не должен застыть погашенным
-                self.cursor_steady();
                 self.daemon_stale = client::daemon_stale();
                 let sessions = self.sessions.clone();
                 let mut tasks = vec![perform(

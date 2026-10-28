@@ -15,7 +15,6 @@ impl App {
             }
             Msg::WindowFocused(on) => {
                 self.window_focused = on;
-                self.cursor_steady();
                 Task::none()
             }
 
