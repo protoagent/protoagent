@@ -209,8 +209,12 @@ pub fn claude_hooks() -> String {
         serde_json::json!([{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}])
     };
     let settings = serde_json::json!({"hooks": {
-        // not idle_prompt: Claude sends it after 60 s at the prompt, a fresh resume included
-        "Notification": hook("wait", "permission_prompt|elicitation_dialog"),
+        // every "answer me" type (Claude 2.1.311); not idle_prompt: it fires after 60 s at the
+        // prompt, a fresh resume included
+        "Notification": hook(
+            "wait",
+            "permission_prompt|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input"
+        ),
         "Stop": hook("stop", ""),
         "UserPromptSubmit": hook("clear", ""),
     }});
