@@ -241,7 +241,7 @@ stale по `dev:inode`.
        '!crates/sys/**'` пусто, кроме cgroup-кода в `stats.rs`.
 2. [ ] **Stale по `dev:inode`** + зомби-проверка `daemon_pid()` через `sys`.
        Совместимость со старым `daemon.pid`.
-3. [ ] **`sys::macos`; демон + CLI.** Реализация на `proc_*`/`sysctl`/`waitid`,
+3. [x] **`sys::macos`; демон + CLI.** *(сделано: PR #75 + sid-sweep; ручной прогон на Apple Silicon 2026-10-28 — new, ls, log, `daemon --restart` с resume, `kill -9` агента: failed, сирот и зомби нет; интерактивный attach не проверялся)* Реализация на `proc_*`/`sysctl`/`waitid`,
        `cfg` для `application_id` и `inv_kill9`. sid-sweep при stop и при выходе
        лидера. CI: job `macos-latest` (fmt, clippy `-D warnings`, test) — сначала
        только `-p protoagent-sys -p protoagent-core -p protoagent-protocol

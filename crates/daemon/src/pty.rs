@@ -49,22 +49,19 @@ impl PtyChild {
 
         let writer = pair.master.take_writer()?;
 
-        let terminate = Box::new(move || {
+        // the group first, then the rest of the session: descendants that moved to their own
+        // process group (shell job control) or launchd-orphaned ones (no subreaper on macOS)
+        // keep the session id of the leader
+        let signal = move |sig: nix::sys::signal::Signal| {
             if pid > 0 {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::SIGTERM,
-                );
+                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
+                for m in protoagent_sys::session_members(pid) {
+                    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(m), sig);
+                }
             }
-        });
-        let force_kill = Box::new(move || {
-            if pid > 0 {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::SIGKILL,
-                );
-            }
-        });
+        };
+        let terminate = Box::new(move || signal(nix::sys::signal::SIGTERM));
+        let force_kill = Box::new(move || signal(nix::sys::signal::SIGKILL));
 
         Ok(Arc::new(Self {
             pid,

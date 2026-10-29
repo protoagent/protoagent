@@ -1,7 +1,7 @@
 //! Invariant 3 (PLAN §4.5.7): `kill -9` of the agent → zero zombies, the process group is
 //! clean (even children that ignore SIGHUP), status failed, resume brings it back.
-//! Separate file: PROTOAGENT_HOME is process-global. Linux-only: needs a subreaper.
-#![cfg(target_os = "linux")]
+//! Separate file: PROTOAGENT_HOME is process-global. On macOS there is no subreaper (orphans go
+//! to launchd), so "no zombies" holds trivially there; the session sweep is what is checked.
 
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn stat(pid: i32) -> Option<(char, i32, i32)> {
-    // (state, ppid, pgrp)
+    // (state, ppid, session)
     let p = protoagent_sys::proc_info(pid)?;
-    Some((if p.zombie { 'Z' } else { 'S' }, p.ppid, p.pgid))
+    Some((if p.zombie { 'Z' } else { 'S' }, p.ppid, p.sid))
 }
 
 fn procs() -> Vec<i32> {
@@ -32,8 +32,8 @@ fn kill9_leaves_no_zombies_and_resume_works() {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
     std::env::set_var("PROTOAGENT_HOME", &home);
-    // like the daemon: grandchildren reparent to us, not to init
-    protoagent_sys::become_subreaper().expect("subreaper");
+    // like the daemon: grandchildren reparent to us, not to init (Linux)
+    protoagent_sys::become_subreaper().expect("subreaper call");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");
@@ -57,7 +57,7 @@ fn kill9_leaves_no_zombies_and_resume_works() {
         .expect("create");
     let session = manager.reg.get("tree").unwrap();
     let leader = session.child.lock().unwrap().as_ref().unwrap().pid;
-    // the agent's process group: the leader and both sleeps
+    // the agent's session: the leader and both sleeps
     let group = || {
         procs()
             .into_iter()
@@ -77,7 +77,7 @@ fn kill9_leaves_no_zombies_and_resume_works() {
     wait_for("status failed", Duration::from_secs(5), || {
         session.snapshot().status == protoagent_protocol::Status::Failed
     });
-    wait_for("process group gone", Duration::from_secs(5), || {
+    wait_for("session gone", Duration::from_secs(5), || {
         group().is_empty()
     });
     let me = std::process::id() as i32;
