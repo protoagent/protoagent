@@ -229,17 +229,17 @@ stale по `dev:inode`.
 
 ## Этапы (каждый — отдельный PR)
 
-0. [ ] **Разведка на маке.** rustup, `cargo check --workspace`; записать полный список
+0. [x] **Разведка на маке.** *(сделано пользователем на маке)* rustup, `cargo check --workspace`; записать полный список
        ошибок компиляции (ожидаются 4 из таблицы). Проверить вопросы «проверить» из
        доки: `os.tmpdir()` у Claude, путь opencode, Mailbox на Metal, inode после
        `cargo build`.
-1. [ ] **Крейт `sys`, перенос Linux-кода.** Чистый рефакторинг, поведение Linux не
+1. [x] **Крейт `sys`, перенос Linux-кода.** *(сделано: PR #66)* Чистый рефакторинг, поведение Linux не
        меняется: `processes/proc_info/args_env/peak_rss_kb` (из `stats.rs`,
        `detect.rs`, `registry.rs`, `client.rs`), `become_subreaper`, `peek_exited`
        (на Linux — тот же nix), `open_url`, `notify`. `statm`×4096 → `_SC_PAGESIZE`.
        Тесты читают процессы через `sys`. CI зелёный, `rg '/proc' crates --glob
        '!crates/sys/**'` пусто, кроме cgroup-кода в `stats.rs`.
-2. [ ] **Stale по `dev:inode`** + зомби-проверка `daemon_pid()` через `sys`.
+2. [x] **Stale по `dev:inode`** *(сделано: PR #67)* + зомби-проверка `daemon_pid()` через `sys`.
        Совместимость со старым `daemon.pid`.
 3. [x] **`sys::macos`; демон + CLI.** *(сделано: PR #75 + sid-sweep; ручной прогон на Apple Silicon 2026-10-28 — new, ls, log, `daemon --restart` с resume, `kill -9` агента: failed, сирот и зомби нет; интерактивный attach не проверялся)* Реализация на `proc_*`/`sysctl`/`waitid`,
        `cfg` для `application_id` и `inv_kill9`. sid-sweep при stop и при выходе
