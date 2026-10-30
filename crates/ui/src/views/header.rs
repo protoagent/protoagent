@@ -1,105 +1,158 @@
+use super::rail::{needs_me, tally};
 use super::*;
+use crate::data::SessionState;
+use crate::keys_table::{key_of, Action};
+use components::{boxed, btn, edge, kbd, mark, semi, state_mark, surface, t, Kind, MarkKind};
+use iced::widget::{button, mouse_area};
+use iced::{Background, Color};
+use theme::{
+    CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO_SEMI, RAISED, R_M, R_S, SP2, SP3, SP4,
+    T_BODY, T_META,
+};
 
-// ═══ header ═══
+// ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header(app: &App) -> El<'_> {
-    let logo = row![
-        w::bold("▌", 14.0, theme::BLUE),
-        w::bold("protoagent", 14.0, theme::FG)
+    let toggle = |glyph: &str, on: bool, m: Msg| {
+        btn(
+            glyph,
+            if on { Kind::Normal } else { Kind::Quiet },
+            false,
+            None,
+            m,
+        )
+    };
+    let brand = row![
+        container(semi("p", T_META, CANVAS).font(MONO_SEMI))
+            .center(20)
+            .style(|_| surface(FG, FG, R_S)),
+        semi("protoagent", T_BODY, FG)
     ]
-    .spacing(8)
+    .spacing(SP2)
     .align_y(Alignment::Center);
 
-    let palette_btn = w::btn(
-        row![w::t("⌕ command…", 12.0, theme::FG_FAINT),].align_y(Alignment::Center),
-        B::Normal,
+    let search = mouse_area(
+        boxed(
+            row![
+                t("⌕  Search sessions, projects, commands", T_BODY, FG_3),
+                space::horizontal(),
+                kbd(key_of(Action::Search))
+            ]
+            .align_y(Alignment::Center),
+            Color::TRANSPARENT,
+            LINE,
+            R_M,
+        )
+        .padding(Padding::from([0.0, SP2]).left(SP3))
+        .height(H_CTL)
+        .align_y(Alignment::Center)
+        .width(400),
     )
-    .width(180)
+    .interaction(iced::mouse::Interaction::Pointer)
     .on_press(Msg::PaletteOpen);
 
-    let (status, color, label): (&str, iced::Color, &str) = if !app.daemon_ok {
-        ("failed", theme::RED, "no connection")
-    } else if app.daemon_stale {
-        ("restarting", theme::YELLOW, "old build")
-    } else {
-        ("ok", theme::GREEN, "running")
-    };
-    let mut daemon = row![
-        w::dot(status),
-        w::t("daemon ·", 12.0, theme::FG_DIM),
-        w::t(label, 12.0, color)
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    // §4.5.6 health: daemon memory always, zombies only when there are any
-    if let Some(h) = app.home.health.as_ref().filter(|_| app.daemon_ok) {
-        daemon = daemon.push(w::t(
-            format!("· {} MB", h.daemon_rss_kb / 1024),
-            12.0,
-            theme::FG_FAINT,
-        ));
-        if h.zombies > 0 {
-            daemon = daemon.push(w::t(format!("· {} zombies", h.zombies), 12.0, theme::RED));
-        }
-    }
-    if app.daemon_stale && app.daemon_ok {
-        daemon = daemon.push(
-            w::btn_text("restart (sessions resume)", 11.0, B::Ghost).on_press(Msg::RestartDaemon),
-        );
-    } else if !app.daemon_ok {
-        daemon = daemon.push(w::btn_text("start", 11.0, B::Ghost).on_press(Msg::StartDaemon));
-    }
-
-    w::bar(
+    container(
         row![
-            // как в Warp: переключатель боковой панели слева от логотипа
-            w::btn(
-                w::t(
-                    "◧",
-                    14.0,
-                    if app.rail_open {
-                        theme::BLUE
-                    } else {
-                        theme::FG_DIM
-                    }
-                ),
-                B::Item {
-                    active: app.rail_open
-                }
-            )
-            .padding([2, 6])
-            .on_press(Msg::ToggleRail),
-            logo,
-            palette_btn,
-            w::btn_text("+ Terminal", 12.5, B::Primary).on_press(app.new_terminal_msg()),
-            w::btn_text("Add project", 12.5, B::Normal).on_press(Msg::PickFolder),
+            toggle("◧", app.rail_open, Msg::ToggleRail),
+            brand,
+            container(search).padding(Padding::ZERO.left(SP4)),
             space::horizontal(),
-            daemon,
-            icon_btn("↻", "Перезапустить интерфейс", Msg::RestartUi),
-            w::btn_text("⚙", 15.0, B::Ghost)
-                .padding([0, 6])
-                .on_press(Msg::OpenSettings),
-            w::btn(
-                w::t(
-                    "◨",
-                    14.0,
-                    if app.inspector_open {
-                        theme::BLUE
-                    } else {
-                        theme::FG_DIM
-                    }
-                ),
-                B::Item {
-                    active: app.inspector_open
-                }
-            )
-            .padding([2, 6])
-            .on_press(Msg::ToggleInspector),
+            attention(app),
+            daemon(app),
+            btn(
+                "+ New session",
+                Kind::Primary,
+                false,
+                None,
+                app.new_terminal_msg()
+            ),
+            btn("↻", Kind::Quiet, false, None, Msg::RestartUi),
+            btn("⚙", Kind::Quiet, false, None, Msg::OpenSettings),
+            toggle("◨", app.inspector_open, Msg::ToggleInspector),
         ]
-        .spacing(12)
+        .spacing(SP2)
         .align_y(Alignment::Center),
-        theme::BG_DEEP,
     )
-    .padding([8.0, app.density.pad()])
+    .height(48)
+    .padding(Padding::from([0.0, SP3]).left(SP2))
+    .align_y(Alignment::Center)
     .into()
+}
+
+/// "◯ 3 waiting ◆ 1 error ■ 1 ready" + the next-needs-me key; a click selects the most
+/// urgent session. Neutral: the colour is in the marks only.
+fn attention(app: &App) -> El<'_> {
+    let nm = needs_me(app, &app.rail_cards());
+    let mut r = row![].spacing(SP3).align_y(Alignment::Center);
+    let counts = tally(&nm);
+    if counts.is_empty() {
+        r = r.push(t("Nothing needs you", T_BODY, FG_2));
+    }
+    for (s, n) in counts {
+        r = r.push(
+            row![
+                state_mark(s),
+                semi(format!("{n} {}", s.label()), T_BODY, FG)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+    r = r.push(kbd(key_of(Action::NextNeedsMe)));
+    let top = nm.first().and_then(|(id, _)| {
+        app.flat_sessions()
+            .into_iter()
+            .find(|(_, x)| x == id)
+            .map(|(path, id)| Msg::SelectSession { path, id })
+    });
+    button(container(r).height(Length::Fill).align_y(Alignment::Center))
+        .height(H_CTL)
+        .padding(Padding::from([0.0, SP2]).left(SP3))
+        .style(|_, s| button::Style {
+            background: Some(Background::Color(RAISED)),
+            border: edge(
+                if matches!(s, button::Status::Hovered) {
+                    DECOR
+                } else {
+                    LINE_2
+                },
+                R_M,
+            ),
+            ..Default::default()
+        })
+        .on_press_maybe(top)
+        .into()
+}
+
+/// Daemon state: mark + memory (zombies when any), or why it is not running + the fix.
+fn daemon(app: &App) -> El<'_> {
+    let mut r = row![].spacing(SP2).align_y(Alignment::Center);
+    if !app.daemon_ok {
+        r = r
+            .push(state_mark(SessionState::Error))
+            .push(t("daemon stopped", T_META, FG_2))
+            .push(btn("Start", Kind::Normal, true, None, Msg::StartDaemon));
+    } else if app.daemon_stale {
+        r = r
+            .push(state_mark(SessionState::Waiting))
+            .push(t("daemon · old build", T_META, FG_2))
+            .push(btn(
+                "Restart (sessions resume)",
+                Kind::Normal,
+                true,
+                None,
+                Msg::RestartDaemon,
+            ));
+    } else {
+        let mut s = "daemon".to_string();
+        // §4.5.6 health: daemon memory always, zombies only when there are any
+        if let Some(h) = &app.home.health {
+            s += &format!(" · {}", mb(h.daemon_rss_kb));
+            if h.zombies > 0 {
+                s += &format!(" · {} zombies", h.zombies);
+            }
+        }
+        r = r.push(mark(MarkKind::Ok)).push(t(s, T_META, FG_2));
+    }
+    container(r).padding([0.0, SP2]).into()
 }
