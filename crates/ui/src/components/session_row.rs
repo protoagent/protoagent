@@ -1,0 +1,265 @@
+//! SessionRow (SYSTEM.md §4): one component, four variants.
+
+use super::primitives::{ag, area, btn, icon_btn, kbd, surface, Kind, ICON_TERM};
+use super::state::{state_mark, state_word};
+use super::text::{fit, id, t};
+use crate::model::SessionState;
+use crate::theme::{
+    FG, FG_2, FG_3, H_ROW, H_ROW_C, LINE, MONO, SANS, SANS_SEMI, SP1, SP2, SP3, T_BODY, T_META,
+    T_TITLE,
+};
+use iced::widget::{column, container, row, space};
+use iced::{Alignment, Color, Element, Length, Padding};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Var {
+    /// rail: mark, name, age while it needs you, Ctrl number
+    Compact,
+    /// table: every slot
+    Standard,
+    /// queue / Today: standard without secondary and resources, project name on the right
+    Queue,
+    /// inspector, peek, terminal pane: two lines, fixed height
+    Header,
+}
+
+/// What a session row shows. The app maps `SessionInfo` into it, the gallery its fixtures.
+#[derive(Debug, Clone)]
+pub struct SessionView {
+    pub name: String,
+    pub state: SessionState,
+    /// time in the current state, "4m"
+    pub age: String,
+    /// why it is in that state: the question, the error, the PR
+    pub why: String,
+    pub agent: String,
+    pub branch: String,
+    /// subagents: (active, total)
+    pub sub: Option<(u32, u32)>,
+    /// CPU, % of the whole machine
+    pub cpu: f32,
+    pub ram: String,
+}
+
+/// Row context: selection, Ctrl number, right slot and the messages.
+pub struct RowCtx<'a, M> {
+    pub on: bool,
+    /// position in rail order: Ctrl 1–0 shows `(num + 1) % 10`
+    pub num: Option<usize>,
+    pub show_num: bool,
+    /// Header: the right slot
+    pub right: Option<Element<'a, M>>,
+    /// Queue: project name on the right
+    pub project: &'a str,
+    /// click on the row (not Header)
+    pub press: M,
+    /// Standard: the state's action (Answer / Restart / Review)
+    pub action: M,
+    /// Standard: the terminal button
+    pub terminal: M,
+}
+
+/// CPU share as the table shows it: one decimal under 10 %.
+pub fn cpu_label(pct: f32) -> String {
+    if pct >= 10.0 {
+        format!("{pct:.0}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// Compact rows show the age only while the session needs you.
+fn compact_age(s: SessionState) -> bool {
+    matches!(s, SessionState::Waiting | SessionState::Error)
+}
+
+/// the state's action button label in the Standard row
+fn action_label(s: SessionState) -> Option<&'static str> {
+    match s {
+        SessionState::Waiting => Some("Answer"),
+        SessionState::Error => Some("Restart"),
+        SessionState::Ready => Some("Review"),
+        SessionState::Running | SessionState::Done => None,
+    }
+}
+
+fn line2<'a, M: 'a>(s: &SessionView) -> Element<'a, M> {
+    row![
+        state_word(s.state),
+        t(s.age.clone(), T_META, FG_3),
+        fit(s.why.clone(), T_META, FG_2, SANS)
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+pub fn session_row<'a, M: Clone + 'a>(
+    s: &SessionView,
+    v: Var,
+    cx: RowCtx<'a, M>,
+) -> Element<'a, M> {
+    let m = state_mark(s.state);
+    match v {
+        Var::Compact => {
+            let age = if compact_age(s.state) {
+                s.age.as_str()
+            } else {
+                ""
+            };
+            let num: Element<'a, M> = match (cx.show_num, cx.num) {
+                (true, Some(n)) => kbd(&((n + 1) % 10).to_string()),
+                _ => space::horizontal().width(0).into(),
+            };
+            let r = row![
+                m,
+                fit(s.name.clone(), T_BODY, FG, SANS),
+                t(age.to_string(), T_META, FG_2),
+                num
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                left: SP3,
+                right: SP2,
+                ..Padding::ZERO
+            })
+            .height(H_ROW_C);
+            area(sel_bar(r.into(), cx.on), cx.on, cx.press)
+                .width(Length::Fill)
+                .into()
+        }
+        Var::Header => {
+            let main = column![fit(s.name.clone(), T_TITLE, FG, SANS_SEMI), line2(s)].spacing(2);
+            let mut r = row![m, container(main).width(Length::Fill)]
+                .spacing(SP3)
+                .align_y(Alignment::Center)
+                .height(H_ROW);
+            if let Some(x) = cx.right {
+                r = r.push(x);
+            }
+            r.into()
+        }
+        Var::Queue => {
+            let main = column![fit(s.name.clone(), T_BODY, FG, SANS), line2(s)].spacing(2);
+            let r = row![
+                m,
+                container(main).width(Length::Fill),
+                id(cx.project.to_string(), FG_3)
+            ]
+            .spacing(SP3)
+            .align_y(Alignment::Center)
+            .padding([SP2, SP3]);
+            area(
+                container(r).height(H_ROW).align_y(Alignment::Center),
+                cx.on,
+                cx.press,
+            )
+            .width(Length::Fill)
+            .into()
+        }
+        Var::Standard => {
+            let main = column![fit(s.name.clone(), T_BODY, FG, SANS), line2(s)].spacing(2);
+            let mut sec = row![ag(&s.agent), fit(s.branch.clone(), T_META, FG_3, MONO)]
+                .spacing(SP2)
+                .align_y(Alignment::Center);
+            if let Some((a, n)) = s.sub {
+                let tx = if a > 0 {
+                    format!("↳ {a}/{n}")
+                } else {
+                    format!("↳ {n}")
+                };
+                sec = sec.push(t(tx, T_META, FG_3));
+            }
+            let share = s.cpu.clamp(0.0, 100.0);
+            // the bar fills `share` % of its track: a portion row does it without measuring
+            let track = row![
+                container(space::horizontal())
+                    .width(Length::FillPortion((share * 10.0) as u16 + 1))
+                    .height(3)
+                    .style(move |_| surface(
+                        if share > 50.0 { FG } else { FG_3 },
+                        Color::TRANSPARENT,
+                        2.0
+                    )),
+                space::horizontal().width(Length::FillPortion(((100.0 - share) * 10.0) as u16 + 1)),
+            ];
+            let res = column![
+                t(format!("{} · {}", cpu_label(s.cpu), s.ram), T_META, FG_2),
+                container(track)
+                    .width(Length::Fill)
+                    .style(|_| surface(LINE, LINE, 2.0))
+            ]
+            .spacing(SP1)
+            .width(96);
+            let mut acts = row![].spacing(SP1).align_y(Alignment::Center);
+            if let Some(l) = action_label(s.state) {
+                acts = acts.push(btn(l, Kind::Normal, true, None, cx.action));
+            }
+            acts = acts.push(icon_btn(ICON_TERM, cx.terminal));
+            let r = row![
+                m,
+                container(main).width(Length::Fill),
+                container(sec).width(150),
+                res,
+                container(acts).width(116).align_x(Alignment::End)
+            ]
+            .spacing(SP3)
+            .align_y(Alignment::Center)
+            .padding([SP2, SP3]);
+            area(
+                sel_bar(
+                    container(r).height(H_ROW).align_y(Alignment::Center).into(),
+                    cx.on,
+                ),
+                cx.on,
+                cx.press,
+            )
+            .width(Length::Fill)
+            .into()
+        }
+    }
+}
+
+/// selected row: 2 px bar in FG on the left edge
+fn sel_bar<'a, M: 'a>(content: Element<'a, M>, on: bool) -> Element<'a, M> {
+    if !on {
+        return content;
+    }
+    row![
+        container(space::vertical())
+            .width(2)
+            .height(Length::Fill)
+            .style(|_| surface(FG, FG, 0.0)),
+        content
+    ]
+    .height(Length::Shrink)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SessionState::*;
+
+    #[test]
+    fn cpu_label_precision() {
+        assert_eq!(cpu_label(0.0), "0.0%");
+        assert_eq!(cpu_label(9.94), "9.9%");
+        assert_eq!(cpu_label(10.0), "10%");
+        assert_eq!(cpu_label(87.6), "88%");
+    }
+
+    #[test]
+    fn row_slots_by_state() {
+        let need_you = [Waiting, Error];
+        for s in [Waiting, Error, Ready, Running, Done] {
+            assert_eq!(compact_age(s), need_you.contains(&s), "{s:?}");
+        }
+        assert_eq!(action_label(Waiting), Some("Answer"));
+        assert_eq!(action_label(Error), Some("Restart"));
+        assert_eq!(action_label(Ready), Some("Review"));
+        assert_eq!(action_label(Running), None);
+        assert_eq!(action_label(Done), None);
+    }
+}

@@ -18,7 +18,7 @@ protoagent-protocol = { path = "../protocol" }
 protoagent-sys = { path = "../sys" }
 protoagent-core = { path = "../core" }
 anyhow = { workspace = true }
-iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced"] }
+iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced", "svg"] }
 swash = "0.2"
 alacritty_terminal = "0.26"
 serde_json = { workspace = true }
@@ -27,7 +27,3 @@ libc = { workspace = true }
 regex = { workspace = true }
 arboard = "3"
 tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }
-
-[dev-dependencies]
-# the B4 gallery (examples/b4) draws octicons; the app does not need svg yet
-iced = { version = "0.14", features = ["svg"] }

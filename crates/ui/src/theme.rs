@@ -6,6 +6,8 @@
 use iced::{font, Color, Font};
 
 // ——— B4: surfaces ———
+/// behind the app (the gallery strip; mockup `--page`)
+pub const PAGE: Color = color(0x0c, 0x0c, 0x0d);
 pub const CANVAS: Color = color(0x11, 0x11, 0x13);
 pub const RAISED: Color = color(0x18, 0x19, 0x1b);
 pub const OVERLAY: Color = color(0x21, 0x22, 0x25);
@@ -229,6 +231,11 @@ pub const SANS_SEMI: Font = Font {
 pub const SANS_MEDIUM: Font = SANS_SEMI;
 pub const BOLD: Font = SANS_SEMI;
 pub const MONO: Font = Font::with_name("JetBrains Mono");
+/// mono emphasis: the Bold face (`FONT_BOLD`) is the one loaded
+pub const MONO_SEMI: Font = Font {
+    weight: font::Weight::Bold,
+    ..MONO
+};
 pub const ITALIC: Font = Font {
     style: font::Style::Italic,
     ..MONO

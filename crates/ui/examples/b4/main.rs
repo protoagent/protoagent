@@ -5,17 +5,16 @@
 //! `cargo run -p protoagent-ui --example b4`
 //! `B4_SHOT=<dir> cargo run …` renders every state to `<dir>/NN-name.ppm` and exits.
 
-mod c;
 mod fx;
 mod screens;
-mod tokens;
 
-use c::*;
-use iced::widget::{column, container, row, space, stack};
+use iced::widget::{column, container, row, stack};
 use iced::{keyboard, Alignment, Background, Element, Length, Subscription, Task};
+use protoagent_ui_lib::components::*;
+use protoagent_ui_lib::theme::*;
 use std::collections::HashSet;
-use std::time::Instant;
-use tokens::*;
+
+pub type El<'a> = Element<'a, Msg>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -61,7 +60,6 @@ pub enum Msg {
     Ov(Ov),
     Sys(Sys),
     PrMode(u32),
-    Pulse(bool),
     Toggle(&'static str),
     PTab(PTab),
     Expand(fx::PrSt),
@@ -70,7 +68,6 @@ pub enum Msg {
     Insp,
     Key(keyboard::Key, keyboard::Modifiers),
     Ctrl(bool),
-    Frame(Instant),
     ShotNext,
     Shot(iced::window::Screenshot),
 }
@@ -94,10 +91,6 @@ pub struct App {
     pub expanded: HashSet<fx::PrSt>,
     pub insp_term: bool,
     pub ctrl: bool,
-    pub pulse: bool,
-    pub phase: f32,
-    t0: Instant,
-    frames: (Instant, u32, f32),
     shots: Vec<Shot>,
     shot_i: usize,
 }
@@ -105,10 +98,8 @@ pub struct App {
 impl App {
     fn new() -> (Self, Task<Msg>) {
         let mut app = App::fresh();
-        app.pulse = matches!(c::pulse_mode(), "on" | "frames");
         let task = if std::env::var_os("B4_SHOT").is_some() {
             app.shots = shot_plan();
-            app.pulse = false;
             (app.shots[0].1)(&mut app);
             settle()
         } else {
@@ -134,10 +125,6 @@ impl App {
             expanded: HashSet::new(),
             insp_term: false,
             ctrl: false,
-            pulse: true,
-            phase: 0.0,
-            t0: Instant::now(),
-            frames: (Instant::now(), 0, 0.0),
             shots: vec![],
             shot_i: 0,
         }
@@ -174,9 +161,6 @@ impl App {
                     .map(|s| s.id)
             })
             .collect()
-    }
-    fn waiting(&self) -> bool {
-        self.sessions.iter().any(|s| s.st == fx::St::Wait)
     }
 
     fn update(&mut self, m: Msg) -> Task<Msg> {
@@ -217,7 +201,6 @@ impl App {
                 self.prmode = n;
                 self.expanded.clear();
             }
-            Msg::Pulse(on) => self.pulse = on,
             Msg::Toggle(p) => {
                 if !self.closed.remove(p) {
                     self.closed.insert(p);
@@ -234,17 +217,6 @@ impl App {
             Msg::Insp => self.insp_term = !self.insp_term,
             Msg::Ctrl(on) => self.ctrl = on,
             Msg::Key(k, mods) => self.key(k, mods),
-            Msg::Frame(now) => {
-                self.phase = (now - self.t0).as_secs_f32() / 1.6 % 1.0;
-                let (since, n, _) = self.frames;
-                let n = n + 1;
-                let dt = (now - since).as_secs_f32();
-                self.frames = if dt >= 1.0 {
-                    (now, 0, n as f32 / dt)
-                } else {
-                    (since, n, self.frames.2)
-                };
-            }
             Msg::ShotNext => {
                 return iced::window::latest()
                     .and_then(iced::window::screenshot)
@@ -263,7 +235,6 @@ impl App {
                     shot_i: self.shot_i,
                     ..App::fresh()
                 };
-                self.pulse = false;
                 (self.shots[self.shot_i].1)(self);
                 return settle();
             }
@@ -326,7 +297,7 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let mut subs = vec![iced::event::listen_with(|e, status, _| match (e, status) {
+        iced::event::listen_with(|e, status, _| match (e, status) {
             (
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }),
                 iced::event::Status::Ignored,
@@ -335,30 +306,10 @@ impl App {
                 Some(Msg::Ctrl(m.control() && !m.shift()))
             }
             _ => None,
-        })];
-        // the pulse and the progress bar need frames; only while something animates
-        if self.pulse && self.waiting() {
-            // 15 Hz is enough for a 1.6 s pulse; every frame (window::frames) costs ~14 % of a core
-            if std::env::var("B4_PULSE").as_deref() == Ok("frames") {
-                subs.push(iced::window::frames().map(Msg::Frame));
-            } else {
-                subs.push(
-                    iced::time::every(std::time::Duration::from_millis(66))
-                        .map(|_| Msg::Frame(Instant::now())),
-                );
-            }
-        }
-        Subscription::batch(subs)
+        })
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let t0 = Instant::now();
-        let v = self.view_inner();
-        c::prof::add(&c::prof::VIEW_NS, &c::prof::VIEW_N, t0);
-        v
-    }
-
-    fn view_inner(&self) -> Element<'_, Msg> {
         let main: El<'_> = match self.screen {
             Screen::Today => self.today(),
             Screen::Project => self.project(),
@@ -367,7 +318,12 @@ impl App {
         };
         let mut main_col = column![];
         if self.sys == Sys::Offline {
-            main_col = main_col.push(banner(self.phase));
+            main_col = main_col.push(banner(
+                "Daemon is not running",
+                "Sessions keep their state on disk and resume on start.",
+                "Start daemon",
+                Msg::Noop,
+            ));
         }
         let main_col = main_col.push(container(main).height(Length::Fill).clip(true));
         // the inspector belongs to the session list; in the terminal it is shown on Ctrl I
@@ -402,17 +358,12 @@ impl App {
         let b = |l: &'static str, on: bool, m: Msg| chip(l, None, on, m);
         let grp = |name: &'static str, items: Vec<El<'static>>| -> El<'static> {
             let mut r = row![t(name, T_META, FG_3)]
-                .spacing(S1)
+                .spacing(SP1)
                 .align_y(Alignment::Center);
             for i in items {
                 r = r.push(i);
             }
             r.into()
-        };
-        let fps = if self.pulse && self.waiting() {
-            format!("{:.0} fps", self.frames.2)
-        } else {
-            "idle".into()
         };
         let s = self.screen;
         container(
@@ -472,20 +423,11 @@ impl App {
                         ),
                     ]
                 ),
-                grp(
-                    "App tick",
-                    vec![
-                        b("on", self.pulse, Msg::Pulse(true)),
-                        b("off", !self.pulse, Msg::Pulse(false))
-                    ]
-                ),
-                space::horizontal(),
-                t(fps, T_META, FG_3).font(MONO)
             ]
-            .spacing(S4)
+            .spacing(SP4)
             .align_y(Alignment::Center),
         )
-        .padding([S2, S3])
+        .padding([SP2, SP3])
         .height(40)
         .width(1440)
         .style(|_| container::Style {
@@ -562,38 +504,13 @@ fn shot_plan() -> Vec<Shot> {
 }
 
 fn main() -> iced::Result {
-    if std::env::var_os("B4_PROF").is_some() {
-        std::thread::spawn(|| {
-            use c::prof::*;
-            use std::sync::atomic::Ordering::Relaxed;
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let (vn, vt, cn, ct, dn) = (
-                    VIEW_N.swap(0, Relaxed),
-                    VIEW_NS.swap(0, Relaxed),
-                    CUT_N.swap(0, Relaxed),
-                    CUT_NS.swap(0, Relaxed),
-                    DRAW_N.swap(0, Relaxed),
-                );
-                eprintln!(
-                    "per s: view {:.0}× {:.2} ms each, of it cut {:.0}× ({:.2} ms per view) | mark draws {:.0}",
-                    vn as f64 / 2.0,
-                    vt as f64 / vn.max(1) as f64 / 1e6,
-                    cn as f64 / 2.0,
-                    ct as f64 / vn.max(1) as f64 / 1e6,
-                    dn as f64 / 2.0
-                );
-            }
-        });
-    }
-    use protoagent_ui_lib::theme;
     iced::application(App::new, App::update, App::view)
         .title("protoagent · B4 gallery")
         .theme(|_: &App| iced::Theme::Dark)
-        .font(theme::FONT_REGULAR)
-        .font(theme::FONT_BOLD)
-        .font(theme::FONTS_SANS[0])
-        .font(theme::FONTS_SANS[1])
+        .font(FONT_REGULAR)
+        .font(FONT_BOLD)
+        .font(FONTS_SANS[0])
+        .font(FONTS_SANS[1])
         .default_font(SANS)
         .subscription(App::subscription)
         .window(iced::window::Settings {

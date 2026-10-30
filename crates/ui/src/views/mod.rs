@@ -9,7 +9,7 @@ use iced::widget::{column, container, pick_list, responsive, row, space, Column,
 use iced::{Alignment, Element, Length, Padding};
 use protoagent_core::store::Assignment;
 use protoagent_ui_lib::termw::{gpu, TermWidgetMsg, TerminalWidget};
-use protoagent_ui_lib::theme;
+use protoagent_ui_lib::{components, theme};
 use std::sync::Arc;
 
 mod header;
@@ -195,50 +195,9 @@ fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
     fit_text_font(s, size, color, theme::SANS)
 }
 
-/// `fit_text` in the given font (the cut is measured with that font).
+/// `fit_text` in the given font (the cut is measured with that font, and cached).
 fn fit_text_font<'a>(s: String, size: f32, color: iced::Color, font: iced::Font) -> El<'a> {
-    container(responsive(move |sz| {
-        w::t(fit(&s, sz.width, size, font), size, color)
-            .font(font)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into()
-    }))
-    .width(Length::Fill)
-    .height((size * 1.3).ceil())
-    .into()
-}
-
-/// `s` as is when it fits `max` px, else its longest prefix + "…" that does.
-fn fit(s: &str, max: f32, size: f32, font: iced::Font) -> String {
-    use iced::advanced::text::{self, Paragraph as _};
-    let width = |t: &str| {
-        <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
-            content: t,
-            bounds: iced::Size::INFINITE,
-            size: size.into(),
-            line_height: Default::default(),
-            font,
-            align_x: Default::default(),
-            align_y: iced::alignment::Vertical::Top,
-            shaping: text::Shaping::Advanced,
-            wrapping: text::Wrapping::None,
-        })
-        .min_width()
-    };
-    if width(s) <= max {
-        return s.to_string();
-    }
-    // binary search over the char count: widths grow with the prefix
-    let (mut lo, mut hi) = (0, s.chars().count());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if width(&short(s, mid)) <= max {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    short(s, lo.max(1))
+    components::fit(s, size, color, font)
 }
 
 pub fn short(s: &str, n: usize) -> String {

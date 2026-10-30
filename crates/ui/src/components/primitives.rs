@@ -1,0 +1,356 @@
+//! Surfaces, lines and controls every B4 component is built from.
+
+use super::text::{semi, t};
+use crate::theme::{
+    CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY,
+    RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
+};
+use iced::widget::{button, container, row, space, svg, Button, Container, Text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+
+// ── surfaces ──
+
+pub fn edge(color: Color, radius: f32) -> Border {
+    Border {
+        color,
+        width: 1.0,
+        radius: radius.into(),
+    }
+}
+
+pub fn surface(bg: Color, line: Color, radius: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: edge(line, radius),
+        ..Default::default()
+    }
+}
+
+pub fn boxed<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    bg: Color,
+    line: Color,
+    radius: f32,
+) -> Container<'a, M> {
+    container(content).style(move |_| surface(bg, line, radius))
+}
+
+pub fn hline<'a, M: 'a>() -> Element<'a, M> {
+    container(space::horizontal())
+        .width(Length::Fill)
+        .height(1)
+        .style(line_style)
+        .into()
+}
+
+pub fn vline<'a, M: 'a>() -> Element<'a, M> {
+    container(space::vertical())
+        .width(1)
+        .height(Length::Fill)
+        .style(line_style)
+        .into()
+}
+
+fn line_style(_: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(LINE)),
+        ..Default::default()
+    }
+}
+
+/// a fraction of the width: `pct` % filled, the rest empty (iced has no percentage widths)
+pub fn frac<'a, M: 'a>(content: impl Into<Element<'a, M>>, pct: u16) -> Element<'a, M> {
+    row![
+        container(content).width(Length::FillPortion(pct.max(1))),
+        space::horizontal().width(Length::FillPortion((100 - pct.min(99)).max(1)))
+    ]
+    .into()
+}
+
+// ── controls ──
+
+pub fn kbd<'a, M: 'a>(k: &str) -> Element<'a, M> {
+    container(t(k.to_string(), T_META, FG_2).font(MONO))
+        .padding([0.0, SP1])
+        .style(|_| surface(CANVAS, LINE_2, R_S))
+        .into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Normal,
+    Primary,
+    Quiet,
+}
+
+fn btn_style(kind: Kind, status: button::Status) -> button::Style {
+    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (bg, line, fg) = match kind {
+        Kind::Normal => (
+            if hot { OVERLAY } else { RAISED },
+            if hot { DECOR } else { LINE_2 },
+            FG,
+        ),
+        Kind::Primary => (
+            if hot { Color::WHITE } else { FG },
+            if hot { Color::WHITE } else { FG },
+            CANVAS,
+        ),
+        Kind::Quiet => (
+            if hot { HOVER } else { Color::TRANSPARENT },
+            Color::TRANSPARENT,
+            if hot { FG } else { FG_2 },
+        ),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: edge(line, R_M),
+        ..Default::default()
+    }
+}
+
+/// `.btn`: 28 high (24 when small), 600, optional key hint inside
+pub fn btn<'a, M: Clone + 'a>(
+    label: &str,
+    kind: Kind,
+    small: bool,
+    key: Option<&str>,
+    msg: M,
+) -> Button<'a, M> {
+    let size = if small { T_META } else { T_BODY };
+    let fg = match kind {
+        Kind::Primary => CANVAS,
+        Kind::Quiet => FG_2,
+        Kind::Normal => FG,
+    };
+    let mut r = row![semi(label.to_string(), size, fg)]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
+    if let Some(k) = key {
+        r = r.push(kbd(k));
+    }
+    // iced's button does not centre its content vertically: a full-height container does
+    button(container(r).height(Length::Fill).align_y(Alignment::Center))
+        .height(if small { H_CTL_S } else { H_CTL })
+        .padding(Padding::from([0.0, if small { SP2 } else { SP3 }]))
+        .style(move |_, s| btn_style(kind, s))
+        .on_press(msg)
+}
+
+/// plain clickable area with the hover tint; `on` = selected
+pub fn area<'a, M: Clone + 'a>(
+    content: impl Into<Element<'a, M>>,
+    on: bool,
+    msg: M,
+) -> Button<'a, M> {
+    button(content)
+        .padding(0)
+        .style(move |_, s| button::Style {
+            background: Some(Background::Color(if on {
+                RAISED
+            } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                HOVER
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: FG,
+            border: Border {
+                radius: R_M.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(msg)
+}
+
+/// filter pill with an optional count
+pub fn chip<'a, M: Clone + 'a>(label: &str, n: Option<usize>, on: bool, msg: M) -> Element<'a, M> {
+    let fg = if on { CANVAS } else { FG_2 };
+    let mut r = row![t(label.to_string(), T_META, fg)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    if let Some(n) = n {
+        r = r.push(t(n.to_string(), T_META, Color { a: 0.75, ..fg }));
+    }
+    button(container(r).height(Length::Fill).align_y(Alignment::Center))
+        .height(H_CTL_S)
+        .padding([0.0, SP2])
+        .style(move |_, s| {
+            let hot = matches!(s, button::Status::Hovered);
+            button::Style {
+                background: on.then_some(Background::Color(FG)),
+                text_color: fg,
+                border: edge(
+                    if on {
+                        FG
+                    } else if hot {
+                        DECOR
+                    } else {
+                        LINE
+                    },
+                    R_PILL,
+                ),
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
+}
+
+/// A tab: label with a 2 px underline as wide as the label. `stack` sizes to its first layer,
+/// so the underline layer can fill without stretching the tab.
+pub fn tab<'a, M: Clone + 'a>(label: &str, n: Option<usize>, on: bool, msg: M) -> Element<'a, M> {
+    let mut r = row![semi(label.to_string(), T_BODY, if on { FG } else { FG_3 })].spacing(6);
+    if let Some(n) = n {
+        r = r.push(t(n.to_string(), T_BODY, FG_3));
+    }
+    let line = container(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(2)
+            .style(move |_| {
+                surface(
+                    if on { FG } else { Color::TRANSPARENT },
+                    Color::TRANSPARENT,
+                    0.0,
+                )
+            }),
+    )
+    .height(Length::Fill)
+    .align_y(Alignment::End);
+    area(
+        iced::widget::stack![container(r).padding([SP2, SP3]), line],
+        false,
+        msg,
+    )
+    .into()
+}
+
+/// agent glyph: claude ✻, opencode "oc" (9 px mono — the one size outside the scale, as in the mockup)
+pub fn ag<'a, M: 'a>(agent: &str) -> Element<'a, M> {
+    let inner: Text<'a> = if agent == "opencode" {
+        t("oc", 9.0, FG).font(MONO_SEMI)
+    } else {
+        semi("✻", T_META, FG)
+    };
+    container(inner)
+        .center(18)
+        .style(|_| surface(LINE_2, LINE_2, R_S))
+        .into()
+}
+
+/// Up to two letters for an avatar: the first letters of the first two words of a login or
+/// name (split on `-`, `_`, `.`, space), else its first two characters.
+pub fn initials(who: &str) -> String {
+    let words: Vec<&str> = who
+        .split(['-', '_', '.', ' '])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let s: String = if words.len() >= 2 {
+        words
+            .iter()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect()
+    } else {
+        who.chars().take(2).collect()
+    };
+    s.to_uppercase()
+}
+
+/// round avatar with initials; drawn, never fetched (no network in the UI)
+pub fn avatar<'a, M: 'a>(who: &str) -> Element<'a, M> {
+    container(semi(initials(who), 9.0, FG))
+        .center(20)
+        .style(|_| container::Style {
+            background: Some(Background::Color(LINE_2)),
+            border: Border {
+                color: CANVAS,
+                width: 2.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// terminal glyph for `icon_btn`
+pub const ICON_TERM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2 1.5-2 1.5M8.5 10h3"/></svg>"##;
+
+/// 28 px square button with a 15 px SVG glyph tinted FG_2
+pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, msg: M) -> Element<'a, M> {
+    button(
+        container(
+            svg(svg::Handle::from_memory(svg_src.as_bytes()))
+                .width(15)
+                .height(15)
+                .style(|_, _| svg::Style { color: Some(FG_2) }),
+        )
+        .center(H_CTL),
+    )
+    .padding(0)
+    .style(|_, s| button::Style {
+        background: matches!(s, button::Status::Hovered).then_some(Background::Color(HOVER)),
+        border: Border {
+            radius: R_M.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .on_press(msg)
+    .into()
+}
+
+/// thin neutral scrollbar (iced's default one takes the theme accent, a hue the system forbids)
+pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    use iced::widget::scrollable::{self, Direction, Rail, Scrollbar, Scroller};
+    let rail = |c: Color| Rail {
+        background: None,
+        border: Border::default(),
+        scroller: Scroller {
+            background: Background::Color(c),
+            border: Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+        },
+    };
+    iced::widget::scrollable(content)
+        .direction(Direction::Vertical(
+            Scrollbar::new().width(6).scroller_width(6).margin(2),
+        ))
+        .style(move |_, st| {
+            let hot = !matches!(st, scrollable::Status::Active { .. });
+            let r = rail(if hot { DECOR } else { LINE_2 });
+            scrollable::Style {
+                container: container::Style::default(),
+                vertical_rail: r,
+                horizontal_rail: r,
+                gap: None,
+                auto_scroll: scrollable::AutoScroll {
+                    background: Background::Color(OVERLAY),
+                    border: Border::default(),
+                    shadow: iced::Shadow::default(),
+                    icon: FG_2,
+                },
+            }
+        })
+        .height(Length::Fill)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initials;
+
+    #[test]
+    fn initials_from_login() {
+        assert_eq!(initials("MS"), "MS");
+        assert_eq!(initials("mikeshukshin"), "MI");
+        assert_eq!(initials("mike-shukshin"), "MS");
+        assert_eq!(initials("Anna Lee"), "AL");
+        assert_eq!(initials("x"), "X");
+        assert_eq!(initials(""), "");
+    }
+}
