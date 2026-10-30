@@ -155,42 +155,6 @@ fn loading<'a>() -> El<'a> {
 
 // ═══ helpers ═══
 
-/// Иконка агента в таблице; имя — в подсказке.
-fn agent_glyph(agent: &str) -> String {
-    if agent.starts_with("claude") {
-        "✻".into()
-    } else if agent.starts_with("opencode") {
-        "oc".into()
-    } else {
-        agent.chars().next().unwrap_or('?').to_uppercase().collect()
-    }
-}
-
-/// Agent icon: a small rounded square with `agent_glyph` (mockup `.ag.sm`);
-/// claude terracotta, opencode light, others grey. Name in the tooltip.
-fn agent_badge<'a>(agent: &str) -> El<'a> {
-    let (bg, fg) = if agent.starts_with("claude") {
-        (theme::AGENT_CLAUDE, theme::AGENT_CLAUDE_FG)
-    } else if agent.starts_with("opencode") {
-        (theme::S12, theme::S1)
-    } else {
-        (theme::S5, theme::S12)
-    };
-    let g = agent_glyph(agent);
-    let size = if g.chars().count() > 1 { 7.5 } else { 10.0 };
-    hinted(
-        container(w::bold(g, size, fg))
-            .center(15)
-            .style(move |_| container::Style {
-                background: Some(bg.into()),
-                border: iced::border::rounded(4),
-                ..Default::default()
-            })
-            .into(),
-        agent.to_string(),
-    )
-}
-
 /// Строка во всю доступную ширину, обрезанная с «…» по реальной ширине текста.
 fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
     fit_text_font(s, size, color, theme::SANS)
