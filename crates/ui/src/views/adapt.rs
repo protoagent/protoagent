@@ -1,0 +1,248 @@
+//! Live data → the B4 view models (`SessionView`, `PrView`). Pure functions, no iced.
+// The B4 screens call these; until they land the binary does not.
+#![allow(dead_code)]
+
+use super::{mb, session_label};
+use crate::data::{self, ProjectState, SessionState};
+use protoagent_core::github::{Checks, Review, State, Status};
+use protoagent_core::store::Assignment;
+use protoagent_protocol::SessionInfo;
+use protoagent_ui_lib::components::{Ci, PrView, SessionView};
+use protoagent_ui_lib::model::{state_since, PrState};
+use std::sync::OnceLock;
+
+/// Logical cores; `available_parallelism` reads cgroup files, so once per process.
+fn cores() -> f32 {
+    static N: OnceLock<f32> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()) as f32)
+}
+
+/// The row of session `a`. `p` gives the conversation title (None: the assignment name),
+/// `state` comes from `ProjectState::dot_status`, `pr` is the session's own PR for "why".
+pub fn session_view(
+    a: &Assignment,
+    info: Option<&SessionInfo>,
+    state: SessionState,
+    p: Option<&ProjectState>,
+    pr: Option<&PrView>,
+) -> SessionView {
+    let since = match (state, info) {
+        (SessionState::Running, Some(i)) => i.started_at.as_str(),
+        _ => state_since(info),
+    };
+    SessionView {
+        name: p.map_or_else(|| a.name.clone(), |p| session_label(p, a).0),
+        state,
+        age: if since.is_empty() {
+            String::new()
+        } else {
+            data::ago(since)
+        },
+        why: why(state, info, pr),
+        agent: a.agent.clone(),
+        branch: a.branch.clone(),
+        sub: info
+            .filter(|i| i.subagents_total > 0)
+            .map(|i| (sat(i.subagents_active), sat(i.subagents_total))),
+        // cpu_pct is % of one core
+        cpu: info.map_or(0.0, |i| i.cpu_pct as f32 / cores()),
+        ram: info
+            .filter(|i| i.rss_kb > 0)
+            .map_or_else(String::new, |i| mb(i.rss_kb)),
+    }
+}
+
+/// SYSTEM.md §4 slot 4: the one "why" token of a row.
+/// shortcut: running shows nothing — the daemon reports no current action yet; fill it in
+/// once `SessionInfo` carries one.
+pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>) -> String {
+    match state {
+        SessionState::Waiting => info.map_or_else(String::new, |i| i.waiting_msg.clone()),
+        SessionState::Error => {
+            info.map_or_else(String::new, |i| format!("Exited with code {}", i.exit_code))
+        }
+        SessionState::Ready => pr.map_or_else(String::new, |p| {
+            format!("PR #{} {}", p.number, p.state().label().to_lowercase())
+        }),
+        SessionState::Running | SessionState::Done => String::new(),
+    }
+}
+
+/// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
+/// `PrState::from_group`).
+pub fn pr_view(s: &Status) -> Option<PrView> {
+    let review = match s.state {
+        State::Closed => return None,
+        State::Merged => PrState::Merged,
+        State::Draft => PrState::Draft,
+        State::Open => match s.review {
+            Some(Review::ChangesRequested) => PrState::ChangesRequested,
+            Some(Review::Approved) => PrState::Approved,
+            Some(Review::Required) | None => PrState::ReviewRequired,
+        },
+    };
+    let ci = match s.checks {
+        None => Ci::None,
+        Some(Checks::Pass) => Ci::Ok,
+        Some(Checks::Fail) => Ci::Fail,
+        Some(Checks::Pending) => Ci::Run,
+    };
+    // asked-for reviewer first, else whoever reviewed last
+    let reviewer = s.review_requests.first().cloned().unwrap_or_else(|| {
+        s.reviews
+            .iter()
+            .filter(|r| r.state != "PENDING")
+            .max_by(|x, y| x.submitted_at.cmp(&y.submitted_at))
+            .map_or_else(String::new, |r| r.author.clone())
+    });
+    Some(PrView {
+        number: sat(s.number),
+        title: s.title.clone(),
+        review,
+        ci,
+        add: sat(s.additions),
+        del: sat(s.deletions),
+        age: data::ago(&s.updated_at),
+        author: s.author.clone(),
+        reviewer,
+        comments: sat(s.comments),
+    })
+}
+
+fn sat(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::github::ReviewBy;
+
+    fn info() -> SessionInfo {
+        SessionInfo {
+            waiting_msg: "Allow edit of main.rs?".into(),
+            exit_code: 101,
+            ..Default::default()
+        }
+    }
+
+    fn status() -> Status {
+        Status {
+            state: State::Open,
+            checks: Some(Checks::Pass),
+            review: Some(Review::Required),
+            title: "Fix the rail".into(),
+            approvals: 0,
+            changes: 0,
+            number: 47,
+            url: "https://github.com/o/r/pull/47".into(),
+            head_ref: "fix-rail".into(),
+            author: "mike".into(),
+            additions: 120,
+            deletions: 8,
+            updated_at: protoagent_protocol::now_rfc3339(),
+            comments: 3,
+            review_requests: vec![],
+            reviews: vec![
+                ReviewBy {
+                    author: "old".into(),
+                    state: "COMMENTED".into(),
+                    submitted_at: "2026-10-01T10:00:00Z".into(),
+                },
+                ReviewBy {
+                    author: "anna".into(),
+                    state: "CHANGES_REQUESTED".into(),
+                    submitted_at: "2026-10-02T10:00:00Z".into(),
+                },
+            ],
+            last_commit: String::new(),
+        }
+    }
+
+    #[test]
+    fn why_waiting_is_the_question() {
+        let i = info();
+        assert_eq!(
+            why(SessionState::Waiting, Some(&i), None),
+            "Allow edit of main.rs?"
+        );
+    }
+
+    #[test]
+    fn why_error_is_the_exit_code() {
+        let i = info();
+        assert_eq!(
+            why(SessionState::Error, Some(&i), None),
+            "Exited with code 101"
+        );
+    }
+
+    #[test]
+    fn why_ready_is_the_pr() {
+        let pr = pr_view(&status());
+        assert_eq!(
+            why(SessionState::Ready, None, pr.as_ref()),
+            "PR #47 review required"
+        );
+        assert_eq!(why(SessionState::Ready, None, None), "");
+    }
+
+    #[test]
+    fn why_running_and_done_are_empty() {
+        let i = info();
+        assert_eq!(why(SessionState::Running, Some(&i), None), "");
+        assert_eq!(why(SessionState::Done, Some(&i), None), "");
+    }
+
+    #[test]
+    fn pr_view_maps_status() {
+        let v = pr_view(&status()).expect("open PR has a row");
+        assert_eq!(
+            (v.number, v.review, v.ci, v.add, v.del, v.comments),
+            (47, PrState::ReviewRequired, Ci::Ok, 120, 8, 3)
+        );
+        assert_eq!((v.age.as_str(), v.author.as_str()), ("now", "mike"));
+        assert_eq!(v.reviewer, "anna", "latest reviewer when none is requested");
+
+        let mut s = status();
+        s.review_requests = vec!["bob".into()];
+        s.checks = Some(Checks::Fail);
+        let v = pr_view(&s).expect("open PR has a row");
+        assert_eq!((v.reviewer.as_str(), v.ci), ("bob", Ci::Fail));
+        assert_eq!(v.state(), PrState::CiFailing);
+
+        s.state = State::Closed;
+        assert!(pr_view(&s).is_none());
+    }
+
+    #[test]
+    fn session_view_fills_slots() {
+        let a = Assignment {
+            name: "fix-rail".into(),
+            agent: "claude".into(),
+            branch: "fix-rail".into(),
+            ..Default::default()
+        };
+        let i = SessionInfo {
+            started_at: protoagent_protocol::now_rfc3339(),
+            subagents_active: 1,
+            subagents_total: 3,
+            rss_kb: 2048,
+            ..Default::default()
+        };
+        let v = session_view(&a, Some(&i), SessionState::Running, None, None);
+        assert_eq!(
+            (
+                v.name.as_str(),
+                v.age.as_str(),
+                v.agent.as_str(),
+                v.branch.as_str()
+            ),
+            ("fix-rail", "now", "claude", "fix-rail")
+        );
+        assert_eq!((v.sub, v.ram.as_str()), (Some((1, 3)), "2 MB"));
+        assert!(session_view(&a, None, SessionState::Done, None, None)
+            .age
+            .is_empty());
+    }
+}

@@ -431,6 +431,19 @@ pub fn rel_time(rfc: &str) -> String {
     }
 }
 
+/// Compact age for narrow columns and rows: "now", "5m", "3h", "2d".
+pub fn ago(rfc: &str) -> String {
+    let Some(t) = parse_rfc3339(rfc) else {
+        return "—".into();
+    };
+    match (now_secs() - t).max(0) {
+        0..=59 => "now".into(),
+        d @ 60..=3599 => format!("{}m", d / 60),
+        d @ 3600..=86_399 => format!("{}h", d / 3600),
+        d => format!("{}d", d / 86_400),
+    }
+}
+
 pub fn rel_secs(t: i64) -> String {
     let d = (now_secs() - t).max(0);
     match d {
@@ -697,6 +710,12 @@ pub fn save_ui_state(s: &UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ago_is_compact() {
+        assert_eq!(ago(&protoagent_protocol::now_rfc3339()), "now");
+        assert_eq!(ago("not a time"), "—");
+    }
 
     // the session_state table lives in protoagent_ui_lib::model
     #[test]

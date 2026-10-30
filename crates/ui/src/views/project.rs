@@ -173,19 +173,6 @@ fn state_word(p: &ProjectState, a: &Assignment) -> (String, iced::Color) {
     )
 }
 
-/// Compact age for the narrow Active column: "now", "5m", "3h", "2d".
-fn ago(rfc: &str) -> String {
-    let Some(t) = data::parse_rfc3339(rfc) else {
-        return "—".into();
-    };
-    match (data::now_secs() - t).max(0) {
-        0..=59 => "now".into(),
-        d @ 60..=3599 => format!("{}m", d / 60),
-        d @ 3600..=86_399 => format!("{}h", d / 3600),
-        d => format!("{}d", d / 86_400),
-    }
-}
-
 /// "⌥ #47 merged": the session's first PR artifact, once its GitHub status is known.
 fn pr_summary<'a>(app: &App, p: &ProjectState, a: &Assignment) -> Option<El<'a>> {
     use protoagent_core::github::State;
@@ -380,7 +367,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, selected:
                 .find(|s| !s.is_empty())
                 .map(String::as_str)
         })
-        .map(ago)
+        .map(data::ago)
         .unwrap_or_default();
 
     let status = a.effective_status(&p.daemon_status);
@@ -428,15 +415,4 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, selected:
     .on_double_click(open)
     .interaction(iced::mouse::Interaction::Pointer)
     .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ago;
-
-    #[test]
-    fn ago_is_compact() {
-        assert_eq!(ago(&protoagent_protocol::now_rfc3339()), "now");
-        assert_eq!(ago("not a time"), "—");
-    }
 }
