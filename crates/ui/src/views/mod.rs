@@ -18,6 +18,7 @@ mod history;
 mod home;
 mod inspector;
 mod project;
+mod prs;
 mod rail;
 mod terminal;
 
@@ -27,6 +28,7 @@ use home::home;
 use inspector::inspector;
 use inspector::mb;
 use project::{project, session_label};
+use prs::prs;
 use rail::rail;
 use terminal::terminals;
 
@@ -45,6 +47,7 @@ pub fn shell(app: &App) -> El<'_> {
             None => loading(),
         },
         Screen::Terminal => terminals(app),
+        Screen::Prs(path, id) => prs(app, path, id),
     };
     let mut main = Row::new().height(Length::Fill);
     if app.rail_open {
@@ -73,6 +76,11 @@ pub fn shell(app: &App) -> El<'_> {
             ..Default::default()
         })
         .into()
+}
+
+/// Sort key of a PR state: inspector order, unknown last.
+pub fn pr_order(s: protoagent_ui_lib::model::PrState) -> usize {
+    inspector::ORDER.iter().position(|o| *o == s).unwrap_or(9)
 }
 
 /// Граница боковой панели (`left` — левой): курсор «↔», тянется мышью.

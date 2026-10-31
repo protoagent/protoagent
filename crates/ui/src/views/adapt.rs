@@ -2,6 +2,7 @@
 
 use super::{mb, session_label};
 use crate::data::{self, ProjectState, SessionState};
+use crate::Msg;
 use protoagent_core::github::{Checks, Review, State, Status};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
@@ -107,6 +108,30 @@ pub fn pr_view(s: &Status) -> Option<PrView> {
     })
 }
 
+/// Merge is the row's action but GitHub does not call the PR mergeable.
+pub fn action_off(v: &PrView, s: &Status) -> bool {
+    v.state() == PrState::Approved && s.mergeable != "MERGEABLE"
+}
+
+/// The message of the row's action button (`PrState::action`).
+pub fn pr_action(v: &PrView, s: &Status, id: &str) -> Msg {
+    match v.state() {
+        PrState::Approved => Msg::PrMerge(s.url.clone()),
+        PrState::CiFailing => Msg::PrSendLog {
+            url: s.url.clone(),
+            id: id.to_string(),
+        },
+        _ => Msg::OpenUrl(s.url.clone()),
+    }
+}
+
+/// Search on the PR screen: title substring or number, `#` optional.
+pub fn pr_matches(v: &PrView, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    let n = q.strip_prefix('#').unwrap_or(&q);
+    q.is_empty() || v.title.to_lowercase().contains(&q) || v.number.to_string().contains(n)
+}
+
 fn sat(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -154,7 +179,21 @@ mod tests {
                 },
             ],
             last_commit: String::new(),
+            mergeable: String::new(),
         }
+    }
+
+    #[test]
+    fn pr_search_and_merge_gate() {
+        let mut s = status();
+        s.review = Some(Review::Approved);
+        let v = pr_view(&s).expect("open PR has a row");
+        assert!(pr_matches(&v, "") && pr_matches(&v, "RAIL") && pr_matches(&v, "#47"));
+        assert!(!pr_matches(&v, "#9") && !pr_matches(&v, "zzz"));
+        assert!(action_off(&v, &s), "unknown mergeable blocks Merge");
+        s.mergeable = "MERGEABLE".into();
+        assert!(!action_off(&v, &s));
+        assert!(matches!(pr_action(&v, &s, "a"), Msg::PrMerge(_)));
     }
 
     #[test]

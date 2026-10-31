@@ -155,6 +155,10 @@ const BOUND: &[Action] = &[
     Action::NewTerminal,
     Action::ToggleInspector,
     Action::Search,
+    Action::Merge,
+    Action::Review,
+    Action::SendCiLog,
+    Action::OpenPr,
 ];
 
 /// Rows of the "Keyboard shortcuts" list in the settings modal.
@@ -216,6 +220,9 @@ impl App {
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::ToggleInspector),
             Action::Search => Some(Msg::PaletteOpen),
+            Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
+                self.pr_key(h.action)
+            }
             _ => None,
         }
     }
@@ -243,10 +250,20 @@ impl App {
             }
             return Task::none();
         }
-        let ctx = if self.screen == Screen::Terminal {
-            Ctx::Terminal
-        } else {
-            Ctx::Screen
+        if let Screen::Prs(path, _) = &self.screen {
+            match key {
+                Key::Named(Named::ArrowDown) if m.is_empty() => return Task::done(Msg::PrMove(1)),
+                Key::Named(Named::ArrowUp) if m.is_empty() => return Task::done(Msg::PrMove(-1)),
+                Key::Named(Named::Escape) => {
+                    return Task::done(Msg::OpenProject(path.clone()));
+                }
+                _ => {}
+            }
+        }
+        let ctx = match self.screen {
+            Screen::Terminal => Ctx::Terminal,
+            Screen::Prs(..) => Ctx::Pr,
+            _ => Ctx::Screen,
         };
         if let Some(h) = keys_table::hit(&key, &typed, m, ctx).filter(|h| BOUND.contains(&h.action))
         {
@@ -372,8 +389,8 @@ mod tests {
     #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 19);
+        assert_eq!(list.len(), 23);
         assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[18], ("Esc", "close palette / dialog"));
+        assert_eq!(list[22], ("Esc", "close palette / dialog"));
     }
 }

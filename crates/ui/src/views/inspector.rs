@@ -12,7 +12,7 @@ use protoagent_ui_lib::model::PrState;
 use protoagent_ui_lib::theme::*;
 
 /// PR groups in the inspector, most urgent first (merged sits apart, collapsed).
-const ORDER: [PrState; 5] = [
+pub(super) const ORDER: [PrState; 5] = [
     PrState::CiFailing,
     PrState::ChangesRequested,
     PrState::ReviewRequired,
@@ -360,21 +360,31 @@ fn pr_area<'a>(
         g.iter()
             .take(n)
             .map(|(v, st)| {
-                let open = Msg::OpenUrl(st.url.clone());
                 pr_row(
                     v,
                     PrOpt {
                         narrow: true,
+                        action_off: adapt::action_off(v, st),
                         ..Default::default()
                     },
-                    open.clone(),
-                    // shortcut: every PR action opens the PR on GitHub; Merge / Send log
-                    // land with the PR screen (stage 14)
-                    open,
+                    Msg::OpenUrl(st.url.clone()),
+                    adapt::pr_action(v, st, &a.id),
                 )
             })
             .collect()
     };
+    if !own.is_empty() {
+        col = col.push(btn(
+            "All pull requests",
+            Kind::Normal,
+            true,
+            None,
+            Msg::OpenPrs {
+                path: p.path.clone(),
+                id: a.id.clone(),
+            },
+        ));
+    }
     for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
         let k = *k;
         let open = app.insp_open.contains(&k);
@@ -991,6 +1001,7 @@ mod tests {
                 },
             ],
             last_commit: String::new(),
+            mergeable: String::new(),
         };
         let class = Class {
             group,
