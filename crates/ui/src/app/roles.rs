@@ -5,9 +5,19 @@ use iced::widget::text_editor;
 use protoagent_core::roles::{self, Role};
 
 impl App {
+    /// The role search of this project.
+    pub(crate) fn role_query_of(&self, path: &str) -> &str {
+        if self.role_query_path == path {
+            &self.role_query
+        } else {
+            ""
+        }
+    }
+
     pub(crate) fn handle_roles(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::RoleQuery(q) => {
+                self.role_query_path = self.current_project_path().unwrap_or_default();
                 self.role_query = q;
                 Task::none()
             }
@@ -26,11 +36,13 @@ impl App {
                         agent: r.agent.clone(),
                         worktree: r.worktree,
                         mem: r.mem_max.clone(),
+                        launch: data::LaunchOpts::from_args(&r.args, &r.agent),
                         ..Default::default()
                     },
                     None => modal::Fields {
                         agent: self.new_agent.clone(),
                         worktree: true,
+                        launch: self.launch.clone(),
                         ..Default::default()
                     },
                 };
@@ -55,6 +67,14 @@ impl App {
                 self.fields.mem = v;
                 Task::none()
             }
+            Msg::RoleLaunch(o) => {
+                self.fields.launch = o;
+                Task::none()
+            }
+            Msg::RoleExtra(v) => {
+                self.fields.launch.extra_args = v;
+                Task::none()
+            }
             Msg::RolePrompt(a) => {
                 self.role_prompt.perform(a);
                 Task::none()
@@ -72,6 +92,7 @@ impl App {
                     name: f.name.trim().to_string(),
                     agent: f.agent.clone(),
                     prompt: self.role_prompt.text().trim_end().to_string(),
+                    args: f.launch.args(&f.agent),
                     worktree: f.worktree,
                     mem_max: f.mem.trim().to_uppercase(),
                     ..Default::default()
@@ -168,4 +189,43 @@ fn start_role(path: &str, id: &str) -> anyhow::Result<String> {
     // the session runs either way; a lost "last run" is not worth reporting it as failed
     let _ = roles::mark_run(path, id);
     Ok(a.id)
+}
+
+/// Pin: the session gets a role with its own settings, so the Roles tab can start it again.
+pub(crate) fn pin_as_role(
+    path: &str,
+    id: &str,
+    name: &str,
+    a: Option<protoagent_core::store::Assignment>,
+) -> anyhow::Result<()> {
+    let a = a.ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
+    let role = roles::save(
+        path,
+        Role {
+            name: name.into(),
+            agent: a.agent,
+            prompt: a.prompt,
+            args: a.args,
+            worktree: !a.worktree.is_empty(),
+            mem_max: a.mem_max,
+            ..Default::default()
+        },
+    )?;
+    let patch = protoagent_protocol::AssignmentPatch {
+        name: Some(name.into()),
+        adhoc: Some(false),
+        role: Some(role.clone()),
+        ..Default::default()
+    };
+    let pinned = protoagent_core::daemon::update_assignment(
+        &mut client::connect_or_spawn()?,
+        path,
+        id,
+        patch,
+    );
+    if let Err(e) = pinned {
+        let _ = roles::delete(path, &role); // a taken name: no orphan in the Roles tab
+        return Err(e);
+    }
+    Ok(())
 }

@@ -4,7 +4,7 @@
 
 use crate::manager::Manager;
 use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
-use protoagent_protocol::{now_rfc3339, AssignmentPatch, NewAssignment};
+use protoagent_protocol::{now_rfc3339, AssignmentPatch, NewAssignment, Status};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +23,18 @@ impl Manager {
             let _guard = self.assign_lock.lock().unwrap();
             let name = spec.name.trim();
             anyhow::ensure!(!name.is_empty(), "assignment name is empty");
+            // one live session per role, whatever a client's stale list says
+            if !spec.role.is_empty() {
+                let live = store.list()?.into_iter().find(|a| {
+                    a.role == spec.role
+                        && self.reg.get(&a.id).is_ok_and(|s| {
+                            matches!(s.status(), Status::Running | Status::Restarting)
+                        })
+                });
+                if let Some(a) = live {
+                    return Ok(a);
+                }
+            }
             let mem_max = spec.mem_max.trim();
             anyhow::ensure!(
                 mem_max.is_empty()
@@ -121,6 +133,9 @@ impl Manager {
         }
         if let Some(sid) = patch.agent_session_id {
             a.agent_session_id = sid;
+        }
+        if let Some(role) = patch.role {
+            a.role = role;
         }
         store.save(&a)?;
         Ok(a)

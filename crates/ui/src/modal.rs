@@ -1,7 +1,7 @@
 //! Модалки (SPEC 4.6, прототип `.modal`): Pin / Delete / Budget / Init.
 //! Esc или клик мимо — закрыть.
 
-use iced::widget::{column, container, mouse_area, opaque, row, space, text_input};
+use iced::widget::{column, container, mouse_area, opaque, row, scrollable, space, text_input};
 use iced::{Alignment, Element, Length, Padding};
 use protoagent_ui_lib::components::{self, boxed, btn, hline, kbd, semi, t, Kind as B};
 use protoagent_ui_lib::theme::{
@@ -70,6 +70,8 @@ pub struct Fields {
     pub agent: String,
     pub worktree: bool,
     pub mem: String,
+    /// role editor: permissions, model, effort and extra arguments
+    pub launch: crate::data::LaunchOpts,
     /// Delete was pressed once
     pub confirm: bool,
 }
@@ -453,7 +455,8 @@ fn role_drawer<'a>(
             .align_y(Alignment::Center)
             .padding([SP4, SP5]),
             hline(),
-            column![
+            scrollable(
+                column![
                 field(
                     "Name",
                     line("e.g. PR reviewer", &f.name, Msg::ModalName)
@@ -469,7 +472,7 @@ fn role_drawer<'a>(
                             .placeholder("What this agent does every time it starts")
                             .on_action(Msg::RolePrompt)
                             .size(T_BODY)
-                            .height(Length::Fill)
+                            .height(220)
                             .padding(SP2)
                             .style(move |_, s| text_editor::Style {
                                 background: CANVAS.into(),
@@ -479,13 +482,16 @@ fn role_drawer<'a>(
                                 selection: LINE_2,
                             }),
                         t(
-                            "Sent as the first message when a session starts from this role.",
+                            if crate::data::claude_only(&f.agent) {
+                                "Sent as the first message when a session starts from this role."
+                            } else {
+                                "Only claude takes a first message: this agent starts without it."
+                            },
                             T_META,
                             FG_3
                         )
                     ]
                     .spacing(SP1)
-                    .height(Length::Fill)
                     .into()
                 ),
                 chip(
@@ -498,9 +504,21 @@ fn role_drawer<'a>(
                     "Memory limit",
                     line("no limit — 4G, 512M", &f.mem, Msg::RoleMem).into()
                 ),
+                if crate::data::claude_only(&f.agent) {
+                    claude_fields(&f.launch, Msg::RoleLaunch, field)
+                } else {
+                    column![].into()
+                },
+                field(
+                    "Extra arguments",
+                    line("--add-dir ../shared", &f.launch.extra_args, Msg::RoleExtra)
+                        .font(theme::MONO)
+                        .into()
+                ),
             ]
-            .spacing(SP4)
-            .padding([SP4, SP5])
+                .spacing(SP4)
+                .padding([SP4, SP5])
+            )
             .height(Length::Fill),
             hline(),
             foot.push(space::horizontal())
@@ -525,26 +543,101 @@ fn role_drawer<'a>(
     .into()
 }
 
+/// Chips that set one launch option; `on` says where the changed settings go.
+fn launch_chips<'a>(
+    launch: &crate::data::LaunchOpts,
+    opts: &[(&'static str, &'static str)],
+    cur: &str,
+    set: fn(&mut crate::data::LaunchOpts, String),
+    on: fn(crate::data::LaunchOpts) -> Msg,
+) -> Element<'a, Msg> {
+    let mut r = row![].spacing(SP1);
+    for (val, title) in opts {
+        let mut n = launch.clone();
+        set(&mut n, val.to_string());
+        r = r.push(components::chip(title, None, cur == *val, on(n)));
+    }
+    r.into()
+}
+
+/// Model, effort and permissions: the launch popover and the role editor.
+fn claude_fields<'a>(
+    launch: &crate::data::LaunchOpts,
+    on: fn(crate::data::LaunchOpts) -> Msg,
+    field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
+) -> Element<'a, Msg> {
+    use crate::data::Perm;
+    let chips = |opts: &[(&'static str, &'static str)], cur: &str, set| {
+        launch_chips(launch, opts, cur, set, on)
+    };
+    let perm = match launch.perm {
+        Perm::Ask => "ask",
+        Perm::AcceptEdits => "edits",
+        Perm::Bypass => "bypass",
+    };
+    column![]
+        .spacing(SP3)
+        .push(field(
+            "Model",
+            chips(
+                &[
+                    ("", "Default"),
+                    ("opus", "Opus"),
+                    ("sonnet", "Sonnet"),
+                    ("haiku", "Haiku"),
+                    ("fable", "Fable"),
+                ],
+                &launch.model,
+                |o, v| o.model = v,
+            ),
+        ))
+        .push(field(
+            "Effort",
+            chips(
+                &[
+                    ("", "Auto"),
+                    ("low", "Low"),
+                    ("medium", "Med"),
+                    ("high", "High"),
+                    ("xhigh", "XHigh"),
+                    ("max", "Max"),
+                ],
+                &launch.effort,
+                |o, v| o.effort = v,
+            ),
+        ))
+        .push(field(
+            "Permissions",
+            chips(
+                &[
+                    ("ask", "Ask"),
+                    ("edits", "Accept edits"),
+                    ("bypass", "⚠ Bypass"),
+                ],
+                perm,
+                |o, v| {
+                    o.perm = match v.as_str() {
+                        "ask" => Perm::Ask,
+                        "edits" => Perm::AcceptEdits,
+                        _ => Perm::Bypass,
+                    }
+                },
+            ),
+        ))
+        .into()
+}
+
 /// The `.lspop` of the mockup. Model, effort, permissions and the first message are claude's.
 fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a, Msg> {
-    use crate::data::{LaunchOpts as O, Perm};
-    use components::{chip, label, Kind as Btn};
+    use crate::data::LaunchOpts as O;
+    use components::{label, Kind as Btn};
     use iced::widget::Column;
 
     let field = |title: &'static str, body: Element<'a, Msg>| -> Element<'a, Msg> {
         column![label(title), body].spacing(SP1).into()
     };
-    let chips = |opts: &[(&'static str, &'static str)],
-                 cur: &str,
-                 set: fn(&mut O, String)|
-     -> Element<'a, Msg> {
-        let mut r = row![].spacing(SP1);
-        for (val, title) in opts {
-            let mut n = launch.clone();
-            set(&mut n, val.to_string());
-            r = r.push(chip(title, None, cur == *val, Msg::SetLaunch(n)));
-        }
-        r.into()
+    let chips = |opts: &[(&'static str, &'static str)], cur: &str, set: fn(&mut O, String)| {
+        launch_chips(launch, opts, cur, set, Msg::SetLaunch)
     };
     let entry = |hint: &'static str, value: &str, set: fn(&mut O, String)| {
         let o = launch.clone();
@@ -576,59 +669,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
 
     let mut c: Column<'a, Msg> = column![].spacing(SP3);
     if crate::data::claude_only(agent) {
-        let perm = match launch.perm {
-            Perm::Ask => "ask",
-            Perm::AcceptEdits => "edits",
-            Perm::Bypass => "bypass",
-        };
-        c = c
-            .push(field(
-                "Model",
-                chips(
-                    &[
-                        ("", "Default"),
-                        ("opus", "Opus"),
-                        ("sonnet", "Sonnet"),
-                        ("haiku", "Haiku"),
-                        ("fable", "Fable"),
-                    ],
-                    &launch.model,
-                    |o, v| o.model = v,
-                ),
-            ))
-            .push(field(
-                "Effort",
-                chips(
-                    &[
-                        ("", "Auto"),
-                        ("low", "Low"),
-                        ("medium", "Med"),
-                        ("high", "High"),
-                        ("xhigh", "XHigh"),
-                        ("max", "Max"),
-                    ],
-                    &launch.effort,
-                    |o, v| o.effort = v,
-                ),
-            ))
-            .push(field(
-                "Permissions",
-                chips(
-                    &[
-                        ("ask", "Ask"),
-                        ("edits", "Accept edits"),
-                        ("bypass", "⚠ Bypass"),
-                    ],
-                    perm,
-                    |o, v| {
-                        o.perm = match v.as_str() {
-                            "ask" => Perm::Ask,
-                            "edits" => Perm::AcceptEdits,
-                            _ => Perm::Bypass,
-                        }
-                    },
-                ),
-            ));
+        c = c.push(claude_fields(launch, Msg::SetLaunch, field));
     }
     c = c.push(field(
         "Working tree",

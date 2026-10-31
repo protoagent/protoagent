@@ -407,6 +407,9 @@ pub struct AssignmentPatch {
     pub adhoc: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_id: Option<String>,
+    /// pin: the role this session now belongs to
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// A frame on a [`Request::Watch`] connection: the full session list, not a diff.

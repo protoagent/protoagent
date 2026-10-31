@@ -298,6 +298,8 @@ pub enum Msg {
     RoleAgent(String),
     RoleWorktree(bool),
     RoleMem(String),
+    RoleLaunch(data::LaunchOpts),
+    RoleExtra(String),
     RolePrompt(iced::widget::text_editor::Action),
     /// `start`: Save & start
     RoleSave {
@@ -411,6 +413,8 @@ pub struct App {
     /// prompt of the role editor
     pub role_prompt: iced::widget::text_editor::Content,
     pub role_query: String,
+    /// the project `role_query` was typed in: other projects start with an empty search
+    pub role_query_path: String,
     /// roles whose session is being created
     pub role_starting: std::collections::BTreeSet<String>,
     pub new_agent: String,
@@ -489,6 +493,7 @@ impl Default for App {
             fields: modal::Fields::default(),
             role_prompt: Default::default(),
             role_query: String::new(),
+            role_query_path: String::new(),
             role_starting: Default::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
@@ -815,6 +820,8 @@ impl App {
             | Msg::RoleAgent(..)
             | Msg::RoleWorktree(..)
             | Msg::RoleMem(..)
+            | Msg::RoleLaunch(..)
+            | Msg::RoleExtra(..)
             | Msg::RolePrompt(..)
             | Msg::RoleSave { .. }
             | Msg::RoleStar { .. }
@@ -1246,6 +1253,19 @@ mod tests {
         assert!(!app.rail_open && !app.inspector_open);
         assert_eq!(app.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
+    }
+
+    #[test]
+    fn role_search_stays_in_its_project() {
+        let mut app = App {
+            restore: None,
+            ..App::default()
+        };
+        let _ = app.update(Msg::ProjectLoaded(state("/a", vec![]), true));
+        let _ = app.update(Msg::RoleQuery("test".into()));
+        assert_eq!(app.role_query_of("/a"), "test");
+        let _ = app.update(Msg::ProjectLoaded(state("/b", vec![]), true));
+        assert_eq!(app.role_query_of("/b"), "");
     }
 
     #[test]
