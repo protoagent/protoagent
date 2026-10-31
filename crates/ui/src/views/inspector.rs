@@ -54,7 +54,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .into_iter()
         .map(|st| Pr {
             st,
-            class: github::classify(st, app.gh.login(), &a.branch, &a.created_at),
+            class: app.pr_class(a, st),
         })
         .collect();
     // the row's "why" names the session's own open PR
@@ -86,6 +86,8 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .iter()
         .copied()
         .filter(|x| x.kind != "pr" || !prs.iter().any(|p| p.st.url == x.url))
+        // example URLs in code the agent read: GitHub has no such PR or issue
+        .filter(|x| !app.gh_missing(&x.url))
         .collect();
     let n_arts = prs.len() + others.len();
     let ev_count = app
@@ -684,7 +686,7 @@ fn art_row<'a>(app: &'a App, x: &'a UiArtifact) -> El<'a> {
     if let Some(r) = github::short_ref(&x.url) {
         let sub = match app.gh_status(&x.url) {
             Some(Some(st)) => st.title.clone(),
-            // fetch failed: an example link from the transcript, a deleted repo, no access
+            // fetch failed for another reason than `gh_missing`
             Some(None) => "status unavailable".into(),
             None => "loading…".into(),
         };
@@ -1013,6 +1015,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             updated_at: String::new(),
+            created_at: String::new(),
             comments: 0,
             review_requests: vec![],
             reviews: vec![

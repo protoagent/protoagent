@@ -77,6 +77,21 @@ impl App {
         Some(e.prs.first().filter(|_| e.error.is_empty()))
     }
 
+    /// GitHub says this PR / issue doesn't exist: junk parsed from text, not an artifact.
+    pub fn gh_missing(&self, url: &str) -> bool {
+        self.gh.cache.get(url).is_some_and(github::Entry::missing)
+    }
+
+    /// `github::classify` with what the session's artifacts know about `s`.
+    pub fn pr_class(&self, a: &Assignment, s: &Status) -> github::Class {
+        let created = self
+            .states
+            .values()
+            .flat_map(|p| &p.artifacts)
+            .any(|x| x.assign == a.id && x.created && x.url == s.url);
+        github::classify(s, self.gh.login(), &a.branch, &a.created_at, created)
+    }
+
     /// The session's PRs: opened from its branch, then its PR artifacts; each PR once.
     pub fn session_prs(&self, a: &Assignment) -> Vec<&Status> {
         let head = self.gh.head(a).map(|t| t.key());
@@ -106,7 +121,7 @@ impl App {
     /// The session's own open PR: authored from its branch, neither merged nor closed.
     pub fn own_pr(&self, a: &Assignment) -> Option<&Status> {
         self.session_prs(a).into_iter().find(|s| {
-            let c = github::classify(s, self.gh.login(), &a.branch, &a.created_at);
+            let c = self.pr_class(a, s);
             c.relation == github::Relation::Authored
                 && !matches!(c.group, github::Group::Merged | github::Group::Closed)
         })
@@ -118,14 +133,12 @@ impl App {
 
     /// Recomputes `gh.review`: sessions with an open (not draft) PR from their own branch.
     fn gh_review(&mut self) {
-        let me = self.gh.login();
         let review: HashSet<String> = self
             .all_assignments()
             .filter(|a| {
                 self.session_prs(a).iter().any(|s| {
                     s.state == github::State::Open
-                        && github::classify(s, me, &a.branch, &a.created_at).relation
-                            == github::Relation::Authored
+                        && self.pr_class(a, s).relation == github::Relation::Authored
                 })
             })
             .map(|a| a.id.clone())
@@ -295,6 +308,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             updated_at: String::new(),
+            created_at: String::new(),
             comments: 0,
             review_requests: vec![],
             reviews: vec![],
@@ -319,6 +333,7 @@ mod tests {
                 text: String::new(),
                 url: s.url.clone(),
                 count: 1,
+                created: false,
             });
             let e = github::Entry {
                 fetched_at: 1,

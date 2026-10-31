@@ -39,7 +39,13 @@ pub fn session_view(
         },
         why: why(state, info, pr),
         agent: a.agent.clone(),
-        branch: a.branch.clone(),
+        branch: if a.branch.is_empty() {
+            p.and_then(|p| p.branches.get(&a.id))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            a.branch.clone()
+        },
         sub: info
             .filter(|i| i.subagents_total > 0)
             .map(|i| (sat(i.subagents_active), sat(i.subagents_total))),
@@ -164,6 +170,7 @@ mod tests {
             additions: 120,
             deletions: 8,
             updated_at: protoagent_protocol::now_rfc3339(),
+            created_at: String::new(),
             comments: 3,
             review_requests: vec![],
             reviews: vec![

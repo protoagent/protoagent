@@ -36,12 +36,9 @@ impl App {
         else {
             return Vec::new();
         };
-        let me = self.gh.login();
         self.session_prs(a)
             .into_iter()
-            .filter(|s| {
-                github::classify(s, me, &a.branch, &a.created_at).relation == Relation::Authored
-            })
+            .filter(|s| self.pr_class(a, s).relation == Relation::Authored)
             .filter_map(|s| Some((adapt::pr_view(s)?, s)))
             .collect()
     }

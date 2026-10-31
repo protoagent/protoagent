@@ -14,6 +14,8 @@ pub struct UiArtifact {
     pub text: String,
     pub url: String,
     pub count: u32,
+    /// the session opened this PR itself
+    pub created: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +51,8 @@ pub struct ProjectState {
     /// assignment ids with an open PR of their own (`App::gh`, all sessions)
     pub review: std::collections::HashSet<String>,
     pub roles: Vec<protoagent_core::roles::Role>,
+    /// current branch of the sessions whose assignment records none, by assignment id
+    pub branches: HashMap<String, String>,
 }
 
 impl ProjectState {
@@ -192,20 +196,15 @@ fn card(
 ) -> HomeCard {
     let list = store.list().unwrap_or_default();
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
+    let in_state = |s| count_state(&list, daemon, s);
     HomeCard {
         path: path.into(),
         name: name.into(),
         desc: desc.into(),
         general,
         opened: if general { "".into() } else { rel_time(opened) },
-        running: statuses.iter().filter(|s| *s == "running").count(),
-        waiting: list
-            .iter()
-            .filter(|a| {
-                session_state(daemon.iter().find(|i| i.name == a.id), false)
-                    == SessionState::Waiting
-            })
-            .count(),
+        running: in_state(SessionState::Running),
+        waiting: in_state(SessionState::Waiting),
         failed: statuses
             .iter()
             .filter(|s| protoagent_ui_lib::theme::is_failed(s))
@@ -213,6 +212,13 @@ fn card(
         total: list.len(),
         assignments: list,
     }
+}
+
+/// Sessions in state `s`, as their rows show it: an alive agent between turns is not running.
+fn count_state(list: &[Assignment], daemon: &[SessionInfo], s: SessionState) -> usize {
+    list.iter()
+        .filter(|a| session_state(daemon.iter().find(|i| i.name == a.id), false) == s)
+        .count()
 }
 
 /// Открытие проекта: валидирует, обновляет recents, читает задания и статусы.
@@ -250,6 +256,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         .iter()
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
+    let branches = live_branches(&assignments);
     let full = protoagent_core::profiles::load_all(Some(&store.workdir)).0;
     let (history, titles) = agent_history(&full, path, &assignments);
     let profiles = full
@@ -279,7 +286,23 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         titles,
         review: Default::default(),
         roles: protoagent_core::roles::load(path),
+        branches,
     })
+}
+
+/// The checked-out branch of every session without a recorded one; one `git` per folder.
+fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
+    let mut by_cwd: HashMap<&str, Option<String>> = HashMap::new();
+    assignments
+        .iter()
+        .filter(|a| a.branch.is_empty())
+        .filter_map(|a| {
+            let b = by_cwd.entry(a.cwd()).or_insert_with(|| {
+                protoagent_core::github::branch_of(std::path::Path::new(a.cwd()))
+            });
+            Some((a.id.clone(), b.clone()?))
+        })
+        .collect()
 }
 
 /// Разговоры агентов в этой папке, которых нет среди заданий (свежие первыми).
@@ -360,8 +383,9 @@ fn collect_extras(
         );
         // the whole conversation from the agent's transcript, live or not
         for t in transcript_artifacts(a) {
-            if !arts.iter().any(|x| x.url == t.url) {
-                arts.push(t);
+            match arts.iter_mut().find(|x| x.url == t.url) {
+                Some(x) => x.created |= t.created,
+                None => arts.push(t),
             }
         }
         // newest first
@@ -378,6 +402,7 @@ fn collect_extras(
                 text,
                 url: art.url,
                 count: art.count,
+                created: art.created,
             });
         }
         if let Ok(data) = std::fs::read(base.join(format!("{}.stats.json", a.id))) {
@@ -841,6 +866,24 @@ mod tests {
     }
 
     // the session_state table lives in protoagent_ui_lib::model
+    #[test]
+    fn running_counts_what_the_rows_show() {
+        let a = |id: &str| Assignment {
+            id: id.into(),
+            ..Default::default()
+        };
+        let info = |name: &str, idle| SessionInfo {
+            name: name.into(),
+            status: protoagent_protocol::Status::Running,
+            idle,
+            ..Default::default()
+        };
+        let list = [a("busy"), a("between-turns"), a("gone")];
+        let daemon = [info("busy", false), info("between-turns", true)];
+        assert_eq!(count_state(&list, &daemon, SessionState::Running), 1);
+        assert_eq!(count_state(&list, &daemon, SessionState::Done), 2);
+    }
+
     #[test]
     fn dot_status_reads_the_daemon() {
         let a = Assignment {
