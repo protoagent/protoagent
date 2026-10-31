@@ -123,7 +123,7 @@ fn tabs(app: &App) -> El<'_> {
 }
 
 /// Pane header: the session's Header row; right: resources, or the connection when not live.
-/// Restart, split, close, pin and copy id live in the palette and on keys.
+/// Restart, split, close, pin and copy id live in the palette; split and close also on keys.
 fn pane_head<'a>(app: &'a App, id: &'a str) -> El<'a> {
     let conn = match app.ws.terms.get(id).map(|t| &t.conn) {
         Some(Conn::Connected) => None,

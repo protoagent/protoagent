@@ -122,6 +122,34 @@ impl App {
                 });
             }
         }
+        // the focused pane: its header has no buttons
+        if self.screen == Screen::Terminal {
+            if let Some((p, a)) = self.ws.focused_id().and_then(|id| self.find(id)) {
+                items.push(Item {
+                    section: "Actions",
+                    label: format!("Restart session {}", a.name),
+                    msg: Msg::RestartAssignment {
+                        path: p.path.clone(),
+                        id: a.id.clone(),
+                    },
+                });
+            }
+            items.push(Item {
+                section: "Actions",
+                label: "Split pane right".into(),
+                msg: Msg::SplitPane(pane_grid::Axis::Vertical),
+            });
+            items.push(Item {
+                section: "Actions",
+                label: "Split pane down".into(),
+                msg: Msg::SplitPane(pane_grid::Axis::Horizontal),
+            });
+            items.push(Item {
+                section: "Actions",
+                label: "Close pane (agent keeps running)".into(),
+                msg: Msg::ClosePane(None),
+            });
+        }
         if self.daemon_stale {
             items.push(Item {
                 section: "Actions",
@@ -188,5 +216,19 @@ impl App {
             msg: Msg::ToggleDensity,
         });
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_commands_only_on_the_terminal() {
+        let has = |app: &App, l: &str| app.palette_items().iter().any(|i| i.label.starts_with(l));
+        let mut app = App::default();
+        assert!(!has(&app, "Close pane"));
+        app.screen = Screen::Terminal;
+        assert!(has(&app, "Close pane") && has(&app, "Split pane down"));
     }
 }

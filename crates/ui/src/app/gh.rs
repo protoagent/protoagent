@@ -103,6 +103,15 @@ impl App {
         out
     }
 
+    /// The session's own open PR: authored from its branch, neither merged nor closed.
+    pub fn own_pr(&self, a: &Assignment) -> Option<&Status> {
+        self.session_prs(a).into_iter().find(|s| {
+            let c = github::classify(s, self.gh.login(), &a.branch, &a.created_at);
+            c.relation == github::Relation::Authored
+                && !matches!(c.group, github::Group::Merged | github::Group::Closed)
+        })
+    }
+
     fn all_assignments(&self) -> impl Iterator<Item = &Assignment> {
         self.home.cards.iter().flat_map(|c| &c.assignments)
     }
@@ -263,4 +272,67 @@ impl App {
 
 fn now_utc() -> String {
     protoagent_protocol::now_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{ProjectState, UiArtifact};
+    use github::State;
+
+    fn pr(number: u64, head: &str, state: State) -> Status {
+        Status {
+            state,
+            checks: None,
+            review: None,
+            title: String::new(),
+            approvals: 0,
+            changes: 0,
+            number,
+            url: format!("https://github.com/o/r/pull/{number}"),
+            head_ref: head.into(),
+            author: String::new(),
+            additions: 0,
+            deletions: 0,
+            updated_at: String::new(),
+            comments: 0,
+            review_requests: vec![],
+            reviews: vec![],
+            last_commit: String::new(),
+            mergeable: String::new(),
+        }
+    }
+
+    #[test]
+    fn own_pr_skips_viewed_merged_and_closed() {
+        let mut app = App::default();
+        let mut p = ProjectState::default();
+        for s in [
+            pr(1, "other", State::Open),
+            pr(2, "mine", State::Merged),
+            pr(3, "mine", State::Closed),
+            pr(4, "mine", State::Open),
+        ] {
+            p.artifacts.push(UiArtifact {
+                assign: "a".into(),
+                kind: "pr".into(),
+                text: String::new(),
+                url: s.url.clone(),
+                count: 1,
+            });
+            let e = github::Entry {
+                fetched_at: 1,
+                prs: vec![s.clone()],
+                error: String::new(),
+            };
+            app.gh.cache.insert(s.url, e);
+        }
+        app.states.insert("/p".into(), p);
+        let a = Assignment {
+            id: "a".into(),
+            branch: "mine".into(),
+            ..Default::default()
+        };
+        assert_eq!(app.own_pr(&a).map(|s| s.number), Some(4));
+    }
 }

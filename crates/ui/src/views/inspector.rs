@@ -3,7 +3,7 @@
 //! Used next to the Sessions table and, by Ctrl I, next to the terminal.
 
 use super::*;
-use crate::data::{SessionState, UiArtifact};
+use crate::data::{ProfileInfo, SessionState, UiArtifact};
 use iced::widget::column;
 use iced::Task;
 use protoagent_core::github::{self, Class, Group, Relation, Status};
@@ -12,7 +12,7 @@ use protoagent_ui_lib::model::PrState;
 use protoagent_ui_lib::theme::*;
 
 /// PR groups in the inspector, most urgent first (merged sits apart, collapsed).
-const ORDER: [PrState; 5] = [
+pub(super) const ORDER: [PrState; 5] = [
     PrState::CiFailing,
     PrState::ChangesRequested,
     PrState::ReviewRequired,
@@ -58,10 +58,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         })
         .collect();
     // the row's "why" names the session's own open PR
-    let own_pr = prs
-        .iter()
-        .filter(|x| x.class.relation == Relation::Authored && x.class.group != Group::Merged)
-        .find_map(|x| adapt::pr_view(x.st));
+    let own_pr = app.own_pr(a).and_then(adapt::pr_view);
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
     let open_term = Msg::OpenTerminal {
         path: p.path.clone(),
@@ -186,32 +183,21 @@ fn artifacts<'a>(
         col = col.push(chips.wrap());
     }
     if state == SessionState::Error {
-        let fork = if a.agent_session_id.is_empty() {
-            Msg::Noop
-        } else {
-            Msg::AdoptSession {
-                path: p.path.clone(),
-                agent: a.agent.clone(),
-                id: a.agent_session_id.clone(),
-                title: session_label(p, a).0,
-                fork: true,
-            }
-        };
         let lines = if app.insp_tail.0 == tail_key(p, a) {
             app.insp_tail.1.clone()
         } else {
             Vec::new()
         };
-        col = col.push(state_block(Block::Error {
-            title: why.to_string(),
+        let name = session_label(p, a).0;
+        col = col.push(error_block(
+            &p.path,
+            &p.profiles,
+            a,
+            name,
+            why.to_string(),
             lines,
-            restart: Msg::RestartAssignment {
-                path: p.path.clone(),
-                id: a.id.clone(),
-            },
-            terminal: open_term,
-            fork,
-        }));
+            open_term,
+        ));
     }
     if show("pr") {
         let summary = github::summarize(&prs.iter().map(|x| x.class).collect::<Vec<_>>());
@@ -244,6 +230,41 @@ fn artifacts<'a>(
         col = col.push(art_row(app, x));
     }
     col.push(t(app.gh.status_line(), T_META, FG_3)).into()
+}
+
+/// Fork of a failed session: as in `history`, only where the profile forks and there is a
+/// conversation to fork.
+fn fork_msg(path: &str, profiles: &[ProfileInfo], a: &Assignment, title: &str) -> Option<Msg> {
+    let forks = profiles.iter().any(|x| x.name == a.agent && x.forks);
+    (forks && !a.agent_session_id.is_empty()).then(|| Msg::AdoptSession {
+        path: path.to_string(),
+        agent: a.agent.clone(),
+        id: a.agent_session_id.clone(),
+        title: title.to_string(),
+        fork: true,
+    })
+}
+
+/// The failed session's block: inspector and peek. `name` titles a fork, `title` the block.
+pub(super) fn error_block<'a>(
+    path: &str,
+    profiles: &[ProfileInfo],
+    a: &Assignment,
+    name: String,
+    title: String,
+    lines: Vec<(String, bool)>,
+    terminal: Msg,
+) -> El<'a> {
+    state_block(Block::Error {
+        title,
+        lines,
+        restart: Msg::RestartAssignment {
+            path: path.to_string(),
+            id: a.id.clone(),
+        },
+        terminal,
+        fork: fork_msg(path, profiles, a, &name),
+    })
 }
 
 /// The authored PRs: summary card, groups by `ORDER`, merged collapsed.
@@ -360,21 +381,31 @@ fn pr_area<'a>(
         g.iter()
             .take(n)
             .map(|(v, st)| {
-                let open = Msg::OpenUrl(st.url.clone());
                 pr_row(
                     v,
                     PrOpt {
                         narrow: true,
+                        action_off: adapt::action_off(v, st),
                         ..Default::default()
                     },
-                    open.clone(),
-                    // shortcut: every PR action opens the PR on GitHub; Merge / Send log
-                    // land with the PR screen (stage 14)
-                    open,
+                    Msg::OpenUrl(st.url.clone()),
+                    adapt::pr_action(v, st, &a.id),
                 )
             })
             .collect()
     };
+    if !own.is_empty() {
+        col = col.push(btn(
+            "All pull requests",
+            Kind::Normal,
+            true,
+            None,
+            Msg::OpenPrs {
+                path: p.path.clone(),
+                id: a.id.clone(),
+            },
+        ));
+    }
     for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
         let k = *k;
         let open = app.insp_open.contains(&k);
@@ -579,7 +610,13 @@ fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
             };
             let meta = row![
                 verdict(*v, said.into()),
-                t(format!("{} ago ·", data::ago(at)), T_META, FG_3),
+                t(
+                    format!("{} ·", ago_phrase(&data::ago(at)))
+                        .trim_start()
+                        .to_string(),
+                    T_META,
+                    FG_3
+                ),
                 t(
                     github::short_ref(&x.st.url).unwrap_or_default(),
                     T_META,
@@ -721,6 +758,11 @@ fn tail_key(p: &ProjectState, a: &Assignment) -> String {
     format!("{}@{started}", a.id)
 }
 
+/// The held tail is another run's, or empty: the first read can race the failure, or fail.
+fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str) -> bool {
+    held.0 != key || held.1.is_empty()
+}
+
 /// Screen rows → the error block's lines (text, bold), blank rows around them dropped.
 pub(super) fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(String, bool)> {
     let lines: Vec<(String, bool)> = rows
@@ -740,8 +782,8 @@ pub(super) fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(Str
 }
 
 impl App {
-    /// Called on every tick: fetches the screen tail of the inspected session once per
-    /// errored run, for the error block.
+    /// Called on every tick: fetches the screen tail of the inspected session for the error
+    /// block, once per errored run that gave a tail.
     pub(crate) fn insp_tail_poll(&mut self) -> Task<Msg> {
         let Some((p, a)) = self.inspected() else {
             return Task::none();
@@ -750,7 +792,7 @@ impl App {
             return Task::none();
         }
         let key = tail_key(p, a);
-        if self.insp_tail.0 == key {
+        if !tail_stale(&self.insp_tail, &key) {
             return Task::none();
         }
         let name = a.id.clone();
@@ -991,6 +1033,7 @@ mod tests {
                 },
             ],
             last_commit: String::new(),
+            mergeable: String::new(),
         };
         let class = Class {
             group,
@@ -1087,6 +1130,36 @@ mod tests {
             ]
         );
         assert!(pr_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn fork_needs_a_forking_profile_and_a_conversation() {
+        let profiles = [ProfileInfo {
+            name: "claude".into(),
+            mem_max: None,
+            detects: true,
+            forks: true,
+        }];
+        let mut a = Assignment {
+            agent: "claude".into(),
+            ..Default::default()
+        };
+        assert!(
+            fork_msg("/p", &profiles, &a, "t").is_none(),
+            "no conversation"
+        );
+        a.agent_session_id = "sid".into();
+        assert!(fork_msg("/p", &profiles, &a, "t").is_some());
+        a.agent = "opencode".into();
+        assert!(fork_msg("/p", &profiles, &a, "t").is_none(), "no profile");
+    }
+
+    #[test]
+    fn empty_or_foreign_tail_is_stale() {
+        let line = vec![("x".to_string(), false)];
+        assert!(tail_stale(&("a".into(), line.clone()), "b"));
+        assert!(tail_stale(&("a".into(), Vec::new()), "a"));
+        assert!(!tail_stale(&("a".into(), line), "a"));
     }
 
     #[test]

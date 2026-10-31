@@ -34,6 +34,8 @@ pub enum Screen {
     Project(String),
     /// вкладки и панели — в `App::ws`
     Terminal,
+    /// pull requests of a session: (project path, assignment id)
+    Prs(String, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -200,6 +202,27 @@ pub enum Msg {
     RowMenu(Option<String>),
     ProjectTab(ProjectTab),
     OpenUrl(String),
+    OpenPrs {
+        path: String,
+        id: String,
+    },
+    PrQuery(String),
+    /// Open (false) / Merged (true) side of the PR screen
+    PrMergedTab(bool),
+    PrSelect(usize),
+    PrMove(i32),
+    /// M: read the PR afresh, then ask (url)
+    PrMerge(String),
+    PrMergeReady(String, Result<protoagent_core::github::PrDetail, String>),
+    PrMergeConfirm(String, protoagent_core::github::PrDetail),
+    PrMerged(String, Result<(), String>),
+    /// L: failed job's log tail into the session
+    /// the log went out or failed: (PR url, session, result)
+    PrLogSent(String, String, Result<String, String>),
+    PrSendLog {
+        url: String,
+        id: String,
+    },
     /// GitHub token chain walked (+ the disk cache on the first run)
     GhConnected(
         Result<protoagent_core::github::Client, protoagent_core::github::Problem>,
@@ -221,6 +244,8 @@ pub enum Msg {
     PeekReply(String),
     /// Enter: send the reply; not waiting — open the terminal
     PeekSubmit,
+    /// session, the reply text, why it was not sent
+    PeekReplyFailed(String, String, String),
     // демон
     StartDaemon,
     RestartDaemon,
@@ -317,6 +342,8 @@ pub struct App {
     pub home: HomeData,
     /// загруженные проекты по каноническому пути
     pub states: HashMap<String, ProjectState>,
+    /// PR screen: search, side, cursor
+    pub prs: app::PrsUi,
     /// last session list from the daemon watch
     pub sessions: Vec<protoagent_protocol::SessionInfo>,
     /// открытые терминалы: вкладки × панели
@@ -346,6 +373,8 @@ pub struct App {
     pub peek_reply: String,
     /// last screen of the peeked session: (id, rows)
     pub peek_screen: (String, Vec<protoagent_protocol::ScreenLine>),
+    /// an answer went out on this screen; its options are spent
+    pub peek_sent: bool,
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
@@ -413,11 +442,13 @@ impl Default for App {
             inspector_tab: InspectorTab::default(),
             art_filter: None,
             insp_open: Vec::new(),
+            prs: app::PrsUi::default(),
             insp_tail: Default::default(),
             overlay: Overlay::default(),
             queue_filter: None,
             peek_reply: String::new(),
             peek_screen: Default::default(),
+            peek_sent: false,
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
@@ -538,6 +569,7 @@ impl App {
             Screen::Project(p) => Some(p.clone()),
             Screen::Terminal => self.ws.focused().map(|t| t.path.clone()),
             Screen::Home => None,
+            Screen::Prs(p, _) => Some(p.clone()),
         }
     }
 
@@ -581,7 +613,7 @@ impl App {
     fn ui_state(&self) -> UiState {
         let screen = match &self.screen {
             Screen::Home => SavedScreen::Home,
-            Screen::Project(p) => SavedScreen::Project { path: p.clone() },
+            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project { path: p.clone() },
             Screen::Terminal => SavedScreen::Terminal {
                 path: String::new(),
                 id: String::new(),
@@ -714,6 +746,7 @@ impl App {
                 st.review = self.gh.review.clone();
             }
         }
+        self.sync_overlay();
         self.sync_visible();
         let ui = self.ui_state();
         if ui != self.saved {
@@ -750,6 +783,17 @@ impl App {
                 Task::none()
             }
             msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
+            msg @ (Msg::OpenPrs { .. }
+            | Msg::PrQuery(..)
+            | Msg::PrMergedTab(..)
+            | Msg::PrSelect(..)
+            | Msg::PrMove(..)
+            | Msg::PrMerge(..)
+            | Msg::PrMergeReady(..)
+            | Msg::PrMergeConfirm(..)
+            | Msg::PrMerged(..)
+            | Msg::PrLogSent(..)
+            | Msg::PrSendLog { .. }) => self.handle_prs(msg),
             msg @ (Msg::Tick
             | Msg::Sessions(..)
             | Msg::HomeLoaded(..)
@@ -779,7 +823,8 @@ impl App {
             | Msg::PeekScreen(..)
             | Msg::PeekSend(..)
             | Msg::PeekReply(..)
-            | Msg::PeekSubmit) => self.handle_queue(msg),
+            | Msg::PeekSubmit
+            | Msg::PeekReplyFailed(..)) => self.handle_queue(msg),
             Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
             msg @ (Msg::GoHome
             | Msg::OpenGeneral

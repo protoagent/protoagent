@@ -5,7 +5,7 @@ use super::*;
 use components::*;
 use iced::widget::column;
 use protoagent_core::github::Status;
-use protoagent_ui_lib::model::{needs_me, state_since, PrState, SessionState};
+use protoagent_ui_lib::model::{PrState, SessionState};
 use theme::{FG, FG_2, FG_3, MONO, SANS_SEMI, SP1, SP2, SP3, SP4, SP5, T_BODY, T_META, T_PAGE};
 
 /// PR order on Today: what blocks you first (b4.html `ORDER`).
@@ -20,21 +20,16 @@ pub(super) fn home(app: &App) -> El<'_> {
     let cards = app.rail_cards();
 
     // ── needs you ──
-    let all: Vec<(&HomeCard, &Assignment, SessionState, &str)> = cards
+    let all: Vec<(&HomeCard, &Assignment)> = cards
         .iter()
         .flat_map(|c| c.assignments.iter().map(move |a| (*c, a)))
-        .map(|(c, a)| {
-            let since = state_since(app.live.info_of(&a.id));
-            (c, a, app.live.dot_status(a), since)
-        })
         .collect();
-    let keys: Vec<(&str, SessionState, &str)> = all
-        .iter()
-        .map(|(_, a, st, since)| (a.id.as_str(), *st, *since))
-        .collect();
-    let need: Vec<_> = needs_me(&keys, &app.seen_ready)
+    let need: Vec<_> = super::rail::needs_me(app, &cards)
         .into_iter()
-        .filter_map(|id| all.iter().find(|x| x.1.id == id))
+        .filter_map(|(id, st)| {
+            let &(c, a) = all.iter().find(|x| x.1.id == id)?;
+            Some((c, a, st))
+        })
         .collect();
     let projects: std::collections::BTreeSet<&str> =
         need.iter().map(|x| x.0.path.as_str()).collect();
@@ -50,8 +45,8 @@ pub(super) fn home(app: &App) -> El<'_> {
     };
     let rows: Vec<El> = need
         .iter()
-        .map(|&&(c, a, st, _)| {
-            let pr = app.session_prs(a).first().and_then(|s| pr_view(s));
+        .map(|&(c, a, st)| {
+            let pr = app.own_pr(a).and_then(pr_view);
             let v = session_view(
                 a,
                 app.live.info_of(&a.id),
@@ -104,7 +99,7 @@ pub(super) fn home(app: &App) -> El<'_> {
     // shortcut: only PRs the poller already tracks (sessions' own branches and PR artifacts);
     // review requests on other PRs need a search query in app/gh.rs.
     let mine = for_me(
-        all.iter().flat_map(|(_, a, ..)| app.session_prs(a)),
+        all.iter().flat_map(|(_, a)| app.session_prs(a)),
         app.gh.login(),
     );
     let prs = if mine.is_empty() {
@@ -274,6 +269,7 @@ mod tests {
             review_requests: vec![],
             reviews: vec![],
             last_commit: String::new(),
+            mergeable: String::new(),
         }
     }
 
