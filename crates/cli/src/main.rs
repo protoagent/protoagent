@@ -168,6 +168,10 @@ fn connect_with_daemon_autostart() -> Result<Connection> {
     Ok(conn)
 }
 
+fn abs_path(dir: &str) -> Result<String> {
+    Ok(std::fs::canonicalize(dir)?.to_string_lossy().to_string())
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Cmd::Init { name, description } => {
@@ -178,6 +182,7 @@ fn run(cli: Cli) -> Result<()> {
                 description.as_deref().unwrap_or(""),
             )?;
             println!("initialized protoagent project \"{}\" in {wd}", info.name);
+            protoagent_core::store::recent_add(&abs_path(&wd)?, &info)?;
             Ok(())
         }
         Cmd::New {
@@ -192,9 +197,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("no .protoagent in {workdir} — run `protoagent init` first");
             }
             // the daemon has its own cwd: send an absolute path
-            let workdir = std::fs::canonicalize(&workdir)?
-                .to_string_lossy()
-                .to_string();
+            let workdir = abs_path(&workdir)?;
             let short = new_short();
             let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
             let spec = protoagent_protocol::NewAssignment {
@@ -213,6 +216,8 @@ fn run(cli: Cli) -> Result<()> {
             // без назначенного id его найдёт демон (discovery в фоне)
             let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
             println!("launched {agent} session \"{}\" ({})", a.name, a.id);
+            let info = protoagent_core::store::project_load(&workdir)?;
+            protoagent_core::store::recent_add(&workdir, &info)?;
             if !a.worktree.is_empty() {
                 println!("worktree {} on branch {}", a.worktree, a.branch);
             }

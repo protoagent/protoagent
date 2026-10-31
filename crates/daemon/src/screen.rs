@@ -218,17 +218,27 @@ impl Screen {
         let grid = self.term.grid();
         let (rows, cols) = (grid.screen_lines(), grid.columns());
         let first = -(grid.history_size() as i32);
+        // trailing blank default cells are not drawn
+        let width = |line: i32| {
+            (0..cols)
+                .rev()
+                .find(|&c| !is_blank(&grid[Line(line)][Column(c)]))
+                .map_or(0, |c| c + 1)
+        };
+        let cursor = &grid.cursor;
+        // blank rows under the content would scroll a shorter client for nothing
+        let last = (0..rows as i32)
+            .rev()
+            .find(|&l| width(l) > 0)
+            .unwrap_or(0)
+            .max(cursor.point.line.0);
         let mut pen = Pen::default();
-        for line in first..rows as i32 {
+        for line in first..=last {
             if line > first {
                 out.push_str("\r\n");
             }
             let row = &grid[Line(line)];
-            // trailing blank default cells are not drawn
-            let end = (0..cols)
-                .rev()
-                .find(|&c| !is_blank(&row[Column(c)]))
-                .map_or(0, |c| c + 1);
+            let end = width(line);
             for c in 0..end {
                 let cell = &row[Column(c)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -247,14 +257,14 @@ impl Screen {
         }
 
         // cursor, its shape and visibility, and the pen the agent writes with next
-        let cursor = &grid.cursor;
         pen.set(&mut out, &cursor.template);
-        let _ = write!(
-            out,
-            "\x1b[{};{}H",
-            cursor.point.line.0 + 1,
-            cursor.point.column.0 + 1
-        );
+        // relative to the last row drawn: the client's size can differ from the PTY's until
+        // its resize lands, and an absolute row would then land mid-pane over shown lines
+        let up = last - cursor.point.line.0;
+        if up > 0 {
+            let _ = write!(out, "\x1b[{up}A");
+        }
+        let _ = write!(out, "\x1b[{}G", cursor.point.column.0 + 1);
         let style = self.term.cursor_style();
         let shape = match style.shape {
             CursorShape::Underline => 4,
@@ -422,6 +432,43 @@ mod tests {
         );
         let p = r.term.grid().cursor.point;
         assert_eq!((p.line.0, p.column.0), (1, 2));
+    }
+
+    /// Live output after an attach must continue under the replayed lines whatever size the
+    /// client's terminal has: the daemon's PTY may still be at another size at snapshot time.
+    #[test]
+    fn live_output_after_snapshot_keeps_every_line_at_any_client_size() {
+        let tick = |i: usize| format!("tick {i}\r\n");
+        for client_rows in [10, 24, 40] {
+            let mut s = Screen::new(80, 24);
+            for i in 1..=192 {
+                s.feed(tick(i).as_bytes());
+            }
+            let mut c = replay(&s.snapshot(), 80, client_rows);
+            for i in 193..=215 {
+                c.feed(tick(i).as_bytes());
+            }
+            let g = c.term.grid();
+            let lines: Vec<String> = (-(g.history_size() as i32)..g.screen_lines() as i32)
+                .map(|l| text(&c, l))
+                .filter(|l| !l.is_empty())
+                .collect();
+            let want: Vec<String> = (1..=215).map(|i| format!("tick {i}")).collect();
+            assert_eq!(lines, want, "client rows {client_rows}");
+        }
+    }
+
+    /// A cursor above the bottom stays on its line in a taller or shorter client.
+    #[test]
+    fn snapshot_cursor_is_relative_to_the_last_row() {
+        let mut s = Screen::new(20, 6);
+        s.feed(b"a\r\nb\r\nc\r\nd\x1b[2;2H");
+        for rows in [3, 6, 12] {
+            let r = replay(&s.snapshot(), 20, rows);
+            let p = r.term.grid().cursor.point;
+            assert_eq!(text(&r, p.line.0), "b", "client rows {rows}");
+            assert_eq!(p.column.0, 1);
+        }
     }
 
     #[test]

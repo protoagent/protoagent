@@ -364,8 +364,8 @@ fn pr_area<'a>(
     let todo = todo_lines(&statuses, &classes, need);
     if !todo.is_empty() {
         let mut next = column![label("Needs action")].spacing(SP1);
-        for (what, tail, key) in todo.iter().take(3) {
-            next = next.push(todo_line(what.clone(), tail.clone(), key));
+        for (what, tail) in todo.iter().take(3) {
+            next = next.push(todo_line(what.clone(), tail.clone()));
         }
         if todo.len() > 3 {
             next = next.push(t(format!("{} more", todo.len() - 3), T_META, FG));
@@ -487,14 +487,10 @@ fn show_toggle<'a>(k: PrState, open: bool, n: usize) -> El<'a> {
     .into()
 }
 
-/// "Needs action" lines (what, tail, key) in `need` order (`github::Summary::needs_action`);
+/// "Needs action" lines (what, tail) in `need` order (`github::Summary::needs_action`);
 /// approved PRs share one line at the first one's place.
-fn todo_lines(
-    prs: &[&Status],
-    classes: &[Class],
-    need: &[usize],
-) -> Vec<(String, String, &'static str)> {
-    let mut out: Vec<(String, String, &'static str)> = Vec::new();
+fn todo_lines(prs: &[&Status], classes: &[Class], need: &[usize]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut approved: Option<usize> = None;
     for &i in need {
         let (Some(st), Some(c)) = (prs.get(i), classes.get(i)) else {
@@ -505,12 +501,11 @@ fn todo_lines(
             out.push((
                 github::short_ref(&st.url).unwrap_or(n),
                 format!("{} pushed after the review", st.author),
-                "R",
             ));
             continue;
         }
         match c.group {
-            Group::CiFailing => out.push((n, "CI failing → send log".into(), "L")),
+            Group::CiFailing => out.push((n, "CI failing → send log".into())),
             Group::ChangesRequested => {
                 let who = st
                     .reviews
@@ -518,13 +513,13 @@ fn todo_lines(
                     .filter(|r| r.state == "CHANGES_REQUESTED")
                     .max_by(|x, y| x.submitted_at.cmp(&y.submitted_at))
                     .map_or(String::new(), |r| format!(" by {}", r.author));
-                out.push((n, format!("changes requested{who}"), "Enter"));
+                out.push((n, format!("changes requested{who}")));
             }
             Group::Approved => match approved {
                 Some(k) => out[k].0 = format!("{}, {n}", out[k].0),
                 None => {
                     approved = Some(out.len());
-                    out.push((n, "approved → merge".into(), "M"));
+                    out.push((n, "approved → merge".into()));
                 }
             },
             _ => {}
@@ -533,8 +528,8 @@ fn todo_lines(
     out
 }
 
-fn todo_line<'a>(what: String, tail: String, key: &str) -> El<'a> {
-    row![semi(what, T_META, FG), t(tail, T_META, FG_2), kbd(key)]
+fn todo_line<'a>(what: String, tail: String) -> El<'a> {
+    row![semi(what, T_META, FG), t(tail, T_META, FG_2)]
         .spacing(SP1)
         .align_y(Alignment::Center)
         .into()
@@ -1055,17 +1050,17 @@ mod tests {
         let sts: Vec<&Status> = all.iter().map(|(s, _)| s).collect();
         let cls: Vec<Class> = all.iter().map(|(_, c)| *c).collect();
         let lines = todo_lines(&sts, &cls, &[0, 2, 1, 3, 4, 99]);
-        let got: Vec<(&str, &str, &str)> = lines
+        let got: Vec<(&str, &str)> = lines
             .iter()
-            .map(|(a, b, k)| (a.as_str(), b.as_str(), *k))
+            .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
         assert_eq!(
             got,
             [
-                ("#1", "CI failing → send log", "L"),
-                ("#3", "changes requested by anna", "Enter"),
-                ("#2, #4", "approved → merge", "M"),
-                ("r#5", "ivan pushed after the review", "R"),
+                ("#1", "CI failing → send log"),
+                ("#3", "changes requested by anna"),
+                ("#2, #4", "approved → merge"),
+                ("r#5", "ivan pushed after the review"),
             ]
         );
     }

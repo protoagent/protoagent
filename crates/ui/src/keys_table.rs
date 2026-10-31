@@ -31,6 +31,8 @@ pub enum Action {
     SessionByNumber,
     NextNeedsMe,
     PrevNeedsMe,
+    Queue,
+    SessionPrs,
     OpenPeek,
     OpenTerminal,
     NewTerminal,
@@ -53,6 +55,8 @@ impl Action {
             Action::SessionByNumber => "session by number",
             Action::NextNeedsMe => "next that needs you",
             Action::PrevNeedsMe => "previous that needs you",
+            Action::Queue => "queue",
+            Action::SessionPrs => "pull requests of the session",
             Action::OpenPeek => "peek",
             Action::OpenTerminal => "open its terminal",
             Action::NewTerminal => "new terminal in this project",
@@ -78,6 +82,8 @@ pub const KEYS: &[(Group, &str, Action)] = &[
     (Nav, "Ctrl 1–0", SessionByNumber),
     (Nav, "Ctrl ⇧ J", NextNeedsMe),
     (Nav, "Ctrl ⇧ K", PrevNeedsMe),
+    (Nav, "Ctrl ⇧ Q", Queue),
+    (Nav, "Ctrl ⇧ P", SessionPrs),
     (Selected, "Space", OpenPeek),
     (Selected, "Enter", OpenTerminal),
     (Selected, "Ctrl I", ToggleInspector),
@@ -209,11 +215,13 @@ fn matches(label: &str, key: &Key, typed: &Key, m: Modifiers) -> Option<i32> {
 mod tests {
     use super::*;
 
-    const ALL: [Action; 17] = [
+    const ALL: [Action; 19] = [
         StepSession,
         SessionByNumber,
         NextNeedsMe,
         PrevNeedsMe,
+        Queue,
+        SessionPrs,
         OpenPeek,
         OpenTerminal,
         NewTerminal,
@@ -332,6 +340,10 @@ mod tests {
         assert_eq!(at(ch("p"), c, Ctx::Screen), h(Search, 0));
         assert_eq!(at(ch("0"), c, Ctx::Screen), h(SessionByNumber, 10));
         assert_eq!(at(ch("J"), cs, Ctx::Terminal), h(NextNeedsMe, 0));
+        for ctx in [Ctx::Terminal, Ctx::Screen, Ctx::Peek, Ctx::Pr] {
+            assert_eq!(at(ch("Q"), cs, ctx), h(Queue, 0));
+            assert_eq!(at(ch("P"), cs, ctx), h(SessionPrs, 0));
+        }
         // a focused PR row or peek owns Enter
         assert_eq!(
             at(Key::Named(Named::Enter), Modifiers::empty(), Ctx::Pr),

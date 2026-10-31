@@ -692,18 +692,7 @@ impl App {
             Subscription::run(daemon_watch),
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
-            iced::event::listen_with(|e, status, _| match (e, status) {
-                (
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key,
-                        modified_key,
-                        modifiers,
-                        ..
-                    }),
-                    iced::event::Status::Ignored,
-                ) => Some(Msg::KeyInput(key, modified_key, modifiers)),
-                _ => None,
-            }),
+            iced::event::listen_with(|e, status, _| key_msg(e, status)),
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
@@ -1058,12 +1047,33 @@ fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let _ = std::fs::write(path, out);
 }
 
+/// Fifo holds a key's echo back to the next frame (~16 ms). wgpu resolves this mode to
+/// Immediate, then Mailbox, then Fifo, whichever the surface has; naming Mailbox itself panics
+/// where it is missing (X11). Immediate may tear, but the UI only draws on change.
+const PRESENT_MODE: &str = "no_vsync";
+
+/// A key press for `handle_key`. A focused text input captures Esc only to drop its focus, so
+/// Esc comes through anyway: the palette would stay open with nothing focused otherwise.
+fn key_msg(e: iced::Event, status: iced::event::Status) -> Option<Msg> {
+    match e {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        }) if status == iced::event::Status::Ignored
+            || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
+        {
+            Some(Msg::KeyInput(key, modified_key, modifiers))
+        }
+        _ => None,
+    }
+}
+
 fn main() -> iced::Result {
     termw::prof::since_start();
-    // vsync (Fifo) держит эхо нажатия до кадра (~16 мс); mailbox — та же задержка, что без vsync, но без разрывов.
-    // shortcut: mailbox есть не на всех драйверах, при падении на старте — ICED_PRESENT_MODE=vsync
     if std::env::var_os("ICED_PRESENT_MODE").is_none() {
-        std::env::set_var("ICED_PRESENT_MODE", "mailbox");
+        std::env::set_var("ICED_PRESENT_MODE", PRESENT_MODE);
     }
     std::panic::set_hook(Box::new(|info| {
         let home = protoagent_core::paths::home();
@@ -1128,6 +1138,37 @@ mod tests {
         let (high, max) = protoagent_core::store::suggest_budget(812);
         assert!(high.ends_with('M') || high.ends_with('G'));
         assert!(max.ends_with('M') || max.ends_with('G'));
+    }
+
+    #[test]
+    fn a_captured_esc_still_reaches_handle_key() {
+        use iced::event::Status::{Captured, Ignored};
+        use keyboard::key::{Code, Named, Physical};
+        let press = |key: keyboard::Key| {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let esc = || press(keyboard::Key::Named(Named::Escape));
+        let a = || press(keyboard::Key::Character("a".into()));
+        assert!(key_msg(esc(), Captured).is_some());
+        assert!(
+            key_msg(a(), Captured).is_none(),
+            "typing stays in the input"
+        );
+        assert!(key_msg(a(), Ignored).is_some());
+    }
+
+    /// wgpu falls back only from its Auto modes; a named mode panics where it is missing.
+    #[test]
+    fn default_present_mode_cannot_be_unsupported() {
+        assert_eq!(PRESENT_MODE, "no_vsync");
     }
 
     #[test]

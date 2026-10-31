@@ -207,6 +207,14 @@ impl App {
             }
             Action::NextNeedsMe => Some(Msg::PeekStep(1)),
             Action::PrevNeedsMe => Some(Msg::PeekStep(-1)),
+            Action::Queue => Some(Msg::ToggleQueue),
+            Action::SessionPrs => {
+                let (p, a) = self.inspected()?;
+                Some(Msg::OpenPrs {
+                    path: p.path.clone(),
+                    id: a.id.clone(),
+                })
+            }
             Action::OpenPeek => {
                 let (_, id) = self.selected.clone()?;
                 Some(Msg::PeekAt(id))
@@ -397,6 +405,21 @@ mod tests {
     }
 
     #[test]
+    fn queue_key_reaches_its_msg_from_the_terminal() {
+        let app = App {
+            screen: Screen::Terminal,
+            ..App::default()
+        };
+        let q = Key::Character("Q".into());
+        let cs = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let hit = keys_table::hit(&q, &q, cs, app.key_ctx());
+        assert!(matches!(
+            hit.and_then(|h| app.action_msg(h)),
+            Some(Msg::ToggleQueue)
+        ));
+    }
+
+    #[test]
     fn overlay_takes_keys_from_the_terminal() {
         let mut app = App {
             screen: Screen::Terminal,
@@ -451,8 +474,8 @@ mod tests {
     #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 30);
+        assert_eq!(list.len(), 32);
         assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[29], ("Esc", "close palette / dialog"));
+        assert_eq!(list[31], ("Esc", "close palette / dialog"));
     }
 }

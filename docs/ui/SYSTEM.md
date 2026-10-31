@@ -122,7 +122,7 @@ needs_me = waiting ∪ error ∪ (ready и не просмотрена)
 
 | Группа | Клавиши |
 |---|---|
-| Навигация | Alt ↑↓ — сессии; Ctrl 1–0 — по номеру; Ctrl ⇧ J / K — needs_me |
+| Навигация | Alt ↑↓ — сессии; Ctrl 1–0 — по номеру; Ctrl ⇧ J / K — needs_me; Ctrl ⇧ Q — очередь; Ctrl ⇧ P — PR сессии |
 | Выбранная сессия | Space — peek; Enter — её терминал; Ctrl I — инспектор; Esc |
 | Peek | 1 2 3 — ответ; Enter — отправить |
 | PR | M — merge; R — review; L — send CI log; Enter — open |
