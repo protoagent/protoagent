@@ -66,6 +66,13 @@ impl App {
                 self.ctrl_scroll = n;
                 Task::none()
             }
+            Msg::ToggleKeys => {
+                self.modal = match self.modal {
+                    Some(modal::Kind::Keys) => None,
+                    _ => Some(modal::Kind::Keys),
+                };
+                Task::none()
+            }
             Msg::CloseModal => {
                 self.modal = None;
                 Task::none()

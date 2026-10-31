@@ -14,7 +14,6 @@ pub enum Group {
 }
 
 impl Group {
-    #[allow(dead_code)] // the `?` sheet (stage 16) prints group titles
     pub fn title(self) -> &'static str {
         match self {
             Group::Nav => "Navigate",
@@ -93,6 +92,17 @@ pub const KEYS: &[(Group, &str, Action)] = &[
     (App, "Ctrl P", Search),
     (App, "?", KeySheet),
 ];
+
+/// The `?` sheet: every group in table order with its (key, what) rows.
+pub fn sheet() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    [Nav, Selected, Peek, Pr, App]
+        .into_iter()
+        .map(|g| {
+            let rows = KEYS.iter().filter(|k| k.0 == g);
+            (g.title(), rows.map(|k| (k.1, k.2.what())).collect())
+        })
+        .collect()
+}
 
 /// The label of an action's key, for hints.
 pub fn key_of(a: Action) -> &'static str {
@@ -300,6 +310,16 @@ mod tests {
             }
         }
         assert!(KEYS.iter().all(|k| !k.1.contains(['O', 'o'])));
+    }
+
+    #[test]
+    fn sheet_lists_every_key_once_by_group() {
+        let s = sheet();
+        assert_eq!(s.len(), 5);
+        assert!(s.iter().all(|(_, rows)| !rows.is_empty()));
+        assert_eq!(s.iter().map(|(_, r)| r.len()).sum::<usize>(), KEYS.len());
+        assert_eq!(s[0].0, "Navigate");
+        assert_eq!(s[4].1.last(), Some(&("?", "this list")));
     }
 
     #[test]

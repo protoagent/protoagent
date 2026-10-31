@@ -1,8 +1,8 @@
 use super::*;
 use crate::keys_table::{key_of, Action};
 use components::{
-    area, banner, btn, cpu_label, edge, fit, hline, session_row, state_mark, surface, t, Kind,
-    RowCtx, SessionView, Var,
+    area, btn, cpu_label, edge, fit, hline, session_row, state_mark, surface, t, Kind, RowCtx,
+    SessionView, Var,
 };
 use iced::widget::column;
 use theme::{
@@ -53,14 +53,6 @@ pub(super) fn terminals(app: &App) -> El<'_> {
     .on_resize(10, Msg::PaneResized);
 
     let mut col = column![];
-    if !app.daemon_ok {
-        col = col.push(banner(
-            "Daemon is not responding",
-            "",
-            "Start daemon",
-            Msg::StartDaemon,
-        ));
-    }
     col = col
         .push(tabs(app))
         .push(hline())
