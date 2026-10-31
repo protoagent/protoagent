@@ -248,7 +248,8 @@ stale по `dev:inode`.
        -p protoagent-daemon -p protoagent-cli`, UI добавить на этапе 4.
        Руками: `protoagent new`, attach/detach, `daemon --restart` с resume,
        `kill -9` агента.
-4. [ ] **UI.** `command()` для хоткеев приложения, Cmd-C/V в терминале, Option as
+4. [ ] **UI.** Хоткеи — пресет `macos` настраиваемых клавиш (`components/keys.md`, этапы 1–2)
+       вместо точечной замены на `command()`. Cmd-C/V в терминале, Option as
        Meta, Cmd-клик по ссылке, `rfd`, `sys::open_url`, `sys::notify`, present
        mode, импорт окружения login-shell, `host_of` для macOS-терминалов. Проверка
        ретины/Metal по чек-листу `terminal-render.md`, Cmd-Q сохраняет вкладки.
