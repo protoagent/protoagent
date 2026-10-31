@@ -508,7 +508,7 @@ fn main() -> iced::Result {
         .title("protoagent · B4 gallery")
         .theme(|_: &App| iced::Theme::Dark)
         .font(FONT_REGULAR)
-        .font(FONT_BOLD)
+        .font(FONT_MONO_BOLD)
         .font(FONTS_SANS[0])
         .font(FONTS_SANS[1])
         .default_font(SANS)

@@ -1136,7 +1136,7 @@ fn main() -> iced::Result {
         .title("protoagent")
         .theme(|_: &App| iced::Theme::Dark)
         .font(theme::FONT_REGULAR)
-        .font(theme::FONT_BOLD)
+        .font(theme::FONT_MONO_BOLD)
         .font(theme::FONT_ITALIC)
         .font(theme::FONTS_SANS[0])
         .font(theme::FONTS_SANS[1])

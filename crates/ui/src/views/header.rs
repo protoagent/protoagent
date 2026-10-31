@@ -73,7 +73,7 @@ pub(super) fn header(app: &App) -> El<'_> {
         .spacing(SP2)
         .align_y(Alignment::Center),
     )
-    .height(48)
+    .height(theme::H_HEADER)
     .padding(Padding::from([0.0, SP3]).left(SP2))
     .align_y(Alignment::Center)
     .into()
@@ -94,7 +94,7 @@ fn attention(app: &App) -> El<'_> {
                 state_mark(s),
                 semi(format!("{n} {}", s.label()), T_BODY, FG)
             ]
-            .spacing(6)
+            .spacing(theme::SP_S)
             .align_y(Alignment::Center),
         );
     }

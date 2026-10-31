@@ -1,10 +1,13 @@
 //! Модалки (SPEC 4.6, прототип `.modal`): Pin / Delete / Budget / Init.
 //! Esc или клик мимо — закрыть.
 
-use crate::w::{self, Kind as B};
 use iced::widget::{column, container, mouse_area, opaque, row, space, text_input};
 use iced::{Alignment, Element, Length, Padding};
-use protoagent_ui_lib::{components, theme};
+use protoagent_ui_lib::components::{self, boxed, btn, hline, kbd, semi, t, Kind as B};
+use protoagent_ui_lib::theme::{
+    self, CANVAS, FG, FG_2, FG_3, LINE, LINE_2, OVERLAY, R_L, R_M, SP1, SP2, SP3, SP5, SP_S, SP_XS,
+    T_BODY, T_META, T_TITLE,
+};
 
 use crate::Msg;
 
@@ -78,28 +81,27 @@ fn input<'a>(
 ) -> text_input::TextInput<'a, Msg> {
     text_input(placeholder, value)
         .on_input(on)
-        .size(13)
-        .padding([7, 10])
+        .size(T_BODY)
+        .padding([SP_S, SP3])
         .style(|_, status| text_input::Style {
-            background: theme::BG.into(),
-            border: iced::Border {
-                color: if matches!(status, text_input::Status::Focused { .. }) {
-                    theme::BLUE
+            background: CANVAS.into(),
+            border: components::edge(
+                if matches!(status, text_input::Status::Focused { .. }) {
+                    FG_3
                 } else {
-                    theme::BORDER
+                    LINE_2
                 },
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            icon: theme::FG_DIM,
-            placeholder: theme::FG_FAINT,
-            value: theme::FG,
-            selection: theme::EDGE_BLUE,
+                R_M,
+            ),
+            icon: FG_3,
+            placeholder: FG_3,
+            value: FG,
+            selection: LINE_2,
         })
 }
 
 fn label<'a>(s: &str) -> Element<'a, Msg> {
-    w::t(s, 11.0, theme::FG_DIM).into()
+    t(s.to_string(), T_META, FG_2).into()
 }
 
 /// Абзац из цветных кусков с переносом по словам.
@@ -109,7 +111,7 @@ fn para<'a>(parts: Vec<(String, iced::Color)>) -> Element<'a, Msg> {
         .map(|(s, c)| iced::widget::span(s).color(c))
         .collect();
     iced::widget::rich_text(spans)
-        .size(12.5)
+        .size(T_BODY)
         .line_height(1.6)
         .into()
 }
@@ -125,10 +127,10 @@ fn method_name(method: Option<&str>) -> &'static str {
 fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     row![
         iced::widget::space::horizontal(),
-        w::btn_text(cancel, 13.0, B::Normal).on_press(Msg::CloseModal),
+        btn(cancel, B::Normal, false, None, Msg::CloseModal),
         ok,
     ]
-    .spacing(8)
+    .spacing(SP2)
     .into()
 }
 
@@ -153,11 +155,11 @@ pub fn view<'a>(
                 name: f.name.clone(),
             };
             column![
-                w::bold("Pin as assignment", 15.0, theme::FG),
+                semi("Pin as assignment", T_TITLE, FG),
                 para(vec![
-                    ("Give this ad-hoc session a role. It will be saved as ".into(), theme::FG_DIM),
-                    (dest.clone(), theme::CYAN),
-                    (" and keep its agent session id.".into(), theme::FG_DIM),
+                    ("Give this ad-hoc session a role. It will be saved as ".into(), FG_2),
+                    (dest.clone(), FG),
+                    (" and keep its agent session id.".into(), FG_2),
                 ]),
                 column![
                     label("Name (unique within the folder)"),
@@ -165,13 +167,13 @@ pub fn view<'a>(
                         .id(INPUT_ID)
                         .on_submit(submit.clone()),
                 ]
-                .spacing(5),
+                .spacing(SP1),
                 buttons(
                     "Cancel",
-                    w::btn_text("Pin", 13.0, B::Primary).on_press(submit).into()
+                    btn("Pin", B::Primary, false, None, submit).into()
                 ),
             ]
-            .spacing(12)
+            .spacing(SP3)
             .into()
         }
         Kind::Merge {
@@ -180,47 +182,45 @@ pub fn view<'a>(
             title,
             detail,
         } => column![
-            w::bold(format!("Merge PR #{number}?"), 15.0, theme::FG),
+            semi(format!("Merge PR #{number}?"), T_TITLE, FG),
             para(vec![
-                (title.clone(), theme::BLUE),
+                (title.clone(), FG),
                 (
                     format!(
                         " will be merged by {}. This cannot be undone.",
                         method_name(detail.method)
                     ),
-                    theme::FG_DIM
+                    FG_2
                 ),
             ]),
             buttons(
                 "Cancel",
-                w::btn_text("Merge", 13.0, B::Danger)
-                    .on_press(Msg::PrMergeConfirm(url.clone(), detail.clone()))
+                btn("Merge", B::Danger, false, None, Msg::PrMergeConfirm(url.clone(), detail.clone()))
                     .into(),
             ),
         ]
-        .spacing(14)
+        .spacing(SP3)
         .into(),
         Kind::Delete { path, id, name } => column![
-            w::bold("Delete session?", 15.0, theme::FG),
+            semi("Delete session?", T_TITLE, FG),
             para(vec![
-                (name.clone(), theme::BLUE),
+                (name.clone(), FG),
                 (
                     " will be removed: assignment JSON, output log, artifacts, stats and the daemon session. The conversation itself stays in the agent's own store."
                         .into(),
-                    theme::FG_DIM
+                    FG_2
                 ),
             ]),
             buttons(
                 "Cancel",
-                w::btn_text("Delete", 13.0, B::Danger)
-                    .on_press(Msg::DeleteAssignment {
+                btn("Delete", B::Danger, false, None, Msg::DeleteAssignment {
                         path: path.clone(),
                         id: id.clone(),
                     })
                     .into()
             ),
         ]
-        .spacing(12)
+        .spacing(SP3)
         .into(),
         Kind::Budget {
             path,
@@ -231,39 +231,38 @@ pub fn view<'a>(
             max,
             ..
         } => column![
-            w::bold("Suggest a memory budget", 15.0, theme::FG),
+            semi("Suggest a memory budget", T_TITLE, FG),
             para(vec![
-                ("Observed peak over recorded runs: ".into(), theme::FG_DIM),
-                (format!("{peak_mb} MB"), theme::YELLOW),
+                ("Observed peak over recorded runs: ".into(), FG_2),
+                (format!("{peak_mb} MB"), FG),
                 (
                     format!(" (limit: {}).", limit.as_deref().unwrap_or("none")),
-                    theme::FG_DIM
+                    FG_2
                 ),
             ]),
-            w::panel(
+            boxed(
                 column![
-                    w::t(format!("memory.high = \"{high}\""), 12.0, theme::FG_DIM),
+                    t(format!("memory.high = \"{high}\""), T_META, FG_2),
                     row![
-                        w::t(format!("memory.max  = \"{max}\""), 12.0, theme::FG_DIM),
-                        w::t("  # peak + headroom", 12.0, theme::FG_FAINT),
+                        t(format!("memory.max  = \"{max}\""), T_META, FG_2),
+                        t("  # peak + headroom", T_META, FG_3),
                     ],
                 ]
-                .spacing(2),
-                theme::BG,
-                theme::BORDER,
-                6.0,
+                .spacing(SP_XS),
+                CANVAS,
+                LINE,
+                R_M,
             )
-            .padding([8, 10])
+            .padding([SP2, SP3])
             .width(Length::Fill),
             para(vec![
-                ("Will be written to the project profile ".into(), theme::FG_DIM),
-                (format!(".protoagent/agents.d/budget-{agent}.toml"), theme::CYAN),
-                (". Applies on next start.".into(), theme::FG_DIM),
+                ("Will be written to the project profile ".into(), FG_2),
+                (format!(".protoagent/agents.d/budget-{agent}.toml"), FG),
+                (". Applies on next start.".into(), FG_2),
             ]),
             buttons(
                 "Later",
-                w::btn_text("Apply in one click", 13.0, B::Primary)
-                    .on_press(Msg::BudgetApply {
+                btn("Apply in one click", B::Primary, false, None, Msg::BudgetApply {
                         path: path.clone(),
                         agent: agent.clone(),
                         high: high.clone(),
@@ -272,57 +271,56 @@ pub fn view<'a>(
                     .into()
             ),
         ]
-        .spacing(12)
+        .spacing(SP3)
         .into(),
         Kind::Settings => {
             use protoagent_ui_lib::theme::Density;
-            let mut scales = row![w::t("Interface size", 12.5, theme::FG_DIM), iced::widget::space::horizontal()]
-                .spacing(6)
+            let mut scales = row![t("Interface size", T_BODY, FG_2), iced::widget::space::horizontal()]
+                .spacing(SP_S)
                 .align_y(Alignment::Center);
             for (x, label) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")] {
                 let on = (scale - x).abs() < 0.01;
-                scales = scales.push(w::btn_text(label, 12.0, if on { B::Primary } else { B::Normal }).on_press(Msg::SetScale(x)));
+                scales = scales.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetScale(x)));
             }
-            let mut ctrl = row![w::t("Ctrl + wheel, lines", 12.5, theme::FG_DIM), iced::widget::space::horizontal()]
-                .spacing(6)
+            let mut ctrl = row![t("Ctrl + wheel, lines", T_BODY, FG_2), iced::widget::space::horizontal()]
+                .spacing(SP_S)
                 .align_y(Alignment::Center);
             for n in [3, 5, 10, 20, 50] {
                 let style = if n == ctrl_scroll { B::Primary } else { B::Normal };
-                ctrl = ctrl.push(w::btn_text(n.to_string(), 12.0, style).on_press(Msg::SetCtrlScroll(n)));
+                ctrl = ctrl.push(btn(&n.to_string(), style, true, None, Msg::SetCtrlScroll(n)));
             }
             let dens = row![
-                w::t("Density", 12.5, theme::FG_DIM),
+                t("Density", T_BODY, FG_2),
                 iced::widget::space::horizontal(),
-                w::btn_text(if density == Density::Compact { "compact" } else { "comfortable" }, 12.0, B::Normal)
-                    .on_press(Msg::ToggleDensity),
+                btn(if density == Density::Compact { "compact" } else { "comfortable" }, B::Normal, true, None, Msg::ToggleDensity),
             ]
             .align_y(Alignment::Center);
             let notes = row![
-                w::t("Desktop notifications (experimental)", 12.5, theme::FG_DIM),
+                t("Desktop notifications (experimental)", T_BODY, FG_2),
                 iced::widget::space::horizontal(),
-                w::btn_text(if notify { "on" } else { "off" }, 12.0, B::Normal).on_press(Msg::ToggleNotify),
+                btn(if notify { "on" } else { "off" }, B::Normal, true, None, Msg::ToggleNotify),
             ]
             .align_y(Alignment::Center);
-            let mut keys = column![].spacing(6);
+            let mut keys = column![].spacing(SP_S);
             for (k, what) in crate::app::hotkey_list() {
                 keys = keys.push(
-                    row![container(w::kbd(k)).width(190), w::t(what, 12.0, theme::FG)]
-                        .spacing(10)
+                    row![container(kbd(k)).width(190), t(what, T_META, FG)]
+                        .spacing(SP2)
                         .align_y(Alignment::Center),
                 );
             }
             column![
-                w::bold("Settings", 15.0, theme::FG),
+                semi("Settings", T_TITLE, FG),
                 scales,
                 ctrl,
                 dens,
                 notes,
-                w::hline(theme::BORDER),
-                w::h4("Keyboard shortcuts"),
+                hline(),
+                components::label("Keyboard shortcuts"),
                 keys,
                 buttons("Close", iced::widget::text("").into()),
             ]
-            .spacing(12)
+            .spacing(SP3)
             .into()
         }
         Kind::Keys => keys_sheet(),
@@ -333,40 +331,39 @@ pub fn view<'a>(
                 desc: f.desc.clone(),
             };
             column![
-                w::bold("Initialize project", 15.0, theme::FG),
+                semi("Initialize project", T_TITLE, FG),
                 para(vec![
-                    ("No ".into(), theme::FG_DIM),
-                    (".protoagent/".into(), theme::CYAN),
-                    (" marker in ".into(), theme::FG_DIM),
-                    (path.clone(), theme::FG),
-                    (". Create it — open a folder, see its sessions.".into(), theme::FG_DIM),
+                    ("No ".into(), FG_2),
+                    (".protoagent/".into(), FG),
+                    (" marker in ".into(), FG_2),
+                    (path.clone(), FG),
+                    (". Create it — open a folder, see its sessions.".into(), FG_2),
                 ]),
                 column![
                     label("Name (prefilled from the folder name)"),
                     input("name", &f.name, Msg::ModalName).id(INPUT_ID),
                 ]
-                .spacing(5),
+                .spacing(SP1),
                 column![
                     label("Description (optional)"),
                     input("…", &f.desc, Msg::ModalDesc).on_submit(submit.clone()),
                 ]
-                .spacing(5),
+                .spacing(SP1),
                 buttons(
                     "Cancel",
-                    w::btn_text("Initialize", 13.0, B::Primary)
-                        .on_press(submit)
+                    btn("Initialize", B::Primary, false, None, submit)
                         .into()
                 ),
             ]
-            .spacing(12)
+            .spacing(SP3)
             .into()
         }
     };
 
-    let card = w::panel(body, theme::BG_RAISE, theme::BORDER, 10.0)
+    let card = boxed(body, OVERLAY, LINE, R_L)
         .padding(match kind {
-            Kind::Keys => 0,
-            _ => 20,
+            Kind::Keys => 0.0,
+            _ => SP5,
         })
         .width(match kind {
             Kind::Settings => 520,
@@ -387,7 +384,7 @@ pub fn view<'a>(
             })
             .padding(Padding::ZERO.top(if keys { 120 } else { 0 }))
             .style(|_| container::Style {
-                background: Some(theme::BACKDROP.into()),
+                background: Some(theme::SCRIM.into()),
                 ..Default::default()
             }),
     )
@@ -403,12 +400,9 @@ fn role_drawer<'a>(
     f: &Fields,
     prompt: &'a iced::widget::text_editor::Content,
 ) -> Element<'a, Msg> {
-    use components::{boxed, btn, chip, hline, semi, t, Kind as K};
+    use components::{chip, Kind as K};
     use iced::widget::text_editor;
-    use theme::{
-        CANVAS, FG, FG_2, FG_3, LINE_2, OVERLAY, R_M, SP1, SP2, SP3, SP4, SP5, T_BODY, T_META,
-        T_TITLE,
-    };
+    use theme::SP4;
     let field = |name: &str, body: Element<'a, Msg>| -> Element<'a, Msg> {
         column![t(name, T_META, FG_2), body].spacing(SP1).into()
     };
@@ -421,7 +415,7 @@ fn role_drawer<'a>(
         text_input(ph, v)
             .on_input(on)
             .size(T_BODY)
-            .padding([SP1 + 2.0, SP3])
+            .padding([SP_S, SP3])
             .style(move |_, s| text_input::Style {
                 background: CANVAS.into(),
                 border: border(matches!(s, text_input::Status::Focused { .. })),
@@ -525,7 +519,7 @@ fn role_drawer<'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
-            .padding(Padding::ZERO.top(48)),
+            .padding(Padding::ZERO.top(theme::H_HEADER)),
     )
     .on_press(Msg::Noop)
     .into()
@@ -534,9 +528,8 @@ fn role_drawer<'a>(
 /// The `.lspop` of the mockup. Model, effort, permissions and the first message are claude's.
 fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a, Msg> {
     use crate::data::{LaunchOpts as O, Perm};
-    use components::{btn, chip, label, t, Kind as Btn};
+    use components::{chip, label, Kind as Btn};
     use iced::widget::Column;
-    use theme::{CANVAS, FG, FG_3, LINE_2, R_M, SP1, SP2, SP3, T_BODY, T_META};
 
     let field = |title: &'static str, body: Element<'a, Msg>| -> Element<'a, Msg> {
         column![label(title), body].spacing(SP1).into()
@@ -695,15 +688,15 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
 
 /// Two columns of `KEYS` groups, as the `.keys` overlay in the mockup.
 fn keys_sheet<'a>() -> Element<'a, Msg> {
-    use components::{btn, hline, kbd, label, semi, t};
-    use theme::{FG, FG_2, SP1, SP3, SP4, SP5, T_META, T_TITLE};
+    use components::label;
+    use theme::SP4;
     let block = |(title, rows): (&'static str, Vec<(&'static str, &'static str)>)| {
         let mut c = column![label(title)].spacing(SP1).width(Length::Fill);
         for (key, what) in rows {
             c = c.push(
                 row![t(what, T_META, FG_2), space::horizontal(), kbd(key)]
                     .align_y(Alignment::Center)
-                    .padding([2.0, 0.0]),
+                    .padding([SP_XS, 0.0]),
             );
         }
         c

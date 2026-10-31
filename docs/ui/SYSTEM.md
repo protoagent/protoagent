@@ -33,7 +33,7 @@ PR каждый день читаются на github.com, поэтому вну
 
 Строка PR (как элемент списка GitHub): иконка состояния · заголовок 600 и иконка CI · `#97 opened 20m ago by mikeshukshin · Changes requested` · справа комментарии, аватары ревьюеров (круги с инициалами, без сетевых картинок) и наше действие (Merge / Review / Send log / Open). Список — рамка `--r-m` с разделителями; экран PR — шапка «N Open / N Merged». В узком инспекторе автор опускается и статус ревью идёт первым.
 
-**Проверка:** `rg 'var\(--(run|wait|ready|err)' crates/ui` должен находить только StateMark / StateWord / StateBlock / banner; `rg 'gh-'` — только PR-компоненты.
+**Проверка:** в `crates/ui/src` это держит тест `theme::tests::tokens_stay_in_their_owners`: цвета состояний только в StateMark / StateWord / StateBlock / banner, `GH_*` только в PR-компонентах. Обоснованные исключения (кнопка необратимого действия, выделение и ссылка в терминале) — его список `EXCEPTIONS`.
 
 ## 2. Текст
 

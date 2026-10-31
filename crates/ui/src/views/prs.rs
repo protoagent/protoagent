@@ -11,7 +11,7 @@ pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
         let c = if on { FG } else { FG_3 };
         area(
             row![oi(icon, c, 16.0), semi(format!("{n} {l}"), T_BODY, c)]
-                .spacing(6)
+                .spacing(theme::SP_S)
                 .align_y(Alignment::Center),
             false,
             Msg::PrMergedTab(icon == "merged"),
@@ -50,7 +50,7 @@ pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
     };
     let hint = |a: Action, what: &'static str| -> El<'a> {
         row![kbd(key_of(a)), t(what, T_META, FG_3)]
-            .spacing(6)
+            .spacing(theme::SP_S)
             .align_y(Alignment::Center)
             .into()
     };

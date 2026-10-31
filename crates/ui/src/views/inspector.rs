@@ -441,7 +441,7 @@ fn pr_area<'a>(
                         FG_3
                     )
                 ]
-                .spacing(2)
+                .spacing(theme::SP_XS)
                 .width(Length::Fill),
                 t("›", T_BODY, FG_3)
             ]
@@ -637,7 +637,7 @@ fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
                         fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
                         container(meta).clip(true)
                     ]
-                    .spacing(2)
+                    .spacing(theme::SP_XS)
                     .width(Length::Fill),
                     right
                 ]
@@ -834,7 +834,7 @@ fn kv<'a>(k: &str, v: String) -> El<'a> {
         space::horizontal(),
         t(v, T_BODY, FG)
     ]
-    .padding([3, 0])
+    .padding([theme::SP_XS, 0.0])
     .into()
 }
 
@@ -981,7 +981,7 @@ fn events<'a>(app: &'a App, id: &str) -> El<'a> {
                     t(e.time.clone(), T_META, FG_3),
                     fit(e.text.clone(), T_BODY, FG, SANS)
                 ]
-                .spacing(2)
+                .spacing(theme::SP_XS)
                 .padding([SP2, 0.0]),
             )
             .push(hline());

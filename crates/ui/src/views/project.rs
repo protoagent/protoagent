@@ -77,7 +77,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 .into(),
             action: None,
         }),
-        ProjectTab::History => column(history(p, usize::MAX)).spacing(2).into(),
+        ProjectTab::History => column(history(p, usize::MAX)).spacing(theme::SP_XS).into(),
     };
 
     components::scroll(
@@ -139,7 +139,7 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         })
     } else {
         column(list.into_iter().map(|r| role_row(p, r)))
-            .spacing(2)
+            .spacing(theme::SP_XS)
             .into()
     };
     column![bar, body].spacing(SP3).into()
@@ -157,7 +157,7 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
             let s = p.dot_status(a);
             (
                 row![components::state_mark(s), components::state_word(s)]
-                    .spacing(6)
+                    .spacing(theme::SP_S)
                     .align_y(Alignment::Center)
                     .into(),
                 btn(
@@ -245,7 +245,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 )
                 .into()
             ),
-            column(history(p, 4)).spacing(2),
+            column(history(p, 4)).spacing(theme::SP_XS),
         ]);
     }
     c.into()
@@ -258,7 +258,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let agent = pick_list(names, selected, Msg::SetAgent)
         .placeholder("agent")
         .text_size(T_BODY)
-        .padding([SP1 + 2.0, SP3])
+        .padding([theme::SP_S, SP3])
         .width(132)
         .style(|_, status| pick_list::Style {
             text_color: FG,
@@ -348,7 +348,7 @@ fn pill<'a>(l: String, risk: bool) -> El<'a> {
         if risk { DECOR } else { LINE_2 },
         R_PILL,
     )
-    .padding([2.0, SP2])
+    .padding([theme::SP_XS, SP2])
     .into()
 }
 
@@ -367,7 +367,7 @@ fn lhead<'a>(l: &str, right: El<'a>) -> El<'a> {
 fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     // column widths follow `session_row` Var::Standard; the last one adds the `⋯` button
     let th = row![
-        space::horizontal().width(8),
+        space::horizontal().width(SP2),
         label("Session").width(Length::Fill),
         label("Agent · branch").width(150),
         label("CPU · RAM").width(96),
@@ -376,7 +376,7 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     .spacing(SP3)
     .padding([SP1, SP3]);
     let sel = app.inspected().map(|(_, a)| a.id.as_str());
-    let mut tbl = column![th].spacing(2);
+    let mut tbl = column![th].spacing(theme::SP_XS);
     for a in &p.assignments {
         tbl = tbl.push(table_row(app, p, a, sel == Some(a.id.as_str())));
     }
@@ -423,7 +423,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
         },
     );
     let menu_open = app.row_menu.as_deref() == Some(a.id.as_str());
-    let more = w::popover(
+    let more = crate::w::popover(
         btn(
             "⋯",
             Kind::Quiet,

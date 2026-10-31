@@ -2,8 +2,8 @@
 
 use super::text::{semi, t};
 use crate::theme::{
-    CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY,
-    RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
+    CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, LINE, LINE_2, MONO,
+    MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
 };
 use iced::widget::{button, container, row, space, svg, Button, Container, Text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
@@ -81,6 +81,8 @@ pub enum Kind {
     Normal,
     Primary,
     Quiet,
+    /// irreversible action in a confirmation
+    Danger,
 }
 
 fn btn_style(kind: Kind, status: button::Status) -> button::Style {
@@ -100,6 +102,11 @@ fn btn_style(kind: Kind, status: button::Status) -> button::Style {
             if hot { HOVER } else { Color::TRANSPARENT },
             Color::TRANSPARENT,
             if hot { FG } else { FG_2 },
+        ),
+        Kind::Danger => (
+            if hot { ERR_B } else { RAISED },
+            if hot { DECOR } else { LINE_2 },
+            ERR_T,
         ),
     };
     button::Style {
@@ -123,6 +130,7 @@ pub fn btn<'a, M: Clone + 'a>(
         Kind::Primary => CANVAS,
         Kind::Quiet => FG_2,
         Kind::Normal => FG,
+        Kind::Danger => ERR_T,
     };
     let mut r = row![semi(label.to_string(), size, fg)]
         .spacing(SP2)

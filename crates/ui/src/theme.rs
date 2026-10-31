@@ -1,6 +1,5 @@
 //! Theme tokens and fonts. B4 tokens are one to one with `:root` in docs/ui/mockup/b4.html
-//! (rules: docs/ui/SYSTEM.md §1–3). The older names below them are aliases kept so views
-//! compile unchanged until they are restyled.
+//! (rules: docs/ui/SYSTEM.md §1–3).
 //! Ни один view не должен содержать цветовых литералов.
 
 use iced::{font, Color, Font};
@@ -12,7 +11,6 @@ pub const CANVAS: Color = color(0x11, 0x11, 0x13);
 pub const RAISED: Color = color(0x18, 0x19, 0x1b);
 pub const OVERLAY: Color = color(0x21, 0x22, 0x25);
 pub const HOVER: Color = white(0.04);
-pub const PRESS: Color = white(0.07);
 pub const LINE: Color = color(0x2e, 0x31, 0x35);
 pub const LINE_2: Color = color(0x36, 0x3a, 0x3f);
 /// decoration only, never text
@@ -71,12 +69,14 @@ pub const T_BODY: f32 = 13.0;
 pub const T_TITLE: f32 = 15.0;
 pub const T_PAGE: f32 = 20.0;
 
-// ——— B4: space (`--s1..--s5`; `SP` because `S1..S12` are the Radix colours below) ———
+// ——— B4: space (`--s1..--s5`), with the half steps the mockup uses inside controls ———
 pub const SP1: f32 = 4.0;
 pub const SP2: f32 = 8.0;
 pub const SP3: f32 = 12.0;
 pub const SP4: f32 = 16.0;
 pub const SP5: f32 = 24.0;
+pub const SP_XS: f32 = 2.0;
+pub const SP_S: f32 = 6.0;
 
 // ——— B4: radius and height ———
 pub const R_S: f32 = 4.0;
@@ -87,85 +87,7 @@ pub const H_CTL: f32 = 28.0;
 pub const H_CTL_S: f32 = 24.0;
 pub const H_ROW_C: f32 = 32.0;
 pub const H_ROW: f32 = 52.0;
-
-// ——— legacy: Radix slate, mapped onto B4 where a B4 token exists ———
-pub const S1: Color = CANVAS;
-pub const S2: Color = RAISED;
-pub const S3: Color = OVERLAY;
-pub const S4: Color = color(0x27, 0x2a, 0x2d);
-pub const S5: Color = LINE;
-pub const S6: Color = LINE_2;
-pub const S7: Color = color(0x43, 0x48, 0x4e);
-pub const S8: Color = DECOR;
-pub const S9: Color = DONE;
-pub const S11: Color = FG_2;
-pub const S12: Color = FG;
-pub const PANE: Color = TERM_BG;
-
-// ——— legacy: status scales (solid, `_T` text, `_B` background, `_E` edge) ———
-pub const BLUE_9: Color = RUN;
-pub const BLUE_T: Color = RUN_T;
-pub const BLUE_B: Color = RUN_B;
-pub const BLUE_E: Color = color(0x10, 0x4d, 0x87);
-pub const GREEN_9: Color = OK;
-pub const GREEN_T: Color = color(0x3d, 0xd6, 0x8c);
-pub const GREEN_B: Color = color(0x13, 0x2d, 0x21);
-pub const GREEN_E: Color = color(0x1b, 0x54, 0x3a);
-pub const AMBER_9: Color = WAIT;
-pub const AMBER_T: Color = WAIT_T;
-pub const AMBER_B: Color = WAIT_B;
-pub const AMBER_E: Color = color(0x5c, 0x3d, 0x05);
-pub const ORANGE_9: Color = READY;
-pub const ORANGE_T: Color = READY_T;
-pub const ORANGE_B: Color = READY_B;
-pub const ORANGE_E: Color = color(0x66, 0x35, 0x0c);
-pub const RED_9: Color = ERR;
-pub const RED_T: Color = ERR_T;
-pub const RED_B: Color = ERR_B;
-pub const RED_E: Color = color(0x72, 0x23, 0x2d);
-pub const VIOLET_9: Color = color(0x6e, 0x56, 0xcf);
-pub const VIOLET_T: Color = color(0xba, 0xa7, 0xff);
-pub const VIOLET_B: Color = color(0x29, 0x1f, 0x43);
-pub const VIOLET_E: Color = color(0x47, 0x38, 0x76);
-
-// ——— legacy: old semantic names, kept as aliases so views stay untouched ———
-pub const BG: Color = CANVAS;
-pub const BG_DEEP: Color = RAISED;
-pub const BG_RAISE: Color = OVERLAY;
-pub const BG_HOVER: Color = HOVER;
-pub const BG_ROW_HOVER: Color = HOVER;
-pub const BORDER: Color = LINE;
-pub const BORDER_SOFT: Color = LINE;
-
-pub const FG_DIM: Color = FG_2;
-pub const FG_FAINT: Color = FG_3;
-/// text on the primary button (`.btn.primary`: FG background)
-pub const FG_ON_PRIMARY: Color = CANVAS;
-
-/// accent (active item bar, focus, card hover)
-pub const BLUE: Color = RUN;
-pub const GREEN: Color = OK;
-pub const RED: Color = ERR_T;
-pub const YELLOW: Color = WAIT_T;
-pub const ORANGE: Color = READY_T;
-pub const CYAN: Color = RUN_T;
-/// only used for the merged PR state
-pub const MAGENTA: Color = GH_MERGED;
-
-/// рамки чипов/тегов/бейджей; B4 borders are neutral, the blue stays for selection and focus
-pub const EDGE_BLUE: Color = BLUE_E;
-pub const EDGE_MAGENTA: Color = LINE;
-pub const EDGE_YELLOW: Color = LINE;
-pub const EDGE_CYAN: Color = BLUE_E;
-pub const EDGE_RED: Color = LINE;
-pub const EDGE_GREEN: Color = LINE;
-/// панели-предупреждения: «daemon down» и «daemon outdated» (mockup `.banner`)
-pub const PANEL_RED_BG: Color = ERR_B;
-pub const PANEL_RED_EDGE: Color = LINE;
-pub const PANEL_YELLOW_BG: Color = WAIT_B;
-pub const PANEL_YELLOW_EDGE: Color = LINE;
-/// затемнение под палитрой/модалкой
-pub const BACKDROP: Color = SCRIM;
+pub const H_HEADER: f32 = 48.0;
 
 /// ANSI 0–15 Warp Dark: обычные, затем яркие.
 pub const ANSI: [Color; 16] = [
@@ -209,7 +131,7 @@ const fn color(r: u8, g: u8, b: u8) -> Color {
 // the terminal, ids, paths, numbers and kbd ———
 
 pub const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-pub const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+pub const FONT_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 pub const FONT_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
 /// iced picks a weight only if that face is loaded: load every one used (B4: 400 and 600)
 pub const FONTS_SANS: [&[u8]; 2] = [
@@ -222,11 +144,8 @@ pub const SANS_SEMI: Font = Font {
     weight: font::Weight::Semibold,
     ..SANS
 };
-/// legacy weights, mapped onto 600: the Medium and Bold faces are not loaded
-pub const SANS_MEDIUM: Font = SANS_SEMI;
-pub const BOLD: Font = SANS_SEMI;
 pub const MONO: Font = Font::with_name("JetBrains Mono");
-/// mono emphasis: the Bold face (`FONT_BOLD`) is the one loaded
+/// mono emphasis: the Bold face (`FONT_MONO_BOLD`) is the one loaded
 pub const MONO_SEMI: Font = Font {
     weight: font::Weight::Bold,
     ..MONO
@@ -271,29 +190,174 @@ impl Density {
     }
 }
 
-/// Status dot colour: the five session states (`SessionState::label`; anything else is
-/// done), plus "ok" and "restarting" for the daemon and node dots.
-pub fn status_color(status: &str) -> Color {
-    match status {
-        "running" => RUN,
-        "waiting" | "restarting" => WAIT,
-        "ready" => READY,
-        "error" | "failed" | "oom-killed" => ERR,
-        "ok" => OK,
-        _ => DONE,
-    }
-}
-
 pub fn is_failed(status: &str) -> bool {
     matches!(status, "failed" | "oom-killed")
 }
 
 #[cfg(test)]
 mod tests {
-    /// Views take colours from this module only. Text sizes are not guarded yet: views still
-    /// pass numeric sizes everywhere until they are restyled.
+    use std::path::{Path, PathBuf};
+
+    /// Justified uses outside the owners: (file, token, why).
+    const EXCEPTIONS: &[(&str, &str, &str)] = &[
+        (
+            "components/primitives.rs",
+            "ERR_T",
+            "danger button: irreversible merge or delete",
+        ),
+        (
+            "components/primitives.rs",
+            "ERR_B",
+            "danger button: irreversible merge or delete",
+        ),
+        (
+            "termw.rs",
+            "RUN",
+            "terminal text selection and link underline",
+        ),
+    ];
+
+    const STATE: &[&str] = &[
+        "RUN", "RUN_T", "RUN_B", "WAIT", "WAIT_T", "WAIT_B", "READY", "READY_T", "READY_B", "ERR",
+        "ERR_T", "ERR_B", "DONE", "OK",
+    ];
+    const STATE_OWNERS: &[&str] = &["components/state.rs", "components/blocks.rs"];
+    const GH_OWNERS: &[&str] = &["components/pr.rs"];
+    const REMOVED: &[&str] = &[
+        "FONT_BOLD",
+        "SANS_MEDIUM",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "S6",
+        "S7",
+        "S8",
+        "S9",
+        "S11",
+        "S12",
+        "PANE",
+        "BG",
+        "BG_DEEP",
+        "BG_RAISE",
+        "BG_HOVER",
+        "BG_ROW_HOVER",
+        "BORDER",
+        "BORDER_SOFT",
+        "FG_DIM",
+        "FG_FAINT",
+        "FG_ON_PRIMARY",
+        "BLUE",
+        "GREEN",
+        "RED",
+        "YELLOW",
+        "ORANGE",
+        "CYAN",
+        "MAGENTA",
+        "BACKDROP",
+        "PRESS",
+    ];
+    /// Removed names that also mean something else in the code: only `theme::X` counts.
+    const REMOVED_PREFIXES: &[&str] = &[
+        "BLUE_", "GREEN_", "AMBER_", "ORANGE_", "RED_", "VIOLET_", "EDGE_", "PANEL_",
+    ];
+
+    fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("crates/ui/src is readable") {
+            let p = e.expect("directory entry").path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    fn idents(line: &str) -> impl Iterator<Item = &str> {
+        line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+    }
+
+    /// Violations of SYSTEM.md §1 and §1a in one file (`rel` is relative to src).
+    fn audit(rel: &str, src: &str) -> Vec<String> {
+        let mut out = vec![];
+        for (n, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or(line);
+            let qualified: Vec<&str> = code
+                .split("theme::")
+                .skip(1)
+                .filter_map(|p| idents(p).next())
+                .collect();
+            for w in idents(code) {
+                let bad = if STATE.contains(&w) {
+                    !STATE_OWNERS.contains(&rel)
+                } else if w.starts_with("GH_") {
+                    !GH_OWNERS.contains(&rel)
+                } else {
+                    qualified.contains(&w)
+                        && (REMOVED.contains(&w)
+                            || REMOVED_PREFIXES.iter().any(|p| w.starts_with(p)))
+                };
+                if bad && !EXCEPTIONS.iter().any(|(f, t, _)| *f == rel && *t == w) {
+                    out.push(format!("{rel}:{}: {w}", n + 1));
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn views_have_no_colour_literals() {
+    fn audit_catches_each_rule() {
+        assert_eq!(audit("views/rail.rs", "use theme::RUN_T;").len(), 1);
+        assert_eq!(audit("views/prs.rs", "c(theme::GH_OPEN)").len(), 1);
+        assert_eq!(audit("modal.rs", "x(theme::BORDER)").len(), 1);
+        assert_eq!(audit("modal.rs", "x(theme::RED_E)").len(), 1);
+        assert!(audit("components/pr.rs", "c(theme::GH_OPEN)").is_empty());
+        assert!(audit("components/state.rs", "use theme::RUN_T;").is_empty());
+        assert!(audit("views/mod.rs", "Ok(1) // RUN").is_empty());
+    }
+
+    /// Hue means state (SYSTEM.md §1), GitHub colours stay in PR components (§1a), and tokens
+    /// removed in the B4 cleanup do not return. This file defines them, so it is skipped.
+    #[test]
+    fn tokens_stay_in_their_owners() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![];
+        rs_files(&root, &mut files);
+        let mut bad = vec![];
+        for p in files {
+            let rel = p
+                .strip_prefix(&root)
+                .expect("file is under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel != "theme.rs" {
+                let src = std::fs::read_to_string(&p).expect("source is readable");
+                bad.extend(audit(&rel, &src));
+            }
+        }
+        // the definitions themselves must not come back either
+        for line in include_str!("theme.rs").lines() {
+            if let Some(name) = line
+                .strip_prefix("pub const ")
+                .and_then(|l| l.split(':').next())
+            {
+                if REMOVED.contains(&name) || REMOVED_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                    bad.push(format!("theme.rs: {name}"));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "token outside its owner:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// Views take colours and text sizes from this module only.
+    #[test]
+    fn views_have_no_colour_or_text_size_literals() {
         let views = [
             ("header.rs", include_str!("views/header.rs")),
             ("history.rs", include_str!("views/history.rs")),
@@ -303,6 +367,8 @@ mod tests {
             ("project.rs", include_str!("views/project.rs")),
             ("rail.rs", include_str!("views/rail.rs")),
             ("terminal.rs", include_str!("views/terminal.rs")),
+            ("../modal.rs", include_str!("modal.rs")),
+            ("../palette.rs", include_str!("palette.rs")),
         ];
         let banned = [
             "Color::from_",
@@ -310,15 +376,12 @@ mod tests {
             "Color::WHITE",
             "Color::BLACK",
             "Color {",
+            ".size(1",
         ];
         for (file, src) in views {
             for (n, line) in src.lines().enumerate() {
                 for b in banned {
-                    assert!(
-                        !line.contains(b),
-                        "views/{file}:{}: colour literal `{b}`",
-                        n + 1
-                    );
+                    assert!(!line.contains(b), "views/{file}:{}: literal `{b}`", n + 1);
                 }
             }
         }
