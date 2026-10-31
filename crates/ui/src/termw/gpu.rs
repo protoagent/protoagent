@@ -2,7 +2,8 @@
 //! the cursor as instanced draws, glyphs rasterized once into an atlas. The canvas stacked on
 //! top keeps input, the hover link and the scrollbar.
 
-use super::{build_lines, Run, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use super::{Run, Snapshot, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use iced::advanced::graphics::text::cosmic_text as ct;
 use iced::advanced::graphics::text::font_system;
@@ -40,32 +41,48 @@ pub struct Grid {
 
 /// Frame of the last content generation: redraws without new output reuse it.
 #[derive(Default)]
-pub struct GridState(RefCell<Option<(u64, Size, Arc<Frame>)>>);
+pub struct GridState {
+    cached: RefCell<Option<(u64, Size, Arc<Frame>)>>,
+    snapshot: RefCell<Snapshot>,
+}
 
 impl<M> shader::Program<M> for Grid {
     type State = GridState;
     type Primitive = GridPrimitive;
 
     fn draw(&self, st: &GridState, _: mouse::Cursor, bounds: Rectangle) -> GridPrimitive {
+        let t_wait = std::time::Instant::now();
         let s = self.shared.lock().unwrap();
+        super::prof::add(&super::prof::LOCK_WAIT_NS, t_wait);
+        let t_hold = std::time::Instant::now();
         let size = bounds.size();
-        let mut cached = st.0.borrow_mut();
-        let frame = match &*cached {
-            Some((gen, sz, f)) if *gen == s.gen && *sz == size => Arc::clone(f),
-            _ => {
-                let t = std::time::Instant::now();
-                let f = Arc::new(build_frame(&s, size));
-                super::prof::add(&super::prof::FRAME_NS, t);
-                super::prof::FRAMES.fetch_add(1, super::prof::R);
-                *cached = Some((s.gen, size, Arc::clone(&f)));
-                f
-            }
-        };
+        let mut cached = st.cached.borrow_mut();
+        let mut snapshot = st.snapshot.borrow_mut();
+        let hit = cached
+            .as_ref()
+            .filter(|(gen, sz, _)| *gen == s.gen && *sz == size)
+            .map(|(_, _, f)| Arc::clone(f));
+        let t_frame = std::time::Instant::now();
+        if hit.is_none() {
+            snapshot.capture(&s, s.rows().min((size.height / CELL_H) as usize + 1));
+        }
+        let gen = s.gen;
+        let cursor = cursor(&s);
+        let pane = Arc::as_ptr(&self.shared) as usize;
+        super::prof::add(&super::prof::LOCK_HOLD_NS, t_hold);
+        drop(s);
+        let frame = hit.unwrap_or_else(|| {
+            let f = Arc::new(build_frame(&snapshot, size));
+            super::prof::add(&super::prof::FRAME_NS, t_frame);
+            super::prof::FRAMES.fetch_add(1, super::prof::R);
+            *cached = Some((gen, size, Arc::clone(&f)));
+            f
+        });
         GridPrimitive {
-            pane: Arc::as_ptr(&self.shared) as usize,
-            gen: s.gen,
+            pane,
+            gen,
             frame,
-            cursor: cursor(&s),
+            cursor,
         }
     }
 }
@@ -111,9 +128,36 @@ fn style_of(run: &Run) -> Style {
     }
 }
 
-fn build_frame(s: &TermShared, size: Size) -> Frame {
-    let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+/// Rects of a finished run: background, then underline and strikeout.
+fn push_run_rects(f: &mut Frame, row: usize, run: &Run) {
+    let y = PAD_Y + row as f32 * CELL_H;
+    let w = run.len as f32 * CELL_W;
+    let x = PAD_X + run.col as f32 * CELL_W;
+    if run.bg != BG {
+        f.rects.push(Rect {
+            x,
+            y,
+            w,
+            h: CELL_H,
+            color: run.bg,
+        });
+    }
+    for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+        if on {
+            f.rects.push(Rect {
+                x,
+                y: y + dy,
+                w,
+                h: 1.0,
+                color: run.fg,
+            });
+        }
+    }
+}
+
+fn build_frame(snap: &Snapshot, size: Size) -> Frame {
     let mut f = Frame::default();
+    f.glyphs.reserve(snap.cells.len());
     f.rects.push(Rect {
         x: 0.0,
         y: 0.0,
@@ -121,44 +165,44 @@ fn build_frame(s: &TermShared, size: Size) -> Frame {
         h: size.height,
         color: BG,
     });
-    for (row, runs) in build_lines(s, rows).iter().enumerate() {
-        let y = PAD_Y + row as f32 * CELL_H;
-        for run in runs {
-            if run.bg != BG {
-                f.rects.push(Rect {
-                    x: PAD_X + run.col as f32 * CELL_W,
-                    y,
-                    w: run.len as f32 * CELL_W,
-                    h: CELL_H,
-                    color: run.bg,
-                });
-            }
-            let w = run.len as f32 * CELL_W;
-            let x = PAD_X + run.col as f32 * CELL_W;
-            for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
-                if on {
-                    f.rects.push(Rect {
-                        x,
-                        y: y + dy,
-                        w,
-                        h: 1.0,
-                        color: run.fg,
-                    });
+    let mut open: Option<(usize, Run)> = None;
+    for cell in &snap.cells {
+        let row = (cell.point.line.0 + snap.display_offset) as usize;
+        if let Some((r, run)) = open.filter(|(r, _)| *r != row) {
+            push_run_rects(&mut f, r, &run);
+            open = None;
+        }
+        // a wide char (CJK, emoji) takes two cells; the spacer only widens its run
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if let Some((_, run)) = &mut open {
+                if run.col + run.len == cell.point.column.0 {
+                    run.len += 1;
                 }
             }
-            let style = style_of(run);
-            for (c, &col) in run.text.chars().zip(&run.cols) {
-                if c != ' ' {
-                    f.glyphs.push(Glyph {
-                        c,
-                        style,
-                        x: PAD_X + col as f32 * CELL_W,
-                        y,
-                        color: run.fg,
-                    });
+            continue;
+        }
+        let (next, c) = Run::of(cell, snap.selection);
+        match &mut open {
+            Some((_, run)) if run.joins(&next) => run.len += 1,
+            _ => {
+                if let Some((r, run)) = open {
+                    push_run_rects(&mut f, r, &run);
                 }
+                open = Some((row, next));
             }
         }
+        if c != ' ' {
+            f.glyphs.push(Glyph {
+                c,
+                style: style_of(&next),
+                x: PAD_X + next.col as f32 * CELL_W,
+                y: PAD_Y + row as f32 * CELL_H,
+                color: next.fg,
+            });
+        }
+    }
+    if let Some((r, run)) = open {
+        push_run_rects(&mut f, r, &run);
     }
     f
 }
@@ -989,13 +1033,201 @@ impl shader::Pipeline for Pipeline {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{blend, color_of, SELECTION};
     use super::*;
+
+    fn snapshot_frame(s: &TermShared, size: Size) -> Frame {
+        let mut snap = Snapshot::default();
+        snap.capture(s, s.rows().min((size.height / CELL_H) as usize + 1));
+        build_frame(&snap, size)
+    }
+
+    /// The frame builder as it was under the lock: cells straight from the grid, runs with
+    /// their own text. Kept as the reference for `snapshot_frame_matches_direct_build`.
+    fn direct_frame(s: &TermShared, size: Size) -> Frame {
+        struct OldRun {
+            col: usize,
+            len: usize,
+            text: String,
+            fg: Color,
+            bg: Color,
+            bold: bool,
+            italic: bool,
+            underline: bool,
+            strike: bool,
+            cols: Vec<usize>,
+        }
+        let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+        let rc = s.term.renderable_content();
+        let display_offset = rc.display_offset as i32;
+        let sel = rc.selection;
+        let mut lines: Vec<Vec<OldRun>> = (0..rows).map(|_| Vec::new()).collect();
+        for indexed in rc.display_iter {
+            let point = indexed.point;
+            let vrow = point.line.0 + display_offset;
+            if vrow < 0 || vrow as usize >= rows {
+                continue;
+            }
+            let runs = &mut lines[vrow as usize];
+            let col = point.column.0;
+            let cell = indexed.cell;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if let Some(run) = runs.last_mut() {
+                    if run.col + run.len == col {
+                        run.len += 1;
+                    }
+                }
+                continue;
+            }
+            let (mut fg, mut bg) = (
+                color_of(&cell.fg, true, cell.flags.contains(Flags::DIM)),
+                color_of(&cell.bg, false, false),
+            );
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if sel.is_some_and(|r| r.contains(point)) {
+                bg = blend(bg, SELECTION);
+            }
+            let c = if cell.flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            };
+            let (bold, italic) = (
+                cell.flags.contains(Flags::BOLD),
+                cell.flags.contains(Flags::ITALIC),
+            );
+            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+            let strike = cell.flags.contains(Flags::STRIKEOUT);
+            match runs.last_mut() {
+                Some(r)
+                    if r.fg == fg
+                        && r.bg == bg
+                        && r.bold == bold
+                        && r.italic == italic
+                        && r.underline == underline
+                        && r.strike == strike
+                        && r.col + r.len == col =>
+                {
+                    r.text.push(c);
+                    r.cols.push(col);
+                    r.len += 1;
+                }
+                _ => runs.push(OldRun {
+                    col,
+                    len: 1,
+                    text: c.to_string(),
+                    fg,
+                    bg,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                    cols: vec![col],
+                }),
+            }
+        }
+        let mut f = Frame::default();
+        f.rects.push(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: size.width,
+            h: size.height,
+            color: BG,
+        });
+        for (row, runs) in lines.iter().enumerate() {
+            let y = PAD_Y + row as f32 * CELL_H;
+            for run in runs {
+                let x = PAD_X + run.col as f32 * CELL_W;
+                let w = run.len as f32 * CELL_W;
+                if run.bg != BG {
+                    f.rects.push(Rect {
+                        x,
+                        y,
+                        w,
+                        h: CELL_H,
+                        color: run.bg,
+                    });
+                }
+                for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+                    if on {
+                        f.rects.push(Rect {
+                            x,
+                            y: y + dy,
+                            w,
+                            h: 1.0,
+                            color: run.fg,
+                        });
+                    }
+                }
+                for (c, &col) in run.text.chars().zip(&run.cols) {
+                    if c != ' ' {
+                        f.glyphs.push(Glyph {
+                            c,
+                            style: match (run.bold, run.italic) {
+                                (true, _) => Style::Bold,
+                                (false, true) => Style::Italic,
+                                _ => Style::Regular,
+                            },
+                            x: PAD_X + col as f32 * CELL_W,
+                            y,
+                            color: run.fg,
+                        });
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn snapshot_frame_matches_direct_build() {
+        let mut s = TermShared::new(40, 8);
+        for i in 0..30 {
+            s.feed(format!("history {i}\r\n").as_bytes());
+        }
+        s.feed(
+            "plain \x1b[31mred\x1b[0m \x1b[48;5;22mbg\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        s.feed(
+            "\x1b[1mb\x1b[3mbi\x1b[0m\x1b[3mi\x1b[0m \x1b[4mu\x1b[0m \x1b[9ms\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        s.feed("\x1b[7minv\x1b[0m \x1b[2mdim\x1b[0m \x1b[8mhid\x1b[0m\r\n".as_bytes());
+        s.feed("\x1b[41m日本語\x1b[0m a🙂b \x1b[32m日\x1b[33mx\x1b[0m\r\n".as_bytes());
+        s.feed(b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \xe2\x94\x80\r\n");
+        // a wide char that does not fit wraps and leaves a leading spacer
+        s.feed(format!("{}日\r\n", "w".repeat(39)).as_bytes());
+        let size = Size::new(400.0, 200.0);
+        let same = |s: &TermShared, size: Size, what: &str| {
+            assert_eq!(
+                format!("{:?}", snapshot_frame(s, size)),
+                format!("{:?}", direct_frame(s, size)),
+                "{what}"
+            );
+        };
+        same(&s, size, "colours, styles, wide chars, hyperlink");
+        same(&s, Size::new(400.0, 40.0), "fewer rows than the grid");
+        s.select_span(1, 2, 12);
+        same(&s, size, "selection");
+        s.scroll_display(12);
+        same(&s, size, "scrollback");
+        let f = snapshot_frame(&s, size);
+        assert!(f.glyphs.iter().any(|g| g.c == 'h'), "history is visible");
+        s.select_span(0, 0, 3);
+        same(&s, size, "selection in scrollback");
+        s.scroll_to_bottom();
+        s.feed(b"\x1b[?1049h\x1b[2J\x1b[42malt\x1b[0m");
+        same(&s, size, "alternate screen");
+    }
 
     #[test]
     fn frame_has_backgrounds_and_glyphs() {
         let mut s = TermShared::new(20, 3);
         s.feed(b"ab \x1b[41mX\x1b[0m");
-        let f = build_frame(&s, Size::new(400.0, 100.0));
+        let f = snapshot_frame(&s, Size::new(400.0, 100.0));
         // full background + red cell behind X
         assert_eq!(f.rects.len(), 2);
         // spaces are not glyphs
@@ -1008,7 +1240,7 @@ mod tests {
     fn underline_is_a_rect() {
         let mut s = TermShared::new(20, 3);
         s.feed(b"\x1b[4mU\x1b[0m");
-        let f = build_frame(&s, Size::new(400.0, 100.0));
+        let f = snapshot_frame(&s, Size::new(400.0, 100.0));
         // background + underline under U
         assert_eq!(f.rects.len(), 2);
         assert_eq!(f.rects[1].h, 1.0);
@@ -1026,5 +1258,168 @@ mod tests {
         let c = cursor(&s);
         assert_eq!(c.rects.len(), 4);
         assert!(c.glyph.is_none());
+    }
+
+    /// Parser-under-load benchmark; numbers live in terminal-render.md §9.
+    /// `PROTOAGENT_UI_PROF=1 cargo test --release -p protoagent-ui --lib \
+    ///   frame_lock_bench -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "benchmark: needs a wgpu adapter and PROTOAGENT_UI_PROF=1"]
+    fn frame_lock_bench() {
+        use crate::termw::prof;
+        use shader::{Pipeline as _, Primitive as _};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
+
+        assert!(prof::on(), "run with PROTOAGENT_UI_PROF=1");
+        let instance = wgpu::Instance::default();
+        let adapter = iced::futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .expect("adapter");
+        let (device, queue) = iced::futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("device");
+        println!("adapter: {}", adapter.get_info().name);
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+
+        fn screen(cols: usize, rows: usize, kind: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for r in 0..rows * 8 {
+                match kind {
+                    "plain" => out.extend((0..cols - 1).map(|c| b'a' + ((c + r) % 26) as u8)),
+                    "cyrillic" => {
+                        let line: String = (0..cols - 1)
+                            .map(|c| char::from_u32(0x430 + ((c + r) % 32) as u32).unwrap_or('я'))
+                            .collect();
+                        out.extend(line.bytes());
+                    }
+                    _ => {
+                        for c in 0..cols - 1 {
+                            let ch = (b'a' + ((c + r) % 26) as u8) as char;
+                            let n = (c * 7 + r) % 255;
+                            out.extend(format!("\x1b[38;5;{n}m{ch}").bytes());
+                        }
+                        out.extend(b"\x1b[0m");
+                    }
+                }
+                out.extend(b"\r\n");
+            }
+            out
+        }
+
+        fn line(name: &str, v: &mut [f64]) {
+            v.sort_by(f64::total_cmp);
+            let n = v.len().max(1);
+            let at = |q: usize| v.get(n * q / 100).copied().unwrap_or(0.0);
+            println!(
+                "  {name:<12} p50 {:>7.3} p99 {:>7.3} ms (n={})",
+                at(50),
+                at(99),
+                v.len()
+            );
+        }
+
+        for (cols, rows, kind) in [
+            (286, 63, "plain"),
+            (286, 63, "cyrillic"),
+            (286, 63, "colour"),
+            (120, 80, "colour"),
+        ] {
+            let stream = screen(cols, rows, kind);
+            let (w, h) = (
+                cols as f32 * CELL_W + 2.0 * PAD_X,
+                rows as f32 * CELL_H + 2.0 * PAD_Y,
+            );
+            let bounds = Rectangle::new(iced::Point::ORIGIN, Size::new(w, h));
+            let viewport = Viewport::with_physical_size(Size::new(w as u32, h as u32), 1.0);
+            let shared = Arc::new(Mutex::new(TermShared::new(cols, rows)));
+            shared.lock().unwrap().feed(&stream);
+            let grid = Grid {
+                shared: Arc::clone(&shared),
+            };
+            let state = GridState::default();
+            let delta = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / 1e6;
+
+            // one draw + prepare, paced like the worker's 8 ms wake-up
+            let mut frame_loop = |secs: u64, pace: bool, bump: bool| {
+                let (mut wait, mut hold, mut build, mut draw, mut prep) =
+                    (vec![], vec![], vec![], vec![], vec![]);
+                let end = Instant::now() + Duration::from_secs(secs);
+                while Instant::now() < end {
+                    if bump {
+                        shared.lock().unwrap().gen += 1;
+                    }
+                    delta(&prof::LOCK_WAIT_NS);
+                    delta(&prof::LOCK_HOLD_NS);
+                    delta(&prof::FRAME_NS);
+                    let t = Instant::now();
+                    let prim = <Grid as shader::Program<()>>::draw(
+                        &grid,
+                        &state,
+                        mouse::Cursor::Unavailable,
+                        bounds,
+                    );
+                    draw.push(t.elapsed().as_secs_f64() * 1e3);
+                    wait.push(delta(&prof::LOCK_WAIT_NS));
+                    hold.push(delta(&prof::LOCK_HOLD_NS));
+                    build.push(delta(&prof::FRAME_NS));
+                    let t = Instant::now();
+                    prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+                    prep.push(t.elapsed().as_secs_f64() * 1e3);
+                    queue.submit([]);
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    if pace {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+                line("draw total", &mut draw);
+                line("frame build", &mut build);
+                line("lock wait", &mut wait);
+                line("lock hold", &mut hold);
+                line("prepare", &mut prep);
+            };
+
+            println!("{kind} {cols}x{rows}, no parser, unpaced");
+            frame_loop(2, false, true);
+
+            // no gap: the worker relocks at once, as in a log replay; the gap stands for the
+            // socket read between batches
+            for gap in [None, Some(Duration::from_micros(200))] {
+                println!("{kind} {cols}x{rows}, parser gap {gap:?}, 8 ms pace");
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker = {
+                    let (shared, stop, stream) =
+                        (Arc::clone(&shared), Arc::clone(&stop), stream.clone());
+                    std::thread::spawn(move || {
+                        let (mut bytes, mut waits, t0) = (0usize, Vec::new(), Instant::now());
+                        'run: loop {
+                            // same chunking as termworker.rs
+                            for chunk in stream.chunks(64 * 1024) {
+                                if stop.load(Relaxed) {
+                                    break 'run;
+                                }
+                                let t = Instant::now();
+                                let mut s = shared.lock().unwrap();
+                                waits.push(t.elapsed().as_secs_f64() * 1e3);
+                                s.feed(chunk);
+                                bytes += chunk.len();
+                                drop(s);
+                                if let Some(g) = gap {
+                                    std::thread::sleep(g);
+                                }
+                            }
+                        }
+                        (bytes as f64 / 1e6 / t0.elapsed().as_secs_f64(), waits)
+                    })
+                };
+                frame_loop(4, true, false);
+                stop.store(true, Relaxed);
+                let (mbs, mut waits) = worker.join().expect("worker");
+                line("worker wait", &mut waits);
+                println!("  feed {mbs:.1} MB/s");
+            }
+        }
     }
 }

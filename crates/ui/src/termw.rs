@@ -8,7 +8,7 @@
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor, Processor};
@@ -657,44 +657,65 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
     }
 }
 
+/// Viewport cell as parsed: colors resolve outside the lock.
+#[derive(Clone, Copy)]
+struct SnapCell {
+    point: GPoint,
+    c: char,
+    fg: VtColor,
+    bg: VtColor,
+    flags: Flags,
+}
+
+/// Copy of the visible grid: taken under the `TermShared` lock, the frame is built from it
+/// without the lock. The cell buffer is reused between frames.
+#[derive(Default)]
+struct Snapshot {
+    cells: Vec<SnapCell>,
+    selection: Option<SelectionRange>,
+    display_offset: i32,
+}
+
+impl Snapshot {
+    fn capture(&mut self, s: &TermShared, rows: usize) {
+        let rc = s.term.renderable_content();
+        self.display_offset = rc.display_offset as i32;
+        self.selection = rc.selection;
+        self.cells.clear();
+        for indexed in rc.display_iter {
+            let point = indexed.point;
+            let vrow = point.line.0 + self.display_offset;
+            if vrow < 0 || vrow as usize >= rows {
+                continue;
+            }
+            let cell = indexed.cell;
+            self.cells.push(SnapCell {
+                point,
+                c: cell.c,
+                fg: cell.fg,
+                bg: cell.bg,
+                flags: cell.flags,
+            });
+        }
+    }
+}
+
+/// Adjacent cells of one style.
+#[derive(Clone, Copy)]
 struct Run {
     col: usize,
     len: usize,
-    text: String,
     fg: Color,
     bg: Color,
     bold: bool,
     italic: bool,
     underline: bool,
     strike: bool,
-    /// колонка каждого символа `text` (широкий символ занимает две)
-    cols: Vec<usize>,
 }
 
-fn build_lines(s: &TermShared, rows: usize) -> Vec<Vec<Run>> {
-    let rc = s.term.renderable_content();
-    let display_offset = rc.display_offset as i32;
-    let sel = rc.selection;
-
-    let mut lines: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
-    for indexed in rc.display_iter {
-        let point = indexed.point;
-        let vrow = point.line.0 + display_offset;
-        if vrow < 0 || vrow as usize >= rows {
-            continue;
-        }
-        let runs = &mut lines[vrow as usize];
-        let col = point.column.0;
-        let cell = indexed.cell;
-        // широкий символ (CJK/emoji) занимает 2 ячейки — спейсер не рисуем
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            if let Some(run) = runs.last_mut() {
-                if run.col + run.len == col {
-                    run.len += 1;
-                }
-            }
-            continue;
-        }
+impl Run {
+    /// One-cell run and the character to draw.
+    fn of(cell: &SnapCell, selection: Option<SelectionRange>) -> (Self, char) {
         let (mut fg, mut bg) = (
             color_of(&cell.fg, true, cell.flags.contains(Flags::DIM)),
             color_of(&cell.bg, false, false),
@@ -702,7 +723,7 @@ fn build_lines(s: &TermShared, rows: usize) -> Vec<Vec<Run>> {
         if cell.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        if sel.is_some_and(|r| r.contains(point)) {
+        if selection.is_some_and(|r| r.contains(cell.point)) {
             bg = blend(bg, SELECTION);
         }
         let c = if cell.flags.contains(Flags::HIDDEN) {
@@ -710,42 +731,29 @@ fn build_lines(s: &TermShared, rows: usize) -> Vec<Vec<Run>> {
         } else {
             cell.c
         };
-        let (bold, italic) = (
-            cell.flags.contains(Flags::BOLD),
-            cell.flags.contains(Flags::ITALIC),
-        );
-        let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
-        let strike = cell.flags.contains(Flags::STRIKEOUT);
-        match runs.last_mut() {
-            Some(r)
-                if r.fg == fg
-                    && r.bg == bg
-                    && r.bold == bold
-                    && r.italic == italic
-                    && r.underline == underline
-                    && r.strike == strike
-                    && r.col + r.len == col =>
-            {
-                r.text.push(c);
-                r.cols.push(col);
-                r.len += 1;
-            }
-            _ => runs.push(Run {
-                col,
-                len: 1,
-                text: c.to_string(),
-                fg,
-                bg,
-                bold,
-                italic,
-                underline,
-                strike,
-                cols: vec![col],
-            }),
-        }
+        let run = Self {
+            col: cell.point.column.0,
+            len: 1,
+            fg,
+            bg,
+            bold: cell.flags.contains(Flags::BOLD),
+            italic: cell.flags.contains(Flags::ITALIC),
+            underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+            strike: cell.flags.contains(Flags::STRIKEOUT),
+        };
+        (run, c)
     }
 
-    lines
+    /// `next` (one cell) continues this run.
+    fn joins(&self, next: &Self) -> bool {
+        self.fg == next.fg
+            && self.bg == next.bg
+            && self.bold == next.bold
+            && self.italic == next.italic
+            && self.underline == next.underline
+            && self.strike == next.strike
+            && self.col + self.len == next.col
+    }
 }
 
 fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
@@ -980,6 +988,9 @@ pub mod prof {
     pub static FRAME_NS: AtomicU64 = AtomicU64::new(0);
     pub static FRAMES: AtomicU64 = AtomicU64::new(0);
     pub static PREP_NS: AtomicU64 = AtomicU64::new(0);
+    /// `Grid::draw`: waiting for `TermShared`, then holding it
+    pub static LOCK_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LOCK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
     pub static RASTER_NS: AtomicU64 = AtomicU64::new(0);
     pub static RASTERS: AtomicU64 = AtomicU64::new(0);
     /// GPU resources, last observed: atlas glyphs, atlas fill (‰), instance buffer bytes
@@ -1094,8 +1105,10 @@ pub mod prof {
         let (feed, draw, view) = (ms(&FEED_NS), ms(&DRAW_NS), ms(&VIEW_NS));
         let views = VIEWS.swap(0, R);
         let (frame_ms, prep_ms, raster_ms) = (ms(&FRAME_NS), ms(&PREP_NS), ms(&RASTER_NS));
+        let (lock_wait, lock_hold) = (ms(&LOCK_WAIT_NS), ms(&LOCK_HOLD_NS));
         let gpu = format!(
-            " | gpu rebuild {}× {frame_ms:.1}ms prepare {prep_ms:.1}ms raster {}× {raster_ms:.1}ms \
+            " | lock wait {lock_wait:.1}ms hold {lock_hold:.1}ms \
+             | gpu rebuild {}× {frame_ms:.1}ms prepare {prep_ms:.1}ms raster {}× {raster_ms:.1}ms \
              | atlas {} glyphs {:.1}% bufs {}KB",
             FRAMES.swap(0, R),
             RASTERS.swap(0, R),
