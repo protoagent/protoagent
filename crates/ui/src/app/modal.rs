@@ -10,6 +10,7 @@ impl App {
                 self.fields = modal::Fields {
                     name: name.trim_start_matches("quick-").to_string(),
                     desc: String::new(),
+                    ..Default::default()
                 };
                 let dest = if path == data::general_path() {
                     "~/.protoagent/assignments/".to_string()

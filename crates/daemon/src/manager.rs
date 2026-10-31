@@ -412,6 +412,14 @@ impl Manager {
         let assignment = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
             .ok()
             .and_then(|d| serde_json::from_slice::<Assignment>(&d).ok());
+        let mut limited = profile.clone();
+        if let Some(a) = assignment
+            .as_ref()
+            .filter(|a| protoagent_core::budgets::parse_size(&a.mem_max).is_some())
+        {
+            limited.budgets.memory_max = Some(a.mem_max.clone());
+        }
+        let profile = &limited;
         // `workdir` keys the assignment file; the agent (and its conversation store) lives in cwd
         let cwd = assignment
             .as_ref()

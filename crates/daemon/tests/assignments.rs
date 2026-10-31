@@ -63,6 +63,16 @@ fn assignments_are_written_by_the_daemon() {
     );
     assert!(new_assignment(&mut conn, &wd, spec("job", false), false, None).is_err());
 
+    // a role's session carries its link and its memory limit to the running session
+    let mut limited = spec("from-role", false);
+    limited.role = "r1".into();
+    limited.mem_max = "2G".into();
+    let r = new_assignment(&mut conn, &wd, limited, true, None).unwrap();
+    assert_eq!(store.get(&r.id).unwrap().role, "r1");
+    let info = conn.list().unwrap().into_iter().find(|i| i.name == r.id);
+    assert_eq!(info.unwrap().mem_limit, "2G");
+    conn.call_stop(&r.id).unwrap();
+
     let opened = open_assignment(&mut conn, &wd, "job").unwrap();
     let saved = store.get("job").unwrap();
     assert_eq!(saved.status, AssignmentStatus::Running);

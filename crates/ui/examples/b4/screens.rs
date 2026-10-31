@@ -478,7 +478,8 @@ impl App {
                                 .into(),
                             None => t("ran yesterday", T_META, FG_3).into(),
                         };
-                        list_row(
+                        list_row_w(
+                            48.0,
                             row![t(if *star { "★" } else { "☆" }, T_BODY, FG_2), ag(agent)]
                                 .spacing(SP2)
                                 .align_y(Alignment::Center)

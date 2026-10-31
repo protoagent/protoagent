@@ -19,12 +19,24 @@ pub fn list_row<'a, M: Clone + 'a>(
     right: Element<'a, M>,
     press: M,
 ) -> Element<'a, M> {
+    list_row_w(20.0, icon, title, sub, right, press)
+}
+
+/// `list_row` with an icon slot `w` wide (roles: star + agent glyph).
+pub fn list_row_w<'a, M: Clone + 'a>(
+    w: f32,
+    icon: Element<'a, M>,
+    title: Element<'a, M>,
+    sub: Option<Element<'a, M>>,
+    right: Element<'a, M>,
+    press: M,
+) -> Element<'a, M> {
     let two = sub.is_some();
     let mut tx = column![title].spacing(2).width(Length::Fill);
     if let Some(s) = sub {
         tx = tx.push(s);
     }
-    let r = row![container(icon).center_x(20), tx, right]
+    let r = row![container(icon).center_x(w), tx, right]
         .spacing(SP3)
         .align_y(Alignment::Center)
         .padding([SP2, SP3]);

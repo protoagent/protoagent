@@ -382,6 +382,12 @@ pub struct NewAssignment {
     /// the workdir must be inside a git repository
     #[serde(default)]
     pub worktree: bool,
+    /// memory limit of this session, replaces the profile's; empty keeps it
+    #[serde(default)]
+    pub mem_max: String,
+    /// id of the role this session is started from
+    #[serde(default)]
+    pub role: String,
 }
 
 /// Fields of an assignment a client may change; `None` keeps the current value.

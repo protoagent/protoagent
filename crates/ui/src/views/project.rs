@@ -6,7 +6,7 @@ use components::{
     boxed, btn, icon_btn, id, label, semi, session_row, state_block, t, tab, Block, Kind, RowCtx,
     Var,
 };
-use iced::widget::column;
+use iced::widget::{column, text_input};
 use iced::Color;
 use protoagent_core::github::Status;
 use theme::{
@@ -53,7 +53,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ),
             tab(
                 "Roles",
-                None,
+                Some(p.roles.len()),
                 cur == ProjectTab::Roles,
                 Msg::ProjectTab(ProjectTab::Roles)
             ),
@@ -70,14 +70,11 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
     let body: El = match cur {
         ProjectTab::Sessions => sessions(app, p),
-        ProjectTab::Roles => state_block(Block::Empty {
-            title: "No roles yet".into(),
-            why: "Roles — saved agents with a prompt — arrive in a later step. Pin a session as a role from its ⋯ menu.".into(),
-            action: None,
-        }),
+        ProjectTab::Roles => roles(app, p),
         ProjectTab::History if p.history.is_empty() => state_block(Block::Empty {
             title: "No agent sessions here".into(),
-            why: "Conversations from the claude / opencode stores for this folder show up here.".into(),
+            why: "Conversations from the claude / opencode stores for this folder show up here."
+                .into(),
             action: None,
         }),
         ProjectTab::History => column(history(p, usize::MAX)).spacing(2).into(),
@@ -89,6 +86,139 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             .padding(SP5)
             .width(Length::Fill),
     )
+}
+
+/// Roles tab: search, order hint, one `list_row_w` per role.
+fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    let new = || Msg::ModalRole {
+        path: p.path.clone(),
+        id: None,
+    };
+    let search = text_input("Search roles by name or prompt", &app.role_query)
+        .on_input(Msg::RoleQuery)
+        .size(T_BODY)
+        .padding([SP1, SP3])
+        .width(260)
+        .style(|_, s| text_input::Style {
+            background: CANVAS.into(),
+            border: iced::Border {
+                color: if matches!(s, text_input::Status::Focused { .. }) {
+                    FG_3
+                } else {
+                    LINE_2
+                },
+                width: 1.0,
+                radius: R_M.into(),
+            },
+            icon: FG_3,
+            placeholder: FG_3,
+            value: FG,
+            selection: LINE_2,
+        });
+    let bar = row![
+        search,
+        t("running first, then ★", T_META, FG_3),
+        space::horizontal(),
+        btn("+ New role", Kind::Primary, false, None, new())
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+    let list =
+        protoagent_core::roles::visible(&p.roles, &app.role_query, |r| p.live_of(&r.id).is_some());
+    let body: El = if p.roles.is_empty() {
+        state_block(Block::Empty {
+            title: "No roles yet".into(),
+            why: "A role is a saved agent with a prompt: start it again any time.".into(),
+            action: Some(("+ New role", new())),
+        })
+    } else if list.is_empty() {
+        state_block(Block::Empty {
+            title: format!("No roles match “{}”", app.role_query.trim()),
+            why: "Search looks at names and prompts.".into(),
+            action: Some(("+ New role", new())),
+        })
+    } else {
+        column(list.into_iter().map(|r| role_row(p, r)))
+            .spacing(2)
+            .into()
+    };
+    column![bar, body].spacing(SP3).into()
+}
+
+fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<'a> {
+    let (path, id) = (p.path.clone(), r.id.clone());
+    let edit = Msg::ModalRole {
+        path: path.clone(),
+        id: Some(id.clone()),
+    };
+    let live = p.live_of(&r.id);
+    let (state, go): (El, El) = match live {
+        Some(a) => {
+            let s = p.dot_status(a);
+            (
+                row![components::state_mark(s), components::state_word(s)]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
+                btn(
+                    "→",
+                    Kind::Quiet,
+                    true,
+                    None,
+                    Msg::OpenTerminal {
+                        path: path.clone(),
+                        id: a.id.clone(),
+                    },
+                )
+                .into(),
+            )
+        }
+        None => (
+            t(role_last_run(&r.last_run_at), T_META, FG_3).into(),
+            btn(
+                "▶",
+                Kind::Quiet,
+                true,
+                None,
+                Msg::RoleStart {
+                    path: path.clone(),
+                    id: id.clone(),
+                },
+            )
+            .into(),
+        ),
+    };
+    let star = components::area(
+        t(if r.star { "★" } else { "☆" }, T_BODY, FG_2),
+        false,
+        Msg::RoleStar { path, id },
+    );
+    components::list_row_w(
+        48.0,
+        row![star, components::ag(&r.agent)]
+            .spacing(SP2)
+            .align_y(Alignment::Center)
+            .into(),
+        components::fit(r.name.clone(), T_BODY, FG, theme::SANS),
+        Some(components::fit(r.prompt.clone(), T_META, FG_3, theme::SANS)),
+        row![
+            container(state).width(120),
+            go,
+            btn("✎", Kind::Quiet, true, None, edit.clone())
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into(),
+        edit,
+    )
+}
+
+fn role_last_run(rfc: &str) -> String {
+    if rfc.is_empty() {
+        "never run".into()
+    } else {
+        format!("ran {}", data::rel_time(rfc))
+    }
 }
 
 fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
@@ -390,6 +520,36 @@ mod tests {
                 ("first message".into(), false)
             ]
         );
+    }
+
+    #[test]
+    fn last_run_wording() {
+        assert_eq!(role_last_run(""), "never run");
+        assert_eq!(
+            role_last_run(&protoagent_protocol::now_rfc3339()),
+            "ran now"
+        );
+    }
+
+    #[test]
+    fn live_session_of_a_role() {
+        let a = Assignment {
+            id: "s1".into(),
+            role: "r1".into(),
+            ..Default::default()
+        };
+        let mut p = ProjectState {
+            assignments: vec![a],
+            ..Default::default()
+        };
+        assert!(p.live_of("r1").is_none(), "no daemon session");
+        p.daemon_status = vec![protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            status: protoagent_protocol::Status::Running,
+            ..Default::default()
+        }];
+        assert_eq!(p.live_of("r1").map(|a| a.id.as_str()), Some("s1"));
+        assert!(p.live_of("other").is_none());
     }
 
     #[test]

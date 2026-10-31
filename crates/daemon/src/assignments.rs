@@ -52,6 +52,8 @@ impl Manager {
                 last_opened_at: now,
                 args: spec.args,
                 prompt: spec.prompt,
+                mem_max: spec.mem_max,
+                role: spec.role,
                 ..Default::default()
             };
             store.save(&a)?;
