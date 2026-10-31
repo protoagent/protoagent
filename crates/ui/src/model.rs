@@ -30,7 +30,8 @@ impl SessionState {
 
 /// `info` is the daemon's view (None = not running); `in_review` = the session has an open
 /// PR waiting for review. An alive agent between turns that asks nothing (the old "idle") is
-/// `Done`: nothing runs and nothing needs the user.
+/// `Done`: nothing runs and nothing needs the user. `waiting_since` alone does not mean a
+/// question: a finished turn sets it too, with `idle`.
 pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionState {
     use SessionState::*;
     let Some(i) = info else {
@@ -40,6 +41,8 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionStat
     match i.status {
         Status::Failed => Error,
         _ if alive && i.waiting_since.is_empty() && !i.idle => Running,
+        // a question mid-turn outranks an open PR
+        _ if alive && !i.idle => Waiting,
         // an agent that stopped work with a PR open waits for the review rather than for us
         _ if in_review => Ready,
         _ if alive && !i.waiting_since.is_empty() => Waiting,
@@ -149,7 +152,8 @@ mod tests {
             (Some(info(Status::Running, "")), false, Running),
             (Some(info(Status::Restarting, "")), false, Running),
             (Some(info(Status::Running, w)), false, Waiting),
-            (Some(info(Status::Running, w)), true, Ready),
+            // a question stays a question with a PR open
+            (Some(info(Status::Running, w)), true, Waiting),
             (Some(info(Status::Running, "")), true, Running),
             (Some(info(Status::Stopped, "")), false, Done),
             (Some(info(Status::Stopped, "")), true, Ready),
@@ -176,6 +180,15 @@ mod tests {
                 false,
                 Waiting,
             ),
+            // a finished turn with a PR open waits for the review
+            (
+                Some(SessionInfo {
+                    waiting_since: w.into(),
+                    ..idle.clone()
+                }),
+                true,
+                Ready,
+            ),
         ];
         for (i, review, want) in cases {
             assert_eq!(
@@ -184,6 +197,15 @@ mod tests {
                 "{i:?} review={review}"
             );
         }
+    }
+
+    /// A `seen_ready` entry of the same time must not hide a question.
+    #[test]
+    fn seen_ready_does_not_hide_a_question() {
+        let w = "2026-10-27T10:00:00Z";
+        let seen = BTreeMap::from([("a".to_string(), w.to_string())]);
+        assert_eq!(needs_me(&[("a", Waiting, w)], &seen), ["a"]);
+        assert!(needs_me(&[("a", Ready, w)], &seen).is_empty());
     }
 
     #[test]

@@ -99,6 +99,7 @@ impl App {
     pub(crate) fn handle_prs(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::OpenPrs { path, id } => {
+                self.set_overlay(Overlay::Closed);
                 self.selected = Some((path.clone(), id.clone()));
                 self.screen = Screen::Prs(path, id);
                 self.prs = PrsUi::default();

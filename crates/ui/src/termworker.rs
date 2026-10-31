@@ -62,6 +62,14 @@ impl std::hash::Hash for TermSub {
     }
 }
 
+/// `OpenTerminal` starts its ensure beside this worker, so a new session may not be in the
+/// daemon yet. Not found means deleted only for a session seen before, or after this long.
+const ENSURE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn session_gone(attached: bool, waited: std::time::Duration) -> bool {
+    attached || waited >= ENSURE_WAIT
+}
+
 /// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
     id: String,
@@ -73,6 +81,8 @@ fn worker_loop(
     use protoagent_protocol::client::AttachEvent;
     let mut cursor: u64 = 0;
     let mut restart_ok = false;
+    let mut attached = false;
+    let opened = std::time::Instant::now();
     // подписка снята (ушли с экрана/открыли другую сессию) → tx закрыт → выходим
     while !tx.is_closed() {
         let Ok(mut conn) = Connection::connect() else {
@@ -89,14 +99,19 @@ fn worker_loop(
             Ok(s) => s,
             // сессию удалили (из CLI, другим окном) — панель закрывается сама
             Err(e) if protoagent_protocol::is_not_found(&e) => {
-                let _ = tx.send(Msg::ClosePane(Some(id.clone())));
-                return;
+                if session_gone(attached, opened.elapsed()) {
+                    let _ = tx.send(Msg::ClosePane(Some(id.clone())));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
             }
             Err(_) => {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 continue;
             }
         };
+        attached = true;
         // новый коннект — PTY должен узнать актуальный размер
         if let Some((c, r)) = {
             let s = shared.lock().unwrap();
@@ -269,4 +284,18 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
             },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Ctrl T and split: the pane must survive the attach that beats the session's ensure.
+    #[test]
+    fn a_new_session_not_found_keeps_its_pane() {
+        assert!(!session_gone(false, Duration::ZERO));
+        assert!(session_gone(false, ENSURE_WAIT));
+        assert!(session_gone(true, Duration::ZERO));
+    }
 }

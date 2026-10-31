@@ -726,11 +726,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.dot_status(&a), SessionState::Waiting);
-        let p = ProjectState {
+        let mut p = ProjectState {
             review: ["a1".to_string()].into(),
             ..p
         };
-        assert_eq!(p.dot_status(&a), SessionState::Ready);
+        assert_eq!(
+            p.dot_status(&a),
+            SessionState::Waiting,
+            "a question beats a PR"
+        );
+        p.daemon_status[0].idle = true;
+        assert_eq!(
+            p.dot_status(&a),
+            SessionState::Ready,
+            "a finished turn does not"
+        );
     }
 
     #[test]
