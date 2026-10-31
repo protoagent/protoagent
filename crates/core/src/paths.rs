@@ -21,6 +21,11 @@ pub fn sessions_file() -> PathBuf {
     home().join("sessions.json")
 }
 
+/// Remote nodes known to this machine (`core::nodes`).
+pub fn nodes_file() -> PathBuf {
+    home().join("nodes.json")
+}
+
 pub fn logs_dir() -> PathBuf {
     home().join("logs")
 }

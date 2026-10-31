@@ -528,6 +528,7 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       за ~2–4 мс (проверяется отзывчивость, не cgroup `cpu.weight` — в CI его нет).
 
 ### M6 — Fleet: сервер и удалённые ноды (5–8 дней)
+Этапы и решения по безопасности — `components/fleet.md`, «План M6»; список ниже — исходный.
 - [ ] TLS-листенер демона (по умолчанию localhost), pairing-токен + mTLS,
       `protoagent pair/unpair`.
 - [ ] Подписки/мультиплекс: один коннект на ноду, топики sessions/status/
