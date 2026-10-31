@@ -25,7 +25,7 @@ use header::header;
 use history::history;
 use home::home;
 use inspector::inspector;
-use inspector::{bytes, mb};
+use inspector::mb;
 use project::{project, session_label};
 use rail::rail;
 use terminal::terminals;
@@ -110,21 +110,6 @@ fn res_stat<'a>(glyph: &'a str, value: String, hint: &'a str) -> El<'a> {
         .into(),
         hint,
     )
-}
-
-/// CPU / RAM / диск дерева процессов сессии — шапка панели и строка таблицы.
-fn res_stats<'a>(i: &protoagent_protocol::SessionInfo) -> Row<'a, Msg> {
-    row![
-        res_stat("◔", format!("{}%", i.cpu_pct), "CPU load, % of one core"),
-        res_stat("▤", mb(i.rss_kb), "RAM (RSS of process tree)"),
-        res_stat(
-            "⇅",
-            format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
-            "Disk read / written this run",
-        ),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
 }
 
 fn hinted<'a>(el: El<'a>, hint: impl Into<String>) -> El<'a> {
