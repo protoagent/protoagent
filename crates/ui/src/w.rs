@@ -33,8 +33,6 @@ pub enum Kind {
     Card {
         default: bool,
     },
-    /// пунктирная «+ Add project…» (iced не умеет пунктир — приглушённая рамка)
-    Dashed,
     /// текст-ссылка (session id, путь)
     Link,
 }
@@ -43,7 +41,7 @@ pub enum Kind {
 pub fn btn<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, kind: Kind) -> Btn<'a, M> {
     let padding = match kind {
         Kind::Item { .. } | Kind::Pick { .. } => Padding::from([5, 14]),
-        Kind::Card { .. } | Kind::Dashed => Padding::from(14),
+        Kind::Card { .. } => Padding::from(14),
         Kind::Link => Padding::ZERO,
         Kind::Ghost => Padding::from([5, 8]),
         // `.btn`: height 28, padding 0 11
@@ -153,19 +151,6 @@ pub fn button_style(kind: Kind, status: button::Status) -> button::Style {
                     theme::EDGE_BLUE
                 } else {
                     theme::BORDER
-                },
-                8.0,
-            ),
-            ..base
-        },
-        Kind::Dashed => button::Style {
-            background: Some(Background::Color(theme::BG_RAISE)),
-            text_color: if hover { theme::FG } else { theme::FG_DIM },
-            border: edge(
-                if hover {
-                    theme::BLUE
-                } else {
-                    theme::BORDER_SOFT
                 },
                 8.0,
             ),
@@ -286,18 +271,6 @@ pub fn kbd<'a, M: 'a>(label: &str) -> Element<'a, M> {
         .style(|_| container::Style {
             background: Some(Background::Color(theme::S2)),
             border: edge(theme::S6, 4.0),
-            ..Default::default()
-        })
-        .into()
-}
-
-/// Плашка сводки на Home (`.sum-chip`).
-pub fn sum_chip<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
-    container(content)
-        .padding([5, 12])
-        .style(|_| container::Style {
-            background: Some(Background::Color(theme::S2)),
-            border: edge(theme::S4, 8.0),
             ..Default::default()
         })
         .into()

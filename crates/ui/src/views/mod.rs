@@ -32,7 +32,6 @@ use terminal::terminals;
 
 pub const RAIL_W: f32 = 272.0;
 pub const INSPECTOR_W: f32 = 280.0;
-const CARD_MIN_W: f32 = 260.0;
 
 type El<'a> = Element<'a, Msg>;
 

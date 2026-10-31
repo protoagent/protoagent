@@ -1,6 +1,4 @@
 //! Live data → the B4 view models (`SessionView`, `PrView`). Pure functions, no iced.
-// The B4 screens call these; until they land the binary does not.
-#![allow(dead_code)]
 
 use super::{mb, session_label};
 use crate::data::{self, ProjectState, SessionState};
