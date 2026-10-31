@@ -245,12 +245,12 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .into()
 }
 
-/// What the state button does: Answer opens the terminal (peek is phase C), Restart
-/// resumes, Review opens the session's PR (its terminal when it has none).
+/// What the state button does: Answer opens the peek, Restart resumes, Review opens the session's PR (its terminal when it has none).
 fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Status>) -> Msg {
     let (path, id) = (p.path.clone(), a.id.clone());
     match (state, pr) {
         (SessionState::Error, _) => Msg::RestartAssignment { path, id },
+        (SessionState::Waiting, _) => Msg::PeekAt(id),
         (SessionState::Ready, Some(s)) => Msg::OpenUrl(s.url.clone()),
         _ => Msg::OpenTerminal { path, id },
     }
@@ -258,7 +258,7 @@ fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Sta
 
 fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool) -> El<'a> {
     let state = p.dot_status(a);
-    let gh = app.session_prs(a).first().copied();
+    let gh = app.own_pr(a);
     let pr = gh.and_then(adapt::pr_view);
     let view = adapt::session_view(a, p.info_of(&a.id), state, Some(p), pr.as_ref());
     let row_el = session_row(
@@ -408,7 +408,7 @@ mod tests {
         ));
         assert!(matches!(
             action(SessionState::Waiting, &p, &a, None),
-            Msg::OpenTerminal { .. }
+            Msg::PeekAt(id) if id == "s1"
         ));
         assert!(matches!(
             action(SessionState::Ready, &p, &a, None),

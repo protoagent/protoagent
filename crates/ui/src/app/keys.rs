@@ -146,28 +146,9 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Esc", "close palette / dialog"),
 ];
 
-/// `KEYS` actions that work today; the rest belong to later stages (PR screen, `?` sheet)
-/// and their keys still reach the terminal or nothing.
-const BOUND: &[Action] = &[
-    Action::StepSession,
-    Action::SessionByNumber,
-    Action::NextNeedsMe,
-    Action::PrevNeedsMe,
-    Action::OpenPeek,
-    Action::Close,
-    Action::PickAnswer,
-    Action::SendReply,
-    Action::OpenTerminal,
-    Action::NewTerminal,
-    Action::ToggleInspector,
-    Action::Search,
-    Action::KeySheet,
-];
-
 /// Rows of the "Keyboard shortcuts" list in the settings modal.
 pub(crate) fn hotkey_list() -> impl Iterator<Item = (&'static str, &'static str)> {
     KEYS.iter()
-        .filter(|k| BOUND.contains(&k.2))
         .map(|k| (k.1, k.2.what()))
         .chain(
             HOTKEYS
@@ -199,15 +180,19 @@ impl Hotkey {
 }
 
 impl App {
-    /// The `HOTKEYS` row for this key, if any.
+    /// The `HOTKEYS` row for this key, if any. An overlay takes them all: they act on what
+    /// lies under it (panes, tabs, the session step).
     pub(crate) fn hotkey(&self, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
+        if self.overlay != Overlay::Closed {
+            return None;
+        }
         HOTKEYS
             .iter()
             .find(|h| h.matches(key, m, &self.screen))
             .map(|h| (h.msg)(self))
     }
 
-    /// The message for a `BOUND` table action; None — nothing to do (no such session number).
+    /// The message for a table action; None — nothing to do (no such session number).
     fn action_msg(&self, h: Hit) -> Option<Msg> {
         match h.action {
             Action::StepSession => Some(Msg::StepSession(h.n)),
@@ -236,7 +221,9 @@ impl App {
             Action::ToggleInspector => Some(Msg::ToggleInspector),
             Action::Search => Some(Msg::PaletteOpen),
             Action::KeySheet => Some(Msg::ToggleKeys),
-            _ => None,
+            Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
+                self.pr_key(h.action)
+            }
         }
     }
 
@@ -245,8 +232,11 @@ impl App {
         match &self.overlay {
             Overlay::Peek(_) => Ctx::Peek,
             Overlay::Queue => Ctx::Screen,
-            Overlay::Closed if self.screen == Screen::Terminal => Ctx::Terminal,
-            Overlay::Closed => Ctx::Screen,
+            Overlay::Closed => match self.screen {
+                Screen::Terminal => Ctx::Terminal,
+                Screen::Prs(..) => Ctx::Pr,
+                _ => Ctx::Screen,
+            },
         }
     }
 
@@ -276,8 +266,17 @@ impl App {
             return Task::none();
         }
         let ctx = self.key_ctx();
-        if let Some(h) = keys_table::hit(&key, &typed, m, ctx).filter(|h| BOUND.contains(&h.action))
-        {
+        if let (Ctx::Pr, Screen::Prs(path, _)) = (ctx, &self.screen) {
+            match key {
+                Key::Named(Named::ArrowDown) if m.is_empty() => return Task::done(Msg::PrMove(1)),
+                Key::Named(Named::ArrowUp) if m.is_empty() => return Task::done(Msg::PrMove(-1)),
+                Key::Named(Named::Escape) => {
+                    return Task::done(Msg::OpenProject(path.clone()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(h) = keys_table::hit(&key, &typed, m, ctx) {
             return self.action_msg(h).map_or(Task::none(), Task::done);
         }
         if let Some(msg) = self.hotkey(&key, m) {
@@ -411,6 +410,32 @@ mod tests {
     }
 
     #[test]
+    fn overlay_takes_hotkeys_from_the_terminal() {
+        let close = Key::Character("W".into());
+        let mods = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let mut app = App {
+            screen: Screen::Terminal,
+            ..App::default()
+        };
+        assert!(app.hotkey(&close, mods).is_some());
+        app.overlay = Overlay::Peek("s".into());
+        assert!(app.hotkey(&close, mods).is_none());
+        app.overlay = Overlay::Queue;
+        assert!(app.hotkey(&close, mods).is_none());
+    }
+
+    #[test]
+    fn pr_screen_keys_yield_to_an_overlay() {
+        let mut app = App {
+            screen: Screen::Prs("/p".into(), "s".into()),
+            ..App::default()
+        };
+        assert_eq!(app.key_ctx(), Ctx::Pr);
+        app.overlay = Overlay::Queue;
+        assert_eq!(app.key_ctx(), Ctx::Screen);
+    }
+
+    #[test]
     fn question_mark_toggles_the_key_sheet() {
         let mut app = App::default();
         let q = || Key::Character("?".into());
@@ -426,8 +451,8 @@ mod tests {
     #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 26);
+        assert_eq!(list.len(), 30);
         assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[25], ("Esc", "close palette / dialog"));
+        assert_eq!(list[29], ("Esc", "close palette / dialog"));
     }
 }

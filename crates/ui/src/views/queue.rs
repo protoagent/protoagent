@@ -1,15 +1,15 @@
 //! Queue and peek overlays (SYSTEM.md §5): answer a session without leaving the screen.
 
 use super::adapt::{pr_view, session_view};
-use super::inspector::tail_lines;
+use super::inspector::{error_block, tail_lines};
 use super::rail::needs_me;
 use super::*;
 use crate::data::SessionState;
 use crate::keys_table::{key_of, Action};
 use crate::Overlay;
 use components::{
-    btn, chip, edge, gh_box, hline, icon_btn, id as mono, kbd, pr_row, semi, session_row,
-    state_block, t, Block, Kind, PrOpt, RowCtx, Var, ICON_TERM,
+    btn, chip, edge, gh_box, hline, icon_btn, id as mono, kbd, pr_row, semi, session_row, t, Kind,
+    PrOpt, RowCtx, Var, ICON_TERM,
 };
 use iced::widget::text::{Rich, Span};
 use iced::widget::{button, column, mouse_area, opaque, span, stack, text_input};
@@ -167,7 +167,7 @@ fn queue_panel(app: &App) -> El<'_> {
 }
 
 fn view_of(app: &App, c: &HomeCard, a: &Assignment) -> components::SessionView {
-    let pr = app.session_prs(a).first().and_then(|s| pr_view(s));
+    let pr = app.own_pr(a).and_then(pr_view);
     session_view(
         a,
         app.live.info_of(&a.id),
@@ -327,26 +327,15 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
             )
         }
         SessionState::Error => (
-            container(state_block(Block::Error {
-                title: v.why.clone(),
-                lines: tail_lines(tail(screen, ERROR_ROWS).to_vec()),
-                restart: Msg::RestartAssignment {
-                    path: c.path.clone(),
-                    id: a.id.clone(),
-                },
+            container(error_block(
+                &c.path,
+                app.states.get(&c.path).map_or(&[], |p| &p.profiles),
+                a,
+                v.name.clone(),
+                v.why.clone(),
+                tail_lines(tail(screen, ERROR_ROWS).to_vec()),
                 terminal,
-                fork: if a.agent_session_id.is_empty() {
-                    Msg::Noop
-                } else {
-                    Msg::AdoptSession {
-                        path: c.path.clone(),
-                        agent: a.agent.clone(),
-                        id: a.agent_session_id.clone(),
-                        title: v.name.clone(),
-                        fork: true,
-                    }
-                },
-            }))
+            ))
             .padding([SP3, SP4])
             .into(),
             &leave,
@@ -374,6 +363,7 @@ pub fn overlay(app: &App) -> Option<El<'_>> {
         Overlay::Closed => return None,
         Overlay::Queue => (queue_panel(app), 44.0, 460.0, Some(220.0)),
         Overlay::Peek(id) => {
+            // a session gone between updates: `sync_overlay` closes the peek
             let (c, a) = app.session_ref(id)?;
             (peek_panel(app, c, a), 88.0, 800.0, None)
         }
@@ -449,11 +439,31 @@ impl App {
                 self.peek_reply.clear();
             }
         }
+        if next == Overlay::Closed {
+            self.queue_filter = None;
+        }
         self.overlay = next;
+    }
+
+    /// After every update: a peeked session that is gone closes the peek (the keys must not
+    /// stay in `Ctx::Peek`), a filter whose chip is gone falls back to All.
+    pub(crate) fn sync_overlay(&mut self) {
+        if matches!(&self.overlay, Overlay::Peek(id) if self.session_ref(id).is_none()) {
+            self.set_overlay(Overlay::Closed);
+        }
+        if let Some(k) = self.queue_filter {
+            let state = |i: &str| self.session_ref(i).map(|(_, a)| self.live.dot_status(a));
+            if !self.needs_list().iter().any(|(_, i)| state(i) == Some(k)) {
+                self.queue_filter = None;
+            }
+        }
     }
 
     /// Answer options on the peeked session's screen.
     pub(crate) fn peek_options(&self) -> Vec<(String, String)> {
+        if self.peek_sent {
+            return Vec::new();
+        }
         let lines: Vec<String> = self
             .peek_screen
             .1
@@ -484,7 +494,8 @@ impl App {
         }
     }
 
-    fn send_input(id: String, data: Vec<u8>, enter: bool) -> Task<Msg> {
+    /// `keep`: the reply text to hand back if sending fails.
+    fn send_input(id: String, data: Vec<u8>, enter: bool, keep: String) -> Task<Msg> {
         let i = id.clone();
         crate::perform(
             move || {
@@ -497,7 +508,10 @@ impl App {
                 }
                 Ok(String::new())
             },
-            move |r| crate::done(r, Some(id)),
+            move |r| match r {
+                Err(e) if !keep.is_empty() => Msg::PeekReplyFailed(id, keep, format!("{e:#}")),
+                r => crate::done(r, Some(id)),
+            },
         )
     }
 
@@ -538,12 +552,20 @@ impl App {
             Msg::PeekScreen(id, rows) => {
                 if peeked.as_deref() == Some(&id) {
                     self.peek_screen = (id, rows);
+                    self.peek_sent = false;
                 }
             }
             Msg::PeekReply(s) => self.peek_reply = s,
             Msg::PeekSend(key) => {
-                if let Some(id) = peeked {
-                    return Self::send_input(id, key.into_bytes(), false);
+                let Some((_, a)) = peeked.as_deref().and_then(|id| self.session_ref(id)) else {
+                    return Task::none();
+                };
+                let waiting = self.live.dot_status(a) == SessionState::Waiting;
+                if waiting && self.peek_options().iter().any(|(k, _)| *k == key) {
+                    let id = a.id.clone();
+                    // the menu is spent until the next screen: a double press sends nothing
+                    self.peek_sent = true;
+                    return Self::send_input(id, key.into_bytes(), false, String::new());
                 }
             }
             Msg::PeekSubmit => {
@@ -557,8 +579,14 @@ impl App {
                 let id = a.id.clone();
                 let text = std::mem::take(&mut self.peek_reply);
                 if !text.trim().is_empty() {
-                    return Self::send_input(id, text.into_bytes(), true);
+                    return Self::send_input(id, text.clone().into_bytes(), true, text);
                 }
+            }
+            Msg::PeekReplyFailed(id, text, e) => {
+                if peeked.as_deref() == Some(&id) && self.peek_reply.is_empty() {
+                    self.peek_reply = text;
+                }
+                return Task::done(Msg::Done(Err(e), Some(id)));
             }
             _ => {}
         }
@@ -646,6 +674,71 @@ mod tests {
         let _ = app.handle_queue(Msg::OverlayClose);
         assert_eq!(app.overlay, Overlay::Closed);
         assert_eq!(app.needs_list().len(), 1);
+    }
+
+    /// Session "a" waits on a two-option menu, peeked.
+    fn waiting() -> App {
+        let mut app = app(&["a"]);
+        app.live.daemon_status[0].idle = false;
+        app.live.daemon_status[0].waiting_since = "2026-10-27T10:00:00Z".into();
+        app.live.review.clear();
+        let _ = app.handle_queue(Msg::PeekAt("a".into()));
+        let rows = vec![line("Proceed?"), line("❯ 1. Yes"), line("  2. No")];
+        let _ = app.handle_queue(Msg::PeekScreen("a".into(), rows));
+        app
+    }
+
+    #[test]
+    fn an_answer_goes_once_and_only_to_a_waiting_session() {
+        let mut app = waiting();
+        assert_eq!(app.peek_options().len(), 2);
+        let screen = app.peek_screen.1.clone();
+        let _ = app.handle_queue(Msg::PeekSend("1".into()));
+        assert!(app.peek_sent && app.peek_options().is_empty());
+        assert_eq!(app.peek_screen.1, screen, "the screen stays on view");
+        let _ = app.handle_queue(Msg::PeekScreen("a".into(), screen));
+        assert!(!app.peek_sent, "a fresh screen brings the options back");
+
+        app.live.daemon_status[0].waiting_since.clear();
+        let _ = app.handle_queue(Msg::PeekSend("1".into()));
+        assert!(!app.peek_sent, "not waiting: nothing sent");
+    }
+
+    #[test]
+    fn failed_reply_comes_back_unless_retyped() {
+        let mut app = waiting();
+        let failed = |s: &str| Msg::PeekReplyFailed("a".into(), s.into(), "e".into());
+        let _ = app.handle_queue(failed("hello"));
+        assert_eq!(app.peek_reply, "hello");
+        app.peek_reply = "newer".into();
+        let _ = app.handle_queue(failed("hello"));
+        assert_eq!(app.peek_reply, "newer");
+    }
+
+    #[test]
+    fn gone_session_closes_the_peek() {
+        let mut app = app(&["a"]);
+        let _ = app.handle_queue(Msg::PeekAt("a".into()));
+        app.sync_overlay();
+        assert_eq!(app.overlay, Overlay::Peek("a".into()));
+        app.home.cards.clear();
+        app.sync_overlay();
+        assert_eq!(app.overlay, Overlay::Closed);
+    }
+
+    #[test]
+    fn queue_filter_resets_with_its_chip_and_on_close() {
+        let mut app = app(&["a"]);
+        let _ = app.handle_queue(Msg::ToggleQueue);
+        let _ = app.handle_queue(Msg::QueueFilter(Some(SessionState::Ready)));
+        app.sync_overlay();
+        assert_eq!(app.queue_filter, Some(SessionState::Ready));
+        let _ = app.handle_queue(Msg::QueueFilter(Some(SessionState::Error)));
+        app.sync_overlay();
+        assert_eq!(app.queue_filter, None, "no chip for Error");
+        let _ = app.handle_queue(Msg::QueueFilter(Some(SessionState::Ready)));
+        let _ = app.handle_queue(Msg::OverlayClose);
+        assert_eq!(app.queue_filter, None);
     }
 
     #[test]

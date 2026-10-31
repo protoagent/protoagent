@@ -804,7 +804,7 @@ impl App {
                     lines: term_lines(s.term),
                     restart: Msg::Noop,
                     terminal: Msg::Noop,
-                    fork: Msg::Noop,
+                    fork: Some(Msg::Noop),
                 }));
             }
             pane = pane.push(self.pr_area(&list));
@@ -1352,7 +1352,7 @@ impl App {
                     lines: term_lines(s.term),
                     restart: Msg::Noop,
                     terminal: Msg::Noop,
-                    fork: Msg::Noop,
+                    fork: Some(Msg::Noop),
                 }))
                 .padding([SP3, SP4])
                 .into(),

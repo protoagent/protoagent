@@ -7,6 +7,7 @@ mod modal;
 mod nav;
 mod palette;
 mod panes;
+mod prs;
 mod sessions;
 mod term;
 mod view;
@@ -14,4 +15,5 @@ mod window;
 
 pub(crate) use gh::{Gh, GhFetch};
 pub(crate) use keys::hotkey_list;
+pub(crate) use prs::PrsUi;
 pub(crate) use sessions::{ensure_and_record, step};

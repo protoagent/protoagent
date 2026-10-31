@@ -65,7 +65,8 @@ pub enum Block<'a, M> {
         lines: Vec<(String, bool)>,
         restart: M,
         terminal: M,
-        fork: M,
+        /// None: the agent cannot fork this session, no button
+        fork: Option<M>,
     },
 }
 
@@ -120,6 +121,14 @@ pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
                     .into_iter()
                     .map(|(s, bold)| t(s, T_META, if bold { FG } else { FG_2 }).font(MONO).into()),
             );
+            let mut buttons = row![
+                btn("Restart", Kind::Primary, true, None, restart),
+                btn("Open terminal", Kind::Normal, true, None, terminal),
+            ]
+            .spacing(SP2);
+            if let Some(f) = fork {
+                buttons = buttons.push(btn("Fork", Kind::Quiet, true, None, f));
+            }
             let c = column![
                 row![state_mark(SessionState::Error), semi(title, T_BODY, ERR_T)]
                     .spacing(SP2)
@@ -128,12 +137,7 @@ pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
                     .padding([SP2, SP3])
                     .width(Length::Fill)
                     .clip(true),
-                row![
-                    btn("Restart", Kind::Primary, true, None, restart),
-                    btn("Open terminal", Kind::Normal, true, None, terminal),
-                    btn("Fork", Kind::Quiet, true, None, fork)
-                ]
-                .spacing(SP2)
+                buttons
             ]
             .spacing(SP2);
             boxed(c, ERR_B, ERR_B, R_L)

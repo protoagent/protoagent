@@ -77,7 +77,7 @@ pub struct PrView {
     pub ci: Ci,
     pub add: u32,
     pub del: u32,
-    /// "6m", "2d"
+    /// since the last update: "6m", "2d", "now", "—" when unknown
     pub age: String,
     /// who opened it (the user, for their own sessions)
     pub author: String,
@@ -87,13 +87,40 @@ pub struct PrView {
 }
 
 impl PrView {
-    /// state as the row shows it: CI failing outranks the review state
+    /// state as the row shows it: CI failing outranks the review state, not a draft or a
+    /// merged PR (as `github::classify`)
     pub fn state(&self) -> PrState {
         match (self.review, self.ci) {
-            (PrState::Merged, _) => PrState::Merged,
+            (s @ (PrState::Merged | PrState::Draft), _) => s,
             (_, Ci::Fail) => PrState::CiFailing,
             (s, _) => s,
         }
+    }
+}
+
+/// A `data::ago` age as a phrase: "5m ago", "now"; empty when the time is unknown.
+pub fn ago_phrase(age: &str) -> String {
+    match age {
+        "" | "—" => String::new(),
+        "now" => "now".into(),
+        a => format!("{a} ago"),
+    }
+}
+
+/// The row's meta line. `age` dates the last update, not the opening or the merge.
+fn meta_text(p: &PrView, narrow: bool, has_review: bool) -> String {
+    let who = match (narrow, p.review) {
+        (true, PrState::Merged) => " · merged".to_string(),
+        (true, _) if has_review => String::new(),
+        (true, _) => " · open".to_string(),
+        (false, PrState::Merged) => format!(" by {} · merged", p.author),
+        (false, _) => format!(" by {}", p.author),
+    };
+    let when = ago_phrase(&p.age);
+    if when.is_empty() {
+        format!("#{}{who}", p.number)
+    } else {
+        format!("#{}{who} · updated {when}", p.number)
     }
 }
 
@@ -103,6 +130,10 @@ pub struct PrOpt {
     pub narrow: bool,
     pub diff: bool,
     pub kbd: bool,
+    /// keyboard cursor is on this row
+    pub selected: bool,
+    /// the action button is unavailable (Merge without `mergeable: MERGEABLE`)
+    pub action_off: bool,
 }
 
 pub fn pr_icon<'a, M: 'a>(review: PrState) -> Element<'a, M> {
@@ -147,20 +178,7 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
         title = title.push(ci);
     }
     let has_review = review::<M>(p.review).is_some();
-    let meta_txt = if o.narrow {
-        let kind = if has_review {
-            ""
-        } else if p.review == PrState::Merged {
-            " · merged"
-        } else {
-            " · open"
-        };
-        format!("#{}{kind} {} ago", p.number, p.age)
-    } else if p.review == PrState::Merged {
-        format!("#{} by {} was merged {} ago", p.number, p.author, p.age)
-    } else {
-        format!("#{} opened {} ago by {}", p.number, p.age, p.author)
-    };
+    let meta_txt = meta_text(p, o.narrow, has_review);
     let mut meta = row![].spacing(SP1).align_y(Alignment::Center);
     let dot = || t(" · ", T_META, FG_3);
     if o.narrow {
@@ -195,7 +213,12 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
         right = right.push(avatar(&p.reviewer));
     }
     if let Some((a, k)) = p.state().action() {
-        right = right.push(btn(a, Kind::Normal, true, o.kbd.then_some(k), action));
+        let b = btn(a, Kind::Normal, true, o.kbd.then_some(k), action);
+        right = right.push(if o.action_off {
+            b.on_press_maybe(None)
+        } else {
+            b
+        });
     }
     let body = column![title, container(meta).clip(true)]
         .spacing(2)
@@ -211,7 +234,7 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     .spacing(SP2)
     .align_y(Alignment::Start)
     .padding([SP2, SP3]);
-    area(r, false, press).width(Length::Fill).into()
+    area(r, o.selected, press).width(Length::Fill).into()
 }
 
 /// GitHub's bordered list: rows split by lines, optional header strip
@@ -339,4 +362,50 @@ pub fn verdict<'a, M: 'a>(v: Verdict, text: String) -> Element<'a, M> {
         r = r.push(oi(ic, c, 12.0));
     }
     r.push(t(text, T_META, c)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(review: PrState, ci: Ci, age: &str) -> PrView {
+        PrView {
+            number: 7,
+            title: String::new(),
+            review,
+            ci,
+            add: 0,
+            del: 0,
+            age: age.into(),
+            author: "mike".into(),
+            reviewer: String::new(),
+            comments: 0,
+        }
+    }
+
+    #[test]
+    fn draft_and_merged_win_over_failing_ci() {
+        let st = |r| view(r, Ci::Fail, "").state();
+        assert_eq!(st(PrState::Draft), PrState::Draft);
+        assert_eq!(st(PrState::Merged), PrState::Merged);
+        assert_eq!(st(PrState::Approved), PrState::CiFailing);
+    }
+
+    #[test]
+    fn meta_dates_the_update() {
+        let m = |r, age, narrow, has| meta_text(&view(r, Ci::None, age), narrow, has);
+        let open = PrState::ReviewRequired;
+        assert_eq!(m(open, "5m", false, true), "#7 by mike · updated 5m ago");
+        assert_eq!(m(open, "now", false, true), "#7 by mike · updated now");
+        assert_eq!(m(open, "—", false, true), "#7 by mike");
+        assert_eq!(
+            m(PrState::Merged, "2d", false, false),
+            "#7 by mike · merged · updated 2d ago"
+        );
+        assert_eq!(
+            m(PrState::Merged, "2d", true, false),
+            "#7 · merged · updated 2d ago"
+        );
+        assert_eq!(m(PrState::Approved, "now", true, true), "#7 · updated now");
+    }
 }
