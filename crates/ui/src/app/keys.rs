@@ -152,6 +152,7 @@ const BOUND: &[Action] = &[
     Action::StepSession,
     Action::SessionByNumber,
     Action::OpenTerminal,
+    Action::NewTerminal,
     Action::ToggleInspector,
     Action::Search,
 ];
@@ -207,22 +208,15 @@ impl App {
                 let (path, id) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
                 Some(Msg::OpenTerminal { path, id })
             }
-            Action::OpenTerminal => Some(self.open_terminal_msg()),
+            // Enter: the selected session's terminal; nothing selected — nothing to open
+            Action::OpenTerminal => {
+                let (path, id) = self.selected.clone()?;
+                Some(Msg::OpenTerminal { path, id })
+            }
+            Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::ToggleInspector),
             Action::Search => Some(Msg::PaletteOpen),
             _ => None,
-        }
-    }
-
-    /// Ctrl T: the selected session's terminal; in the terminal or with nothing selected,
-    /// a new terminal in the current project (the old Ctrl T).
-    fn open_terminal_msg(&self) -> Msg {
-        match &self.selected {
-            Some((path, id)) if self.screen != Screen::Terminal => Msg::OpenTerminal {
-                path: path.clone(),
-                id: id.clone(),
-            },
-            _ => self.new_terminal_msg(),
         }
     }
 
@@ -331,11 +325,55 @@ mod tests {
         }
     }
 
+    /// One key — one action: Ctrl T always makes a new terminal, Enter opens the selected one.
+    #[test]
+    fn ctrl_t_is_new_terminal_enter_opens_selected() {
+        let msg = |app: &App, key: Key, m: keyboard::Modifiers| {
+            let ctx = if app.screen == Screen::Terminal {
+                Ctx::Terminal
+            } else {
+                Ctx::Screen
+            };
+            keys_table::hit(&key, &key, m, ctx)
+                .and_then(|h| app.action_msg(h))
+                .map(|m| format!("{m:?}"))
+        };
+        let ctrl_t = |app: &App| msg(app, Key::Character("t".into()), keyboard::Modifiers::CTRL);
+        let enter = |app: &App| msg(app, Key::Named(Named::Enter), keyboard::Modifiers::empty());
+        let sel = App {
+            selected: Some(("/p".into(), "s1".into())),
+            ..App::default()
+        };
+        let new = Some(format!("{:?}", sel.new_terminal_msg()));
+        assert_eq!(ctrl_t(&sel), new);
+        assert_eq!(
+            enter(&sel),
+            Some(format!(
+                "{:?}",
+                Msg::OpenTerminal {
+                    path: "/p".into(),
+                    id: "s1".into()
+                }
+            ))
+        );
+        assert_eq!(enter(&App::default()), None);
+        let term = App {
+            screen: Screen::Terminal,
+            ..sel
+        };
+        assert_eq!(
+            ctrl_t(&term),
+            Some(format!("{:?}", term.new_terminal_msg()))
+        );
+        // Enter in the terminal goes to the agent
+        assert_eq!(enter(&term), None);
+    }
+
     #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 18);
+        assert_eq!(list.len(), 19);
         assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[17], ("Esc", "close palette / dialog"));
+        assert_eq!(list[18], ("Esc", "close palette / dialog"));
     }
 }
