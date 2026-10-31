@@ -1,6 +1,6 @@
 # План: интеграция с GitHub — расширенные артефакты PR/issue
 
-Версия: 1.2 (2026-10-28) · Статус: фазы 1–2 сделаны (GraphQL, цепочка токенов без device flow, кэш), остальное — план
+Версия: 1.3 (2026-10-30) · Статус: фазы 1–2 сделаны (GraphQL, цепочка токенов без device flow, кэш), остальное — план
 Основание: обсуждение 2026-10-25 (метаданные в рельсе, diff→PR), код артефактов `crates/core/src/extract.rs`.
 
 ---
@@ -44,8 +44,9 @@ The smallest useful slice, shipped before phases 1–5:
 
 То же для issue: открыт/закрыт, метки, исполнитель.
 
-**Не цели v1:** действия над PR из protoagent (merge, approve, комментарии), GitLab,
-уведомления при закрытом окне (см. §11).
+**Не цели v1:** действия над PR из protoagent (approve, комментарии, re-run CI), GitLab,
+уведомления при закрытом окне (см. §11). Исключение — два явных действия с экрана PR
+(решение 2026-10-30, `docs/ui/REDESIGN.md`): **Merge** и **Send log**, см. §9.
 
 ---
 
@@ -303,8 +304,24 @@ Sign in with GitHub
 - Токен: только в памяти процесса UI и в системном keychain (свой). Не пишется в
   `~/.protoagent`, логи, события, `ui.json`; не передаётся демону и нодам fleet.
 - Запросы только на `api.github.com` (и `github.com/login/*` для device flow), TLS.
-- Только чтение: ни одной мутации GraphQL в v1.
-- Минимальные права: см. открытый вопрос OAuth App vs GitHub App (§3).
+  Исключение — лог job: REST отвечает 302 на подписанный URL хранилища логов Actions,
+  по нему идём **без** заголовка `Authorization`.
+- **v1 только читает, кроме двух явных действий пользователя** (решение 2026-10-30):
+  - **Merge** (клавиша M на экране PR) — единственная мутация GraphQL, `mergePullRequest`.
+    Только после подтверждения в окне приложения (необратимо) и только когда GraphQL
+    вернул `mergeable: MERGEABLE`; иначе действие недоступно. Метод — первый разрешённый
+    в настройках репозитория в порядке `mergeCommitAllowed` → `squashMergeAllowed` →
+    `rebaseMergeAllowed` (MERGE → SQUASH → REBASE, порядок кнопки GitHub); окно
+    подтверждения называет метод. Права: classic-токен — `repo` (`public_repo` для
+    публичных); fine-grained / GitHub App — Contents: write (и Pull requests: write).
+  - **Send log** (клавиша L) — хвост лога упавшего job, REST
+    `GET /repos/{o}/{r}/actions/jobs/{id}/logs`, уходит вводом в сессию агента. В GitHub
+    ничего не пишет; права: classic — `repo` для приватных, fine-grained — Actions: read.
+  - Review (R) и Open (Enter) только открывают PR в браузере — токен не нужен.
+  - Нет прав (403 / `FORBIDDEN`) — действие показывает причину, остальной GitHub работает.
+    Токен `gh auth token` обычно уже со scope `repo`.
+- Минимальные права для чтения: см. открытый вопрос OAuth App vs GitHub App (§3);
+  GitHub App для Merge нужен Contents: write.
 - Токены `gh`/git не сохраняются и не копируются — только читаются при старте.
 
 ---
@@ -339,4 +356,5 @@ Sign in with GitHub
 3. **Уведомления** «PR смержен / CI упал / просят изменений» — тогда опрос переезжает
    в демон (работает без окна) и связывается с моделью внимания.
 4. Другие виды артефактов: CI-раны (Actions), Linear, Sentry.
-5. Действия из карточки (merge, re-run CI) — требуют прав на запись; v2.
+5. Прочие действия из карточки (approve, re-run CI, комментарии) — v2. Merge и Send log
+   решены (§9).

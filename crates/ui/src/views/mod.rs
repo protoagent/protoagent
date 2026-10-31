@@ -2,7 +2,7 @@
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
-use crate::w::{self, Kind as B};
+use crate::w;
 use crate::{App, Conn, InspectorTab, Msg, Screen, TermScreen};
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
@@ -25,14 +25,13 @@ use header::header;
 use history::history;
 use home::home;
 use inspector::inspector;
-use inspector::{bytes, mb};
+use inspector::mb;
 use project::{project, session_label};
 use rail::rail;
 use terminal::terminals;
 
 pub const RAIL_W: f32 = 272.0;
 pub const INSPECTOR_W: f32 = 280.0;
-const CARD_MIN_W: f32 = 260.0;
 
 type El<'a> = Element<'a, Msg>;
 
@@ -88,65 +87,6 @@ fn drag_handle<'a>(left: bool) -> El<'a> {
     .into()
 }
 
-/// Иконка-кнопка с подсказкой при наведении.
-fn icon_btn<'a>(glyph: &'a str, hint: &'a str, m: Msg) -> El<'a> {
-    hinted(
-        w::btn_text(glyph, 14.0, B::Ghost)
-            .on_press(m)
-            .padding([1, 6])
-            .into(),
-        hint,
-    )
-}
-
-/// Значок ресурса в шапке панели: глиф + значение, подсказка при наведении.
-fn res_stat<'a>(glyph: &'a str, value: String, hint: &'a str) -> El<'a> {
-    hinted(
-        row![
-            w::t(glyph, 12.0, theme::FG_FAINT),
-            w::t(value, 11.0, theme::FG_DIM).font(theme::MONO)
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center)
-        .into(),
-        hint,
-    )
-}
-
-/// CPU / RAM / диск дерева процессов сессии — шапка панели и строка таблицы.
-fn res_stats<'a>(i: &protoagent_protocol::SessionInfo) -> Row<'a, Msg> {
-    row![
-        res_stat("◔", format!("{}%", i.cpu_pct), "CPU load, % of one core"),
-        res_stat("▤", mb(i.rss_kb), "RAM (RSS of process tree)"),
-        res_stat(
-            "⇅",
-            format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
-            "Disk read / written this run",
-        ),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-}
-
-fn hinted<'a>(el: El<'a>, hint: impl Into<String>) -> El<'a> {
-    iced::widget::tooltip(
-        el,
-        container(w::t(hint, 11.0, theme::FG))
-            .padding([3, 8])
-            .style(|_| container::Style {
-                background: Some(theme::BG_RAISE.into()),
-                border: iced::Border {
-                    color: theme::BORDER,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            }),
-        iced::widget::tooltip::Position::Bottom,
-    )
-    .into()
-}
-
 fn loading<'a>() -> El<'a> {
     container(w::t("loading…", 13.0, theme::FG_DIM))
         .padding(18)
@@ -154,16 +94,6 @@ fn loading<'a>() -> El<'a> {
 }
 
 // ═══ helpers ═══
-
-/// Строка во всю доступную ширину, обрезанная с «…» по реальной ширине текста.
-fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
-    fit_text_font(s, size, color, theme::SANS)
-}
-
-/// `fit_text` in the given font (the cut is measured with that font, and cached).
-fn fit_text_font<'a>(s: String, size: f32, color: iced::Color, font: iced::Font) -> El<'a> {
-    components::fit(s, size, color, font)
-}
 
 pub fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {

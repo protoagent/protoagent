@@ -219,6 +219,10 @@ pub enum Msg {
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
     ArtFilter(Option<String>),
+    /// inspector PR group: show all its PRs / only the first three
+    InspectorExpand(protoagent_ui_lib::model::PrState),
+    /// screen tail of an errored session for the inspector: (run key, lines)
+    InspectorTail(String, Vec<(String, bool)>),
     /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
     ShowLimits {
         path: String,
@@ -308,6 +312,10 @@ pub struct App {
     pub window_focused: bool,
     pub inspector_tab: InspectorTab,
     pub art_filter: Option<String>,
+    /// inspector PR groups shown in full
+    pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
+    /// screen tail of the inspected errored session: (run key, lines)
+    pub insp_tail: (String, Vec<(String, bool)>),
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
@@ -374,6 +382,8 @@ impl Default for App {
             window_focused: true,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
+            insp_open: Vec::new(),
+            insp_tail: Default::default(),
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
@@ -658,7 +668,7 @@ impl App {
         let tick = matches!(msg, Msg::Tick);
         let mut task = self.handle(msg);
         if tick {
-            task = Task::batch([task, self.gh_poll()]);
+            task = Task::batch([task, self.gh_poll(), self.insp_tail_poll()]);
         }
         for st in self.states.values_mut().chain([&mut self.live]) {
             if st.review != self.gh.review {
@@ -683,6 +693,21 @@ impl App {
             }
             Msg::ProjectTab(t) => {
                 self.project_tab = t;
+                Task::none()
+            }
+            Msg::InspectorExpand(k) => {
+                match self.insp_open.iter().position(|x| *x == k) {
+                    Some(i) => {
+                        self.insp_open.remove(i);
+                    }
+                    None => self.insp_open.push(k),
+                }
+                Task::none()
+            }
+            Msg::InspectorTail(key, lines) => {
+                if self.insp_tail.0 == key {
+                    self.insp_tail.1 = lines;
+                }
                 Task::none()
             }
             msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),

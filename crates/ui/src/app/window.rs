@@ -45,6 +45,16 @@ impl App {
                         }),
                         None => Task::none(),
                     },
+                    // `term:<path>#<id>[,<id>…]`: open those sessions' terminals, one tab each
+                    Ok(d) if d.starts_with("term:") => {
+                        let (path, ids) = d["term:".len()..].split_once('#').unwrap_or(("", ""));
+                        Task::batch(ids.split(',').map(|id| {
+                            Task::done(Msg::OpenTerminal {
+                                path: path.to_string(),
+                                id: id.to_string(),
+                            })
+                        }))
+                    }
                     // `project:<path>[#<assignment id>]`: open a project (and select a session)
                     Ok(d) if d.starts_with("project:") => {
                         let (path, id) = d["project:".len()..]
