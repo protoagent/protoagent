@@ -214,6 +214,7 @@ pub enum Msg {
     // вид
     ToggleRail,
     ToggleInspector,
+    ToggleKeys,
     ToggleDensity,
     ToggleNotify,
     InspectorTab(InspectorTab),
@@ -788,6 +789,7 @@ impl App {
             | Msg::ModalDesc(..)
             | Msg::CloseModal
             | Msg::OpenSettings
+            | Msg::ToggleKeys
             | Msg::SetScale(..)
             | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
             msg @ (Msg::TermOutput(..)

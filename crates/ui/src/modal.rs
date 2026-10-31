@@ -2,9 +2,9 @@
 //! Esc или клик мимо — закрыть.
 
 use crate::w::{self, Kind as B};
-use iced::widget::{column, container, mouse_area, opaque, row, text_input};
-use iced::{Alignment, Element, Length};
-use protoagent_ui_lib::theme;
+use iced::widget::{column, container, mouse_area, opaque, row, space, text_input};
+use iced::{Alignment, Element, Length, Padding};
+use protoagent_ui_lib::{components, theme};
 
 use crate::Msg;
 
@@ -39,6 +39,8 @@ pub enum Kind {
     Settings,
     /// настройки запуска новых сессий claude
     Launch,
+    /// the `?` key sheet
+    Keys,
 }
 
 /// Поля ввода модалки: имя (Pin/Init) и описание (Init).
@@ -352,6 +354,7 @@ pub fn view<'a>(
             .spacing(12)
             .into()
         }
+        Kind::Keys => keys_sheet(),
         Kind::Init { path } => {
             let submit = Msg::InitProject {
                 path: path.clone(),
@@ -390,23 +393,75 @@ pub fn view<'a>(
     };
 
     let card = w::panel(body, theme::BG_RAISE, theme::BORDER, 10.0)
-        .padding(if matches!(kind, Kind::Launch) { 4 } else { 20 })
+        .padding(match kind {
+            Kind::Launch => 4,
+            Kind::Keys => 0,
+            _ => 20,
+        })
         .width(match kind {
             Kind::Settings => 520,
             Kind::Launch => 380,
+            Kind::Keys => 640,
             _ => 440,
         });
+    let keys = matches!(kind, Kind::Keys);
     mouse_area(
         container(opaque(card))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
+            .align_y(if keys {
+                Alignment::Start
+            } else {
+                Alignment::Center
+            })
+            .padding(Padding::ZERO.top(if keys { 120 } else { 0 }))
             .style(|_| container::Style {
                 background: Some(theme::BACKDROP.into()),
                 ..Default::default()
             }),
     )
     .on_press(Msg::CloseModal)
+    .into()
+}
+
+/// Two columns of `KEYS` groups, as the `.keys` overlay in the mockup.
+fn keys_sheet<'a>() -> Element<'a, Msg> {
+    use components::{btn, hline, kbd, label, semi, t};
+    use theme::{FG, FG_2, SP1, SP3, SP4, SP5, T_META, T_TITLE};
+    let block = |(title, rows): (&'static str, Vec<(&'static str, &'static str)>)| {
+        let mut c = column![label(title)].spacing(SP1).width(Length::Fill);
+        for (key, what) in rows {
+            c = c.push(
+                row![t(what, T_META, FG_2), space::horizontal(), kbd(key)]
+                    .align_y(Alignment::Center)
+                    .padding([2.0, 0.0]),
+            );
+        }
+        c
+    };
+    let mut grid = column![].spacing(SP4);
+    let groups = crate::keys_table::sheet();
+    for pair in groups.chunks(2) {
+        let mut r = row![].spacing(SP5);
+        for g in pair {
+            r = r.push(block(g.clone()));
+        }
+        if pair.len() == 1 {
+            r = r.push(space::horizontal());
+        }
+        grid = grid.push(r);
+    }
+    column![
+        row![
+            semi("Keyboard", T_TITLE, FG),
+            space::horizontal(),
+            btn("Esc", components::Kind::Quiet, true, None, Msg::CloseModal)
+        ]
+        .align_y(Alignment::Center)
+        .padding([SP3, SP4]),
+        hline(),
+        container(grid).padding(SP4)
+    ]
     .into()
 }

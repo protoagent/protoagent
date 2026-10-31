@@ -84,8 +84,16 @@ pub(super) fn home(app: &App) -> El<'_> {
         .collect();
     let need_list = if rows.is_empty() {
         state_block(Block::Empty {
-            title: "All clear".into(),
-            why: "Agents that ask, fail or finish show up here.".into(),
+            title: if all.is_empty() {
+                "No sessions yet".into()
+            } else {
+                "All clear".into()
+            },
+            why: if all.is_empty() {
+                "Open a project and start an agent; it shows up here when it needs you.".into()
+            } else {
+                "Agents that ask, fail or finish show up here.".into()
+            },
             action: None,
         })
     } else {
@@ -100,13 +108,20 @@ pub(super) fn home(app: &App) -> El<'_> {
         app.gh.login(),
     );
     let prs = if mine.is_empty() {
-        state_block(Block::Empty {
-            title: "No pull requests for you".into(),
-            why: match &app.gh.problem {
-                Some(_) => app.gh.status_line(),
-                None => "PRs of your sessions that wait on you show up here.".into(),
+        state_block(match (&app.gh.problem, &app.gh.client) {
+            (Some(_), _) => Block::Empty {
+                title: "GitHub is unreachable".into(),
+                why: app.gh.status_line(),
+                action: None,
             },
-            action: None,
+            (None, None) => Block::Loading {
+                title: "Loading pull requests…".into(),
+            },
+            _ => Block::Empty {
+                title: "No pull requests for you".into(),
+                why: "PRs of your sessions that wait on you show up here.".into(),
+                action: None,
+            },
         })
     } else {
         gh_box(

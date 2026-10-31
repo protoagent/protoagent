@@ -52,7 +52,22 @@ pub fn shell(app: &App) -> El<'_> {
         // граница-ручка: курсор «↔», тянется мышью
         main = main.push(drag_handle(true));
     }
-    main = main.push(container(center).width(Length::Fill).height(Length::Fill));
+    // the first slot stays when empty: the banner must not shift `center` in the widget tree
+    let notice: El = if app.daemon_ok {
+        column![].into()
+    } else {
+        components::banner(
+            "Daemon is not running",
+            "Sessions keep their state on disk and resume on start.",
+            "Start daemon",
+            Msg::StartDaemon,
+        )
+    };
+    main = main.push(
+        container(column![notice, center])
+            .width(Length::Fill)
+            .height(Length::Fill),
+    );
     if app.inspector_open {
         main = main.push(drag_handle(false));
         main = main.push(inspector(app));
