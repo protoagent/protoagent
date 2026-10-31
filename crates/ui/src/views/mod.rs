@@ -12,6 +12,7 @@ use protoagent_ui_lib::termw::{gpu, TermWidgetMsg, TerminalWidget};
 use protoagent_ui_lib::{components, theme};
 use std::sync::Arc;
 
+pub(crate) mod adapt;
 mod header;
 mod history;
 mod home;
