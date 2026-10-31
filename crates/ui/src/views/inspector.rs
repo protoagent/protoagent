@@ -229,6 +229,10 @@ fn artifacts<'a>(
     for x in others.iter().filter(|x| show(&x.kind)) {
         col = col.push(art_row(app, x));
     }
+    // the PR block already names the problem when there is nothing else to show
+    if app.gh.problem.is_some() && app.session_prs(a).is_empty() {
+        return col.into();
+    }
     col.push(t(app.gh.status_line(), T_META, FG_3)).into()
 }
 
@@ -288,7 +292,7 @@ fn pr_area<'a>(
             .any(|x| x.assign == a.id && x.kind == "pr" && app.gh_status(&x.url).is_none());
         return state_block(match (&app.gh.problem, &app.gh.client) {
             (Some(e), _) => Block::Empty {
-                title: "GitHub is unreachable".into(),
+                title: crate::app::gh_problem_title(e).into(),
                 why: e.to_string(),
                 action: None,
             },
@@ -736,7 +740,7 @@ fn lhead<'a>(l: String, right: Option<El<'a>>) -> El<'a> {
 }
 
 /// "Review required" → "review required"; "CI failing" stays.
-fn first_lower(s: &str) -> String {
+pub(super) fn first_lower(s: &str) -> String {
     if s.starts_with("CI") {
         return s.to_string();
     }

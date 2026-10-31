@@ -28,6 +28,39 @@ impl App {
                     Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
                     Ok("compact") => Task::done(Msg::ToggleDensity),
                     Ok("settings") => Task::done(Msg::OpenSettings),
+                    Ok("queue") => Task::done(Msg::ToggleQueue),
+                    Ok("keys") => Task::done(Msg::ToggleKeys),
+                    Ok("launch") => Task::done(Msg::OpenLaunch),
+                    Ok(d) if d.starts_with("peek:") => {
+                        Task::done(Msg::PeekAt(d["peek:".len()..].to_string()))
+                    }
+                    Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
+                        let (tab, path) = d.split_once(':').unwrap_or((d, ""));
+                        let tab = if tab == "roles" {
+                            ProjectTab::Roles
+                        } else {
+                            ProjectTab::History
+                        };
+                        Task::done(Msg::OpenProject(path.to_string()))
+                            .chain(Task::done(Msg::ProjectTab(tab)))
+                    }
+                    // `prs:<path>#<id>`: the PR screen of a session
+                    Ok(d) if d.starts_with("prs:") => {
+                        let (path, id) = d["prs:".len()..].split_once('#').unwrap_or(("", ""));
+                        Task::done(Msg::OpenPrs {
+                            path: path.to_string(),
+                            id: id.to_string(),
+                        })
+                    }
+                    // `role:<path>[#<role id>]`: the role editor, a new role without an id
+                    Ok(d) if d.starts_with("role:") => {
+                        let spec = &d["role:".len()..];
+                        let (path, id) = spec.split_once('#').unwrap_or((spec, ""));
+                        Task::done(Msg::ModalRole {
+                            path: path.to_string(),
+                            id: (!id.is_empty()).then(|| id.to_string()),
+                        })
+                    }
                     Ok("select") => {
                         // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)
                         if let Some(t) = self.ws.focused() {

@@ -104,9 +104,9 @@ pub(super) fn home(app: &App) -> El<'_> {
     );
     let prs = if mine.is_empty() {
         state_block(match (&app.gh.problem, &app.gh.client) {
-            (Some(_), _) => Block::Empty {
-                title: "GitHub is unreachable".into(),
-                why: app.gh.status_line(),
+            (Some(e), _) => Block::Empty {
+                title: crate::app::gh_problem_title(e).into(),
+                why: e.to_string(),
                 action: None,
             },
             (None, None) => Block::Loading {

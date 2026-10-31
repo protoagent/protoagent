@@ -464,6 +464,12 @@ input:invalid { border-color: var(--err); }
       <div class="fld"><label for="re-prompt">Prompt</label><textarea id="re-prompt" rows="12" placeholder="What this agent does every time it starts"></textarea><span class="hint">Sent as the first message when a session starts from this role.</span></div>
       <label class="check"><input type="checkbox" id="re-wt" style="height:auto"> Run in its own git worktree</label>
       <div class="fld"><label for="re-mem">Memory limit</label><span class="unit"><input id="re-mem" type="number" min="1" step="1" placeholder="no limit"><select id="re-memu" aria-label="Unit"><option>G</option><option>M</option></select></span></div>
+      <div id="re-claude" style="display:grid;gap:var(--s3)">
+        <div class="fld"><label for="re-model">Model</label><select id="re-model"><option>default</option><option>opus</option><option>sonnet</option><option>haiku</option><option>fable</option></select></div>
+        <div class="fld"><label for="re-effort">Effort</label><select id="re-effort"><option>auto</option><option>low</option><option>med</option><option>high</option><option>xhigh</option><option>max</option></select></div>
+        <div class="fld"><label for="re-perm">Permissions</label><select id="re-perm"><option value="ask">ask every time</option><option value="edits">accept edits</option><option value="bypass">⚠ bypass (no prompts)</option></select></div>
+      </div>
+      <div class="fld"><label for="re-args">Extra arguments</label><input id="re-args" placeholder="--add-dir ../shared"></div>
     </div>
     <div class="df"><button class="btn quiet" id="re-del" data-rdel="1">Delete role</button><span style="margin-left:auto"></span><button class="btn" data-rsave="0">Save</button><button class="btn primary" data-rsave="1">Save &amp; start</button></div>
   </aside>
@@ -491,10 +497,10 @@ input:invalid { border-color: var(--err); }
     ['nav', 'Alt ↑↓', 'Previous / next session'], ['nav', 'Ctrl 1–0', 'Session by number'],
     ['nav', 'Ctrl ⇧ J', 'Next that needs you'], ['nav', 'Ctrl ⇧ K', 'Previous that needs you'],
     ['nav', 'Ctrl ⇧ Q', 'Queue'], ['nav', 'Ctrl ⇧ P', 'Pull requests of the session'],
-    ['sel', 'Space', 'Peek'], ['sel', 'Ctrl T', 'Open terminal'], ['sel', 'Ctrl I', 'Show / hide inspector'], ['sel', 'Esc', 'Close'],
+    ['sel', 'Space', 'Peek'], ['sel', 'Enter', 'Open its terminal'], ['sel', 'Ctrl I', 'Show / hide inspector'], ['sel', 'Esc', 'Close'],
     ['peek', '1 2 3', 'Pick an answer'], ['peek', 'Enter', 'Send the reply'],
     ['pr', 'M', 'Merge'], ['pr', 'R', 'Review'], ['pr', 'L', 'Send CI log to agent'], ['pr', 'Enter', 'Open'],
-    ['app', 'Ctrl P', 'Search'], ['app', '?', 'This list'],
+    ['app', 'Ctrl T', 'New terminal in this project'], ['app', 'Ctrl P', 'Search'], ['app', '?', 'This list'],
   ];
   const KG = { nav: 'Navigate', sel: 'Selected session', peek: 'Peek', pr: 'Pull requests', app: 'App' };
   const keyOf = a => KEYS.find(k => k[2] === a)[1];
@@ -619,7 +625,7 @@ input:invalid { border-color: var(--err); }
     return `<div class="sr s ${s.id === st.sel ? 'on' : ''}" data-sid="${s.id}">${mark(s.st)}<span class="main"><span class="nm">${esc(s.name)}</span>${l2}</span>
       <span class="sec">${ag(s.agent)}<span class="id">${esc(s.branch)}</span>${subs(s)}</span>
       <span class="res" title="${s.cpu}% of one core · ${CORES} cores"><span>${cpuPct(s)} · ${s.ram}</span><span class="bar"><i class="${hi ? 'hi' : ''}" style="width:${Math.min(100, s.cpu / CORES)}%"></i></span></span>
-      <span class="acts">${verb(s)}<button class="ib" data-term="${s.id}" title="Open terminal (Ctrl T)">${ICON_TERM}</button></span></div>`;
+      <span class="acts">${verb(s)}<button class="ib" data-term="${s.id}" title="Open its terminal (Enter)">${ICON_TERM}</button></span></div>`;
   }
 
   function renderHeader() {
@@ -663,8 +669,8 @@ input:invalid { border-color: var(--err); }
     const by = k => list.filter(p => prState(p) === k);
     const m = by('m');
     const parts = ['m', ...ORDER].map(k => [k, by(k).length]).filter(([, c]) => c);
-    const todo = [...by('fail').map(p => `<span><b>#${p.n}</b> CI failing → send log <span class="kbd">L</span></span>`), ...by('ch').map(p => `<span><b>#${p.n}</b> changes requested by ${p.who} <span class="kbd">Enter</span></span>`)];
-    if (by('ok').length) todo.push(`<span><b>${by('ok').map(p => '#' + p.n).join(', ')}</b> approved → merge <span class="kbd">M</span></span>`);
+    const todo = [...by('fail').map(p => `<span><b>#${p.n}</b> CI failing → send log</span>`), ...by('ch').map(p => `<span><b>#${p.n}</b> changes requested by ${p.who}</span>`)];
+    if (by('ok').length) todo.push(`<span><b>${by('ok').map(p => '#' + p.n).join(', ')}</b> approved → merge</span>`);
     let html = errBlock + `<div class="card psum">
       <div class="h"><b>${list.length} pull request${list.length > 1 ? 's' : ''}</b><span class="m3">${m.length ? m.length + ' merged · ' : ''}${list.length - m.length} open</span></div>
       <div class="pbar">${list.length <= 24 ? list.map(p => `<i class="pb-${prState(p)}"></i>`).join('') : parts.map(([k, c]) => `<i class="pb-${k}" style="flex:${c}"></i>`).join('')}</div>
@@ -802,7 +808,7 @@ input:invalid { border-color: var(--err); }
     $('#q-f').innerHTML = [['all', 'All', all.length], ...tally(all).map(([k, n]) => [k, SESSION[k][0].toUpperCase() + SESSION[k].slice(1), n])]
       .map(([k, l, n]) => `<button class="chip ${st.qf === k ? 'on' : ''}" data-qf="${k}">${k !== 'all' ? mark(k) : ''}${l} <span class="n">${n}</span></button>`).join('');
     $('#q-list').innerHTML = items.map(s => sessionRow(s, 'q', { qi: all.indexOf(s), on: s.id === st.sel })).join('') || `<div class="sb"><b>Nothing needs you</b></div>`;
-    $('#q-keys').innerHTML = hints(['Peek', 'Next that needs you', 'Open terminal', 'Close']);
+    $('#q-keys').innerHTML = hints(['Peek', 'Next that needs you', 'Open its terminal', 'Close']);
   }
 
   function renderPeek() {
@@ -816,14 +822,14 @@ input:invalid { border-color: var(--err); }
     if (s.st === 'wait') {
       body = `<pre class="term">${s.q}</pre><div class="body2"><div class="answers">${s.ans.map((a, i) => `<button class="btn" data-ans="${i}"><span class="kbd">${i + 1}</span>${esc(a)}</button>`).join('')}</div>
         <div class="reply"><input id="pk-input" placeholder="Type a reply"><button class="btn primary" id="pk-send">Send</button></div></div>`;
-      keys = ['Pick an answer', 'Send the reply', 'Next that needs you', 'Open terminal', 'Close'];
+      keys = ['Pick an answer', 'Send the reply', 'Next that needs you', 'Close'];
     } else if (s.st === 'err') {
       body = `<div class="body2"><div class="sb error"><span class="sbh">${mark('err')}<b>${esc(s.why)}</b></span><pre>${s.tail}</pre><span class="acts"><button class="btn s primary" data-restart="${s.id}">Restart</button><button class="btn s" data-term="${s.id}">Open terminal</button></span></div></div>`;
-      keys = ['Next that needs you', 'Open terminal', 'Close'];
+      keys = ['Next that needs you', 'Open its terminal', 'Close'];
     } else {
       s.seen = true;   // looking at a ready session is the review of its state; it leaves the set after this
       body = `<div class="body2"><div class="ghbox">${prsOf(s).map(p => prRow(p, { diff: true, kbd: true })).join('')}</div></div>`;
-      keys = ['Review', 'Next that needs you', 'Open terminal', 'Close'];
+      keys = ['Review', 'Next that needs you', 'Open its terminal', 'Close'];
     }
     $('#pk-body').innerHTML = body;
     $('#pk-keys').innerHTML = hints(keys);
@@ -868,12 +874,15 @@ input:invalid { border-color: var(--err); }
     if (!needs().length) st.ov = 'none';
     render();
   }
+  // model, effort and permissions are claude's, as in the launch popover
+  const reClaude = () => { $('#re-claude').hidden = $('#re-agent').value !== 'claude'; $('#re-claude').style.display = $('#re-claude').hidden ? 'none' : 'grid'; };
   function openRole(id) {
-    const r = roles.find(x => x.id === id) || { id: '', name: '', agent: 'claude', prompt: '', worktree: true, mem: '' };
+    const r = roles.find(x => x.id === id) || { id: '', name: '', agent: 'claude', prompt: '', worktree: true, mem: '', perm: 'bypass' };
     st.editRole = r.id;
     $('#re-title').textContent = r.id ? 'Edit role' : 'New role';
     $('#re-name').value = r.name; $('#re-agent').value = r.agent; $('#re-prompt').value = r.prompt;
     $('#re-wt').checked = !!r.worktree; $('#re-mem').value = parseInt(r.mem) || ''; $('#re-memu').value = /m$/i.test(r.mem) ? 'M' : 'G';
+    $('#re-model').value = r.model || 'default'; $('#re-effort').value = r.effort || 'auto'; $('#re-perm').value = r.perm || 'ask'; $('#re-args').value = r.args || ''; reClaude();
     $('#re-del').hidden = !r.id; st.ov = 'role'; render();
   }
   function saveRole(start) {
@@ -881,7 +890,7 @@ input:invalid { border-color: var(--err); }
     if (!name) { $('#re-name').focus(); toast('Give the role a name'); return; }
     let r = roles.find(x => x.id === st.editRole);
     if (!r) { r = { id: 'r' + Date.now(), star: false, sid: null, last: 'never' }; roles.push(r); }
-    Object.assign(r, { name, agent: $('#re-agent').value, prompt: $('#re-prompt').value, worktree: $('#re-wt').checked, mem: $('#re-mem').value ? $('#re-mem').value + $('#re-memu').value : '' });
+    Object.assign(r, { name, agent: $('#re-agent').value, prompt: $('#re-prompt').value, worktree: $('#re-wt').checked, mem: $('#re-mem').value ? $('#re-mem').value + $('#re-memu').value : '', model: $('#re-model').value, effort: $('#re-effort').value, perm: $('#re-perm').value, args: $('#re-args').value });
     st.ov = 'none';
     if (start) startRole(r.id); else { toast(`Saved role <b>${esc(name)}</b>`); render(); }
   }
@@ -935,7 +944,7 @@ input:invalid { border-color: var(--err); }
     const b = t.closest('[data-screen],[data-ov]');
     if (b) { if (b.dataset.screen) { st.screen = b.dataset.screen; st.ov = 'none'; } if (b.dataset.ov) st.ov = b.dataset.ov; render(); }
   });
-  document.addEventListener('change', e => { if (e.target.closest('#lspop')) renderLaunch(); });
+  document.addEventListener('change', e => { if (e.target.closest('#lspop')) renderLaunch(); if (e.target.id === 're-agent') reClaude(); });
   document.addEventListener('input', e => {
     if (e.target.closest('#lspop')) renderLaunch();
     if (e.target.id === 'prq') { st.prq = e.target.value; renderPRView(); }
@@ -955,7 +964,9 @@ input:invalid { border-color: var(--err); }
       const cur = all.findIndex(s => s.id === st.sel);
       st.peek = st.ov === 'peek' || cur >= 0 ? cur + (k === 'j' ? 1 : -1) : 0; st.ov = 'peek'; render(); e.preventDefault(); return;
     }
-    if (e.ctrlKey && k === 't') { st.screen = 'terminal'; st.ov = 'none'; render(); e.preventDefault(); return; }
+    if (e.ctrlKey && e.shiftKey && k === 'q') { st.ov = st.ov === 'queue' ? 'none' : 'queue'; render(); e.preventDefault(); return; }
+    if (e.ctrlKey && e.shiftKey && k === 'p') { st.screen = 'prs'; st.ov = 'none'; render(); e.preventDefault(); return; }
+    if (e.ctrlKey && k === 't') { toast('New terminal in ' + esc(proj(sel().pid).name)); st.screen = 'terminal'; st.ov = 'none'; render(); e.preventDefault(); return; }
     if (e.ctrlKey && k === 'i') { st.insp = !st.insp; render(); e.preventDefault(); return; }
     if (st.ov === 'peek') {
       if (typing) { if (e.key === 'Enter') $('#pk-send').click(); return; }
@@ -968,6 +979,7 @@ input:invalid { border-color: var(--err); }
       i = (i + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length; go(all[i].id); render(); e.preventDefault(); return;
     }
     if (e.ctrlKey && /^[0-9]$/.test(e.key)) { const s = flat()[(+e.key + 9) % 10]; if (s) { go(s.id); render(); } e.preventDefault(); return; }
+    if (e.key === 'Enter' && st.ov === 'none' && st.screen !== 'prs' && !e.target.closest('button')) { st.screen = 'terminal'; render(); e.preventDefault(); return; }
     if (e.key === ' ' && st.ov === 'none') { const i = needs().findIndex(s => s.id === st.sel); if (i >= 0) { st.peek = i; st.ov = 'peek'; render(); e.preventDefault(); } return; }
     if (!e.ctrlKey && !e.altKey && (st.screen === 'prs' || st.screen === 'project') && prAction(e.key.toUpperCase())) e.preventDefault();
   });

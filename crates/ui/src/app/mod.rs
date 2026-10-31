@@ -2,6 +2,7 @@
 
 mod daemon;
 mod gh;
+pub use gh::gh_problem_title;
 mod keys;
 mod modal;
 mod nav;

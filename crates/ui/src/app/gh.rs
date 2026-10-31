@@ -35,6 +35,14 @@ pub struct GhFetch {
     cache: Cache,
 }
 
+/// Title of the "no PR data" block: a missing token is not a network failure.
+pub fn gh_problem_title(p: &Problem) -> &'static str {
+    match p {
+        Problem::Unreachable(_) => "GitHub is unreachable",
+        _ => "GitHub is not connected",
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

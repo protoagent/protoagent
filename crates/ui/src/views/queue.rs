@@ -287,6 +287,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
                 .iter()
                 .map(|(k, l)| answer(k, l))
                 .collect::<Vec<_>>();
+            let has_answers = !answers.is_empty();
             let can_send = !app.peek_reply.trim().is_empty();
             let reply = row![
                 text_input("Type a reply", &app.peek_reply)
@@ -320,12 +321,16 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
                         .padding([SP3, SP4])
                 ]
                 .into(),
-                &[
-                    Action::PickAnswer,
-                    Action::SendReply,
-                    Action::NextNeedsMe,
-                    Action::Close,
-                ],
+                if has_answers {
+                    &[
+                        Action::PickAnswer,
+                        Action::SendReply,
+                        Action::NextNeedsMe,
+                        Action::Close,
+                    ]
+                } else {
+                    &[Action::SendReply, Action::NextNeedsMe, Action::Close]
+                },
             )
         }
         SessionState::Error => (

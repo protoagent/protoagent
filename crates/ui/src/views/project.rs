@@ -436,8 +436,16 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
         menu_open.then(|| row_menu(p, a, &a.effective_status(&p.daemon_status))),
         Msg::RowMenu(None),
     );
-    row![container(row_el).width(Length::Fill), more]
-        .align_y(Alignment::Center)
+    let line = row![container(row_el).width(Length::Fill), more].align_y(Alignment::Center);
+    // the selection spans the whole row, `⋯` included
+    container(line)
+        .style(move |_| {
+            if on {
+                components::surface(theme::RAISED, theme::RAISED, theme::R_M)
+            } else {
+                container::Style::default()
+            }
+        })
         .into()
 }
 
