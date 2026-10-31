@@ -147,9 +147,7 @@ fn worker_loop(
             // кусками — отрисовка не ждёт lock весь реплей
             if !out.is_empty() {
                 fed += out.len();
-                for chunk in out.chunks(64 * 1024) {
-                    shared.lock().unwrap().feed(chunk);
-                }
+                termw::feed_chunks(&shared, &out);
                 dirty = true;
             }
             if dirty && last_sent.elapsed() >= FRAME {

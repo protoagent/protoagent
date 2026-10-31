@@ -1384,10 +1384,10 @@ mod tests {
             println!("{kind} {cols}x{rows}, no parser, unpaced");
             frame_loop(2, false, true);
 
-            // no gap: the worker relocks at once, as in a log replay; the gap stands for the
-            // socket read between batches
-            for gap in [None, Some(Duration::from_micros(200))] {
-                println!("{kind} {cols}x{rows}, parser gap {gap:?}, 8 ms pace");
+            // relock: the unyielding loop that starved the UI; feed_chunks: the worker's real
+            // pacing on a log replay; gap: 200 us stands for the socket read between batches
+            for mode in ["relock", "feed_chunks", "gap"] {
+                println!("{kind} {cols}x{rows}, parser {mode}, 8 ms pace");
                 let stop = Arc::new(AtomicBool::new(false));
                 let worker = {
                     let (shared, stop, stream) =
@@ -1395,8 +1395,7 @@ mod tests {
                     std::thread::spawn(move || {
                         let (mut bytes, mut waits, t0) = (0usize, Vec::new(), Instant::now());
                         'run: loop {
-                            // same chunking as termworker.rs
-                            for chunk in stream.chunks(64 * 1024) {
+                            for chunk in stream.chunks(crate::termw::FEED_CHUNK) {
                                 if stop.load(Relaxed) {
                                     break 'run;
                                 }
@@ -1406,8 +1405,10 @@ mod tests {
                                 s.feed(chunk);
                                 bytes += chunk.len();
                                 drop(s);
-                                if let Some(g) = gap {
-                                    std::thread::sleep(g);
+                                match mode {
+                                    "feed_chunks" => std::thread::sleep(crate::termw::FEED_YIELD),
+                                    "gap" => std::thread::sleep(Duration::from_micros(200)),
+                                    _ => {}
                                 }
                             }
                         }
