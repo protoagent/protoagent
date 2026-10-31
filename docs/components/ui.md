@@ -77,7 +77,8 @@ UI, скриншоты).
   будит UI.
 - Обновление файлового состояния — батчем раз в 2с; статусы — по пушу демона.
 - Профайлер: `PROTOAGENT_UI_PROF=1`; трассировка ввода: `PROTOAGENT_UI_DEBUG=1`;
-  снимок окна: `PROTOAGENT_UI_SHOT`.
+  снимок окна: `PROTOAGENT_UI_SHOT` (пишет PPM), состояние перед снимком — `PROTOAGENT_UI_SHOT_DO`
+  (список в `app/window.rs`).
 
 ## Тесты
 

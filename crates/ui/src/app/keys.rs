@@ -67,21 +67,21 @@ pub(crate) const HOTKEYS: &[Hotkey] = &[
     ),
     // Warp-раскладка (Linux): Ctrl+Shift+D/E — сплиты, W — закрыть панель
     hk(
-        "Ctrl Shift D",
+        "Ctrl ⇧ D",
         "split pane right",
         CtrlShift,
         Char("d"),
         |_| Msg::SplitPane(Axis::Vertical),
     ),
     hk(
-        "Ctrl Shift E",
+        "Ctrl ⇧ E",
         "split pane down",
         CtrlShift,
         Char("e"),
         |_| Msg::SplitPane(Axis::Horizontal),
     ),
     hk(
-        "Ctrl Shift W",
+        "Ctrl ⇧ W",
         "close pane (agent keeps running)",
         CtrlShift,
         Char("w"),
@@ -114,7 +114,7 @@ pub(crate) const HOTKEYS: &[Hotkey] = &[
         Msg::FocusAdjacent(Direction::Down)
     }),
     hk(
-        "Alt Shift ↑ ↓",
+        "Alt ⇧ ↑ ↓",
         "next / previous session (terminal: open panes)",
         AltShift,
         N(Named::ArrowDown),
@@ -124,14 +124,14 @@ pub(crate) const HOTKEYS: &[Hotkey] = &[
         Msg::StepSession(-1)
     }),
     hk(
-        "Ctrl Shift C",
+        "Ctrl ⇧ C",
         "copy terminal selection",
         CtrlShift,
         Char("c"),
         |_| Msg::TermCopy,
     ),
     hk(
-        "Ctrl Shift V",
+        "Ctrl ⇧ V",
         "paste into terminal",
         CtrlShift,
         Char("v"),

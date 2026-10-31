@@ -67,7 +67,11 @@ pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>)
             info.map_or_else(String::new, |i| format!("Exited with code {}", i.exit_code))
         }
         SessionState::Ready => pr.map_or_else(String::new, |p| {
-            format!("PR #{} {}", p.number, p.state().label().to_lowercase())
+            format!(
+                "PR #{} {}",
+                p.number,
+                super::inspector::first_lower(p.state().label())
+            )
         }),
         SessionState::Running | SessionState::Done => String::new(),
     }
