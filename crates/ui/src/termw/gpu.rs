@@ -47,7 +47,10 @@ impl<M> shader::Program<M> for Grid {
     type Primitive = GridPrimitive;
 
     fn draw(&self, st: &GridState, _: mouse::Cursor, bounds: Rectangle) -> GridPrimitive {
+        let t_wait = std::time::Instant::now();
         let s = self.shared.lock().unwrap();
+        super::prof::add(&super::prof::LOCK_WAIT_NS, t_wait);
+        let t_hold = std::time::Instant::now();
         let size = bounds.size();
         let mut cached = st.0.borrow_mut();
         let frame = match &*cached {
@@ -61,12 +64,14 @@ impl<M> shader::Program<M> for Grid {
                 f
             }
         };
-        GridPrimitive {
+        let primitive = GridPrimitive {
             pane: Arc::as_ptr(&self.shared) as usize,
             gen: s.gen,
             frame,
             cursor: cursor(&s),
-        }
+        };
+        super::prof::add(&super::prof::LOCK_HOLD_NS, t_hold);
+        primitive
     }
 }
 
@@ -1026,5 +1031,168 @@ mod tests {
         let c = cursor(&s);
         assert_eq!(c.rects.len(), 4);
         assert!(c.glyph.is_none());
+    }
+
+    /// Parser-under-load benchmark; numbers live in terminal-render.md §9.
+    /// `PROTOAGENT_UI_PROF=1 cargo test --release -p protoagent-ui --lib \
+    ///   frame_lock_bench -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "benchmark: needs a wgpu adapter and PROTOAGENT_UI_PROF=1"]
+    fn frame_lock_bench() {
+        use crate::termw::prof;
+        use shader::{Pipeline as _, Primitive as _};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
+
+        assert!(prof::on(), "run with PROTOAGENT_UI_PROF=1");
+        let instance = wgpu::Instance::default();
+        let adapter = iced::futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .expect("adapter");
+        let (device, queue) = iced::futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("device");
+        println!("adapter: {}", adapter.get_info().name);
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+
+        fn screen(cols: usize, rows: usize, kind: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for r in 0..rows * 8 {
+                match kind {
+                    "plain" => out.extend((0..cols - 1).map(|c| b'a' + ((c + r) % 26) as u8)),
+                    "cyrillic" => {
+                        let line: String = (0..cols - 1)
+                            .map(|c| char::from_u32(0x430 + ((c + r) % 32) as u32).unwrap_or('я'))
+                            .collect();
+                        out.extend(line.bytes());
+                    }
+                    _ => {
+                        for c in 0..cols - 1 {
+                            let ch = (b'a' + ((c + r) % 26) as u8) as char;
+                            let n = (c * 7 + r) % 255;
+                            out.extend(format!("\x1b[38;5;{n}m{ch}").bytes());
+                        }
+                        out.extend(b"\x1b[0m");
+                    }
+                }
+                out.extend(b"\r\n");
+            }
+            out
+        }
+
+        fn line(name: &str, v: &mut [f64]) {
+            v.sort_by(f64::total_cmp);
+            let n = v.len().max(1);
+            let at = |q: usize| v.get(n * q / 100).copied().unwrap_or(0.0);
+            println!(
+                "  {name:<12} p50 {:>7.3} p99 {:>7.3} ms (n={})",
+                at(50),
+                at(99),
+                v.len()
+            );
+        }
+
+        for (cols, rows, kind) in [
+            (286, 63, "plain"),
+            (286, 63, "cyrillic"),
+            (286, 63, "colour"),
+            (120, 80, "colour"),
+        ] {
+            let stream = screen(cols, rows, kind);
+            let (w, h) = (
+                cols as f32 * CELL_W + 2.0 * PAD_X,
+                rows as f32 * CELL_H + 2.0 * PAD_Y,
+            );
+            let bounds = Rectangle::new(iced::Point::ORIGIN, Size::new(w, h));
+            let viewport = Viewport::with_physical_size(Size::new(w as u32, h as u32), 1.0);
+            let shared = Arc::new(Mutex::new(TermShared::new(cols, rows)));
+            shared.lock().unwrap().feed(&stream);
+            let grid = Grid {
+                shared: Arc::clone(&shared),
+            };
+            let state = GridState::default();
+            let delta = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / 1e6;
+
+            // one draw + prepare, paced like the worker's 8 ms wake-up
+            let mut frame_loop = |secs: u64, pace: bool, bump: bool| {
+                let (mut wait, mut hold, mut build, mut draw, mut prep) =
+                    (vec![], vec![], vec![], vec![], vec![]);
+                let end = Instant::now() + Duration::from_secs(secs);
+                while Instant::now() < end {
+                    if bump {
+                        shared.lock().unwrap().gen += 1;
+                    }
+                    delta(&prof::LOCK_WAIT_NS);
+                    delta(&prof::LOCK_HOLD_NS);
+                    delta(&prof::FRAME_NS);
+                    let t = Instant::now();
+                    let prim = <Grid as shader::Program<()>>::draw(
+                        &grid,
+                        &state,
+                        mouse::Cursor::Unavailable,
+                        bounds,
+                    );
+                    draw.push(t.elapsed().as_secs_f64() * 1e3);
+                    wait.push(delta(&prof::LOCK_WAIT_NS));
+                    hold.push(delta(&prof::LOCK_HOLD_NS));
+                    build.push(delta(&prof::FRAME_NS));
+                    let t = Instant::now();
+                    prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+                    prep.push(t.elapsed().as_secs_f64() * 1e3);
+                    queue.submit([]);
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    if pace {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+                line("draw total", &mut draw);
+                line("frame build", &mut build);
+                line("lock wait", &mut wait);
+                line("lock hold", &mut hold);
+                line("prepare", &mut prep);
+            };
+
+            println!("{kind} {cols}x{rows}, no parser, unpaced");
+            frame_loop(2, false, true);
+
+            // no gap: the worker relocks at once, as in a log replay; the gap stands for the
+            // socket read between batches
+            for gap in [None, Some(Duration::from_micros(200))] {
+                println!("{kind} {cols}x{rows}, parser gap {gap:?}, 8 ms pace");
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker = {
+                    let (shared, stop, stream) =
+                        (Arc::clone(&shared), Arc::clone(&stop), stream.clone());
+                    std::thread::spawn(move || {
+                        let (mut bytes, mut waits, t0) = (0usize, Vec::new(), Instant::now());
+                        'run: loop {
+                            // same chunking as termworker.rs
+                            for chunk in stream.chunks(64 * 1024) {
+                                if stop.load(Relaxed) {
+                                    break 'run;
+                                }
+                                let t = Instant::now();
+                                let mut s = shared.lock().unwrap();
+                                waits.push(t.elapsed().as_secs_f64() * 1e3);
+                                s.feed(chunk);
+                                bytes += chunk.len();
+                                drop(s);
+                                if let Some(g) = gap {
+                                    std::thread::sleep(g);
+                                }
+                            }
+                        }
+                        (bytes as f64 / 1e6 / t0.elapsed().as_secs_f64(), waits)
+                    })
+                };
+                frame_loop(4, true, false);
+                stop.store(true, Relaxed);
+                let (mbs, mut waits) = worker.join().expect("worker");
+                line("worker wait", &mut waits);
+                println!("  feed {mbs:.1} MB/s");
+            }
+        }
     }
 }

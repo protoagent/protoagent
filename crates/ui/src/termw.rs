@@ -980,6 +980,9 @@ pub mod prof {
     pub static FRAME_NS: AtomicU64 = AtomicU64::new(0);
     pub static FRAMES: AtomicU64 = AtomicU64::new(0);
     pub static PREP_NS: AtomicU64 = AtomicU64::new(0);
+    /// `Grid::draw`: waiting for `TermShared`, then holding it
+    pub static LOCK_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LOCK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
     pub static RASTER_NS: AtomicU64 = AtomicU64::new(0);
     pub static RASTERS: AtomicU64 = AtomicU64::new(0);
     /// GPU resources, last observed: atlas glyphs, atlas fill (‰), instance buffer bytes
@@ -1094,8 +1097,10 @@ pub mod prof {
         let (feed, draw, view) = (ms(&FEED_NS), ms(&DRAW_NS), ms(&VIEW_NS));
         let views = VIEWS.swap(0, R);
         let (frame_ms, prep_ms, raster_ms) = (ms(&FRAME_NS), ms(&PREP_NS), ms(&RASTER_NS));
+        let (lock_wait, lock_hold) = (ms(&LOCK_WAIT_NS), ms(&LOCK_HOLD_NS));
         let gpu = format!(
-            " | gpu rebuild {}× {frame_ms:.1}ms prepare {prep_ms:.1}ms raster {}× {raster_ms:.1}ms \
+            " | lock wait {lock_wait:.1}ms hold {lock_hold:.1}ms \
+             | gpu rebuild {}× {frame_ms:.1}ms prepare {prep_ms:.1}ms raster {}× {raster_ms:.1}ms \
              | atlas {} glyphs {:.1}% bufs {}KB",
             FRAMES.swap(0, R),
             RASTERS.swap(0, R),
