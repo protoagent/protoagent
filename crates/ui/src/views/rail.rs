@@ -137,7 +137,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
     let nm = needs_me(app, &[c]);
     let badge: El = match nm.first() {
         Some((_, top)) => row![state_mark(*top), semi(nm.len().to_string(), T_META, FG)]
-            .spacing(6)
+            .spacing(theme::SP_S)
             .align_y(Alignment::Center)
             .into(),
         None if !open && c.total > 0 => t(c.total.to_string(), T_META, FG_3).into(),
@@ -197,7 +197,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
     let drop = app.proj_drop.as_deref() == Some(&c.path);
     column![
         container(space::horizontal())
-            .height(2)
+            .height(theme::SP_XS)
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: drop.then_some(Background::Color(FG)),

@@ -35,7 +35,7 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
                     state_mark(SessionState::Running),
                     t(format!("running in {host}"), T_META, FG_3)
                 ]
-                .spacing(6)
+                .spacing(theme::SP_S)
                 .align_y(Alignment::Center)
                 .into(),
                 None => t(data::rel_secs(s.updated), T_META, FG_3).into(),

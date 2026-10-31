@@ -2,7 +2,6 @@
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
-use crate::w;
 use crate::{App, Conn, InspectorTab, Msg, Screen, TermScreen};
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
@@ -84,11 +83,11 @@ pub fn shell(app: &App) -> El<'_> {
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_move(Msg::RailResize);
     }
-    container(column![header(app), w::hline(theme::BORDER), main,])
+    container(column![header(app), components::hline(), main,])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(theme::BG.into()),
+            background: Some(theme::CANVAS.into()),
             text_color: Some(theme::FG),
             ..Default::default()
         })
@@ -103,7 +102,7 @@ pub fn pr_order(s: protoagent_ui_lib::model::PrState) -> usize {
 /// Граница боковой панели (`left` — левой): курсор «↔», тянется мышью.
 fn drag_handle<'a>(left: bool) -> El<'a> {
     iced::widget::mouse_area(
-        container(w::vline(theme::BORDER))
+        container(components::vline())
             .center_x(5)
             .height(Length::Fill),
     )
@@ -113,8 +112,8 @@ fn drag_handle<'a>(left: bool) -> El<'a> {
 }
 
 fn loading<'a>() -> El<'a> {
-    container(w::t("loading…", 13.0, theme::FG_DIM))
-        .padding(18)
+    container(components::t("loading…", theme::T_BODY, theme::FG_2))
+        .padding(theme::SP4)
         .into()
 }
 

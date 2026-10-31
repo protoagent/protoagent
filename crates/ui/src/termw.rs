@@ -42,7 +42,7 @@ const BG: Color = crate::theme::TERM_BG;
 const FG: Color = crate::theme::TERM_FG;
 const SELECTION: Color = Color {
     a: 0.32,
-    ..crate::theme::BLUE
+    ..crate::theme::RUN
 };
 
 #[derive(Default)]
@@ -759,7 +759,7 @@ fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
                     PAD_Y + row as f32 * CELL_H + CELL_H - 2.0,
                 ),
                 Size::new((end - start) as f32 * CELL_W, 1.0),
-                crate::theme::BLUE,
+                crate::theme::RUN,
             );
         }
     }
@@ -773,7 +773,7 @@ fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
         frame.fill_rectangle(
             Point::new(size.width - 6.0, top),
             Size::new(4.0, h),
-            crate::theme::FG_FAINT,
+            crate::theme::FG_3,
         );
     }
 }

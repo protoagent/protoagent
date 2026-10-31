@@ -78,7 +78,7 @@ fn term_row<'a>(l: &ScreenLine) -> El<'a> {
 
 fn hint<'a>(a: Action) -> El<'a> {
     row![kbd(key_of(a)), t(a.what(), T_META, FG_3)]
-        .spacing(6)
+        .spacing(theme::SP_S)
         .align_y(Alignment::Center)
         .into()
 }
@@ -146,10 +146,12 @@ fn queue_panel(app: &App) -> El<'_> {
             .padding(SP3)
             .into()
     } else {
-        container(components::scroll(Column::with_children(rows).spacing(2)))
-            .padding(SP1)
-            .max_height(520)
-            .into()
+        container(components::scroll(
+            Column::with_children(rows).spacing(theme::SP_XS),
+        ))
+        .padding(SP1)
+        .max_height(520)
+        .into()
     };
     column![
         container(chips).padding([SP2, SP3]),
@@ -291,7 +293,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
                     .on_input(Msg::PeekReply)
                     .on_submit(Msg::PeekSubmit)
                     .size(T_BODY)
-                    .padding([7.0, SP3])
+                    .padding([theme::SP_S, SP3])
                     .font(SANS)
                     .style(|_, _| text_input::Style {
                         background: Background::Color(CANVAS),

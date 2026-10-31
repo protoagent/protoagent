@@ -1,9 +1,11 @@
 //! Командная палитра Ctrl+P (SPEC 4.5, прототип `#palette`).
 
-use crate::w::{self, Kind};
-use iced::widget::{column, container, mouse_area, opaque, row, text_input, Column};
+use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text_input, Column};
 use iced::{Element, Length};
-use protoagent_ui_lib::{components, theme};
+use protoagent_ui_lib::components::{self, area, boxed, hline, label, surface, t};
+use protoagent_ui_lib::theme::{
+    self, FG, FG_2, FG_3, LINE, LINE_2, OVERLAY, R_L, SP2, SP3, SP4, T_BODY, T_META,
+};
 
 use crate::Msg;
 
@@ -64,52 +66,63 @@ pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
     }
     for (i, item) in visible.iter().enumerate() {
         let r = row![
-            container(w::t(item.section.to_uppercase(), 10.0, theme::FG_FAINT)).width(96),
-            w::t(item.label.clone(), 13.0, theme::FG),
+            container(label(item.section)).width(96),
+            t(item.label.clone(), T_BODY, FG),
         ]
-        .spacing(10)
+        .spacing(SP2)
         .align_y(iced::Alignment::Center);
-        let entry = w::btn(
+        let selected = i == sel;
+        let entry = area(
             container(r).width(Length::Fill),
-            Kind::Pick { active: i == sel },
+            selected,
+            Msg::PaletteRun(i),
         )
-        .padding([9, 16])
-        .width(Length::Fill)
-        .on_press(Msg::PaletteRun(i));
-        list = list.push(w::accent_left(entry, i == sel));
+        .padding([SP2, SP4])
+        .width(Length::Fill);
+        // the selected row: RAISED plus a 2 px FG bar (SYSTEM.md §1)
+        let bar = container(space::horizontal())
+            .width(theme::SP_XS)
+            .height(Length::Fill)
+            .style(move |_| {
+                surface(
+                    if selected {
+                        FG
+                    } else {
+                        iced::Color::TRANSPARENT
+                    },
+                    iced::Color::TRANSPARENT,
+                    0.0,
+                )
+            });
+        list = list.push(stack![entry, bar]);
     }
 
     let input = text_input("Type a command or a session name…", &p.query)
         .id(INPUT_ID)
         .on_input(Msg::PaletteQuery)
         .on_submit(Msg::PaletteExec)
-        .size(13)
-        .padding([14, 16])
+        .size(T_BODY)
+        .padding([SP3, SP4])
         .style(|_, _| text_input::Style {
             background: iced::Background::Color(iced::Color::TRANSPARENT),
             border: iced::Border::default(),
-            icon: theme::FG_DIM,
-            placeholder: theme::FG_FAINT,
-            value: theme::FG,
-            selection: theme::EDGE_BLUE,
+            icon: FG_2,
+            placeholder: FG_3,
+            value: FG,
+            selection: LINE_2,
         });
 
-    let body = w::panel(
+    let body = boxed(
         column![
             input,
-            w::hline(theme::BORDER),
-            w::scroll(list).height(Length::Shrink).height(320),
-            w::hline(theme::BORDER),
-            container(w::t(
-                "↑↓ select · Enter run · Esc close",
-                10.5,
-                theme::FG_FAINT
-            ))
-            .padding([8, 16]),
+            hline(),
+            container(components::scroll(list)).height(320),
+            hline(),
+            container(t("↑↓ select · Enter run · Esc close", T_META, FG_3)).padding([SP2, SP4]),
         ],
-        theme::BG_RAISE,
-        theme::BORDER,
-        12.0,
+        OVERLAY,
+        LINE,
+        R_L,
     )
     .width(560);
 
@@ -124,7 +137,7 @@ pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
                 ..Default::default()
             })
             .style(|_| container::Style {
-                background: Some(theme::BACKDROP.into()),
+                background: Some(theme::SCRIM.into()),
                 ..Default::default()
             }),
     )
