@@ -104,7 +104,13 @@ pub enum Msg {
     Sessions(Option<Vec<protoagent_protocol::SessionInfo>>),
     HomeLoaded(HomeData),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
-    KeyInput(keyboard::Key, keyboard::Key, keyboard::Modifiers),
+    /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
+    KeyInput(
+        keyboard::Key,
+        keyboard::Key,
+        keyboard::Modifiers,
+        Option<keyboard::Key>,
+    ),
     WindowResized(f32),
     // навигация
     GoHome,
@@ -873,7 +879,9 @@ impl App {
             | Msg::PeekReply(..)
             | Msg::PeekSubmit
             | Msg::PeekReplyFailed(..)) => self.handle_queue(msg),
-            Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
+            Msg::KeyInput(key, typed, modifiers, latin) => {
+                self.handle_key(key, typed, modifiers, latin)
+            }
             msg @ (Msg::GoHome
             | Msg::OpenGeneral
             | Msg::OpenProject(..)
@@ -1121,11 +1129,13 @@ fn key_msg(e: iced::Event, status: iced::event::Status) -> Option<Msg> {
             key,
             modified_key,
             modifiers,
+            physical_key,
             ..
         }) if status == iced::event::Status::Ignored
             || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
         {
-            Some(Msg::KeyInput(key, modified_key, modifiers))
+            let latin = keys_table::latin_key(&key, physical_key);
+            Some(Msg::KeyInput(key, modified_key, modifiers, latin))
         }
         _ => None,
     }

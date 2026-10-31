@@ -4,7 +4,8 @@
 //! several chords.
 //! The letter O is never used: in a monospace font it reads as 0.
 
-use iced::keyboard::{key::Named, Key, Modifiers};
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -402,6 +403,62 @@ impl Chord {
     }
 }
 
+/// The US-layout key at the place of a press that typed a non-Latin character (a Russian
+/// layout gives `т` for the T key). Chords are written in Latin letters and must work in any
+/// layout; a Latin layout (Dvorak too) keeps its own letters.
+pub fn latin_key(key: &Key, physical: Physical) -> Option<Key> {
+    let Key::Character(c) = key else {
+        return None;
+    };
+    let Physical::Code(code) = physical else {
+        return None;
+    };
+    if c.is_ascii() {
+        return None;
+    }
+    let ch = match code {
+        Code::KeyA => 'a',
+        Code::KeyB => 'b',
+        Code::KeyC => 'c',
+        Code::KeyD => 'd',
+        Code::KeyE => 'e',
+        Code::KeyF => 'f',
+        Code::KeyG => 'g',
+        Code::KeyH => 'h',
+        Code::KeyI => 'i',
+        Code::KeyJ => 'j',
+        Code::KeyK => 'k',
+        Code::KeyL => 'l',
+        Code::KeyM => 'm',
+        Code::KeyN => 'n',
+        Code::KeyO => 'o',
+        Code::KeyP => 'p',
+        Code::KeyQ => 'q',
+        Code::KeyR => 'r',
+        Code::KeyS => 's',
+        Code::KeyT => 't',
+        Code::KeyU => 'u',
+        Code::KeyV => 'v',
+        Code::KeyW => 'w',
+        Code::KeyX => 'x',
+        Code::KeyY => 'y',
+        Code::KeyZ => 'z',
+        Code::Backquote => '`',
+        Code::Minus => '-',
+        Code::Equal => '=',
+        Code::BracketLeft => '[',
+        Code::BracketRight => ']',
+        Code::Backslash => '\\',
+        Code::Semicolon => ';',
+        Code::Quote => '\'',
+        Code::Comma => ',',
+        Code::Period => '.',
+        Code::Slash => '/',
+        _ => return None,
+    };
+    Some(Key::Character(ch.to_string().into()))
+}
+
 /// A matched key: the action and its argument — the number (1–10, 0 is 10) for `Digit`
 /// chords (`SessionByNumber`, `PickAnswer`), else 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,6 +798,24 @@ mod tests {
                 n: 0
             })
         );
+    }
+
+    #[test]
+    fn latin_key_only_for_non_latin_presses() {
+        let t = Physical::Code(Code::KeyT);
+        assert_eq!(latin_key(&ch("т"), t), Some(ch("t")));
+        assert_eq!(latin_key(&ch("Т"), t), Some(ch("t")));
+        assert_eq!(
+            latin_key(&ch("б"), Physical::Code(Code::Comma)),
+            Some(ch(","))
+        );
+        // a Latin layout keeps its letters: Dvorak's T key is not ours to rename
+        assert_eq!(latin_key(&ch("y"), t), None);
+        assert_eq!(
+            latin_key(&Key::Named(Named::Enter), Physical::Code(Code::Enter)),
+            None
+        );
+        assert_eq!(latin_key(&ch("ё"), Physical::Code(Code::F1)), None);
     }
 
     /// Super is a modifier like the others: Super T is not Ctrl T.

@@ -81,6 +81,20 @@ impl App {
         }
     }
 
+    /// The table action for a press; a non-Latin press also tries its US-layout key.
+    fn key_hit(
+        &self,
+        key: &Key,
+        typed: &Key,
+        m: keyboard::Modifiers,
+        latin: Option<&Key>,
+    ) -> Option<Hit> {
+        let ctx = self.key_ctx();
+        self.keys
+            .hit(key, typed, m, ctx)
+            .or_else(|| self.keys.hit(latin?, latin?, m, ctx))
+    }
+
     /// An overlay takes the keys from a terminal under it.
     fn key_ctx(&self) -> Ctx {
         match &self.overlay {
@@ -94,7 +108,15 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_key(&mut self, key: Key, typed: Key, m: keyboard::Modifiers) -> Task<Msg> {
+    /// `latin` is the US-layout key of a non-Latin press (`keys_table::latin_key`): the app's
+    /// chords and Ctrl to the agent work in a Russian layout too.
+    pub(crate) fn handle_key(
+        &mut self,
+        key: Key,
+        typed: Key,
+        m: keyboard::Modifiers,
+        latin: Option<Key>,
+    ) -> Task<Msg> {
         debug(&format!(
             "key {key:?} {m:?} screen={:?} focused={:?}",
             self.screen,
@@ -107,7 +129,13 @@ impl App {
                 Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
                 Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
                 Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
-                _ if self.keys.is(Action::Search, &key, &typed, m) => Task::done(Msg::PaletteClose),
+                _ if [Some(&key), latin.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|k| self.keys.is(Action::Search, k, k, m)) =>
+                {
+                    Task::done(Msg::PaletteClose)
+                }
                 _ => Task::none(),
             };
         }
@@ -130,7 +158,7 @@ impl App {
                 _ => {}
             }
         }
-        if let Some(h) = self.keys.hit(&key, &typed, m, ctx) {
+        if let Some(h) = self.key_hit(&key, &typed, m, latin.as_ref()) {
             return self.action_msg(h).map_or(Task::none(), Task::done);
         }
         if ctx == Ctx::Terminal {
@@ -142,6 +170,11 @@ impl App {
                 .focused()
                 .map(|t| t.shared.lock().unwrap().key_mode())
                 .unwrap_or_default();
+            // Ctrl+С in a Russian layout is ^C, as in xterm and VTE; plain keys keep their text
+            let key = match latin {
+                Some(l) if ctrl => l,
+                _ => key,
+            };
             if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
                 return Task::done(Msg::TermKey(bytes));
             }
@@ -309,7 +342,7 @@ mod tests {
         let mut app = App::default();
         let q = || Key::Character("?".into());
         let press = |app: &mut App| {
-            let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT);
+            let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT, None);
         };
         let _ = app.update(Msg::ToggleKeys);
         assert!(matches!(app.modal, Some(modal::Kind::Keys)));
@@ -322,8 +355,40 @@ mod tests {
         let mut app = App::default();
         app.palette.open = true;
         let p = || Key::Character("p".into());
-        let task = app.handle_key(p(), p(), keyboard::Modifiers::CTRL);
+        let task = app.handle_key(p(), p(), keyboard::Modifiers::CTRL, None);
         assert!(task.units() > 0);
+    }
+
+    /// A Russian layout: Ctrl T is still a new terminal, Ctrl+С still reaches the agent as ^C,
+    /// and plain Cyrillic is typed as is.
+    #[test]
+    fn a_russian_layout_keeps_the_keys() {
+        use keyboard::key::{Code, Physical};
+        let app = App {
+            screen: Screen::Terminal,
+            ..App::default()
+        };
+        let ch = |s: &str| Key::Character(s.into());
+        let hit = |s: &str, code: Code, m: keyboard::Modifiers| {
+            let latin = keys_table::latin_key(&ch(s), Physical::Code(code));
+            app.key_hit(&ch(s), &ch(s), m, latin.as_ref())
+                .map(|h| h.action)
+        };
+        let ctrl = keyboard::Modifiers::CTRL;
+        let cs = ctrl | keyboard::Modifiers::SHIFT;
+        assert_eq!(hit("е", Code::KeyT, ctrl), Some(Action::NewTerminal));
+        assert_eq!(hit("В", Code::KeyD, cs), Some(Action::SplitRight));
+        assert_eq!(hit("с", Code::KeyC, ctrl), None);
+        // Ctrl+С goes to the agent with the C key's control byte
+        let mode = Default::default();
+        let latin = keys_table::latin_key(&ch("с"), Physical::Code(Code::KeyC));
+        let c = latin.expect("Cyrillic с is on the C key");
+        assert_eq!(key_to_input(&c, &ch("с"), ctrl, mode), Some(vec![0x03]));
+        // plain Cyrillic stays text: the terminal path swaps the key only under Ctrl
+        assert_eq!(
+            key_to_input(&ch("т"), &ch("т"), keyboard::Modifiers::empty(), mode),
+            Some("т".as_bytes().to_vec())
+        );
     }
 
     #[test]
