@@ -452,10 +452,8 @@ impl Manager {
             profile: Some(profile.name.clone()),
             assignment_id: Some(name.to_string()),
             agent_session_id: session_id.clone(),
-            mem_limit: profile
-                .budgets
+            mem_limit: session_budgets(profile, assignment.as_ref())
                 .memory_max
-                .clone()
                 .filter(|m| protoagent_core::budgets::parse_size(m).is_some())
                 .unwrap_or_default(),
             ..Default::default()
@@ -796,8 +794,23 @@ fn build_command(
         cmdline += &a.cmd_suffix(fresh);
     }
     // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
-    cmdline = protoagent_core::budgets::wrap_command(&cmdline, &profile.budgets);
+    cmdline =
+        protoagent_core::budgets::wrap_command(&cmdline, &session_budgets(profile, assignment));
     Ok((session_id, cmdline))
+}
+
+/// The profile's budgets with the session's own memory limit, if it has one. The profile's
+/// `memory_high` goes with it: it could exceed the new limit.
+fn session_budgets(
+    profile: &Profile,
+    assignment: Option<&Assignment>,
+) -> protoagent_core::profiles::Budgets {
+    let mut budgets = profile.budgets.clone();
+    if let Some(a) = assignment.filter(|a| !a.mem_max.is_empty()) {
+        budgets.memory_max = Some(a.mem_max.clone());
+        budgets.memory_high = None;
+    }
+    budgets
 }
 
 #[cfg(test)]
@@ -821,6 +834,21 @@ mod tests {
     /// The expected command line, wrapped the way this machine's budget mode wraps it.
     fn wrapped(p: &Profile, cmd: &str) -> String {
         wrap_command(cmd, &p.budgets)
+    }
+
+    #[test]
+    fn the_session_memory_limit_replaces_the_profile_one() {
+        let mut p = claude();
+        p.budgets.memory_max = Some("8G".into());
+        p.budgets.memory_high = Some("6G".into());
+        let mut a = assignment();
+        let kept = session_budgets(&p, Some(&a));
+        assert_eq!(kept.memory_max.as_deref(), Some("8G"));
+        assert_eq!(kept.memory_high.as_deref(), Some("6G"));
+        a.mem_max = "2G".into();
+        let own = session_budgets(&p, Some(&a));
+        assert_eq!(own.memory_max.as_deref(), Some("2G"));
+        assert_eq!(own.memory_high, None);
     }
 
     #[test]

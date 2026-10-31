@@ -41,7 +41,9 @@ impl App {
                 Task::none()
             }
             Msg::OpenLaunch => {
-                self.modal = Some(modal::Kind::Launch);
+                self.modal = Some(modal::Kind::Launch {
+                    agent: self.new_agent.clone(),
+                });
                 Task::none()
             }
             Msg::SetLaunch(o) => {

@@ -23,6 +23,12 @@ impl Manager {
             let _guard = self.assign_lock.lock().unwrap();
             let name = spec.name.trim();
             anyhow::ensure!(!name.is_empty(), "assignment name is empty");
+            let mem_max = spec.mem_max.trim();
+            anyhow::ensure!(
+                mem_max.is_empty()
+                    || protoagent_core::budgets::parse_size(mem_max).is_some_and(|b| b > 0),
+                "invalid memory limit \"{mem_max}\": use a size such as 4G or 512M"
+            );
             let mut unique = name.to_string();
             let mut n = 2;
             while store.name_taken(&unique) {
@@ -52,6 +58,7 @@ impl Manager {
                 last_opened_at: now,
                 args: spec.args,
                 prompt: spec.prompt,
+                mem_max: spec.mem_max.trim().to_string(),
                 ..Default::default()
             };
             store.save(&a)?;

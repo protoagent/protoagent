@@ -35,6 +35,9 @@ pub struct Assignment {
     /// branch of `worktree`; it outlives the assignment
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    /// memory limit of this session; replaces the profile's `memory_max`; empty keeps it
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mem_max: String,
 }
 
 impl Assignment {
