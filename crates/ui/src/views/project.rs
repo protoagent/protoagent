@@ -94,7 +94,8 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         path: p.path.clone(),
         id: None,
     };
-    let search = text_input("Search roles by name or prompt", &app.role_query)
+    let query = app.role_query_of(&p.path);
+    let search = text_input("Search roles by name or prompt", query)
         .on_input(Msg::RoleQuery)
         .size(T_BODY)
         .padding([SP1, SP3])
@@ -123,8 +124,7 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
-    let list =
-        protoagent_core::roles::visible(&p.roles, &app.role_query, |r| p.live_of(&r.id).is_some());
+    let list = protoagent_core::roles::visible(&p.roles, query, |r| p.live_of(&r.id).is_some());
     let body: El = if p.roles.is_empty() {
         state_block(Block::Empty {
             title: "No roles yet".into(),
@@ -133,7 +133,7 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         })
     } else if list.is_empty() {
         state_block(Block::Empty {
-            title: format!("No roles match “{}”", app.role_query.trim()),
+            title: format!("No roles match “{}”", query.trim()),
             why: "Search looks at names and prompts.".into(),
             action: Some(("+ New role", new())),
         })

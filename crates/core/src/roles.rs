@@ -29,15 +29,25 @@ pub struct Role {
     pub last_run_at: String,
 }
 
+/// Model, effort, permissions and the first message exist for claude only.
+pub fn claude_only(agent: &str) -> bool {
+    agent.starts_with("claude")
+}
+
 impl Role {
-    /// The assignment a start of this role creates.
+    /// The assignment a start of this role creates. Only claude takes a prompt on its command
+    /// line: opencode would read it as a project directory.
     pub fn assignment(&self) -> NewAssignment {
         NewAssignment {
             name: self.name.clone(),
             unique_name: true,
             agent: self.agent.clone(),
             args: self.args.clone(),
-            prompt: self.prompt.clone(),
+            prompt: if claude_only(&self.agent) {
+                self.prompt.clone()
+            } else {
+                String::new()
+            },
             worktree: self.worktree,
             mem_max: self.mem_max.clone(),
             role: self.id.clone(),
@@ -66,8 +76,8 @@ fn edit<T>(workdir: &str, f: impl FnOnce(&mut Vec<Role>) -> T) -> Result<T> {
     Ok(out)
 }
 
-/// Saves the fields of the editor: `r.id` empty adds a role. Star, args and the last run are
-/// not in the editor and stay. Returns the role's id.
+/// Saves the fields of the editor: `r.id` empty adds a role. Star and the last run are not in
+/// the editor and stay. Returns the role's id.
 pub fn save(workdir: &str, mut r: Role) -> Result<String> {
     edit(workdir, |list| {
         if r.id.is_empty() {
@@ -77,7 +87,6 @@ pub fn save(workdir: &str, mut r: Role) -> Result<String> {
         match list.iter_mut().find(|x| x.id == r.id) {
             Some(x) => {
                 r.star = x.star;
-                r.args = std::mem::take(&mut x.args);
                 r.last_run_at = std::mem::take(&mut x.last_run_at);
                 *x = r;
             }
@@ -196,6 +205,9 @@ mod tests {
         let edited = Role {
             id: id.clone(),
             name: "new".into(),
+            agent: "claude".into(),
+            prompt: "p".into(),
+            args: vec!["--model".into(), "opus".into()],
             ..Default::default()
         };
         save(wd, edited).unwrap();
@@ -203,6 +215,12 @@ mod tests {
         assert_eq!((got.name.as_str(), got.star), ("new", true));
         assert_eq!(got.last_run_at, ran);
         let spec = got.assignment();
+        assert_eq!((&spec.args, spec.prompt.as_str()), (&got.args, "p"));
+        let other = Role {
+            agent: "opencode".into(),
+            ..got.clone()
+        };
+        assert_eq!(other.assignment().prompt, "");
         assert_eq!(
             (spec.role.as_str(), spec.unique_name, spec.adhoc),
             (id.as_str(), true, false)

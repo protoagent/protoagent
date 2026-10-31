@@ -143,19 +143,13 @@ impl App {
                 self.modal = None;
                 let refresh = self.refresh(path.clone());
                 let i2 = id.clone();
+                let a = self
+                    .states
+                    .get(&path)
+                    .and_then(|p| p.assignments.iter().find(|a| a.id == id).cloned());
                 perform(
                     move || {
-                        let patch = protoagent_protocol::AssignmentPatch {
-                            name: Some(n.clone()),
-                            adhoc: Some(false),
-                            ..Default::default()
-                        };
-                        protoagent_core::daemon::update_assignment(
-                            &mut client::connect_or_spawn()?,
-                            &path,
-                            &i2,
-                            patch,
-                        )?;
+                        super::roles::pin_as_role(&path, &i2, &n, a)?;
                         Ok(format!("pinned as \"{n}\": role saved, session id kept"))
                     },
                     move |r| done(r, Some(id)),

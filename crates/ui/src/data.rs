@@ -664,12 +664,43 @@ fn perm_or_bypass<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Perm, D::Err
     })
 }
 
-/// Model, effort, permissions and the first message exist for claude only.
-pub fn claude_only(agent: &str) -> bool {
-    agent.starts_with("claude")
-}
+pub use protoagent_core::roles::claude_only;
 
 impl LaunchOpts {
+    /// Settings behind the `args` of a role, the reverse of `args`. Flags `args` does not write
+    /// stay in `extra_args`.
+    pub fn from_args(args: &[String], agent: &str) -> Self {
+        let mut o = Self {
+            perm: Perm::Ask,
+            ..Default::default()
+        };
+        let mut rest = Vec::new();
+        let mut it = args.iter().peekable();
+        while let Some(a) = it.next() {
+            if !claude_only(agent) {
+                rest.push(a.as_str());
+                continue;
+            }
+            match a.as_str() {
+                protoagent_core::daemon::SKIP_PERMISSIONS => o.perm = Perm::Bypass,
+                "--permission-mode" if it.peek().is_some_and(|v| *v == "acceptEdits") => {
+                    it.next();
+                    o.perm = Perm::AcceptEdits;
+                }
+                "--model" | "--effort" if it.peek().is_some() => {
+                    let v = it.next().cloned().unwrap_or_default();
+                    match a.as_str() {
+                        "--model" => o.model = v,
+                        _ => o.effort = v,
+                    }
+                }
+                _ => rest.push(a),
+            }
+        }
+        o.extra_args = rest.join(" ");
+        o
+    }
+
     pub fn args(&self, agent: &str) -> Vec<String> {
         let mut a = Vec::new();
         if claude_only(agent) {
@@ -772,6 +803,26 @@ mod tests {
             ..Default::default()
         };
         assert!(ask.args("claude").is_empty());
+    }
+
+    #[test]
+    fn role_args_round_trip_through_the_editor() {
+        for perm in [Perm::Ask, Perm::AcceptEdits, Perm::Bypass] {
+            let o = LaunchOpts {
+                perm,
+                model: "opus".into(),
+                effort: "high".into(),
+                extra_args: "--add-dir ../shared --permission-mode plan".into(),
+                ..Default::default()
+            };
+            assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
+        }
+        // no flags: the agent asks, it does not inherit the bypass default
+        assert_eq!(LaunchOpts::from_args(&[], "claude").perm, Perm::Ask);
+        // another agent's flags are not claude's settings
+        let args = ["--model".to_string(), "x".to_string()];
+        let o = LaunchOpts::from_args(&args, "opencode");
+        assert_eq!(o.args("opencode"), args);
     }
 
     #[test]
