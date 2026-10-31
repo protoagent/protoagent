@@ -22,6 +22,16 @@ pub fn reports_turns(cmd: &str) -> bool {
     cmd.contains(" notify --kind stop")
 }
 
+/// The question a turn ended on, if any: the reply's last line, ignoring closing markup.
+/// shortcut: a text heuristic, Claude's `Stop` hook has no "asked the user" field; use one if
+/// it appears.
+pub fn closing_question(reply: &str) -> Option<&str> {
+    let line = reply.lines().rfind(|l| !l.trim().is_empty())?.trim();
+    line.trim_end_matches(['*', '_', '`', '"', ')'])
+        .ends_with(['?', '？'])
+        .then_some(line)
+}
+
 /// Сессия демона. name = assignment id.
 pub struct Session {
     pub name: String,
@@ -145,8 +155,11 @@ impl Session {
     /// The agent finished its turn (`true`) or got a prompt (`false`). True if that changed.
     pub fn set_idle(&self, idle: bool) -> bool {
         let mut info = self.info.lock().unwrap();
-        let changed = info.idle != idle;
+        let changed = info.idle != idle || idle;
         info.idle = idle;
+        if idle {
+            info.idle_since = protoagent_protocol::now_rfc3339();
+        }
         changed
     }
 
@@ -179,6 +192,7 @@ impl Session {
             // a new run or an exit: whatever the agent waited for is gone
             info.waiting_since.clear();
             info.waiting_msg.clear();
+            info.idle_since.clear();
             if s == Status::Running {
                 info.idle = reports_turns(&self.cmd);
                 info.started_at = protoagent_protocol::now_rfc3339();

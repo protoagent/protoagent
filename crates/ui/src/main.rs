@@ -976,7 +976,7 @@ impl App {
             }
             let i2 = id.clone();
             tasks.push(perform(
-                move || app::ensure_and_record(&path, &i2).map(|_| String::new()),
+                move || app::ensure_unless_failed(&path, &i2).map(|_| String::new()),
                 move |r| done(r, Some(id)),
             ));
         }

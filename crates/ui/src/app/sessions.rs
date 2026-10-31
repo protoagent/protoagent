@@ -16,7 +16,7 @@ impl App {
                 self.set_overlay(Overlay::Closed);
                 let name = self.name_of(&id);
                 self.push_event(
-                    &format!("ensure: {name} guaranteed running · attached with full history"),
+                    &format!("open: {name} · attached with full history"),
                     Some(id.clone()),
                 );
                 self.selected = Some((path.clone(), id.clone()));
@@ -27,7 +27,7 @@ impl App {
                 let (p2, i2) = (path.clone(), id.clone());
                 Task::batch([
                     perform(
-                        move || ensure_and_record(&p2, &i2).map(|_| String::new()),
+                        move || ensure_unless_failed(&p2, &i2).map(|_| String::new()),
                         move |r| done(r, Some(id)),
                     ),
                     self.refresh(path),
@@ -424,9 +424,40 @@ pub(crate) fn ensure_and_record(workdir: &str, key: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Looking at a session must not restart it: a failed one keeps its state and output until
+/// an explicit Restart (`RestartAssignment`).
+pub(crate) fn ensure_unless_failed(workdir: &str, key: &str) -> anyhow::Result<()> {
+    let mut c = client::connect_or_spawn()?;
+    if !has_failed(&c.list()?, key) {
+        protoagent_core::daemon::open_assignment(&mut c, workdir, key)?;
+    }
+    Ok(())
+}
+
+fn has_failed(sessions: &[protoagent_protocol::SessionInfo], name: &str) -> bool {
+    use protoagent_protocol::Status;
+    sessions
+        .iter()
+        .any(|i| i.name == name && i.status == Status::Failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_session_skips_ensure() {
+        use protoagent_protocol::{SessionInfo, Status};
+        let s = |name: &str, status| SessionInfo {
+            name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let list = [s("f", Status::Failed), s("d", Status::Stopped)];
+        assert!(has_failed(&list, "f"));
+        assert!(!has_failed(&list, "d"));
+        assert!(!has_failed(&list, "new"));
+    }
 
     #[test]
     fn step_wraps_and_starts_at_the_ends() {

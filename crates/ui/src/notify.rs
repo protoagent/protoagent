@@ -1,5 +1,5 @@
-//! Desktop notifications: session finished/failed, or started waiting for the user (the
-//! daemon's `waiting_since`). Transition logic is pure; sending is `protoagent_sys::notify`.
+//! Desktop notifications: session finished/failed, finished a turn, or started waiting for
+//! the user (the daemon's `waiting_since`). Transition logic is pure; sending is `protoagent_sys::notify`.
 
 use protoagent_protocol::{SessionInfo, Status};
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::collections::HashMap;
 pub struct Seen {
     status: Status,
     waiting: bool,
+    idle: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub fn transitions(seen: &mut HashMap<String, Seen>, sessions: &[SessionInfo]) -
                 Seen {
                     status: s.status,
                     waiting,
+                    idle: s.idle,
                 },
             );
             continue;
@@ -54,7 +56,11 @@ pub fn transitions(seen: &mut HashMap<String, Seen>, sessions: &[SessionInfo]) -
                 msg => format!("waiting: {msg}"),
             }));
         }
+        if s.idle && !prev.idle && !waiting {
+            notes.push(note("finished its turn".into()));
+        }
         prev.waiting = waiting;
+        prev.idle = s.idle;
     }
     notes
 }
@@ -118,6 +124,17 @@ mod tests {
             ["ok: finished", "oom: failed (exit 137)"]
         );
         assert!(transitions(&mut seen, &done).is_empty());
+    }
+
+    #[test]
+    fn a_finished_turn_is_not_a_question() {
+        let mut seen = HashMap::new();
+        let busy = info("a", Status::Running, 0);
+        transitions(&mut seen, std::slice::from_ref(&busy));
+        let idle = SessionInfo { idle: true, ..busy };
+        let notes = transitions(&mut seen, std::slice::from_ref(&idle));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].what, "finished its turn");
     }
 
     #[test]

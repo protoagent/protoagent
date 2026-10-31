@@ -122,14 +122,21 @@ fn tabs(app: &App) -> El<'_> {
         .into()
 }
 
+/// The header note of an exited session; a failed one is read-only (`key_resumes`).
+fn exit_note(status: &str, code: i32) -> String {
+    if crate::termworker::key_resumes(status) {
+        format!("{status} ({code}) — press any key to resume")
+    } else {
+        format!("{status} ({code}) — read-only")
+    }
+}
+
 /// Pane header: the session's Header row; right: resources, or the connection when not live.
 /// Restart, split, close, pin and copy id live in the palette; split and close also on keys.
 fn pane_head<'a>(app: &'a App, id: &'a str) -> El<'a> {
     let conn = match app.ws.terms.get(id).map(|t| &t.conn) {
         Some(Conn::Connected) => None,
-        Some(Conn::Exited { status, code }) => {
-            Some(format!("{status} ({code}) — press any key to resume"))
-        }
+        Some(Conn::Exited { status, code }) => Some(exit_note(status, *code)),
         Some(Conn::Lost) => Some("reconnecting…".into()),
         _ => Some("connecting…".into()),
     };
@@ -138,11 +145,31 @@ fn pane_head<'a>(app: &'a App, id: &'a str) -> El<'a> {
             let right = conn.or_else(|| {
                 (!v.ram.is_empty()).then(|| format!("CPU {} · RAM {}", cpu_label(v.cpu), v.ram))
             });
+            let right = right.map(|s| -> El {
+                let note = t(s, T_META, FG_3);
+                match app.ws.terms.get(id) {
+                    Some(TermScreen {
+                        conn: Conn::Exited { status, .. },
+                        path,
+                        ..
+                    }) if !crate::termworker::key_resumes(status) => {
+                        let restart = Msg::RestartAssignment {
+                            path: path.clone(),
+                            id: id.to_string(),
+                        };
+                        row![note, btn("Restart", Kind::Primary, true, None, restart)]
+                            .spacing(SP2)
+                            .align_y(Alignment::Center)
+                            .into()
+                    }
+                    _ => note.into(),
+                }
+            });
             let cx = RowCtx {
                 on: false,
                 num: None,
                 show_num: false,
-                right: right.map(|s| t(s, T_META, FG_3).into()),
+                right,
                 project: "",
                 press: Msg::Noop,
                 action: Msg::Noop,
@@ -203,4 +230,15 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_note;
+
+    #[test]
+    fn a_failed_pane_does_not_offer_a_key() {
+        assert_eq!(exit_note("failed", 1), "failed (1) — read-only");
+        assert!(exit_note("stopped", 0).ends_with("press any key to resume"));
+    }
 }
