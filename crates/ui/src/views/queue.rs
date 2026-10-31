@@ -1,0 +1,661 @@
+//! Queue and peek overlays (SYSTEM.md §5): answer a session without leaving the screen.
+
+use super::adapt::{pr_view, session_view};
+use super::inspector::tail_lines;
+use super::rail::needs_me;
+use super::*;
+use crate::data::SessionState;
+use crate::keys_table::{key_of, Action};
+use crate::Overlay;
+use components::{
+    btn, chip, edge, gh_box, hline, icon_btn, id as mono, kbd, pr_row, semi, session_row,
+    state_block, t, Block, Kind, PrOpt, RowCtx, Var, ICON_TERM,
+};
+use iced::widget::text::{Rich, Span};
+use iced::widget::{button, column, mouse_area, opaque, span, stack, text_input};
+use iced::{Background, Color, Font, Task};
+use protoagent_core::menu::menu_options;
+use protoagent_protocol::{ScreenLine, Segment, TermColor};
+use protoagent_ui_lib::model::state_since;
+use protoagent_ui_lib::termw::indexed_color;
+use theme::{
+    CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M, SANS,
+    SCRIM, SP1, SP2, SP3, SP4, TERM_BG, TERM_FG, T_BODY, T_META,
+};
+
+/// Screen rows fetched: enough for a long menu; `TERM_ROWS` of them are drawn.
+const SCREEN_ROWS: u16 = 40;
+const TERM_ROWS: usize = 15;
+const ERROR_ROWS: usize = 8;
+
+/// `rows` without trailing blank rows, cut to the last `n`.
+fn tail(rows: &[ScreenLine], n: usize) -> &[ScreenLine] {
+    let end = rows
+        .iter()
+        .rposition(|l| l.iter().any(|s| !s.text.trim().is_empty()))
+        .map_or(0, |i| i + 1);
+    &rows[end.saturating_sub(n)..end]
+}
+
+fn color(c: TermColor) -> Color {
+    match c {
+        TermColor::Index(i) => indexed_color(i),
+        TermColor::Rgb([r, g, b]) => Color::from_rgb8(r, g, b),
+    }
+}
+
+/// A segment's (foreground, background); None background — the pane shows through.
+fn seg_colors(s: &Segment) -> (Color, Option<Color>) {
+    let fg = s.fg.map_or(TERM_FG, color);
+    let bg = s.bg.map(color);
+    if s.inverse {
+        (bg.unwrap_or(TERM_BG), Some(fg))
+    } else {
+        (fg, bg)
+    }
+}
+
+fn term_row<'a>(l: &ScreenLine) -> El<'a> {
+    let spans: Vec<Span<'a, (), Font>> = l
+        .iter()
+        .map(|s| {
+            let (fg, bg) = seg_colors(s);
+            let sp = span(s.text.clone())
+                .color(fg)
+                .font(if s.bold { MONO_SEMI } else { MONO });
+            match bg {
+                Some(b) => sp.background(b),
+                None => sp,
+            }
+        })
+        .collect();
+    let rich: Rich<'a, (), Msg> = Rich::with_spans(spans);
+    rich.size(T_META)
+        .line_height(iced::Pixels(18.0))
+        .wrapping(iced::widget::text::Wrapping::None)
+        .into()
+}
+
+fn hint<'a>(a: Action) -> El<'a> {
+    row![kbd(key_of(a)), t(a.what(), T_META, FG_3)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn hints<'a>(keys: &[Action]) -> El<'a> {
+    container(Row::with_children(keys.iter().map(|a| hint(*a))).spacing(SP4))
+        .padding([SP2, SP3])
+        .into()
+}
+
+fn queue_panel(app: &App) -> El<'_> {
+    let all = app.needs_list();
+    let state = |id: &str| app.session_ref(id).map(|(_, a)| app.live.dot_status(a));
+    let mut chips = row![chip(
+        "All",
+        Some(all.len()),
+        app.queue_filter.is_none(),
+        Msg::QueueFilter(None)
+    )]
+    .spacing(SP1);
+    for k in [
+        SessionState::Waiting,
+        SessionState::Error,
+        SessionState::Ready,
+    ] {
+        let n = all.iter().filter(|(_, i)| state(i) == Some(k)).count();
+        if n > 0 {
+            let l = k.label();
+            let l = l[..1].to_uppercase() + &l[1..];
+            chips = chips.push(chip(
+                &l,
+                Some(n),
+                app.queue_filter == Some(k),
+                Msg::QueueFilter(Some(k)),
+            ));
+        }
+    }
+    let rows: Vec<El> = all
+        .iter()
+        .filter(|(_, i)| app.queue_filter.is_none() || state(i) == app.queue_filter)
+        .filter_map(|(path, i)| {
+            let (c, a) = app.session_ref(i)?;
+            let v = view_of(app, c, a);
+            Some(session_row(
+                &v,
+                Var::Queue,
+                RowCtx {
+                    on: app.selected.as_ref().is_some_and(|(_, s)| s == i),
+                    num: None,
+                    show_num: false,
+                    right: None,
+                    project: &c.name,
+                    press: Msg::PeekAt(i.clone()),
+                    action: Msg::Noop,
+                    terminal: Msg::OpenTerminal {
+                        path: path.clone(),
+                        id: i.clone(),
+                    },
+                },
+            ))
+        })
+        .collect();
+    let list: El = if rows.is_empty() {
+        container(t("Nothing needs you", T_BODY, FG_2))
+            .padding(SP3)
+            .into()
+    } else {
+        container(components::scroll(Column::with_children(rows).spacing(2)))
+            .padding(SP1)
+            .max_height(520)
+            .into()
+    };
+    column![
+        container(chips).padding([SP2, SP3]),
+        hline(),
+        list,
+        hline(),
+        hints(&[
+            Action::OpenPeek,
+            Action::NextNeedsMe,
+            Action::OpenTerminal,
+            Action::Close
+        ])
+    ]
+    .into()
+}
+
+fn view_of(app: &App, c: &HomeCard, a: &Assignment) -> components::SessionView {
+    let pr = app.session_prs(a).first().and_then(|s| pr_view(s));
+    session_view(
+        a,
+        app.live.info_of(&a.id),
+        app.live.dot_status(a),
+        app.states.get(&c.path),
+        pr.as_ref(),
+    )
+}
+
+fn answer<'a>(key: &str, label: &str) -> El<'a> {
+    button(
+        container(
+            row![kbd(key), semi(label.to_string(), T_BODY, FG)]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(H_CTL)
+    .padding([0.0, SP3])
+    .style(|_, st| button::Style {
+        background: Some(Background::Color(
+            if matches!(st, button::Status::Hovered) {
+                OVERLAY
+            } else {
+                RAISED
+            },
+        )),
+        border: edge(LINE_2, R_M),
+        ..Default::default()
+    })
+    .on_press(Msg::PeekSend(key.to_string()))
+    .into()
+}
+
+fn term_pane<'a>(rows: &[ScreenLine]) -> El<'a> {
+    container(Column::with_children(
+        tail(rows, TERM_ROWS).iter().map(term_row),
+    ))
+    .padding(SP3)
+    .height(280)
+    .width(Length::Fill)
+    .clip(true)
+    .style(|_| container::Style {
+        background: Some(Background::Color(TERM_BG)),
+        ..Default::default()
+    })
+    .into()
+}
+
+fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
+    let v = view_of(app, c, a);
+    let state = v.state;
+    let terminal = Msg::OpenTerminal {
+        path: c.path.clone(),
+        id: a.id.clone(),
+    };
+    let all = app.needs_list();
+    let pos = match all.iter().position(|(_, i)| *i == a.id) {
+        Some(i) => format!("{} of {} · {}", i + 1, all.len(), state.label()),
+        None => state.label().to_string(),
+    };
+    let right = row![
+        mono(c.name.clone(), FG_3),
+        icon_btn(ICON_TERM, terminal.clone())
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let head = row![
+        container(session_row(
+            &v,
+            Var::Header,
+            RowCtx {
+                on: false,
+                num: None,
+                show_num: false,
+                right: Some(right.into()),
+                project: &c.name,
+                press: Msg::Noop,
+                action: Msg::Noop,
+                terminal: terminal.clone(),
+            }
+        ))
+        .width(Length::Fill),
+        t(pos, T_META, FG_2)
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+
+    let screen: &[ScreenLine] = if app.peek_screen.0 == a.id {
+        &app.peek_screen.1
+    } else {
+        &[]
+    };
+    let prs: Vec<El<'a>> = app
+        .session_prs(a)
+        .into_iter()
+        .filter_map(|s| {
+            let p = pr_view(s)?;
+            let o = PrOpt {
+                diff: true,
+                ..Default::default()
+            };
+            // shortcut: PR actions open GitHub, as in the inspector; Merge lands with stage 14
+            let open = Msg::OpenUrl(s.url.clone());
+            Some(pr_row(&p, o, open.clone(), open))
+        })
+        .collect();
+    let leave = [Action::NextNeedsMe, Action::OpenTerminal, Action::Close];
+    let (body, keys): (El<'a>, &[Action]) = match state {
+        SessionState::Waiting => {
+            let answers = app
+                .peek_options()
+                .iter()
+                .map(|(k, l)| answer(k, l))
+                .collect::<Vec<_>>();
+            let can_send = !app.peek_reply.trim().is_empty();
+            let reply = row![
+                text_input("Type a reply", &app.peek_reply)
+                    .on_input(Msg::PeekReply)
+                    .on_submit(Msg::PeekSubmit)
+                    .size(T_BODY)
+                    .padding([7.0, SP3])
+                    .font(SANS)
+                    .style(|_, _| text_input::Style {
+                        background: Background::Color(CANVAS),
+                        border: edge(LINE_2, R_M),
+                        icon: FG_3,
+                        placeholder: FG_3,
+                        value: FG,
+                        selection: DECOR,
+                    }),
+                btn(
+                    "Send",
+                    Kind::Primary,
+                    false,
+                    None,
+                    if can_send { Msg::PeekSubmit } else { Msg::Noop }
+                )
+            ]
+            .spacing(SP2);
+            (
+                column![
+                    term_pane(screen),
+                    column![Row::with_children(answers).spacing(SP2).wrap(), reply]
+                        .spacing(SP3)
+                        .padding([SP3, SP4])
+                ]
+                .into(),
+                &[
+                    Action::PickAnswer,
+                    Action::SendReply,
+                    Action::NextNeedsMe,
+                    Action::Close,
+                ],
+            )
+        }
+        SessionState::Error => (
+            container(state_block(Block::Error {
+                title: v.why.clone(),
+                lines: tail_lines(tail(screen, ERROR_ROWS).to_vec()),
+                restart: Msg::RestartAssignment {
+                    path: c.path.clone(),
+                    id: a.id.clone(),
+                },
+                terminal,
+                fork: if a.agent_session_id.is_empty() {
+                    Msg::Noop
+                } else {
+                    Msg::AdoptSession {
+                        path: c.path.clone(),
+                        agent: a.agent.clone(),
+                        id: a.agent_session_id.clone(),
+                        title: v.name.clone(),
+                        fork: true,
+                    }
+                },
+            }))
+            .padding([SP3, SP4])
+            .into(),
+            &leave,
+        ),
+        SessionState::Ready if !prs.is_empty() => (
+            container(gh_box(None, prs)).padding([SP3, SP4]).into(),
+            &leave,
+        ),
+        // answered meanwhile, or peeked while running: the screen is all there is
+        _ => (term_pane(screen), &leave),
+    };
+    column![
+        container(head).padding([0.0, SP4]),
+        hline(),
+        body,
+        hline(),
+        hints(keys)
+    ]
+    .into()
+}
+
+/// The open overlay as a layer over the shell.
+pub fn overlay(app: &App) -> Option<El<'_>> {
+    let (panel, top, width, right): (El, f32, f32, Option<f32>) = match &app.overlay {
+        Overlay::Closed => return None,
+        Overlay::Queue => (queue_panel(app), 44.0, 460.0, Some(220.0)),
+        Overlay::Peek(id) => {
+            let (c, a) = app.session_ref(id)?;
+            (peek_panel(app, c, a), 88.0, 800.0, None)
+        }
+    };
+    let panel = container(panel).width(width).style(|_| container::Style {
+        background: Some(Background::Color(OVERLAY)),
+        border: edge(LINE_2, R_L),
+        shadow: iced::Shadow {
+            color: Color {
+                a: 0.55,
+                ..Color::BLACK
+            },
+            offset: iced::Vector::new(0.0, 16.0),
+            blur_radius: 40.0,
+        },
+        ..Default::default()
+    });
+    let pad = Padding::ZERO.top(top);
+    let placed = match right {
+        Some(r) => container(opaque(panel))
+            .padding(pad.right(r))
+            .align_x(Alignment::End),
+        None => container(opaque(panel)).padding(pad).center_x(Length::Fill),
+    };
+    let scrim = mouse_area(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(SCRIM)),
+                ..Default::default()
+            }),
+    )
+    .on_press(Msg::OverlayClose);
+    Some(stack![scrim, placed.width(Length::Fill).height(Length::Fill)].into())
+}
+
+impl App {
+    /// A session of any project, from the home cards: the rail's set, loaded or not.
+    pub(crate) fn session_ref(&self, id: &str) -> Option<(&HomeCard, &Assignment)> {
+        self.home.cards.iter().find_map(|c| {
+            let a = c.assignments.iter().find(|a| a.id == id)?;
+            Some((c, a))
+        })
+    }
+
+    /// The attention set as (project path, id), most urgent first.
+    pub(crate) fn needs_list(&self) -> Vec<(String, String)> {
+        needs_me(self, &self.rail_cards())
+            .into_iter()
+            .filter_map(|(id, _)| Some((self.session_ref(id)?.0.path.clone(), id.to_string())))
+            .collect()
+    }
+
+    /// A ready session looked at leaves `needs_me` until it is ready again.
+    pub(crate) fn mark_seen(&mut self, id: &str) {
+        let ready = self
+            .session_ref(id)
+            .is_some_and(|(_, a)| self.live.dot_status(a) == SessionState::Ready);
+        if ready {
+            let since = state_since(self.live.info_of(id)).to_string();
+            self.seen_ready.insert(id.to_string(), since);
+        }
+    }
+
+    /// The only way the overlay changes. A peeked session is marked seen when the peek
+    /// leaves it, not on opening: until then it holds its place for "next" and "N of M".
+    pub(crate) fn set_overlay(&mut self, next: Overlay) {
+        if let Overlay::Peek(id) = &self.overlay {
+            if Overlay::Peek(id.clone()) != next {
+                let id = id.clone();
+                self.mark_seen(&id);
+                self.peek_reply.clear();
+            }
+        }
+        self.overlay = next;
+    }
+
+    /// Answer options on the peeked session's screen.
+    pub(crate) fn peek_options(&self) -> Vec<(String, String)> {
+        let lines: Vec<String> = self
+            .peek_screen
+            .1
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        menu_options(&lines)
+    }
+
+    fn fetch_screen(id: String) -> Task<Msg> {
+        let name = id.clone();
+        crate::perform(
+            move || {
+                protoagent_protocol::client::Connection::connect()
+                    .and_then(|mut c| c.screen(&name, SCREEN_ROWS))
+                    // an old daemon or a session it no longer holds: no screen
+                    .unwrap_or_default()
+            },
+            move |rows| Msg::PeekScreen(id, rows),
+        )
+    }
+
+    /// Called on every tick: keeps the peeked screen fresh.
+    pub(crate) fn peek_poll(&self) -> Task<Msg> {
+        match &self.overlay {
+            Overlay::Peek(id) => Self::fetch_screen(id.clone()),
+            _ => Task::none(),
+        }
+    }
+
+    fn send_input(id: String, data: Vec<u8>, enter: bool) -> Task<Msg> {
+        let i = id.clone();
+        crate::perform(
+            move || {
+                let mut c = protoagent_protocol::client::Connection::connect()?;
+                c.input(&i, &data)?;
+                if enter {
+                    // in one read a TUI takes the Enter for a newline of pasted text
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    c.input(&i, b"\r")?;
+                }
+                Ok(String::new())
+            },
+            move |r| crate::done(r, Some(id)),
+        )
+    }
+
+    pub(crate) fn handle_queue(&mut self, msg: Msg) -> Task<Msg> {
+        let peeked = match &self.overlay {
+            Overlay::Peek(id) => Some(id.clone()),
+            _ => None,
+        };
+        match msg {
+            Msg::ToggleQueue => {
+                let queue = self.overlay == Overlay::Queue;
+                self.set_overlay(if queue {
+                    Overlay::Closed
+                } else {
+                    Overlay::Queue
+                });
+            }
+            Msg::OverlayClose => self.set_overlay(Overlay::Closed),
+            Msg::QueueFilter(f) => self.queue_filter = f,
+            Msg::PeekAt(id) => {
+                let Some((c, _)) = self.session_ref(&id) else {
+                    return Task::none();
+                };
+                self.selected = Some((c.path.clone(), id.clone()));
+                // the last session's menu must not answer this one
+                if self.peek_screen.0 != id {
+                    self.peek_screen = Default::default();
+                }
+                self.set_overlay(Overlay::Peek(id.clone()));
+                return Self::fetch_screen(id);
+            }
+            Msg::PeekStep(d) => {
+                let list = self.needs_list();
+                if let Some((_, id)) = crate::app::step(&list, peeked.as_deref(), d).cloned() {
+                    return self.handle_queue(Msg::PeekAt(id));
+                }
+            }
+            Msg::PeekScreen(id, rows) => {
+                if peeked.as_deref() == Some(&id) {
+                    self.peek_screen = (id, rows);
+                }
+            }
+            Msg::PeekReply(s) => self.peek_reply = s,
+            Msg::PeekSend(key) => {
+                if let Some(id) = peeked {
+                    return Self::send_input(id, key.into_bytes(), false);
+                }
+            }
+            Msg::PeekSubmit => {
+                let Some((c, a)) = peeked.as_deref().and_then(|id| self.session_ref(id)) else {
+                    return Task::none();
+                };
+                if self.live.dot_status(a) != SessionState::Waiting {
+                    let (path, id) = (c.path.clone(), a.id.clone());
+                    return Task::done(Msg::OpenTerminal { path, id });
+                }
+                let id = a.id.clone();
+                let text = std::mem::take(&mut self.peek_reply);
+                if !text.trim().is_empty() {
+                    return Self::send_input(id, text.into_bytes(), true);
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::ProjectState;
+    use protoagent_protocol::SessionInfo;
+
+    fn line(s: &str) -> ScreenLine {
+        vec![Segment {
+            text: s.into(),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn tail_drops_trailing_blanks_and_keeps_the_last_rows() {
+        let rows = [
+            line("a"),
+            line("  "),
+            line("b"),
+            line("c"),
+            line(" "),
+            vec![],
+        ];
+        assert_eq!(tail(&rows, 2), &[line("b"), line("c")]);
+        assert_eq!(tail(&rows, 10).len(), 4);
+        assert!(tail(&[line(" ")], 3).is_empty());
+    }
+
+    #[test]
+    fn inverse_swaps_colours_with_defaults() {
+        let plain = Segment::default();
+        assert_eq!(seg_colors(&plain), (TERM_FG, None));
+        let inv = Segment {
+            inverse: true,
+            ..Default::default()
+        };
+        assert_eq!(seg_colors(&inv), (TERM_BG, Some(TERM_FG)));
+    }
+
+    fn app(ready: &[&str]) -> App {
+        let card = HomeCard {
+            path: "/p".into(),
+            assignments: ready
+                .iter()
+                .map(|id| Assignment {
+                    id: id.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut app = App::default();
+        app.home.cards = vec![card];
+        app.live = ProjectState {
+            daemon_status: ready
+                .iter()
+                .map(|id| SessionInfo {
+                    name: id.to_string(),
+                    status: protoagent_protocol::Status::Running,
+                    idle: true,
+                    ..Default::default()
+                })
+                .collect(),
+            review: ready.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        app
+    }
+
+    #[test]
+    fn stepping_keeps_order_and_marks_ready_seen_on_leaving() {
+        let mut app = app(&["a", "b", "c"]);
+        let _ = app.handle_queue(Msg::PeekAt("a".into()));
+        assert_eq!(app.needs_list().len(), 3, "still in the set while viewed");
+        let _ = app.handle_queue(Msg::PeekAt("b".into()));
+        assert!(app.seen_ready.contains_key("a"));
+        assert_eq!(app.selected, Some(("/p".into(), "b".into())));
+        let _ = app.handle_queue(Msg::OverlayClose);
+        assert_eq!(app.overlay, Overlay::Closed);
+        assert_eq!(app.needs_list().len(), 1);
+    }
+
+    #[test]
+    fn stale_screen_is_dropped_and_options_come_from_the_screen() {
+        let mut app = app(&["a"]);
+        let _ = app.handle_queue(Msg::PeekAt("a".into()));
+        let _ = app.handle_queue(Msg::PeekScreen("gone".into(), vec![line("1. Yes")]));
+        assert!(app.peek_options().is_empty());
+        let rows = vec![line("Proceed?"), line("❯ 1. Yes"), line("  2. No")];
+        let _ = app.handle_queue(Msg::PeekScreen("a".into(), rows));
+        assert_eq!(app.peek_options().len(), 2);
+    }
+}

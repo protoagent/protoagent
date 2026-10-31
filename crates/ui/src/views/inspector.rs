@@ -722,7 +722,7 @@ fn tail_key(p: &ProjectState, a: &Assignment) -> String {
 }
 
 /// Screen rows → the error block's lines (text, bold), blank rows around them dropped.
-fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(String, bool)> {
+pub(super) fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(String, bool)> {
     let lines: Vec<(String, bool)> = rows
         .into_iter()
         .map(|segs| {

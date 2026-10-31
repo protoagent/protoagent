@@ -120,8 +120,7 @@ pub enum Ctx {
     Terminal,
     /// Any other screen.
     Screen,
-    /// The peek overlay (stage 15).
-    #[allow(dead_code)]
+    /// The peek overlay.
     Peek,
     /// A focused PR row (stage 14).
     #[allow(dead_code)]

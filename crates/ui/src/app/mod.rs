@@ -14,4 +14,4 @@ mod window;
 
 pub(crate) use gh::{Gh, GhFetch};
 pub(crate) use keys::hotkey_list;
-pub(crate) use sessions::ensure_and_record;
+pub(crate) use sessions::{ensure_and_record, step};

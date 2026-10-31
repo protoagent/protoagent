@@ -7,19 +7,13 @@ impl App {
         match msg {
             Msg::SelectSession { path, id } => {
                 // opening a ready session in the inspector takes it out of `needs_me`
-                let ready = self.find(&id).and_then(|(_, a)| {
-                    (self.live.dot_status(a) == data::SessionState::Ready).then(|| {
-                        protoagent_ui_lib::model::state_since(self.live.info_of(&id)).to_string()
-                    })
-                });
-                if let Some(since) = ready {
-                    self.seen_ready.insert(id.clone(), since);
-                }
+                self.mark_seen(&id);
                 self.selected = Some((path, id));
                 self.inspector_open = true;
                 Task::none()
             }
             Msg::OpenTerminal { path, id } => {
+                self.set_overlay(Overlay::Closed);
                 let name = self.name_of(&id);
                 self.push_event(
                     &format!("ensure: {name} guaranteed running · attached with full history"),
@@ -329,7 +323,7 @@ impl App {
 }
 
 /// The item `d` steps from `cur` in `list`, wrapping; no current item: the first (or last).
-fn step<'a>(
+pub(crate) fn step<'a>(
     list: &'a [(String, String)],
     cur: Option<&str>,
     d: i32,

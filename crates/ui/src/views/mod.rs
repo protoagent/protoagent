@@ -18,6 +18,7 @@ mod history;
 mod home;
 mod inspector;
 mod project;
+mod queue;
 mod rail;
 mod terminal;
 
@@ -27,6 +28,7 @@ use home::home;
 use inspector::inspector;
 use inspector::mb;
 use project::{project, session_label};
+pub use queue::overlay;
 use rail::rail;
 use terminal::terminals;
 
