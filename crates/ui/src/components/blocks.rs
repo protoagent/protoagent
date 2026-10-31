@@ -8,7 +8,7 @@ use crate::theme::{
     CANVAS, ERR_B, ERR_T, FG, FG_2, LINE, LINE_2, MONO, OVERLAY, RAISED, R_L, R_M, R_S, SP1, SP2,
     SP3, SP4, SP5, T_BODY, T_META,
 };
-use iced::widget::{column, container, row, space};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Color, Element, Length};
 
 /// icon, title, optional subtitle, right slot
@@ -72,7 +72,12 @@ pub enum Block<'a, M> {
 pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
     match b {
         Block::Empty { title, why, action } => {
-            let mut c = column![semi(title, T_BODY, FG), t(why, T_BODY, FG_2)].spacing(SP2);
+            // the one prose exception to one-line `t`: a side panel is too narrow for `why`
+            let mut c = column![
+                semi(title, T_BODY, FG).wrapping(text::Wrapping::Word),
+                t(why, T_BODY, FG_2).wrapping(text::Wrapping::Word)
+            ]
+            .spacing(SP2);
             if let Some((l, m)) = action {
                 c = c.push(btn(l, Kind::Normal, true, None, m));
             }

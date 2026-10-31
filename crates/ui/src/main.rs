@@ -214,6 +214,7 @@ pub enum Msg {
     // вид
     ToggleRail,
     ToggleInspector,
+    ToggleKeys,
     ToggleDensity,
     ToggleNotify,
     InspectorTab(InspectorTab),
@@ -691,10 +692,6 @@ impl App {
                 self.row_menu = id;
                 Task::none()
             }
-            Msg::ProjectTab(t) => {
-                self.project_tab = t;
-                Task::none()
-            }
             Msg::InspectorExpand(k) => {
                 match self.insp_open.iter().position(|x| *x == k) {
                     Some(i) => {
@@ -708,6 +705,10 @@ impl App {
                 if self.insp_tail.0 == key {
                     self.insp_tail.1 = lines;
                 }
+                Task::none()
+            }
+            Msg::ProjectTab(t) => {
+                self.project_tab = t;
                 Task::none()
             }
             msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
@@ -788,6 +789,7 @@ impl App {
             | Msg::ModalDesc(..)
             | Msg::CloseModal
             | Msg::OpenSettings
+            | Msg::ToggleKeys
             | Msg::SetScale(..)
             | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
             msg @ (Msg::TermOutput(..)

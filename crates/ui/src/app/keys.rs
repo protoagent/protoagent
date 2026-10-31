@@ -155,6 +155,7 @@ const BOUND: &[Action] = &[
     Action::NewTerminal,
     Action::ToggleInspector,
     Action::Search,
+    Action::KeySheet,
 ];
 
 /// Rows of the "Keyboard shortcuts" list in the settings modal.
@@ -216,6 +217,7 @@ impl App {
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::ToggleInspector),
             Action::Search => Some(Msg::PaletteOpen),
+            Action::KeySheet => Some(Msg::ToggleKeys),
             _ => None,
         }
     }
@@ -238,7 +240,9 @@ impl App {
             };
         }
         if self.modal.is_some() {
-            if key == Key::Named(Named::Escape) {
+            let sheet_key = matches!(self.modal, Some(modal::Kind::Keys))
+                && typed == Key::Character("?".into());
+            if key == Key::Named(Named::Escape) || sheet_key {
                 self.modal = None;
             }
             return Task::none();
@@ -370,10 +374,23 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_toggles_the_key_sheet() {
+        let mut app = App::default();
+        let q = || Key::Character("?".into());
+        let press = |app: &mut App| {
+            let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT);
+        };
+        let _ = app.update(Msg::ToggleKeys);
+        assert!(matches!(app.modal, Some(modal::Kind::Keys)));
+        press(&mut app);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 19);
+        assert_eq!(list.len(), 20);
         assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[18], ("Esc", "close palette / dialog"));
+        assert_eq!(list[19], ("Esc", "close palette / dialog"));
     }
 }

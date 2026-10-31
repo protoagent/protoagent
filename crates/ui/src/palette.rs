@@ -3,7 +3,7 @@
 use crate::w::{self, Kind};
 use iced::widget::{column, container, mouse_area, opaque, row, text_input, Column};
 use iced::{Element, Length};
-use protoagent_ui_lib::theme;
+use protoagent_ui_lib::{components, theme};
 
 use crate::Msg;
 
@@ -53,7 +53,14 @@ pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
 
     let mut list = Column::new();
     if visible.is_empty() {
-        list = list.push(container(w::t("nothing found", 13.0, theme::FG_DIM)).padding([9, 16]));
+        list = list.push(
+            container(components::state_block(components::Block::Empty {
+                title: "Nothing found".into(),
+                why: format!("No command or session matches “{}”.", p.query),
+                action: None,
+            }))
+            .padding(theme::SP3),
+        );
     }
     for (i, item) in visible.iter().enumerate() {
         let r = row![
