@@ -87,7 +87,8 @@ attach  {name, after_off}            // коннект → поток вывод
 // цель, а не факт:
 enum Event { Stats{..}, Artifact{..}, TopicEvent{topic, payload} }
 Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
-// коды ошибок сверх not_found: already_exists, not_running, denied, budget_exceeded, daemon_busy
+// коды ошибок сверх not_found: already_exists, not_running, budget_exceeded, daemon_busy
+// denied: константа ERR_DENIED есть, демон её пока не шлёт
 ```
 
 - flags bit1: zstd-сжатие payload; батчинг ≤16КБ/≤30мс; heartbeat на attach.

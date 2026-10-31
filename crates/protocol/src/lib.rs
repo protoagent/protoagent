@@ -42,6 +42,8 @@ pub const MAX_FRAME: u32 = 4 * 1024 * 1024;
 pub struct Hello {
     pub proto: u16,
     pub client: String,
+    /// Reserved. The daemon ignores it: the Unix socket is guarded by the 0700 home, and
+    /// nothing may ever trust this field on a network transport (docs/components/fleet.md).
     #[serde(default)]
     pub auth: Option<String>,
 }
@@ -418,6 +420,8 @@ pub struct SessionsUpdate {
 
 /// `Response::code`: the named session does not exist (deleted from the CLI or another window).
 pub const ERR_NOT_FOUND: &str = "not_found";
+/// `Response::code`: the caller may not do this. Reserved for the remote ACL; not sent yet.
+pub const ERR_DENIED: &str = "denied";
 
 /// An error the daemon answered with; `code` tells kinds apart without reading the message.
 #[derive(Debug, thiserror::Error)]

@@ -24,7 +24,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 | Проект | `<dir>/.protoagent/project.json` | `{name, description}` |
 | Recents | `~/.protoagent/recent.json` | cap 20, dedup по path |
 | General | `$HOME` (задания — `~/.protoagent/assignments`); при нестандартном `PROTOAGENT_HOME` — `<home>/general` | та же схема |
-| Ноды (M6, план) | `~/.protoagent/nodes.json` | pairing-информация |
+| Ноды (M6) | `~/.protoagent/nodes.json` | `{version, nodes: [{id, host, port, fingerprint}]}` (`nodes.rs`): адреса и pinned SHA-256, без секретов; flock на `nodes.lock`; пин не заменяется на месте. Пока никем не вызывается, см. `fleet.md` |
 
 Дом — `PROTOAGENT_HOME` или `~/.protoagent`, права 0700 (`paths::ensure_home`: там логи
 и сокет).
