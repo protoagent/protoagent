@@ -34,6 +34,7 @@ pub enum Action {
     PrevNeedsMe,
     OpenPeek,
     OpenTerminal,
+    NewTerminal,
     ToggleInspector,
     Close,
     PickAnswer,
@@ -54,7 +55,8 @@ impl Action {
             Action::NextNeedsMe => "next that needs you",
             Action::PrevNeedsMe => "previous that needs you",
             Action::OpenPeek => "peek",
-            Action::OpenTerminal => "open terminal",
+            Action::OpenTerminal => "open its terminal",
+            Action::NewTerminal => "new terminal in this project",
             Action::ToggleInspector => "show / hide inspector",
             Action::Close => "close",
             Action::PickAnswer => "pick an answer",
@@ -78,7 +80,7 @@ pub const KEYS: &[(Group, &str, Action)] = &[
     (Nav, "Ctrl ⇧ J", NextNeedsMe),
     (Nav, "Ctrl ⇧ K", PrevNeedsMe),
     (Selected, "Space", OpenPeek),
-    (Selected, "Ctrl T", OpenTerminal),
+    (Selected, "Enter", OpenTerminal),
     (Selected, "Ctrl I", ToggleInspector),
     (Selected, "Esc", Close),
     (Peek, "1 2 3", PickAnswer),
@@ -87,6 +89,7 @@ pub const KEYS: &[(Group, &str, Action)] = &[
     (Pr, "R", Review),
     (Pr, "L", SendCiLog),
     (Pr, "Enter", OpenPr),
+    (App, "Ctrl T", NewTerminal),
     (App, "Ctrl P", Search),
     (App, "?", KeySheet),
 ];
@@ -139,6 +142,9 @@ fn hits<'a>(
         let on = match g {
             Peek => ctx == Ctx::Peek,
             Pr => ctx == Ctx::Pr,
+            // Space and Enter act on the selected session only on a screen: in peek and on a
+            // PR row the focused thing owns them
+            Selected if !label.starts_with("Ctrl") && label != "Esc" => ctx == Ctx::Screen,
             Nav | Selected | App => ctx != Ctx::Terminal || label.starts_with("Ctrl"),
         };
         let n = matches(label, key, typed, m).filter(|_| on)?;
@@ -195,13 +201,14 @@ fn matches(label: &str, key: &Key, typed: &Key, m: Modifiers) -> Option<i32> {
 mod tests {
     use super::*;
 
-    const ALL: [Action; 16] = [
+    const ALL: [Action; 17] = [
         StepSession,
         SessionByNumber,
         NextNeedsMe,
         PrevNeedsMe,
         OpenPeek,
         OpenTerminal,
+        NewTerminal,
         ToggleInspector,
         Close,
         PickAnswer,
@@ -301,13 +308,13 @@ mod tests {
         let h = |action, n| Some(Hit { action, n });
         let c = Modifiers::CTRL;
         let cs = Modifiers::CTRL | Modifiers::SHIFT;
-        assert_eq!(at(ch("t"), c, Ctx::Screen), h(OpenTerminal, 0));
-        assert_eq!(at(ch("t"), c, Ctx::Terminal), h(OpenTerminal, 0));
+        assert_eq!(at(ch("t"), c, Ctx::Screen), h(NewTerminal, 0));
+        assert_eq!(at(ch("t"), c, Ctx::Terminal), h(NewTerminal, 0));
         assert_eq!(at(ch("i"), c, Ctx::Terminal), h(ToggleInspector, 0));
         assert_eq!(at(ch("p"), c, Ctx::Screen), h(Search, 0));
         assert_eq!(at(ch("0"), c, Ctx::Screen), h(SessionByNumber, 10));
         assert_eq!(at(ch("J"), cs, Ctx::Terminal), h(NextNeedsMe, 0));
-        // Enter opens a PR only where a PR row has focus
+        // a focused PR row or peek owns Enter
         assert_eq!(
             at(Key::Named(Named::Enter), Modifiers::empty(), Ctx::Pr),
             h(OpenPr, 0)
@@ -316,9 +323,19 @@ mod tests {
             at(Key::Named(Named::Enter), Modifiers::empty(), Ctx::Peek),
             h(SendReply, 0)
         );
+        // elsewhere Enter opens the selected session's terminal; in the terminal it is the agent's
         assert_eq!(
             at(Key::Named(Named::Enter), Modifiers::empty(), Ctx::Screen),
+            h(OpenTerminal, 0)
+        );
+        assert_eq!(
+            at(Key::Named(Named::Enter), Modifiers::empty(), Ctx::Terminal),
             None
+        );
+        // Esc still closes peek
+        assert_eq!(
+            at(Key::Named(Named::Escape), Modifiers::empty(), Ctx::Peek),
+            h(Close, 0)
         );
         assert_eq!(at(ch("2"), Modifiers::empty(), Ctx::Peek), h(PickAnswer, 2));
         assert_eq!(at(ch("4"), Modifiers::empty(), Ctx::Peek), None);
