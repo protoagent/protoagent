@@ -62,6 +62,16 @@ fn assignments_are_written_by_the_daemon() {
         "nothing written for an unknown agent"
     );
     assert!(new_assignment(&mut conn, &wd, spec("job", false), false, None).is_err());
+    for mem_max in ["lots", "0G"] {
+        let mut bad = spec("other", false);
+        bad.mem_max = mem_max.into();
+        assert!(new_assignment(&mut conn, &wd, bad, false, None).is_err());
+        assert!(store.get("other").is_err(), "nothing written for {mem_max}");
+    }
+    let mut limited = spec("limited", false);
+    limited.mem_max = " 2G ".into();
+    new_assignment(&mut conn, &wd, limited, false, None).unwrap();
+    assert_eq!(store.get("limited").unwrap().mem_max, "2G");
 
     // a role's session carries its link and its memory limit to the running session
     let mut limited = spec("from-role", false);

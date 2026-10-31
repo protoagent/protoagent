@@ -616,10 +616,11 @@ fn default_rail_w() -> f32 {
 }
 
 /// Настройки запуска claude (кнопка ⚙ у «New session»).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchOpts {
-    #[serde(default = "yes")]
-    pub bypass: bool,
+    /// ui.json written before `Perm` has `bypass: true|false` here
+    #[serde(default, alias = "bypass", deserialize_with = "perm_or_bypass")]
+    pub perm: Perm,
     /// пусто — модель/effort по умолчанию агента
     #[serde(default)]
     pub model: String,
@@ -631,31 +632,59 @@ pub struct LaunchOpts {
     /// each new session gets its own git worktree (not a claude flag: applies to every agent)
     #[serde(default)]
     pub worktree: bool,
+    /// memory limit of the session ("4G", "512M"); the daemon checks it. Empty: the profile's
+    #[serde(default)]
+    pub mem_max: String,
+    /// shortcut: split on whitespace, no quoting; use shell-like parsing if someone needs spaces
+    #[serde(default)]
+    pub extra_args: String,
 }
 
-impl Default for LaunchOpts {
-    fn default() -> Self {
-        Self {
-            bypass: true,
-            model: String::new(),
-            effort: String::new(),
-            prompt: String::new(),
-            worktree: false,
-        }
+/// What claude may do without asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Perm {
+    Ask,
+    AcceptEdits,
+    #[default]
+    Bypass,
+}
+
+fn perm_or_bypass<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Perm, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Perm(Perm),
+        Bypass(bool),
     }
+    Ok(match serde::Deserialize::deserialize(d)? {
+        Stored::Perm(p) => p,
+        Stored::Bypass(true) => Perm::Bypass,
+        Stored::Bypass(false) => Perm::Ask,
+    })
+}
+
+/// Model, effort, permissions and the first message exist for claude only.
+pub fn claude_only(agent: &str) -> bool {
+    agent.starts_with("claude")
 }
 
 impl LaunchOpts {
-    pub fn args(&self) -> Vec<String> {
+    pub fn args(&self, agent: &str) -> Vec<String> {
         let mut a = Vec::new();
-        if self.bypass {
-            a.push(protoagent_core::daemon::SKIP_PERMISSIONS.into());
-        }
-        for (flag, v) in [("--model", &self.model), ("--effort", &self.effort)] {
-            if !v.is_empty() {
-                a.extend([flag.to_string(), v.clone()]);
+        if claude_only(agent) {
+            match self.perm {
+                Perm::Ask => {}
+                Perm::AcceptEdits => a.extend(["--permission-mode".into(), "acceptEdits".into()]),
+                Perm::Bypass => a.push(protoagent_core::daemon::SKIP_PERMISSIONS.into()),
+            }
+            for (flag, v) in [("--model", &self.model), ("--effort", &self.effort)] {
+                if !v.is_empty() {
+                    a.extend([flag.to_string(), v.clone()]);
+                }
             }
         }
+        a.extend(self.extra_args.split_whitespace().map(String::from));
         a
     }
 }
@@ -717,6 +746,42 @@ pub fn save_ui_state(s: &UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_args_by_agent() {
+        let o = LaunchOpts {
+            perm: Perm::AcceptEdits,
+            model: "opus".into(),
+            extra_args: " --add-dir  ../shared ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            o.args("claude"),
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--model",
+                "opus",
+                "--add-dir",
+                "../shared"
+            ]
+        );
+        assert_eq!(o.args("opencode"), ["--add-dir", "../shared"]);
+        let ask = LaunchOpts {
+            perm: Perm::Ask,
+            ..Default::default()
+        };
+        assert!(ask.args("claude").is_empty());
+    }
+
+    #[test]
+    fn launch_opts_read_the_old_bypass_field() {
+        let read = |s| serde_json::from_str::<LaunchOpts>(s).unwrap().perm;
+        assert_eq!(read(r#"{"bypass":true}"#), Perm::Bypass);
+        assert_eq!(read(r#"{"bypass":false}"#), Perm::Ask);
+        assert_eq!(read(r#"{"perm":"accept_edits"}"#), Perm::AcceptEdits);
+        assert_eq!(read("{}"), Perm::Bypass);
+    }
 
     #[test]
     fn ago_is_compact() {

@@ -275,7 +275,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ),
         });
     let mut lsum = Row::new().spacing(SP1);
-    for (l, risk) in launch_tags(&app.launch) {
+    for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
         lsum = lsum.push(pill(l, risk));
     }
     boxed(
@@ -313,19 +313,30 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 /// The `.lsum` tags of the launch settings: (text, risky). Mockup `renderLaunch`.
-fn launch_tags(o: &data::LaunchOpts) -> Vec<(String, bool)> {
+fn launch_tags(o: &data::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
+    let claude = data::claude_only(agent);
     let mut v = Vec::new();
-    if !o.model.is_empty() {
+    if claude && !o.model.is_empty() {
         v.push((o.model.clone(), false));
     }
-    if o.bypass {
-        v.push(("⚠ bypass".into(), true));
+    if claude {
+        match o.perm {
+            data::Perm::Ask => {}
+            data::Perm::AcceptEdits => v.push(("accept edits".into(), false)),
+            data::Perm::Bypass => v.push(("⚠ bypass".into(), true)),
+        }
     }
     if o.worktree {
         v.push(("worktree".into(), false));
     }
-    if !o.prompt.trim().is_empty() {
+    if !o.mem_max.trim().is_empty() {
+        v.push((format!("RAM {}", o.mem_max.trim()), false));
+    }
+    if claude && !o.prompt.trim().is_empty() {
         v.push(("first message".into(), false));
+    }
+    if !o.extra_args.trim().is_empty() {
+        v.push(("+args".into(), false));
     }
     v
 }
@@ -503,23 +514,37 @@ mod tests {
     #[test]
     fn launch_tags_follow_the_settings() {
         let mut o = data::LaunchOpts {
-            bypass: false,
+            perm: data::Perm::Ask,
             ..Default::default()
         };
-        assert!(launch_tags(&o).is_empty());
-        o.bypass = true;
+        assert!(launch_tags(&o, "claude").is_empty());
+        o.perm = data::Perm::Bypass;
         o.worktree = true;
         o.model = "opus".into();
         o.prompt = "  hi ".into();
+        o.mem_max = "4G".into();
+        o.extra_args = "--x".into();
         assert_eq!(
-            launch_tags(&o),
+            launch_tags(&o, "claude"),
             vec![
                 ("opus".into(), false),
                 ("⚠ bypass".into(), true),
                 ("worktree".into(), false),
-                ("first message".into(), false)
+                ("RAM 4G".into(), false),
+                ("first message".into(), false),
+                ("+args".into(), false)
             ]
         );
+        assert_eq!(
+            launch_tags(&o, "opencode"),
+            vec![
+                ("worktree".into(), false),
+                ("RAM 4G".into(), false),
+                ("+args".into(), false)
+            ]
+        );
+        o.perm = data::Perm::AcceptEdits;
+        assert!(launch_tags(&o, "claude").contains(&("accept edits".into(), false)));
     }
 
     #[test]
