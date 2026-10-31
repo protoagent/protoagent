@@ -5,7 +5,7 @@ use super::inspector::{error_block, tail_lines};
 use super::rail::needs_me;
 use super::*;
 use crate::data::SessionState;
-use crate::keys_table::{key_of, Action};
+use crate::keys_table::{self, Action};
 use crate::Overlay;
 use components::{
     btn, chip, edge, gh_box, hline, icon_btn, id as mono, kbd, pr_row, semi, session_row, t, Kind,
@@ -76,15 +76,15 @@ fn term_row<'a>(l: &ScreenLine) -> El<'a> {
         .into()
 }
 
-fn hint<'a>(a: Action) -> El<'a> {
-    row![kbd(key_of(a)), t(a.what(), T_META, FG_3)]
+fn hint<'a>(keys: &keys_table::Keymap, a: Action) -> El<'a> {
+    row![kbd(&keys.label(a)), t(a.what(), T_META, FG_3)]
         .spacing(theme::SP_S)
         .align_y(Alignment::Center)
         .into()
 }
 
-fn hints<'a>(keys: &[Action]) -> El<'a> {
-    container(Row::with_children(keys.iter().map(|a| hint(*a))).spacing(SP4))
+fn hints<'a>(keys: &keys_table::Keymap, actions: &[Action]) -> El<'a> {
+    container(Row::with_children(actions.iter().map(|a| hint(keys, *a))).spacing(SP4))
         .padding([SP2, SP3])
         .into()
 }
@@ -158,12 +158,15 @@ fn queue_panel(app: &App) -> El<'_> {
         hline(),
         list,
         hline(),
-        hints(&[
-            Action::OpenPeek,
-            Action::NextNeedsMe,
-            Action::OpenTerminal,
-            Action::Close
-        ])
+        hints(
+            &app.keys,
+            &[
+                Action::OpenPeek,
+                Action::NextNeedsMe,
+                Action::OpenTerminal,
+                Action::Close
+            ]
+        )
     ]
     .into()
 }
@@ -359,7 +362,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
         hline(),
         body,
         hline(),
-        hints(keys)
+        hints(&app.keys, keys)
     ]
     .into()
 }

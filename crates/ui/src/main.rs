@@ -325,7 +325,7 @@ pub enum Msg {
     ModalDesc(String),
     CloseModal,
     OpenSettings,
-    CtrlHeld(bool),
+    ModifiersChanged(keyboard::Modifiers),
     WindowFocused(bool),
     SetScale(f64),
     SetCtrlScroll(u32),
@@ -389,8 +389,10 @@ pub struct App {
     pub density: theme::Density,
     pub rail_open: bool,
     pub inspector_open: bool,
-    /// Ctrl зажат — в списке сессий подсказки Ctrl+1…0
-    pub ctrl_held: bool,
+    /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
+    pub digit_mods_held: bool,
+    /// The effective key table
+    pub keys: keys_table::Keymap,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
     pub inspector_tab: InspectorTab,
@@ -476,7 +478,8 @@ impl Default for App {
             density: theme::Density::default(),
             rail_open: true,
             inspector_open: true,
-            ctrl_held: false,
+            digit_mods_held: false,
+            keys: keys_table::Keymap::default(),
             window_focused: true,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
@@ -739,7 +742,7 @@ impl App {
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Msg::CtrlHeld(m.control() && !m.shift() && !m.alt()))
+                    Some(Msg::ModifiersChanged(m))
                 }
                 iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocused(true)),
                 iced::Event::Window(iced::window::Event::Unfocused) => {
@@ -846,7 +849,7 @@ impl App {
             | Msg::RestartDaemon
             | Msg::DaemonReady(..)) => self.handle_daemon(msg),
             msg @ (Msg::WindowResized(..)
-            | Msg::CtrlHeld(..)
+            | Msg::ModifiersChanged(..)
             | Msg::WindowFocused(..)
             | Msg::SetAgent(..)
             | Msg::PanelDrag(..)
@@ -1045,6 +1048,7 @@ impl App {
                 self.density,
                 &self.launch,
                 &self.role_prompt,
+                &self.keys,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();

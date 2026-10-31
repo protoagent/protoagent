@@ -146,6 +146,7 @@ pub fn view<'a>(
     density: protoagent_ui_lib::theme::Density,
     launch: &crate::data::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
+    keys: &crate::keys_table::Keymap,
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
         Kind::Role { id, agents, .. } => return role_drawer(id.is_some(), agents, f, prompt),
@@ -303,10 +304,10 @@ pub fn view<'a>(
                 btn(if notify { "on" } else { "off" }, B::Normal, true, None, Msg::ToggleNotify),
             ]
             .align_y(Alignment::Center);
-            let mut keys = column![].spacing(SP_S);
-            for (k, what) in crate::app::hotkey_list() {
-                keys = keys.push(
-                    row![container(kbd(k)).width(190), t(what, T_META, FG)]
+            let mut key_rows = column![].spacing(SP_S);
+            for (k, what) in crate::app::hotkey_list(keys) {
+                key_rows = key_rows.push(
+                    row![container(kbd(&k)).width(190), t(what, T_META, FG)]
                         .spacing(SP2)
                         .align_y(Alignment::Center),
                 );
@@ -319,13 +320,13 @@ pub fn view<'a>(
                 notes,
                 hline(),
                 components::label("Keyboard shortcuts"),
-                keys,
+                key_rows,
                 buttons("Close", iced::widget::text("").into()),
             ]
             .spacing(SP3)
             .into()
         }
-        Kind::Keys => keys_sheet(),
+        Kind::Keys => keys_sheet(keys),
         Kind::Init { path } => {
             let submit = Msg::InitProject {
                 path: path.clone(),
@@ -727,15 +728,15 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
     .into()
 }
 
-/// Two columns of `KEYS` groups, as the `.keys` overlay in the mockup.
-fn keys_sheet<'a>() -> Element<'a, Msg> {
+/// Two columns of key table groups, as the `.keys` overlay in the mockup.
+fn keys_sheet<'a>(keys: &crate::keys_table::Keymap) -> Element<'a, Msg> {
     use components::label;
     use theme::SP4;
-    let block = |(title, rows): (&'static str, Vec<(&'static str, &'static str)>)| {
+    let block = |(title, rows): (&'static str, Vec<(String, &'static str)>)| {
         let mut c = column![label(title)].spacing(SP1).width(Length::Fill);
         for (key, what) in rows {
             c = c.push(
-                row![t(what, T_META, FG_2), space::horizontal(), kbd(key)]
+                row![t(what, T_META, FG_2), space::horizontal(), kbd(&key)]
                     .align_y(Alignment::Center)
                     .padding([SP_XS, 0.0]),
             );
@@ -743,7 +744,7 @@ fn keys_sheet<'a>() -> Element<'a, Msg> {
         c
     };
     let mut grid = column![].spacing(SP4);
-    let groups = crate::keys_table::sheet();
+    let groups = keys.sheet();
     for pair in groups.chunks(2) {
         let mut r = row![].spacing(SP5);
         for g in pair {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::keys_table::{key_of, Action};
+use crate::keys_table::Action;
 use components::{
     area, btn, cpu_label, edge, fit, hline, session_row, state_mark, surface, t, Kind, RowCtx,
     SessionView, Var,
@@ -111,7 +111,7 @@ fn tabs(app: &App) -> El<'_> {
         insp,
         Kind::Quiet,
         true,
-        Some(key_of(Action::ToggleInspector)),
+        Some(&app.keys.label(Action::ToggleInspector)),
         Msg::ToggleInspector,
     ));
     container(r)

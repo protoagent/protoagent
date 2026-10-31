@@ -1,6 +1,6 @@
 use super::*;
 use crate::data::SessionState;
-use crate::keys_table::{key_of, Action};
+use crate::keys_table::Action;
 use components::{area, btn, fit, kbd, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
@@ -96,8 +96,10 @@ pub(super) fn rail(app: &App) -> El<'_> {
     let foot = row![
         t(format!("{} running", app.home.running()), T_META, FG_3),
         space::horizontal(),
-        kbd(key_of(Action::StepSession)),
-        kbd(key_of(Action::SessionByNumber)),
+        kbd(&app
+            .keys
+            .pair_label(Action::SessionPrev, Action::SessionNext)),
+        kbd(&app.keys.label(Action::SessionByNumber)),
     ]
     .spacing(SP1)
     .align_y(Alignment::Center)
@@ -223,7 +225,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         RowCtx {
             on,
             num: (n < 10).then_some(n),
-            show_num: app.ctrl_held,
+            show_num: app.digit_mods_held,
             right: None,
             project: &c.name,
             // the row's own button never sees the press: the drag layer above takes it
