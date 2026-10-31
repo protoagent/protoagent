@@ -57,85 +57,70 @@ const ON_SCREEN: &[Ctx] = &[InScreen, InQueue];
 /// Acts on what lies under an overlay (panes, tabs), so an overlay takes it.
 const NO_OVERLAY: &[Ctx] = &[InTerm, InScreen, InPr];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    SessionPrev,
-    SessionNext,
-    SessionByNumber,
-    NextNeedsMe,
-    PrevNeedsMe,
-    Queue,
-    SessionPrs,
-    OpenPeek,
-    OpenTerminal,
-    ToggleInspector,
-    Close,
-    PickAnswer,
-    SendReply,
-    Merge,
-    Review,
-    SendCiLog,
-    OpenPr,
-    NewTerminal,
-    Search,
-    KeySheet,
-    OpenSettings,
-    ToggleRail,
-    SplitRight,
-    SplitDown,
-    ClosePane,
-    TabNext,
-    TabPrev,
-    FocusLeft,
-    FocusRight,
-    FocusUp,
-    FocusDown,
-    SessionNextGlobal,
-    SessionPrevGlobal,
-    Copy,
-    Paste,
+/// Declares `Action`, `ALL` in table order and the config ids from one list, so an action
+/// cannot be missing from `ALL` (it would never get chords) or lack an id.
+macro_rules! actions {
+    ($($variant:ident = $id:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Action {
+            $($variant,)*
+        }
+
+        /// Table order: the `?` sheet and Settings list actions in it. `ALL[a as usize] == a`.
+        pub const ALL: &[Action] = &[$(Action::$variant,)*];
+
+        impl Action {
+            /// The name in the config (`ui.json`, `keys.bind`): stable, never rename one.
+            pub fn id(self) -> &'static str {
+                match self {
+                    $(Action::$variant => $id,)*
+                }
+            }
+        }
+    };
 }
 
-use Action::*;
+actions! {
+    SessionPrev = "session_prev",
+    SessionNext = "session_next",
+    SessionByNumber = "session_by_number",
+    NextNeedsMe = "next_needs_me",
+    PrevNeedsMe = "prev_needs_me",
+    Queue = "queue",
+    SessionPrs = "session_prs",
+    OpenPeek = "open_peek",
+    OpenTerminal = "open_terminal",
+    ToggleInspector = "toggle_inspector",
+    Close = "close",
+    PickAnswer = "pick_answer",
+    SendReply = "send_reply",
+    Merge = "merge",
+    Review = "review",
+    SendCiLog = "send_ci_log",
+    OpenPr = "open_pr",
+    NewTerminal = "new_terminal",
+    Search = "search",
+    KeySheet = "key_sheet",
+    OpenSettings = "open_settings",
+    ToggleRail = "toggle_rail",
+    SplitRight = "split_right",
+    SplitDown = "split_down",
+    ClosePane = "close_pane",
+    TabNext = "tab_next",
+    TabPrev = "tab_prev",
+    FocusLeft = "focus_left",
+    FocusRight = "focus_right",
+    FocusUp = "focus_up",
+    FocusDown = "focus_down",
+    SessionNextGlobal = "session_next_global",
+    SessionPrevGlobal = "session_prev_global",
+    Copy = "copy",
+    Paste = "paste",
+}
 
-/// Table order: the `?` sheet and Settings list actions in it.
-pub const ALL: [Action; 35] = [
-    SessionPrev,
-    SessionNext,
-    SessionByNumber,
-    NextNeedsMe,
-    PrevNeedsMe,
-    Queue,
-    SessionPrs,
-    OpenPeek,
-    OpenTerminal,
-    ToggleInspector,
-    Close,
-    PickAnswer,
-    SendReply,
-    Merge,
-    Review,
-    SendCiLog,
-    OpenPr,
-    NewTerminal,
-    Search,
-    KeySheet,
-    OpenSettings,
-    ToggleRail,
-    SplitRight,
-    SplitDown,
-    ClosePane,
-    TabNext,
-    TabPrev,
-    FocusLeft,
-    FocusRight,
-    FocusUp,
-    FocusDown,
-    SessionNextGlobal,
-    SessionPrevGlobal,
-    Copy,
-    Paste,
-];
+const COUNT: usize = ALL.len();
+
+use Action::*;
 
 impl Action {
     pub fn what(self) -> &'static str {
@@ -322,7 +307,6 @@ impl Chord {
     }
 
     /// The config form back; `parse(c.to_config()) == c`.
-    #[cfg_attr(not(test), allow(dead_code))] // the config writer comes with the editor
     pub fn to_config(self) -> String {
         let mut parts: Vec<String> = MODS
             .iter()
@@ -393,6 +377,25 @@ impl Chord {
                 .iter()
                 .any(|k| matches!(k, Key::Character(c) if c.to_lowercase() == want.to_string()))
                 .then_some(0),
+        }
+    }
+
+    /// Some press matches both chords (the same rules as `matches`). Shifted symbol pairs
+    /// (`/` and `?`) depend on the layout and are not seen.
+    fn overlaps(self, other: Chord) -> bool {
+        let symbol = |c: Chord| matches!(c.key, KeyName::Char(ch) if !ch.is_ascii_alphanumeric());
+        let mut mask = Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO;
+        if !symbol(self) && !symbol(other) {
+            mask |= Modifiers::SHIFT;
+        }
+        if self.mods & mask != other.mods & mask {
+            return false;
+        }
+        match (self.key, other.key) {
+            (KeyName::Digit, KeyName::Char(c)) | (KeyName::Char(c), KeyName::Digit) => {
+                c.is_ascii_digit()
+            }
+            (x, y) => x == y,
         }
     }
 
@@ -467,10 +470,20 @@ pub struct Hit {
     pub n: i32,
 }
 
-/// The effective chords of every action.
+/// Two actions that one press would trigger in a shared context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conflict {
+    pub a: Action,
+    pub b: Action,
+    pub chord: Chord,
+    pub ctx: Ctx,
+}
+
+/// The effective chords of every action, indexed by `Action as usize`: every action has
+/// exactly one entry, so an override can replace it but never duplicate or drop it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keymap {
-    chords: Vec<(Action, Vec<Chord>)>,
+    chords: [Vec<Chord>; COUNT],
 }
 
 impl Default for Keymap {
@@ -479,25 +492,97 @@ impl Default for Keymap {
     }
 }
 
+fn parse_preset(chords: &[&str]) -> Vec<Chord> {
+    chords
+        .iter()
+        .map(|s| Chord::parse(s).expect("preset chords parse (every_preset_chord_parses)"))
+        .collect()
+}
+
+/// Actions that take the Mac's own keys instead of Cmd in place of Ctrl.
+fn mac_own(a: Action) -> Option<&'static [&'static str]> {
+    Some(match a {
+        // iTerm2 and Ghostty: Cmd D splits, Cmd Option arrows move between panes; plain
+        // Option arrows stay the shell's word jumps
+        SplitRight => &["Cmd+D"],
+        SplitDown => &["Cmd+Shift+D"],
+        FocusLeft => &["Cmd+Alt+Left"],
+        FocusRight => &["Cmd+Alt+Right"],
+        FocusUp => &["Cmd+Alt+Up"],
+        FocusDown => &["Cmd+Alt+Down"],
+        // Ctrl Tab cycles tabs in every Mac app; Cmd Shift ] / [ too
+        TabNext => &["Cmd+Shift+]", "Ctrl+Tab"],
+        TabPrev => &["Cmd+Shift+[", "Ctrl+Shift+Tab"],
+        Copy => &["Cmd+C"],
+        Paste => &["Cmd+V"],
+        _ => return None,
+    })
+}
+
 impl Keymap {
     pub fn linux() -> Keymap {
-        let chords = ALL
-            .iter()
-            .map(|&a| {
-                let c = a.linux().iter().map(|s| {
-                    Chord::parse(s).expect("preset chords parse (every_preset_chord_parses)")
-                });
-                (a, c.collect())
-            })
-            .collect();
-        Keymap { chords }
+        Keymap {
+            chords: std::array::from_fn(|i| parse_preset(ALL[i].linux())),
+        }
+    }
+
+    /// The Linux keys with the app's Ctrl turned into Cmd, so Ctrl is left to the agent,
+    /// except `mac_own`.
+    pub fn macos() -> Keymap {
+        let mut k = Keymap::linux();
+        for (a, chords) in ALL.iter().zip(&mut k.chords) {
+            if let Some(own) = mac_own(*a) {
+                *chords = parse_preset(own);
+                continue;
+            }
+            for c in chords
+                .iter_mut()
+                .filter(|c| c.mods.contains(Modifiers::CTRL))
+            {
+                c.mods = c.mods.difference(Modifiers::CTRL) | Modifiers::LOGO;
+            }
+        }
+        k
     }
 
     pub fn chords(&self, a: Action) -> &[Chord] {
-        self.chords
+        &self.chords[a as usize]
+    }
+
+    /// Replaces the action's chords (an override from the config or the editor).
+    pub fn set(&mut self, a: Action, chords: Vec<Chord>) {
+        self.chords[a as usize] = chords;
+    }
+
+    /// Every pair of chords one press would match in a shared context. The table tests keep
+    /// the presets free of them; the editor refuses one and a config loader drops it.
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        let bound: Vec<(Action, Chord)> = ALL
             .iter()
-            .find(|c| c.0 == a)
-            .map_or(&[], |c| c.1.as_slice())
+            .zip(&self.chords)
+            .flat_map(|(a, cs)| cs.iter().map(move |c| (*a, *c)))
+            .collect();
+        let mut out = Vec::new();
+        for (i, &(a, x)) in bound.iter().enumerate() {
+            for &(b, y) in &bound[i + 1..] {
+                if a == b || !x.overlaps(y) {
+                    continue;
+                }
+                // overlapping chords agree on Ctrl, Alt and Cmd: both or neither fire in a terminal
+                let shared = a.ctxs().iter().find(|c| {
+                    b.ctxs().contains(c) && (**c != Ctx::Terminal || x.leaves_agent_keys())
+                });
+                if let Some(&ctx) = shared {
+                    out.push(Conflict {
+                        a,
+                        b,
+                        chord: x,
+                        ctx,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// The label of an action's first chord, for hints; "" when it has none.
@@ -559,8 +644,8 @@ impl Keymap {
         m: Modifiers,
         ctx: Ctx,
     ) -> impl Iterator<Item = Hit> + 'a {
-        self.chords
-            .iter()
+        ALL.iter()
+            .zip(&self.chords)
             .filter(move |(a, _)| a.ctxs().contains(&ctx))
             .flat_map(move |(a, chords)| {
                 chords.iter().filter_map(move |c| {
@@ -609,6 +694,83 @@ mod tests {
         keys.into_iter()
             .flat_map(|k| mods.map(|m| (k.clone(), m)))
             .collect()
+    }
+
+    fn presets() -> [(&'static str, Keymap); 2] {
+        [("linux", Keymap::linux()), ("macos", Keymap::macos())]
+    }
+
+    #[test]
+    fn all_follows_the_enum_and_ids_are_unique() {
+        for (i, a) in ALL.iter().enumerate() {
+            assert_eq!(*a as usize, i, "{a:?}");
+            let id = a.id();
+            assert!(
+                id.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{id}"
+            );
+            assert_eq!(ALL.iter().filter(|b| b.id() == id).count(), 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn presets_have_no_conflicts() {
+        for (name, k) in presets() {
+            assert_eq!(k.conflicts(), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn conflicts_are_found() {
+        let one = |a: Action, s: &str| {
+            let mut k = Keymap::default();
+            k.set(a, vec![Chord::parse(s).unwrap()]);
+            k.conflicts()
+        };
+        let c = one(NewTerminal, "Ctrl+P");
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].a, c[0].b), (NewTerminal, Search));
+        // a digit chord covers every digit
+        let c = one(NewTerminal, "Ctrl+5");
+        assert_eq!((c[0].a, c[0].b), (SessionByNumber, NewTerminal));
+        // Shift does not tell symbols apart
+        let c = one(NewTerminal, "Shift+?");
+        assert_eq!(
+            (c[0].a, c[0].b, c[0].ctx),
+            (NewTerminal, KeySheet, InScreen)
+        );
+        // Alt Up is a session step on screens and a pane move in the terminal: no overlap
+        assert_eq!(one(SessionPrev, "Alt+Up"), []);
+        // a plain chord never fires in the terminal, so it cannot clash there
+        let c = one(Copy, "M");
+        assert_eq!(c, []);
+    }
+
+    /// The structural check agrees with the presses it stands for.
+    #[test]
+    fn a_found_conflict_is_two_hits() {
+        let mut k = Keymap::default();
+        k.set(NewTerminal, vec![Chord::parse("Ctrl+P").unwrap()]);
+        let p = ch("p");
+        assert_eq!(k.hits(&p, &p, Modifiers::CTRL, InScreen).count(), 2);
+    }
+
+    #[test]
+    fn macos_moves_the_app_to_cmd() {
+        let k = Keymap::macos();
+        let cmd = |s: &str| Chord::parse(s).unwrap();
+        assert_eq!(k.chords(NewTerminal), [cmd("Cmd+T")]);
+        assert_eq!(k.chords(SessionByNumber), [cmd("Cmd+Digit")]);
+        assert_eq!(k.chords(Copy), [cmd("Cmd+C")]);
+        assert_eq!(k.chords(FocusUp), [cmd("Cmd+Alt+Up")]);
+        // Ctrl stays the agent's, but for the tab keys every Mac app shares
+        for a in ALL {
+            let ctrl = k
+                .chords(*a)
+                .iter()
+                .any(|c| c.mods.contains(Modifiers::CTRL));
+            assert_eq!(ctrl, matches!(a, TabNext | TabPrev), "{a:?}");
+        }
     }
 
     #[test]
@@ -671,7 +833,7 @@ mod tests {
             for &ctx in a.ctxs() {
                 let found = probes()
                     .into_iter()
-                    .any(|(key, m)| k.hit(&key, &key, m, ctx).map(|h| h.action) == Some(a));
+                    .any(|(key, m)| k.hit(&key, &key, m, ctx).map(|h| h.action) == Some(*a));
                 assert!(found, "{a:?} in {ctx:?}");
             }
         }
@@ -679,11 +841,15 @@ mod tests {
 
     #[test]
     fn no_key_does_two_things_in_one_context() {
-        let k = Keymap::default();
-        for ctx in CTXS {
-            for (key, m) in probes() {
-                let rows: Vec<_> = k.hits(&key, &key, m, ctx).collect();
-                assert!(rows.len() <= 1, "{key:?} {m:?} in {ctx:?}: {rows:?}");
+        for (name, k) in presets() {
+            for ctx in CTXS {
+                for (key, m) in probes() {
+                    let rows: Vec<_> = k.hits(&key, &key, m, ctx).collect();
+                    assert!(
+                        rows.len() <= 1,
+                        "{name}: {key:?} {m:?} in {ctx:?}: {rows:?}"
+                    );
+                }
             }
         }
     }
@@ -785,11 +951,7 @@ mod tests {
     #[test]
     fn a_plain_chord_never_fires_in_the_terminal() {
         let mut k = Keymap::default();
-        for (a, c) in &mut k.chords {
-            if *a == NewTerminal {
-                *c = vec![Chord::parse("T").unwrap()];
-            }
-        }
+        k.set(NewTerminal, vec![Chord::parse("T").unwrap()]);
         assert_eq!(k.hit(&ch("t"), &ch("t"), Modifiers::empty(), InTerm), None);
         assert_eq!(
             k.hit(&ch("t"), &ch("t"), Modifiers::empty(), InScreen),
