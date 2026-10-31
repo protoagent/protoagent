@@ -796,9 +796,32 @@ fn blend(under: Color, over: Color) -> Color {
     }
 }
 
+/// Largest slice parsed under one lock, so a frame never waits for a whole replay.
+pub const FEED_CHUNK: usize = 128 * 1024;
+/// Pause between chunks. `yield_now` is not enough: the UI thread sleeps on the mutex, and
+/// `std::sync::Mutex` lets the worker relock long before that thread wakes up.
+pub const FEED_YIELD: Duration = Duration::from_micros(1);
+
+/// Parses output chunk by chunk, leaving the lock free between chunks for the UI thread.
+pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
+    for chunk in data.chunks(FEED_CHUNK) {
+        shared.lock().unwrap().feed(chunk);
+        std::thread::sleep(FEED_YIELD);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Starvation itself is timing: `relock` vs `feed_chunks` in `gpu::frame_lock_bench` shows it.
+    #[test]
+    fn feed_chunks_feeds_all_in_one_lock_per_chunk() {
+        let shared = Mutex::new(TermShared::new(80, 24));
+        let gen = shared.lock().unwrap().gen;
+        feed_chunks(&shared, &vec![b'x'; 2 * FEED_CHUNK + 1]);
+        assert_eq!(shared.lock().unwrap().gen, gen.wrapping_add(3));
+    }
 
     #[test]
     fn xterm_256_palette() {
