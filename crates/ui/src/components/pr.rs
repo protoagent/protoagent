@@ -109,14 +109,21 @@ pub fn ago_phrase(age: &str) -> String {
 
 /// The row's meta line. `age` dates the last update, not the opening or the merge.
 fn meta_text(p: &PrView, narrow: bool, has_review: bool) -> String {
-    let who = match (narrow, p.review) {
-        (true, PrState::Merged) => " · merged".to_string(),
-        (true, _) if has_review => String::new(),
-        (true, _) => " · open".to_string(),
-        (false, PrState::Merged) => format!(" by {} · merged", p.author),
-        (false, _) => format!(" by {}", p.author),
-    };
     let when = ago_phrase(&p.age);
+    if narrow {
+        let state = match p.review {
+            PrState::Merged => " · merged",
+            _ if has_review => "",
+            _ => " · open",
+        };
+        return format!("#{}{state} {when}", p.number)
+            .trim_end()
+            .to_string();
+    }
+    let who = match p.review {
+        PrState::Merged => format!(" by {} · merged", p.author),
+        _ => format!(" by {}", p.author),
+    };
     if when.is_empty() {
         format!("#{}{who}", p.number)
     } else {
@@ -134,6 +141,8 @@ pub struct PrOpt {
     pub selected: bool,
     /// the action button is unavailable (Merge without `mergeable: MERGEABLE`)
     pub action_off: bool,
+    /// not our PR: no action button
+    pub no_action: bool,
 }
 
 pub fn pr_icon<'a, M: 'a>(review: PrState) -> Element<'a, M> {
@@ -169,6 +178,13 @@ fn review<'a, M: 'a>(s: PrState) -> Option<Element<'a, M>> {
     Some(r.push(t(tx, T_META, c)).into())
 }
 
+fn comments<'a, M: 'a>(n: u32) -> Element<'a, M> {
+    row![oi("comment", FG_3, 14.0), t(n.to_string(), T_META, FG_3)]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// `press`: click on the row; `action`: the state's action button (`PrState::action`).
 pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> Element<'a, M> {
     let mut title = row![fit(p.title.clone(), T_BODY, FG, SANS_SEMI)]
@@ -182,37 +198,48 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     let mut meta = row![].spacing(SP1).align_y(Alignment::Center);
     let dot = || t(" · ", T_META, FG_3);
     if o.narrow {
+        // whole tokens, each its own wrap unit: the number never goes past the edge (F-04)
+        meta = meta.spacing(SP2);
         if let Some(r) = review(p.review) {
-            meta = meta.push(r).push(dot());
+            meta = meta.push(row![r, t("·", T_META, FG_3)].spacing(SP1));
         }
         meta = meta.push(t(meta_txt, T_META, FG_3));
+        if !p.author.is_empty() {
+            meta = meta.push(t(p.author.clone(), T_META, FG_3));
+        }
+        meta = meta.push(
+            row![
+                t(format!("+{}", p.add), T_META, POS),
+                t(format!("−{}", p.del), T_META, NEG)
+            ]
+            .spacing(SP1),
+        );
+        if p.comments > 0 {
+            meta = meta.push(comments(p.comments));
+        }
+        if !p.reviewer.is_empty() {
+            meta = meta.push(avatar(&p.reviewer));
+        }
     } else {
         meta = meta.push(t(meta_txt, T_META, FG_3));
         if let Some(r) = review(p.review) {
             meta = meta.push(dot()).push(r);
         }
-    }
-    if o.diff {
-        meta = meta
-            .push(dot())
-            .push(t(format!("+{}", p.add), T_META, POS))
-            .push(t(format!("−{}", p.del), T_META, NEG));
+        if o.diff {
+            meta = meta
+                .push(dot())
+                .push(t(format!("+{}", p.add), T_META, POS))
+                .push(t(format!("−{}", p.del), T_META, NEG));
+        }
     }
     let mut right = row![].spacing(SP3).align_y(Alignment::Center);
-    if p.comments > 0 {
-        right = right.push(
-            row![
-                oi("comment", FG_3, 14.0),
-                t(p.comments.to_string(), T_META, FG_3)
-            ]
-            .spacing(SP1)
-            .align_y(Alignment::Center),
-        );
+    if p.comments > 0 && !o.narrow {
+        right = right.push(comments(p.comments));
     }
     if !p.reviewer.is_empty() && !o.narrow {
         right = right.push(avatar(&p.reviewer));
     }
-    if let Some((a, k)) = p.state().action() {
+    if let Some((a, k)) = p.state().action().filter(|_| !o.no_action) {
         let b = btn(a, Kind::Normal, true, o.kbd.then_some(k), action);
         right = right.push(if o.action_off {
             b.on_press_maybe(None)
@@ -220,20 +247,23 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
             b
         });
     }
-    let body = column![title, container(meta).clip(true)]
-        .spacing(2)
-        .width(Length::Fill);
-    let r = row![
-        container(pr_icon(p.review)).padding(Padding {
-            top: 1.0,
-            ..Padding::ZERO
-        }),
-        body,
-        right
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Start)
-    .padding([SP2, SP3]);
+    let icon = container(pr_icon(p.review)).padding(Padding {
+        top: 1.0,
+        ..Padding::ZERO
+    });
+    let r = if o.narrow {
+        // the action shares the title's line: the meta gets the whole width
+        let body = column![title.push(right), meta.wrap().vertical_spacing(2),]
+            .spacing(2)
+            .width(Length::Fill);
+        row![icon, body]
+    } else {
+        let body = column![title, container(meta).clip(true)]
+            .spacing(2)
+            .width(Length::Fill);
+        row![icon, body, right]
+    };
+    let r = r.spacing(SP2).align_y(Alignment::Start).padding([SP2, SP3]);
     area(r, o.selected, press).width(Length::Fill).into()
 }
 
@@ -402,10 +432,8 @@ mod tests {
             m(PrState::Merged, "2d", false, false),
             "#7 by mike · merged · updated 2d ago"
         );
-        assert_eq!(
-            m(PrState::Merged, "2d", true, false),
-            "#7 · merged · updated 2d ago"
-        );
-        assert_eq!(m(PrState::Approved, "now", true, true), "#7 · updated now");
+        assert_eq!(m(PrState::Merged, "2d", true, false), "#7 · merged 2d ago");
+        assert_eq!(m(PrState::Approved, "now", true, true), "#7 now");
+        assert_eq!(m(PrState::Approved, "—", true, true), "#7");
     }
 }

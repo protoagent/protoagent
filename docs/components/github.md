@@ -14,6 +14,14 @@ token chain env → `gh auth token` → `git credential fill`, one batched query
 `crates/ui/src/app/gh.rs` and covers every session, not just the inspected one.
 The v0 notes below are history.
 
+**Artifacts of a Claude session (2026-10-31):** the transcript and its subagents' transcripts
+are the only source of PRs, issues and links (`extract::transcript_artifacts`). A PR or issue
+counts with evidence: a successful `gh pr|issue <verb>`, `gh api repos/o/r/pulls/N`, an MCP
+`*pull_request*` call, the URL `gh pr create` printed, or GitHub's `remote:` answer to a push.
+URLs in tool output and prose are quotes. Links are those in the final answer of a turn. Such
+an artifact stays when GitHub says "not found": the token has no access. What older versions
+cached in `extracted.json` is ignored once a transcript exists.
+
 The smallest useful slice, shipped before phases 1–5:
 
 - `crates/core/src/github.rs`: `fetch(kind, url)` runs

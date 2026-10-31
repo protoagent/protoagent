@@ -16,6 +16,8 @@ pub struct UiArtifact {
     pub count: u32,
     /// the session opened this PR itself
     pub created: bool,
+    /// the transcript proves it: GitHub's "not found" means no access, not junk
+    pub proven: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -343,30 +345,29 @@ fn agent_history(
     (out, titles)
 }
 
-/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes.
-fn transcript_artifacts(a: &Assignment) -> Vec<protoagent_core::extract::Artifact> {
+/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;
+/// None = no transcript.
+fn transcript_artifacts(a: &Assignment) -> Option<Vec<protoagent_core::extract::Artifact>> {
     use protoagent_core::{extract::Artifact, paths};
     type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     if a.agent_session_id.is_empty() {
-        return Vec::new();
+        return None;
     }
     let path = paths::claude_projects_dir()
         .join(paths::claude_encode_path(&a.workdir))
         .join(format!("{}.jsonl", a.agent_session_id));
-    let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
-        return Vec::new();
-    };
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
     if let Some((t, arts)) = cache.get(&path) {
         if *t == mtime {
-            return arts.clone();
+            return Some(arts.clone());
         }
     }
     let arts = protoagent_core::extract::transcript_artifacts(&path);
     cache.insert(path, (mtime, arts.clone()));
-    arts
+    Some(arts)
 }
 
 fn collect_extras(
@@ -382,11 +383,11 @@ fn collect_extras(
             base.join(format!("{}.extracted.json", a.id)),
         );
         // the whole conversation from the agent's transcript, live or not
-        for t in transcript_artifacts(a) {
-            match arts.iter_mut().find(|x| x.url == t.url) {
-                Some(x) => x.created |= t.created,
-                None => arts.push(t),
-            }
+        if let Some(proven) = transcript_artifacts(a) {
+            // the transcript is the truth: links seen in the terminal are quotes, this also
+            // clears those cached in `extracted.json` by older versions
+            arts.retain(|x| !matches!(x.kind.as_str(), "pr" | "issue" | "link"));
+            arts.extend(proven);
         }
         // newest first
         arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
@@ -403,6 +404,7 @@ fn collect_extras(
                 url: art.url,
                 count: art.count,
                 created: art.created,
+                proven: art.proven,
             });
         }
         if let Ok(data) = std::fs::read(base.join(format!("{}.stats.json", a.id))) {

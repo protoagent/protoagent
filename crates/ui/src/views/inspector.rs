@@ -82,13 +82,15 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
 
     let arts: Vec<&UiArtifact> = p.artifacts.iter().filter(|x| x.assign == a.id).collect();
     // PR artifacts are counted through `prs`; the rest are plain rows
-    let others: Vec<&UiArtifact> = arts
+    let mut others: Vec<&UiArtifact> = arts
         .iter()
         .copied()
         .filter(|x| x.kind != "pr" || !prs.iter().any(|p| p.st.url == x.url))
-        // example URLs in code the agent read: GitHub has no such PR or issue
-        .filter(|x| !app.gh_missing(&x.url))
+        // no proof and GitHub has no such PR: a quote; with proof it is a repo we can't see
+        .filter(|x| x.proven || !app.gh_missing(&x.url))
         .collect();
+    // as in the mockup: links under the PRs, not mixed by age
+    others.sort_by_key(|x| kind_rank(&x.kind));
     let n_arts = prs.len() + others.len();
     let ev_count = app
         .events
@@ -104,8 +106,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
             tab_of("Resources", None, InspectorTab::Resources),
             tab_of("Events", Some(ev_count), InspectorTab::Events),
         ]
-        .spacing(SP1)
-        .padding([0.0, SP3]),
+        .padding([0.0, SP2]),
         hline()
     ];
     let pane: El = match app.inspector_tab {
@@ -209,33 +210,68 @@ fn artifacts<'a>(
             pr_area(app, p, a, prs, &summary.needs_action)
         });
     }
-    // PRs the session only looked at
-    let viewed: Vec<&Pr> = prs
-        .iter()
-        .filter(|x| x.class.relation == Relation::Viewed)
-        .collect();
-    if show("pr") && !viewed.is_empty() {
-        col = col.push(lhead(
-            "Viewed".into(),
-            Some(t(viewed.len().to_string(), T_META, FG_3).into()),
-        ));
-        for x in viewed {
-            col = col.push(link_row(
-                "⌥",
-                github::short_ref(&x.st.url).unwrap_or_default(),
-                Some(x.st.title.clone()),
-                &x.st.url,
-            ));
-        }
+    if show("pr") {
+        // PRs the session only looked at, and closed ones (no group of their own)
+        let viewed = |x: &&Pr| x.class.relation == Relation::Viewed;
+        let list: Vec<&Pr> = prs.iter().filter(viewed).collect();
+        col = pr_section(col, "Viewed", &list, a);
+        let closed =
+            |x: &&Pr| x.class.relation == Relation::Authored && x.class.group == Group::Closed;
+        let list: Vec<&Pr> = prs.iter().filter(closed).collect();
+        col = pr_section(col, "Closed", &list, a);
     }
     for x in others.iter().filter(|x| show(&x.kind)) {
         col = col.push(art_row(app, x));
     }
     // the PR block already names the problem when there is nothing else to show
-    if app.gh.problem.is_some() && app.session_prs(a).is_empty() {
+    if app.gh.problem.is_none() || app.session_prs(a).is_empty() {
         return col.into();
     }
     col.push(t(app.gh.status_line(), T_META, FG_3)).into()
+}
+
+/// A labelled list of PRs outside the groups; a closed PR has no `PrView` state, so its row
+/// says so in text.
+fn pr_section<'a>(
+    col: Column<'a, Msg>,
+    name: &str,
+    list: &[&Pr<'a>],
+    a: &Assignment,
+) -> Column<'a, Msg> {
+    if list.is_empty() {
+        return col;
+    }
+    let rows: Vec<El<'a>> = list
+        .iter()
+        .map(|x| match adapt::pr_view(x.st) {
+            Some(v) => pr_row(
+                &v,
+                PrOpt {
+                    narrow: true,
+                    no_action: true,
+                    ..Default::default()
+                },
+                Msg::OpenUrl(x.st.url.clone()),
+                adapt::pr_action(&v, x.st, &a.id),
+            ),
+            None => link_row(
+                "⌥",
+                x.st.title.clone(),
+                Some(format!(
+                    "#{} · closed {} · by {}",
+                    x.st.number,
+                    ago_phrase(&data::ago(&x.st.updated_at)),
+                    x.st.author
+                )),
+                &x.st.url,
+            ),
+        })
+        .collect();
+    col.push(lhead(
+        name.to_string(),
+        Some(t(list.len().to_string(), T_META, FG_3).into()),
+    ))
+    .push(gh_box(None, rows))
 }
 
 /// Fork of a failed session: as in `history`, only where the profile forks and there is a
@@ -288,10 +324,13 @@ fn pr_area<'a>(
         .collect();
     if own.is_empty() {
         // a PR artifact not fetched yet, or GitHub not connected yet
-        let pending = p
-            .artifacts
-            .iter()
-            .any(|x| x.assign == a.id && x.kind == "pr" && app.gh_status(&x.url).is_none());
+        let pr_art = || {
+            p.artifacts
+                .iter()
+                .filter(|x| x.assign == a.id && x.kind == "pr")
+        };
+        let pending = pr_art().any(|x| app.gh_status(&x.url).is_none());
+        let has_pr_art = pr_art().next().is_some();
         return state_block(match (&app.gh.problem, &app.gh.client) {
             (Some(e), _) => Block::Empty {
                 title: crate::app::gh_problem_title(e).into(),
@@ -304,8 +343,8 @@ fn pr_area<'a>(
             _ if pending => Block::Loading {
                 title: "Loading pull requests…".into(),
             },
-            // only viewed PRs: they are listed below, an empty state would contradict them
-            _ if !prs.is_empty() => return column![].into(),
+            // listed below (viewed, closed, or no status): an empty state would contradict them
+            _ if !prs.is_empty() || has_pr_art => return column![].into(),
             _ => Block::Empty {
                 title: "No pull requests yet".into(),
                 why: "They show up here when the agent opens one.".into(),
@@ -333,7 +372,8 @@ fn pr_area<'a>(
         .iter()
         .map(|(k, n)| pr_legend(*k, format!("{n} {}", first_lower(k.label())))))
     .spacing(SP3)
-    .wrap();
+    .wrap()
+    .vertical_spacing(SP1);
     let mut card = column![
         row![
             semi(
@@ -365,6 +405,10 @@ fn pr_area<'a>(
         legend
     ]
     .spacing(SP3);
+    let all_prs = Msg::OpenPrs {
+        path: p.path.clone(),
+        id: a.id.clone(),
+    };
     let statuses: Vec<&Status> = prs.iter().map(|x| x.st).collect();
     let classes: Vec<Class> = prs.iter().map(|x| x.class).collect();
     let todo = todo_lines(&statuses, &classes, need);
@@ -374,9 +418,22 @@ fn pr_area<'a>(
             next = next.push(todo_line(what.clone(), tail.clone()));
         }
         if todo.len() > 3 {
-            next = next.push(t(format!("{} more", todo.len() - 3), T_META, FG));
+            next = next.push(area(
+                t(format!("{} more", todo.len() - 3), T_META, FG),
+                false,
+                all_prs.clone(),
+            ));
         }
         card = card.push(hline()).push(next);
+    }
+    if own.len() > 12 {
+        card = card.push(btn(
+            &format!("All {} pull requests", own.len()),
+            Kind::Normal,
+            true,
+            None,
+            all_prs,
+        ));
     }
     let mut col = column![boxed(card, RAISED, LINE, R_L)
         .padding(SP3)
@@ -400,18 +457,6 @@ fn pr_area<'a>(
             })
             .collect()
     };
-    if !own.is_empty() {
-        col = col.push(btn(
-            "All pull requests",
-            Kind::Normal,
-            true,
-            None,
-            Msg::OpenPrs {
-                path: p.path.clone(),
-                id: a.id.clone(),
-            },
-        ));
-    }
     for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
         let k = *k;
         let open = app.insp_open.contains(&k);
@@ -690,9 +735,14 @@ fn art_row<'a>(app: &'a App, x: &'a UiArtifact) -> El<'a> {
     if let Some(r) = github::short_ref(&x.url) {
         let sub = match app.gh_status(&x.url) {
             Some(Some(st)) => st.title.clone(),
-            // fetch failed for another reason than `gh_missing`
+            Some(None) if app.gh_missing(&x.url) => {
+                format!("no access for @{}", app.gh.login())
+            }
             Some(None) => "status unavailable".into(),
-            None => "loading…".into(),
+            None => match &app.gh.problem {
+                Some(p) => format!("no status: {p}"),
+                None => "loading…".into(),
+            },
         };
         return link_row(icon, r, Some(sub), &x.url);
     }
