@@ -1,275 +1,774 @@
-use super::*;
-use iced::widget::column;
+//! Inspector (B4, docs/ui/mockup/b4.html `#insp`): the selected session's header, then
+//! Artifacts (PR summary and groups, or the reviewer layout), Resources and Events.
+//! Used next to the Sessions table and, by Ctrl I, next to the terminal.
 
-// ═══ inspector ═══
+use super::*;
+use crate::data::{SessionState, UiArtifact};
+use iced::widget::column;
+use iced::Task;
+use protoagent_core::github::{self, Class, Group, Relation, Status};
+use protoagent_ui_lib::components::*;
+use protoagent_ui_lib::model::PrState;
+use protoagent_ui_lib::theme::*;
+
+/// PR groups in the inspector, most urgent first (merged sits apart, collapsed).
+const ORDER: [PrState; 5] = [
+    PrState::CiFailing,
+    PrState::ChangesRequested,
+    PrState::ReviewRequired,
+    PrState::Approved,
+    PrState::Draft,
+];
+
+/// Lines of the error block's output tail.
+const TAIL: u16 = 8;
 
 pub(super) fn inspector(app: &App) -> El<'_> {
-    let fit = |px: f32, size: f32| ((app.insp_w - px) / (0.6 * size)).max(4.0) as usize;
-    let sel = app.inspected();
-    let ctx: El = match &sel {
-        Some((p, a)) => column![
-            // полный заголовок с переносом, без обрезки
-            w::bold(session_label(p, a).0, 12.5, theme::FG),
-            row![
-                w::dot(p.dot_status(a).label()),
-                w::t(
-                    data::state_word(p.dot_status(a), p.info_of(&a.id)),
-                    11.0,
-                    theme::status_color(p.dot_status(a).label())
-                ),
-                w::t(short(&p.info.name, fit(220.0, 11.0)), 11.0, theme::FG_DIM),
-                w::tag(&a.agent, false),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(4)
+    let body: El = match app.inspected() {
+        Some((p, a)) => session(app, p, a),
+        None => container(state_block(Block::Empty {
+            title: "No session selected".into(),
+            why: "Pick a session to see its pull requests, resources and events.".into(),
+            action: None,
+        }))
+        .padding(SP3)
         .into(),
-        None => w::t("—", 11.0, theme::FG_DIM).into(),
     };
+    container(body)
+        .width(app.insp_w)
+        .height(Length::Fill)
+        .into()
+}
 
-    let tab = |label: &str, t: InspectorTab| -> El {
-        let active = app.inspector_tab == t;
-        column![
-            container(w::btn_text(label, 12.0, B::Item { active }).on_press(Msg::InspectorTab(t)))
-                .center_x(Length::Fill)
-                .padding([4, 0]),
-            container(iced::widget::text(""))
-                .width(Length::Fill)
-                .height(2)
-                .style(move |_| container::Style {
-                    background: active.then_some(theme::BLUE.into()),
-                    ..Default::default()
-                }),
+/// A session PR with its classification.
+struct Pr<'a> {
+    st: &'a Status,
+    class: Class,
+}
+
+fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
+    let info = p.info_of(&a.id);
+    let state = p.dot_status(a);
+    let prs: Vec<Pr> = app
+        .session_prs(a)
+        .into_iter()
+        .map(|st| Pr {
+            st,
+            class: github::classify(st, app.gh.login(), &a.branch, &a.created_at),
+        })
+        .collect();
+    // the row's "why" names the session's own open PR
+    let own_pr = prs
+        .iter()
+        .filter(|x| x.class.relation == Relation::Authored && x.class.group != Group::Merged)
+        .find_map(|x| adapt::pr_view(x.st));
+    let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
+    let open_term = Msg::OpenTerminal {
+        path: p.path.clone(),
+        id: a.id.clone(),
+    };
+    let head = container(session_row(
+        &v,
+        Var::Header,
+        RowCtx {
+            on: false,
+            num: None,
+            show_num: false,
+            right: Some(ag(&a.agent)),
+            project: &p.info.name,
+            press: Msg::Noop,
+            action: Msg::Noop,
+            terminal: open_term.clone(),
+        },
+    ))
+    .padding([SP2, SP4]);
+
+    let arts: Vec<&UiArtifact> = p.artifacts.iter().filter(|x| x.assign == a.id).collect();
+    // PR artifacts are counted through `prs`; the rest are plain rows
+    let others: Vec<&UiArtifact> = arts
+        .iter()
+        .copied()
+        .filter(|x| x.kind != "pr" || !prs.iter().any(|p| p.st.url == x.url))
+        .collect();
+    let n_arts = prs.len() + others.len();
+    let ev_count = app
+        .events
+        .iter()
+        .filter(|e| e.id.is_none() || e.id.as_deref() == Some(a.id.as_str()))
+        .count();
+    let tab_of = |label: &str, n: Option<usize>, k: InspectorTab| {
+        tab(label, n, app.inspector_tab == k, Msg::InspectorTab(k))
+    };
+    let tabs = column![
+        row![
+            tab_of("Artifacts", Some(n_arts), InspectorTab::Artifacts),
+            tab_of("Resources", None, InspectorTab::Resources),
+            tab_of("Events", Some(ev_count), InspectorTab::Events),
         ]
-        .width(Length::FillPortion(1))
-        .into()
-    };
-    let tabs = row![
-        tab("Artifacts", InspectorTab::Artifacts),
-        tab("Resources", InspectorTab::Resources),
-        tab("Events", InspectorTab::Events),
+        .spacing(SP1)
+        .padding([0.0, SP3]),
+        hline()
     ];
-
     let pane: El = match app.inspector_tab {
-        InspectorTab::Artifacts => inspector_artifacts(app, &sel),
-        InspectorTab::Resources => inspector_resources(app, &sel),
-        InspectorTab::Events => inspector_events(app, &sel),
+        InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
+        InspectorTab::Resources => resources(p, a),
+        InspectorTab::Events => events(app, &a.id),
     };
-
-    container(column![
-        container(ctx).padding([8, 14]).width(Length::Fill),
-        w::hline(theme::BORDER_SOFT),
-        tabs,
-        w::hline(theme::BORDER),
-        w::scroll(container(pane).padding(14).width(Length::Fill)).height(Length::Fill),
-    ])
-    .width(app.insp_w)
-    .height(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(theme::BG_DEEP.into()),
-        ..Default::default()
-    })
-    .into()
+    column![head, hline(), tabs, scroll(container(pane).padding(SP3))].into()
 }
 
-type Sel<'a> = Option<(&'a ProjectState, &'a Assignment)>;
-
-fn h5<'a>(s: &str, first: bool) -> El<'a> {
-    container(w::h4(s))
-        .padding(
-            Padding::ZERO
-                .top(if first { 0.0 } else { 14.0 })
-                .bottom(8.0),
-        )
-        .into()
-}
-
-fn kv<'a>(k: &str, v: String, color: iced::Color) -> El<'a> {
-    row![
-        w::t(k.to_string(), 12.0, theme::FG_DIM),
-        space::horizontal(),
-        w::t(v, 12.0, color)
-    ]
-    .padding([3, 0])
-    .into()
-}
+// ═══ Artifacts ═══
 
 /// Artifact kinds in filter order: (kind, icon, filter label). Unknown kinds go last.
 const ART_KINDS: [(&str, &str, &str); 5] = [
-    ("pr", "⌥", "PRs"),
+    ("pr", "⌥", "Pull requests"),
     ("issue", "◎", "Issues"),
     ("link", "↗", "Links"),
     ("file", "▤", "Files"),
     ("todo", "□", "TODO"),
 ];
 
-fn art_icon(kind: &str) -> &'static str {
+fn kind_rank(k: &str) -> usize {
     ART_KINDS
         .iter()
-        .find(|(k, ..)| *k == kind)
-        .map_or("◇", |(_, i, _)| *i)
+        .position(|(n, ..)| *n == k)
+        .unwrap_or(usize::MAX)
 }
 
-fn inspector_artifacts<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
-    let mut col = column![].spacing(6);
-    let Some((p, a)) = sel else {
-        return col
-            .push(w::t("select a session", 12.0, theme::FG_FAINT))
-            .into();
-    };
-    let arts: Vec<_> = p.artifacts.iter().filter(|x| x.assign == a.id).collect();
-    if arts.is_empty() {
-        return col
-            .push(w::t(
-                "no artifacts yet — the agent has not produced any",
-                11.5,
-                theme::FG_FAINT,
-            ))
-            .into();
-    }
-
+#[allow(clippy::too_many_arguments)]
+fn artifacts<'a>(
+    app: &'a App,
+    p: &'a ProjectState,
+    a: &'a Assignment,
+    state: SessionState,
+    why: &str,
+    prs: &[Pr<'a>],
+    others: &[&'a UiArtifact],
+    open_term: Msg,
+) -> El<'a> {
     // kinds present, in ART_KINDS order, then the rest by name
-    let mut kinds: Vec<&str> = arts.iter().map(|x| x.kind.as_str()).collect();
-    kinds.sort_by_key(|k| {
-        (
-            ART_KINDS
-                .iter()
-                .position(|(n, ..)| n == k)
-                .unwrap_or(usize::MAX),
-            *k,
-        )
-    });
+    let mut kinds: Vec<&str> = others.iter().map(|x| x.kind.as_str()).collect();
+    if !prs.is_empty() {
+        kinds.push("pr");
+    }
+    kinds.sort_by_key(|k| (kind_rank(k), *k));
     kinds.dedup();
     // a filter for a kind this session doesn't have shows everything
     let filter = app.art_filter.as_deref().filter(|f| kinds.contains(f));
+    let show = |k: &str| filter.is_none_or(|f| f == k);
+
+    let mut col = column![].spacing(SP2);
     if kinds.len() > 1 {
-        let chip = |label: String, k: Option<&str>| -> El<'a> {
-            let active = filter == k;
-            w::btn_text(label, 11.0, B::Item { active })
-                .padding([2, 8])
-                .on_press(Msg::ArtFilter(k.map(str::to_string)))
-                .into()
-        };
-        let mut chips = row![chip(format!("All {}", arts.len()), None)].spacing(2);
+        let mut chips = row![chip(
+            "All",
+            Some(prs.len() + others.len()),
+            filter.is_none(),
+            Msg::ArtFilter(None)
+        )]
+        .spacing(SP1);
         for k in &kinds {
-            let n = arts.iter().filter(|x| x.kind == *k).count();
+            let n = if *k == "pr" {
+                prs.len()
+            } else {
+                others.iter().filter(|x| x.kind == *k).count()
+            };
             let name = ART_KINDS
                 .iter()
                 .find(|(n, ..)| n == k)
                 .map_or(*k, |(.., l)| *l);
-            chips = chips.push(chip(format!("{} {name} {n}", art_icon(k)), Some(k)));
+            chips = chips.push(chip(
+                name,
+                Some(n),
+                filter == Some(*k),
+                Msg::ArtFilter(Some(k.to_string())),
+            ));
         }
-        col = col
-            .push(row![chips].wrap())
-            .push(container(w::hline(theme::BORDER_SOFT)).padding([4, 0]));
+        col = col.push(chips.wrap());
     }
+    if state == SessionState::Error {
+        let fork = if a.agent_session_id.is_empty() {
+            Msg::Noop
+        } else {
+            Msg::AdoptSession {
+                path: p.path.clone(),
+                agent: a.agent.clone(),
+                id: a.agent_session_id.clone(),
+                title: session_label(p, a).0,
+                fork: true,
+            }
+        };
+        let lines = if app.insp_tail.0 == tail_key(p, a) {
+            app.insp_tail.1.clone()
+        } else {
+            Vec::new()
+        };
+        col = col.push(state_block(Block::Error {
+            title: why.to_string(),
+            lines,
+            restart: Msg::RestartAssignment {
+                path: p.path.clone(),
+                id: a.id.clone(),
+            },
+            terminal: open_term,
+            fork,
+        }));
+    }
+    if show("pr") {
+        let summary = github::summarize(&prs.iter().map(|x| x.class).collect::<Vec<_>>());
+        col = col.push(if summary.reviewer {
+            reviewer(app, prs, &summary.needs_action)
+        } else {
+            pr_area(app, p, a, prs, &summary.needs_action)
+        });
+    }
+    // PRs the session only looked at
+    let viewed: Vec<&Pr> = prs
+        .iter()
+        .filter(|x| x.class.relation == Relation::Viewed)
+        .collect();
+    if show("pr") && !viewed.is_empty() {
+        col = col.push(lhead(
+            "Viewed".into(),
+            Some(t(viewed.len().to_string(), T_META, FG_3).into()),
+        ));
+        for x in viewed {
+            col = col.push(link_row(
+                "⌥",
+                github::short_ref(&x.st.url).unwrap_or_default(),
+                Some(x.st.title.clone()),
+                &x.st.url,
+            ));
+        }
+    }
+    for x in others.iter().filter(|x| show(&x.kind)) {
+        col = col.push(art_row(app, x));
+    }
+    col.push(t(app.gh.status_line(), T_META, FG_3)).into()
+}
 
-    for x in arts
-        .into_iter()
-        .filter(|x| filter.is_none_or(|f| x.kind == f))
-    {
-        col = col.push(art_card(x, app.gh_status(&x.url)));
+/// The authored PRs: summary card, groups by `ORDER`, merged collapsed.
+fn pr_area<'a>(
+    app: &'a App,
+    p: &'a ProjectState,
+    a: &'a Assignment,
+    prs: &[Pr<'a>],
+    need: &[usize],
+) -> El<'a> {
+    let own: Vec<(PrView, &Status)> = prs
+        .iter()
+        .filter(|x| x.class.relation == Relation::Authored)
+        .filter_map(|x| Some((adapt::pr_view(x.st)?, x.st)))
+        .collect();
+    if own.is_empty() {
+        // a PR artifact not fetched yet, or GitHub not connected yet
+        let pending = p
+            .artifacts
+            .iter()
+            .any(|x| x.assign == a.id && x.kind == "pr" && app.gh_status(&x.url).is_none());
+        return state_block(match (&app.gh.problem, &app.gh.client) {
+            (Some(e), _) => Block::Empty {
+                title: "GitHub is unreachable".into(),
+                why: e.to_string(),
+                action: None,
+            },
+            (None, None) => Block::Loading {
+                title: "Loading pull requests…".into(),
+            },
+            _ if pending => Block::Loading {
+                title: "Loading pull requests…".into(),
+            },
+            // only viewed PRs: they are listed below, an empty state would contradict them
+            _ if !prs.is_empty() => return column![].into(),
+            _ => Block::Empty {
+                title: "No pull requests yet".into(),
+                why: "They show up here when the agent opens one.".into(),
+                action: None,
+            },
+        });
     }
-    col.push(w::t(app.gh.status_line(), 10.5, theme::FG_FAINT))
+    let groups: Vec<(PrState, Vec<&(PrView, &Status)>)> =
+        pr_groups(&own.iter().map(|(v, _)| v.state()).collect::<Vec<_>>())
+            .into_iter()
+            .map(|(k, ix)| (k, ix.into_iter().map(|i| &own[i]).collect()))
+            .collect();
+    let merged: Vec<&(PrView, &Status)> = groups
+        .iter()
+        .find(|(k, _)| *k == PrState::Merged)
+        .map_or_else(Vec::new, |(_, g)| g.clone());
+    // the bar starts with what is done: merged, then the groups in list order
+    let parts: Vec<(PrState, usize)> = groups
+        .iter()
+        .filter(|(k, _)| *k == PrState::Merged)
+        .chain(groups.iter().filter(|(k, _)| *k != PrState::Merged))
+        .map(|(k, g)| (*k, g.len()))
+        .collect();
+    let legend = row(parts
+        .iter()
+        .map(|(k, n)| pr_legend(*k, format!("{n} {}", first_lower(k.label())))))
+    .spacing(SP3)
+    .wrap();
+    let mut card = column![
+        row![
+            semi(
+                format!(
+                    "{} pull request{}",
+                    own.len(),
+                    if own.len() == 1 { "" } else { "s" }
+                ),
+                T_TITLE,
+                FG
+            ),
+            t(
+                if merged.is_empty() {
+                    format!("{} open", own.len())
+                } else {
+                    format!(
+                        "{} merged · {} open",
+                        merged.len(),
+                        own.len() - merged.len()
+                    )
+                },
+                T_BODY,
+                FG_3
+            )
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::End),
+        pr_bar(&parts),
+        legend
+    ]
+    .spacing(SP3);
+    let statuses: Vec<&Status> = prs.iter().map(|x| x.st).collect();
+    let classes: Vec<Class> = prs.iter().map(|x| x.class).collect();
+    let todo = todo_lines(&statuses, &classes, need);
+    if !todo.is_empty() {
+        let mut next = column![label("Needs action")].spacing(SP1);
+        for (what, tail, key) in todo.iter().take(3) {
+            next = next.push(todo_line(what.clone(), tail.clone(), key));
+        }
+        if todo.len() > 3 {
+            next = next.push(t(format!("{} more", todo.len() - 3), T_META, FG));
+        }
+        card = card.push(hline()).push(next);
+    }
+    let mut col = column![boxed(card, RAISED, LINE, R_L)
+        .padding(SP3)
+        .width(Length::Fill)]
+    .spacing(SP2);
+
+    let rows = |g: &[&(PrView, &Status)], n: usize| -> Vec<El<'a>> {
+        g.iter()
+            .take(n)
+            .map(|(v, st)| {
+                let open = Msg::OpenUrl(st.url.clone());
+                pr_row(
+                    v,
+                    PrOpt {
+                        narrow: true,
+                        ..Default::default()
+                    },
+                    open.clone(),
+                    // shortcut: every PR action opens the PR on GitHub; Merge / Send log
+                    // land with the PR screen (stage 14)
+                    open,
+                )
+            })
+            .collect()
+    };
+    for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
+        let k = *k;
+        let open = app.insp_open.contains(&k);
+        col = col
+            .push(lhead(
+                k.label().into(),
+                Some(t(g.len().to_string(), T_META, FG_3).into()),
+            ))
+            .push(gh_box(None, rows(g, if open { usize::MAX } else { 3 })));
+        if g.len() > 3 {
+            col = col.push(show_toggle(k, open, g.len()));
+        }
+    }
+    if !merged.is_empty() {
+        let open = app.insp_open.contains(&PrState::Merged);
+        let list = if open {
+            rows(&merged, usize::MAX)
+        } else {
+            let tail: Vec<String> = merged
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .map(|(v, _)| format!("#{}", v.number))
+                .collect();
+            let r = row![
+                pr_icon(PrState::Merged),
+                column![
+                    semi(format!("{} merged", merged.len()), T_BODY, FG),
+                    t(
+                        tail.join(" ") + if merged.len() > 3 { " …" } else { "" },
+                        T_META,
+                        FG_3
+                    )
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                t("›", T_BODY, FG_3)
+            ]
+            .spacing(SP2)
+            .padding([SP2, SP3]);
+            vec![area(r, false, Msg::InspectorExpand(PrState::Merged))
+                .width(Length::Fill)
+                .into()]
+        };
+        col = col.push(gh_box(None, list));
+        if open {
+            col = col.push(show_toggle(PrState::Merged, true, merged.len()));
+        }
+    }
+    col.into()
+}
+
+/// Indices of `states` per inspector group: `ORDER`, then merged; empty groups dropped.
+fn pr_groups(states: &[PrState]) -> Vec<(PrState, Vec<usize>)> {
+    ORDER
+        .into_iter()
+        .chain([PrState::Merged])
+        .map(|k| (k, (0..states.len()).filter(|&i| states[i] == k).collect()))
+        .filter(|(_, ix): &(PrState, Vec<usize>)| !ix.is_empty())
+        .collect()
+}
+
+fn show_toggle<'a>(k: PrState, open: bool, n: usize) -> El<'a> {
+    area(
+        container(t(
+            if open {
+                "Show less".to_string()
+            } else {
+                format!("Show all {n}")
+            },
+            T_META,
+            FG,
+        ))
+        .padding([SP1, SP1]),
+        false,
+        Msg::InspectorExpand(k),
+    )
+    .into()
+}
+
+/// "Needs action" lines (what, tail, key) in `need` order (`github::Summary::needs_action`);
+/// approved PRs share one line at the first one's place.
+fn todo_lines(
+    prs: &[&Status],
+    classes: &[Class],
+    need: &[usize],
+) -> Vec<(String, String, &'static str)> {
+    let mut out: Vec<(String, String, &'static str)> = Vec::new();
+    let mut approved: Option<usize> = None;
+    for &i in need {
+        let (Some(st), Some(c)) = (prs.get(i), classes.get(i)) else {
+            continue;
+        };
+        let n = format!("#{}", st.number);
+        if c.relation == Relation::Reviewed {
+            out.push((
+                github::short_ref(&st.url).unwrap_or(n),
+                format!("{} pushed after the review", st.author),
+                "R",
+            ));
+            continue;
+        }
+        match c.group {
+            Group::CiFailing => out.push((n, "CI failing → send log".into(), "L")),
+            Group::ChangesRequested => {
+                let who = st
+                    .reviews
+                    .iter()
+                    .filter(|r| r.state == "CHANGES_REQUESTED")
+                    .max_by(|x, y| x.submitted_at.cmp(&y.submitted_at))
+                    .map_or(String::new(), |r| format!(" by {}", r.author));
+                out.push((n, format!("changes requested{who}"), "Enter"));
+            }
+            Group::Approved => match approved {
+                Some(k) => out[k].0 = format!("{}, {n}", out[k].0),
+                None => {
+                    approved = Some(out.len());
+                    out.push((n, "approved → merge".into(), "M"));
+                }
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+fn todo_line<'a>(what: String, tail: String, key: &str) -> El<'a> {
+    row![semi(what, T_META, FG), t(tail, T_META, FG_2), kbd(key)]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
         .into()
 }
 
-/// One artifact as a clickable card: icon, short title, details underneath.
-fn art_card<'a>(
-    x: &'a crate::data::UiArtifact,
-    st: Option<Option<&'a protoagent_core::github::Status>>,
-) -> El<'a> {
-    use iced::widget::text::Wrapping;
-    let (head, sub): (El<'a>, Option<El<'a>>) = match protoagent_core::github::short_ref(&x.url) {
-        Some(r) if x.kind == "pr" || x.kind == "issue" => {
-            let mut c = column![w::t(
-                st.flatten().map_or(String::new(), |s| s.title.clone()),
-                11.5,
-                theme::FG_DIM
-            )
-            .wrapping(Wrapping::WordOrGlyph)]
-            .spacing(4);
-            c = c.push(match st {
-                Some(Some(st)) => gh_status_row(st),
-                // fetch failed: an example link from the transcript, a deleted repo, no access
-                Some(None) => w::t("status unavailable", 10.5, theme::FG_FAINT).into(),
-                None => w::t("loading…", 10.5, theme::FG_FAINT).into(),
-            });
-            (w::bold(r, 12.5, theme::FG).into(), Some(c.into()))
-        }
-        _ if x.url.starts_with("http") => {
-            let rest = x.url.split_once("://").map_or(x.url.as_str(), |(_, r)| r);
-            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let path = (!path.is_empty()).then(|| {
-                El::from(
-                    w::t(format!("/{path}"), 11.0, theme::FG_DIM).wrapping(Wrapping::WordOrGlyph),
-                )
-            });
-            (w::bold(host.to_string(), 12.0, theme::FG).into(), path)
-        }
-        _ => (
-            w::t(x.text.clone(), 12.0, theme::FG)
-                .wrapping(Wrapping::WordOrGlyph)
-                .into(),
-            None,
-        ),
-    };
-    let icon_color = match st.flatten().map(|s| s.state) {
-        Some(protoagent_core::github::State::Open) => theme::GREEN,
-        Some(protoagent_core::github::State::Merged) => theme::MAGENTA,
-        Some(protoagent_core::github::State::Closed) => theme::RED,
-        _ => theme::FG_FAINT,
-    };
-    let mut body = column![head].spacing(3).width(Length::Fill);
-    if let Some(sub) = sub {
-        body = body.push(sub);
-    }
-    let card = row![
-        container(w::t(art_icon(&x.kind), 14.0, icon_color)).padding([1, 0]),
-        body
+/// Reviewer session (no PRs of its own, reviewed some): verdict counts, re-reviews, the
+/// reviewed PRs with our latest verdict.
+fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
+    let me = app.gh.login();
+    let rv: Vec<(&Pr, Verdict, &str)> = prs
+        .iter()
+        .filter(|x| x.class.relation == Relation::Reviewed)
+        .map(|x| {
+            let (v, at) = my_review(x.st, me);
+            (x, v, at)
+        })
+        .collect();
+    let c = |v: Verdict| rv.iter().filter(|r| r.1 == v).count();
+    let mut card = column![
+        row![
+            semi("Reviewer session", T_TITLE, FG),
+            t("no PRs authored here", T_BODY, FG_3)
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::End),
+        row![
+            verdict(
+                Verdict::Approved,
+                format!("{} approved", c(Verdict::Approved))
+            ),
+            verdict(
+                Verdict::ChangesRequested,
+                format!("{} changes requested", c(Verdict::ChangesRequested))
+            ),
+            verdict(
+                Verdict::Commented,
+                format!("{} commented", c(Verdict::Commented))
+            ),
+        ]
+        .spacing(SP3)
+        .wrap()
     ]
-    .spacing(10);
-    let b = w::btn(card, B::Card { default: false }).padding([8, 10]);
-    if x.url.is_empty() {
-        b.into()
-    } else {
-        hinted(b.on_press(Msg::OpenUrl(x.url.clone())).into(), &x.url)
+    .spacing(SP3);
+    let again: Vec<&Pr> = need
+        .iter()
+        .filter_map(|&i| prs.get(i))
+        .filter(|x| x.class.re_review)
+        .collect();
+    if !again.is_empty() {
+        let mut next = column![label("Re-review")].spacing(SP1);
+        for x in again {
+            next = next.push(
+                row![
+                    semi(github::short_ref(&x.st.url).unwrap_or_default(), T_META, FG),
+                    t(
+                        format!("{} pushed after the review", x.st.author),
+                        T_META,
+                        FG_2
+                    )
+                ]
+                .spacing(SP1),
+            );
+        }
+        card = card.push(hline()).push(next);
+    }
+    let rows: Vec<El<'a>> = rv
+        .iter()
+        .map(|(x, v, at)| {
+            let said = match v {
+                Verdict::Approved => "You approved",
+                Verdict::ChangesRequested => "You requested changes",
+                _ => "You commented",
+            };
+            let meta = row![
+                verdict(*v, said.into()),
+                t(format!("{} ago ·", data::ago(at)), T_META, FG_3),
+                t(
+                    github::short_ref(&x.st.url).unwrap_or_default(),
+                    T_META,
+                    FG_2
+                ),
+                t(format!("by {}", x.st.author), T_META, FG_3)
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center);
+            let mut right = row![];
+            if x.class.re_review {
+                right = right.push(verdict(Verdict::NewCommits, "New commits".into()));
+            }
+            let icon = if x.st.state == github::State::Merged {
+                PrState::Merged
+            } else {
+                PrState::ReviewRequired
+            };
+            area(
+                row![
+                    pr_icon(icon),
+                    column![
+                        fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
+                        container(meta).clip(true)
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    right
+                ]
+                .spacing(SP2)
+                .padding([SP2, SP3]),
+                false,
+                Msg::OpenUrl(x.st.url.clone()),
+            )
+            .width(Length::Fill)
+            .into()
+        })
+        .collect();
+    column![
+        boxed(card, RAISED, LINE, R_L)
+            .padding(SP3)
+            .width(Length::Fill),
+        lhead(
+            "Reviewed".into(),
+            Some(t(rv.len().to_string(), T_META, FG_3).into())
+        ),
+        gh_box(None, rows),
+    ]
+    .spacing(SP2)
+    .into()
+}
+
+/// Our latest submitted review of `st`: its verdict and time.
+fn my_review<'s>(st: &'s Status, me: &str) -> (Verdict, &'s str) {
+    st.reviews
+        .iter()
+        .filter(|r| r.author == me && r.state != "PENDING")
+        .max_by(|x, y| x.submitted_at.cmp(&y.submitted_at))
+        .map_or((Verdict::Commented, ""), |r| {
+            (Verdict::from_review(&r.state), r.submitted_at.as_str())
+        })
+}
+
+/// A non-PR artifact (or a PR / issue that is not a session PR) as a row.
+fn art_row<'a>(app: &'a App, x: &'a UiArtifact) -> El<'a> {
+    let icon = ART_KINDS
+        .iter()
+        .find(|(k, ..)| *k == x.kind)
+        .map_or("◇", |(_, i, _)| *i);
+    if let Some(r) = github::short_ref(&x.url) {
+        let sub = match app.gh_status(&x.url) {
+            Some(Some(st)) => st.title.clone(),
+            // fetch failed: an example link from the transcript, a deleted repo, no access
+            Some(None) => "status unavailable".into(),
+            None => "loading…".into(),
+        };
+        return link_row(icon, r, Some(sub), &x.url);
+    }
+    if x.url.starts_with("http") {
+        let rest = x.url.split_once("://").map_or(x.url.as_str(), |(_, r)| r);
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let sub = (!path.is_empty()).then(|| format!("/{path}"));
+        return link_row(icon, host.to_string(), sub, &x.url);
+    }
+    list_row(
+        t(icon, T_BODY, FG_2).into(),
+        fit(x.text.clone(), T_BODY, FG, SANS),
+        None,
+        space::horizontal().width(0).into(),
+        Msg::Noop,
+    )
+}
+
+fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El<'a> {
+    list_row(
+        t(icon.to_string(), T_BODY, FG_2).into(),
+        fit(title, T_BODY, FG, SANS),
+        sub.map(|s| fit(s, T_META, FG_3, MONO)),
+        space::horizontal().width(0).into(),
+        if url.is_empty() {
+            Msg::Noop
+        } else {
+            Msg::OpenUrl(url.to_string())
+        },
+    )
+}
+
+/// Section label with an optional right slot (`.lhead`).
+fn lhead<'a>(l: String, right: Option<El<'a>>) -> El<'a> {
+    let mut r = row![label(l), space::horizontal()].align_y(Alignment::Center);
+    if let Some(x) = right {
+        r = r.push(x);
+    }
+    container(r)
+        .padding(Padding {
+            top: SP3,
+            right: SP1,
+            bottom: SP1,
+            left: SP1,
+        })
+        .into()
+}
+
+/// "Review required" → "review required"; "CI failing" stays.
+fn first_lower(s: &str) -> String {
+    if s.starts_with("CI") {
+        return s.to_string();
+    }
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_lowercase().chain(c).collect())
+}
+
+// ═══ error tail ═══
+
+/// One errored run of a session: its id and start time.
+fn tail_key(p: &ProjectState, a: &Assignment) -> String {
+    let started = p.info_of(&a.id).map_or("", |i| i.started_at.as_str());
+    format!("{}@{started}", a.id)
+}
+
+/// Screen rows → the error block's lines (text, bold), blank rows around them dropped.
+fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(String, bool)> {
+    let lines: Vec<(String, bool)> = rows
+        .into_iter()
+        .map(|segs| {
+            let bold = segs.iter().any(|s| s.bold && !s.text.trim().is_empty());
+            let text: String = segs.into_iter().map(|s| s.text).collect();
+            (text.trim_end().to_string(), bold)
+        })
+        .collect();
+    let first = lines.iter().position(|(s, _)| !s.is_empty());
+    let last = lines.iter().rposition(|(s, _)| !s.is_empty());
+    match (first, last) {
+        (Some(f), Some(l)) => lines[f..=l].to_vec(),
+        _ => Vec::new(),
     }
 }
 
-/// PR/issue state pill, CI result, approvals and change requests with counts.
-fn gh_status_row<'a>(st: &protoagent_core::github::Status) -> El<'a> {
-    use protoagent_core::github::{Checks, State};
-    let (label, fg, edge) = match st.state {
-        State::Open => ("open", theme::GREEN, theme::EDGE_GREEN),
-        State::Draft => ("draft", theme::FG_DIM, theme::BORDER),
-        State::Merged => ("merged", theme::MAGENTA, theme::EDGE_MAGENTA),
-        State::Closed => ("closed", theme::RED, theme::EDGE_RED),
-    };
-    let pill = container(w::t(label, 10.0, fg))
-        .padding([1, 6])
-        .style(move |_| container::Style {
-            border: iced::border::rounded(999).color(edge).width(1),
-            ..Default::default()
-        });
-    let mut r = row![pill].spacing(10).align_y(Alignment::Center);
-    if let Some(c) = st.checks {
-        let (c, l) = match c {
-            Checks::Pass => (theme::GREEN, "CI passed"),
-            Checks::Fail => (theme::RED, "CI failed"),
-            Checks::Pending => (theme::YELLOW, "CI running"),
+impl App {
+    /// Called on every tick: fetches the screen tail of the inspected session once per
+    /// errored run, for the error block.
+    pub(crate) fn insp_tail_poll(&mut self) -> Task<Msg> {
+        let Some((p, a)) = self.inspected() else {
+            return Task::none();
         };
-        r = r.push(row![w::t("●", 10.0, c), w::t(l, 10.5, theme::FG_DIM)].spacing(3));
+        if p.dot_status(a) != SessionState::Error {
+            return Task::none();
+        }
+        let key = tail_key(p, a);
+        if self.insp_tail.0 == key {
+            return Task::none();
+        }
+        let name = a.id.clone();
+        self.insp_tail = (key.clone(), Vec::new());
+        crate::perform(
+            move || {
+                protoagent_protocol::client::Connection::connect()
+                    .and_then(|mut c| c.screen(&name, TAIL))
+                    .map(tail_lines)
+                    // an old daemon or a session it no longer holds: no tail
+                    .unwrap_or_default()
+            },
+            move |lines| Msg::InspectorTail(key, lines),
+        )
     }
-    if st.approvals > 0 {
-        r = r.push(w::t(format!("✓ {}", st.approvals), 11.0, theme::GREEN));
-    }
-    if st.changes > 0 {
-        r = r.push(w::t(format!("✗ {}", st.changes), 11.0, theme::RED));
-    }
-    r.into()
 }
+
+// ═══ Resources ═══
 
 pub(super) fn mb(kb: u64) -> String {
     if kb >= 1024 * 1024 {
@@ -292,10 +791,27 @@ pub(super) fn bytes(n: u64) -> String {
     }
 }
 
-fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
-    let Some((p, a)) = sel else {
-        return w::t("select a session", 12.0, theme::FG_FAINT).into();
-    };
+fn kv<'a>(k: &str, v: String) -> El<'a> {
+    row![
+        t(k.to_string(), T_BODY, FG_2),
+        space::horizontal(),
+        t(v, T_BODY, FG)
+    ]
+    .padding([3, 0])
+    .into()
+}
+
+fn h5<'a>(s: &str, first: bool) -> El<'a> {
+    container(label(s.to_string()))
+        .padding(Padding {
+            top: if first { 0.0 } else { SP4 },
+            bottom: SP2,
+            ..Padding::ZERO
+        })
+        .into()
+}
+
+fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let live = p.info_of(&a.id);
     let running = live.filter(|i| i.status == protoagent_protocol::Status::Running);
     let peak = p.peaks.get(&a.id).copied().unwrap_or(0);
@@ -307,9 +823,12 @@ fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
         .as_deref()
         .and_then(protoagent_core::budgets::parse_size)
         .map(|b| b / 1024);
-    let dash = || "—".to_string();
+    let budget = Msg::ModalBudget {
+        path: p.path.clone(),
+        id: a.id.clone(),
+    };
 
-    // ── сейчас: процесс со всеми потомками
+    // ── now: the process with all its children
     let mut col = column![h5("Now · agent + all child processes", true)];
     match running {
         Some(i) => {
@@ -318,82 +837,79 @@ fn inspector_resources<'a>(_app: &'a App, sel: &Sel<'a>) -> El<'a> {
                 None => mb(i.rss_kb),
             };
             let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
+            let pct = (i.rss_kb as f32 / denom * 100.0).clamp(0.0, 100.0) as u16;
+            let meter = boxed(
+                frac(
+                    container(space::horizontal())
+                        .width(Length::Fill)
+                        .height(4)
+                        .style(|_| surface(FG_3, FG_3, R_S)),
+                    pct,
+                ),
+                OVERLAY,
+                OVERLAY,
+                R_S,
+            )
+            .width(Length::Fill);
             col = col
-                .push(kv("CPU", format!("{}%", i.cpu_pct), theme::FG))
-                .push(kv("RAM", ram, theme::FG))
-                .push(container(w::meter(i.rss_kb as f32 / denom, theme::BLUE)).padding([4, 0]));
+                .push(kv("CPU", format!("{}%", i.cpu_pct)))
+                .push(kv("RAM", ram))
+                .push(container(meter).padding([SP1, 0.0]));
             if i.shmem_kb > 0 {
-                col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb), theme::FG_DIM));
+                col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb)));
             }
             col = col
                 .push(kv(
                     "Disk read / written",
                     format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
-                    theme::FG,
                 ))
-                .push(kv("Processes", i.pids.to_string(), theme::FG));
+                .push(kv("Processes", i.pids.to_string()));
         }
-        None => col = col.push(w::t("not running", 12.0, theme::FG_FAINT)),
+        None => col = col.push(t("not running", T_BODY, FG_3)),
     }
 
-    // ── итого по заданию
+    // ── totals of the session
     let cpu_run = running.map(|i| i.cpu_ms).unwrap_or(0);
     let cpu_total = p.cpu_hist.get(&a.id).copied().unwrap_or(0) + cpu_run;
     col = col
         .push(h5("Totals", false))
-        .push(kv("CPU time, all runs", duration(cpu_total), theme::FG))
-        .push(kv(
-            "RAM peak",
-            if peak > 0 { mb(peak) } else { dash() },
-            theme::FG,
-        ))
+        .push(kv("CPU time, all runs", duration(cpu_total)))
+        .push(kv("RAM peak", if peak > 0 { mb(peak) } else { "—".into() }))
         .push(kv(
             "Stored data (log, artifacts, stats)",
             bytes(p.data_bytes.get(&a.id).copied().unwrap_or(0)),
-            theme::YELLOW,
         ));
     if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
-        col = col
-            .push(kv("Temp folder", bytes(i.tmp_bytes), theme::YELLOW))
-            .push(
-                w::link_mono(short(&i.tmp_dir, 48), 11.0).on_press(Msg::OpenUrl(i.tmp_dir.clone())),
-            );
+        col = col.push(kv("Temp folder", bytes(i.tmp_bytes))).push(
+            area(
+                fit(i.tmp_dir.clone(), T_META, FG_2, MONO),
+                false,
+                Msg::OpenUrl(i.tmp_dir.clone()),
+            )
+            .width(Length::Fill),
+        );
     }
 
-    // ── лимиты
-    col = col.push(h5("Limits", false)).push(match &limit {
-        Some(l) => kv("RAM limit", l.clone(), theme::GREEN),
-        None => kv("RAM limit", "none".into(), theme::FG_DIM),
-    });
+    // ── limits
+    col = col.push(h5("Limits", false)).push(kv(
+        "RAM limit",
+        limit.clone().unwrap_or_else(|| "none".into()),
+    ));
     col = col.push(
-        container(
-            w::btn_text("⊘ Set limits…", 12.0, B::Normal).on_press(Msg::ModalBudget {
-                path: p.path.clone(),
-                id: a.id.clone(),
-            }),
-        )
-        .padding(Padding::ZERO.top(8)),
+        container(btn("Set limits…", Kind::Normal, true, None, budget.clone()))
+            .padding(Padding::ZERO.top(SP2)),
     );
     if limit.is_none() && peak > 0 {
         let (_, max) = protoagent_core::store::suggest_budget(peak / 1024);
         col = col.push(
-            container(
-                w::btn(
-                    w::t(
-                        format!("💡 peak was {} — set a {max} limit?", mb(peak)),
-                        12.0,
-                        theme::FG,
-                    ),
-                    B::Card { default: false },
-                )
-                .width(Length::Fill)
-                .padding(12)
-                .on_press(Msg::ModalBudget {
-                    path: p.path.clone(),
-                    id: a.id.clone(),
-                }),
-            )
-            .padding(Padding::ZERO.top(12)),
+            container(btn(
+                &format!("Peak was {} — set a {max} limit?", mb(peak)),
+                Kind::Normal,
+                true,
+                None,
+                budget,
+            ))
+            .padding(Padding::ZERO.top(SP2)),
         );
     }
     col.into()
@@ -409,29 +925,174 @@ fn duration(ms: u64) -> String {
     }
 }
 
-fn inspector_events<'a>(app: &'a App, sel: &Sel<'a>) -> El<'a> {
-    let id = sel.map(|(_, a)| a.id.clone());
+// ═══ Events ═══
+
+fn events<'a>(app: &'a App, id: &str) -> El<'a> {
     let mut col = Column::new();
     let mut any = false;
-    for e in app.events.iter().rev() {
-        // события выбранной сессии + общие (без привязки)
-        if e.id.is_some() && e.id != id {
-            continue;
-        }
+    // events of this session plus the window-wide ones
+    for e in app
+        .events
+        .iter()
+        .rev()
+        .filter(|e| e.id.is_none() || e.id.as_deref() == Some(id))
+    {
         any = true;
         col = col
             .push(
                 column![
-                    w::t(e.time.clone(), 10.0, theme::FG_FAINT),
-                    w::t(e.text.clone(), 11.5, theme::FG)
+                    t(e.time.clone(), T_META, FG_3),
+                    fit(e.text.clone(), T_BODY, FG, SANS)
                 ]
                 .spacing(2)
-                .padding([7, 0]),
+                .padding([SP2, 0.0]),
             )
-            .push(w::hline(theme::BORDER_SOFT));
+            .push(hline());
     }
     if !any {
-        col = col.push(w::t("no events in this window yet", 11.5, theme::FG_FAINT));
+        col = col.push(t("No events in this window yet", T_BODY, FG_3));
     }
     col.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::github::{ReviewBy, State};
+    use protoagent_protocol::Segment;
+
+    fn pr(n: u64, group: Group, relation: Relation) -> (Status, Class) {
+        let st = Status {
+            state: State::Open,
+            checks: None,
+            review: None,
+            title: format!("PR {n}"),
+            approvals: 0,
+            changes: 0,
+            number: n,
+            url: format!("https://github.com/o/r/pull/{n}"),
+            head_ref: String::new(),
+            author: "ivan".into(),
+            additions: 0,
+            deletions: 0,
+            updated_at: String::new(),
+            comments: 0,
+            review_requests: vec![],
+            reviews: vec![
+                ReviewBy {
+                    author: "old".into(),
+                    state: "CHANGES_REQUESTED".into(),
+                    submitted_at: "2026-10-01T10:00:00Z".into(),
+                },
+                ReviewBy {
+                    author: "anna".into(),
+                    state: "CHANGES_REQUESTED".into(),
+                    submitted_at: "2026-10-02T10:00:00Z".into(),
+                },
+            ],
+            last_commit: String::new(),
+        };
+        let class = Class {
+            group,
+            relation,
+            re_review: relation == Relation::Reviewed,
+        };
+        (st, class)
+    }
+
+    #[test]
+    fn todo_lines_follow_need_and_join_approved() {
+        let all = [
+            pr(1, Group::CiFailing, Relation::Authored),
+            pr(2, Group::Approved, Relation::Authored),
+            pr(3, Group::ChangesRequested, Relation::Authored),
+            pr(4, Group::Approved, Relation::Authored),
+            pr(5, Group::InReview, Relation::Reviewed),
+        ];
+        let sts: Vec<&Status> = all.iter().map(|(s, _)| s).collect();
+        let cls: Vec<Class> = all.iter().map(|(_, c)| *c).collect();
+        let lines = todo_lines(&sts, &cls, &[0, 2, 1, 3, 4, 99]);
+        let got: Vec<(&str, &str, &str)> = lines
+            .iter()
+            .map(|(a, b, k)| (a.as_str(), b.as_str(), *k))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("#1", "CI failing → send log", "L"),
+                ("#3", "changes requested by anna", "Enter"),
+                ("#2, #4", "approved → merge", "M"),
+                ("r#5", "ivan pushed after the review", "R"),
+            ]
+        );
+    }
+
+    #[test]
+    fn my_review_is_the_latest_of_mine() {
+        let (mut st, _) = pr(1, Group::InReview, Relation::Reviewed);
+        st.reviews.push(ReviewBy {
+            author: "me".into(),
+            state: "APPROVED".into(),
+            submitted_at: "2026-10-03T10:00:00Z".into(),
+        });
+        st.reviews.push(ReviewBy {
+            author: "me".into(),
+            state: "PENDING".into(),
+            submitted_at: "2026-10-04T10:00:00Z".into(),
+        });
+        assert_eq!(
+            my_review(&st, "me"),
+            (Verdict::Approved, "2026-10-03T10:00:00Z")
+        );
+        assert_eq!(my_review(&st, "nobody").0, Verdict::Commented);
+    }
+
+    #[test]
+    fn tail_lines_trim_blank_rows() {
+        let seg = |text: &str, bold: bool| Segment {
+            text: text.into(),
+            bold,
+            ..Default::default()
+        };
+        let rows = vec![
+            vec![seg("   ", false)],
+            vec![seg("error: ", true), seg("boom  ", false)],
+            vec![],
+            vec![seg("exit 1", false)],
+            vec![seg(" ", true)],
+        ];
+        assert_eq!(
+            tail_lines(rows),
+            [
+                ("error: boom".to_string(), true),
+                (String::new(), false),
+                ("exit 1".to_string(), false)
+            ]
+        );
+        assert!(tail_lines(vec![vec![seg(" ", false)]]).is_empty());
+    }
+
+    #[test]
+    fn pr_groups_are_urgent_first_merged_last() {
+        use PrState::*;
+        let got = pr_groups(&[Merged, Draft, Approved, CiFailing, ReviewRequired, Approved]);
+        assert_eq!(
+            got,
+            [
+                (CiFailing, vec![3]),
+                (ReviewRequired, vec![4]),
+                (Approved, vec![2, 5]),
+                (Draft, vec![1]),
+                (Merged, vec![0]),
+            ]
+        );
+        assert!(pr_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn first_lower_keeps_ci() {
+        assert_eq!(first_lower("Review required"), "review required");
+        assert_eq!(first_lower("CI failing"), "CI failing");
+        assert_eq!(first_lower(""), "");
+    }
 }
