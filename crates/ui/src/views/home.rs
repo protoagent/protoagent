@@ -1,184 +1,285 @@
-use super::*;
-use iced::widget::column;
+//! Today (b4.html `data-view="home"`): what needs you across projects, PRs for you, projects.
 
-// ═══ home ═══
+use super::adapt::{pr_view, session_view};
+use super::*;
+use components::*;
+use iced::widget::column;
+use protoagent_core::github::Status;
+use protoagent_ui_lib::model::{needs_me, state_since, PrState, SessionState};
+use theme::{FG, FG_2, FG_3, MONO, SANS_SEMI, SP1, SP2, SP3, SP4, SP5, T_BODY, T_META, T_PAGE};
+
+/// PR order on Today: what blocks you first (b4.html `ORDER`).
+const ORDER: [PrState; 4] = [
+    PrState::CiFailing,
+    PrState::ChangesRequested,
+    PrState::ReviewRequired,
+    PrState::Approved,
+];
 
 pub(super) fn home(app: &App) -> El<'_> {
-    let pad = app.density.pad();
-    let h = &app.home;
-    let mut col = column![
-        w::bold("Projects", 20.0, theme::FG),
-        w::t(
-            "the folder is the source of truth · General is always there for one-off questions",
-            13.0,
-            theme::FG_DIM
-        ),
-    ]
-    .spacing(4);
+    let cards = app.rail_cards();
 
-    let only_general = h.cards.iter().all(|c| c.general);
-    if !(only_general && h.total() == 0) {
-        col = col.push(
-            row![
-                w::sum_chip(dot_label("waiting", format!("{} waiting", h.waiting()))),
-                w::sum_chip(dot_label(
-                    "running",
-                    format!("{} running", h.running() - h.waiting())
-                )),
-                w::sum_chip(dot_label("error", format!("{} failed", h.failed()))),
-                w::sum_chip(w::t(
-                    format!("{} sessions · from project folders", h.total()),
-                    12.0,
-                    theme::FG_FAINT
-                )),
-            ]
-            .spacing(8)
-            .padding([14, 0]),
-        );
+    // ── needs you ──
+    let all: Vec<(&HomeCard, &Assignment, SessionState, &str)> = cards
+        .iter()
+        .flat_map(|c| c.assignments.iter().map(move |a| (*c, a)))
+        .map(|(c, a)| {
+            let since = state_since(app.live.info_of(&a.id));
+            (c, a, app.live.dot_status(a), since)
+        })
+        .collect();
+    let keys: Vec<(&str, SessionState, &str)> = all
+        .iter()
+        .map(|(_, a, st, since)| (a.id.as_str(), *st, *since))
+        .collect();
+    let need: Vec<_> = needs_me(&keys, &app.seen_ready)
+        .into_iter()
+        .filter_map(|id| all.iter().find(|x| x.1.id == id))
+        .collect();
+    let projects: std::collections::BTreeSet<&str> =
+        need.iter().map(|x| x.0.path.as_str()).collect();
+    let sub = if need.is_empty() {
+        "Nothing needs you".to_string()
     } else {
-        col = col.push(iced::widget::space::vertical().height(14));
-    }
-
-    // сетка карточек: колонок столько, сколько влезает по 260px (auto-fill)
-    let center_w = app.window_w
-        - if app.rail_open { app.rail_w + 5.0 } else { 0.0 }
-        - if app.inspector_open {
-            app.insp_w + 5.0
-        } else {
-            0.0
-        }
-        - 2.0 * pad;
-    let cols = ((center_w + 12.0) / (CARD_MIN_W + 12.0)).floor().max(1.0) as usize;
-    // same order as the rail: pinned, manual, new
-    let mut cards: Vec<El> = app.rail_cards().into_iter().map(|c| card(app, c)).collect();
-    cards.push(
-        w::btn(
-            container(w::t("+ Add project…", 13.0, theme::FG_DIM))
-                .center_x(Length::Fill)
-                .center_y(110),
-            B::Dashed,
+        format!(
+            "{} need you across {} project{}",
+            need.len(),
+            projects.len(),
+            if projects.len() == 1 { "" } else { "s" }
         )
-        .width(Length::Fill)
-        .on_press(Msg::PickFolder)
-        .into(),
-    );
-    let mut grid = Column::new().spacing(12);
-    let mut it = cards.into_iter().peekable();
-    while it.peek().is_some() {
-        let mut r = Row::new().spacing(12);
-        for _ in 0..cols {
-            r = r.push(match it.next() {
-                Some(c) => container(c).width(Length::FillPortion(1)),
-                None => container(iced::widget::text("")).width(Length::FillPortion(1)),
-            });
-        }
-        grid = grid.push(r);
-    }
-    col = col.push(grid);
-
-    if only_general && h.total() == 0 {
-        col = col.push(
-            container(
-                column![
-                    w::t("Nothing here yet", 15.0, theme::FG),
-                    w::t(
-                        "Open a project folder to see its sessions — or just ask anything in General, no folder required.",
-                        13.0,
-                        theme::FG_DIM
-                    ),
-                    row![
-                        w::btn_text("+ Add project…", 13.0, B::Normal).on_press(Msg::PickFolder),
-                        w::btn_text("Open General", 13.0, B::Primary).on_press(Msg::OpenGeneral),
-                    ]
-                    .spacing(10),
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center),
+    };
+    let rows: Vec<El> = need
+        .iter()
+        .map(|&&(c, a, st, _)| {
+            let pr = app.session_prs(a).first().and_then(|s| pr_view(s));
+            let v = session_view(
+                a,
+                app.live.info_of(&a.id),
+                st,
+                app.states.get(&c.path),
+                pr.as_ref(),
+            );
+            let (path, id) = (c.path.clone(), a.id.clone());
+            session_row(
+                &v,
+                Var::Queue,
+                RowCtx {
+                    on: app.selected.as_ref() == Some(&(path.clone(), id.clone())),
+                    num: None,
+                    show_num: false,
+                    right: None,
+                    project: &c.name,
+                    press: Msg::SelectSession {
+                        path: path.clone(),
+                        id: id.clone(),
+                    },
+                    action: Msg::OpenTerminal {
+                        path: path.clone(),
+                        id: id.clone(),
+                    },
+                    terminal: Msg::OpenTerminal { path, id },
+                },
             )
-            .center_x(Length::Fill)
-            .padding(Padding::ZERO.top(40)),
-        );
-    }
+        })
+        .collect();
+    let need_list = if rows.is_empty() {
+        state_block(Block::Empty {
+            title: "All clear".into(),
+            why: "Agents that ask, fail or finish show up here.".into(),
+            action: None,
+        })
+    } else {
+        boxed_list(rows)
+    };
 
-    w::scroll(container(col).padding(pad).width(Length::Fill))
-        .height(Length::Fill)
-        .into()
-}
+    // ── pull requests for you ──
+    // shortcut: only PRs the poller already tracks (sessions' own branches and PR artifacts);
+    // review requests on other PRs need a search query in app/gh.rs.
+    let mine = for_me(
+        all.iter().flat_map(|(_, a, ..)| app.session_prs(a)),
+        app.gh.login(),
+    );
+    let prs = if mine.is_empty() {
+        state_block(Block::Empty {
+            title: "No pull requests for you".into(),
+            why: match &app.gh.problem {
+                Some(_) => app.gh.status_line(),
+                None => "PRs of your sessions that wait on you show up here.".into(),
+            },
+            action: None,
+        })
+    } else {
+        gh_box(
+            None,
+            mine.into_iter()
+                .map(|(v, url)| {
+                    let o = PrOpt {
+                        diff: true,
+                        ..Default::default()
+                    };
+                    pr_row(&v, o, Msg::OpenUrl(url.clone()), Msg::OpenUrl(url))
+                })
+                .collect(),
+        )
+    };
 
-fn dot_label<'a>(status: &str, label: String) -> El<'a> {
-    row![w::dot(status), w::t(label, 12.0, theme::FG)]
-        .spacing(7)
-        .align_y(Alignment::Center)
-        .into()
-}
+    let left = column![
+        lhead(format!("Needs you · {}", need.len())),
+        need_list,
+        lhead("Pull requests for you".into()),
+        prs
+    ]
+    .spacing(SP2)
+    .width(Length::Fill);
 
-fn card<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
-    let mut title = row![w::bold(
-        format!("{}{}", if c.general { "★ " } else { "" }, c.name),
-        14.0,
-        theme::FG
-    )]
+    // ── projects ──
+    let proj_rows: Vec<El> = cards.iter().map(|c| project_row(app, c)).collect();
+    let right = column![lhead("Projects".into()), boxed_list(proj_rows)]
+        .spacing(SP2)
+        .width(360);
+
+    let title = row![
+        semi("Today", T_PAGE, FG),
+        t(sub, T_BODY, FG_3),
+        space::horizontal(),
+        btn("Add project", Kind::Normal, false, None, Msg::PickFolder),
+    ]
+    .spacing(SP3)
     .align_y(Alignment::Center);
-    title = title.push(space::horizontal());
-    title = if c.general {
-        title.push(w::tag("default", true))
-    } else {
-        title.push(w::t(c.opened.clone(), 11.0, theme::FG_DIM))
-    };
-    let desc: El = if c.desc.is_empty() {
-        w::t("—", 11.5, theme::FG_FAINT).into()
-    } else {
-        w::t(c.desc.clone(), 11.5, theme::FG_DIM).into()
-    };
-    let path = if c.general {
-        "~".to_string()
-    } else {
-        tilde(&c.path)
-    };
-    let mut stats = Row::new().spacing(10).align_y(Alignment::Center);
-    if c.waiting > 0 {
-        stats = stats.push(dot_small("waiting", format!("{} waiting", c.waiting)));
-    }
-    stats = stats.push(dot_small(
-        "running",
-        format!("{} running", c.running - c.waiting),
-    ));
-    if c.failed > 0 {
-        stats = stats.push(dot_small("error", format!("{} failed", c.failed)));
-    }
-    let stats = stats
-        .push(dot_small(
-            "done",
-            format!("{} stopped", c.total - c.running - c.failed),
-        ))
-        .wrap();
-
-    w::btn(
-        column![
-            title,
-            container(desc).height(32),
-            w::t(path, 10.5, theme::BLUE).font(theme::MONO),
-            stats,
-            w::btn_text("+ New terminal", 12.5, B::Primary).on_press(Msg::NewAdhoc {
-                path: c.path.clone(),
-                agent: app.new_agent.clone(),
-            }),
-        ]
-        .spacing(8),
-        B::Card { default: c.general },
+    scroll(
+        column![title, row![left, right].spacing(SP5)]
+            .spacing(SP4)
+            .padding(SP5),
     )
-    .width(Length::Fill)
-    .on_press(if c.general {
+}
+
+/// Pin, name and path, a mark with a count per state that has sessions, Open.
+fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
+    let open = if c.general {
         Msg::OpenGeneral
     } else {
         Msg::OpenProject(c.path.clone())
-    })
-    .into()
+    };
+    let pinned = app.pinned.contains(&c.path);
+    let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
+    let mut any = false;
+    for k in [
+        SessionState::Waiting,
+        SessionState::Error,
+        SessionState::Ready,
+        SessionState::Running,
+    ] {
+        let n = c
+            .assignments
+            .iter()
+            .filter(|a| app.live.dot_status(a) == k)
+            .count();
+        if n > 0 {
+            any = true;
+            marks = marks.push(
+                row![state_mark(k), t(n.to_string(), T_META, FG_2)]
+                    .spacing(SP1)
+                    .align_y(Alignment::Center),
+            );
+        }
+    }
+    if !any {
+        // only done sessions: say so rather than "no sessions"
+        let l = match c.assignments.len() {
+            0 => "no sessions".to_string(),
+            n => format!("{n} {}", SessionState::Done.label()),
+        };
+        marks = marks.push(t(l, T_META, FG_3));
+    }
+    list_row(
+        area(
+            t(if pinned { "★" } else { "☆" }, T_BODY, FG_2),
+            false,
+            Msg::PinProject(c.path.clone()),
+        )
+        .into(),
+        fit(c.name.clone(), T_BODY, FG, SANS_SEMI),
+        Some(fit(tilde(&c.path), T_META, FG_3, MONO)),
+        row![marks, btn("Open", Kind::Normal, true, None, open.clone())]
+            .spacing(SP3)
+            .align_y(Alignment::Center)
+            .into(),
+        open,
+    )
 }
 
-fn dot_small<'a>(status: &str, label: String) -> El<'a> {
-    row![w::dot(status), w::t(label, 11.0, theme::FG_DIM)]
-        .spacing(6)
-        .align_y(Alignment::Center)
+/// `.lhead`: a section label over a list.
+fn lhead<'a>(l: String) -> El<'a> {
+    container(label(l))
+        .padding(Padding {
+            top: SP3,
+            right: SP1,
+            bottom: SP1,
+            left: SP1,
+        })
         .into()
+}
+
+/// PRs for you: authored by you or asking your review, open and waiting on an action;
+/// each PR once, most blocking first, five at most. Pairs the row with its URL.
+fn for_me<'a>(prs: impl Iterator<Item = &'a Status>, me: &str) -> Vec<(PrView, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<(PrView, String)> = prs
+        .filter(|s| !me.is_empty() && (s.author == me || s.review_requests.iter().any(|r| r == me)))
+        .filter(|s| seen.insert(s.url.as_str()))
+        .filter_map(|s| pr_view(s).map(|v| (v, s.url.clone())))
+        .filter(|(v, _)| ORDER.contains(&v.state()))
+        .collect();
+    out.sort_by_key(|(v, _)| ORDER.iter().position(|o| *o == v.state()));
+    out.truncate(5);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::github::{Checks, Review, State};
+
+    fn pr(n: u64, author: &str, state: State, checks: Option<Checks>) -> Status {
+        Status {
+            state,
+            checks,
+            review: Some(Review::Required),
+            title: format!("pr {n}"),
+            approvals: 0,
+            changes: 0,
+            number: n,
+            url: format!("https://github.com/o/r/pull/{n}"),
+            head_ref: String::new(),
+            author: author.into(),
+            additions: 0,
+            deletions: 0,
+            updated_at: String::new(),
+            comments: 0,
+            review_requests: vec![],
+            reviews: vec![],
+            last_commit: String::new(),
+        }
+    }
+
+    #[test]
+    fn for_me_filters_dedups_and_orders() {
+        let mut asked = pr(4, "anna", State::Open, Some(Checks::Pass));
+        asked.review_requests = vec!["me".into()];
+        let list = [
+            pr(1, "me", State::Open, Some(Checks::Pass)), // review required
+            pr(2, "me", State::Open, Some(Checks::Fail)), // CI failing: first
+            pr(1, "me", State::Open, Some(Checks::Pass)), // duplicate
+            pr(3, "anna", State::Open, Some(Checks::Fail)), // not mine
+            pr(5, "me", State::Draft, None),              // draft: no action here
+            pr(6, "me", State::Merged, None),             // merged: no action
+            asked,                                        // review asked of me
+        ];
+        let got: Vec<u32> = for_me(list.iter(), "me")
+            .iter()
+            .map(|(v, _)| v.number)
+            .collect();
+        assert_eq!(got, [2, 1, 4]);
+        assert!(for_me(list.iter(), "").is_empty(), "no login, no match");
+    }
 }
