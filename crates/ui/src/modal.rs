@@ -39,6 +39,13 @@ pub enum Kind {
     Settings,
     /// настройки запуска новых сессий claude
     Launch,
+    /// confirm an irreversible merge
+    Merge {
+        url: String,
+        number: u32,
+        title: String,
+        detail: protoagent_core::github::PrDetail,
+    },
 }
 
 /// Поля ввода модалки: имя (Pin/Init) и описание (Init).
@@ -89,6 +96,14 @@ fn para<'a>(parts: Vec<(String, iced::Color)>) -> Element<'a, Msg> {
         .size(12.5)
         .line_height(1.6)
         .into()
+}
+
+fn method_name(method: Option<&str>) -> &'static str {
+    match method {
+        Some("SQUASH") => "squash",
+        Some("REBASE") => "rebase",
+        _ => "merge commit",
+    }
 }
 
 fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
@@ -227,6 +242,32 @@ pub fn view<'a>(
             .spacing(12)
             .into()
         }
+        Kind::Merge {
+            url,
+            number,
+            title,
+            detail,
+        } => column![
+            w::bold(format!("Merge PR #{number}?"), 15.0, theme::FG),
+            para(vec![
+                (title.clone(), theme::BLUE),
+                (
+                    format!(
+                        " will be merged by {}. This cannot be undone.",
+                        method_name(detail.method)
+                    ),
+                    theme::FG_DIM
+                ),
+            ]),
+            buttons(
+                "Cancel",
+                w::btn_text("Merge", 13.0, B::Danger)
+                    .on_press(Msg::PrMergeConfirm(url.clone(), detail.clone()))
+                    .into(),
+            ),
+        ]
+        .spacing(14)
+        .into(),
         Kind::Delete { path, id, name } => column![
             w::bold("Delete session?", 15.0, theme::FG),
             para(vec![

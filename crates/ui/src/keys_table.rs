@@ -113,8 +113,7 @@ pub enum Ctx {
     /// The peek overlay (stage 15).
     #[allow(dead_code)]
     Peek,
-    /// A focused PR row (stage 14).
-    #[allow(dead_code)]
+    /// The PR screen: the keys act on its selected row.
     Pr,
 }
 

@@ -259,6 +259,7 @@ mod tests {
             review_requests: vec![],
             reviews: vec![],
             last_commit: String::new(),
+            mergeable: String::new(),
         }
     }
 

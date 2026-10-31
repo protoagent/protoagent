@@ -103,6 +103,10 @@ pub struct PrOpt {
     pub narrow: bool,
     pub diff: bool,
     pub kbd: bool,
+    /// keyboard cursor is on this row
+    pub selected: bool,
+    /// the action button is unavailable (Merge without `mergeable: MERGEABLE`)
+    pub action_off: bool,
 }
 
 pub fn pr_icon<'a, M: 'a>(review: PrState) -> Element<'a, M> {
@@ -195,7 +199,12 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
         right = right.push(avatar(&p.reviewer));
     }
     if let Some((a, k)) = p.state().action() {
-        right = right.push(btn(a, Kind::Normal, true, o.kbd.then_some(k), action));
+        let b = btn(a, Kind::Normal, true, o.kbd.then_some(k), action);
+        right = right.push(if o.action_off {
+            b.on_press_maybe(None)
+        } else {
+            b
+        });
     }
     let body = column![title, container(meta).clip(true)]
         .spacing(2)
@@ -211,7 +220,7 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     .spacing(SP2)
     .align_y(Alignment::Start)
     .padding([SP2, SP3]);
-    area(r, false, press).width(Length::Fill).into()
+    area(r, o.selected, press).width(Length::Fill).into()
 }
 
 /// GitHub's bordered list: rows split by lines, optional header strip

@@ -34,6 +34,8 @@ pub enum Screen {
     Project(String),
     /// вкладки и панели — в `App::ws`
     Terminal,
+    /// pull requests of a session: (project path, assignment id)
+    Prs(String, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -200,6 +202,25 @@ pub enum Msg {
     RowMenu(Option<String>),
     ProjectTab(ProjectTab),
     OpenUrl(String),
+    OpenPrs {
+        path: String,
+        id: String,
+    },
+    PrQuery(String),
+    /// Open (false) / Merged (true) side of the PR screen
+    PrMergedTab(bool),
+    PrSelect(usize),
+    PrMove(i32),
+    /// M: read the PR afresh, then ask (url)
+    PrMerge(String),
+    PrMergeReady(String, Result<protoagent_core::github::PrDetail, String>),
+    PrMergeConfirm(String, protoagent_core::github::PrDetail),
+    PrMerged(String, Result<(), String>),
+    /// L: failed job's log tail into the session
+    PrSendLog {
+        url: String,
+        id: String,
+    },
     /// GitHub token chain walked (+ the disk cache on the first run)
     GhConnected(
         Result<protoagent_core::github::Client, protoagent_core::github::Problem>,
@@ -293,6 +314,8 @@ pub struct App {
     pub home: HomeData,
     /// загруженные проекты по каноническому пути
     pub states: HashMap<String, ProjectState>,
+    /// PR screen: search, side, cursor
+    pub prs: app::PrsUi,
     /// last session list from the daemon watch
     pub sessions: Vec<protoagent_protocol::SessionInfo>,
     /// открытые терминалы: вкладки × панели
@@ -383,6 +406,7 @@ impl Default for App {
             inspector_tab: InspectorTab::default(),
             art_filter: None,
             insp_open: Vec::new(),
+            prs: app::PrsUi::default(),
             insp_tail: Default::default(),
             palette: palette::Palette::default(),
             modal: None,
@@ -504,6 +528,7 @@ impl App {
             Screen::Project(p) => Some(p.clone()),
             Screen::Terminal => self.ws.focused().map(|t| t.path.clone()),
             Screen::Home => None,
+            Screen::Prs(p, _) => Some(p.clone()),
         }
     }
 
@@ -547,7 +572,7 @@ impl App {
     fn ui_state(&self) -> UiState {
         let screen = match &self.screen {
             Screen::Home => SavedScreen::Home,
-            Screen::Project(p) => SavedScreen::Project { path: p.clone() },
+            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project { path: p.clone() },
             Screen::Terminal => SavedScreen::Terminal {
                 path: String::new(),
                 id: String::new(),
@@ -711,6 +736,16 @@ impl App {
                 Task::none()
             }
             msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
+            msg @ (Msg::OpenPrs { .. }
+            | Msg::PrQuery(..)
+            | Msg::PrMergedTab(..)
+            | Msg::PrSelect(..)
+            | Msg::PrMove(..)
+            | Msg::PrMerge(..)
+            | Msg::PrMergeReady(..)
+            | Msg::PrMergeConfirm(..)
+            | Msg::PrMerged(..)
+            | Msg::PrSendLog { .. }) => self.handle_prs(msg),
             msg @ (Msg::Tick
             | Msg::Sessions(..)
             | Msg::HomeLoaded(..)
