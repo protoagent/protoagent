@@ -59,6 +59,7 @@ impl Manager {
                 args: spec.args,
                 prompt: spec.prompt,
                 mem_max: spec.mem_max.trim().to_string(),
+                role: spec.role,
                 ..Default::default()
             };
             store.save(&a)?;

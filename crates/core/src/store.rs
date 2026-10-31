@@ -38,6 +38,9 @@ pub struct Assignment {
     /// memory limit of this session; replaces the profile's `memory_max`; empty keeps it
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mem_max: String,
+    /// id of the role this session was started from (`roles.json`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
 }
 
 impl Assignment {

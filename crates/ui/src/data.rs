@@ -48,6 +48,7 @@ pub struct ProjectState {
     pub titles: HashMap<String, String>,
     /// assignment ids with an open PR of their own (`App::gh`, all sessions)
     pub review: std::collections::HashSet<String>,
+    pub roles: Vec<protoagent_core::roles::Role>,
 }
 
 impl ProjectState {
@@ -57,6 +58,19 @@ impl ProjectState {
     }
     pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
         self.daemon_status.iter().find(|i| i.name == id)
+    }
+    /// The session of this role that is alive now.
+    pub fn live_of(&self, role: &str) -> Option<&Assignment> {
+        self.assignments.iter().find(|a| {
+            a.role == role
+                && self.info_of(&a.id).is_some_and(|i| {
+                    matches!(
+                        i.status,
+                        protoagent_protocol::Status::Running
+                            | protoagent_protocol::Status::Restarting
+                    )
+                })
+        })
     }
     pub fn mem_max(&self, agent: &str) -> Option<&str> {
         self.profiles
@@ -264,6 +278,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         history,
         titles,
         review: Default::default(),
+        roles: protoagent_core::roles::load(path),
     })
 }
 

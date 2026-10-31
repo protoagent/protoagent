@@ -8,6 +8,7 @@ mod nav;
 mod palette;
 mod panes;
 mod prs;
+mod roles;
 mod sessions;
 mod term;
 mod view;

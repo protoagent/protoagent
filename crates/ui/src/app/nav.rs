@@ -18,6 +18,7 @@ impl App {
                             .map(|x| x.to_string_lossy().to_string())
                             .unwrap_or_default(),
                         desc: String::new(),
+                        ..Default::default()
                     };
                     self.modal = Some(modal::Kind::Init { path });
                     return modal_focus();

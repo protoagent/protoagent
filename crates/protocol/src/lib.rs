@@ -385,6 +385,9 @@ pub struct NewAssignment {
     /// memory limit of this session ("4G", "512M"); replaces the profile's; empty keeps it
     #[serde(default)]
     pub mem_max: String,
+    /// id of the role this session is started from
+    #[serde(default)]
+    pub role: String,
 }
 
 /// Fields of an assignment a client may change; `None` keeps the current value.

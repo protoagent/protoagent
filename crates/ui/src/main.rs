@@ -289,6 +289,36 @@ pub enum Msg {
         path: String,
         id: String,
     },
+    /// role editor; id None: a new role
+    ModalRole {
+        path: String,
+        id: Option<String>,
+    },
+    RoleQuery(String),
+    RoleAgent(String),
+    RoleWorktree(bool),
+    RoleMem(String),
+    RolePrompt(iced::widget::text_editor::Action),
+    /// `start`: Save & start
+    RoleSave {
+        start: bool,
+    },
+    RoleStar {
+        path: String,
+        id: String,
+    },
+    /// a live session of the role is opened instead
+    RoleStart {
+        path: String,
+        id: String,
+    },
+    /// the assignment id, or why not
+    RoleStarted {
+        path: String,
+        id: String,
+        result: Result<String, String>,
+    },
+    RoleDelete,
     ModalName(String),
     ModalDesc(String),
     CloseModal,
@@ -378,6 +408,11 @@ pub struct App {
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
+    /// prompt of the role editor
+    pub role_prompt: iced::widget::text_editor::Content,
+    pub role_query: String,
+    /// roles whose session is being created
+    pub role_starting: std::collections::BTreeSet<String>,
     pub new_agent: String,
     pub launch: data::LaunchOpts,
     /// ширина левой панели и идёт ли перетаскивание её границы
@@ -452,6 +487,9 @@ impl Default for App {
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
+            role_prompt: Default::default(),
+            role_query: String::new(),
+            role_starting: Default::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
             rail_w: views::RAIL_W,
@@ -772,6 +810,17 @@ impl App {
                 Task::none()
             }
             msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
+            msg @ (Msg::ModalRole { .. }
+            | Msg::RoleQuery(..)
+            | Msg::RoleAgent(..)
+            | Msg::RoleWorktree(..)
+            | Msg::RoleMem(..)
+            | Msg::RolePrompt(..)
+            | Msg::RoleSave { .. }
+            | Msg::RoleStar { .. }
+            | Msg::RoleStart { .. }
+            | Msg::RoleStarted { .. }
+            | Msg::RoleDelete) => self.handle_roles(msg),
             msg @ (Msg::OpenPrs { .. }
             | Msg::PrQuery(..)
             | Msg::PrMergedTab(..)
@@ -988,6 +1037,7 @@ impl App {
                 self.notify,
                 self.density,
                 &self.launch,
+                &self.role_prompt,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();

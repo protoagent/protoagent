@@ -43,6 +43,12 @@ pub enum Kind {
     },
     /// the `?` key sheet
     Keys,
+    /// role editor (mockup `.drawer`); id None: a new role
+    Role {
+        path: String,
+        id: Option<String>,
+        agents: Vec<String>,
+    },
     /// confirm an irreversible merge
     Merge {
         url: String,
@@ -57,6 +63,12 @@ pub enum Kind {
 pub struct Fields {
     pub name: String,
     pub desc: String,
+    /// role editor
+    pub agent: String,
+    pub worktree: bool,
+    pub mem: String,
+    /// Delete was pressed once
+    pub confirm: bool,
 }
 
 fn input<'a>(
@@ -120,6 +132,7 @@ fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     .into()
 }
 
+#[allow(clippy::too_many_arguments)] // one call site; each is a plain App field
 pub fn view<'a>(
     kind: &Kind,
     f: &Fields,
@@ -128,8 +141,10 @@ pub fn view<'a>(
     notify: bool,
     density: protoagent_ui_lib::theme::Density,
     launch: &crate::data::LaunchOpts,
+    prompt: &'a iced::widget::text_editor::Content,
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
+        Kind::Role { id, agents, .. } => return role_drawer(id.is_some(), agents, f, prompt),
         Kind::Launch { agent } => launch_body(launch, agent),
         Kind::Pin { path, id, dest } => {
             let submit = Msg::PinAssignment {
@@ -377,6 +392,142 @@ pub fn view<'a>(
             }),
     )
     .on_press(Msg::CloseModal)
+    .into()
+}
+
+/// `.drawer`: right edge, under the header. A click outside does nothing: it would lose the
+/// prompt being written. Esc closes, as the mockup's button says.
+fn role_drawer<'a>(
+    edit: bool,
+    agents: &[String],
+    f: &Fields,
+    prompt: &'a iced::widget::text_editor::Content,
+) -> Element<'a, Msg> {
+    use components::{boxed, btn, chip, hline, semi, t, Kind as K};
+    use iced::widget::text_editor;
+    use theme::{
+        CANVAS, FG, FG_2, FG_3, LINE_2, OVERLAY, R_M, SP1, SP2, SP3, SP4, SP5, T_BODY, T_META,
+        T_TITLE,
+    };
+    let field = |name: &str, body: Element<'a, Msg>| -> Element<'a, Msg> {
+        column![t(name, T_META, FG_2), body].spacing(SP1).into()
+    };
+    let border = |focused: bool| iced::Border {
+        color: if focused { FG_3 } else { LINE_2 },
+        width: 1.0,
+        radius: R_M.into(),
+    };
+    let line = move |ph: &str, v: &str, on: fn(String) -> Msg| {
+        text_input(ph, v)
+            .on_input(on)
+            .size(T_BODY)
+            .padding([SP1 + 2.0, SP3])
+            .style(move |_, s| text_input::Style {
+                background: CANVAS.into(),
+                border: border(matches!(s, text_input::Status::Focused { .. })),
+                icon: FG_3,
+                placeholder: FG_3,
+                value: FG,
+                selection: LINE_2,
+            })
+    };
+    let mut pick = row![].spacing(SP1);
+    for a in agents {
+        pick = pick.push(chip(a, None, *a == f.agent, Msg::RoleAgent(a.clone())));
+    }
+    let ok = !f.name.trim().is_empty() && protoagent_core::roles::mem_ok(&f.mem);
+    let save = |label, kind, start| {
+        btn(label, kind, false, None, Msg::Noop)
+            .on_press_maybe(ok.then_some(Msg::RoleSave { start }))
+    };
+    let mut foot = row![].spacing(SP2);
+    if edit {
+        let del = if f.confirm {
+            "Delete for good"
+        } else {
+            "Delete role"
+        };
+        foot = foot.push(btn(del, K::Quiet, false, None, Msg::RoleDelete));
+    }
+    let card = boxed(
+        column![
+            row![
+                semi(if edit { "Edit role" } else { "New role" }, T_TITLE, FG),
+                space::horizontal(),
+                btn("Esc", K::Quiet, true, None, Msg::CloseModal)
+            ]
+            .align_y(Alignment::Center)
+            .padding([SP4, SP5]),
+            hline(),
+            column![
+                field(
+                    "Name",
+                    line("e.g. PR reviewer", &f.name, Msg::ModalName)
+                        .id(INPUT_ID)
+                        .on_submit(Msg::RoleSave { start: false })
+                        .into()
+                ),
+                field("Agent", pick.into()),
+                field(
+                    "Prompt",
+                    column![
+                        text_editor(prompt)
+                            .placeholder("What this agent does every time it starts")
+                            .on_action(Msg::RolePrompt)
+                            .size(T_BODY)
+                            .height(Length::Fill)
+                            .padding(SP2)
+                            .style(move |_, s| text_editor::Style {
+                                background: CANVAS.into(),
+                                border: border(matches!(s, text_editor::Status::Focused { .. })),
+                                placeholder: FG_3,
+                                value: FG,
+                                selection: LINE_2,
+                            }),
+                        t(
+                            "Sent as the first message when a session starts from this role.",
+                            T_META,
+                            FG_3
+                        )
+                    ]
+                    .spacing(SP1)
+                    .height(Length::Fill)
+                    .into()
+                ),
+                chip(
+                    "Run in its own git worktree",
+                    None,
+                    f.worktree,
+                    Msg::RoleWorktree(!f.worktree)
+                ),
+                field(
+                    "Memory limit",
+                    line("no limit — 4G, 512M", &f.mem, Msg::RoleMem).into()
+                ),
+            ]
+            .spacing(SP4)
+            .padding([SP4, SP5])
+            .height(Length::Fill),
+            hline(),
+            foot.push(space::horizontal())
+                .push(save("Save", K::Normal, false))
+                .push(save("Save & start", K::Primary, true))
+                .padding([SP3, SP5]),
+        ],
+        OVERLAY,
+        LINE_2,
+        0.0,
+    )
+    .width(520)
+    .height(Length::Fill);
+    mouse_area(
+        container(opaque(card))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .padding(Padding::ZERO.top(48)),
+    )
+    .on_press(Msg::Noop)
     .into()
 }
 

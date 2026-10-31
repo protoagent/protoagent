@@ -6,5 +6,6 @@ pub mod github;
 pub mod menu;
 pub mod paths;
 pub mod profiles;
+pub mod roles;
 pub mod stats;
 pub mod store;
