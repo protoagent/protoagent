@@ -1,13 +1,13 @@
 //! PrRow: GitHub's list item, in GitHub's palette and words (SYSTEM.md §1a), and octicons.
 
-use super::primitives::{area, avatar, boxed, btn, hline, Kind};
+use super::primitives::{area, avatar, boxed, btn, hline, surface, Kind};
 use super::text::{fit, t};
 use crate::model::PrState;
 use crate::theme::{
-    CANVAS, FG, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, LINE, NEG, POS, RAISED,
-    R_M, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META,
+    CANVAS, FG, FG_2, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, LINE, LINE_2, NEG,
+    POS, RAISED, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META,
 };
-use iced::widget::{column, container, row, svg};
+use iced::widget::{column, container, row, space, svg};
 use iced::{Alignment, Background, Color, Element, Length, Padding};
 
 // ── octicons ──
@@ -242,4 +242,101 @@ pub fn gh_box<'a, M: 'a>(
         .width(Length::Fill)
         .clip(true)
         .into()
+}
+
+// ── stack bar (inspector PR summary, `.pbar` / `.pb-*`) ──
+
+fn pb_color(s: PrState) -> Color {
+    match s {
+        PrState::Merged => GH_MERGED,
+        PrState::Approved => GH_OPEN,
+        PrState::ReviewRequired => GH_DRAFT,
+        PrState::Draft => LINE_2,
+        PrState::CiFailing | PrState::ChangesRequested => GH_CLOSED,
+    }
+}
+
+fn pb_seg<'a, M: 'a>(s: PrState, w: Length, h: f32) -> Element<'a, M> {
+    let c = pb_color(s);
+    container(space::horizontal())
+        .width(w)
+        .height(h)
+        // iced has no hatching: changes-requested is an outlined segment instead
+        .style(move |_| {
+            if s == PrState::ChangesRequested {
+                surface(Color { a: 0.35, ..c }, c, 2.0)
+            } else {
+                surface(c, c, 2.0)
+            }
+        })
+        .into()
+}
+
+/// Stack bar of a PR set, `parts` = (state, count) in bar order: one segment per PR up to
+/// 24 PRs, then one per state sized by its count.
+pub fn pr_bar<'a, M: 'a>(parts: &[(PrState, usize)]) -> Element<'a, M> {
+    let total: usize = parts.iter().map(|(_, n)| n).sum();
+    let segs: Vec<Element<'a, M>> = if total <= 24 {
+        parts
+            .iter()
+            .flat_map(|(k, n)| std::iter::repeat_n(*k, *n))
+            .map(|k| pb_seg(k, Length::FillPortion(1), 8.0))
+            .collect()
+    } else {
+        parts
+            .iter()
+            .map(|(k, n)| {
+                pb_seg(
+                    *k,
+                    Length::FillPortion(u16::try_from(*n).unwrap_or(u16::MAX)),
+                    8.0,
+                )
+            })
+            .collect()
+    };
+    row(segs).spacing(2).into()
+}
+
+/// Legend entry of the stack bar: the state's swatch and "N label".
+pub fn pr_legend<'a, M: 'a>(s: PrState, text: String) -> Element<'a, M> {
+    row![pb_seg(s, Length::Fixed(8.0), 8.0), t(text, T_META, FG_2)]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Our own review of someone else's PR (reviewer sessions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+    Commented,
+    /// the author pushed after our review
+    NewCommits,
+}
+
+impl Verdict {
+    /// From GitHub's review state (APPROVED, CHANGES_REQUESTED, COMMENTED, …).
+    pub fn from_review(state: &str) -> Verdict {
+        match state {
+            "APPROVED" => Verdict::Approved,
+            "CHANGES_REQUESTED" => Verdict::ChangesRequested,
+            _ => Verdict::Commented,
+        }
+    }
+}
+
+/// A verdict as GitHub shows it: octicon and text in the verdict's colour.
+pub fn verdict<'a, M: 'a>(v: Verdict, text: String) -> Element<'a, M> {
+    let (ic, c) = match v {
+        Verdict::Approved => (Some("check"), GH_OPEN),
+        Verdict::ChangesRequested => (Some("diff"), GH_CLOSED),
+        Verdict::Commented => (Some("comment"), FG_2),
+        Verdict::NewCommits => (None, GH_PENDING),
+    };
+    let mut r = row![].spacing(SP1).align_y(Alignment::Center);
+    if let Some(ic) = ic {
+        r = r.push(oi(ic, c, 12.0));
+    }
+    r.push(t(text, T_META, c)).into()
 }
