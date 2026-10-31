@@ -190,12 +190,7 @@ fn agent_badge<'a>(agent: &str) -> El<'a> {
     )
 }
 
-/// Строка во всю доступную ширину, обрезанная с «…» по реальной ширине текста.
-fn fit_text<'a>(s: String, size: f32, color: iced::Color) -> El<'a> {
-    fit_text_font(s, size, color, theme::SANS)
-}
-
-/// `fit_text` in the given font (the cut is measured with that font, and cached).
+/// A full-width line cut with "…" by the real text width, in the given font (cached).
 fn fit_text_font<'a>(s: String, size: f32, color: iced::Color, font: iced::Font) -> El<'a> {
     components::fit(s, size, color, font)
 }
