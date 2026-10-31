@@ -1,0 +1,17 @@
+//! B4 components (docs/ui/SYSTEM.md §4): StateMark, StateWord, SessionRow, PrRow, Row,
+//! StateBlock, Banner and the small parts they share. They read `theme` tokens only, take
+//! view-model structs (`SessionView`, `PrView`) and are generic over the message type.
+
+mod blocks;
+mod pr;
+mod primitives;
+mod session_row;
+mod state;
+mod text;
+
+pub use blocks::*;
+pub use pr::*;
+pub use primitives::*;
+pub use session_row::*;
+pub use state::*;
+pub use text::*;

@@ -1,0 +1,162 @@
+//! Row (everything that is not a session), StateBlock (empty | loading | error) and Banner.
+
+use super::primitives::{area, boxed, btn, frac, surface, Kind};
+use super::state::state_mark;
+use super::text::{label, semi, t};
+use crate::model::SessionState;
+use crate::theme::{
+    CANVAS, ERR_B, ERR_T, FG, FG_2, LINE, LINE_2, MONO, OVERLAY, RAISED, R_L, R_M, R_S, SP1, SP2,
+    SP3, SP4, SP5, T_BODY, T_META,
+};
+use iced::widget::{column, container, row, space};
+use iced::{Alignment, Background, Color, Element, Length};
+
+/// icon, title, optional subtitle, right slot
+pub fn list_row<'a, M: Clone + 'a>(
+    icon: Element<'a, M>,
+    title: Element<'a, M>,
+    sub: Option<Element<'a, M>>,
+    right: Element<'a, M>,
+    press: M,
+) -> Element<'a, M> {
+    let two = sub.is_some();
+    let mut tx = column![title].spacing(2).width(Length::Fill);
+    if let Some(s) = sub {
+        tx = tx.push(s);
+    }
+    let r = row![container(icon).center_x(20), tx, right]
+        .spacing(SP3)
+        .align_y(Alignment::Center)
+        .padding([SP2, SP3]);
+    // `.row { min-height: 44px }`: iced has no min-height, so one-line rows get 44 and two-line ones grow
+    let h = if two {
+        Length::Shrink
+    } else {
+        Length::Fixed(44.0)
+    };
+    area(
+        container(r).height(h).align_y(Alignment::Center),
+        false,
+        press,
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+/// `.list.boxed`
+pub fn boxed_list<'a, M: 'a>(rows: Vec<Element<'a, M>>) -> Element<'a, M> {
+    boxed(column(rows).spacing(2), RAISED, LINE, R_L)
+        .padding(SP1)
+        .width(Length::Fill)
+        .into()
+}
+
+pub enum Block<'a, M> {
+    Empty {
+        title: String,
+        why: String,
+        action: Option<(&'a str, M)>,
+    },
+    /// skeleton lines under the title
+    Loading { title: String },
+    Error {
+        title: String,
+        /// last terminal lines: (text, bold)
+        lines: Vec<(String, bool)>,
+        restart: M,
+        terminal: M,
+        fork: M,
+    },
+}
+
+pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
+    match b {
+        Block::Empty { title, why, action } => {
+            let mut c = column![semi(title, T_BODY, FG), t(why, T_BODY, FG_2)].spacing(SP2);
+            if let Some((l, m)) = action {
+                c = c.push(btn(l, Kind::Normal, true, None, m));
+            }
+            // iced draws no dashed border: a solid LINE_2 one stands in
+            boxed(c, Color::TRANSPARENT, LINE_2, R_L)
+                .padding(SP4)
+                .width(Length::Fill)
+                .into()
+        }
+        Block::Loading { title } => {
+            // skeleton lines at 60 / 100 / 80 % of the width
+            let bar = |pct| {
+                frac(
+                    container(space::horizontal())
+                        .width(Length::Fill)
+                        .height(10)
+                        .style(|_| surface(OVERLAY, OVERLAY, R_S)),
+                    pct,
+                )
+            };
+            boxed(
+                column![label(title), bar(60), bar(100), bar(80)].spacing(SP2),
+                RAISED,
+                LINE,
+                R_L,
+            )
+            .padding(SP3)
+            .width(Length::Fill)
+            .into()
+        }
+        Block::Error {
+            title,
+            lines,
+            restart,
+            terminal,
+            fork,
+        } => {
+            let lines = column(
+                lines
+                    .into_iter()
+                    .map(|(s, bold)| t(s, T_META, if bold { FG } else { FG_2 }).font(MONO).into()),
+            );
+            let c = column![
+                row![state_mark(SessionState::Error), semi(title, T_BODY, ERR_T)]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center),
+                boxed(lines, CANVAS, CANVAS, R_M)
+                    .padding([SP2, SP3])
+                    .width(Length::Fill)
+                    .clip(true),
+                row![
+                    btn("Restart", Kind::Primary, true, None, restart),
+                    btn("Open terminal", Kind::Normal, true, None, terminal),
+                    btn("Fork", Kind::Quiet, true, None, fork)
+                ]
+                .spacing(SP2)
+            ]
+            .spacing(SP2);
+            boxed(c, ERR_B, ERR_B, R_L)
+                .padding(SP4)
+                .width(Length::Fill)
+                .into()
+        }
+    }
+}
+
+/// full-width system banner: "Daemon is not running", "Daemon is outdated"
+pub fn banner<'a, M: Clone + 'a>(title: &str, why: &str, action: &str, msg: M) -> Element<'a, M> {
+    container(
+        row![
+            state_mark(SessionState::Error),
+            semi(title.to_string(), T_BODY, ERR_T),
+            t(why.to_string(), T_BODY, FG_2),
+            space::horizontal(),
+            btn(action, Kind::Normal, true, None, msg)
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP2, SP5])
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(ERR_B)),
+        ..Default::default()
+    })
+    .into()
+}

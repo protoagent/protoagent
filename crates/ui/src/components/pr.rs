@@ -1,0 +1,245 @@
+//! PrRow: GitHub's list item, in GitHub's palette and words (SYSTEM.md §1a), and octicons.
+
+use super::primitives::{area, avatar, boxed, btn, hline, Kind};
+use super::text::{fit, t};
+use crate::model::PrState;
+use crate::theme::{
+    CANVAS, FG, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, LINE, NEG, POS, RAISED,
+    R_M, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META,
+};
+use iced::widget::{column, container, row, svg};
+use iced::{Alignment, Background, Color, Element, Length, Padding};
+
+// ── octicons ──
+
+/// Octicon path data, 16 px viewBox. From github.com/primer/octicons, MIT licence,
+/// Copyright (c) GitHub Inc.
+pub fn oct_path(name: &str) -> &'static str {
+    match name {
+        "pr" => "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z",
+        "merged" => "M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z",
+        "draft" => "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z",
+        "check" => "M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z",
+        "x" => "M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z",
+        "diff" => "M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z",
+        "comment" => "M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z",
+        _ => "",
+    }
+}
+
+/// An octicon (or "dot") tinted with `color`. The SVG is built once per name and cached by
+/// iced's handle id.
+pub fn oi<'a, M: 'a>(name: &'static str, color: Color, size: f32) -> Element<'a, M> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, svg::Handle>>> = OnceLock::new();
+    let h = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(name)
+        .or_insert_with(|| {
+            let body = if name == "dot" {
+                r#"<circle cx="8" cy="8" r="4"/>"#.to_string()
+            } else {
+                format!(r#"<path d="{}"/>"#, oct_path(name))
+            };
+            svg::Handle::from_memory(
+                format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff">{body}</svg>"##)
+                    .into_bytes(),
+            )
+        })
+        .clone();
+    svg(h)
+        .width(size)
+        .height(size)
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .into()
+}
+
+// ── PrRow ──
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ci {
+    None,
+    Ok,
+    Fail,
+    Run,
+}
+
+/// What a PR row shows. The app maps GitHub statuses into it, the gallery its fixtures.
+#[derive(Debug, Clone)]
+pub struct PrView {
+    pub number: u32,
+    pub title: String,
+    /// review state; never `CiFailing`, `ci` decides that
+    pub review: PrState,
+    pub ci: Ci,
+    pub add: u32,
+    pub del: u32,
+    /// "6m", "2d"
+    pub age: String,
+    /// who opened it (the user, for their own sessions)
+    pub author: String,
+    /// reviewer whose avatar shows on the right; empty = none
+    pub reviewer: String,
+    pub comments: u32,
+}
+
+impl PrView {
+    /// state as the row shows it: CI failing outranks the review state
+    pub fn state(&self) -> PrState {
+        match (self.review, self.ci) {
+            (PrState::Merged, _) => PrState::Merged,
+            (_, Ci::Fail) => PrState::CiFailing,
+            (s, _) => s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrOpt {
+    /// inspector: the author is always you, the review state goes first
+    pub narrow: bool,
+    pub diff: bool,
+    pub kbd: bool,
+}
+
+pub fn pr_icon<'a, M: 'a>(review: PrState) -> Element<'a, M> {
+    match review {
+        PrState::Merged => oi("merged", GH_MERGED, 16.0),
+        PrState::Draft => oi("draft", GH_DRAFT, 16.0),
+        _ => oi("pr", GH_OPEN, 16.0),
+    }
+}
+
+fn ci_icon<'a, M: 'a>(ci: Ci) -> Option<Element<'a, M>> {
+    match ci {
+        Ci::Ok => Some(oi("check", GH_OPEN, 14.0)),
+        Ci::Fail => Some(oi("x", GH_CLOSED, 14.0)),
+        Ci::Run => Some(oi("dot", GH_PENDING, 14.0)),
+        Ci::None => None,
+    }
+}
+
+/// review state in GitHub's words, with its icon
+fn review<'a, M: 'a>(s: PrState) -> Option<Element<'a, M>> {
+    let (ic, tx, c) = match s {
+        PrState::Approved => (Some("check"), "Approved", GH_OPEN),
+        PrState::ChangesRequested => (Some("diff"), "Changes requested", GH_CLOSED),
+        PrState::ReviewRequired => (None, "Review required", FG_3),
+        PrState::Draft => (None, "Draft", FG_3),
+        _ => return None,
+    };
+    let mut r = row![].spacing(SP1).align_y(Alignment::Center);
+    if let Some(ic) = ic {
+        r = r.push(oi(ic, c, 12.0));
+    }
+    Some(r.push(t(tx, T_META, c)).into())
+}
+
+/// `press`: click on the row; `action`: the state's action button (`PrState::action`).
+pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> Element<'a, M> {
+    let mut title = row![fit(p.title.clone(), T_BODY, FG, SANS_SEMI)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    if let Some(ci) = ci_icon(p.ci) {
+        title = title.push(ci);
+    }
+    let has_review = review::<M>(p.review).is_some();
+    let meta_txt = if o.narrow {
+        let kind = if has_review {
+            ""
+        } else if p.review == PrState::Merged {
+            " · merged"
+        } else {
+            " · open"
+        };
+        format!("#{}{kind} {} ago", p.number, p.age)
+    } else if p.review == PrState::Merged {
+        format!("#{} by {} was merged {} ago", p.number, p.author, p.age)
+    } else {
+        format!("#{} opened {} ago by {}", p.number, p.age, p.author)
+    };
+    let mut meta = row![].spacing(SP1).align_y(Alignment::Center);
+    let dot = || t(" · ", T_META, FG_3);
+    if o.narrow {
+        if let Some(r) = review(p.review) {
+            meta = meta.push(r).push(dot());
+        }
+        meta = meta.push(t(meta_txt, T_META, FG_3));
+    } else {
+        meta = meta.push(t(meta_txt, T_META, FG_3));
+        if let Some(r) = review(p.review) {
+            meta = meta.push(dot()).push(r);
+        }
+    }
+    if o.diff {
+        meta = meta
+            .push(dot())
+            .push(t(format!("+{}", p.add), T_META, POS))
+            .push(t(format!("−{}", p.del), T_META, NEG));
+    }
+    let mut right = row![].spacing(SP3).align_y(Alignment::Center);
+    if p.comments > 0 {
+        right = right.push(
+            row![
+                oi("comment", FG_3, 14.0),
+                t(p.comments.to_string(), T_META, FG_3)
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+        );
+    }
+    if !p.reviewer.is_empty() && !o.narrow {
+        right = right.push(avatar(&p.reviewer));
+    }
+    if let Some((a, k)) = p.state().action() {
+        right = right.push(btn(a, Kind::Normal, true, o.kbd.then_some(k), action));
+    }
+    let body = column![title, container(meta).clip(true)]
+        .spacing(2)
+        .width(Length::Fill);
+    let r = row![
+        container(pr_icon(p.review)).padding(Padding {
+            top: 1.0,
+            ..Padding::ZERO
+        }),
+        body,
+        right
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Start)
+    .padding([SP2, SP3]);
+    area(r, false, press).width(Length::Fill).into()
+}
+
+/// GitHub's bordered list: rows split by lines, optional header strip
+pub fn gh_box<'a, M: 'a>(
+    head: Option<Element<'a, M>>,
+    rows: Vec<Element<'a, M>>,
+) -> Element<'a, M> {
+    let mut col = column![];
+    let has_head = head.is_some();
+    if let Some(h) = head {
+        col = col.push(
+            container(h)
+                .padding([SP3, SP4])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(RAISED)),
+                    ..Default::default()
+                }),
+        );
+    }
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 || has_head {
+            col = col.push(hline());
+        }
+        col = col.push(r);
+    }
+    boxed(col, CANVAS, LINE, R_M)
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+}

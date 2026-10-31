@@ -1,0 +1,79 @@
+//! StateMark (hue + shape) and StateWord (the only coloured text), SYSTEM.md §4. Marks are
+//! static: §9 forbids endless animation, and any redraw in iced repaints the whole window.
+
+use super::text::semi;
+use crate::model::SessionState;
+use crate::theme::{DONE, ERR, ERR_T, FG_3, OK, READY, READY_T, RUN, RUN_T, T_META, WAIT, WAIT_T};
+use iced::widget::{canvas, Text};
+use iced::{mouse, Element, Point, Rectangle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkKind {
+    State(SessionState),
+    /// system healthy (daemon)
+    Ok,
+}
+
+struct Mark(MarkKind);
+
+impl<M> canvas::Program<M> for Mark {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        b: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        use canvas::{Path, Stroke};
+        use SessionState::*;
+        let mut f = canvas::Frame::new(renderer, b.size());
+        let c = f.center();
+        match self.0 {
+            MarkKind::Ok => f.fill(&Path::circle(c, 4.0), OK),
+            MarkKind::State(Running) => f.fill(&Path::circle(c, 4.0), RUN),
+            MarkKind::State(Waiting) => f.stroke(
+                &Path::circle(c, 3.0),
+                Stroke::default().with_color(WAIT).with_width(2.0),
+            ),
+            MarkKind::State(Ready) => f.fill(
+                &Path::rounded_rectangle(Point::ORIGIN, b.size(), 2.0.into()),
+                READY,
+            ),
+            MarkKind::State(Error) => {
+                let p = Path::new(|p| {
+                    p.move_to(Point::new(c.x, 0.6));
+                    p.line_to(Point::new(b.width - 0.6, c.y));
+                    p.line_to(Point::new(c.x, b.height - 0.6));
+                    p.line_to(Point::new(0.6, c.y));
+                    p.close();
+                });
+                f.fill(&p, ERR);
+            }
+            MarkKind::State(Done) => f.fill(&Path::circle(c, 2.4), DONE),
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+/// 8 px mark
+pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
+    canvas(Mark(kind)).width(8).height(8).into()
+}
+
+pub fn state_mark<'a, M: 'a>(s: SessionState) -> Element<'a, M> {
+    mark(MarkKind::State(s))
+}
+
+pub fn state_word<'a>(s: SessionState) -> Text<'a> {
+    let c = match s {
+        SessionState::Running => RUN_T,
+        SessionState::Waiting => WAIT_T,
+        SessionState::Ready => READY_T,
+        SessionState::Error => ERR_T,
+        SessionState::Done => FG_3,
+    };
+    semi(s.label(), T_META, c)
+}

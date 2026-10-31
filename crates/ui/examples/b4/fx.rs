@@ -1,92 +1,23 @@
 //! Fixtures and the state model, copied from the data block of docs/ui/mockup/b4.html.
 //! The model part (`St`, `Pr`, `needs`) is what stage 2 of REDESIGN.md moves into the app.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum St {
-    Run,
-    Wait,
-    Ready,
-    Err,
-    Done,
-}
-
-impl St {
-    /// SYSTEM.md § 7: the one table of session state names
-    pub fn label(self) -> &'static str {
-        match self {
-            St::Run => "running",
-            St::Wait => "waiting",
-            St::Ready => "ready",
-            St::Err => "error",
-            St::Done => "done",
-        }
-    }
-    pub fn rank(self) -> u8 {
-        match self {
-            St::Wait => 0,
-            St::Err => 1,
-            St::Ready => 2,
-            St::Run => 3,
-            St::Done => 4,
-        }
-    }
-}
-
-/// PR state as the row shows it (CI failing wins over the review state)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PrSt {
-    Fail,
-    Changes,
-    Review,
-    Approved,
-    Draft,
-    Merged,
-}
+pub use protoagent_ui_lib::components::Ci;
+use protoagent_ui_lib::components::{PrView, SessionView};
+pub use protoagent_ui_lib::model::{PrState as PrSt, SessionState as St};
 
 pub const ORDER: [PrSt; 5] = [
-    PrSt::Fail,
-    PrSt::Changes,
-    PrSt::Review,
+    PrSt::CiFailing,
+    PrSt::ChangesRequested,
+    PrSt::ReviewRequired,
     PrSt::Approved,
     PrSt::Draft,
 ];
-
-impl PrSt {
-    pub fn label(self) -> &'static str {
-        match self {
-            PrSt::Draft => "Draft",
-            PrSt::Fail => "CI failing",
-            PrSt::Changes => "Changes requested",
-            PrSt::Review => "Review required",
-            PrSt::Approved => "Approved",
-            PrSt::Merged => "Merged",
-        }
-    }
-    /// our action and its key (SYSTEM.md § 8)
-    pub fn action(self) -> Option<(&'static str, &'static str)> {
-        match self {
-            PrSt::Fail => Some(("Send log", "L")),
-            PrSt::Changes | PrSt::Draft => Some(("Open", "Enter")),
-            PrSt::Review => Some(("Review", "R")),
-            PrSt::Approved => Some(("Merge", "M")),
-            PrSt::Merged => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ci {
-    None,
-    Ok,
-    Fail,
-    Run,
-}
 
 #[derive(Debug, Clone)]
 pub struct Pr {
     pub n: u32,
     pub title: &'static str,
-    /// review state; `Fail` is never stored here, CI decides it
+    /// review state; `CiFailing` is never stored here, CI decides it
     pub s: PrSt,
     pub ci: Ci,
     pub add: u32,
@@ -98,10 +29,21 @@ pub struct Pr {
 
 impl Pr {
     pub fn state(&self) -> PrSt {
-        match (self.s, self.ci) {
-            (PrSt::Merged, _) => PrSt::Merged,
-            (_, Ci::Fail) => PrSt::Fail,
-            (s, _) => s,
+        self.view().state()
+    }
+
+    pub fn view(&self) -> PrView {
+        PrView {
+            number: self.n,
+            title: self.title.into(),
+            review: self.s,
+            ci: self.ci,
+            add: self.add,
+            del: self.del,
+            age: self.age.clone(),
+            author: ME.into(),
+            reviewer: self.who.into(),
+            comments: self.comments,
         }
     }
 }
@@ -125,6 +67,22 @@ pub struct Session {
     pub answers: &'static [&'static str],
     pub audit: bool,
     pub seen: bool,
+}
+
+impl Session {
+    pub fn view(&self) -> SessionView {
+        SessionView {
+            name: self.name.into(),
+            state: self.st,
+            age: self.age.into(),
+            why: self.why.into(),
+            agent: self.agent.into(),
+            branch: self.branch.into(),
+            sub: self.sub,
+            cpu: self.cpu as f32 / CORES as f32,
+            ram: self.ram.into(),
+        }
+    }
 }
 
 pub struct Project {
@@ -173,7 +131,7 @@ pub fn sessions() -> Vec<Session> {
         id: "",
         pid: "protoagent",
         name: "",
-        st: St::Run,
+        st: St::Running,
         age: "",
         why: "",
         agent: "claude",
@@ -192,7 +150,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "cc",
             name: "Командный центр для терминала",
-            st: St::Wait,
+            st: St::Waiting,
             age: "2m",
             why: "Wants to run cargo clippy -p protoagent-ui",
             branch: "pa/command-center",
@@ -211,7 +169,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "wt",
             name: "Тесты для worktree",
-            st: St::Wait,
+            st: St::Waiting,
             age: "6m",
             why: "Какой вариант выбрать? A / B / C",
             branch: "pa/worktree-tests",
@@ -223,7 +181,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "rc",
             name: "Отслеживание затрат ресурсов",
-            st: St::Run,
+            st: St::Running,
             age: "12m",
             why: "Edit crates/core/src/stats.rs",
             branch: "pa/resource-costs",
@@ -243,7 +201,7 @@ pub fn sessions() -> Vec<Session> {
             prs: Some(vec![Pr {
                 n: 47,
                 title: "Batch PTY writes",
-                s: PrSt::Review,
+                s: PrSt::ReviewRequired,
                 ci: Ci::Ok,
                 add: 18,
                 del: 6,
@@ -268,7 +226,7 @@ pub fn sessions() -> Vec<Session> {
             id: "mg",
             pid: "meta",
             name: "Миграция схемы событий",
-            st: St::Wait,
+            st: St::Waiting,
             age: "1m",
             why: "Wants to run psql -f migrations/0042_events_v2.sql",
             branch: "pa/events-v2",
@@ -286,7 +244,7 @@ pub fn sessions() -> Vec<Session> {
             id: "au",
             pid: "meta",
             name: "Аудит PR команды",
-            st: St::Run,
+            st: St::Running,
             age: "8m",
             why: "Reviewing cancore/web#819",
             branch: "main",
@@ -300,7 +258,7 @@ pub fn sessions() -> Vec<Session> {
             id: "idx",
             pid: "meta",
             name: "Индексы для отчётов",
-            st: St::Run,
+            st: St::Running,
             age: "4m",
             why: "Bash cargo test -p reports",
             agent: "opencode",
@@ -313,7 +271,7 @@ pub fn sessions() -> Vec<Session> {
             id: "ssh",
             pid: "general",
             name: "Почему не стартует ssh-agent",
-            st: St::Err,
+            st: St::Error,
             age: "40s",
             why: "Exited with code 1 after 40s",
             branch: "~",
@@ -336,7 +294,7 @@ fn age_sec(a: &str) -> u64 {
 }
 
 pub fn needs_me(s: &Session) -> bool {
-    matches!(s.st, St::Wait | St::Err) || (s.st == St::Ready && !s.seen)
+    matches!(s.st, St::Waiting | St::Error) || (s.st == St::Ready && !s.seen)
 }
 
 /// SYSTEM.md § 5: the one definition, ordered waiting > error > ready, longest waiting first
@@ -344,9 +302,7 @@ pub fn needs(all: &[Session]) -> Vec<usize> {
     let mut v: Vec<usize> = (0..all.len()).filter(|&i| needs_me(&all[i])).collect();
     v.sort_by(|&a, &b| {
         let (a, b) = (&all[a], &all[b]);
-        a.st.rank()
-            .cmp(&b.st.rank())
-            .then(age_sec(b.age).cmp(&age_sec(a.age)))
+        a.st.cmp(&b.st).then(age_sec(b.age).cmp(&age_sec(a.age)))
     });
     v
 }
@@ -429,12 +385,12 @@ pub fn make_prs(total: u32) -> Vec<Pr> {
         push(&mut out, PrSt::Merged, Ci::Ok, format!("{}h", i + 1), "", 0);
     }
     for _ in 0..fail {
-        push(&mut out, PrSt::Review, Ci::Fail, "6m".into(), "", 0);
+        push(&mut out, PrSt::ReviewRequired, Ci::Fail, "6m".into(), "", 0);
     }
     for i in 0..ch {
         push(
             &mut out,
-            PrSt::Changes,
+            PrSt::ChangesRequested,
             Ci::Ok,
             format!("{}m", 20 + i * 5),
             "AK",
@@ -445,7 +401,7 @@ pub fn make_prs(total: u32) -> Vec<Pr> {
         let ci = if i % 3 == 0 { Ci::Run } else { Ci::Ok };
         push(
             &mut out,
-            PrSt::Review,
+            PrSt::ReviewRequired,
             ci,
             format!("{}m", 10 + i * 7),
             "",

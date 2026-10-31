@@ -1,18 +1,17 @@
 //! B4 screens built from the components: header, rail, Today, project, PRs, terminal,
 //! inspector and the overlays. Layout numbers follow b4.html.
 
-use crate::c::*;
 use crate::fx::{self, PrSt, Session, St, ORDER};
-use crate::tokens::*;
-use crate::{App, Msg, Ov, PTab, PrF, Screen, Sys};
+use crate::{App, El, Msg, Ov, PTab, PrF, Screen, Sys};
 use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text, text_input};
 use iced::{Alignment, Background, Color, Length, Padding};
+use protoagent_ui_lib::components::*;
+use protoagent_ui_lib::theme::*;
 
 impl App {
-    pub fn cx(&self, s: &Session) -> RowCtx<'_> {
+    pub fn cx(&self, s: &Session) -> RowCtx<'_, Msg> {
         RowCtx {
             on: s.id == self.sel,
-            phase: self.phase,
             num: self
                 .flat()
                 .iter()
@@ -21,6 +20,12 @@ impl App {
             show_num: self.ctrl,
             right: None,
             project: self.proj(s.pid).name,
+            press: Msg::Select(s.id),
+            action: match s.st {
+                St::Waiting | St::Ready => Msg::PeekAt(s.id),
+                _ => Msg::Noop,
+            },
+            terminal: Msg::Terminal(s.id),
         }
     }
 
@@ -28,7 +33,7 @@ impl App {
 
     pub fn header(&self) -> El<'_> {
         let need = fx::needs(&self.sessions);
-        let tally: Vec<(St, usize)> = [St::Wait, St::Err, St::Ready]
+        let tally: Vec<(St, usize)> = [St::Waiting, St::Error, St::Ready]
             .into_iter()
             .map(|k| {
                 (
@@ -38,14 +43,14 @@ impl App {
             })
             .filter(|(_, n)| *n > 0)
             .collect();
-        let mut attn = row![].spacing(S3).align_y(Alignment::Center);
+        let mut attn = row![].spacing(SP3).align_y(Alignment::Center);
         if tally.is_empty() {
             attn = attn.push(t("Nothing needs you", T_BODY, FG_2));
         }
         for (k, n) in &tally {
             attn = attn.push(
                 row![
-                    sm(*k, self.phase),
+                    state_mark(*k),
                     semi(format!("{n} {}", k.label()), T_BODY, FG)
                 ]
                 .spacing(6)
@@ -60,8 +65,8 @@ impl App {
         )
         .height(H_CTL)
         .padding(Padding {
-            left: S3,
-            right: S2,
+            left: SP3,
+            right: SP2,
             ..Padding::ZERO
         })
         .style(|_, s| iced::widget::button::Style {
@@ -78,13 +83,13 @@ impl App {
         })
         .on_press(Msg::Ov(Ov::Queue));
         let daemon: El<'_> = if self.sys == Sys::Offline {
-            row![sm(St::Err, self.phase), t("daemon stopped", T_META, FG_2)]
-                .spacing(S2)
+            row![state_mark(St::Error), t("daemon stopped", T_META, FG_2)]
+                .spacing(SP2)
                 .align_y(Alignment::Center)
                 .into()
         } else {
-            row![mark(MarkKind::Ok, 0.0), t("daemon · 36 MB", T_META, FG_2)]
-                .spacing(S2)
+            row![mark(MarkKind::Ok), t("daemon · 36 MB", T_META, FG_2)]
+                .spacing(SP2)
                 .align_y(Alignment::Center)
                 .into()
         };
@@ -94,7 +99,7 @@ impl App {
                 .style(|_| surface(FG, FG, R_S)),
             semi("protoagent", T_BODY, FG)
         ]
-        .spacing(S2)
+        .spacing(SP2)
         .align_y(Alignment::Center)
         .width(232);
         let search = boxed(
@@ -109,8 +114,8 @@ impl App {
             R_M,
         )
         .padding(Padding {
-            left: S3,
-            right: S2,
+            left: SP3,
+            right: SP2,
             ..Padding::ZERO
         })
         .height(H_CTL)
@@ -121,15 +126,15 @@ impl App {
             search,
             space::horizontal(),
             attn,
-            container(daemon).padding([0.0, S2]),
+            container(daemon).padding([0.0, SP2]),
             btn("+ New session", Kind::Primary, false, None, Msg::Noop),
             btn("?", Kind::Quiet, false, None, Msg::Ov(Ov::Keys))
         ]
-        .spacing(S2)
+        .spacing(SP2)
         .align_y(Alignment::Center)
         .padding(Padding {
-            left: S4,
-            right: S3,
+            left: SP4,
+            right: SP3,
             ..Padding::ZERO
         })
         .height(48);
@@ -139,21 +144,18 @@ impl App {
     // ── rail ──
 
     pub fn rail(&self) -> El<'_> {
-        let mut tree = column![].spacing(S2);
+        let mut tree = column![].spacing(SP2);
         let sel_pid = self.selected().pid;
         for p in self.order() {
             let ss: Vec<&Session> = self.sessions.iter().filter(|s| s.pid == p.id).collect();
             let open = !self.closed.contains(p.id);
             let mut nm: Vec<&&Session> = ss.iter().filter(|s| fx::needs_me(s)).collect();
-            nm.sort_by_key(|s| s.st.rank());
+            nm.sort_by_key(|s| s.st);
             let badge: El<'_> = match nm.first() {
-                Some(top) => row![
-                    sm(top.st, self.phase),
-                    semi(nm.len().to_string(), T_META, FG)
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
+                Some(top) => row![state_mark(top.st), semi(nm.len().to_string(), T_META, FG)]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
                 None if !open && !ss.is_empty() => t(ss.len().to_string(), T_META, FG_3).into(),
                 None => space::horizontal().width(0).into(),
             };
@@ -164,26 +166,31 @@ impl App {
             };
             let head = row![
                 container(t(if open { "▼" } else { "▶" }, 9.0, FG_3)).center_x(12),
-                fit(name, T_BODY, if sel_pid == p.id { FG } else { FG_2 }, SEMI),
+                fit(
+                    name,
+                    T_BODY,
+                    if sel_pid == p.id { FG } else { FG_2 },
+                    SANS_SEMI
+                ),
                 badge
             ]
-            .spacing(S2)
+            .spacing(SP2)
             .align_y(Alignment::Center)
             .padding(Padding {
-                left: S1,
-                right: S2,
+                left: SP1,
+                right: SP2,
                 ..Padding::ZERO
             })
             .height(H_ROW_C);
             let mut g = column![area(head, false, Msg::Toggle(p.id)).width(Length::Fill)];
             if open {
                 for s in ss {
-                    g = g.push(session_row(s, Var::Compact, self.cx(s)));
+                    g = g.push(session_row(&s.view(), Var::Compact, self.cx(s)));
                 }
             }
             tree = tree.push(g);
         }
-        let run = self.sessions.iter().filter(|s| s.st == St::Run).count();
+        let run = self.sessions.iter().filter(|s| s.st == St::Running).count();
         let head = row![
             label("Workspace"),
             space::horizontal(),
@@ -192,10 +199,10 @@ impl App {
         ]
         .align_y(Alignment::Center)
         .padding(Padding {
-            top: S3,
-            right: S3,
-            bottom: S1,
-            left: S4,
+            top: SP3,
+            right: SP3,
+            bottom: SP1,
+            left: SP4,
         });
         let foot = row![
             t(format!("{run} running"), T_META, FG_3),
@@ -203,14 +210,14 @@ impl App {
             kbd("Alt ↑↓"),
             kbd("Ctrl 1–0")
         ]
-        .spacing(S1)
+        .spacing(SP1)
         .align_y(Alignment::Center)
-        .padding([S2, S4]);
+        .padding([SP2, SP4]);
         let tree = container(tree)
             .padding(Padding {
-                left: S2,
-                right: S2,
-                bottom: S2,
+                left: SP2,
+                right: SP2,
+                bottom: SP2,
                 ..Padding::ZERO
             })
             .height(Length::Fill);
@@ -238,7 +245,7 @@ impl App {
             space::horizontal(),
             right
         ]
-        .spacing(S3)
+        .spacing(SP3)
         .align_y(Alignment::Center)
         .into()
     }
@@ -257,10 +264,11 @@ impl App {
             .map(|&i| {
                 let s = &self.sessions[i];
                 session_row(
-                    s,
+                    &s.view(),
                     Var::Queue,
                     RowCtx {
                         on: false,
+                        press: Msg::PeekAt(s.id),
                         ..self.cx(s)
                     },
                 )
@@ -289,11 +297,13 @@ impl App {
                 .iter()
                 .map(|p| {
                     pr_row(
-                        p,
+                        &p.view(),
                         PrOpt {
                             diff: true,
                             ..Default::default()
                         },
+                        Msg::Noop,
+                        Msg::Noop,
                     )
                 })
                 .collect(),
@@ -304,21 +314,21 @@ impl App {
             lhead("Pull requests for you".into(), None),
             prs
         ]
-        .spacing(S2)
+        .spacing(SP2)
         .width(Length::Fill);
         let proj_rows: Vec<El<'_>> = self
             .order()
             .into_iter()
             .map(|p| {
                 let ss: Vec<&Session> = self.sessions.iter().filter(|s| s.pid == p.id).collect();
-                let mut marks = row![].spacing(S2).align_y(Alignment::Center);
+                let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
                 let mut any = false;
-                for k in [St::Wait, St::Err, St::Ready, St::Run] {
+                for k in [St::Waiting, St::Error, St::Ready, St::Running] {
                     let n = ss.iter().filter(|s| s.st == k).count();
                     if n > 0 {
                         any = true;
                         marks = marks.push(
-                            row![sm(k, self.phase), t(n.to_string(), T_META, FG_2)]
+                            row![state_mark(k), t(n.to_string(), T_META, FG_2)]
                                 .spacing(6)
                                 .align_y(Alignment::Center),
                         );
@@ -329,17 +339,18 @@ impl App {
                 }
                 list_row(
                     t(if p.pinned { "★" } else { "☆" }, T_BODY, FG_2).into(),
-                    fit(p.name, T_BODY, FG, SEMI),
+                    fit(p.name, T_BODY, FG, SANS_SEMI),
                     Some(fit(p.path, T_META, FG_3, MONO)),
                     row![marks, btn("Open", Kind::Normal, true, None, Msg::Noop)]
-                        .spacing(S3)
+                        .spacing(SP3)
                         .align_y(Alignment::Center)
                         .into(),
+                    Msg::Noop,
                 )
             })
             .collect();
         let right = column![lhead("Projects".into(), None), boxed_list(proj_rows)]
-            .spacing(S2)
+            .spacing(SP2)
             .width(360);
         column![
             self.page_title(
@@ -347,10 +358,10 @@ impl App {
                 t(sub, T_BODY, FG_3).into(),
                 btn("Add project", Kind::Normal, false, None, Msg::Noop).into()
             ),
-            row![left, right].spacing(S5)
+            row![left, right].spacing(SP5)
         ]
-        .spacing(S4)
-        .padding(S5)
+        .spacing(SP4)
+        .padding(SP5)
         .into()
     }
 
@@ -378,12 +389,12 @@ impl App {
                     Msg::PTab(PTab::History)
                 )
             ]
-            .spacing(S1),
+            .spacing(SP1),
             hline()
         ];
         let body: El<'_> = match self.ptab {
             PTab::Sessions => {
-                let lsum = row![pill("⚠ bypass", true), pill("worktree", false)].spacing(S1);
+                let lsum = row![pill("⚠ bypass", true), pill("worktree", false)].spacing(SP1);
                 let select = boxed(
                     row![
                         t("claude", T_BODY, FG),
@@ -395,7 +406,7 @@ impl App {
                     LINE_2,
                     R_M,
                 )
-                .padding([0.0, S3])
+                .padding([0.0, SP3])
                 .height(H_CTL)
                 .width(132)
                 .align_y(Alignment::Center);
@@ -408,17 +419,17 @@ impl App {
                         space::horizontal(),
                         btn("Start", Kind::Primary, false, None, Msg::Noop)
                     ]
-                    .spacing(S2)
+                    .spacing(SP2)
                     .align_y(Alignment::Center),
                     RAISED,
                     LINE,
                     R_L,
                 )
                 .padding(Padding {
-                    top: S2,
-                    right: S2,
-                    bottom: S2,
-                    left: S3,
+                    top: SP2,
+                    right: SP2,
+                    bottom: SP2,
+                    left: SP3,
                 });
                 let th = row![
                     space::horizontal().width(8),
@@ -427,16 +438,16 @@ impl App {
                     label("CPU · RAM").width(96),
                     space::horizontal().width(116)
                 ]
-                .spacing(S3)
-                .padding([S1, S3]);
+                .spacing(SP3)
+                .padding([SP1, SP3]);
                 let mut tbl = column![th].spacing(2);
                 for s in &ss {
-                    tbl = tbl.push(session_row(s, Var::Standard, self.cx(s)));
+                    tbl = tbl.push(session_row(&s.view(), Var::Standard, self.cx(s)));
                 }
                 let faded = self.sys == Sys::Offline;
                 let table = container(
                     boxed(tbl, CANVAS, LINE, R_L)
-                        .padding(S1)
+                        .padding(SP1)
                         .width(Length::Fill),
                 )
                 .style(move |_| container::Style {
@@ -452,7 +463,7 @@ impl App {
                         column(recent).spacing(2)
                     ]
                 ]
-                .spacing(S4)
+                .spacing(SP4)
                 .into()
             }
             PTab::Roles => {
@@ -461,7 +472,7 @@ impl App {
                     .map(|(name, agent, prompt, star, sid)| {
                         let live = sid.and_then(|id| self.sessions.iter().find(|s| s.id == id));
                         let state: El<'_> = match live {
-                            Some(s) => row![sm(s.st, self.phase), word(s.st)]
+                            Some(s) => row![state_mark(s.st), state_word(s.st)]
                                 .spacing(6)
                                 .align_y(Alignment::Center)
                                 .into(),
@@ -469,7 +480,7 @@ impl App {
                         };
                         list_row(
                             row![t(if *star { "★" } else { "☆" }, T_BODY, FG_2), ag(agent)]
-                                .spacing(S2)
+                                .spacing(SP2)
                                 .align_y(Alignment::Center)
                                 .into(),
                             fit(*name, T_BODY, FG, SANS),
@@ -486,6 +497,7 @@ impl App {
                             ]
                             .align_y(Alignment::Center)
                             .into(),
+                            Msg::Noop,
                         )
                     })
                     .collect();
@@ -497,7 +509,7 @@ impl App {
                             LINE_2,
                             R_M
                         )
-                        .padding([0.0, S3])
+                        .padding([0.0, SP3])
                         .height(H_CTL)
                         .width(260)
                         .align_y(Alignment::Center),
@@ -505,11 +517,11 @@ impl App {
                         space::horizontal(),
                         btn("+ New role", Kind::Primary, false, None, Msg::Noop)
                     ]
-                    .spacing(S3)
+                    .spacing(SP3)
                     .align_y(Alignment::Center),
                     column(rows).spacing(2)
                 ]
-                .spacing(S3)
+                .spacing(SP3)
                 .into()
             }
             PTab::History => column(fx::HIST.iter().map(hist_row)).spacing(2).into(),
@@ -523,8 +535,8 @@ impl App {
             tabs,
             body
         ]
-        .spacing(S4)
-        .padding(S5)
+        .spacing(SP4)
+        .padding(SP5)
         .into()
     }
 
@@ -538,7 +550,7 @@ impl App {
             PrF::Open => p.s != PrSt::Merged,
             PrF::Is(k) => p.state() == k,
         };
-        let mut chips = row![].spacing(S1);
+        let mut chips = row![].spacing(SP1);
         let mut filters = vec![(PrF::All, "All".to_string()), (PrF::Open, "Open".into())];
         filters.extend(
             ORDER
@@ -587,21 +599,23 @@ impl App {
                 PrF::Is(PrSt::Merged)
             )
         ]
-        .spacing(S4);
+        .spacing(SP4);
         let body: Vec<El<'_>> = rows
             .iter()
             .map(|p| {
                 pr_row(
-                    p,
+                    &p.view(),
                     PrOpt {
                         diff: true,
                         kbd: true,
                         ..Default::default()
                     },
+                    Msg::Noop,
+                    Msg::Noop,
                 )
             })
             .collect();
-        let hints = row(["Merge", "Review", "Send CI log to agent", "Open"].map(hint)).spacing(S4);
+        let hints = row(["Merge", "Review", "Send CI log to agent", "Open"].map(hint)).spacing(SP4);
         column![
             row![
                 btn(
@@ -614,7 +628,7 @@ impl App {
                 semi("Pull requests", T_PAGE, FG),
                 t(s.name, T_BODY, FG_3)
             ]
-            .spacing(S3)
+            .spacing(SP3)
             .align_y(Alignment::Center),
             row![
                 chips,
@@ -624,18 +638,18 @@ impl App {
                     LINE_2,
                     R_M
                 )
-                .padding([0.0, S3])
+                .padding([0.0, SP3])
                 .height(H_CTL)
                 .width(260)
                 .align_y(Alignment::Center)
             ]
-            .spacing(S3)
+            .spacing(SP3)
             .align_y(Alignment::Center),
             scroll(gh_box(Some(head.into()), body)),
             hints
         ]
-        .spacing(S4)
-        .padding(S5)
+        .spacing(SP4)
+        .padding(SP5)
         .into()
     }
 
@@ -643,13 +657,13 @@ impl App {
         let tab = |id: &str, on: bool| -> El<'_> {
             let s = self.by_id(id);
             let c = row![
-                sm(s.st, self.phase),
+                state_mark(s.st),
                 fit(s.name, T_BODY, if on { FG } else { FG_2 }, SANS)
             ]
-            .spacing(S2)
+            .spacing(SP2)
             .align_y(Alignment::Center);
             container(c)
-                .padding([0.0, S3])
+                .padding([0.0, SP3])
                 .height(H_CTL)
                 .width(240)
                 .align_y(Alignment::Center)
@@ -679,22 +693,26 @@ impl App {
                 Msg::Insp
             )
         ]
-        .spacing(S1)
+        .spacing(SP1)
         .align_y(Alignment::Center)
-        .padding([0.0, S2])
+        .padding([0.0, SP2])
         .height(40);
         let pane = |id: &str, focus: bool, progress: bool| -> El<'_> {
             let s = self.by_id(id);
-            let res = t(format!("CPU {} · RAM {}", cpu_pct(s), s.ram), T_META, FG_3);
+            let res = t(
+                format!("CPU {} · RAM {}", cpu_label(s.view().cpu), s.ram),
+                T_META,
+                FG_3,
+            );
             let head = container(session_row(
-                s,
+                &s.view(),
                 Var::Header,
                 RowCtx {
                     right: Some(res.into()),
                     ..self.cx(s)
                 },
             ))
-            .padding([0.0, S3])
+            .padding([0.0, SP3])
             .height(44)
             .clip(true)
             .style(|_| container::Style {
@@ -714,7 +732,7 @@ impl App {
             }
             col = col.push(
                 container(term_text(s.term, T_BODY, 19.0))
-                    .padding(S3)
+                    .padding(SP3)
                     .height(Length::Fill)
                     .clip(true),
             );
@@ -728,8 +746,8 @@ impl App {
             tabs,
             hline(),
             row![pane("cc", true, false), pane("rc", false, true)]
-                .spacing(S2)
-                .padding(S2)
+                .spacing(SP2)
+                .padding(SP2)
                 .height(Length::Fill)
         ]
         .into()
@@ -740,14 +758,14 @@ impl App {
     pub fn inspector(&self) -> El<'_> {
         let s = self.selected();
         let head = container(session_row(
-            s,
+            &s.view(),
             Var::Header,
             RowCtx {
                 right: Some(ag(s.agent)),
                 ..self.cx(s)
             },
         ))
-        .padding([S2, S4]);
+        .padding([SP2, SP4]);
         let list = fx::prs_of(s, self.prmode);
         let count = if s.audit { 6 + 28 + 1 } else { list.len() + 1 };
         let tabs = column![
@@ -756,11 +774,11 @@ impl App {
                 tab("Resources", None, false, Msg::Noop),
                 tab("Events", Some(12), false, Msg::Noop)
             ]
-            .spacing(S1)
-            .padding([0.0, S3]),
+            .spacing(SP1)
+            .padding([0.0, SP3]),
             hline()
         ];
-        let mut pane = column![].spacing(S2);
+        let mut pane = column![].spacing(SP2);
         if s.audit {
             pane = pane.push(
                 row![
@@ -768,7 +786,7 @@ impl App {
                     chip("Reviewed", Some(6), false, Msg::Noop),
                     chip("Viewed", Some(28), false, Msg::Noop)
                 ]
-                .spacing(S1),
+                .spacing(SP1),
             );
             pane = pane.push(self.audit());
         } else {
@@ -778,13 +796,15 @@ impl App {
                     chip("Pull requests", Some(list.len()), false, Msg::Noop),
                     chip("Links", Some(1), false, Msg::Noop)
                 ]
-                .spacing(S1),
+                .spacing(SP1),
             );
-            if s.st == St::Err {
+            if s.st == St::Error {
                 pane = pane.push(state_block(Block::Error {
                     title: s.why.into(),
-                    tail: s.term,
-                    phase: self.phase,
+                    lines: term_lines(s.term),
+                    restart: Msg::Noop,
+                    terminal: Msg::Noop,
+                    fork: Msg::Noop,
                 }));
             }
             pane = pane.push(self.pr_area(&list));
@@ -799,10 +819,11 @@ impl App {
                 MONO,
             )),
             space::horizontal().width(0).into(),
+            Msg::Noop,
         ));
         row![
             vline(),
-            column![head, hline(), tabs, scroll(container(pane).padding(S3))].width(343)
+            column![head, hline(), tabs, scroll(container(pane).padding(SP3))].width(343)
         ]
         .into()
     }
@@ -845,7 +866,7 @@ impl App {
                 .height(8)
                 // iced has no hatching: changes-requested is an outlined segment instead
                 .style(move |_| {
-                    if k == PrSt::Changes {
+                    if k == PrSt::ChangesRequested {
                         surface(Color { a: 0.35, ..c }, c, 2.0)
                     } else {
                         surface(c, c, 2.0)
@@ -874,13 +895,13 @@ impl App {
             .align_y(Alignment::Center)
             .into()
         }))
-        .spacing(S3)
+        .spacing(SP3)
         .wrap();
         let mut todo: Vec<El<'_>> = vec![];
-        for p in by(PrSt::Fail) {
+        for p in by(PrSt::CiFailing) {
             todo.push(todo_line(format!("#{}", p.n), "CI failing → send log", "L"));
         }
-        for p in by(PrSt::Changes) {
+        for p in by(PrSt::ChangesRequested) {
             todo.push(todo_line(
                 format!("#{}", p.n),
                 &format!("changes requested by {}", p.who),
@@ -912,14 +933,14 @@ impl App {
                     FG_3
                 )
             ]
-            .spacing(S2)
+            .spacing(SP2)
             .align_y(Alignment::End),
             bar,
             legend
         ]
-        .spacing(S3);
+        .spacing(SP3);
         if !todo.is_empty() {
-            let mut next = column![label("Needs action")].spacing(S1);
+            let mut next = column![label("Needs action")].spacing(SP1);
             for l in todo.into_iter().take(3) {
                 next = next.push(l);
             }
@@ -938,9 +959,9 @@ impl App {
             ));
         }
         let mut col = column![boxed(card, RAISED, LINE, R_L)
-            .padding(S3)
+            .padding(SP3)
             .width(Length::Fill)]
-        .spacing(S2);
+        .spacing(SP2);
         for k in ORDER {
             let g = by(k);
             if g.is_empty() {
@@ -956,11 +977,13 @@ impl App {
                 .take(if open { usize::MAX } else { 3 })
                 .map(|p| {
                     pr_row(
-                        p,
+                        &p.view(),
                         PrOpt {
                             narrow: true,
                             ..Default::default()
                         },
+                        Msg::Noop,
+                        Msg::Noop,
                     )
                 })
                 .collect();
@@ -1003,8 +1026,8 @@ impl App {
                 .width(Length::Fill),
                 t("›", T_BODY, FG_3)
             ]
-            .spacing(S2)
-            .padding([S2, S3]);
+            .spacing(SP2)
+            .padding([SP2, SP3]);
             col = col.push(gh_box(
                 None,
                 vec![area(r, false, Msg::Screen(Screen::Prs))
@@ -1031,33 +1054,33 @@ impl App {
                 semi("Reviewer session", T_TITLE, FG),
                 t("no PRs authored here", T_BODY, FG_3)
             ]
-            .spacing(S2)
+            .spacing(SP2)
             .align_y(Alignment::End),
             row![
                 row![
                     oi("check", GH_OPEN, 12.0),
                     t(format!("{} approved", c(0)), T_META, GH_OPEN)
                 ]
-                .spacing(S1)
+                .spacing(SP1)
                 .align_y(Alignment::Center),
                 row![
                     oi("diff", GH_CLOSED, 12.0),
                     t(format!("{} changes requested", c(1)), T_META, GH_CLOSED)
                 ]
-                .spacing(S1)
+                .spacing(SP1)
                 .align_y(Alignment::Center),
                 row![
                     oi("comment", FG_2, 12.0),
                     t(format!("{} commented", c(2)), T_META, FG_2)
                 ]
-                .spacing(S1)
+                .spacing(SP1)
                 .align_y(Alignment::Center)
             ]
-            .spacing(S3)
+            .spacing(SP3)
         ]
-        .spacing(S3);
+        .spacing(SP3);
         if !again.is_empty() {
-            let mut next = column![label("Re-review")].spacing(S1);
+            let mut next = column![label("Re-review")].spacing(SP1);
             for r in again {
                 next = next.push(
                     row![
@@ -1068,7 +1091,7 @@ impl App {
                             FG_2
                         )
                     ]
-                    .spacing(S1),
+                    .spacing(SP1),
                 );
             }
             card = card.push(hline()).push(next);
@@ -1084,7 +1107,7 @@ impl App {
                     t(format!("{}#{}", r.repo, r.n), T_META, FG_2),
                     t(format!("by {}", r.author), T_META, FG_3).wrapping(text::Wrapping::None)
                 ]
-                .spacing(S1)
+                .spacing(SP1)
                 .align_y(Alignment::Center);
                 let mut right = row![];
                 if r.pushed {
@@ -1096,19 +1119,22 @@ impl App {
                     } else {
                         oi("pr", GH_OPEN, 16.0)
                     },
-                    column![fit(r.title, T_BODY, FG, SEMI), container(meta).clip(true)]
-                        .spacing(2)
-                        .width(Length::Fill),
+                    column![
+                        fit(r.title, T_BODY, FG, SANS_SEMI),
+                        container(meta).clip(true)
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
                     right
                 ]
-                .spacing(S2)
-                .padding([S2, S3])
+                .spacing(SP2)
+                .padding([SP2, SP3])
                 .into()
             })
             .collect();
         column![
             boxed(card, RAISED, LINE, R_L)
-                .padding(S3)
+                .padding(SP3)
                 .width(Length::Fill),
             lhead(
                 "Reviewed".into(),
@@ -1117,7 +1143,7 @@ impl App {
             gh_box(None, rows),
             lhead("Viewed".into(), Some(t("28", T_META, FG_3).into()))
         ]
-        .spacing(S2)
+        .spacing(SP2)
         .into()
     }
 
@@ -1179,8 +1205,8 @@ impl App {
             self.qf.is_none(),
             Msg::Qf(None)
         )]
-        .spacing(S1);
-        for k in [St::Wait, St::Err, St::Ready] {
+        .spacing(SP1);
+        for k in [St::Waiting, St::Error, St::Ready] {
             let n = all.iter().filter(|&&i| self.sessions[i].st == k).count();
             if n > 0 {
                 let l = k.label();
@@ -1193,19 +1219,26 @@ impl App {
             .filter(|&&i| self.qf.is_none_or(|k| self.sessions[i].st == k))
             .map(|&i| {
                 let s = &self.sessions[i];
-                session_row(s, Var::Queue, self.cx(s))
+                session_row(
+                    &s.view(),
+                    Var::Queue,
+                    RowCtx {
+                        press: Msg::PeekAt(s.id),
+                        ..self.cx(s)
+                    },
+                )
             })
             .collect();
         column![
-            container(chips).padding([S2, S3]),
+            container(chips).padding([SP2, SP3]),
             hline_2(),
-            container(column(rows).spacing(2)).padding(S1),
+            container(column(rows).spacing(2)).padding(SP1),
             hline_2(),
             container(
                 row(["Peek", "Next that needs you", "Open terminal", "Close"].map(hint))
-                    .spacing(S4)
+                    .spacing(SP4)
             )
-            .padding([S2, S3])
+            .padding([SP2, SP3])
         ]
         .into()
     }
@@ -1230,7 +1263,7 @@ impl App {
         let head = container(
             row![
                 container(session_row(
-                    s,
+                    &s.view(),
                     Var::Header,
                     RowCtx {
                         right: Some(id(self.proj(s.pid).name, FG_3).into()),
@@ -1240,24 +1273,24 @@ impl App {
                 .width(Length::Fill),
                 pos
             ]
-            .spacing(S3)
+            .spacing(SP3)
             .align_y(Alignment::Center),
         )
-        .padding([0.0, S4]);
+        .padding([0.0, SP4]);
         let (body, keys): (El<'_>, &[&str]) = match s.st {
-            St::Wait => {
+            St::Waiting => {
                 let answers = row(s.answers.iter().enumerate().map(|(n, a)| {
                     iced::widget::button(
                         container(
                             row![kbd(&(n + 1).to_string()), semi(a.to_string(), T_BODY, FG)]
-                                .spacing(S2)
+                                .spacing(SP2)
                                 .align_y(Alignment::Center),
                         )
                         .height(Length::Fill)
                         .align_y(Alignment::Center),
                     )
                     .height(H_CTL)
-                    .padding([0.0, S3])
+                    .padding([0.0, SP3])
                     .style(|_, st| iced::widget::button::Style {
                         background: Some(Background::Color(
                             if matches!(st, iced::widget::button::Status::Hovered) {
@@ -1272,12 +1305,12 @@ impl App {
                     .on_press(Msg::Noop)
                     .into()
                 }))
-                .spacing(S2)
+                .spacing(SP2)
                 .wrap();
                 let reply = row![
                     text_input("Type a reply", "")
                         .size(T_BODY)
-                        .padding([7.0, S3])
+                        .padding([7.0, SP3])
                         .font(SANS)
                         .style(|_, _| text_input::Style {
                             background: Background::Color(CANVAS),
@@ -1289,11 +1322,11 @@ impl App {
                         }),
                     btn("Send", Kind::Primary, false, None, Msg::Noop)
                 ]
-                .spacing(S2);
+                .spacing(SP2);
                 (
                     column![
                         container(term_text(s.term, T_META, 18.0))
-                            .padding(S3)
+                            .padding(SP3)
                             .height(280)
                             .width(Length::Fill)
                             .clip(true)
@@ -1301,7 +1334,7 @@ impl App {
                                 background: Some(Background::Color(TERM_BG)),
                                 ..Default::default()
                             }),
-                        column![answers, reply].spacing(S3).padding([S3, S4])
+                        column![answers, reply].spacing(SP3).padding([SP3, SP4])
                     ]
                     .into(),
                     &[
@@ -1313,13 +1346,15 @@ impl App {
                     ],
                 )
             }
-            St::Err => (
+            St::Error => (
                 container(state_block(Block::Error {
                     title: s.why.into(),
-                    tail: s.term,
-                    phase: self.phase,
+                    lines: term_lines(s.term),
+                    restart: Msg::Noop,
+                    terminal: Msg::Noop,
+                    fork: Msg::Noop,
                 }))
-                .padding([S3, S4])
+                .padding([SP3, SP4])
                 .into(),
                 &["Next that needs you", "Open terminal", "Close"],
             ),
@@ -1330,17 +1365,19 @@ impl App {
                         .iter()
                         .map(|p| {
                             pr_row(
-                                p,
+                                &p.view(),
                                 PrOpt {
                                     diff: true,
                                     kbd: true,
                                     ..Default::default()
                                 },
+                                Msg::Noop,
+                                Msg::Noop,
                             )
                         })
                         .collect(),
                 ))
-                .padding([S3, S4])
+                .padding([SP3, SP4])
                 .into(),
                 &["Review", "Next that needs you", "Open terminal", "Close"],
             ),
@@ -1351,7 +1388,7 @@ impl App {
                 hline_2(),
                 body,
                 hline_2(),
-                container(row(keys.iter().map(|a| hint(a))).spacing(S4)).padding([S2, S3])
+                container(row(keys.iter().map(|a| hint(a))).spacing(SP4)).padding([SP2, SP3])
             ]
             .into(),
         )
@@ -1366,7 +1403,7 @@ impl App {
             "App",
         ];
         let block = |g: &'static str| -> El<'_> {
-            let mut c = column![label(g)].spacing(S1);
+            let mut c = column![label(g)].spacing(SP1);
             for k in fx::KEYS.iter().filter(|k| k.0 == g) {
                 c = c.push(
                     row![t(k.2, T_META, FG_2), space::horizontal(), kbd(k.1)]
@@ -1376,9 +1413,9 @@ impl App {
             }
             c.width(Length::Fill).into()
         };
-        let mut grid = column![].spacing(S4);
+        let mut grid = column![].spacing(SP4);
         for pair in groups.chunks(2) {
-            let mut r = row![].spacing(S5);
+            let mut r = row![].spacing(SP5);
             for g in pair {
                 r = r.push(block(g));
             }
@@ -1394,9 +1431,9 @@ impl App {
                 btn("Esc", Kind::Quiet, true, None, Msg::Ov(Ov::None))
             ]
             .align_y(Alignment::Center)
-            .padding([S3, S4]),
+            .padding([SP3, SP4]),
             hline_2(),
-            container(grid).padding(S4)
+            container(grid).padding(SP4)
         ]
         .into()
     }
@@ -1417,10 +1454,10 @@ pub fn lhead<'a>(l: String, right: Option<El<'a>>) -> El<'a> {
     }
     container(r)
         .padding(Padding {
-            top: S3,
-            right: S1,
-            bottom: S1,
-            left: S1,
+            top: SP3,
+            right: SP1,
+            bottom: SP1,
+            left: SP1,
         })
         .into()
 }
@@ -1447,7 +1484,7 @@ fn pill<'a>(l: &str, risk: bool) -> El<'a> {
         if risk { DECOR } else { LINE_2 },
         R_PILL,
     )
-    .padding([2.0, S2])
+    .padding([2.0, SP2])
     .into()
 }
 
@@ -1457,7 +1494,7 @@ fn todo_line<'a>(what: String, tail: &str, key: &str) -> El<'a> {
         t(tail.to_string(), T_META, FG_2),
         kbd(key)
     ]
-    .spacing(S1)
+    .spacing(SP1)
     .align_y(Alignment::Center)
     .into()
 }
@@ -1466,9 +1503,9 @@ fn pb_color(k: PrSt) -> Color {
     match k {
         PrSt::Merged => GH_MERGED,
         PrSt::Approved => GH_OPEN,
-        PrSt::Review => GH_DRAFT,
+        PrSt::ReviewRequired => GH_DRAFT,
         PrSt::Draft => LINE_2,
-        PrSt::Fail | PrSt::Changes => GH_CLOSED,
+        PrSt::CiFailing | PrSt::ChangesRequested => GH_CLOSED,
     }
 }
 
@@ -1480,13 +1517,10 @@ fn hist_row<'a>(h: &(&'static str, &'static str, &'static str, &'static str, boo
         title.to_string()
     };
     let when_el: El<'a> = if when == "live" {
-        row![
-            mark(MarkKind::S(St::Run), 0.0),
-            t("running in Warp", T_META, FG_3)
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
+        row![state_mark(St::Running), t("running in Warp", T_META, FG_3)]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
     } else {
         t(when, T_META, FG_3).into()
     };
@@ -1506,7 +1540,19 @@ fn hist_row<'a>(h: &(&'static str, &'static str, &'static str, &'static str, boo
         ]
         .align_y(Alignment::Center)
         .into(),
+        Msg::Noop,
     )
+}
+
+/// last terminal lines for `Block::Error`: (text, bold)
+fn term_lines(src: &str) -> Vec<(String, bool)> {
+    fx::parse_term(src)
+        .into_iter()
+        .map(|l| {
+            let s = l.segs.iter().map(|(_, s)| s.as_str()).collect();
+            (s, l.segs.iter().any(|(k, _)| *k == fx::Seg::Bold))
+        })
+        .collect()
 }
 
 /// terminal text from the mockup markup; question lines sit in the waiting-tinted box
@@ -1552,7 +1598,7 @@ pub fn term_text<'a>(src: &str, size: f32, line_h: f32) -> El<'a> {
             // the box: 2 px WAIT bar on the left, WAIT_B outline, TERM_ASK fill
             col = col.push(
                 container(stack![
-                    container(boxl).padding([S2, S3]),
+                    container(boxl).padding([SP2, SP3]),
                     container(space::vertical())
                         .width(2)
                         .height(Length::Fill)
