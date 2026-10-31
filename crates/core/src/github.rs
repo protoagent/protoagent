@@ -53,6 +53,9 @@ pub struct Status {
     pub additions: u64,
     pub deletions: u64,
     pub updated_at: String,
+    /// PR only; absent from caches written before it existed
+    #[serde(default)]
+    pub created_at: String,
     /// conversation comments (not review comments)
     pub comments: u64,
     /// logins (or team names) asked to review
@@ -90,6 +93,7 @@ struct Node {
     additions: Option<u64>,
     deletions: Option<u64>,
     updated_at: Option<String>,
+    created_at: Option<String>,
     comments: Option<Count>,
     latest_reviews: Option<Nodes<ReviewNode>>,
     reviews: Option<Nodes<ReviewNode>>,
@@ -206,6 +210,7 @@ fn from_node(raw: Node) -> Option<Status> {
         additions: raw.additions.unwrap_or_default(),
         deletions: raw.deletions.unwrap_or_default(),
         updated_at: raw.updated_at.unwrap_or_default(),
+        created_at: raw.created_at.unwrap_or_default(),
         comments: raw.comments.map_or(0, |c| c.total_count),
         review_requests: items(raw.review_requests)
             .filter_map(|r| r.requested_reviewer)
@@ -238,7 +243,7 @@ pub enum Group {
 /// How the session relates to a PR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relation {
-    /// opened from the session's branch
+    /// opened from the session's branch, or by the session itself
     Authored,
     /// we submitted a review while the session ran
     Reviewed,
@@ -255,10 +260,12 @@ pub struct Class {
 }
 
 /// Classifies a PR for a session on `branch` that started at `since` (RFC3339, UTC), as
-/// GitHub user `me`. CI failing outranks the review verdict; drafts stay drafts.
+/// GitHub user `me`. `created` = the session's own transcript shows it opening this PR. A
+/// session with no branch of its own also owns `me`'s PRs opened after it started; a PR of
+/// `me` it merely looked at stays Viewed. CI failing outranks the review verdict; drafts stay drafts.
 /// shortcut: one GitHub account for all agents, so "reviewed by this session" = "reviewed
 /// by `me` after `since`"; upgrade once reviews are attributed from the agent's history.
-pub fn classify(pr: &Status, me: &str, branch: &str, since: &str) -> Class {
+pub fn classify(pr: &Status, me: &str, branch: &str, since: &str, created: bool) -> Class {
     let group = match pr.state {
         State::Merged => Group::Merged,
         State::Closed => Group::Closed,
@@ -277,7 +284,11 @@ pub fn classify(pr: &Status, me: &str, branch: &str, since: &str) -> Class {
         .map(|r| utc(&r.submitted_at))
         .filter(|t| *t >= utc(since))
         .max();
-    let relation = if !branch.is_empty() && pr.head_ref == branch {
+    let opened_since = !pr.created_at.is_empty() && utc(&pr.created_at) >= utc(since);
+    let by_me = !me.is_empty() && pr.author == me;
+    let relation = if (!branch.is_empty() && pr.head_ref == branch)
+        || (by_me && (created || (branch.is_empty() && opened_since)))
+    {
         Relation::Authored
     } else if mine.is_some() {
         Relation::Reviewed
@@ -444,8 +455,22 @@ pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
     parse_remote(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Current branch of the checkout at `dir`; None when detached or not a git checkout.
+pub fn branch_of(dir: &std::path::Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 const PR_FRAGMENT: &str = "fragment Pr on PullRequest {
-  number url title state isDraft updatedAt headRefName additions deletions mergeable
+  number url title state isDraft createdAt updatedAt headRefName additions deletions mergeable
   author { login }
   reviewDecision
   comments { totalCount }
@@ -538,6 +563,14 @@ pub struct Entry {
     /// why there is no data: no access, not found, …; empty = ok
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+}
+
+impl Entry {
+    /// GitHub answered that the PR / issue doesn't exist (or isn't visible to this token),
+    /// unlike an outage or a rate limit, which say nothing about it.
+    pub fn missing(&self) -> bool {
+        self.error == "not found" || self.error.starts_with("Could not resolve")
+    }
 }
 
 /// Fetched targets by `Target::key`.
@@ -1478,9 +1511,9 @@ mod tests {
 
     #[test]
     fn classify_groups() {
-        let c = |j: &str| classify(&pr(j), "me", "", "").group;
+        let c = |j: &str| classify(&pr(j), "me", "", "", false).group;
         assert_eq!(
-            classify(&pr(PR47), "me", "", "").group,
+            classify(&pr(PR47), "me", "", "", false).group,
             Group::ChangesRequested
         );
         let ci_failing = format!(
@@ -1523,29 +1556,94 @@ mod tests {
             "commits":{"nodes":[{"commit":{"committedDate":"2026-10-27T11:00:00Z"}}]}}"#;
         let since = "2026-10-27T08:00:00+00:00";
         // own branch wins over anything else
-        let own = classify(&pr(reviewed), "me", "other", since);
+        let own = classify(&pr(reviewed), "me", "other", since, false);
         assert_eq!((own.relation, own.re_review), (Relation::Authored, false));
         // reviewed in this session, then the author pushed → re-review
-        let rv = classify(&pr(reviewed), "me", "feat/x", since);
+        let rv = classify(&pr(reviewed), "me", "feat/x", since, false);
         assert_eq!((rv.relation, rv.re_review), (Relation::Reviewed, true));
         // review before the session started → only viewed
-        let old = classify(&pr(reviewed), "me", "feat/x", "2026-10-27T10:30:00+00:00");
+        let old = classify(
+            &pr(reviewed),
+            "me",
+            "feat/x",
+            "2026-10-27T10:30:00+00:00",
+            false,
+        );
         assert_eq!((old.relation, old.re_review), (Relation::Viewed, false));
         // someone else's review only → viewed
-        let other = classify(&pr(reviewed), "bob", "feat/x", since);
+        let other = classify(&pr(reviewed), "bob", "feat/x", since, false);
         assert_eq!(other.relation, Relation::Viewed);
         // no push after the review → no re-review; merged → no re-review
         let quiet = reviewed.replace("11:00:00Z", "09:30:00Z");
-        assert!(!classify(&pr(&quiet), "me", "feat/x", since).re_review);
+        assert!(!classify(&pr(&quiet), "me", "feat/x", since, false).re_review);
         let merged = reviewed.replace(r#""OPEN""#, r#""MERGED""#);
-        assert!(!classify(&pr(&merged), "me", "feat/x", since).re_review);
+        assert!(!classify(&pr(&merged), "me", "feat/x", since, false).re_review);
         // a pending (unsubmitted) review doesn't count
         let pending =
             r#"{"state":"OPEN","reviews":{"nodes":[{"author":{"login":"me"},"state":"PENDING"}]}}"#;
         assert_eq!(
-            classify(&pr(pending), "me", "x", "").relation,
+            classify(&pr(pending), "me", "x", "", false).relation,
             Relation::Viewed
         );
+    }
+
+    #[test]
+    fn classify_owns_prs_the_session_opened() {
+        let j = |author: &str, created: &str| {
+            pr(&format!(
+                r#"{{"state":"OPEN","headRefName":"feat/y","author":{{"login":"{author}"}},
+                "createdAt":"{created}"}}"#
+            ))
+        };
+        let since = "2026-10-27T08:00:00+00:00";
+        let new = "2026-10-27T09:00:00Z";
+        let old = "2026-10-26T09:00:00Z";
+        let rel = |p: &Status, branch, created| classify(p, "me", branch, since, created).relation;
+        // transcript provenance works whatever the branch and the age
+        assert_eq!(rel(&j("me", old), "feat/x", true), Relation::Authored);
+        assert_eq!(rel(&j("me", old), "", true), Relation::Authored);
+        // no branch: opened by me during the session
+        assert_eq!(rel(&j("me", new), "", false), Relation::Authored);
+        // my older PR, or another session's on its own branch, was only looked at
+        assert_eq!(rel(&j("me", old), "", false), Relation::Viewed);
+        assert_eq!(rel(&j("me", new), "feat/x", false), Relation::Viewed);
+        // someone else's PR is never ours, even mentioned next to `gh pr create`
+        assert_eq!(rel(&j("ivan", new), "", true), Relation::Viewed);
+        assert_eq!(
+            classify(&j("", new), "", "", since, true).relation,
+            Relation::Viewed,
+            "not connected: no login to compare"
+        );
+    }
+
+    #[test]
+    fn missing_is_only_a_not_found_answer() {
+        let e = |error: &str| Entry {
+            error: error.into(),
+            ..Default::default()
+        };
+        assert!(e("not found").missing());
+        assert!(e("Could not resolve to a Repository with the name 'o/r'.").missing());
+        assert!(!e("API rate limit exceeded").missing());
+        assert!(!e("").missing());
+    }
+
+    #[test]
+    fn branch_of_reads_the_checkout() {
+        let dir = std::env::temp_dir().join(format!("pa-branch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |a: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(a)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(branch_of(&dir.join("nope")), None);
+        git(&["init", "-q", "-b", "feat/z"]);
+        assert_eq!(branch_of(&dir).as_deref(), Some("feat/z"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

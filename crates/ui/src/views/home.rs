@@ -265,6 +265,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             updated_at: String::new(),
+            created_at: String::new(),
             comments: 0,
             review_requests: vec![],
             reviews: vec![],

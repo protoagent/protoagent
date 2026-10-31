@@ -18,6 +18,9 @@ pub struct Artifact {
     /// ссылка пришла гиперссылкой терминала (OSC 8), а не из текста
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hyper: bool,
+    /// the session opened this PR itself (seen in its transcript)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
 }
 
 #[derive(Debug)]
@@ -290,6 +293,7 @@ impl Extractor {
                         last_seen: now.clone(),
                         count: 1,
                         hyper,
+                        created: false,
                     });
                 }
             }
@@ -426,6 +430,7 @@ pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
                 last_seen: ts.into(),
                 count: 1,
                 hyper: true,
+                created: false,
             });
         }
     };
@@ -433,6 +438,9 @@ pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
         let u = u.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
         add(link_kind(u), u, u.into(), ts);
     };
+    // tool calls that open a PR, and the URLs their results printed
+    let mut opening: Vec<String> = Vec::new();
+    let mut opened: Vec<String> = Vec::new();
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -455,6 +463,11 @@ pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
                 }
                 Some("tool_use") => {
                     let input = &b["input"];
+                    let name = b["name"].as_str().unwrap_or_default();
+                    let command = input["command"].as_str().unwrap_or_default();
+                    if name.ends_with("create_pull_request") || command.contains("gh pr create") {
+                        opening.extend(b["id"].as_str().map(String::from));
+                    }
                     match b["name"].as_str() {
                         Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit") => {
                             if let Some(f) = input["file_path"]
@@ -473,13 +486,20 @@ pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
                     }
                 }
                 Some("tool_result") => {
+                    let made = opening.iter().any(|id| b["tool_use_id"] == id.as_str());
                     for m in gh.find_iter(&b["content"].to_string()) {
                         link(m.as_str(), ts, &mut add);
+                        if made {
+                            opened.push(m.as_str().to_string());
+                        }
                     }
                 }
                 _ => {}
             }
         }
+    }
+    for a in out.iter_mut().filter(|a| opened.contains(&a.url)) {
+        a.created = true;
     }
     out
 }

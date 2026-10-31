@@ -598,6 +598,30 @@ fn transcript_artifacts_take_text_links_files_and_gh_output() {
 }
 
 #[test]
+fn transcript_marks_prs_the_session_opened() {
+    let dir = temp_home("transcript-opened");
+    let p = dir.join("s.jsonl");
+    let lines = [
+        r#"{"type":"assistant","timestamp":"t1","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"gh pr create --base main"}}]}}"#,
+        r#"{"type":"user","timestamp":"t2","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"https://github.com/o/r/pull/7"}]}}"#,
+        r#"{"type":"assistant","timestamp":"t3","message":{"content":[{"type":"tool_use","id":"u2","name":"Bash","input":{"command":"gh pr view 8"}}]}}"#,
+        r#"{"type":"user","timestamp":"t4","message":{"content":[{"type":"tool_result","tool_use_id":"u2","content":"https://github.com/o/r/pull/8"}]}}"#,
+    ];
+    std::fs::write(&p, lines.join("\n")).unwrap();
+    let got: Vec<_> = protoagent_core::extract::transcript_artifacts(&p)
+        .into_iter()
+        .map(|a| (a.url, a.created))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("https://github.com/o/r/pull/7".to_string(), true),
+            ("https://github.com/o/r/pull/8".to_string(), false),
+        ]
+    );
+}
+
+#[test]
 fn subagent_counts_total_and_recently_written() {
     use std::time::{Duration, SystemTime};
     let dir = temp_home("subagents");
