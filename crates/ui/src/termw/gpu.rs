@@ -2,7 +2,8 @@
 //! the cursor as instanced draws, glyphs rasterized once into an atlas. The canvas stacked on
 //! top keeps input, the hover link and the scrollbar.
 
-use super::{build_lines, Run, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use super::{Run, Snapshot, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use iced::advanced::graphics::text::cosmic_text as ct;
 use iced::advanced::graphics::text::font_system;
@@ -40,7 +41,10 @@ pub struct Grid {
 
 /// Frame of the last content generation: redraws without new output reuse it.
 #[derive(Default)]
-pub struct GridState(RefCell<Option<(u64, Size, Arc<Frame>)>>);
+pub struct GridState {
+    cached: RefCell<Option<(u64, Size, Arc<Frame>)>>,
+    snapshot: RefCell<Snapshot>,
+}
 
 impl<M> shader::Program<M> for Grid {
     type State = GridState;
@@ -52,26 +56,34 @@ impl<M> shader::Program<M> for Grid {
         super::prof::add(&super::prof::LOCK_WAIT_NS, t_wait);
         let t_hold = std::time::Instant::now();
         let size = bounds.size();
-        let mut cached = st.0.borrow_mut();
-        let frame = match &*cached {
-            Some((gen, sz, f)) if *gen == s.gen && *sz == size => Arc::clone(f),
-            _ => {
-                let t = std::time::Instant::now();
-                let f = Arc::new(build_frame(&s, size));
-                super::prof::add(&super::prof::FRAME_NS, t);
-                super::prof::FRAMES.fetch_add(1, super::prof::R);
-                *cached = Some((s.gen, size, Arc::clone(&f)));
-                f
-            }
-        };
-        let primitive = GridPrimitive {
-            pane: Arc::as_ptr(&self.shared) as usize,
-            gen: s.gen,
-            frame,
-            cursor: cursor(&s),
-        };
+        let mut cached = st.cached.borrow_mut();
+        let mut snapshot = st.snapshot.borrow_mut();
+        let hit = cached
+            .as_ref()
+            .filter(|(gen, sz, _)| *gen == s.gen && *sz == size)
+            .map(|(_, _, f)| Arc::clone(f));
+        let t_frame = std::time::Instant::now();
+        if hit.is_none() {
+            snapshot.capture(&s, s.rows().min((size.height / CELL_H) as usize + 1));
+        }
+        let gen = s.gen;
+        let cursor = cursor(&s);
+        let pane = Arc::as_ptr(&self.shared) as usize;
         super::prof::add(&super::prof::LOCK_HOLD_NS, t_hold);
-        primitive
+        drop(s);
+        let frame = hit.unwrap_or_else(|| {
+            let f = Arc::new(build_frame(&snapshot, size));
+            super::prof::add(&super::prof::FRAME_NS, t_frame);
+            super::prof::FRAMES.fetch_add(1, super::prof::R);
+            *cached = Some((gen, size, Arc::clone(&f)));
+            f
+        });
+        GridPrimitive {
+            pane,
+            gen,
+            frame,
+            cursor,
+        }
     }
 }
 
@@ -116,9 +128,36 @@ fn style_of(run: &Run) -> Style {
     }
 }
 
-fn build_frame(s: &TermShared, size: Size) -> Frame {
-    let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+/// Rects of a finished run: background, then underline and strikeout.
+fn push_run_rects(f: &mut Frame, row: usize, run: &Run) {
+    let y = PAD_Y + row as f32 * CELL_H;
+    let w = run.len as f32 * CELL_W;
+    let x = PAD_X + run.col as f32 * CELL_W;
+    if run.bg != BG {
+        f.rects.push(Rect {
+            x,
+            y,
+            w,
+            h: CELL_H,
+            color: run.bg,
+        });
+    }
+    for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+        if on {
+            f.rects.push(Rect {
+                x,
+                y: y + dy,
+                w,
+                h: 1.0,
+                color: run.fg,
+            });
+        }
+    }
+}
+
+fn build_frame(snap: &Snapshot, size: Size) -> Frame {
     let mut f = Frame::default();
+    f.glyphs.reserve(snap.cells.len());
     f.rects.push(Rect {
         x: 0.0,
         y: 0.0,
@@ -126,44 +165,44 @@ fn build_frame(s: &TermShared, size: Size) -> Frame {
         h: size.height,
         color: BG,
     });
-    for (row, runs) in build_lines(s, rows).iter().enumerate() {
-        let y = PAD_Y + row as f32 * CELL_H;
-        for run in runs {
-            if run.bg != BG {
-                f.rects.push(Rect {
-                    x: PAD_X + run.col as f32 * CELL_W,
-                    y,
-                    w: run.len as f32 * CELL_W,
-                    h: CELL_H,
-                    color: run.bg,
-                });
-            }
-            let w = run.len as f32 * CELL_W;
-            let x = PAD_X + run.col as f32 * CELL_W;
-            for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
-                if on {
-                    f.rects.push(Rect {
-                        x,
-                        y: y + dy,
-                        w,
-                        h: 1.0,
-                        color: run.fg,
-                    });
+    let mut open: Option<(usize, Run)> = None;
+    for cell in &snap.cells {
+        let row = (cell.point.line.0 + snap.display_offset) as usize;
+        if let Some((r, run)) = open.filter(|(r, _)| *r != row) {
+            push_run_rects(&mut f, r, &run);
+            open = None;
+        }
+        // a wide char (CJK, emoji) takes two cells; the spacer only widens its run
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if let Some((_, run)) = &mut open {
+                if run.col + run.len == cell.point.column.0 {
+                    run.len += 1;
                 }
             }
-            let style = style_of(run);
-            for (c, &col) in run.text.chars().zip(&run.cols) {
-                if c != ' ' {
-                    f.glyphs.push(Glyph {
-                        c,
-                        style,
-                        x: PAD_X + col as f32 * CELL_W,
-                        y,
-                        color: run.fg,
-                    });
+            continue;
+        }
+        let (next, c) = Run::of(cell, snap.selection);
+        match &mut open {
+            Some((_, run)) if run.joins(&next) => run.len += 1,
+            _ => {
+                if let Some((r, run)) = open {
+                    push_run_rects(&mut f, r, &run);
                 }
+                open = Some((row, next));
             }
         }
+        if c != ' ' {
+            f.glyphs.push(Glyph {
+                c,
+                style: style_of(&next),
+                x: PAD_X + next.col as f32 * CELL_W,
+                y: PAD_Y + row as f32 * CELL_H,
+                color: next.fg,
+            });
+        }
+    }
+    if let Some((r, run)) = open {
+        push_run_rects(&mut f, r, &run);
     }
     f
 }
@@ -994,13 +1033,201 @@ impl shader::Pipeline for Pipeline {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{blend, color_of, SELECTION};
     use super::*;
+
+    fn snapshot_frame(s: &TermShared, size: Size) -> Frame {
+        let mut snap = Snapshot::default();
+        snap.capture(s, s.rows().min((size.height / CELL_H) as usize + 1));
+        build_frame(&snap, size)
+    }
+
+    /// The frame builder as it was under the lock: cells straight from the grid, runs with
+    /// their own text. Kept as the reference for `snapshot_frame_matches_direct_build`.
+    fn direct_frame(s: &TermShared, size: Size) -> Frame {
+        struct OldRun {
+            col: usize,
+            len: usize,
+            text: String,
+            fg: Color,
+            bg: Color,
+            bold: bool,
+            italic: bool,
+            underline: bool,
+            strike: bool,
+            cols: Vec<usize>,
+        }
+        let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+        let rc = s.term.renderable_content();
+        let display_offset = rc.display_offset as i32;
+        let sel = rc.selection;
+        let mut lines: Vec<Vec<OldRun>> = (0..rows).map(|_| Vec::new()).collect();
+        for indexed in rc.display_iter {
+            let point = indexed.point;
+            let vrow = point.line.0 + display_offset;
+            if vrow < 0 || vrow as usize >= rows {
+                continue;
+            }
+            let runs = &mut lines[vrow as usize];
+            let col = point.column.0;
+            let cell = indexed.cell;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if let Some(run) = runs.last_mut() {
+                    if run.col + run.len == col {
+                        run.len += 1;
+                    }
+                }
+                continue;
+            }
+            let (mut fg, mut bg) = (
+                color_of(&cell.fg, true, cell.flags.contains(Flags::DIM)),
+                color_of(&cell.bg, false, false),
+            );
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if sel.is_some_and(|r| r.contains(point)) {
+                bg = blend(bg, SELECTION);
+            }
+            let c = if cell.flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            };
+            let (bold, italic) = (
+                cell.flags.contains(Flags::BOLD),
+                cell.flags.contains(Flags::ITALIC),
+            );
+            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
+            let strike = cell.flags.contains(Flags::STRIKEOUT);
+            match runs.last_mut() {
+                Some(r)
+                    if r.fg == fg
+                        && r.bg == bg
+                        && r.bold == bold
+                        && r.italic == italic
+                        && r.underline == underline
+                        && r.strike == strike
+                        && r.col + r.len == col =>
+                {
+                    r.text.push(c);
+                    r.cols.push(col);
+                    r.len += 1;
+                }
+                _ => runs.push(OldRun {
+                    col,
+                    len: 1,
+                    text: c.to_string(),
+                    fg,
+                    bg,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                    cols: vec![col],
+                }),
+            }
+        }
+        let mut f = Frame::default();
+        f.rects.push(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: size.width,
+            h: size.height,
+            color: BG,
+        });
+        for (row, runs) in lines.iter().enumerate() {
+            let y = PAD_Y + row as f32 * CELL_H;
+            for run in runs {
+                let x = PAD_X + run.col as f32 * CELL_W;
+                let w = run.len as f32 * CELL_W;
+                if run.bg != BG {
+                    f.rects.push(Rect {
+                        x,
+                        y,
+                        w,
+                        h: CELL_H,
+                        color: run.bg,
+                    });
+                }
+                for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+                    if on {
+                        f.rects.push(Rect {
+                            x,
+                            y: y + dy,
+                            w,
+                            h: 1.0,
+                            color: run.fg,
+                        });
+                    }
+                }
+                for (c, &col) in run.text.chars().zip(&run.cols) {
+                    if c != ' ' {
+                        f.glyphs.push(Glyph {
+                            c,
+                            style: match (run.bold, run.italic) {
+                                (true, _) => Style::Bold,
+                                (false, true) => Style::Italic,
+                                _ => Style::Regular,
+                            },
+                            x: PAD_X + col as f32 * CELL_W,
+                            y,
+                            color: run.fg,
+                        });
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn snapshot_frame_matches_direct_build() {
+        let mut s = TermShared::new(40, 8);
+        for i in 0..30 {
+            s.feed(format!("history {i}\r\n").as_bytes());
+        }
+        s.feed(
+            "plain \x1b[31mred\x1b[0m \x1b[48;5;22mbg\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        s.feed(
+            "\x1b[1mb\x1b[3mbi\x1b[0m\x1b[3mi\x1b[0m \x1b[4mu\x1b[0m \x1b[9ms\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        s.feed("\x1b[7minv\x1b[0m \x1b[2mdim\x1b[0m \x1b[8mhid\x1b[0m\r\n".as_bytes());
+        s.feed("\x1b[41m日本語\x1b[0m a🙂b \x1b[32m日\x1b[33mx\x1b[0m\r\n".as_bytes());
+        s.feed(b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \xe2\x94\x80\r\n");
+        // a wide char that does not fit wraps and leaves a leading spacer
+        s.feed(format!("{}日\r\n", "w".repeat(39)).as_bytes());
+        let size = Size::new(400.0, 200.0);
+        let same = |s: &TermShared, size: Size, what: &str| {
+            assert_eq!(
+                format!("{:?}", snapshot_frame(s, size)),
+                format!("{:?}", direct_frame(s, size)),
+                "{what}"
+            );
+        };
+        same(&s, size, "colours, styles, wide chars, hyperlink");
+        same(&s, Size::new(400.0, 40.0), "fewer rows than the grid");
+        s.select_span(1, 2, 12);
+        same(&s, size, "selection");
+        s.scroll_display(12);
+        same(&s, size, "scrollback");
+        let f = snapshot_frame(&s, size);
+        assert!(f.glyphs.iter().any(|g| g.c == 'h'), "history is visible");
+        s.select_span(0, 0, 3);
+        same(&s, size, "selection in scrollback");
+        s.scroll_to_bottom();
+        s.feed(b"\x1b[?1049h\x1b[2J\x1b[42malt\x1b[0m");
+        same(&s, size, "alternate screen");
+    }
 
     #[test]
     fn frame_has_backgrounds_and_glyphs() {
         let mut s = TermShared::new(20, 3);
         s.feed(b"ab \x1b[41mX\x1b[0m");
-        let f = build_frame(&s, Size::new(400.0, 100.0));
+        let f = snapshot_frame(&s, Size::new(400.0, 100.0));
         // full background + red cell behind X
         assert_eq!(f.rects.len(), 2);
         // spaces are not glyphs
@@ -1013,7 +1240,7 @@ mod tests {
     fn underline_is_a_rect() {
         let mut s = TermShared::new(20, 3);
         s.feed(b"\x1b[4mU\x1b[0m");
-        let f = build_frame(&s, Size::new(400.0, 100.0));
+        let f = snapshot_frame(&s, Size::new(400.0, 100.0));
         // background + underline under U
         assert_eq!(f.rects.len(), 2);
         assert_eq!(f.rects[1].h, 1.0);
