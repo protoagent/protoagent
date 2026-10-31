@@ -2,7 +2,7 @@
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
-use crate::w::{self, Kind as B};
+use crate::w;
 use crate::{App, Conn, InspectorTab, Msg, Screen, TermScreen};
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
@@ -87,50 +87,6 @@ fn drag_handle<'a>(left: bool) -> El<'a> {
     .into()
 }
 
-/// Иконка-кнопка с подсказкой при наведении.
-fn icon_btn<'a>(glyph: &'a str, hint: &'a str, m: Msg) -> El<'a> {
-    hinted(
-        w::btn_text(glyph, 14.0, B::Ghost)
-            .on_press(m)
-            .padding([1, 6])
-            .into(),
-        hint,
-    )
-}
-
-/// Значок ресурса в шапке панели: глиф + значение, подсказка при наведении.
-fn res_stat<'a>(glyph: &'a str, value: String, hint: &'a str) -> El<'a> {
-    hinted(
-        row![
-            w::t(glyph, 12.0, theme::FG_FAINT),
-            w::t(value, 11.0, theme::FG_DIM).font(theme::MONO)
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center)
-        .into(),
-        hint,
-    )
-}
-
-fn hinted<'a>(el: El<'a>, hint: impl Into<String>) -> El<'a> {
-    iced::widget::tooltip(
-        el,
-        container(w::t(hint, 11.0, theme::FG))
-            .padding([3, 8])
-            .style(|_| container::Style {
-                background: Some(theme::BG_RAISE.into()),
-                border: iced::Border {
-                    color: theme::BORDER,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            }),
-        iced::widget::tooltip::Position::Bottom,
-    )
-    .into()
-}
-
 fn loading<'a>() -> El<'a> {
     container(w::t("loading…", 13.0, theme::FG_DIM))
         .padding(18)
@@ -138,47 +94,6 @@ fn loading<'a>() -> El<'a> {
 }
 
 // ═══ helpers ═══
-
-/// Иконка агента в таблице; имя — в подсказке.
-fn agent_glyph(agent: &str) -> String {
-    if agent.starts_with("claude") {
-        "✻".into()
-    } else if agent.starts_with("opencode") {
-        "oc".into()
-    } else {
-        agent.chars().next().unwrap_or('?').to_uppercase().collect()
-    }
-}
-
-/// Agent icon: a small rounded square with `agent_glyph` (mockup `.ag.sm`);
-/// claude terracotta, opencode light, others grey. Name in the tooltip.
-fn agent_badge<'a>(agent: &str) -> El<'a> {
-    let (bg, fg) = if agent.starts_with("claude") {
-        (theme::AGENT_CLAUDE, theme::AGENT_CLAUDE_FG)
-    } else if agent.starts_with("opencode") {
-        (theme::S12, theme::S1)
-    } else {
-        (theme::S5, theme::S12)
-    };
-    let g = agent_glyph(agent);
-    let size = if g.chars().count() > 1 { 7.5 } else { 10.0 };
-    hinted(
-        container(w::bold(g, size, fg))
-            .center(15)
-            .style(move |_| container::Style {
-                background: Some(bg.into()),
-                border: iced::border::rounded(4),
-                ..Default::default()
-            })
-            .into(),
-        agent.to_string(),
-    )
-}
-
-/// A full-width line cut with "…" by the real text width, in the given font (cached).
-fn fit_text_font<'a>(s: String, size: f32, color: iced::Color, font: iced::Font) -> El<'a> {
-    components::fit(s, size, color, font)
-}
 
 pub fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {

@@ -66,14 +66,6 @@ impl ProjectState {
     }
 }
 
-/// The word next to the dot: the state's label, or "exit N" for an error.
-pub fn state_word(state: SessionState, info: Option<&SessionInfo>) -> String {
-    match (state, info) {
-        (SessionState::Error, Some(i)) => format!("exit {}", i.exit_code),
-        _ => state.label().into(),
-    }
-}
-
 /// Карточка проекта на Home / пункт рельса.
 #[derive(Debug, Clone, Default)]
 pub struct HomeCard {
@@ -746,17 +738,6 @@ mod tests {
         let ui: UiState = serde_json::from_str(r#"{"rail_open":false}"#).expect("old ui.json");
         assert!(ui.seen_ready.is_empty());
         assert!(!ui.rail_open);
-    }
-
-    #[test]
-    fn state_word_texts() {
-        let failed = SessionInfo {
-            status: protoagent_protocol::Status::Failed,
-            exit_code: 1,
-            ..Default::default()
-        };
-        assert_eq!(state_word(SessionState::Error, Some(&failed)), "exit 1");
-        assert_eq!(state_word(SessionState::Ready, None), "ready");
     }
 
     fn card(path: &str, ids: &[&str]) -> HomeCard {

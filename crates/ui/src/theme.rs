@@ -134,7 +134,6 @@ pub const BG_DEEP: Color = RAISED;
 pub const BG_RAISE: Color = OVERLAY;
 pub const BG_HOVER: Color = HOVER;
 pub const BG_ROW_HOVER: Color = HOVER;
-pub const BG_CARD_DEFAULT: Color = RUN_B;
 pub const BORDER: Color = LINE;
 pub const BORDER_SOFT: Color = LINE;
 
@@ -167,10 +166,6 @@ pub const PANEL_YELLOW_BG: Color = WAIT_B;
 pub const PANEL_YELLOW_EDGE: Color = LINE;
 /// затемнение под палитрой/модалкой
 pub const BACKDROP: Color = SCRIM;
-/// Claude's terracotta on the agent badge; B4 makes the badge neutral in a later stage
-pub const AGENT_CLAUDE: Color = color(0xd9, 0x77, 0x57);
-/// text on the Claude agent badge
-pub const AGENT_CLAUDE_FG: Color = Color::WHITE;
 
 /// ANSI 0–15 Warp Dark: обычные, затем яркие.
 pub const ANSI: [Color; 16] = [

@@ -44,6 +44,15 @@ pub enum InspectorTab {
     Events,
 }
 
+/// Project screen tabs (B4)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectTab {
+    #[default]
+    Sessions,
+    Roles,
+    History,
+}
+
 #[derive(Debug, Clone)]
 pub struct Event {
     pub time: String,
@@ -189,6 +198,7 @@ pub enum Msg {
     CopyText(String, &'static str),
     /// open (Some(assignment id)) / close the `⋯` menu of a sessions table row
     RowMenu(Option<String>),
+    ProjectTab(ProjectTab),
     OpenUrl(String),
     /// GitHub token chain walked (+ the disk cache on the first run)
     GhConnected(
@@ -334,6 +344,7 @@ pub struct App {
     pub live: ProjectState,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<String>,
+    pub project_tab: ProjectTab,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     pub window_w: f32,
@@ -394,6 +405,7 @@ impl Default for App {
             proj_hover: None,
             live: ProjectState::default(),
             row_menu: None,
+            project_tab: ProjectTab::default(),
             selected: None,
             window_w: 1440.0,
             scale: data::default_scale(),
@@ -692,6 +704,10 @@ impl App {
                 if self.insp_tail.0 == key {
                     self.insp_tail.1 = lines;
                 }
+                Task::none()
+            }
+            Msg::ProjectTab(t) => {
+                self.project_tab = t;
                 Task::none()
             }
             msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
