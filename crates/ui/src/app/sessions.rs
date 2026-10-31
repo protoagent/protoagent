@@ -42,13 +42,10 @@ impl App {
             } => {
                 let verb = if fork { "fork" } else { "resume" };
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
-                let args = if agent.starts_with("claude") {
-                    self.launch.args()
-                } else {
-                    Vec::new()
-                };
+                let args = self.launch.args(&agent);
+                let mem_max = self.launch.mem_max.clone();
                 perform(
-                    move || adopt_session(&path, &agent, &id, &title, fork, args),
+                    move || adopt_session(&path, &agent, &id, &title, fork, args, mem_max),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -57,11 +54,9 @@ impl App {
             }
             Msg::NewAdhoc { path, agent } => {
                 self.push_event(&format!("starting {agent}…"), None);
-                // флаги — claude-специфичные; другим агентам не передаём
-                let opts = agent.starts_with("claude").then(|| self.launch.clone());
-                let worktree = self.launch.worktree;
+                let opts = self.launch.clone();
                 perform(
-                    move || new_adhoc_session(&path, &agent, opts, worktree),
+                    move || new_adhoc_session(&path, &agent, opts),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -340,17 +335,21 @@ pub(crate) fn step<'a>(
 pub(crate) fn new_adhoc_session(
     path: &str,
     agent: &str,
-    opts: Option<data::LaunchOpts>,
-    worktree: bool,
+    opts: data::LaunchOpts,
 ) -> anyhow::Result<(String, String)> {
     let spec = protoagent_protocol::NewAssignment {
         name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
         unique_name: true,
         agent: agent.to_string(),
         adhoc: true,
-        args: opts.as_ref().map(|o| o.args()).unwrap_or_default(),
-        prompt: opts.map(|o| o.prompt).unwrap_or_default(),
-        worktree,
+        args: opts.args(agent),
+        prompt: if data::claude_only(agent) {
+            opts.prompt
+        } else {
+            String::new()
+        },
+        worktree: opts.worktree,
+        mem_max: opts.mem_max,
         ..Default::default()
     };
     // OpenTerminal starts it right after (ensure + the id the daemon assigns)
@@ -375,6 +374,7 @@ pub(crate) fn adopt_session(
     title: &str,
     fork: bool,
     args: Vec<String>,
+    mem_max: String,
 ) -> anyhow::Result<(String, String)> {
     if !fork {
         let store = Store::open(path)?;
@@ -395,6 +395,7 @@ pub(crate) fn adopt_session(
         // роль назначает пользователь (Pin), открытый разговор — без роли
         adhoc: true,
         args,
+        mem_max,
         ..Default::default()
     };
     let a = protoagent_core::daemon::new_assignment(

@@ -62,7 +62,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
     } else {
         (s.as_str(), 1)
     };
-    num.trim().parse::<u64>().ok().map(|n| n * mult)
+    num.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
 /// Обёртка командной строки под бюджет (для sh -c).
@@ -115,6 +115,7 @@ mod tests {
         assert_eq!(parse_size("512M"), Some(512 * 1024 * 1024));
         assert_eq!(parse_size("1024K"), Some(1024 * 1024));
         assert_eq!(parse_size("123"), Some(123));
+        assert_eq!(parse_size("99999999999G"), None);
     }
 
     #[test]
