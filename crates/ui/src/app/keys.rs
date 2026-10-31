@@ -146,11 +146,17 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Esc", "close palette / dialog"),
 ];
 
-/// `KEYS` actions that work today; the rest belong to later stages (peek, PR screen, `?` sheet)
+/// `KEYS` actions that work today; the rest belong to later stages (PR screen, `?` sheet)
 /// and their keys still reach the terminal or nothing.
 const BOUND: &[Action] = &[
     Action::StepSession,
     Action::SessionByNumber,
+    Action::NextNeedsMe,
+    Action::PrevNeedsMe,
+    Action::OpenPeek,
+    Action::Close,
+    Action::PickAnswer,
+    Action::SendReply,
     Action::OpenTerminal,
     Action::NewTerminal,
     Action::ToggleInspector,
@@ -213,10 +219,32 @@ impl App {
                 let (path, id) = self.selected.clone()?;
                 Some(Msg::OpenTerminal { path, id })
             }
+            Action::NextNeedsMe => Some(Msg::PeekStep(1)),
+            Action::PrevNeedsMe => Some(Msg::PeekStep(-1)),
+            Action::OpenPeek => {
+                let (_, id) = self.selected.clone()?;
+                Some(Msg::PeekAt(id))
+            }
+            Action::Close => (self.overlay != Overlay::Closed).then_some(Msg::OverlayClose),
+            Action::PickAnswer => {
+                let (key, _) = self.peek_options().into_iter().nth(h.n as usize - 1)?;
+                Some(Msg::PeekSend(key))
+            }
+            Action::SendReply => Some(Msg::PeekSubmit),
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::ToggleInspector),
             Action::Search => Some(Msg::PaletteOpen),
             _ => None,
+        }
+    }
+
+    /// An overlay takes the keys from a terminal under it.
+    fn key_ctx(&self) -> Ctx {
+        match &self.overlay {
+            Overlay::Peek(_) => Ctx::Peek,
+            Overlay::Queue => Ctx::Screen,
+            Overlay::Closed if self.screen == Screen::Terminal => Ctx::Terminal,
+            Overlay::Closed => Ctx::Screen,
         }
     }
 
@@ -243,11 +271,7 @@ impl App {
             }
             return Task::none();
         }
-        let ctx = if self.screen == Screen::Terminal {
-            Ctx::Terminal
-        } else {
-            Ctx::Screen
-        };
+        let ctx = self.key_ctx();
         if let Some(h) = keys_table::hit(&key, &typed, m, ctx).filter(|h| BOUND.contains(&h.action))
         {
             return self.action_msg(h).map_or(Task::none(), Task::done);
@@ -255,7 +279,7 @@ impl App {
         if let Some(msg) = self.hotkey(&key, m) {
             return Task::done(msg);
         }
-        if self.screen == Screen::Terminal {
+        if ctx == Ctx::Terminal {
             if ctrl && m.shift() {
                 return Task::none(); // прочие Ctrl+Shift — сочетания приложения
             }
@@ -370,10 +394,23 @@ mod tests {
     }
 
     #[test]
+    fn overlay_takes_keys_from_the_terminal() {
+        let mut app = App {
+            screen: Screen::Terminal,
+            ..App::default()
+        };
+        assert_eq!(app.key_ctx(), Ctx::Terminal);
+        app.overlay = Overlay::Queue;
+        assert_eq!(app.key_ctx(), Ctx::Screen);
+        app.overlay = Overlay::Peek("s".into());
+        assert_eq!(app.key_ctx(), Ctx::Peek);
+    }
+
+    #[test]
     fn settings_list_shape() {
         let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 19);
+        assert_eq!(list.len(), 25);
         assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[18], ("Esc", "close palette / dialog"));
+        assert_eq!(list[24], ("Esc", "close palette / dialog"));
     }
 }

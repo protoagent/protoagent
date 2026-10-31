@@ -79,8 +79,8 @@ pub(super) fn header(app: &App) -> El<'_> {
     .into()
 }
 
-/// "◯ 3 waiting ◆ 1 error ■ 1 ready" + the next-needs-me key; a click selects the most
-/// urgent session. Neutral: the colour is in the marks only.
+/// "◯ 3 waiting ◆ 1 error ■ 1 ready" + the next-needs-me key; a click opens the queue.
+/// Neutral: the colour is in the marks only.
 fn attention(app: &App) -> El<'_> {
     let nm = needs_me(app, &app.rail_cards());
     let mut r = row![].spacing(SP3).align_y(Alignment::Center);
@@ -99,12 +99,6 @@ fn attention(app: &App) -> El<'_> {
         );
     }
     r = r.push(kbd(key_of(Action::NextNeedsMe)));
-    let top = nm.first().and_then(|(id, _)| {
-        app.flat_sessions()
-            .into_iter()
-            .find(|(_, x)| x == id)
-            .map(|(path, id)| Msg::SelectSession { path, id })
-    });
     button(container(r).height(Length::Fill).align_y(Alignment::Center))
         .height(H_CTL)
         .padding(Padding::from([0.0, SP2]).left(SP3))
@@ -120,7 +114,7 @@ fn attention(app: &App) -> El<'_> {
             ),
             ..Default::default()
         })
-        .on_press_maybe(top)
+        .on_press(Msg::ToggleQueue)
         .into()
 }
 

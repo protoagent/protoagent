@@ -905,7 +905,7 @@ fn color_of(c: &VtColor, is_fg: bool, dim: bool) -> Color {
     }
 }
 
-fn indexed_color(i: u8) -> Color {
+pub fn indexed_color(i: u8) -> Color {
     match i {
         0..=15 => crate::theme::ANSI[i as usize],
         // xterm 6×6×6 куб: уровни 0, 95, 135, 175, 215, 255

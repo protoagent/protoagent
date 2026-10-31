@@ -207,6 +207,20 @@ pub enum Msg {
     ),
     /// one batched GitHub refresh finished
     GhFetched(Box<app::GhFetch>),
+    /// header button: open / close the queue
+    ToggleQueue,
+    OverlayClose,
+    QueueFilter(Option<data::SessionState>),
+    /// peek a session by id
+    PeekAt(String),
+    /// next (+1) / previous (-1) of `needs_me`, in peek
+    PeekStep(i32),
+    PeekScreen(String, Vec<protoagent_protocol::ScreenLine>),
+    /// an answer button: the option's key goes to the agent
+    PeekSend(String),
+    PeekReply(String),
+    /// Enter: send the reply; not waiting — open the terminal
+    PeekSubmit,
     // демон
     StartDaemon,
     RestartDaemon,
@@ -288,6 +302,15 @@ pub enum Msg {
 
 // ═══ приложение ═══
 
+/// What floats over the shell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Overlay {
+    #[default]
+    Closed,
+    Queue,
+    Peek(String),
+}
+
 pub struct App {
     pub screen: Screen,
     pub home: HomeData,
@@ -316,6 +339,12 @@ pub struct App {
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
     /// screen tail of the inspected errored session: (run key, lines)
     pub insp_tail: (String, Vec<(String, bool)>),
+    pub overlay: Overlay,
+    /// queue chip: None = all
+    pub queue_filter: Option<data::SessionState>,
+    pub peek_reply: String,
+    /// last screen of the peeked session: (id, rows)
+    pub peek_screen: (String, Vec<protoagent_protocol::ScreenLine>),
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
@@ -384,6 +413,10 @@ impl Default for App {
             art_filter: None,
             insp_open: Vec::new(),
             insp_tail: Default::default(),
+            overlay: Overlay::default(),
+            queue_filter: None,
+            peek_reply: String::new(),
+            peek_screen: Default::default(),
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
@@ -668,7 +701,12 @@ impl App {
         let tick = matches!(msg, Msg::Tick);
         let mut task = self.handle(msg);
         if tick {
-            task = Task::batch([task, self.gh_poll(), self.insp_tail_poll()]);
+            task = Task::batch([
+                task,
+                self.gh_poll(),
+                self.insp_tail_poll(),
+                self.peek_poll(),
+            ]);
         }
         for st in self.states.values_mut().chain([&mut self.live]) {
             if st.review != self.gh.review {
@@ -732,6 +770,15 @@ impl App {
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
+            msg @ (Msg::ToggleQueue
+            | Msg::OverlayClose
+            | Msg::QueueFilter(..)
+            | Msg::PeekAt(..)
+            | Msg::PeekStep(..)
+            | Msg::PeekScreen(..)
+            | Msg::PeekSend(..)
+            | Msg::PeekReply(..)
+            | Msg::PeekSubmit) => self.handle_queue(msg),
             Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
             msg @ (Msg::GoHome
             | Msg::OpenGeneral
@@ -892,6 +939,7 @@ impl App {
     fn view(&self) -> Element<'_, Msg> {
         let t = std::time::Instant::now();
         let mut layers = vec![views::shell(self)];
+        layers.extend(views::overlay(self));
         if self.palette.open {
             layers.push(palette::view(&self.palette, &self.palette_items()));
         }
