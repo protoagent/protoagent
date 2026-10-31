@@ -534,7 +534,9 @@ impl Manager {
                                 screen.take_bell()
                             };
                             let note = osc.feed(&buf[..n]);
+                            // between turns a bell only says the turn ended, the hook knows more
                             if (bell || note.is_some())
+                                && !session.snapshot().idle
                                 && session.set_waiting(Some(note.as_deref().unwrap_or("")))
                             {
                                 eprintln!(
@@ -684,7 +686,9 @@ impl Manager {
         eprintln!("[state] {name}: hook {kind:?} {message:.80?}");
         let changed = match kind {
             NotifyKind::Wait => s.set_waiting(Some(message)),
-            NotifyKind::Stop => s.set_idle(true) | s.set_waiting(Some(message)),
+            NotifyKind::Stop => {
+                s.set_idle(true) | s.set_waiting(crate::registry::closing_question(message))
+            }
             NotifyKind::Clear => s.set_idle(false) | s.set_waiting(None),
         };
         if changed {

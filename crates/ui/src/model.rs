@@ -29,9 +29,9 @@ impl SessionState {
 }
 
 /// `info` is the daemon's view (None = not running); `in_review` = the session has an open
-/// PR waiting for review. An alive agent between turns that asks nothing (the old "idle") is
-/// `Done`: nothing runs and nothing needs the user. `waiting_since` alone does not mean a
-/// question: a finished turn sets it too, with `idle`.
+/// PR waiting for review. `waiting_since` means a real question: the daemon does not set it
+/// for a finished turn. An alive agent between turns that asks nothing is `Done`: nothing runs
+/// and nothing needs the user.
 pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionState {
     use SessionState::*;
     let Some(i) = info else {
@@ -40,21 +40,21 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionStat
     let alive = matches!(i.status, Status::Running | Status::Restarting);
     match i.status {
         Status::Failed => Error,
-        _ if alive && i.waiting_since.is_empty() && !i.idle => Running,
-        // a question mid-turn outranks an open PR
-        _ if alive && !i.idle => Waiting,
+        // a question outranks an open PR
+        _ if alive && !i.waiting_since.is_empty() => Waiting,
+        _ if alive && !i.idle => Running,
         // an agent that stopped work with a PR open waits for the review rather than for us
         _ if in_review => Ready,
-        _ if alive && !i.waiting_since.is_empty() => Waiting,
         _ => Done,
     }
 }
 
 /// Since when the session is in its state, for "longest waiting first" and `seen_ready`:
-/// the waiting time if it waits (a finished turn sets it too), else when the run ended.
+/// the waiting time if it waits, else when the turn or the run ended.
 pub fn state_since(info: Option<&SessionInfo>) -> &str {
     match info {
         Some(i) if !i.waiting_since.is_empty() => &i.waiting_since,
+        Some(i) if !i.idle_since.is_empty() => &i.idle_since,
         Some(i) => &i.finished_at,
         None => "",
     }
@@ -180,14 +180,14 @@ mod tests {
                 false,
                 Waiting,
             ),
-            // a finished turn with a PR open waits for the review
+            // a question between turns outranks the PR too
             (
                 Some(SessionInfo {
                     waiting_since: w.into(),
                     ..idle.clone()
                 }),
                 true,
-                Ready,
+                Waiting,
             ),
         ];
         for (i, review, want) in cases {
@@ -197,6 +197,19 @@ mod tests {
                 "{i:?} review={review}"
             );
         }
+    }
+
+    /// Each finished turn is a new ready time, so a seen session comes back after the next one.
+    #[test]
+    fn state_since_prefers_the_question_then_the_turn() {
+        let mut i = SessionInfo {
+            finished_at: "t1".into(),
+            idle_since: "t2".into(),
+            ..Default::default()
+        };
+        assert_eq!(state_since(Some(&i)), "t2");
+        i.waiting_since = "t3".into();
+        assert_eq!(state_since(Some(&i)), "t3");
     }
 
     /// A `seen_ready` entry of the same time must not hide a question.

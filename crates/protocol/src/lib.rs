@@ -144,6 +144,9 @@ pub struct SessionInfo {
     /// The agent reports its turns (Claude hooks) and sits between them: alive, not working.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idle: bool,
+    /// When the last turn ended (RFC 3339); "" = none in this run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub idle_since: String,
     /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_total: u64,
@@ -322,7 +325,7 @@ pub enum TermColor {
 pub enum NotifyKind {
     /// the agent asks for something (Claude `Notification` hook)
     Wait,
-    /// the agent finished its turn (Claude `Stop` hook): waiting, then idle once answered
+    /// the agent finished its turn (Claude `Stop` hook): idle; waiting only if it ends on a question
     Stop,
     /// the user answered (Claude `UserPromptSubmit` hook)
     Clear,

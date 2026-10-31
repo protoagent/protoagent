@@ -106,13 +106,31 @@ kind = "none"
     let s = wait("Notify wait", &waiting);
     assert_eq!(s.waiting_msg, "Claude needs your permission");
 
-    // Stop: the turn ended — waiting, and idle once the user answers; a prompt makes it busy
+    // Stop: the turn ended, nothing is asked; a prompt makes it busy
     notify(&mut c, NotifyKind::Clear, "");
     wait("prompt: busy", &|s| !waiting(s) && !s.idle);
     notify(&mut c, NotifyKind::Stop, "done");
-    wait("Stop: waiting and idle", &|s| waiting(s) && s.idle);
+    let s = wait("Stop: idle, not waiting", &|s| !waiting(s) && s.idle);
+    assert!(!s.idle_since.is_empty());
+    // a notification at the end of the turn is not a question
+    c.input("w", b"after stop\r").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    wait("idle ignores OSC 9", &|s| !waiting(s) && s.idle);
+
+    // a turn that ends on a question waits for the answer
+    notify(
+        &mut c,
+        NotifyKind::Stop,
+        "Plan is ready.\n\n**Merge it?**\n",
+    );
+    let s = wait("Stop with a question", &|s| waiting(s) && s.idle);
+    assert_eq!(s.waiting_msg, "**Merge it?**");
     c.input("w", b"\x15\r").unwrap();
     wait("answered: idle", &|s| !waiting(s) && s.idle);
+
+    // a menu between turns still counts
+    notify(&mut c, NotifyKind::Wait, "Claude needs your permission");
+    wait("Notify wait while idle", &|s| waiting(s) && s.idle);
 
     manager.delete("w").unwrap();
 }

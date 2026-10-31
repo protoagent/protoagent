@@ -2,7 +2,7 @@
 //! `TermShared`, input and resizes to the PTY, reconnect by cursor, synchronized-output
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
-use crate::app::ensure_and_record;
+use crate::app::ensure_unless_failed;
 use crate::Msg;
 use protoagent_protocol::client::Connection;
 use protoagent_ui_lib::termw::{self, TermShared};
@@ -66,6 +66,11 @@ impl std::hash::Hash for TermSub {
 /// daemon yet. Not found means deleted only for a session seen before, or after this long.
 const ENSURE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A key resumes a stopped session; a failed one restarts only by the explicit Restart.
+pub(crate) fn key_resumes(status: &str) -> bool {
+    status != protoagent_protocol::Status::Failed.as_str()
+}
+
 fn session_gone(attached: bool, waited: std::time::Duration) -> bool {
     attached || waited >= ENSURE_WAIT
 }
@@ -91,7 +96,7 @@ fn worker_loop(
             continue;
         };
         if restart_ok {
-            let _ = ensure_and_record(&workdir, &id);
+            let _ = ensure_unless_failed(&workdir, &id);
         }
         let t_attach = std::time::Instant::now();
         let mut fed = 0usize;
@@ -124,6 +129,7 @@ fn worker_loop(
         const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
         let mut dirty = false;
         let mut last_sent = std::time::Instant::now() - FRAME;
+        let mut exit_status = String::new();
         let exited = loop {
             loop {
                 match cmd_rx.try_recv() {
@@ -181,6 +187,7 @@ fn worker_loop(
                     s.focused = focused;
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
+                    exit_status.clone_from(&status);
                     let _ = tx.send(Msg::TermConn(
                         id.clone(),
                         Conn::Exited {
@@ -227,10 +234,12 @@ fn worker_loop(
             std::thread::sleep(std::time::Duration::from_millis(1500));
             continue;
         }
-        // агент завершился: клавиша → resume; Restart снаружи → сессия снова running
+        // the agent exited: a key resumes it unless it failed; an outside Restart makes it
+        // running again
         loop {
             match cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(TermCmd::Wake) => {}
+                Ok(TermCmd::Input(_)) if !key_resumes(&exit_status) => {}
                 Ok(TermCmd::Input(_)) => {
                     restart_ok = true;
                     let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connecting));
@@ -290,6 +299,12 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_key_never_restarts_a_failed_session() {
+        assert!(!key_resumes("failed"));
+        assert!(key_resumes("stopped"));
+    }
 
     /// Ctrl T and split: the pane must survive the attach that beats the session's ensure.
     #[test]

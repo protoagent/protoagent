@@ -867,6 +867,7 @@ mod tests {
             "a question beats a PR"
         );
         p.daemon_status[0].idle = true;
+        p.daemon_status[0].waiting_since.clear();
         assert_eq!(
             p.dot_status(&a),
             SessionState::Ready,
