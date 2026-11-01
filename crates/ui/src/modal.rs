@@ -326,7 +326,8 @@ pub fn view<'a>(
                 notes,
                 hline(),
                 components::label("Keyboard shortcuts"),
-                key_rows,
+                // the list is longer than a laptop window: it scrolls, Close stays in view
+                scrollable(key_rows).height(Length::Fill),
                 buttons("Close", iced::widget::text("").into()),
             ]
             .spacing(SP3)
@@ -391,7 +392,12 @@ pub fn view<'a>(
             } else {
                 Alignment::Center
             })
-            .padding(Padding::ZERO.top(if keys { 120 } else { 0 }))
+            .padding(match kind {
+                Kind::Keys => Padding::ZERO.top(120),
+                // the scrolling key list fills the card: keep it off the window edges
+                Kind::Settings => Padding::from([48.0, 0.0]),
+                _ => Padding::ZERO,
+            })
             .style(|_| container::Style {
                 background: Some(theme::SCRIM.into()),
                 ..Default::default()

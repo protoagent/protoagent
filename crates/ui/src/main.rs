@@ -1100,6 +1100,18 @@ fn bring_up_daemon() -> Result<String, String> {
     }
 }
 
+/// The native folder panel (NSOpenPanel); rfd runs it on the main thread for us.
+#[cfg(target_os = "macos")]
+async fn pick_folder() -> Result<String, String> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Open project folder")
+        .pick_folder()
+        .await
+        .map(|f| f.path().display().to_string())
+        .ok_or_else(|| "cancelled".into())
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn pick_folder() -> Result<String, String> {
     let out = tokio::task::spawn_blocking(|| {
         std::process::Command::new("zenity")
