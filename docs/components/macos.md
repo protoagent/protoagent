@@ -248,12 +248,21 @@ stale по `dev:inode`.
        -p protoagent-daemon -p protoagent-cli`, UI добавить на этапе 4.
        Руками: `protoagent new`, attach/detach, `daemon --restart` с resume,
        `kill -9` агента.
-4. [ ] **UI.** ~~Хоткеи, Cmd-C/V в терминале, Cmd-клик по ссылке~~ — сделано пресетом `macos`
-       настраиваемых клавиш (`components/keys.md`, этапы 1–2; ручная проверка на маке не
-       проведена). Осталось: Option as Meta, `rfd`, `sys::open_url`, `sys::notify`, present
-       mode, импорт окружения login-shell, `host_of` для macOS-терминалов. Проверка
-       ретины/Metal по чек-листу `terminal-render.md`, Cmd-Q сохраняет вкладки.
-       UI в CI на macOS.
+4. [x] **UI.** *(сделано в коде; живые нажатия на маке — за пользователем)*
+       - хоткеи, Cmd-C/V в терминале, Cmd-клик по ссылке — пресет `macos` настраиваемых
+         клавиш (`components/keys.md`, этапы 1–3);
+       - выбор папки — NSOpenPanel через `rfd`, только на macOS; на Linux пока `zenity`, пока
+         его нельзя проверить там;
+       - Option as Meta — настройка в Settings, по умолчанию вкл. (выкл.: Option набирает
+         символ без ESC);
+       - окружение login-shell при запуске не из терминала (`ui/src/shell_env.rs`), проверено
+         запуском с окружением как у launchd;
+       - `host_of` — по `.app` в пути бинаря предка (`sys::exe_path`);
+       - `sys::open_url`, `sys::notify` — с этапа 1; UI в CI на macOS — с этапа 3;
+       - Cmd-Q: UI пишет `ui.json` после каждого изменения состояния, выход меню ничего не
+         теряет;
+       - ретина: снимки окна в 2× резкие. Present mode (`no_vsync` → Immediate на Metal) и
+         tearing — проверить глазами.
 5. [ ] **`.app` bundle**, `.icns`, `scripts/install-macos.sh`, раздел в README.
        Запуск из Finder: claude находится, ключи из `.zshrc` доходят до агента.
 6. [ ] (опционально) мягкий лимит памяти в watchdog; обновить PLAN 4.5.2/4.5.4.

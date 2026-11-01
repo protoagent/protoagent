@@ -561,10 +561,10 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
 
 ### M7 — Порт на macOS
 План и этапы — `components/macos.md`.
-- [ ] Крейт `sys`: весь OS-зависимый код (`/proc`, cgroup, subreaper) в одном месте.
-- [ ] Stale-детект демона по `dev:inode` бинаря вместо `/proc/pid/exe`.
-- [ ] `sys::macos` (`proc_*`, `KERN_PROCARGS2`), CI на `macos-latest`.
-- [ ] UI: Cmd-хоткеи, нативный выбор папки, `open`, PATH из login shell.
+- [x] Крейт `sys`: весь OS-зависимый код (`/proc`, cgroup, subreaper) в одном месте.
+- [x] Stale-детект демона по `dev:inode` бинаря вместо `/proc/pid/exe`.
+- [x] `sys::macos` (`proc_*`, `KERN_PROCARGS2`), CI на `macos-latest`.
+- [x] UI: Cmd-хоткеи, нативный выбор папки, `open`, PATH из login shell.
 - [ ] `.app` bundle и скрипт установки.
 - [ ] Приёмка: `cargo test` зелёный на Linux и macOS; на macOS без subreaper и
       cgroup — sid-sweep при stop, бюджеты в режиме `none` (деградация описана в 4.5).
