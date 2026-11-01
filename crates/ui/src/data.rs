@@ -582,6 +582,13 @@ pub struct UiState {
     /// session id → the ready time (`model::state_since`) last seen; `model::needs_me` skips it
     #[serde(default)]
     pub seen_ready: BTreeMap<String, String>,
+    /// key preset and overrides (`docs/components/keys.md`)
+    #[serde(default, skip_serializing_if = "is_default_keys")]
+    pub keys: crate::keys_table::KeysConfig,
+}
+
+fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
+    *k == crate::keys_table::KeysConfig::default()
 }
 
 /// Rail/Home project order: pinned first, then the manual order, then projects not in it
@@ -773,6 +780,7 @@ impl Default for UiState {
             pinned: BTreeSet::new(),
             collapsed: BTreeSet::new(),
             seen_ready: BTreeMap::new(),
+            keys: Default::default(),
         }
     }
 }
@@ -998,10 +1006,17 @@ mod tests {
                 path: "/p".into(),
                 id: "a1".into(),
             },
+            keys: crate::keys_table::KeysConfig {
+                preset: "linux".into(),
+                bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+            },
             ..Default::default()
         };
         let back: UiState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+        // no overrides — no `keys` in the file
+        let plain = serde_json::to_string(&UiState::default()).unwrap();
+        assert!(!plain.contains("\"keys\""), "{plain}");
         // старый/пустой файл → дефолты, а не ошибка
         let empty: UiState = serde_json::from_str("{}").unwrap();
         assert!(empty.rail_open && !empty.notify && empty.screen == SavedScreen::Home);

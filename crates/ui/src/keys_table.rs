@@ -6,6 +6,8 @@
 
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Modifiers};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -75,6 +77,10 @@ macro_rules! actions {
                 match self {
                     $(Action::$variant => $id,)*
                 }
+            }
+
+            pub fn from_id(id: &str) -> Option<Action> {
+                ALL.iter().copied().find(|a| a.id() == id)
             }
         }
     };
@@ -503,6 +509,18 @@ pub struct Hit {
     pub n: i32,
 }
 
+/// `ui.json` → `keys`: a preset and only what differs from it. Kept as written, so a hand
+/// edit survives the UI saving its state; `Keymap::from_config` reads it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeysConfig {
+    /// `linux` or `macos`; empty — the preset of this OS
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preset: String,
+    /// action id → its chords (`Chord::parse` form), replacing the preset's; `[]` unbinds
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bind: BTreeMap<String, Vec<String>>,
+}
+
 /// Two actions that one press would trigger in a shared context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conflict {
@@ -598,6 +616,54 @@ impl Keymap {
             }
         }
         k
+    }
+
+    /// The preset of `cfg` with its overrides, and what was skipped (for Settings). A bad
+    /// entry never fails the load: an unknown action or chord is skipped, and an override that
+    /// clashes with another action falls back to the preset. Overrides are applied together
+    /// first, so swapping two actions' keys works.
+    pub fn from_config(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
+        let mut warnings = Vec::new();
+        let preset = match cfg.preset.as_str() {
+            "" => Keymap::default(),
+            "linux" => Keymap::linux(),
+            "macos" => Keymap::macos(),
+            other => {
+                warnings.push(format!("unknown preset {other:?}: using this OS's"));
+                Keymap::default()
+            }
+        };
+        let mut k = preset.clone();
+        let mut overridden = Vec::new();
+        for (id, chords) in &cfg.bind {
+            let Some(a) = Action::from_id(id) else {
+                warnings.push(format!("unknown action {id:?}"));
+                continue;
+            };
+            match chords.iter().map(|s| Chord::parse(s)).collect() {
+                Ok(c) => {
+                    k.set(a, c);
+                    overridden.push(a);
+                }
+                Err(e) => warnings.push(format!("{id}: {e}")),
+            }
+        }
+        // each round puts one override back, so this ends; the preset alone is clean (tested)
+        while let Some(c) = k.conflicts().into_iter().next() {
+            let Some(back) = [c.b, c.a].into_iter().find(|a| overridden.contains(a)) else {
+                break;
+            };
+            let other = if back == c.a { c.b } else { c.a };
+            warnings.push(format!(
+                "{}: {} is taken by {}, kept the preset",
+                back.id(),
+                c.chord.label(k.glyphs),
+                other.id()
+            ));
+            k.set(back, preset.chords(back).to_vec());
+            overridden.retain(|a| *a != back);
+        }
+        (k, warnings)
     }
 
     /// The same keys with another label style.
@@ -903,6 +969,97 @@ mod tests {
         assert_eq!(k.label(OpenSettings), "Ctrl ,");
         assert_eq!(k.pair_label(SessionPrev, SessionNext), "Alt ↑↓");
         assert_eq!(k.labels(TabNext), "Ctrl Tab · Ctrl PgDn");
+    }
+
+    fn cfg(preset: &str, bind: &[(&str, &[&str])]) -> KeysConfig {
+        KeysConfig {
+            preset: preset.into(),
+            bind: bind
+                .iter()
+                .map(|(id, c)| (id.to_string(), c.iter().map(|s| s.to_string()).collect()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn config_overrides_the_preset() {
+        let (k, w) = Keymap::from_config(&KeysConfig::default());
+        assert_eq!((k, w), (Keymap::default(), vec![]));
+        let (k, w) = Keymap::from_config(&cfg(
+            "linux",
+            &[
+                ("new_terminal", &["Ctrl+N", "Ctrl+Shift+T"]),
+                ("key_sheet", &[]),
+            ],
+        ));
+        assert_eq!(w, Vec::<String>::new());
+        let p = |s| Chord::parse(s).unwrap();
+        assert_eq!(k.chords(NewTerminal), [p("Ctrl+N"), p("Ctrl+Shift+T")]);
+        assert_eq!(k.chords(KeySheet), []);
+        assert_eq!(k.chords(Search), Keymap::linux().chords(Search));
+        let (k, _) = Keymap::from_config(&cfg("macos", &[]));
+        assert_eq!(k.chords(NewTerminal), [p("Cmd+T")]);
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_with_a_warning() {
+        let (k, w) = Keymap::from_config(&cfg(
+            "beos",
+            &[
+                ("teleport", &["Ctrl+X"]),
+                ("search", &["Ctrl+Banana"]),
+                ("toggle_rail", &["Ctrl+Shift+B"]),
+            ],
+        ));
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].contains("beos") && w[1].contains("Banana") && w[2].contains("teleport"));
+        // the good entry still applies, the bad one keeps the preset
+        let p = |s| Chord::parse(s).unwrap();
+        assert_eq!(k.chords(ToggleRail), [p("Ctrl+Shift+B")]);
+        assert_eq!(k.chords(Search), Keymap::default().chords(Search));
+    }
+
+    #[test]
+    fn a_clashing_override_keeps_the_preset() {
+        let (k, w) = Keymap::from_config(&cfg("linux", &[("new_terminal", &["Ctrl+P"])]));
+        assert_eq!(k.chords(NewTerminal), Keymap::linux().chords(NewTerminal));
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].starts_with("new_terminal:") && w[0].contains("search"),
+            "{w:?}"
+        );
+        // two overrides on one chord: the later in the table gives way
+        let (k, w) = Keymap::from_config(&cfg(
+            "linux",
+            &[("new_terminal", &["Ctrl+N"]), ("toggle_rail", &["Ctrl+N"])],
+        ));
+        assert_eq!(k.chords(NewTerminal), [Chord::parse("Ctrl+N").unwrap()]);
+        assert_eq!(k.chords(ToggleRail), Keymap::linux().chords(ToggleRail));
+        assert_eq!(w.len(), 1);
+        assert_eq!(k.conflicts(), []);
+    }
+
+    #[test]
+    fn swapping_two_keys_works() {
+        let (k, w) = Keymap::from_config(&cfg(
+            "linux",
+            &[("new_terminal", &["Ctrl+P"]), ("search", &["Ctrl+T"])],
+        ));
+        assert_eq!(w, Vec::<String>::new());
+        assert_eq!(k.chords(NewTerminal), [Chord::parse("Ctrl+P").unwrap()]);
+        assert_eq!(k.chords(Search), [Chord::parse("Ctrl+T").unwrap()]);
+    }
+
+    #[test]
+    fn config_json_shape() {
+        let c = cfg("macos", &[("new_terminal", &["Cmd+N"])]);
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(
+            json,
+            r#"{"preset":"macos","bind":{"new_terminal":["Cmd+N"]}}"#
+        );
+        assert_eq!(serde_json::from_str::<KeysConfig>(&json).unwrap(), c);
+        assert_eq!(serde_json::to_string(&KeysConfig::default()).unwrap(), "{}");
     }
 
     #[test]

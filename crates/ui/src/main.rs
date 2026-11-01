@@ -399,6 +399,10 @@ pub struct App {
     pub digit_mods_held: bool,
     /// The effective key table
     pub keys: keys_table::Keymap,
+    /// `ui.json` → `keys` as written; `keys` is built from it
+    pub keys_cfg: keys_table::KeysConfig,
+    /// What `keys_cfg` had that could not apply; shown in Settings
+    pub key_warnings: Vec<String>,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
     pub inspector_tab: InspectorTab,
@@ -486,6 +490,8 @@ impl Default for App {
             inspector_open: true,
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
+            keys_cfg: Default::default(),
+            key_warnings: Vec::new(),
             window_focused: true,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
@@ -564,6 +570,10 @@ fn done(r: anyhow::Result<String>, id: Option<String>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let ui = data::load_ui_state();
+        let (keys, key_warnings) = keys_table::Keymap::from_config(&ui.keys);
+        for w in &key_warnings {
+            eprintln!("[keys] {w}");
+        }
         let app = App {
             density: ui.density,
             rail_open: ui.rail_open,
@@ -580,6 +590,9 @@ impl App {
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             notify: ui.notify,
+            keys,
+            keys_cfg: ui.keys.clone(),
+            key_warnings,
             restore: Some(ui.clone()),
             saved: ui,
             ..Default::default()
@@ -689,6 +702,7 @@ impl App {
                 pinned: self.pinned.clone(),
                 collapsed: self.collapsed.clone(),
                 seen_ready: self.seen_ready.clone(),
+                keys: self.keys_cfg.clone(),
                 ..self.saved.clone()
             };
         }
@@ -711,6 +725,7 @@ impl App {
             pinned: self.pinned.clone(),
             collapsed: self.collapsed.clone(),
             seen_ready: self.seen_ready.clone(),
+            keys: self.keys_cfg.clone(),
         }
     }
 
@@ -1057,6 +1072,7 @@ impl App {
                 &self.launch,
                 &self.role_prompt,
                 &self.keys,
+                &self.key_warnings,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();
