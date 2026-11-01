@@ -75,6 +75,11 @@ pub fn env(pid: i32) -> Option<Vec<String>> {
     nul_list(pid, "environ")
 }
 
+/// Path of a process's executable (own user's processes only).
+pub fn exe_path(pid: i32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
 /// Orphaned descendants are re-parented to us instead of init. `Ok(true)`: supported.
 pub fn become_subreaper() -> std::io::Result<bool> {
     // SAFETY: PR_SET_CHILD_SUBREAPER takes an integer flag; no pointers involved.

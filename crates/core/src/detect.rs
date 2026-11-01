@@ -439,6 +439,23 @@ fn scan_live() -> std::collections::HashMap<String, String> {
     out
 }
 
+/// The Mac app a binary belongs to: the outermost `X.app` in its path (VS Code's terminal
+/// runs under `Visual Studio Code.app/…/Code Helper.app/…`), with the names users know.
+fn mac_app(exe: &std::path::Path) -> Option<String> {
+    let app = exe
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .find_map(|c| c.strip_suffix(".app"))?;
+    Some(
+        match app {
+            "Visual Studio Code" => "VS Code",
+            "iTerm" => "iTerm2",
+            a => a,
+        }
+        .to_string(),
+    )
+}
+
 /// Приложение, в котором работает процесс: первый узнаваемый предок.
 fn host_of(pid: i32) -> String {
     let mut p = pid;
@@ -463,6 +480,9 @@ fn host_of(pid: i32) -> String {
         if let Some(n) = name {
             return n.into();
         }
+        if let Some(app) = protoagent_sys::exe_path(p).and_then(|e| mac_app(&e)) {
+            return app;
+        }
         let ppid = info.ppid;
         if ppid <= 1 {
             break;
@@ -470,4 +490,32 @@ fn host_of(pid: i32) -> String {
         p = ppid;
     }
     "another terminal".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn mac_app_names_the_outer_bundle() {
+        let app = |p: &str| mac_app(Path::new(p));
+        assert_eq!(
+            app("/Applications/Warp.app/Contents/MacOS/stable").as_deref(),
+            Some("Warp")
+        );
+        assert_eq!(
+            app("/Applications/iTerm.app/Contents/MacOS/iTermServer-3.6.10").as_deref(),
+            Some("iTerm2")
+        );
+        assert_eq!(
+            app("/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper").as_deref(),
+            Some("VS Code")
+        );
+        assert_eq!(
+            app("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal").as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(app("/usr/bin/tmux"), None);
+    }
 }

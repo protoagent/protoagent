@@ -168,6 +168,21 @@ pub fn env(pid: i32) -> Option<Vec<String>> {
     parse_procargs2(&procargs2(pid)?).map(|(_, e)| e)
 }
 
+/// Path of a process's executable; `comm` is cut to 16 bytes and often says little
+/// (Warp's binary is `stable`), the path names the `.app`.
+pub fn exe_path(pid: i32) -> Option<std::path::PathBuf> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` is writable for the size passed; the kernel writes at most that many bytes.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(std::path::PathBuf::from(
+        String::from_utf8_lossy(&buf).into_owned(),
+    ))
+}
+
 /// macOS has no subreaper: orphans are re-parented to launchd. `Ok(false)`: not supported.
 pub fn become_subreaper() -> std::io::Result<bool> {
     Ok(false)
@@ -196,6 +211,12 @@ mod tests {
         // the exec path and its NUL padding are skipped, argv starts at argv[0]
         assert_eq!(argv, ["claude", "--resume", "abc"]);
         assert_eq!(env, ["HOME=/h", "A=b"]);
+    }
+
+    #[test]
+    fn exe_path_of_self() {
+        let p = super::exe_path(std::process::id() as i32).expect("self");
+        assert_eq!(p, std::env::current_exe().unwrap());
     }
 
     #[test]
