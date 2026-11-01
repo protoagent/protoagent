@@ -7,6 +7,8 @@ mod keys_table;
 mod modal;
 mod notify;
 mod palette;
+#[cfg(any(target_os = "macos", test))]
+mod shell_env;
 mod termworker;
 mod views;
 mod w;
@@ -1171,6 +1173,9 @@ fn key_msg(e: iced::Event, status: iced::event::Status) -> Option<Msg> {
 
 fn main() -> iced::Result {
     termw::prof::since_start();
+    // before any thread and before the daemon starts: it inherits this environment
+    #[cfg(target_os = "macos")]
+    shell_env::import();
     if std::env::var_os("ICED_PRESENT_MODE").is_none() {
         std::env::set_var("ICED_PRESENT_MODE", PRESENT_MODE);
     }
