@@ -264,6 +264,7 @@ pub enum Msg {
     ToggleKeys,
     ToggleDensity,
     ToggleNotify,
+    ToggleOptionMeta,
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
     ArtFilter(Option<String>),
@@ -468,6 +469,8 @@ pub struct App {
     pub gh: app::Gh,
     /// desktop notifications on (settings)
     pub notify: bool,
+    /// a Mac: Option + key goes to the agent as Meta (settings)
+    pub option_as_meta: bool,
     pub notify_seen: HashMap<String, notify::Seen>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
@@ -537,6 +540,7 @@ impl Default for App {
             ctrl_scroll: data::default_ctrl_scroll(),
             gh: app::Gh::default(),
             notify: false,
+            option_as_meta: true,
             notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
@@ -592,6 +596,7 @@ impl App {
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             notify: ui.notify,
+            option_as_meta: ui.option_as_meta,
             keys,
             keys_cfg: ui.keys.clone(),
             key_warnings,
@@ -696,6 +701,7 @@ impl App {
                 scale: self.scale,
                 ctrl_scroll: self.ctrl_scroll,
                 notify: self.notify,
+                option_as_meta: self.option_as_meta,
                 launch: self.launch.clone(),
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
@@ -719,6 +725,7 @@ impl App {
             scale: self.scale,
             ctrl_scroll: self.ctrl_scroll,
             notify: self.notify,
+            option_as_meta: self.option_as_meta,
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
@@ -883,6 +890,7 @@ impl App {
             | Msg::ToggleInspector
             | Msg::ToggleDensity
             | Msg::ToggleNotify
+            | Msg::ToggleOptionMeta
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
@@ -1070,6 +1078,7 @@ impl App {
                 self.scale,
                 self.ctrl_scroll,
                 self.notify,
+                self.option_as_meta,
                 self.density,
                 &self.launch,
                 &self.role_prompt,
