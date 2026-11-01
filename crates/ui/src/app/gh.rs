@@ -342,6 +342,7 @@ mod tests {
                 url: s.url.clone(),
                 count: 1,
                 created: false,
+                proven: false,
             });
             let e = github::Entry {
                 fetched_at: 1,

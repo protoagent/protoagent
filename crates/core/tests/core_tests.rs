@@ -568,57 +568,218 @@ fn old_assignment_files_still_read() {
         .contains(r#""status":"running""#));
 }
 
-#[test]
-fn transcript_artifacts_take_text_links_files_and_gh_output() {
+/// One transcript as Claude Code writes it: a user line, or a tool call and its result.
+fn say(text: &str) -> String {
+    serde_json::json!({"type":"assistant","timestamp":"t","message":{"content":[{"type":"text","text":text}]}})
+        .to_string()
+}
+
+fn paste(text: &str) -> String {
+    serde_json::json!({"type":"user","timestamp":"t","message":{"content":text}}).to_string()
+}
+
+fn tool(id: &str, name: &str, input: serde_json::Value, result: &str, err: bool) -> [String; 2] {
+    let call = serde_json::json!({"type":"assistant","timestamp":"t","cwd":"/nonexistent",
+        "message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}});
+    let res = serde_json::json!({"type":"user","timestamp":"t","message":{"content":[
+        {"type":"tool_result","tool_use_id":id,"is_error":err,
+         "content":[{"type":"text","text":result}]}]}});
+    [call.to_string(), res.to_string()]
+}
+
+fn bash(id: &str, command: &str, result: &str) -> [String; 2] {
+    tool(
+        id,
+        "Bash",
+        serde_json::json!({"command":command}),
+        result,
+        false,
+    )
+}
+
+fn urls(lines: &[String]) -> Vec<(String, String, bool)> {
     let p = temp_home("transcript").join("s.jsonl");
-    let lines = [
-        r#"{"type":"user","timestamp":"t1","message":{"content":"see https://docs.rs/x."}}"#,
-        r#"{"type":"assistant","timestamp":"t2","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/a.rs","new_string":"\"https://example.com/in-code\""}}]}}"#,
-        r#"{"type":"user","timestamp":"t3","message":{"content":[{"type":"tool_result","content":"https://github.com/o/r/pull/7\nhttps://noise.example/x"}]}}"#,
-        r#"{"type":"assistant","timestamp":"t4","message":{"content":[{"type":"text","text":"PR: https://github.com/o/r/pull/7"}]}}"#,
-        r#"{"type":"system","timestamp":"t5","content":"https://ignored.example"}"#,
-        "not json",
-    ];
     std::fs::write(&p, lines.join("\n")).unwrap();
-    let got: Vec<_> = protoagent_core::extract::transcript_artifacts(&p)
+    protoagent_core::extract::transcript_artifacts(&p)
         .into_iter()
-        .map(|a| (a.kind, a.url, a.count, a.last_seen))
-        .collect();
-    let want: Vec<(String, String, u32, String)> = vec![
-        ("link".into(), "https://docs.rs/x".into(), 1, "t1".into()),
-        ("file".into(), "file:///w/a.rs".into(), 1, "t2".into()),
-        (
-            "pr".into(),
-            "https://github.com/o/r/pull/7".into(),
-            2,
-            "t4".into(),
-        ),
-    ];
-    assert_eq!(got, want);
+        .map(|a| (a.kind, a.url, a.created))
+        .collect()
 }
 
 #[test]
-fn transcript_marks_prs_the_session_opened() {
-    let dir = temp_home("transcript-opened");
-    let p = dir.join("s.jsonl");
-    let lines = [
-        r#"{"type":"assistant","timestamp":"t1","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"gh pr create --base main"}}]}}"#,
-        r#"{"type":"user","timestamp":"t2","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"https://github.com/o/r/pull/7"}]}}"#,
-        r#"{"type":"assistant","timestamp":"t3","message":{"content":[{"type":"tool_use","id":"u2","name":"Bash","input":{"command":"gh pr view 8"}}]}}"#,
-        r#"{"type":"user","timestamp":"t4","message":{"content":[{"type":"tool_result","tool_use_id":"u2","content":"https://github.com/o/r/pull/8"}]}}"#,
-    ];
-    std::fs::write(&p, lines.join("\n")).unwrap();
+fn transcript_quotes_are_not_artifacts() {
+    let mut l = vec![paste(
+        "look at https://github.com/acme/app/pull/2342 https://docs.rs/x",
+    )];
+    // fixtures, docs and other sessions' logs in tool output
+    l.extend(bash(
+        "a",
+        "sed -n 1,9p src/gh.rs",
+        "https://github.com/o/r/pull/7\nhttps://github.com/mike/protoagent/pull/123",
+    ));
+    l.extend(bash(
+        "b",
+        "git log -3",
+        "fix https://github.com/acme/app/issues/45",
+    ));
+    l.extend(bash(
+        "c",
+        "grep -rn 'gh pr create' docs",
+        "gh pr create\nhttps://github.com/acme/app/pull/1",
+    ));
+    l.extend(bash(
+        "d",
+        "cat <<'E'\ngh pr create\nE",
+        "https://github.com/acme/app/pull/2",
+    ));
+    l.extend(bash(
+        "e",
+        "git commit -m \"gh pr create; gh pr view 3\"",
+        "https://github.com/acme/app/pull/3",
+    ));
+    // assistant prose in the middle of a turn, then a tool call
+    l.push(say(
+        "see https://x.y.dev/mid and https://github.com/acme/app/pull/4",
+    ));
+    l.extend(bash("f", "ls", ""));
+    // the final answer: a PR is no proof; truncated, sample and malformed links are dropped
+    l.push(say(concat!(
+        "PR https://github.com/acme/app/pull/5 https://github https://x.io/a/b ",
+        "https://example.com/p https://acme.dev/long… ",
+        "https://claude.ai/code/session_ https://claude.ai/code/session_01DbXtiJr8CHHyX4GC9nWyyR. ",
+        "https://github.com/acme/app/pull/new/x"
+    )));
+    assert_eq!(
+        urls(&l),
+        [(
+            "link".to_string(),
+            "https://claude.ai/code/session_01DbXtiJr8CHHyX4GC9nWyyR".to_string(),
+            false
+        )]
+    );
+}
+
+#[test]
+fn transcript_proves_prs_by_what_the_session_did() {
+    let pr = |n: u32| format!("https://github.com/acme/app/pull/{n}");
+    let mut l = Vec::new();
+    // real shape: stderr chatter, then the URL on its own line
+    l.extend(bash(
+        "a",
+        "git push -u origin x && gh pr create --base main --body \"$(cat <<'EOF'\nit's done, gh pr view 9\nEOF\n)\"",
+        "remote:      https://github.com/acme/app/pull/new/x\nhttps://github.com/acme/app/pull/1\n",
+    ));
+    // already exists: the command failed, the PR is the session's
+    l.extend(tool(
+        "b",
+        "Bash",
+        serde_json::json!({"command":"gh pr create --base main"}),
+        "a pull request for branch \"y\" into branch \"main\" already exists:\nhttps://github.com/acme/app/pull/2",
+        true,
+    ));
+    l.extend(bash(
+        "c",
+        "git push",
+        "remote: \nremote: https://github.com/acme/app/pull/3\nremote: ",
+    ));
+    l.extend(bash(
+        "d",
+        "gh pr view https://github.com/acme/app/pull/4/files --json title",
+        "{}",
+    ));
+    l.extend(bash("e", "gh pr checks 5 --repo acme/app --watch", "ok"));
+    l.extend(bash(
+        "f",
+        "X=1 gh api repos/acme/app/pulls/6/comments --jq .",
+        "[]",
+    ));
+    // failed or placeholder calls prove nothing
+    l.extend(tool(
+        "g",
+        "Bash",
+        serde_json::json!({"command":"gh pr view 123 -R acme/app"}),
+        "not found",
+        true,
+    ));
+    l.extend(bash(
+        "h",
+        "gh pr view 124 -R acme/app | tail -1",
+        "GraphQL: Could not resolve to a PullRequest",
+    ));
+    l.extend(bash("i", "gh api repos/{owner}/{repo}/pulls/{n}", "{}"));
+    l.extend(tool(
+        "j",
+        "mcp__github__create_pull_request",
+        serde_json::json!({"owner":"acme","repo":"app"}),
+        r#"{"number":7,"html_url":"https://github.com/acme/app/pull/7"}"#,
+        false,
+    ));
+    let got: Vec<(String, bool)> = urls(&l).into_iter().map(|(_, u, c)| (u, c)).collect();
+    assert_eq!(
+        got,
+        [
+            (pr(1), true),
+            (pr(2), true),
+            (pr(3), true),
+            (pr(4), false),
+            (pr(5), false),
+            (pr(6), false),
+            (pr(7), true),
+        ]
+    );
+}
+
+#[test]
+fn transcript_reads_subagents_and_keeps_files() {
+    let p = temp_home("transcript-sub").join("s.jsonl");
+    let edit = tool(
+        "a",
+        "Edit",
+        serde_json::json!({"file_path":"/w/a.rs"}),
+        "ok",
+        false,
+    );
+    std::fs::write(&p, edit.join("\n")).unwrap();
+    let dir = p.with_extension("").join("subagents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut sub = bash("b", "gh pr create", "https://github.com/acme/app/pull/1").to_vec();
+    sub.push(say("done: https://acme.dev/report"));
+    std::fs::write(dir.join("agent-a.jsonl"), sub.join("\n")).unwrap();
     let got: Vec<_> = protoagent_core::extract::transcript_artifacts(&p)
         .into_iter()
-        .map(|a| (a.url, a.created))
+        .map(|a| (a.kind, a.url, a.created, a.proven))
         .collect();
     assert_eq!(
         got,
         [
-            ("https://github.com/o/r/pull/7".to_string(), true),
-            ("https://github.com/o/r/pull/8".to_string(), false),
+            (
+                "file".to_string(),
+                "file:///w/a.rs".to_string(),
+                false,
+                true
+            ),
+            (
+                "pr".to_string(),
+                "https://github.com/acme/app/pull/1".to_string(),
+                true,
+                true
+            ),
         ]
     );
+}
+
+#[test]
+fn cached_links_of_a_bad_shape_are_dropped() {
+    let home = temp_home("extract-junk");
+    let path = home.join("a.extracted.json");
+    std::fs::write(
+        &path,
+        r#"[{"kind":"link","text":"https://github","url":"https://github","first_seen":"1","last_seen":"1","count":1,"hyper":true},
+            {"kind":"link","text":"https://docs.rs/x","url":"https://docs.rs/x","first_seen":"1","last_seen":"1","count":1,"hyper":true}]"#,
+    )
+    .unwrap();
+    let arts = Extractor::load_artifacts(path);
+    assert_eq!(arts.len(), 1, "{arts:?}");
 }
 
 #[test]

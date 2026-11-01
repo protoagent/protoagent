@@ -21,6 +21,9 @@ pub struct Artifact {
     /// the session opened this PR itself (seen in its transcript)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created: bool,
+    /// the transcript proves the session worked with it, whatever GitHub says to this token
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proven: bool,
 }
 
 #[derive(Debug)]
@@ -45,7 +48,7 @@ fn tidy(arts: Vec<Artifact>) -> (Vec<Artifact>, bool) {
     let n = arts.len();
     let out: Vec<Artifact> = arts
         .into_iter()
-        .filter(|a| a.hyper || !a.url.starts_with("http"))
+        .filter(|a| !a.url.starts_with("http") || (a.hyper && link_ok(&a.url)))
         .collect();
     let changed = out.len() != n;
     (out, changed)
@@ -294,6 +297,7 @@ impl Extractor {
                         count: 1,
                         hyper,
                         created: false,
+                        proven: false,
                     });
                 }
             }
@@ -401,28 +405,226 @@ pub fn strip_ansi(data: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Links, PRs and edited files from a Claude Code transcript (`<session>.jsonl`), for the
-/// whole conversation — no live session needed. URLs come only from the text people and the
-/// agent wrote (plus WebFetch targets); code in edits and tool output is too noisy, except
-/// for GitHub PR/issue URLs, which mostly show up in `gh` output.
-pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
-    static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static GH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let url = URL.get_or_init(|| {
-        regex::Regex::new(r#"https?://[^\s"'<>()\[\]{}`|\\]+"#).expect("static regex")
+/// `https://github.com/o/r/pull/7[/files|#x|?y]` → (kind, the URL without the tail). A URL
+/// that is not exactly this shape (`/pull/new/x`, `/pull/7abc`, `/pull/0`) is no PR.
+fn gh_target(url: &str) -> Option<(&'static str, String)> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"^(https://github\.com/[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*[A-Za-z0-9_-]/(pull|issues)/[1-9]\d*)(?:[/#?].*)?$",
+        )
+        .expect("static regex")
     });
-    let gh =
-        GH.get_or_init(|| regex::Regex::new(&format!("{PR_RE}|{ISSUE_RE}")).expect("static regex"));
-    let Ok(data) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let c = re.captures(url)?;
+    let kind = if &c[2] == "pull" { "pr" } else { "issue" };
+    Some((kind, c[1].to_string()))
+}
+
+/// A link worth showing: a real host, no ellipsis from a shortened quote, no sample host,
+/// and a claude.ai session link with its whole id.
+fn link_ok(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
     };
-    let mut out: Vec<Artifact> = Vec::new();
-    let mut add = |kind: &str, text: &str, url: String, ts: &str| {
-        if let Some(a) = out.iter_mut().find(|a| a.url == url) {
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let tld = host.rsplit('.').next().unwrap_or("");
+    if !host.contains('.') || tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false; // `https://github`, `127.0.0.1`
+    }
+    if url.contains('…') || url.contains("...") {
+        return false;
+    }
+    if host.split('.').any(|l| l == "example" || l == "localhost") || host == "x.io" {
+        return false;
+    }
+    match path.strip_prefix("code/session_") {
+        Some(id) if host == "claude.ai" => {
+            id.len() >= 20 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        _ => true,
+    }
+}
+
+/// Commands of a shell line: heredoc bodies dropped, split at unquoted `; & | ( ) newline`, so
+/// a `gh pr create` inside `--body "…"`, a heredoc or a `grep` pattern is not a command.
+fn shell_commands(cmd: &str) -> Vec<String> {
+    static HEREDOC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let hd = HEREDOC.get_or_init(|| {
+        regex::Regex::new(r#"<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)"#).expect("static regex")
+    });
+    let mut text = String::new();
+    let mut until: Option<String> = None;
+    for line in cmd.lines() {
+        if let Some(end) = &until {
+            if line.trim() == end {
+                until = None;
+            }
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+        until = hd.captures(line).map(|c| c[1].to_string());
+    }
+    let mut out = vec![String::new()];
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in text.chars() {
+        match quote {
+            _ if escaped => escaped = false,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\\' => escaped = true,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') => {
+                out.push(String::new());
+                continue;
+            }
+            None => {}
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(ch);
+        }
+    }
+    out.retain(|c| !c.trim().is_empty());
+    out
+}
+
+/// One `gh` action in a shell command.
+#[derive(Debug, PartialEq, Eq)]
+struct GhAct {
+    create: bool,
+    kind: &'static str,
+    /// `owner/repo` from `--repo` or the argument
+    repo: Option<String>,
+    number: Option<u64>,
+    url: Option<String>,
+}
+
+/// Words before the program: `FOO=1`, `then`, `do`, `!`, `time`.
+fn is_prefix_word(w: &str) -> bool {
+    matches!(w, "then" | "do" | "else" | "!" | "time" | "{" | "if")
+        || w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+/// `gh pr|issue <verb> …` and `gh api repos/o/r/pulls/7…`; anything else (`gh pr list`, a
+/// bare `gh pr view` of the current branch) names no single PR.
+fn gh_act(words: &[&str]) -> Option<GhAct> {
+    static API: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let api = API.get_or_init(|| {
+        regex::Regex::new(
+            r"^/?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pulls|issues)/([1-9]\d*)(?:[/?].*)?$",
+        )
+        .expect("static regex")
+    });
+    const VERBS: [&str; 11] = [
+        "view", "checks", "diff", "comment", "review", "edit", "ready", "close", "reopen", "merge",
+        "checkout",
+    ];
+    let at = words.iter().position(|w| !is_prefix_word(w))?;
+    let words = &words[at..];
+    if words.first() != Some(&"gh") {
+        return None;
+    }
+    let rest = words.get(2..)?;
+    if words[1] == "api" {
+        let c = rest.iter().find_map(|w| api.captures(w))?;
+        return Some(GhAct {
+            create: false,
+            kind: if &c[2] == "pulls" { "pr" } else { "issue" },
+            repo: Some(c[1].to_string()),
+            number: c[3].parse().ok(),
+            url: None,
+        });
+    }
+    let kind = match words[1] {
+        "pr" => "pr",
+        "issue" => "issue",
+        _ => return None,
+    };
+    let verb = *rest.first()?;
+    let create = verb == "create";
+    if !create && !VERBS.contains(&verb) {
+        return None;
+    }
+    let mut act = GhAct {
+        create,
+        kind,
+        repo: None,
+        number: None,
+        url: None,
+    };
+    let mut flag = "";
+    for w in &rest[1..] {
+        if w.starts_with('-') {
+            flag = w;
+            if let Some(r) = w.strip_prefix("--repo=") {
+                act.repo = Some(r.to_string());
+                flag = "";
+            }
+            continue;
+        }
+        if flag == "--repo" || flag == "-R" {
+            act.repo = Some((*w).to_string());
+        } else if flag.is_empty() && act.number.is_none() && act.url.is_none() {
+            if let Some((k, u)) = gh_target(w) {
+                act.url = (k == kind).then_some(u);
+            } else if w.bytes().all(|b| b.is_ascii_digit()) {
+                act.number = w.parse().ok().filter(|n| *n > 0);
+            }
+        }
+        flag = "";
+    }
+    (create || act.number.is_some() || act.url.is_some()).then_some(act)
+}
+
+/// A `gh` answer that names no PR even if the exit code got lost in a pipe.
+fn gh_failed(text: &str) -> bool {
+    [
+        "Could not resolve to a",
+        "no pull requests found",
+        "HTTP 404",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+}
+
+/// The tool result as plain text.
+fn result_text(b: &serde_json::Value) -> String {
+    match &b["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// What the transcripts of one session tell.
+#[derive(Default)]
+struct Scan {
+    out: Vec<Artifact>,
+    /// `owner/repo` by directory: `git remote` once per checkout
+    repos: std::collections::HashMap<String, Option<String>>,
+    /// the repo of the last action, for a `gh pr view 7` in a worktree that is gone
+    last_repo: Option<String>,
+}
+
+impl Scan {
+    fn add(&mut self, kind: &str, url: String, text: &str, ts: &str, created: bool) {
+        if let Some(a) = self.out.iter_mut().find(|a| a.url == url) {
             a.count += 1;
             a.last_seen = ts.into();
+            a.created |= created;
         } else {
-            out.push(Artifact {
+            self.out.push(Artifact {
                 kind: kind.into(),
                 text: text.into(),
                 url,
@@ -430,76 +632,222 @@ pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
                 last_seen: ts.into(),
                 count: 1,
                 hyper: true,
-                created: false,
+                created,
+                proven: true,
             });
         }
-    };
-    let link = |u: &str, ts: &str, add: &mut dyn FnMut(&str, &str, String, &str)| {
-        let u = u.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
-        add(link_kind(u), u, u.into(), ts);
-    };
-    // tool calls that open a PR, and the URLs their results printed
-    let mut opening: Vec<String> = Vec::new();
-    let mut opened: Vec<String> = Vec::new();
-    for line in data.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if !matches!(v["type"].as_str(), Some("user" | "assistant")) {
-            continue;
-        }
-        let ts = v["timestamp"].as_str().unwrap_or_default();
-        let blocks = match &v["message"]["content"] {
-            serde_json::Value::String(s) => vec![serde_json::json!({"type": "text", "text": s})],
-            serde_json::Value::Array(a) => a.clone(),
-            _ => continue,
-        };
-        for b in &blocks {
-            match b["type"].as_str() {
-                Some("text") => {
-                    for m in url.find_iter(b["text"].as_str().unwrap_or_default()) {
-                        link(m.as_str(), ts, &mut add);
-                    }
+    }
+
+    fn proof(&mut self, kind: &str, url: String, ts: &str, created: bool) {
+        self.last_repo = url
+            .strip_prefix("https://github.com/")
+            .map(|r| r.split('/').take(2).collect::<Vec<_>>().join("/"));
+        let text = url.clone();
+        self.add(kind, url, &text, ts, created);
+    }
+
+    fn repo_at(&mut self, dir: &str) -> Option<String> {
+        self.repos
+            .entry(dir.to_string())
+            .or_insert_with(|| {
+                crate::github::repo_of(std::path::Path::new(dir)).map(|(o, r)| format!("{o}/{r}"))
+            })
+            .clone()
+    }
+
+    /// Evidence from one shell call; `dir` = where it started.
+    fn shell(&mut self, cmd: &str, dir: &str, res: &str, failed: bool, ts: &str) {
+        let mut dir = dir.to_string();
+        // a failed `gh pr create` still names the PR it hit: "already exists:\n<url>"
+        let printed = res
+            .lines()
+            .rev()
+            .find_map(|l| l.split_whitespace().last().and_then(gh_target));
+        for c in shell_commands(cmd) {
+            let words: Vec<&str> = c
+                .split_whitespace()
+                .map(|w| w.trim_matches(['"', '\'']))
+                .collect();
+            if words.first() == Some(&"cd") && words.get(1).is_some_and(|d| d.starts_with('/')) {
+                dir = words[1].to_string();
+                continue;
+            }
+            if words.first() == Some(&"git") && words.contains(&"push") {
+                self.pushed(res, ts);
+                continue;
+            }
+            let Some(act) = gh_act(&words) else { continue };
+            if act.create {
+                if let Some((kind, url)) = printed.clone().filter(|(k, _)| *k == act.kind) {
+                    self.proof(kind, url, ts, true);
                 }
-                Some("tool_use") => {
-                    let input = &b["input"];
-                    let name = b["name"].as_str().unwrap_or_default();
-                    let command = input["command"].as_str().unwrap_or_default();
-                    if name.ends_with("create_pull_request") || command.contains("gh pr create") {
-                        opening.extend(b["id"].as_str().map(String::from));
-                    }
-                    match b["name"].as_str() {
-                        Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit") => {
-                            if let Some(f) = input["file_path"]
-                                .as_str()
-                                .or(input["notebook_path"].as_str())
-                            {
-                                add("file", f, format!("file://{f}"), ts);
-                            }
-                        }
-                        Some("WebFetch") => {
-                            if let Some(u) = input["url"].as_str() {
-                                link(u, ts, &mut add);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Some("tool_result") => {
-                    let made = opening.iter().any(|id| b["tool_use_id"] == id.as_str());
-                    for m in gh.find_iter(&b["content"].to_string()) {
-                        link(m.as_str(), ts, &mut add);
-                        if made {
-                            opened.push(m.as_str().to_string());
-                        }
-                    }
-                }
-                _ => {}
+                continue;
+            }
+            if failed || gh_failed(res) {
+                continue;
+            }
+            let repo = match act.repo {
+                Some(r) => Some(r),
+                None if act.url.is_some() => None,
+                None => self.repo_at(&dir).or_else(|| self.last_repo.clone()),
+            };
+            let page = if act.kind == "pr" { "pull" } else { "issues" };
+            let url = act.url.or_else(|| {
+                let (r, n) = (repo?, act.number?);
+                Some(format!("https://github.com/{r}/{page}/{n}"))
+            });
+            // `{owner}/{repo}` and the like fail the shape
+            if let Some((k, u)) = url.as_deref().and_then(gh_target) {
+                self.proof(k, u, ts, false);
             }
         }
     }
-    for a in out.iter_mut().filter(|a| opened.contains(&a.url)) {
-        a.created = true;
+
+    /// `remote: https://github.com/o/r/pull/7`: GitHub's answer to a push to a PR's branch.
+    fn pushed(&mut self, res: &str, ts: &str) {
+        for l in res.lines() {
+            let url = l
+                .strip_prefix("remote:")
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(gh_target);
+            if let Some((k, u)) = url {
+                self.proof(k, u, ts, true);
+            }
+        }
     }
-    out
+
+    fn mcp(&mut self, name: &str, input: &serde_json::Value, res: &str, ts: &str) {
+        if name.ends_with("create_pull_request") {
+            let url = res
+                .split(['"', ' ', '\n'])
+                .filter_map(gh_target)
+                .find(|(k, _)| *k == "pr");
+            if let Some((k, u)) = url {
+                self.proof(k, u, ts, true);
+            }
+            return;
+        }
+        let (o, r) = (input["owner"].as_str(), input["repo"].as_str());
+        let n = ["pull_number", "pullNumber", "number"]
+            .iter()
+            .find_map(|k| input[*k].as_u64());
+        if let (Some(o), Some(r), Some(n)) = (o, r, n) {
+            if let Some((k, u)) = gh_target(&format!("https://github.com/{o}/{r}/pull/{n}")) {
+                self.proof(k, u, ts, false);
+            }
+        }
+    }
+
+    /// The agent's answer of a turn: its last text with no tool call after it. A PR named
+    /// there proves nothing (prose quotes PRs); plain links are what it handed over.
+    fn answer(&mut self, text: &str, ts: &str) {
+        static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let url = URL.get_or_init(|| {
+            regex::Regex::new(r#"https?://[^\s"'<>()\[\]{}`|\\]+"#).expect("static regex")
+        });
+        for m in url.find_iter(text) {
+            let u = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
+            let gh_item = u.starts_with("https://github.com/")
+                && (u.contains("/pull/") || u.contains("/issues/"));
+            if !gh_item && link_ok(u) {
+                self.add("link", u.into(), u, ts, false);
+            }
+        }
+    }
+
+    /// `answers`: read the turns' final texts (a subagent's goes to its parent, not the user).
+    fn file(&mut self, path: &std::path::Path, answers: bool) {
+        let Ok(data) = std::fs::read_to_string(path) else {
+            return;
+        };
+        // tool calls waiting for their result: id → (block, the line's cwd)
+        let mut calls: std::collections::HashMap<String, (serde_json::Value, String)> =
+            std::collections::HashMap::new();
+        let mut last_text: Option<(String, String)> = None;
+        for line in data.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let role = v["type"].as_str().unwrap_or_default();
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            let ts = v["timestamp"].as_str().unwrap_or_default();
+            let blocks = match &v["message"]["content"] {
+                serde_json::Value::String(s) => {
+                    vec![serde_json::json!({"type": "text", "text": s})]
+                }
+                serde_json::Value::Array(a) => a.clone(),
+                _ => continue,
+            };
+            for b in &blocks {
+                match b["type"].as_str() {
+                    Some("text") if role == "assistant" => {
+                        let text = b["text"].as_str().unwrap_or_default();
+                        last_text = Some((text.to_string(), ts.to_string()));
+                    }
+                    // a person spoke: the agent's turn is over
+                    Some("text") => {
+                        if let Some((text, at)) = last_text.take().filter(|_| answers) {
+                            self.answer(&text, &at);
+                        }
+                    }
+                    Some("tool_use") => {
+                        last_text = None;
+                        let name = b["name"].as_str().unwrap_or_default();
+                        let input = &b["input"];
+                        if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+                            let f = input["file_path"].as_str();
+                            if let Some(f) = f.or(input["notebook_path"].as_str()) {
+                                self.add("file", format!("file://{f}"), f, ts, false);
+                            }
+                        }
+                        if let Some(id) = b["id"].as_str() {
+                            let cwd = v["cwd"].as_str().unwrap_or_default().to_string();
+                            calls.insert(id.to_string(), (b.clone(), cwd));
+                        }
+                    }
+                    Some("tool_result") => {
+                        let id = b["tool_use_id"].as_str().unwrap_or_default();
+                        let Some((call, cwd)) = calls.remove(id) else {
+                            continue;
+                        };
+                        let res = result_text(b);
+                        let failed = b["is_error"].as_bool().unwrap_or(false);
+                        let name = call["name"].as_str().unwrap_or_default();
+                        if let Some(cmd) = call["input"]["command"].as_str() {
+                            self.shell(cmd, &cwd, &res, failed, ts);
+                        } else if name.contains("pull_request") && !failed {
+                            self.mcp(name, &call["input"], &res, ts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((text, at)) = last_text.filter(|_| answers) {
+            self.answer(&text, &at);
+        }
+    }
+}
+
+/// PRs, issues, links and edited files of a Claude Code session (`<session>.jsonl` and its
+/// subagents' transcripts), live or not. A PR or issue counts only with evidence that the
+/// session worked with it: its own `gh` / MCP call that succeeded, or GitHub's answer to its
+/// push. URLs in tool output and prose are quotes (fixtures, docs, other sessions). Links
+/// are those in the agent's final answer of a turn: what it handed to the user.
+pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
+    let mut scan = Scan::default();
+    scan.file(path, true);
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(path.with_extension("").join("subagents"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    subs.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
+    subs.sort();
+    for p in subs {
+        scan.file(&p, false);
+    }
+    scan.out
 }
