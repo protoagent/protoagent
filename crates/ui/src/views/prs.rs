@@ -1,7 +1,7 @@
 //! Pull requests of a session (B4 `prs`): Open / Merged header, search, wide rows, key hints.
 
 use super::*;
-use crate::keys_table::{key_of, Action};
+use crate::keys_table::Action;
 use iced::widget::{column, text_input};
 use protoagent_ui_lib::components::*;
 use protoagent_ui_lib::theme::*;
@@ -49,7 +49,7 @@ pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
         scroll(gh_box(Some(head.into()), rows))
     };
     let hint = |a: Action, what: &'static str| -> El<'a> {
-        row![kbd(key_of(a)), t(what, T_META, FG_3)]
+        row![kbd(&app.keys.label(a)), t(what, T_META, FG_3)]
             .spacing(theme::SP_S)
             .align_y(Alignment::Center)
             .into()

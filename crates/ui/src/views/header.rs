@@ -1,7 +1,7 @@
 use super::rail::{needs_me, tally};
 use super::*;
 use crate::data::SessionState;
-use crate::keys_table::{key_of, Action};
+use crate::keys_table::Action;
 use components::{boxed, btn, edge, kbd, mark, semi, state_mark, surface, t, Kind, MarkKind};
 use iced::widget::{button, mouse_area};
 use iced::{Background, Color};
@@ -36,7 +36,7 @@ pub(super) fn header(app: &App) -> El<'_> {
             row![
                 t("⌕  Search sessions, projects, commands", T_BODY, FG_3),
                 space::horizontal(),
-                kbd(key_of(Action::Search))
+                kbd(&app.keys.label(Action::Search))
             ]
             .align_y(Alignment::Center),
             Color::TRANSPARENT,
@@ -98,7 +98,7 @@ fn attention(app: &App) -> El<'_> {
             .align_y(Alignment::Center),
         );
     }
-    r = r.push(kbd(key_of(Action::NextNeedsMe)));
+    r = r.push(kbd(&app.keys.label(Action::NextNeedsMe)));
     button(container(r).height(Length::Fill).align_y(Alignment::Center))
         .height(H_CTL)
         .padding(Padding::from([0.0, SP2]).left(SP3))

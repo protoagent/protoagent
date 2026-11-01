@@ -1,145 +1,13 @@
-//! Keyboard: `handle_key`. B4 keys come from `keys_table::KEYS`; `HOTKEYS` holds the older
-//! shortcuts that are not in B4's table (panes, tabs, copy / paste).
+//! Keyboard: `handle_key`. Every app key comes from the `Keymap` (`keys_table`); here are
+//! the messages of its actions and the keys that are not the app's (terminal input).
 
-use crate::keys_table::{self, Action, Ctx, Hit, KEYS};
+use crate::keys_table::{Action, Ctx, Hit};
 use crate::*;
 use keyboard::key::Named;
 use keyboard::Key;
-
-/// Modifiers of a hotkey; they also set where it works.
-#[derive(Clone, Copy)]
-pub(crate) enum Mods {
-    /// Ctrl without Shift, any screen; the character is matched as is.
-    Ctrl,
-    /// Ctrl+Shift, terminal screen only; the character is matched lowercased.
-    CtrlShift,
-    /// Alt without Ctrl/Shift, terminal screen only.
-    Alt,
-    /// Alt+Shift without Ctrl, any screen.
-    AltShift,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum K {
-    Char(&'static str),
-    Named(Named),
-}
-
-pub(crate) struct Hotkey {
-    /// Shown in the settings list; empty — covered by the previous shown row.
-    pub keys: &'static str,
-    pub what: &'static str,
-    pub mods: Mods,
-    pub key: K,
-    pub msg: fn(&App) -> Msg,
-}
-
-const fn hk(
-    keys: &'static str,
-    what: &'static str,
-    mods: Mods,
-    key: K,
-    msg: fn(&App) -> Msg,
-) -> Hotkey {
-    Hotkey {
-        keys,
-        what,
-        mods,
-        key,
-        msg,
-    }
-}
-
 use pane_grid::{Axis, Direction};
-use Mods::{Alt, AltShift, Ctrl, CtrlShift};
-use K::{Char, Named as N};
 
-pub(crate) const HOTKEYS: &[Hotkey] = &[
-    hk("Ctrl ,", "settings & shortcuts", Ctrl, Char(","), |_| {
-        Msg::OpenSettings
-    }),
-    hk(
-        "Ctrl B",
-        "show / hide sessions rail",
-        Ctrl,
-        Char("b"),
-        |_| Msg::ToggleRail,
-    ),
-    // Warp-раскладка (Linux): Ctrl+Shift+D/E — сплиты, W — закрыть панель
-    hk(
-        "Ctrl ⇧ D",
-        "split pane right",
-        CtrlShift,
-        Char("d"),
-        |_| Msg::SplitPane(Axis::Vertical),
-    ),
-    hk(
-        "Ctrl ⇧ E",
-        "split pane down",
-        CtrlShift,
-        Char("e"),
-        |_| Msg::SplitPane(Axis::Horizontal),
-    ),
-    hk(
-        "Ctrl ⇧ W",
-        "close pane (agent keeps running)",
-        CtrlShift,
-        Char("w"),
-        |_| Msg::ClosePane(None),
-    ),
-    hk(
-        "Ctrl Tab · Ctrl PgUp/PgDn",
-        "next / previous tab",
-        Ctrl,
-        N(Named::Tab),
-        |_| Msg::CycleTab(1),
-    ),
-    hk("", "", Ctrl, N(Named::PageDown), |_| Msg::CycleTab(1)),
-    hk("", "", Ctrl, N(Named::PageUp), |_| Msg::CycleTab(-1)),
-    hk("", "", CtrlShift, N(Named::Tab), |_| Msg::CycleTab(-1)),
-    hk(
-        "Alt ← → ↑ ↓",
-        "focus neighbour pane",
-        Alt,
-        N(Named::ArrowLeft),
-        |_| Msg::FocusAdjacent(Direction::Left),
-    ),
-    hk("", "", Alt, N(Named::ArrowRight), |_| {
-        Msg::FocusAdjacent(Direction::Right)
-    }),
-    hk("", "", Alt, N(Named::ArrowUp), |_| {
-        Msg::FocusAdjacent(Direction::Up)
-    }),
-    hk("", "", Alt, N(Named::ArrowDown), |_| {
-        Msg::FocusAdjacent(Direction::Down)
-    }),
-    hk(
-        "Alt ⇧ ↑ ↓",
-        "next / previous session (terminal: open panes)",
-        AltShift,
-        N(Named::ArrowDown),
-        |_| Msg::StepSession(1),
-    ),
-    hk("", "", AltShift, N(Named::ArrowUp), |_| {
-        Msg::StepSession(-1)
-    }),
-    hk(
-        "Ctrl ⇧ C",
-        "copy terminal selection",
-        CtrlShift,
-        Char("c"),
-        |_| Msg::TermCopy,
-    ),
-    hk(
-        "Ctrl ⇧ V",
-        "paste into terminal",
-        CtrlShift,
-        Char("v"),
-        |_| Msg::TermPaste,
-    ),
-];
-
-/// Shown in the settings list after `HOTKEYS`; handled elsewhere (terminal widget, palette, modal).
+/// Shown in the settings list after the table; handled elsewhere (terminal widget, palette, modal).
 const OTHER_KEYS: &[(&str, &str)] = &[
     ("Ctrl click", "open link in terminal"),
     ("Shift drag", "select text while the TUI uses the mouse"),
@@ -147,55 +15,20 @@ const OTHER_KEYS: &[(&str, &str)] = &[
 ];
 
 /// Rows of the "Keyboard shortcuts" list in the settings modal.
-pub(crate) fn hotkey_list() -> impl Iterator<Item = (&'static str, &'static str)> {
-    KEYS.iter()
-        .map(|k| (k.1, k.2.what()))
-        .chain(
-            HOTKEYS
-                .iter()
-                .filter(|h| !h.keys.is_empty())
-                .map(|h| (h.keys, h.what)),
-        )
-        .chain(OTHER_KEYS.iter().copied())
-}
-
-impl Hotkey {
-    fn matches(&self, key: &Key, m: keyboard::Modifiers, screen: &Screen) -> bool {
-        let ctrl = m.control();
-        let term = *screen == Screen::Terminal;
-        let (mods_ok, lower) = match self.mods {
-            Ctrl => (ctrl && !m.shift(), false),
-            CtrlShift => (term && ctrl && m.shift(), true),
-            Alt => (term && m.alt() && !ctrl && !m.shift(), false),
-            AltShift => (m.alt() && m.shift() && !ctrl, false),
-        };
-        mods_ok
-            && match (self.key, key) {
-                (Char(s), Key::Character(c)) if lower => c.to_lowercase() == s,
-                (Char(s), Key::Character(c)) => c.as_str() == s,
-                (N(n), Key::Named(k)) => n == *k,
-                _ => false,
-            }
-    }
+pub(crate) fn hotkey_list(keys: &keys_table::Keymap) -> Vec<(String, &'static str)> {
+    keys_table::ALL
+        .iter()
+        .map(|a| (keys.labels(*a), a.what()))
+        .chain(OTHER_KEYS.iter().map(|(k, w)| (k.to_string(), *w)))
+        .collect()
 }
 
 impl App {
-    /// The `HOTKEYS` row for this key, if any. An overlay takes them all: they act on what
-    /// lies under it (panes, tabs, the session step).
-    pub(crate) fn hotkey(&self, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
-        if self.overlay != Overlay::Closed {
-            return None;
-        }
-        HOTKEYS
-            .iter()
-            .find(|h| h.matches(key, m, &self.screen))
-            .map(|h| (h.msg)(self))
-    }
-
     /// The message for a table action; None — nothing to do (no such session number).
     fn action_msg(&self, h: Hit) -> Option<Msg> {
         match h.action {
-            Action::StepSession => Some(Msg::StepSession(h.n)),
+            Action::SessionPrev | Action::SessionPrevGlobal => Some(Msg::StepSession(-1)),
+            Action::SessionNext | Action::SessionNextGlobal => Some(Msg::StepSession(1)),
             Action::SessionByNumber => {
                 let (path, id) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
                 Some(Msg::OpenTerminal { path, id })
@@ -232,14 +65,41 @@ impl App {
             Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
                 self.pr_key(h.action)
             }
+            Action::OpenSettings => Some(Msg::OpenSettings),
+            Action::ToggleRail => Some(Msg::ToggleRail),
+            Action::SplitRight => Some(Msg::SplitPane(Axis::Vertical)),
+            Action::SplitDown => Some(Msg::SplitPane(Axis::Horizontal)),
+            Action::ClosePane => Some(Msg::ClosePane(None)),
+            Action::TabNext => Some(Msg::CycleTab(1)),
+            Action::TabPrev => Some(Msg::CycleTab(-1)),
+            Action::FocusLeft => Some(Msg::FocusAdjacent(Direction::Left)),
+            Action::FocusRight => Some(Msg::FocusAdjacent(Direction::Right)),
+            Action::FocusUp => Some(Msg::FocusAdjacent(Direction::Up)),
+            Action::FocusDown => Some(Msg::FocusAdjacent(Direction::Down)),
+            Action::Copy => Some(Msg::TermCopy),
+            Action::Paste => Some(Msg::TermPaste),
         }
+    }
+
+    /// The table action for a press; a non-Latin press also tries its US-layout key.
+    fn key_hit(
+        &self,
+        key: &Key,
+        typed: &Key,
+        m: keyboard::Modifiers,
+        latin: Option<&Key>,
+    ) -> Option<Hit> {
+        let ctx = self.key_ctx();
+        self.keys
+            .hit(key, typed, m, ctx)
+            .or_else(|| self.keys.hit(latin?, latin?, m, ctx))
     }
 
     /// An overlay takes the keys from a terminal under it.
     fn key_ctx(&self) -> Ctx {
         match &self.overlay {
             Overlay::Peek(_) => Ctx::Peek,
-            Overlay::Queue => Ctx::Screen,
+            Overlay::Queue => Ctx::Queue,
             Overlay::Closed => match self.screen {
                 Screen::Terminal => Ctx::Terminal,
                 Screen::Prs(..) => Ctx::Pr,
@@ -248,7 +108,15 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_key(&mut self, key: Key, typed: Key, m: keyboard::Modifiers) -> Task<Msg> {
+    /// `latin` is the US-layout key of a non-Latin press (`keys_table::latin_key`): the app's
+    /// chords and Ctrl to the agent work in a Russian layout too.
+    pub(crate) fn handle_key(
+        &mut self,
+        key: Key,
+        typed: Key,
+        m: keyboard::Modifiers,
+        latin: Option<Key>,
+    ) -> Task<Msg> {
         debug(&format!(
             "key {key:?} {m:?} screen={:?} focused={:?}",
             self.screen,
@@ -261,7 +129,13 @@ impl App {
                 Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
                 Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
                 Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
-                Key::Character(c) if ctrl && c.as_str() == "p" => Task::done(Msg::PaletteClose),
+                _ if [Some(&key), latin.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|k| self.keys.is(Action::Search, k, k, m)) =>
+                {
+                    Task::done(Msg::PaletteClose)
+                }
                 _ => Task::none(),
             };
         }
@@ -284,11 +158,8 @@ impl App {
                 _ => {}
             }
         }
-        if let Some(h) = keys_table::hit(&key, &typed, m, ctx) {
+        if let Some(h) = self.key_hit(&key, &typed, m, latin.as_ref()) {
             return self.action_msg(h).map_or(Task::none(), Task::done);
-        }
-        if let Some(msg) = self.hotkey(&key, m) {
-            return Task::done(msg);
         }
         if ctx == Ctx::Terminal {
             if ctrl && m.shift() {
@@ -299,6 +170,11 @@ impl App {
                 .focused()
                 .map(|t| t.shared.lock().unwrap().key_mode())
                 .unwrap_or_default();
+            // Ctrl+С in a Russian layout is ^C, as in xterm and VTE; plain keys keep their text
+            let key = match latin {
+                Some(l) if ctrl => l,
+                _ => key,
+            };
             if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
                 return Task::done(Msg::TermKey(bytes));
             }
@@ -311,68 +187,72 @@ impl App {
 mod tests {
     use super::*;
 
-    fn mods(m: Mods) -> keyboard::Modifiers {
-        use keyboard::Modifiers as M;
-        match m {
-            Ctrl => M::CTRL,
-            CtrlShift => M::CTRL | M::SHIFT,
-            Alt => M::ALT,
-            AltShift => M::ALT | M::SHIFT,
-        }
+    fn msg(app: &App, key: Key, m: keyboard::Modifiers) -> Option<String> {
+        app.keys
+            .hit(&key, &key, m, app.key_ctx())
+            .and_then(|h| app.action_msg(h))
+            .map(|m| format!("{m:?}"))
     }
 
-    fn key(h: &Hotkey) -> Key {
-        match (h.key, h.mods) {
-            // Shift gives an uppercase letter; the handler lowercases it
-            (Char(s), CtrlShift) => Key::Character(s.to_uppercase().into()),
-            (Char(s), _) => Key::Character(s.into()),
-            (N(n), _) => Key::Named(n),
-        }
-    }
-
+    /// The keys that were `HOTKEYS` before the one table still send their messages.
     #[test]
-    fn every_hotkey_maps_to_its_msg() {
+    fn pane_and_tab_keys_reach_their_msgs() {
+        use keyboard::Modifiers as M;
         let term = App {
             screen: Screen::Terminal,
             ..App::default()
         };
-        for h in HOTKEYS {
-            let got = term.hotkey(&key(h), mods(h.mods));
-            assert_eq!(
-                format!("{got:?}"),
-                format!("{:?}", Some((h.msg)(&term))),
-                "{} / {}",
-                h.keys,
-                h.what
-            );
-        }
-    }
-
-    #[test]
-    fn terminal_only_hotkeys_are_off_elsewhere() {
-        let app = App::default();
-        assert_ne!(app.screen, Screen::Terminal);
-        for h in HOTKEYS {
-            // off the terminal, Alt ↑↓ is the session step (keys_table), not a pane move
-            let got = app.hotkey(&key(h), mods(h.mods)).map(|m| format!("{m:?}"));
-            let own = Some(format!("{:?}", (h.msg)(&app)));
-            assert_eq!(got == own, matches!(h.mods, Ctrl | AltShift), "{}", h.keys);
+        let ch = |s: &str| Key::Character(s.into());
+        let cases = [
+            (ch(","), M::CTRL, Msg::OpenSettings),
+            (ch("b"), M::CTRL, Msg::ToggleRail),
+            (ch("D"), M::CTRL | M::SHIFT, Msg::SplitPane(Axis::Vertical)),
+            (
+                ch("E"),
+                M::CTRL | M::SHIFT,
+                Msg::SplitPane(Axis::Horizontal),
+            ),
+            (ch("W"), M::CTRL | M::SHIFT, Msg::ClosePane(None)),
+            (Key::Named(Named::Tab), M::CTRL, Msg::CycleTab(1)),
+            (Key::Named(Named::PageDown), M::CTRL, Msg::CycleTab(1)),
+            (Key::Named(Named::PageUp), M::CTRL, Msg::CycleTab(-1)),
+            (
+                Key::Named(Named::Tab),
+                M::CTRL | M::SHIFT,
+                Msg::CycleTab(-1),
+            ),
+            (
+                Key::Named(Named::ArrowLeft),
+                M::ALT,
+                Msg::FocusAdjacent(Direction::Left),
+            ),
+            (
+                Key::Named(Named::ArrowDown),
+                M::ALT,
+                Msg::FocusAdjacent(Direction::Down),
+            ),
+            (
+                Key::Named(Named::ArrowDown),
+                M::ALT | M::SHIFT,
+                Msg::StepSession(1),
+            ),
+            (
+                Key::Named(Named::ArrowUp),
+                M::ALT | M::SHIFT,
+                Msg::StepSession(-1),
+            ),
+            (ch("C"), M::CTRL | M::SHIFT, Msg::TermCopy),
+            (ch("V"), M::CTRL | M::SHIFT, Msg::TermPaste),
+        ];
+        for (key, m, want) in cases {
+            let label = format!("{key:?} {m:?}");
+            assert_eq!(msg(&term, key, m), Some(format!("{want:?}")), "{label}");
         }
     }
 
     /// One key — one action: Ctrl T always makes a new terminal, Enter opens the selected one.
     #[test]
     fn ctrl_t_is_new_terminal_enter_opens_selected() {
-        let msg = |app: &App, key: Key, m: keyboard::Modifiers| {
-            let ctx = if app.screen == Screen::Terminal {
-                Ctx::Terminal
-            } else {
-                Ctx::Screen
-            };
-            keys_table::hit(&key, &key, m, ctx)
-                .and_then(|h| app.action_msg(h))
-                .map(|m| format!("{m:?}"))
-        };
         let ctrl_t = |app: &App| msg(app, Key::Character("t".into()), keyboard::Modifiers::CTRL);
         let enter = |app: &App| msg(app, Key::Named(Named::Enter), keyboard::Modifiers::empty());
         let sel = App {
@@ -410,13 +290,11 @@ mod tests {
             screen: Screen::Terminal,
             ..App::default()
         };
-        let q = Key::Character("Q".into());
         let cs = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
-        let hit = keys_table::hit(&q, &q, cs, app.key_ctx());
-        assert!(matches!(
-            hit.and_then(|h| app.action_msg(h)),
-            Some(Msg::ToggleQueue)
-        ));
+        assert_eq!(
+            msg(&app, Key::Character("Q".into()), cs),
+            Some(format!("{:?}", Msg::ToggleQueue))
+        );
     }
 
     #[test]
@@ -427,24 +305,25 @@ mod tests {
         };
         assert_eq!(app.key_ctx(), Ctx::Terminal);
         app.overlay = Overlay::Queue;
-        assert_eq!(app.key_ctx(), Ctx::Screen);
+        assert_eq!(app.key_ctx(), Ctx::Queue);
         app.overlay = Overlay::Peek("s".into());
         assert_eq!(app.key_ctx(), Ctx::Peek);
     }
 
+    /// Pane keys act on what lies under an overlay, so an overlay takes them.
     #[test]
-    fn overlay_takes_hotkeys_from_the_terminal() {
-        let close = Key::Character("W".into());
+    fn overlay_takes_pane_keys_from_the_terminal() {
+        let close = || Key::Character("W".into());
         let mods = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
         let mut app = App {
             screen: Screen::Terminal,
             ..App::default()
         };
-        assert!(app.hotkey(&close, mods).is_some());
+        assert!(msg(&app, close(), mods).is_some());
         app.overlay = Overlay::Peek("s".into());
-        assert!(app.hotkey(&close, mods).is_none());
+        assert!(msg(&app, close(), mods).is_none());
         app.overlay = Overlay::Queue;
-        assert!(app.hotkey(&close, mods).is_none());
+        assert!(msg(&app, close(), mods).is_none());
     }
 
     #[test]
@@ -455,7 +334,7 @@ mod tests {
         };
         assert_eq!(app.key_ctx(), Ctx::Pr);
         app.overlay = Overlay::Queue;
-        assert_eq!(app.key_ctx(), Ctx::Screen);
+        assert_eq!(app.key_ctx(), Ctx::Queue);
     }
 
     #[test]
@@ -463,7 +342,7 @@ mod tests {
         let mut app = App::default();
         let q = || Key::Character("?".into());
         let press = |app: &mut App| {
-            let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT);
+            let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT, None);
         };
         let _ = app.update(Msg::ToggleKeys);
         assert!(matches!(app.modal, Some(modal::Kind::Keys)));
@@ -472,10 +351,56 @@ mod tests {
     }
 
     #[test]
+    fn search_key_closes_the_palette() {
+        let mut app = App::default();
+        app.palette.open = true;
+        let p = || Key::Character("p".into());
+        let task = app.handle_key(p(), p(), keyboard::Modifiers::CTRL, None);
+        assert!(task.units() > 0);
+    }
+
+    /// A Russian layout: Ctrl T is still a new terminal, Ctrl+С still reaches the agent as ^C,
+    /// and plain Cyrillic is typed as is.
+    #[test]
+    fn a_russian_layout_keeps_the_keys() {
+        use keyboard::key::{Code, Physical};
+        let app = App {
+            screen: Screen::Terminal,
+            ..App::default()
+        };
+        let ch = |s: &str| Key::Character(s.into());
+        let hit = |s: &str, code: Code, m: keyboard::Modifiers| {
+            let latin = keys_table::latin_key(&ch(s), Physical::Code(code));
+            app.key_hit(&ch(s), &ch(s), m, latin.as_ref())
+                .map(|h| h.action)
+        };
+        let ctrl = keyboard::Modifiers::CTRL;
+        let cs = ctrl | keyboard::Modifiers::SHIFT;
+        assert_eq!(hit("е", Code::KeyT, ctrl), Some(Action::NewTerminal));
+        assert_eq!(hit("В", Code::KeyD, cs), Some(Action::SplitRight));
+        assert_eq!(hit("с", Code::KeyC, ctrl), None);
+        // Ctrl+С goes to the agent with the C key's control byte
+        let mode = Default::default();
+        let latin = keys_table::latin_key(&ch("с"), Physical::Code(Code::KeyC));
+        let c = latin.expect("Cyrillic с is on the C key");
+        assert_eq!(key_to_input(&c, &ch("с"), ctrl, mode), Some(vec![0x03]));
+        // plain Cyrillic stays text: the terminal path swaps the key only under Ctrl
+        assert_eq!(
+            key_to_input(&ch("т"), &ch("т"), keyboard::Modifiers::empty(), mode),
+            Some("т".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
     fn settings_list_shape() {
-        let list: Vec<_> = hotkey_list().collect();
-        assert_eq!(list.len(), 32);
-        assert_eq!(list[0], ("Alt ↑↓", "previous / next session"));
-        assert_eq!(list[31], ("Esc", "close palette / dialog"));
+        let list = hotkey_list(&keys_table::Keymap::default());
+        assert_eq!(list.len(), keys_table::ALL.len() + OTHER_KEYS.len());
+        assert_eq!(list[0], ("Alt ↑".to_string(), "previous session"));
+        let tabs = list.iter().find(|r| r.1 == "next tab");
+        assert_eq!(tabs.map(|r| r.0.as_str()), Some("Ctrl Tab · Ctrl PgDn"));
+        assert_eq!(
+            list.last(),
+            Some(&("Esc".to_string(), "close palette / dialog"))
+        );
     }
 }

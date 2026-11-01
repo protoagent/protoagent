@@ -9,8 +9,8 @@ impl App {
                 self.window_w = w;
                 Task::none()
             }
-            Msg::CtrlHeld(on) => {
-                self.ctrl_held = on;
+            Msg::ModifiersChanged(m) => {
+                self.digit_mods_held = self.keys.digit_mods() == Some(m);
                 Task::none()
             }
             Msg::WindowFocused(on) => {

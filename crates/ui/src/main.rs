@@ -104,7 +104,13 @@ pub enum Msg {
     Sessions(Option<Vec<protoagent_protocol::SessionInfo>>),
     HomeLoaded(HomeData),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
-    KeyInput(keyboard::Key, keyboard::Key, keyboard::Modifiers),
+    /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
+    KeyInput(
+        keyboard::Key,
+        keyboard::Key,
+        keyboard::Modifiers,
+        Option<keyboard::Key>,
+    ),
     WindowResized(f32),
     // навигация
     GoHome,
@@ -325,7 +331,7 @@ pub enum Msg {
     ModalDesc(String),
     CloseModal,
     OpenSettings,
-    CtrlHeld(bool),
+    ModifiersChanged(keyboard::Modifiers),
     WindowFocused(bool),
     SetScale(f64),
     SetCtrlScroll(u32),
@@ -389,8 +395,10 @@ pub struct App {
     pub density: theme::Density,
     pub rail_open: bool,
     pub inspector_open: bool,
-    /// Ctrl зажат — в списке сессий подсказки Ctrl+1…0
-    pub ctrl_held: bool,
+    /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
+    pub digit_mods_held: bool,
+    /// The effective key table
+    pub keys: keys_table::Keymap,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
     pub inspector_tab: InspectorTab,
@@ -476,7 +484,8 @@ impl Default for App {
             density: theme::Density::default(),
             rail_open: true,
             inspector_open: true,
-            ctrl_held: false,
+            digit_mods_held: false,
+            keys: keys_table::Keymap::default(),
             window_focused: true,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
@@ -739,7 +748,7 @@ impl App {
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Msg::CtrlHeld(m.control() && !m.shift() && !m.alt()))
+                    Some(Msg::ModifiersChanged(m))
                 }
                 iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocused(true)),
                 iced::Event::Window(iced::window::Event::Unfocused) => {
@@ -846,7 +855,7 @@ impl App {
             | Msg::RestartDaemon
             | Msg::DaemonReady(..)) => self.handle_daemon(msg),
             msg @ (Msg::WindowResized(..)
-            | Msg::CtrlHeld(..)
+            | Msg::ModifiersChanged(..)
             | Msg::WindowFocused(..)
             | Msg::SetAgent(..)
             | Msg::PanelDrag(..)
@@ -870,7 +879,9 @@ impl App {
             | Msg::PeekReply(..)
             | Msg::PeekSubmit
             | Msg::PeekReplyFailed(..)) => self.handle_queue(msg),
-            Msg::KeyInput(key, typed, modifiers) => self.handle_key(key, typed, modifiers),
+            Msg::KeyInput(key, typed, modifiers, latin) => {
+                self.handle_key(key, typed, modifiers, latin)
+            }
             msg @ (Msg::GoHome
             | Msg::OpenGeneral
             | Msg::OpenProject(..)
@@ -1045,6 +1056,7 @@ impl App {
                 self.density,
                 &self.launch,
                 &self.role_prompt,
+                &self.keys,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();
@@ -1117,11 +1129,13 @@ fn key_msg(e: iced::Event, status: iced::event::Status) -> Option<Msg> {
             key,
             modified_key,
             modifiers,
+            physical_key,
             ..
         }) if status == iced::event::Status::Ignored
             || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
         {
-            Some(Msg::KeyInput(key, modified_key, modifiers))
+            let latin = keys_table::latin_key(&key, physical_key);
+            Some(Msg::KeyInput(key, modified_key, modifiers, latin))
         }
         _ => None,
     }
