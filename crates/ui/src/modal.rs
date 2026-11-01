@@ -147,6 +147,7 @@ pub fn view<'a>(
     launch: &crate::data::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
     keys: &crate::keys_table::Keymap,
+    key_warnings: &[String],
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
         Kind::Role { id, agents, .. } => return role_drawer(id.is_some(), agents, f, prompt),
@@ -285,7 +286,8 @@ pub fn view<'a>(
                 let on = (scale - x).abs() < 0.01;
                 scales = scales.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetScale(x)));
             }
-            let mut ctrl = row![t("Ctrl + wheel, lines", T_BODY, FG_2), iced::widget::space::horizontal()]
+            let wheel = format!("{} + wheel, lines", keys.mouse_label());
+            let mut ctrl = row![t(wheel, T_BODY, FG_2), iced::widget::space::horizontal()]
                 .spacing(SP_S)
                 .align_y(Alignment::Center);
             for n in [3, 5, 10, 20, 50] {
@@ -305,6 +307,10 @@ pub fn view<'a>(
             ]
             .align_y(Alignment::Center);
             let mut key_rows = column![].spacing(SP_S);
+            // what ui.json → keys had that could not apply
+            for w in key_warnings {
+                key_rows = key_rows.push(t(format!("ui.json keys: {w}"), T_META, FG_2));
+            }
             for (k, what) in crate::app::hotkey_list(keys) {
                 key_rows = key_rows.push(
                     row![container(kbd(&k)).width(190), t(what, T_META, FG)]
