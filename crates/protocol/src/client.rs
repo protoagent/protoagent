@@ -100,12 +100,20 @@ fn stale_record(s: &str) -> bool {
     }
 }
 
+/// A binary installed next to the running one (protoagent, protoagentd, protoagent-ui sit
+/// together). Resolves symlinks first: macOS reports a symlink's own path as the current exe
+/// (`~/.local/bin/protoagent` → the `.app`), Linux the target.
+pub fn sibling_bin(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    Ok(exe.with_file_name(name))
+}
+
 /// Запуск protoagentd, лежащего рядом с текущим бинарём (cli/ui).
 /// Своя группа процессов — закрытие терминала/окна демон не задевает.
 pub fn spawn_daemon() -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe()?;
-    let daemon_bin = exe.with_file_name("protoagentd");
+    let daemon_bin = sibling_bin("protoagentd")?;
     let home = sock_path().with_file_name("");
     std::fs::create_dir_all(&home)?;
     let err = std::fs::OpenOptions::new()
