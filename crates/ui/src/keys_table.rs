@@ -269,6 +269,44 @@ const MODS: &[(&str, Modifiers)] = &[
     ("Cmd", Modifiers::LOGO),
 ];
 
+/// How labels name the modifiers: words on Linux (`Ctrl ⇧ J`), symbols on a Mac (`⌃⇧J`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyphs {
+    Words,
+    Mac,
+}
+
+impl Glyphs {
+    /// The style of this OS: it follows the keyboard, not the preset (a Mac shows Ctrl as ⌃).
+    pub fn native() -> Glyphs {
+        if cfg!(target_os = "macos") {
+            Glyphs::Mac
+        } else {
+            Glyphs::Words
+        }
+    }
+}
+
+/// The modifiers alone, in `MODS` order (the Mac's ⌃⌥⇧⌘ too).
+fn mods_label(mods: Modifiers, g: Glyphs) -> String {
+    let names = MODS
+        .iter()
+        .filter(|(_, m)| mods.contains(*m))
+        .map(|(name, _)| match (g, *name) {
+            (_, "Shift") => "⇧",
+            (Glyphs::Words, "Cmd") => "Super",
+            (Glyphs::Mac, "Ctrl") => "⌃",
+            (Glyphs::Mac, "Alt") => "⌥",
+            (Glyphs::Mac, "Cmd") => "⌘",
+            (_, n) => n,
+        });
+    let sep = match g {
+        Glyphs::Words => " ",
+        Glyphs::Mac => "",
+    };
+    names.collect::<Vec<_>>().join(sep)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
     pub mods: Modifiers,
@@ -325,19 +363,14 @@ impl Chord {
         parts.join("+")
     }
 
-    /// What hints show: `Ctrl ⇧ J`, `Alt ↑`, `Ctrl 1–0`.
-    pub fn label(self) -> String {
-        let mut parts: Vec<String> = MODS
-            .iter()
-            .filter(|(_, m)| self.mods.contains(*m))
-            .map(|(name, _)| match *name {
-                "Shift" => "⇧".to_string(),
-                "Cmd" => "Super".to_string(),
-                n => n.to_string(),
-            })
-            .collect();
-        parts.push(self.key_label());
-        parts.join(" ")
+    /// What hints show: `Ctrl ⇧ J`, `Alt ↑`, `Ctrl 1–0`; on a Mac `⌘⇧J`.
+    pub fn label(self, g: Glyphs) -> String {
+        let mods = mods_label(self.mods, g);
+        match g {
+            _ if mods.is_empty() => self.key_label(),
+            Glyphs::Words => format!("{mods} {}", self.key_label()),
+            Glyphs::Mac => format!("{mods}{}", self.key_label()),
+        }
     }
 
     fn key_label(self) -> String {
@@ -484,11 +517,25 @@ pub struct Conflict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keymap {
     chords: [Vec<Chord>; COUNT],
+    glyphs: Glyphs,
+    /// Held for a link click, its hover and the configured wheel step in the terminal.
+    mouse: Modifiers,
+    /// A terminal never passes a press holding one of these to the agent: the app's chords
+    /// live there, bound or not (Cmd X must not type an x).
+    reserved: &'static [Modifiers],
 }
 
+/// Ctrl alone is the agent's (Ctrl C); Ctrl Shift chords are the app's.
+const LINUX_RESERVED: &[Modifiers] = &[Modifiers::CTRL.union(Modifiers::SHIFT), Modifiers::LOGO];
+
+/// The preset of this OS.
 impl Default for Keymap {
     fn default() -> Self {
-        Keymap::linux()
+        if cfg!(target_os = "macos") {
+            Keymap::macos()
+        } else {
+            Keymap::linux()
+        }
     }
 }
 
@@ -523,13 +570,21 @@ impl Keymap {
     pub fn linux() -> Keymap {
         Keymap {
             chords: std::array::from_fn(|i| parse_preset(ALL[i].linux())),
+            glyphs: Glyphs::native(),
+            mouse: Modifiers::CTRL,
+            reserved: LINUX_RESERVED,
         }
     }
 
     /// The Linux keys with the app's Ctrl turned into Cmd, so Ctrl is left to the agent,
     /// except `mac_own`.
     pub fn macos() -> Keymap {
-        let mut k = Keymap::linux();
+        let mut k = Keymap {
+            mouse: Modifiers::LOGO,
+            // every Ctrl press is the agent's
+            reserved: &[Modifiers::LOGO],
+            ..Keymap::linux()
+        };
         for (a, chords) in ALL.iter().zip(&mut k.chords) {
             if let Some(own) = mac_own(*a) {
                 *chords = parse_preset(own);
@@ -543,6 +598,25 @@ impl Keymap {
             }
         }
         k
+    }
+
+    /// The same keys with another label style.
+    pub fn with_glyphs(self, glyphs: Glyphs) -> Keymap {
+        Keymap { glyphs, ..self }
+    }
+
+    pub fn mouse_mods(&self) -> Modifiers {
+        self.mouse
+    }
+
+    /// `Ctrl` / `⌘`: for "… click" and "… + wheel" in Settings.
+    pub fn mouse_label(&self) -> String {
+        mods_label(self.mouse, self.glyphs)
+    }
+
+    /// The press belongs to the app in a terminal even when no action takes it.
+    pub fn reserved(&self, m: Modifiers) -> bool {
+        self.reserved.iter().any(|r| m.contains(*r))
     }
 
     pub fn chords(&self, a: Action) -> &[Chord] {
@@ -587,20 +661,28 @@ impl Keymap {
 
     /// The label of an action's first chord, for hints; "" when it has none.
     pub fn label(&self, a: Action) -> String {
-        self.chords(a).first().map_or(String::new(), |c| c.label())
+        self.chords(a)
+            .first()
+            .map_or(String::new(), |c| c.label(self.glyphs))
     }
 
     /// One label for a pair like previous / next: `Alt ↑↓` when the modifiers agree.
     pub fn pair_label(&self, a: Action, b: Action) -> String {
         match (self.chords(a).first(), self.chords(b).first()) {
-            (Some(x), Some(y)) if x.mods == y.mods => format!("{}{}", x.label(), y.key_label()),
+            (Some(x), Some(y)) if x.mods == y.mods => {
+                format!("{}{}", x.label(self.glyphs), y.key_label())
+            }
             _ => [self.label(a), self.label(b)].join(" / "),
         }
     }
 
     /// Every chord of the action, for the Settings list: `Ctrl Tab · Ctrl PgDn`.
     pub fn labels(&self, a: Action) -> String {
-        let all: Vec<String> = self.chords(a).iter().map(|c| c.label()).collect();
+        let all: Vec<String> = self
+            .chords(a)
+            .iter()
+            .map(|c| c.label(self.glyphs))
+            .collect();
         all.join(" · ")
     }
 
@@ -665,12 +747,17 @@ mod tests {
 
     const CTXS: [Ctx; 5] = [InTerm, InScreen, InQueue, InPeek, InPr];
 
+    /// The Linux keys with Linux labels, whatever OS runs the tests.
+    fn linux() -> Keymap {
+        Keymap::linux().with_glyphs(Glyphs::Words)
+    }
+
     fn ch(s: &str) -> Key {
         Key::Character(s.into())
     }
 
     fn at(key: Key, m: Modifiers, ctx: Ctx) -> Option<Hit> {
-        Keymap::default().hit(&key, &key, m, ctx)
+        linux().hit(&key, &key, m, ctx)
     }
 
     /// Every key and modifier combination worth probing.
@@ -697,7 +784,7 @@ mod tests {
     }
 
     fn presets() -> [(&'static str, Keymap); 2] {
-        [("linux", Keymap::linux()), ("macos", Keymap::macos())]
+        [("linux", linux()), ("macos", Keymap::macos())]
     }
 
     #[test]
@@ -723,7 +810,7 @@ mod tests {
     #[test]
     fn conflicts_are_found() {
         let one = |a: Action, s: &str| {
-            let mut k = Keymap::default();
+            let mut k = linux();
             k.set(a, vec![Chord::parse(s).unwrap()]);
             k.conflicts()
         };
@@ -749,7 +836,7 @@ mod tests {
     /// The structural check agrees with the presses it stands for.
     #[test]
     fn a_found_conflict_is_two_hits() {
-        let mut k = Keymap::default();
+        let mut k = linux();
         k.set(NewTerminal, vec![Chord::parse("Ctrl+P").unwrap()]);
         let p = ch("p");
         assert_eq!(k.hits(&p, &p, Modifiers::CTRL, InScreen).count(), 2);
@@ -809,13 +896,37 @@ mod tests {
 
     #[test]
     fn labels_keep_the_b4_look() {
-        let k = Keymap::default();
+        let k = linux();
         assert_eq!(k.label(NextNeedsMe), "Ctrl ⇧ J");
         assert_eq!(k.label(SessionByNumber), "Ctrl 1–0");
         assert_eq!(k.label(KeySheet), "?");
         assert_eq!(k.label(OpenSettings), "Ctrl ,");
         assert_eq!(k.pair_label(SessionPrev, SessionNext), "Alt ↑↓");
         assert_eq!(k.labels(TabNext), "Ctrl Tab · Ctrl PgDn");
+    }
+
+    #[test]
+    fn mac_labels_use_symbols() {
+        let k = Keymap::macos().with_glyphs(Glyphs::Mac);
+        assert_eq!(k.label(NewTerminal), "⌘T");
+        assert_eq!(k.label(NextNeedsMe), "⇧⌘J");
+        assert_eq!(k.label(FocusUp), "⌥⌘↑");
+        assert_eq!(k.labels(TabNext), "⇧⌘] · ⌃Tab");
+        assert_eq!(k.pair_label(SessionPrev, SessionNext), "⌥↑↓");
+        assert_eq!(k.label(KeySheet), "?");
+        assert_eq!(k.mouse_label(), "⌘");
+        assert_eq!(linux().mouse_label(), "Ctrl");
+    }
+
+    /// The agent keeps Ctrl on a Mac; on Linux Ctrl Shift is the app's. Cmd / Super never
+    /// reaches the agent.
+    #[test]
+    fn reserved_modifiers() {
+        let (l, m) = (linux(), Keymap::macos());
+        let cs = Modifiers::CTRL | Modifiers::SHIFT;
+        assert!(l.reserved(cs) && !m.reserved(cs));
+        assert!(!l.reserved(Modifiers::CTRL) && !m.reserved(Modifiers::CTRL));
+        assert!(l.reserved(Modifiers::LOGO) && m.reserved(Modifiers::LOGO | Modifiers::SHIFT));
     }
 
     #[test]
@@ -828,7 +939,7 @@ mod tests {
 
     #[test]
     fn every_chord_matches_some_key() {
-        let k = Keymap::default();
+        let k = linux();
         for a in ALL {
             for &ctx in a.ctxs() {
                 let found = probes()
@@ -867,7 +978,7 @@ mod tests {
 
     #[test]
     fn sheet_lists_the_b4_groups() {
-        let s = Keymap::default().sheet();
+        let s = linux().sheet();
         assert_eq!(s.len(), 5);
         assert!(s.iter().all(|(_, rows)| !rows.is_empty()));
         assert_eq!(s[0].0, "Navigate");
@@ -905,7 +1016,7 @@ mod tests {
         assert_eq!(at(esc, Modifiers::empty(), InPeek), h(Close, 0));
         assert_eq!(at(ch("2"), Modifiers::empty(), InPeek), h(PickAnswer, 2));
         // `?` comes with Shift
-        let k = Keymap::default();
+        let k = linux();
         assert_eq!(
             k.hit(&ch("/"), &ch("?"), Modifiers::SHIFT, InScreen),
             h(KeySheet, 0)
@@ -950,7 +1061,7 @@ mod tests {
     /// A rebound action without Ctrl, Alt or Cmd never takes a key from the agent.
     #[test]
     fn a_plain_chord_never_fires_in_the_terminal() {
-        let mut k = Keymap::default();
+        let mut k = linux();
         k.set(NewTerminal, vec![Chord::parse("T").unwrap()]);
         assert_eq!(k.hit(&ch("t"), &ch("t"), Modifiers::empty(), InTerm), None);
         assert_eq!(

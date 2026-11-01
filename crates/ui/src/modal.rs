@@ -285,7 +285,8 @@ pub fn view<'a>(
                 let on = (scale - x).abs() < 0.01;
                 scales = scales.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetScale(x)));
             }
-            let mut ctrl = row![t("Ctrl + wheel, lines", T_BODY, FG_2), iced::widget::space::horizontal()]
+            let wheel = format!("{} + wheel, lines", keys.mouse_label());
+            let mut ctrl = row![t(wheel, T_BODY, FG_2), iced::widget::space::horizontal()]
                 .spacing(SP_S)
                 .align_y(Alignment::Center);
             for n in [3, 5, 10, 20, 50] {

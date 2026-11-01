@@ -199,6 +199,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let shared = Arc::clone(&t.shared);
     let id = t.id.clone();
     let ctrl_scroll = app.ctrl_scroll;
+    let mouse_mods = app.keys.mouse_mods();
     let body = responsive(move |size| {
         let resized = {
             let mut s = shared.lock().unwrap();
@@ -217,9 +218,13 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         .height(Length::Fill);
         // canvas по умолчанию 100×100 px — растягиваем на всю область
         let canvas: El = iced::Element::new(
-            iced::widget::canvas(TerminalWidget::new(Arc::clone(&shared), ctrl_scroll))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            iced::widget::canvas(TerminalWidget::new(
+                Arc::clone(&shared),
+                ctrl_scroll,
+                mouse_mods,
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .map(move |m: TermWidgetMsg| Msg::Term(id.clone(), m));
         iced::widget::stack![grid, canvas].into()

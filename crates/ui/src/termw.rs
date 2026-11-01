@@ -378,13 +378,21 @@ pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
     /// строк за щелчок колеса с Ctrl
     pub ctrl_scroll: u32,
+    /// Held for a link click, its hover and the `ctrl_scroll` wheel step: Ctrl on Linux,
+    /// Cmd on a Mac (the key preset's)
+    pub mouse_mods: keyboard::Modifiers,
 }
 
 impl TerminalWidget {
-    pub fn new(shared: Arc<Mutex<TermShared>>, ctrl_scroll: u32) -> Self {
+    pub fn new(
+        shared: Arc<Mutex<TermShared>>,
+        ctrl_scroll: u32,
+        mouse_mods: keyboard::Modifiers,
+    ) -> Self {
         Self {
             shared,
             ctrl_scroll,
+            mouse_mods,
         }
     }
 }
@@ -444,7 +452,7 @@ impl TerminalWidget {
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
             st.mods = m;
             let mut s = self.shared.lock().unwrap();
-            if !m.control() && s.hover_link.take().is_some() {
+            if !m.contains(self.mouse_mods) && s.hover_link.take().is_some() {
                 s.touch();
                 return (Status::Ignored, msg(TermWidgetMsg::Changed));
             }
@@ -471,7 +479,7 @@ impl TerminalWidget {
                     Button::Right => 2,
                     _ => return (Status::Ignored, None),
                 };
-                if btn == Button::Left && st.mods.control() {
+                if btn == Button::Left && st.mods.contains(self.mouse_mods) {
                     if let Some(l) = s.link_at(row, col) {
                         return (Status::Captured, msg(TermWidgetMsg::OpenUrl(l.url)));
                     }
@@ -525,7 +533,7 @@ impl TerminalWidget {
                     }
                 }
                 // подсветка ссылки под курсором при зажатом Ctrl
-                let link = if st.mods.control() {
+                let link = if st.mods.contains(self.mouse_mods) {
                     s.link_at(row, col)
                 } else {
                     None
@@ -567,12 +575,15 @@ impl TerminalWidget {
                 }
                 let (col, row, _) = cell_at(p, &s);
                 // Ctrl: заданное в настройках число строк за щелчок
-                let ctrl = st.mods.control().then(|| lines * self.ctrl_scroll as i32);
+                let ctrl = st
+                    .mods
+                    .contains(self.mouse_mods)
+                    .then(|| lines * self.ctrl_scroll as i32);
                 if app_mouse {
                     let code = if lines > 0 { 64 } else { 65 };
                     let n = ctrl.map_or(lines.unsigned_abs().min(5), |c| c.unsigned_abs());
                     // Ctrl — наш шаг, не модификатор для TUI: Ctrl+колесо Claude Code не прокручивает
-                    let mods = st.mods.difference(keyboard::Modifiers::CTRL);
+                    let mods = st.mods.difference(self.mouse_mods);
                     let bytes: Vec<u8> = (0..n)
                         .flat_map(|_| mouse_report(mode, code, col, row, true, mods))
                         .collect();

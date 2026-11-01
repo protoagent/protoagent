@@ -7,18 +7,23 @@ use keyboard::key::Named;
 use keyboard::Key;
 use pane_grid::{Axis, Direction};
 
-/// Shown in the settings list after the table; handled elsewhere (terminal widget, palette, modal).
+/// Shown in the settings list after the table and the link click; handled elsewhere
+/// (terminal widget, palette, modal).
 const OTHER_KEYS: &[(&str, &str)] = &[
-    ("Ctrl click", "open link in terminal"),
     ("Shift drag", "select text while the TUI uses the mouse"),
     ("Esc", "close palette / dialog"),
 ];
 
 /// Rows of the "Keyboard shortcuts" list in the settings modal.
 pub(crate) fn hotkey_list(keys: &keys_table::Keymap) -> Vec<(String, &'static str)> {
+    let link = (
+        format!("{} click", keys.mouse_label()),
+        "open link in terminal",
+    );
     keys_table::ALL
         .iter()
         .map(|a| (keys.labels(*a), a.what()))
+        .chain(std::iter::once(link))
         .chain(OTHER_KEYS.iter().map(|(k, w)| (k.to_string(), *w)))
         .collect()
 }
@@ -162,8 +167,9 @@ impl App {
             return self.action_msg(h).map_or(Task::none(), Task::done);
         }
         if ctx == Ctx::Terminal {
-            if ctrl && m.shift() {
-                return Task::none(); // прочие Ctrl+Shift — сочетания приложения
+            // the app's modifiers (Ctrl Shift on Linux, Cmd): unbound chords are not typed either
+            if self.keys.reserved(m) {
+                return Task::none();
             }
             let mode = self
                 .ws
@@ -187,6 +193,14 @@ impl App {
 mod tests {
     use super::*;
 
+    /// The Linux keys with Linux labels, whatever OS runs the tests.
+    fn app() -> App {
+        App {
+            keys: keys_table::Keymap::linux().with_glyphs(keys_table::Glyphs::Words),
+            ..App::default()
+        }
+    }
+
     fn msg(app: &App, key: Key, m: keyboard::Modifiers) -> Option<String> {
         app.keys
             .hit(&key, &key, m, app.key_ctx())
@@ -200,7 +214,7 @@ mod tests {
         use keyboard::Modifiers as M;
         let term = App {
             screen: Screen::Terminal,
-            ..App::default()
+            ..app()
         };
         let ch = |s: &str| Key::Character(s.into());
         let cases = [
@@ -257,7 +271,7 @@ mod tests {
         let enter = |app: &App| msg(app, Key::Named(Named::Enter), keyboard::Modifiers::empty());
         let sel = App {
             selected: Some(("/p".into(), "s1".into())),
-            ..App::default()
+            ..app()
         };
         let new = Some(format!("{:?}", sel.new_terminal_msg()));
         assert_eq!(ctrl_t(&sel), new);
@@ -271,7 +285,7 @@ mod tests {
                 }
             ))
         );
-        assert_eq!(enter(&App::default()), None);
+        assert_eq!(enter(&app()), None);
         let term = App {
             screen: Screen::Terminal,
             ..sel
@@ -288,7 +302,7 @@ mod tests {
     fn queue_key_reaches_its_msg_from_the_terminal() {
         let app = App {
             screen: Screen::Terminal,
-            ..App::default()
+            ..app()
         };
         let cs = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
         assert_eq!(
@@ -301,7 +315,7 @@ mod tests {
     fn overlay_takes_keys_from_the_terminal() {
         let mut app = App {
             screen: Screen::Terminal,
-            ..App::default()
+            ..app()
         };
         assert_eq!(app.key_ctx(), Ctx::Terminal);
         app.overlay = Overlay::Queue;
@@ -317,7 +331,7 @@ mod tests {
         let mods = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
         let mut app = App {
             screen: Screen::Terminal,
-            ..App::default()
+            ..app()
         };
         assert!(msg(&app, close(), mods).is_some());
         app.overlay = Overlay::Peek("s".into());
@@ -330,7 +344,7 @@ mod tests {
     fn pr_screen_keys_yield_to_an_overlay() {
         let mut app = App {
             screen: Screen::Prs("/p".into(), "s".into()),
-            ..App::default()
+            ..app()
         };
         assert_eq!(app.key_ctx(), Ctx::Pr);
         app.overlay = Overlay::Queue;
@@ -339,7 +353,7 @@ mod tests {
 
     #[test]
     fn question_mark_toggles_the_key_sheet() {
-        let mut app = App::default();
+        let mut app = app();
         let q = || Key::Character("?".into());
         let press = |app: &mut App| {
             let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT, None);
@@ -352,7 +366,7 @@ mod tests {
 
     #[test]
     fn search_key_closes_the_palette() {
-        let mut app = App::default();
+        let mut app = app();
         app.palette.open = true;
         let p = || Key::Character("p".into());
         let task = app.handle_key(p(), p(), keyboard::Modifiers::CTRL, None);
@@ -366,7 +380,7 @@ mod tests {
         use keyboard::key::{Code, Physical};
         let app = App {
             screen: Screen::Terminal,
-            ..App::default()
+            ..app()
         };
         let ch = |s: &str| Key::Character(s.into());
         let hit = |s: &str, code: Code, m: keyboard::Modifiers| {
@@ -391,10 +405,33 @@ mod tests {
         );
     }
 
+    /// On a Mac an unbound Cmd chord is swallowed, Ctrl goes to the agent.
+    #[test]
+    fn mac_terminal_keeps_cmd_and_gives_ctrl_away() {
+        let mut app = App {
+            screen: Screen::Terminal,
+            keys: keys_table::Keymap::macos(),
+            ..App::default()
+        };
+        let x = || Key::Character("x".into());
+        let cmd = keyboard::Modifiers::LOGO;
+        assert_eq!(app.handle_key(x(), x(), cmd, None).units(), 0);
+        let ctrl = keyboard::Modifiers::CTRL;
+        assert_eq!(app.handle_key(x(), x(), ctrl, None).units(), 1);
+        let cs = ctrl | keyboard::Modifiers::SHIFT;
+        assert_eq!(app.handle_key(x(), x(), cs, None).units(), 1);
+        // and Cmd T is the app's
+        assert_eq!(
+            msg(&app, Key::Character("t".into()), cmd),
+            Some(format!("{:?}", app.new_terminal_msg()))
+        );
+    }
+
     #[test]
     fn settings_list_shape() {
-        let list = hotkey_list(&keys_table::Keymap::default());
-        assert_eq!(list.len(), keys_table::ALL.len() + OTHER_KEYS.len());
+        let list = hotkey_list(&app().keys);
+        assert_eq!(list.len(), keys_table::ALL.len() + 1 + OTHER_KEYS.len());
+        assert!(list.contains(&("Ctrl click".to_string(), "open link in terminal")));
         assert_eq!(list[0], ("Alt ↑".to_string(), "previous session"));
         let tabs = list.iter().find(|r| r.1 == "next tab");
         assert_eq!(tabs.map(|r| r.0.as_str()), Some("Ctrl Tab · Ctrl PgDn"));
