@@ -565,7 +565,7 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
 - [x] Stale-детект демона по `dev:inode` бинаря вместо `/proc/pid/exe`.
 - [x] `sys::macos` (`proc_*`, `KERN_PROCARGS2`), CI на `macos-latest`.
 - [x] UI: Cmd-хоткеи, нативный выбор папки, `open`, PATH из login shell.
-- [ ] `.app` bundle и скрипт установки.
+- [x] `.app` bundle и скрипт установки.
 - [ ] Приёмка: `cargo test` зелёный на Linux и macOS; на macOS без subreaper и
       cgroup — sid-sweep при stop, бюджеты в режиме `none` (деградация описана в 4.5).
 
