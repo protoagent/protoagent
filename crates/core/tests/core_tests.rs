@@ -598,7 +598,10 @@ fn bash(id: &str, command: &str, result: &str) -> [String; 2] {
 }
 
 fn urls(lines: &[String]) -> Vec<(String, String, bool)> {
-    let p = temp_home("transcript").join("s.jsonl");
+    // tests run in parallel: a shared dir would be wiped by `temp_home` under another's read
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = temp_home(&format!("transcript-{n}")).join("s.jsonl");
     std::fs::write(&p, lines.join("\n")).unwrap();
     protoagent_core::extract::transcript_artifacts(&p)
         .into_iter()
