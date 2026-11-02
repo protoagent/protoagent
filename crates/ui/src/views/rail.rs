@@ -53,6 +53,19 @@ pub(super) fn rail(app: &App) -> El<'_> {
     };
 
     let mut tree = Column::new().spacing(SP2);
+    // open Settings is a tab of the rail, like in Warp
+    if matches!(app.screen, Screen::Settings(_)) {
+        let head = row![
+            t("⚙", T_BODY, FG_2),
+            semi("Settings", T_BODY, FG),
+            space::horizontal(),
+            btn("×", Kind::Quiet, true, None, Msg::CloseSettings),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([SP1, SP3]));
+        tree = tree.push(area(head, true, Msg::Noop).width(Length::Fill));
+    }
     // numbers run through collapsed projects too: same as `data::flat_sessions`
     let mut n = 0usize;
     for c in &cards {

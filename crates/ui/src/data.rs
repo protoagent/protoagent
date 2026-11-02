@@ -813,7 +813,7 @@ fn default_agent() -> String {
     "claude".into()
 }
 
-fn ui_state_path() -> std::path::PathBuf {
+pub fn ui_state_path() -> std::path::PathBuf {
     protoagent_core::paths::home().join("ui.json")
 }
 

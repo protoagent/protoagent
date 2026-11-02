@@ -1,0 +1,170 @@
+//! Settings as a screen of its own (like Warp's settings tab): sections on the left, the open
+//! one on the right. A section is a `SettingsPage` variant, its `label` and its `body` arm.
+
+use super::*;
+use crate::SettingsPage;
+use components::{area, btn, hline, kbd, semi, t, Kind};
+use iced::widget::column;
+use theme::{Density, FG, FG_2, FG_3, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE};
+
+impl SettingsPage {
+    /// Order of the section list.
+    pub const ALL: [Self; 2] = [Self::General, Self::Shortcuts];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Shortcuts => "Keyboard shortcuts",
+        }
+    }
+}
+
+pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
+    let mut nav = column![].spacing(SP1);
+    for p in SettingsPage::ALL {
+        let c = if p == page { FG } else { FG_2 };
+        nav = nav.push(
+            area(
+                container(t(p.label(), T_BODY, c))
+                    .padding([SP2, SP3])
+                    .width(Length::Fill),
+                p == page,
+                Msg::SettingsGo(p),
+            )
+            .width(Length::Fill),
+        );
+    }
+    let body = match page {
+        SettingsPage::General => general(app),
+        SettingsPage::Shortcuts => shortcuts(app),
+    };
+    let head = row![
+        semi(page.label(), T_PAGE, FG),
+        space::horizontal(),
+        btn("Close", Kind::Quiet, true, Some("Esc"), Msg::CloseSettings),
+    ]
+    .align_y(Alignment::Center);
+    row![
+        container(nav).width(220).padding(SP3),
+        components::vline(),
+        components::scroll(
+            column![head, hline(), body]
+                .spacing(SP4)
+                .padding(Padding::from([SP5, SP5]))
+        ),
+    ]
+    .height(Length::Fill)
+    .into()
+}
+
+/// A setting: its name on the left, the control on the right.
+fn line<'a>(name: impl Into<String>, control: impl Into<El<'a>>) -> El<'a> {
+    row![t(name, T_BODY, FG_2), space::horizontal(), control.into()]
+        .spacing(SP_S)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// One button per value; the current one is primary.
+fn choice<'a, V: PartialEq + Copy>(now: V, opts: &[(V, &str)], msg: impl Fn(V) -> Msg) -> El<'a> {
+    let mut r = row![].spacing(SP_S);
+    for (v, label) in opts {
+        let kind = if *v == now {
+            Kind::Primary
+        } else {
+            Kind::Normal
+        };
+        r = r.push(btn(label, kind, true, None, msg(*v)));
+    }
+    r.into()
+}
+
+fn toggle<'a>(on: bool, msg: Msg) -> El<'a> {
+    btn(if on { "on" } else { "off" }, Kind::Normal, true, None, msg).into()
+}
+
+fn general(app: &App) -> El<'_> {
+    // buttons match within 0.01: the stored values are these literals
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    let scale = [0.9, 1.0, 1.15, 1.3]
+        .into_iter()
+        .find(|x| near(*x, app.scale))
+        .unwrap_or(app.scale);
+    let font = protoagent_ui_lib::termw::font_size();
+    let font = [13.0, 14.0, 15.0, 16.0, 18.0]
+        .into_iter()
+        .find(|x| near(f64::from(*x), f64::from(font)))
+        .unwrap_or(font);
+    let dens = if app.density == Density::Compact {
+        "compact"
+    } else {
+        "comfortable"
+    };
+    let mut c = column![
+        line(
+            "Interface size",
+            choice(
+                scale,
+                &[(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")],
+                Msg::SetScale
+            )
+        ),
+        line(
+            "Terminal font",
+            choice(
+                font,
+                &[
+                    (13.0, "13 px"),
+                    (14.0, "14 px"),
+                    (15.0, "15 px"),
+                    (16.0, "16 px"),
+                    (18.0, "18 px")
+                ],
+                Msg::SetTermFont
+            )
+        ),
+        line(
+            format!("{} + wheel, lines", app.keys.mouse_label()),
+            choice(
+                app.ctrl_scroll,
+                &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
+                Msg::SetCtrlScroll
+            )
+        ),
+        line(
+            "Density",
+            btn(dens, Kind::Normal, true, None, Msg::ToggleDensity)
+        ),
+        line(
+            "Desktop notifications (experimental)",
+            toggle(app.notify, Msg::ToggleNotify)
+        ),
+    ]
+    .spacing(SP3);
+    // the Option key exists on a Mac only
+    if cfg!(target_os = "macos") {
+        c = c.push(line(
+            "Option key as Meta in the terminal",
+            toggle(app.option_as_meta, Msg::ToggleOptionMeta),
+        ));
+    }
+    c.into()
+}
+
+fn shortcuts(app: &App) -> El<'_> {
+    let mut c = column![].spacing(SP_S);
+    // what ui.json → keys had that could not apply
+    for w in &app.key_warnings {
+        c = c.push(t(format!("ui.json keys: {w}"), T_META, FG_2));
+    }
+    for (k, what) in crate::app::hotkey_list(&app.keys) {
+        c = c.push(
+            row![t(what, T_BODY, FG), space::horizontal(), kbd(&k)]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+        );
+    }
+    let path = tilde(&data::ui_state_path().display().to_string());
+    c = c.push(t(format!("Rebind in {path} → keys"), T_META, FG_3));
+    c.into()
+}

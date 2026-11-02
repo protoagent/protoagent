@@ -1,4 +1,4 @@
-//! Modal dialogs and settings: pin, delete, budget, scale and Ctrl+scroll.
+//! Modal dialogs and the settings screen: pin, delete, budget, scale and Ctrl+scroll.
 
 use crate::*;
 
@@ -56,7 +56,20 @@ impl App {
             }
             Msg::OpenSettings => {
                 self.palette.close();
-                self.modal = Some(modal::Kind::Settings);
+                if !matches!(self.screen, Screen::Settings(_)) {
+                    let page = Screen::Settings(SettingsPage::default());
+                    self.settings_back = std::mem::replace(&mut self.screen, page);
+                }
+                Task::none()
+            }
+            Msg::SettingsGo(page) => {
+                self.screen = Screen::Settings(page);
+                Task::none()
+            }
+            Msg::CloseSettings => {
+                if matches!(self.screen, Screen::Settings(_)) {
+                    self.screen = std::mem::take(&mut self.settings_back);
+                }
                 Task::none()
             }
             Msg::SetScale(x) => {

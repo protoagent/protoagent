@@ -28,6 +28,8 @@ impl App {
                     Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
                     Ok("compact") => Task::done(Msg::ToggleDensity),
                     Ok("settings") => Task::done(Msg::OpenSettings),
+                    Ok("shortcuts") => Task::done(Msg::OpenSettings)
+                        .chain(Task::done(Msg::SettingsGo(SettingsPage::Shortcuts))),
                     Ok("queue") => Task::done(Msg::ToggleQueue),
                     Ok("keys") => Task::done(Msg::ToggleKeys),
                     Ok("launch") => Task::done(Msg::OpenLaunch),
