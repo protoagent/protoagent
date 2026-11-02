@@ -54,6 +54,19 @@ protoagent/
 - **Демон** поднимается сам при первом обращении; после обновления бинарей окно
   предложит перезапустить его (сессии продолжатся через resume).
 
+### macOS
+
+```sh
+./scripts/install-macos.sh   # release-сборка → ~/Applications/protoagent.app, CLI → ~/.local/bin
+```
+
+Нужны Rust и Xcode Command Line Tools (`xcode-select --install`). Бандл подписывается
+ad-hoc (`codesign -s -`), иконка собирается встроенными `sips` и `iconutil`. `APPS_DIR` и
+`PREFIX` меняют места установки. Окно — «protoagent» в Launchpad, Spotlight или Finder;
+запущенное не из терминала, оно берёт окружение login-shell (`PATH` с Homebrew и nvm, ключи
+из `.zshrc`). Клавиши приложения на Cmd, Ctrl уходит агенту. Перенос `.app` в другое место
+ломает хуки Claude у уже запущенных сессий до их рестарта.
+
 ## Быстрые факты
 
 - **Данные не мигрируют**: форматы `.protoagent/` в папках проектов и глобального

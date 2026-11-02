@@ -353,11 +353,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Daemon { restart: false } => {
             // демон — отдельный бинарь protoagentd (рядом с cli)
-            let exe = std::env::current_exe()?;
-            let daemon_bin = exe
-                .parent()
-                .map(|p| p.join("protoagentd"))
-                .ok_or_else(|| anyhow::anyhow!("protoagentd not found"))?;
+            let daemon_bin = protoagent_protocol::client::sibling_bin("protoagentd")?;
             std::process::Command::new(daemon_bin).status()?;
             Ok(())
         }

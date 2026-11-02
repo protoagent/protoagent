@@ -197,8 +197,7 @@ fn fill(template: &str, session_id: &str) -> String {
 /// from `--settings` with the user's and the project's.
 pub fn claude_hooks() -> String {
     // the CLI sits next to the daemon binary (protoagentd), as the daemon sits next to the CLI
-    let bin = std::env::current_exe()
-        .map(|e| e.with_file_name("protoagent"))
+    let bin = protoagent_protocol::client::sibling_bin("protoagent")
         .ok()
         .filter(|p| p.exists())
         .map_or("protoagent".into(), |p| {

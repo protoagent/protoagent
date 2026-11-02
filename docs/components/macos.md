@@ -193,7 +193,7 @@ macOS-реализация:
   одна папка, но разные ключи. Канонизация не нормализует регистр — принять как
   известное ограничение.
 - `opencode_db_path()` — `~/.local/share/opencode` (opencode использует xdg-basedir и на
-  macOS) — проверить на установленном opencode.
+  macOS); проверено на установленном opencode 2026-11-02.
 
 ### Упаковка
 
@@ -263,8 +263,12 @@ stale по `dev:inode`.
          теряет;
        - ретина: снимки окна в 2× резкие. Present mode (`no_vsync` → Immediate на Metal) и
          tearing — проверить глазами.
-5. [ ] **`.app` bundle**, `.icns`, `scripts/install-macos.sh`, раздел в README.
-       Запуск из Finder: claude находится, ключи из `.zshrc` доходят до агента.
+5. [x] **`.app` bundle** *(сделано)*: `scripts/install-macos.sh` — бандл в `~/Applications`,
+       `packaging/Info.plist`, `.icns` из `packaging/protoagent.svg` встроенными `sips` и
+       `iconutil` (поля по сетке иконок macOS), ad-hoc `codesign`, CLI симлинком в
+       `~/.local/bin` (соседей бинари ищут по реальному пути: `client::sibling_bin`), раздел в
+       README. Проверено: запуск через `open` (как из Finder) — демон из бандла с полным `PATH`,
+       `claude` находится.
 6. [ ] (опционально) мягкий лимит памяти в watchdog; обновить PLAN 4.5.2/4.5.4.
 
 Порядок 1 → 2 можно делать на Linux без мака; с этапа 3 нужен мак или хотя бы
@@ -288,4 +292,4 @@ CI-раннер `macos-latest`. `cargo check --target aarch64-apple-darwin` на
 - Нужна ли подпись Developer ID и нотаризация, или хватает ad-hoc для локальной
   сборки? Предложение: ad-hoc, пока нет раздачи бинарей.
 - Мягкий лимит памяти (этап 6) — делать или на macOS достаточно учёта?
-- «Option as Meta» — настройка или всегда вкл.?
+- ~~«Option as Meta» — настройка или всегда вкл.?~~ Настройка в Settings, по умолчанию вкл.
