@@ -27,8 +27,14 @@ pub mod input;
 
 /// Terminal font size, logical px (a UI setting, independent of the UI scale). Stored as f32
 /// bits: one value for all panes, read from layout and the GPU renderer alike.
-static FONT_BITS: AtomicU32 = AtomicU32::new(0x4170_0000); // 15.0
-pub const FONT_DEFAULT: f32 = 15.0;
+static FONT_BITS: AtomicU32 = AtomicU32::new(FONT_DEFAULT.to_bits());
+/// 15 px was tuned next to a 1.15× UI on Linux; next to a Mac's 1.0× UI it read as
+/// oversized, and Mac terminals default smaller (Ghostty 13, iTerm2 12, Terminal 11 pt).
+pub const FONT_DEFAULT: f32 = if cfg!(target_os = "macos") {
+    13.0
+} else {
+    15.0
+};
 pub const FONT_RANGE: std::ops::RangeInclusive<f32> = 10.0..=24.0;
 
 pub fn font_size() -> f32 {
