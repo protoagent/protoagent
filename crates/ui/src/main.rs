@@ -7,6 +7,8 @@ mod keys_table;
 mod modal;
 mod notify;
 mod palette;
+#[cfg(any(target_os = "macos", test))]
+mod shell_env;
 mod termworker;
 mod views;
 mod w;
@@ -262,6 +264,7 @@ pub enum Msg {
     ToggleKeys,
     ToggleDensity,
     ToggleNotify,
+    ToggleOptionMeta,
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
     ArtFilter(Option<String>),
@@ -466,6 +469,8 @@ pub struct App {
     pub gh: app::Gh,
     /// desktop notifications on (settings)
     pub notify: bool,
+    /// a Mac: Option + key goes to the agent as Meta (settings)
+    pub option_as_meta: bool,
     pub notify_seen: HashMap<String, notify::Seen>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
@@ -535,6 +540,7 @@ impl Default for App {
             ctrl_scroll: data::default_ctrl_scroll(),
             gh: app::Gh::default(),
             notify: false,
+            option_as_meta: true,
             notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
@@ -590,6 +596,7 @@ impl App {
             scale: ui.scale.clamp(0.8, 2.0),
             ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
             notify: ui.notify,
+            option_as_meta: ui.option_as_meta,
             keys,
             keys_cfg: ui.keys.clone(),
             key_warnings,
@@ -694,6 +701,7 @@ impl App {
                 scale: self.scale,
                 ctrl_scroll: self.ctrl_scroll,
                 notify: self.notify,
+                option_as_meta: self.option_as_meta,
                 launch: self.launch.clone(),
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
@@ -717,6 +725,7 @@ impl App {
             scale: self.scale,
             ctrl_scroll: self.ctrl_scroll,
             notify: self.notify,
+            option_as_meta: self.option_as_meta,
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
@@ -881,6 +890,7 @@ impl App {
             | Msg::ToggleInspector
             | Msg::ToggleDensity
             | Msg::ToggleNotify
+            | Msg::ToggleOptionMeta
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
@@ -1068,6 +1078,7 @@ impl App {
                 self.scale,
                 self.ctrl_scroll,
                 self.notify,
+                self.option_as_meta,
                 self.density,
                 &self.launch,
                 &self.role_prompt,
@@ -1100,6 +1111,18 @@ fn bring_up_daemon() -> Result<String, String> {
     }
 }
 
+/// The native folder panel (NSOpenPanel); rfd runs it on the main thread for us.
+#[cfg(target_os = "macos")]
+async fn pick_folder() -> Result<String, String> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Open project folder")
+        .pick_folder()
+        .await
+        .map(|f| f.path().display().to_string())
+        .ok_or_else(|| "cancelled".into())
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn pick_folder() -> Result<String, String> {
     let out = tokio::task::spawn_blocking(|| {
         std::process::Command::new("zenity")
@@ -1159,6 +1182,9 @@ fn key_msg(e: iced::Event, status: iced::event::Status) -> Option<Msg> {
 
 fn main() -> iced::Result {
     termw::prof::since_start();
+    // before any thread and before the daemon starts: it inherits this environment
+    #[cfg(target_os = "macos")]
+    shell_env::import();
     if std::env::var_os("ICED_PRESENT_MODE").is_none() {
         std::env::set_var("ICED_PRESENT_MODE", PRESENT_MODE);
     }

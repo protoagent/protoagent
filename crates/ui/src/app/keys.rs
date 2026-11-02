@@ -181,11 +181,39 @@ impl App {
                 Some(l) if ctrl => l,
                 _ => key,
             };
+            let (typed, m) = if cfg!(target_os = "macos") {
+                option_key(&key, typed, m, self.option_as_meta)
+            } else {
+                (typed, m)
+            };
             if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
                 return Task::done(Msg::TermKey(bytes));
             }
         }
         Task::none()
+    }
+}
+
+/// The Option key on a Mac, for the terminal. As Meta (`on`): Option B is Meta B, the key
+/// itself with Shift applied (`key_to_input` adds the ESC for Alt), not the `∫` it types.
+/// Off: Option only composes a character (`€`, `–`), which goes as typed, without the ESC.
+fn option_key(
+    key: &Key,
+    typed: Key,
+    m: keyboard::Modifiers,
+    on: bool,
+) -> (Key, keyboard::Modifiers) {
+    match key {
+        Key::Character(c) if m.alt() && on => {
+            let c = if m.shift() {
+                c.to_uppercase()
+            } else {
+                c.to_string()
+            };
+            (Key::Character(c.into()), m)
+        }
+        Key::Character(_) if m.alt() => (typed, m.difference(keyboard::Modifiers::ALT)),
+        _ => (typed, m),
     }
 }
 
@@ -424,6 +452,29 @@ mod tests {
         assert_eq!(
             msg(&app, Key::Character("t".into()), cmd),
             Some(format!("{:?}", app.new_terminal_msg()))
+        );
+    }
+
+    #[test]
+    fn option_as_meta_sends_the_key_not_its_symbol() {
+        let ch = |s: &str| Key::Character(s.into());
+        let alt = keyboard::Modifiers::ALT;
+        let mode = Default::default();
+        let meta = |typed: &str, m, on| {
+            let (t, m) = option_key(&ch("b"), ch(typed), m, on);
+            key_to_input(&ch("b"), &t, m, mode)
+        };
+        assert_eq!(meta("∫", alt, true), Some(b"\x1bb".to_vec()));
+        assert_eq!(
+            meta("ı", alt | keyboard::Modifiers::SHIFT, true),
+            Some(b"\x1bB".to_vec())
+        );
+        // off: Option types its character (€, – …), without the ESC
+        assert_eq!(meta("∫", alt, false), Some("∫".as_bytes().to_vec()));
+        // no Option: nothing changes
+        assert_eq!(
+            meta("b", keyboard::Modifiers::empty(), true),
+            Some(b"b".to_vec())
         );
     }
 

@@ -570,6 +570,9 @@ pub struct UiState {
     /// New key so an old saved `notify: true` doesn't turn them back on.
     #[serde(default, rename = "desktop_notify")]
     pub notify: bool,
+    /// a Mac: Option + key reaches the agent as Meta (ESC b), not as the character it types
+    #[serde(default = "yes")]
+    pub option_as_meta: bool,
     /// manual project order in the rail and on Home (paths)
     #[serde(default)]
     pub project_order: Vec<String>,
@@ -776,6 +779,7 @@ impl Default for UiState {
             scale: default_scale(),
             ctrl_scroll: default_ctrl_scroll(),
             notify: false,
+            option_as_meta: true,
             project_order: Vec::new(),
             pinned: BTreeSet::new(),
             collapsed: BTreeSet::new(),

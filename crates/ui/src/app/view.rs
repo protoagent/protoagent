@@ -66,6 +66,10 @@ impl App {
                 self.notify = !self.notify;
                 Task::none()
             }
+            Msg::ToggleOptionMeta => {
+                self.option_as_meta = !self.option_as_meta;
+                Task::none()
+            }
             Msg::InspectorTab(t) => {
                 self.inspector_tab = t;
                 Task::none()

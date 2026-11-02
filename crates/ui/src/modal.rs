@@ -143,6 +143,7 @@ pub fn view<'a>(
     scale: f64,
     ctrl_scroll: u32,
     notify: bool,
+    option_as_meta: bool,
     density: protoagent_ui_lib::theme::Density,
     launch: &crate::data::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
@@ -318,15 +319,24 @@ pub fn view<'a>(
                         .align_y(Alignment::Center),
                 );
             }
+            let meta = row![
+                t("Option key as Meta in the terminal", T_BODY, FG_2),
+                iced::widget::space::horizontal(),
+                btn(if option_as_meta { "on" } else { "off" }, B::Normal, true, None, Msg::ToggleOptionMeta),
+            ]
+            .align_y(Alignment::Center);
+            let mut prefs = column![scales, ctrl, dens, notes].spacing(SP3);
+            // the Option key exists on a Mac only
+            if cfg!(target_os = "macos") {
+                prefs = prefs.push(meta);
+            }
             column![
                 semi("Settings", T_TITLE, FG),
-                scales,
-                ctrl,
-                dens,
-                notes,
+                prefs,
                 hline(),
                 components::label("Keyboard shortcuts"),
-                key_rows,
+                // the list is longer than a laptop window: it scrolls, Close stays in view
+                scrollable(key_rows).height(Length::Fill),
                 buttons("Close", iced::widget::text("").into()),
             ]
             .spacing(SP3)
@@ -391,7 +401,12 @@ pub fn view<'a>(
             } else {
                 Alignment::Center
             })
-            .padding(Padding::ZERO.top(if keys { 120 } else { 0 }))
+            .padding(match kind {
+                Kind::Keys => Padding::ZERO.top(120),
+                // the scrolling key list fills the card: keep it off the window edges
+                Kind::Settings => Padding::from([48.0, 0.0]),
+                _ => Padding::ZERO,
+            })
             .style(|_| container::Style {
                 background: Some(theme::SCRIM.into()),
                 ..Default::default()
