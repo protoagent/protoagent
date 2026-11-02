@@ -517,9 +517,10 @@ fn query(chunk: &[Target]) -> String {
                 repo: r,
                 number,
             } => {
-                issue = true;
+                // `/issues/N` also opens a PR, and `issue(number:)` is NOT_FOUND for one
+                (pr, issue) = (true, true);
                 format!(
-                    "{} {{ issue(number: {number}) {{ ...Issue }} }}",
+                    "{} {{ issueOrPullRequest(number: {number}) {{ ...Issue ...Pr }} }}",
                     repo(owner, r)
                 )
             }
@@ -618,7 +619,9 @@ pub fn parse_response(
             let node = &v["data"][&alias];
             let prs: Vec<Status> = match t {
                 Target::Pr { .. } => parse_value(&node["pullRequest"]).into_iter().collect(),
-                Target::Issue { .. } => parse_value(&node["issue"]).into_iter().collect(),
+                Target::Issue { .. } => parse_value(&node["issueOrPullRequest"])
+                    .into_iter()
+                    .collect(),
                 Target::Head { .. } => node["pullRequests"]["nodes"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -1361,7 +1364,8 @@ mod tests {
             Target::from_url("https://github.com/o/r/issues/3").expect("ok"),
             Target::from_url("https://github.com/o/r/pull/4").expect("ok"),
         ]);
-        assert!(mixed[0].contains("a0: repository(owner: \"o\", name: \"r\") { issue(number: 3)"));
+        assert!(mixed[0]
+            .contains("a0: repository(owner: \"o\", name: \"r\") { issueOrPullRequest(number: 3)"));
         assert!(
             mixed[0].contains("a1: repository(owner: \"o\", name: \"r\") { pullRequest(number: 4)")
         );
@@ -1384,7 +1388,7 @@ mod tests {
                 "a1":null,
                 "a2":{{"pullRequests":{{"nodes":[{PR47},{{"state":"MERGED","number":12}}]}}}},
                 "a3":{{"pullRequests":{{"nodes":[]}}}},
-                "a4":{{"issue":null}},
+                "a4":{{"issueOrPullRequest":null}},
                 "rateLimit":{{"cost":1,"remaining":4990,"resetAt":"2026-10-28T12:00:00Z"}}}},
               "errors":[{{"type":"NOT_FOUND","path":["a1"],
                 "message":"Could not resolve to a Repository with the name 'o/gone'."}}]}}"#

@@ -389,6 +389,15 @@ fn collect_extras(
             arts.retain(|x| !matches!(x.kind.as_str(), "pr" | "issue" | "link"));
             arts.extend(proven);
         }
+        // `/issues/N` of a PR the session also has as `/pull/N` is the same item
+        let prs: std::collections::HashSet<String> = arts
+            .iter()
+            .filter(|x| x.kind == "pr")
+            .map(|x| x.url.clone())
+            .collect();
+        arts.retain(|x| {
+            x.kind != "issue" || !prs.contains(&x.url.replacen("/issues/", "/pull/", 1))
+        });
         // newest first
         arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
         for art in arts {
