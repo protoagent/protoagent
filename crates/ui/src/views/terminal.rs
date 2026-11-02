@@ -29,7 +29,10 @@ pub(super) fn terminals(app: &App) -> El<'_> {
             Some(t) => pane_body(app, t),
             None => loading(),
         };
-        let line = if focused { FG_3 } else { LINE };
+        // a lone pane has no outline (b4); in a split the focused one is marked
+        let solo = tab.grid.len() == 1;
+        let line = if focused && !solo { FG_3 } else { LINE };
+        let outline = if solo { TERM_BG } else { line };
         iced::widget::pane_grid::Content::new(body)
             .title_bar(
                 iced::widget::pane_grid::TitleBar::new(pane_head(app, id))
@@ -43,7 +46,7 @@ pub(super) fn terminals(app: &App) -> El<'_> {
                         ..surface(CANVAS, line, 0.0)
                     }),
             )
-            .style(move |_| surface(TERM_BG, line, R_L))
+            .style(move |_| surface(TERM_BG, outline, R_L))
     })
     .width(Length::Fill)
     .height(Length::Fill)
