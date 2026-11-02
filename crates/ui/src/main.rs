@@ -366,7 +366,6 @@ pub enum Msg {
     TermSendRaw(String, Vec<u8>),
     // вкладки и панели
     ShowTerminals,
-    SelectTab(usize),
     CloseTab(usize),
     CycleTab(i32),
     PaneClicked(pane_grid::Pane),
@@ -1002,7 +1001,6 @@ impl App {
             | Msg::TermCopy
             | Msg::TermSendRaw(..)) => self.handle_term(msg),
             msg @ (Msg::ShowTerminals
-            | Msg::SelectTab(..)
             | Msg::CloseTab(..)
             | Msg::CycleTab(..)
             | Msg::PaneClicked(..)

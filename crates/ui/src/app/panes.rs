@@ -11,14 +11,6 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::SelectTab(i) => {
-                if let Some(t) = self.ws.tabs.get(i) {
-                    let focus = t.focus;
-                    self.ws.focus(i, focus);
-                    self.screen = Screen::Terminal;
-                }
-                Task::none()
-            }
             Msg::CloseTab(i) => {
                 self.ws.close_tab(i);
                 self.after_close()
