@@ -1,18 +1,11 @@
 use super::*;
-use crate::keys_table::Action;
 use components::{
-    area, btn, cpu_label, edge, fit, hline, session_row, state_mark, surface, t, Kind, RowCtx,
-    SessionView, Var,
+    btn, cpu_label, edge, fit, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
-use iced::widget::column;
-use theme::{
-    CANVAS, FG, FG_2, FG_3, H_CTL, LINE, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META,
-};
+use theme::{CANVAS, FG, FG_3, LINE, R_L, SANS, SP2, SP3, TERM_BG, T_BODY, T_META};
 
-/// Tab strip height and pane header height (b4.html `.ttabs`, `.phd .sr.h`).
-const TABS_H: f32 = 40.0;
+/// Pane header height (b4.html `.phd .sr.h`).
 const HEAD_H: f32 = 44.0;
-const TAB_W: f32 = 240.0;
 
 // ═══ terminal ═══
 
@@ -33,6 +26,8 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         let solo = tab.grid.len() == 1;
         let line = if focused && !solo { FG_3 } else { LINE };
         let outline = if solo { TERM_BG } else { line };
+        // a lone pane fills the centre edge to edge: no corners to round
+        let radius = if solo { 0.0 } else { R_L };
         iced::widget::pane_grid::Content::new(body)
             .title_bar(
                 iced::widget::pane_grid::TitleBar::new(pane_head(app, id))
@@ -40,13 +35,13 @@ pub(super) fn terminals(app: &App) -> El<'_> {
                     // the bar's bottom edge is the line under the header
                     .style(move |_| container::Style {
                         border: iced::Border {
-                            radius: iced::border::Radius::default().top(R_L),
+                            radius: iced::border::Radius::default().top(radius),
                             ..edge(line, 0.0)
                         },
                         ..surface(CANVAS, line, 0.0)
                     }),
             )
-            .style(move |_| surface(TERM_BG, outline, R_L))
+            .style(move |_| surface(TERM_BG, outline, radius))
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -55,12 +50,8 @@ pub(super) fn terminals(app: &App) -> El<'_> {
     .on_drag(Msg::PaneDragged)
     .on_resize(10, Msg::PaneResized);
 
-    let mut col = column![];
-    col = col
-        .push(tabs(app))
-        .push(hline())
-        .push(container(grid).padding(SP2).height(Length::Fill));
-    container(col)
+    // no tab strip and no margin: the room goes to the terminal; tabs switch on keys
+    container(grid)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| surface(CANVAS, CANVAS, 0.0))
@@ -77,52 +68,6 @@ fn view_of(app: &App, id: &str) -> Option<SessionView> {
         Some(p),
         None,
     ))
-}
-
-/// Tabs (named after their focused pane) and the inspector toggle.
-fn tabs(app: &App) -> El<'_> {
-    let mut r = Row::new().spacing(SP1).align_y(Alignment::Center);
-    for (i, tab) in app.ws.tabs.iter().enumerate() {
-        let on = i == app.ws.active;
-        let id = tab.grid.get(tab.focus).map_or("", String::as_str);
-        let color = if on { FG } else { FG_2 };
-        let label: El = match view_of(app, id) {
-            Some(v) => row![state_mark(v.state), fit(v.name, T_BODY, color, SANS)]
-                .spacing(SP2)
-                .align_y(Alignment::Center)
-                .into(),
-            None => fit(id.to_string(), T_BODY, color, SANS),
-        };
-        r = r.push(
-            area(
-                container(label)
-                    .padding([0.0, SP3])
-                    .height(H_CTL)
-                    .align_y(Alignment::Center),
-                on,
-                Msg::SelectTab(i),
-            )
-            .width(TAB_W),
-        );
-    }
-    let insp = if app.inspector_open {
-        "Hide inspector"
-    } else {
-        "Inspector"
-    };
-    r = r.push(space::horizontal()).push(btn(
-        insp,
-        Kind::Quiet,
-        true,
-        Some(&app.keys.label(Action::ToggleInspector)),
-        Msg::ToggleInspector,
-    ));
-    container(r)
-        .padding([0.0, SP2])
-        .height(TABS_H)
-        .align_y(Alignment::Center)
-        .clip(true)
-        .into()
 }
 
 /// The header note of an exited session; a failed one is read-only (`key_resumes`).
