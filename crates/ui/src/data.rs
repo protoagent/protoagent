@@ -562,6 +562,9 @@ pub struct UiState {
     /// масштаб интерфейса (окно настроек)
     #[serde(default = "default_scale")]
     pub scale: f64,
+    /// terminal font size, px (independent of `scale`)
+    #[serde(default = "default_term_font")]
+    pub term_font: f32,
     /// настройки запуска новых сессий claude
     #[serde(default)]
     pub launch: LaunchOpts,
@@ -766,6 +769,10 @@ impl LaunchOpts {
     }
 }
 
+pub fn default_term_font() -> f32 {
+    protoagent_ui_lib::termw::FONT_DEFAULT
+}
+
 /// UI scale setting (90/100/115/130 %); sizes in code are mockup pixels.
 pub fn default_scale() -> f64 {
     1.0
@@ -786,6 +793,7 @@ impl Default for UiState {
             tabs: Vec::new(),
             active_tab: 0,
             scale: default_scale(),
+            term_font: default_term_font(),
             ctrl_scroll: default_ctrl_scroll(),
             notify: false,
             option_as_meta: true,
