@@ -38,6 +38,17 @@ pub enum Screen {
     Terminal,
     /// pull requests of a session: (project path, assignment id)
     Prs(String, String),
+    /// settings with its open section; `App::settings_back` is the screen under it
+    Settings(SettingsPage),
+}
+
+/// Sections of the settings screen. A new one: a variant here, then its label and body in
+/// `views/settings.rs` (the compiler points at both matches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsPage {
+    #[default]
+    General,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -334,6 +345,9 @@ pub enum Msg {
     ModalDesc(String),
     CloseModal,
     OpenSettings,
+    SettingsGo(SettingsPage),
+    /// back to the screen Settings was opened from
+    CloseSettings,
     ModifiersChanged(keyboard::Modifiers),
     WindowFocused(bool),
     SetScale(f64),
@@ -459,6 +473,8 @@ pub struct App {
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<String>,
     pub project_tab: ProjectTab,
+    /// the screen under Settings: closing returns to it, ui.json saves it
+    pub settings_back: Screen,
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     pub window_w: f32,
@@ -535,6 +551,7 @@ impl Default for App {
             live: ProjectState::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),
+            settings_back: Screen::Home,
             selected: None,
             window_w: 1440.0,
             scale: data::default_scale(),
@@ -642,7 +659,7 @@ impl App {
         match &self.screen {
             Screen::Project(p) => Some(p.clone()),
             Screen::Terminal => self.ws.focused().map(|t| t.path.clone()),
-            Screen::Home => None,
+            Screen::Home | Screen::Settings(_) => None,
             Screen::Prs(p, _) => Some(p.clone()),
         }
     }
@@ -686,7 +703,11 @@ impl App {
 
     fn ui_state(&self) -> UiState {
         let screen = match &self.screen {
-            Screen::Home => SavedScreen::Home,
+            Screen::Settings(_) => &self.settings_back,
+            s => s,
+        };
+        let screen = match screen {
+            Screen::Home | Screen::Settings(_) => SavedScreen::Home,
             Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project { path: p.clone() },
             Screen::Terminal => SavedScreen::Terminal {
                 path: String::new(),
@@ -966,6 +987,8 @@ impl App {
             | Msg::ModalDesc(..)
             | Msg::CloseModal
             | Msg::OpenSettings
+            | Msg::SettingsGo(..)
+            | Msg::CloseSettings
             | Msg::ToggleKeys
             | Msg::SetScale(..)
             | Msg::SetTermFont(..)
@@ -1080,16 +1103,9 @@ impl App {
             layers.push(modal::view(
                 kind,
                 &self.fields,
-                self.scale,
-                termw::font_size(),
-                self.ctrl_scroll,
-                self.notify,
-                self.option_as_meta,
-                self.density,
                 &self.launch,
                 &self.role_prompt,
                 &self.keys,
-                &self.key_warnings,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();
@@ -1315,6 +1331,27 @@ mod tests {
         assert!(!app.rail_open && !app.inspector_open);
         assert_eq!(app.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
+    }
+
+    #[test]
+    fn settings_is_a_screen_over_the_last_one() {
+        let mut app = App {
+            restore: None,
+            ..App::default()
+        };
+        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![]), true));
+        let _ = app.update(Msg::OpenSettings);
+        let _ = app.update(Msg::SettingsGo(SettingsPage::Shortcuts));
+        // opening again keeps the section and the screen to return to
+        let _ = app.update(Msg::OpenSettings);
+        assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
+        assert_eq!(
+            app.ui_state().screen,
+            SavedScreen::Project { path: "/p".into() },
+            "ui.json keeps the screen under Settings"
+        );
+        let _ = app.update(Msg::CloseSettings);
+        assert_eq!(app.screen, Screen::Project("/p".into()));
     }
 
     #[test]

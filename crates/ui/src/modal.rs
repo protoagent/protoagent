@@ -38,8 +38,6 @@ pub enum Kind {
     Init {
         path: String,
     },
-    /// настройки + все горячие клавиши (в интерфейсе подсказок нет)
-    Settings,
     /// настройки запуска новых сессий claude
     Launch {
         agent: String,
@@ -136,20 +134,12 @@ fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     .into()
 }
 
-#[allow(clippy::too_many_arguments)] // one call site; each is a plain App field
 pub fn view<'a>(
     kind: &Kind,
     f: &Fields,
-    scale: f64,
-    term_font: f32,
-    ctrl_scroll: u32,
-    notify: bool,
-    option_as_meta: bool,
-    density: protoagent_ui_lib::theme::Density,
     launch: &crate::data::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
     keys: &crate::keys_table::Keymap,
-    key_warnings: &[String],
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
         Kind::Role { id, agents, .. } => return role_drawer(id.is_some(), agents, f, prompt),
@@ -279,77 +269,6 @@ pub fn view<'a>(
         ]
         .spacing(SP3)
         .into(),
-        Kind::Settings => {
-            use protoagent_ui_lib::theme::Density;
-            let mut scales = row![t("Interface size", T_BODY, FG_2), iced::widget::space::horizontal()]
-                .spacing(SP_S)
-                .align_y(Alignment::Center);
-            for (x, label) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")] {
-                let on = (scale - x).abs() < 0.01;
-                scales = scales.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetScale(x)));
-            }
-            let mut fonts = row![t("Terminal font", T_BODY, FG_2), iced::widget::space::horizontal()]
-                .spacing(SP_S)
-                .align_y(Alignment::Center);
-            for (px, label) in [(13.0, "13 px"), (14.0, "14 px"), (15.0, "15 px"), (16.0, "16 px"), (18.0, "18 px")] {
-                let on = (term_font - px).abs() < 0.01;
-                fonts = fonts.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetTermFont(px)));
-            }
-            let wheel = format!("{} + wheel, lines", keys.mouse_label());
-            let mut ctrl = row![t(wheel, T_BODY, FG_2), iced::widget::space::horizontal()]
-                .spacing(SP_S)
-                .align_y(Alignment::Center);
-            for n in [3, 5, 10, 20, 50] {
-                let style = if n == ctrl_scroll { B::Primary } else { B::Normal };
-                ctrl = ctrl.push(btn(&n.to_string(), style, true, None, Msg::SetCtrlScroll(n)));
-            }
-            let dens = row![
-                t("Density", T_BODY, FG_2),
-                iced::widget::space::horizontal(),
-                btn(if density == Density::Compact { "compact" } else { "comfortable" }, B::Normal, true, None, Msg::ToggleDensity),
-            ]
-            .align_y(Alignment::Center);
-            let notes = row![
-                t("Desktop notifications (experimental)", T_BODY, FG_2),
-                iced::widget::space::horizontal(),
-                btn(if notify { "on" } else { "off" }, B::Normal, true, None, Msg::ToggleNotify),
-            ]
-            .align_y(Alignment::Center);
-            let mut key_rows = column![].spacing(SP_S);
-            // what ui.json → keys had that could not apply
-            for w in key_warnings {
-                key_rows = key_rows.push(t(format!("ui.json keys: {w}"), T_META, FG_2));
-            }
-            for (k, what) in crate::app::hotkey_list(keys) {
-                key_rows = key_rows.push(
-                    row![container(kbd(&k)).width(190), t(what, T_META, FG)]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
-                );
-            }
-            let meta = row![
-                t("Option key as Meta in the terminal", T_BODY, FG_2),
-                iced::widget::space::horizontal(),
-                btn(if option_as_meta { "on" } else { "off" }, B::Normal, true, None, Msg::ToggleOptionMeta),
-            ]
-            .align_y(Alignment::Center);
-            let mut prefs = column![scales, fonts, ctrl, dens, notes].spacing(SP3);
-            // the Option key exists on a Mac only
-            if cfg!(target_os = "macos") {
-                prefs = prefs.push(meta);
-            }
-            column![
-                semi("Settings", T_TITLE, FG),
-                prefs,
-                hline(),
-                components::label("Keyboard shortcuts"),
-                // the list is longer than a laptop window: it scrolls, Close stays in view
-                scrollable(key_rows).height(Length::Fill),
-                buttons("Close", iced::widget::text("").into()),
-            ]
-            .spacing(SP3)
-            .into()
-        }
         Kind::Keys => keys_sheet(keys),
         Kind::Init { path } => {
             let submit = Msg::InitProject {
@@ -393,7 +312,6 @@ pub fn view<'a>(
             _ => SP5,
         })
         .width(match kind {
-            Kind::Settings => 520,
             Kind::Launch { .. } => 380,
             Kind::Keys => 640,
             _ => 440,
@@ -411,8 +329,6 @@ pub fn view<'a>(
             })
             .padding(match kind {
                 Kind::Keys => Padding::ZERO.top(120),
-                // the scrolling key list fills the card: keep it off the window edges
-                Kind::Settings => Padding::from([48.0, 0.0]),
                 _ => Padding::ZERO,
             })
             .style(|_| container::Style {

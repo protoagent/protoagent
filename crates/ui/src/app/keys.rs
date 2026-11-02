@@ -153,6 +153,11 @@ impl App {
             return Task::none();
         }
         let ctx = self.key_ctx();
+        if let (Ctx::Screen, Screen::Settings(_), Key::Named(Named::Escape)) =
+            (ctx, &self.screen, &key)
+        {
+            return Task::done(Msg::CloseSettings);
+        }
         if let (Ctx::Pr, Screen::Prs(path, _)) = (ctx, &self.screen) {
             match key {
                 Key::Named(Named::ArrowDown) if m.is_empty() => return Task::done(Msg::PrMove(1)),

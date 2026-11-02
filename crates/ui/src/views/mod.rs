@@ -20,6 +20,7 @@ mod project;
 mod prs;
 mod queue;
 mod rail;
+mod settings;
 mod terminal;
 
 use header::header;
@@ -49,6 +50,7 @@ pub fn shell(app: &App) -> El<'_> {
         },
         Screen::Terminal => terminals(app),
         Screen::Prs(path, id) => prs(app, path, id),
+        Screen::Settings(page) => settings::settings(app, *page),
     };
     let mut main = Row::new().height(Length::Fill);
     if app.rail_open {
@@ -72,7 +74,8 @@ pub fn shell(app: &App) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fill),
     );
-    if app.inspector_open {
+    // Settings takes the whole centre, like a tab of its own
+    if app.inspector_open && !matches!(app.screen, Screen::Settings(_)) {
         main = main.push(drag_handle(false));
         main = main.push(inspector(app));
     }
