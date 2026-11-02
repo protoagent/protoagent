@@ -17,6 +17,7 @@ use iced::mouse::{self, Button, Cursor};
 use iced::widget::canvas::{self, Event};
 use iced::{keyboard, Color, Point, Rectangle, Size};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,14 +25,51 @@ mod boxdraw;
 pub mod gpu;
 pub mod input;
 
-pub const FONT_SIZE: f32 = 13.0;
-/// Extra space between letters, logical px. The bare advance (8.97 px at 1.15×) read as
-/// cramped next to Warp; Warp's own pitch (~10 px, i.e. 1.0 here) looked too loose with our
+/// Terminal font size, logical px (a UI setting, independent of the UI scale). Stored as f32
+/// bits: one value for all panes, read from layout and the GPU renderer alike.
+static FONT_BITS: AtomicU32 = AtomicU32::new(0x4170_0000); // 15.0
+pub const FONT_DEFAULT: f32 = 15.0;
+pub const FONT_RANGE: std::ops::RangeInclusive<f32> = 10.0..=24.0;
+
+pub fn font_size() -> f32 {
+    f32::from_bits(FONT_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_font_size(px: f32) {
+    let px = px.clamp(*FONT_RANGE.start(), *FONT_RANGE.end());
+    FONT_BITS.store(px.to_bits(), Ordering::Relaxed);
+}
+
+/// Extra space between letters, logical px. At 13 px the bare advance (8.97 px at 1.15×) read
+/// as cramped next to Warp; Warp's own pitch (~10 px, i.e. 1.0 here) looked too loose with our
 /// thinner strokes, and thickening them to match looked monotonous — 0.5 was chosen by eye.
-pub const LETTER_SPACING: f32 = 0.5;
+/// Scales with the font so the look stays the same at other sizes.
+pub fn letter_spacing() -> f32 {
+    letter_spacing_at(font_size())
+}
+
 /// JetBrains Mono: advance = 600/1000 em, plus the letter spacing
-pub const CELL_W: f32 = FONT_SIZE * 0.6 + LETTER_SPACING;
-pub const CELL_H: f32 = 17.5;
+pub fn cell_w() -> f32 {
+    cell_w_at(font_size())
+}
+
+pub fn cell_h() -> f32 {
+    cell_h_at(font_size())
+}
+
+fn letter_spacing_at(font: f32) -> f32 {
+    0.5 * font / 13.0
+}
+
+fn cell_w_at(font: f32) -> f32 {
+    font * 0.6 + letter_spacing_at(font)
+}
+
+/// 17.5 px line at 13 px, tuned by eye; kept proportional
+fn cell_h_at(font: f32) -> f32 {
+    17.5 * font / 13.0
+}
+
 /// отступ сетки внутри виджета (прототип #term-body: 12px 16px)
 pub const PAD_X: f32 = 6.0;
 pub const PAD_Y: f32 = 4.0;
@@ -140,8 +178,8 @@ impl TermShared {
         if width < 240.0 || height < 120.0 {
             return;
         }
-        let cols = (((width - 2.0 * PAD_X) / CELL_W) as usize).max(10);
-        let rows = (((height - 2.0 * PAD_Y) / CELL_H) as usize).max(4);
+        let cols = (((width - 2.0 * PAD_X) / cell_w()) as usize).max(10);
+        let rows = (((height - 2.0 * PAD_Y) / cell_h()) as usize).max(4);
         if cols != self.dim.cols || rows != self.dim.rows {
             self.resize(cols, rows);
             self.pending_pty = Some((cols as u16, rows as u16));
@@ -421,9 +459,9 @@ impl Default for WidgetState {
 
 /// Позиция курсора мыши → (колонка, строка вьюпорта, сторона ячейки).
 fn cell_at(p: Point, s: &TermShared) -> (usize, usize, Side) {
-    let fx = ((p.x - PAD_X) / CELL_W).max(0.0);
+    let fx = ((p.x - PAD_X) / cell_w()).max(0.0);
     let col = (fx as usize).min(s.dim.cols.saturating_sub(1));
-    let row = (((p.y - PAD_Y) / CELL_H).max(0.0) as usize).min(s.dim.rows.saturating_sub(1));
+    let row = (((p.y - PAD_Y) / cell_h()).max(0.0) as usize).min(s.dim.rows.saturating_sub(1));
     let side = if fx.fract() < 0.5 {
         Side::Left
     } else {
@@ -568,7 +606,7 @@ impl TerminalWidget {
                 };
                 let lines = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => y.round() as i32,
-                    mouse::ScrollDelta::Pixels { y, .. } => (y / CELL_H).round() as i32,
+                    mouse::ScrollDelta::Pixels { y, .. } => (y / cell_h()).round() as i32,
                 };
                 if lines == 0 {
                     return (Status::Captured, None);
@@ -774,10 +812,10 @@ fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
         for &(row, start, end) in &l.segments {
             frame.fill_rectangle(
                 Point::new(
-                    PAD_X + start as f32 * CELL_W,
-                    PAD_Y + row as f32 * CELL_H + CELL_H - 2.0,
+                    PAD_X + start as f32 * cell_w(),
+                    PAD_Y + row as f32 * cell_h() + cell_h() - 2.0,
                 ),
-                Size::new((end - start) as f32 * CELL_W, 1.0),
+                Size::new((end - start) as f32 * cell_w(), 1.0),
                 crate::theme::RUN,
             );
         }
@@ -824,6 +862,14 @@ pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_at_13px_match_the_old_constants() {
+        assert_eq!(letter_spacing_at(13.0), 0.5);
+        assert_eq!(cell_w_at(13.0), 13.0 * 0.6 + 0.5);
+        assert_eq!(cell_h_at(13.0), 17.5);
+        assert_eq!(font_size(), FONT_DEFAULT);
+    }
 
     /// Starvation itself is timing: `relock` vs `feed_chunks` in `gpu::frame_lock_bench` shows it.
     #[test]

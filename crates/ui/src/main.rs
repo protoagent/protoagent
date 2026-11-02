@@ -337,6 +337,7 @@ pub enum Msg {
     ModifiersChanged(keyboard::Modifiers),
     WindowFocused(bool),
     SetScale(f64),
+    SetTermFont(f32),
     SetCtrlScroll(u32),
     // терминал (id сессии — у событий воркера и виджета)
     /// воркер дописал вывод в TermShared — перерисовка
@@ -576,6 +577,7 @@ fn done(r: anyhow::Result<String>, id: Option<String>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let ui = data::load_ui_state();
+        termw::set_font_size(ui.term_font);
         let (keys, key_warnings) = keys_table::Keymap::from_config(&ui.keys);
         for w in &key_warnings {
             eprintln!("[keys] {w}");
@@ -699,6 +701,7 @@ impl App {
                 density: self.density,
                 new_agent: self.new_agent.clone(),
                 scale: self.scale,
+                term_font: termw::font_size(),
                 ctrl_scroll: self.ctrl_scroll,
                 notify: self.notify,
                 option_as_meta: self.option_as_meta,
@@ -723,6 +726,7 @@ impl App {
             tabs: self.ws.save(),
             active_tab: self.ws.active,
             scale: self.scale,
+            term_font: termw::font_size(),
             ctrl_scroll: self.ctrl_scroll,
             notify: self.notify,
             option_as_meta: self.option_as_meta,
@@ -964,6 +968,7 @@ impl App {
             | Msg::OpenSettings
             | Msg::ToggleKeys
             | Msg::SetScale(..)
+            | Msg::SetTermFont(..)
             | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
@@ -1076,6 +1081,7 @@ impl App {
                 kind,
                 &self.fields,
                 self.scale,
+                termw::font_size(),
                 self.ctrl_scroll,
                 self.notify,
                 self.option_as_meta,

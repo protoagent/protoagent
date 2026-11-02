@@ -2,7 +2,7 @@
 //! the cursor as instanced draws, glyphs rasterized once into an atlas. The canvas stacked on
 //! top keeps input, the hover link and the scrollbar.
 
-use super::{Run, Snapshot, TermShared, BG, CELL_H, CELL_W, FONT_SIZE, PAD_X, PAD_Y};
+use super::{cell_h, cell_w, font_size, Run, Snapshot, TermShared, BG, PAD_X, PAD_Y};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use iced::advanced::graphics::text::cosmic_text as ct;
@@ -64,7 +64,7 @@ impl<M> shader::Program<M> for Grid {
             .map(|(_, _, f)| Arc::clone(f));
         let t_frame = std::time::Instant::now();
         if hit.is_none() {
-            snapshot.capture(&s, s.rows().min((size.height / CELL_H) as usize + 1));
+            snapshot.capture(&s, s.rows().min((size.height / cell_h()) as usize + 1));
         }
         let gen = s.gen;
         let cursor = cursor(&s);
@@ -130,19 +130,22 @@ fn style_of(run: &Run) -> Style {
 
 /// Rects of a finished run: background, then underline and strikeout.
 fn push_run_rects(f: &mut Frame, row: usize, run: &Run) {
-    let y = PAD_Y + row as f32 * CELL_H;
-    let w = run.len as f32 * CELL_W;
-    let x = PAD_X + run.col as f32 * CELL_W;
+    let y = PAD_Y + row as f32 * cell_h();
+    let w = run.len as f32 * cell_w();
+    let x = PAD_X + run.col as f32 * cell_w();
     if run.bg != BG {
         f.rects.push(Rect {
             x,
             y,
             w,
-            h: CELL_H,
+            h: cell_h(),
             color: run.bg,
         });
     }
-    for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+    for (on, dy) in [
+        (run.underline, cell_h() - 3.0),
+        (run.strike, cell_h() / 2.0),
+    ] {
         if on {
             f.rects.push(Rect {
                 x,
@@ -195,8 +198,8 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
             f.glyphs.push(Glyph {
                 c,
                 style: style_of(&next),
-                x: PAD_X + next.col as f32 * CELL_W,
-                y: PAD_Y + row as f32 * CELL_H,
+                x: PAD_X + next.col as f32 * cell_w(),
+                y: PAD_Y + row as f32 * cell_h(),
                 color: next.fg,
             });
         }
@@ -219,23 +222,26 @@ fn cursor(s: &TermShared) -> Cursor {
         return out;
     }
     let (x, y) = (
-        PAD_X + rc.cursor.point.column.0 as f32 * CELL_W,
-        PAD_Y + row as f32 * CELL_H,
+        PAD_X + rc.cursor.point.column.0 as f32 * cell_w(),
+        PAD_Y + row as f32 * cell_h(),
     );
     let c = crate::theme::FG;
     let rect = |x, y, w, h, color| Rect { x, y, w, h, color };
     match (shape, s.focused) {
-        (CursorShape::Beam, _) => out.rects.push(rect(x, y, 2.0, CELL_H, c)),
-        (CursorShape::Underline, _) => out.rects.push(rect(x, y + CELL_H - 2.0, CELL_W, 2.0, c)),
+        (CursorShape::Beam, _) => out.rects.push(rect(x, y, 2.0, cell_h(), c)),
+        (CursorShape::Underline, _) => {
+            out.rects
+                .push(rect(x, y + cell_h() - 2.0, cell_w(), 2.0, c))
+        }
         (CursorShape::HollowBlock, _) | (_, false) => out.rects.extend([
-            rect(x, y, CELL_W, 1.0, c),
-            rect(x, y + CELL_H - 1.0, CELL_W, 1.0, c),
-            rect(x, y, 1.0, CELL_H, c),
-            rect(x + CELL_W - 1.0, y, 1.0, CELL_H, c),
+            rect(x, y, cell_w(), 1.0, c),
+            rect(x, y + cell_h() - 1.0, cell_w(), 1.0, c),
+            rect(x, y, 1.0, cell_h(), c),
+            rect(x + cell_w() - 1.0, y, 1.0, cell_h(), c),
         ]),
         _ => {
             out.rects
-                .push(rect(x, y, CELL_W, CELL_H, Color { a: 0.85, ..c }));
+                .push(rect(x, y, cell_w(), cell_h(), Color { a: 0.85, ..c }));
             let ch = s.term.grid()[rc.cursor.point].c;
             if ch != ' ' && ch != '\0' {
                 out.glyph = Some(Glyph {
@@ -345,8 +351,8 @@ impl Geo {
             let cell = [
                 self.sx(g.x),
                 self.sy(g.y),
-                self.sx(g.x + CELL_W),
-                self.sy(g.y + CELL_H),
+                self.sx(g.x + cell_w()),
+                self.sy(g.y + cell_h()),
             ];
             // box drawing fills its exact cell; cells are 8 or 9 px wide and 20 or 21 px high,
             // and squeezing one mask into both dropped the very row the line was on
@@ -361,7 +367,7 @@ impl Geo {
                     continue;
                 };
                 // the spacing is split evenly around the glyph
-                let x0 = self.sx(g.x + super::LETTER_SPACING / 2.0) + e.left as f32;
+                let x0 = self.sx(g.x + super::letter_spacing() / 2.0) + e.left as f32;
                 let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
                 (e, [x0, y0, x0 + e.w as f32, y0 + e.h as f32])
             };
@@ -400,6 +406,7 @@ impl shader::Primitive for GridPrimitive {
             self.gen,
             [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits),
             scale.to_bits(),
+            font_size().to_bits(),
         );
         p.atlas.set_scale(scale);
         let geo = Geo {
@@ -524,7 +531,7 @@ struct PaneBufs {
     cursor_rect_count: u32,
     cursor_glyph_count: u32,
     /// (gen, bounds, scale) the buffers were filled for
-    key: Option<(u64, [u32; 4], u32)>,
+    key: Option<(u64, [u32; 4], u32, u32)>,
     atlas_epoch: u64,
     /// drawn since the last trim; closed panes free their buffers
     used: bool,
@@ -590,6 +597,7 @@ struct Atlas {
     shelf_y: u32,
     shelf_h: u32,
     scale: f32,
+    font: f32,
     /// physical px from the cell top to the baseline
     baseline: f32,
     scaler: swash::scale::ScaleContext,
@@ -600,8 +608,10 @@ struct Atlas {
 
 impl Atlas {
     fn set_scale(&mut self, scale: f32) {
-        if scale != self.scale {
+        // glyphs are rasterized at font × scale: a font size change invalidates them too
+        if scale != self.scale || font_size() != self.font {
             self.scale = scale;
+            self.font = font_size();
             self.baseline = baseline(scale);
             self.clear();
         }
@@ -653,9 +663,9 @@ impl Atlas {
     fn rasterize(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
         let mut fs = font_system().write().unwrap();
         let fs = fs.raw();
-        let size = FONT_SIZE * self.scale;
+        let size = font_size() * self.scale;
         // shaping picks the fallback font for glyphs JetBrains Mono lacks (⏺ ✻ ⎿ …)
-        let mut buf = ct::Buffer::new(fs, ct::Metrics::new(size, CELL_H * self.scale));
+        let mut buf = ct::Buffer::new(fs, ct::Metrics::new(size, cell_h() * self.scale));
         let attrs = ct::Attrs::new()
             .family(ct::Family::Name("JetBrains Mono"))
             .weight(if style == Style::Bold {
@@ -786,18 +796,18 @@ impl Atlas {
     }
 }
 
-/// Baseline offset in the cell, in physical px: cosmic-text layout of a line CELL_H high,
+/// Baseline offset in the cell, in physical px: cosmic-text layout of a line cell_h() high,
 /// the same box the canvas path draws text in.
 fn baseline(scale: f32) -> f32 {
     let mut fs = font_system().write().unwrap();
     let fs = fs.raw();
-    let mut buf = ct::Buffer::new(fs, ct::Metrics::new(FONT_SIZE * scale, CELL_H * scale));
+    let mut buf = ct::Buffer::new(fs, ct::Metrics::new(font_size() * scale, cell_h() * scale));
     let attrs = ct::Attrs::new().family(ct::Family::Name("JetBrains Mono"));
     buf.set_text(fs, "M", &attrs, ct::Shaping::Basic, None);
     buf.shape_until_scroll(fs, false);
     buf.layout_runs()
         .next()
-        .map_or(CELL_H * scale * 0.75, |r| r.line_y)
+        .map_or(cell_h() * scale * 0.75, |r| r.line_y)
         .round()
 }
 
@@ -1016,6 +1026,7 @@ impl shader::Pipeline for Pipeline {
                 shelf_y: 0,
                 shelf_h: 0,
                 scale: 0.0,
+                font: 0.0,
                 baseline: 0.0,
                 scaler: swash::scale::ScaleContext::new(),
                 epoch: 0,
@@ -1038,7 +1049,7 @@ mod tests {
 
     fn snapshot_frame(s: &TermShared, size: Size) -> Frame {
         let mut snap = Snapshot::default();
-        snap.capture(s, s.rows().min((size.height / CELL_H) as usize + 1));
+        snap.capture(s, s.rows().min((size.height / cell_h()) as usize + 1));
         build_frame(&snap, size)
     }
 
@@ -1057,7 +1068,7 @@ mod tests {
             strike: bool,
             cols: Vec<usize>,
         }
-        let rows = s.rows().min((size.height / CELL_H) as usize + 1);
+        let rows = s.rows().min((size.height / cell_h()) as usize + 1);
         let rc = s.term.renderable_content();
         let display_offset = rc.display_offset as i32;
         let sel = rc.selection;
@@ -1137,20 +1148,23 @@ mod tests {
             color: BG,
         });
         for (row, runs) in lines.iter().enumerate() {
-            let y = PAD_Y + row as f32 * CELL_H;
+            let y = PAD_Y + row as f32 * cell_h();
             for run in runs {
-                let x = PAD_X + run.col as f32 * CELL_W;
-                let w = run.len as f32 * CELL_W;
+                let x = PAD_X + run.col as f32 * cell_w();
+                let w = run.len as f32 * cell_w();
                 if run.bg != BG {
                     f.rects.push(Rect {
                         x,
                         y,
                         w,
-                        h: CELL_H,
+                        h: cell_h(),
                         color: run.bg,
                     });
                 }
-                for (on, dy) in [(run.underline, CELL_H - 3.0), (run.strike, CELL_H / 2.0)] {
+                for (on, dy) in [
+                    (run.underline, cell_h() - 3.0),
+                    (run.strike, cell_h() / 2.0),
+                ] {
                     if on {
                         f.rects.push(Rect {
                             x,
@@ -1170,7 +1184,7 @@ mod tests {
                                 (false, true) => Style::Italic,
                                 _ => Style::Regular,
                             },
-                            x: PAD_X + col as f32 * CELL_W,
+                            x: PAD_X + col as f32 * cell_w(),
                             y,
                             color: run.fg,
                         });
@@ -1233,7 +1247,7 @@ mod tests {
         // spaces are not glyphs
         let cs: String = f.glyphs.iter().map(|g| g.c).collect();
         assert_eq!(cs, "abX");
-        assert_eq!(f.glyphs[2].x, PAD_X + 3.0 * CELL_W);
+        assert_eq!(f.glyphs[2].x, PAD_X + 3.0 * cell_w());
     }
 
     #[test]
@@ -1329,8 +1343,8 @@ mod tests {
         ] {
             let stream = screen(cols, rows, kind);
             let (w, h) = (
-                cols as f32 * CELL_W + 2.0 * PAD_X,
-                rows as f32 * CELL_H + 2.0 * PAD_Y,
+                cols as f32 * cell_w() + 2.0 * PAD_X,
+                rows as f32 * cell_h() + 2.0 * PAD_Y,
             );
             let bounds = Rectangle::new(iced::Point::ORIGIN, Size::new(w, h));
             let viewport = Viewport::with_physical_size(Size::new(w as u32, h as u32), 1.0);

@@ -63,6 +63,11 @@ impl App {
                 self.scale = x;
                 Task::none()
             }
+            Msg::SetTermFont(px) => {
+                // panes refit (and resize their PTYs) on the next layout
+                protoagent_ui_lib::termw::set_font_size(px);
+                Task::none()
+            }
             Msg::SetCtrlScroll(n) => {
                 self.ctrl_scroll = n;
                 Task::none()

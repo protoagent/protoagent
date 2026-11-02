@@ -141,6 +141,7 @@ pub fn view<'a>(
     kind: &Kind,
     f: &Fields,
     scale: f64,
+    term_font: f32,
     ctrl_scroll: u32,
     notify: bool,
     option_as_meta: bool,
@@ -287,6 +288,13 @@ pub fn view<'a>(
                 let on = (scale - x).abs() < 0.01;
                 scales = scales.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetScale(x)));
             }
+            let mut fonts = row![t("Terminal font", T_BODY, FG_2), iced::widget::space::horizontal()]
+                .spacing(SP_S)
+                .align_y(Alignment::Center);
+            for (px, label) in [(13.0, "13 px"), (14.0, "14 px"), (15.0, "15 px"), (16.0, "16 px"), (18.0, "18 px")] {
+                let on = (term_font - px).abs() < 0.01;
+                fonts = fonts.push(btn(label, if on { B::Primary } else { B::Normal }, true, None, Msg::SetTermFont(px)));
+            }
             let wheel = format!("{} + wheel, lines", keys.mouse_label());
             let mut ctrl = row![t(wheel, T_BODY, FG_2), iced::widget::space::horizontal()]
                 .spacing(SP_S)
@@ -325,7 +333,7 @@ pub fn view<'a>(
                 btn(if option_as_meta { "on" } else { "off" }, B::Normal, true, None, Msg::ToggleOptionMeta),
             ]
             .align_y(Alignment::Center);
-            let mut prefs = column![scales, ctrl, dens, notes].spacing(SP3);
+            let mut prefs = column![scales, fonts, ctrl, dens, notes].spacing(SP3);
             // the Option key exists on a Mac only
             if cfg!(target_os = "macos") {
                 prefs = prefs.push(meta);
