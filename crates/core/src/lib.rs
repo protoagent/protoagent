@@ -7,6 +7,7 @@ pub mod menu;
 pub mod nodes;
 pub mod paths;
 pub mod profiles;
+pub mod project;
 pub mod roles;
 pub mod stats;
 pub mod store;

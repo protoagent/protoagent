@@ -8,7 +8,7 @@ serde_json, anyhow; core (profiles, budgets, stats, detect, extract, store), pro
 ## Назначение
 
 Единственный владелец PTY-процессов агентов и единственный писатель файлов
-заданий. Хранит реестр сессий, реализует жизненный цикл, изоляцию (4.5),
+заданий; читает проекты и задания для клиентов (`projects` / `project`). Хранит реестр сессий, реализует жизненный цикл, изоляцию (4.5),
 стриминг вывода подписчикам, watch-поток списка сессий, health-API.
 
 **Важно:** async-рантайма нет — только `std::thread`. Агенты спавнятся через
@@ -111,7 +111,7 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 - Unit (в src): log (хвост, cursor через ротации), screen (snapshot), registry,
   manager (`build_command`).
 - `crates/daemon/tests/`: `e2e.rs` (жизненный цикл, echo, resume, attach по
-  cursor), `assignments.rs`, `watch.rs`, `error_codes.rs`, `attach_modes.rs`,
+  cursor), `assignments.rs`, `projects.rs`, `watch.rs`, `error_codes.rs`, `attach_modes.rs`,
   `attach_lag.rs`, `daemon_lock.rs`, `damaged_state.rs`, `throughput.rs` (ignored).
 - Инварианты 4.5.7: `inv_flood.rs` (1ГБ вывода → RSS в бюджете), `inv_slow_client.rs`,
   `inv_kill9.rs` (зомби 0), `inv_daemon_kill9.rs` (рестарт + resume),

@@ -1,24 +1,14 @@
 //! Данные экранов (чтение папок проектов + список демона) и состояние окна
 //! между запусками. Всё здесь блокирующее — вызывается из `Task::perform`.
 
-use protoagent_core::store::{project_exists, Assignment, ProjectInfo, Store};
+use protoagent_core::project::ProjectSummary;
+use protoagent_core::store::{Assignment, ProjectInfo};
 use protoagent_protocol::SessionInfo;
 pub use protoagent_ui_lib::model::{session_state, SessionState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-#[derive(Debug, Clone)]
-pub struct UiArtifact {
-    pub assign: String,
-    pub kind: String,
-    pub text: String,
-    pub url: String,
-    pub count: u32,
-    /// the session opened this PR itself
-    pub created: bool,
-    /// the transcript proves it: GitHub's "not found" means no access, not junk
-    pub proven: bool,
-}
+pub use protoagent_core::project::ProjectArtifact as UiArtifact;
 
 #[derive(Debug, Clone)]
 pub struct ProfileInfo {
@@ -125,86 +115,47 @@ impl HomeData {
     }
 }
 
-/// Канонический путь General (ключ проекта в UI такой же, как у validate_workdir).
-pub fn general_path() -> String {
-    let d = protoagent_core::store::general_dir();
-    std::fs::canonicalize(&d)
-        .unwrap_or(d)
-        .to_string_lossy()
-        .to_string()
-}
+pub use protoagent_core::project::general_path;
 
-/// General + недавние проекты со счётчиками статусов (папки — источник правды).
+/// General + recent projects with status counters, read by the daemon.
 /// `daemon` — the last session list pushed by the daemon watch.
 pub fn load_home(daemon: Vec<SessionInfo>) -> HomeData {
-    // once per UI run: load_home runs every Tick and reconcile rewrites index.json;
-    // best effort, a stale index only shows a stale list
-    static RECONCILE: std::sync::Once = std::sync::Once::new();
-    RECONCILE.call_once(|| {
-        let _ = protoagent_core::store::index_reconcile();
-    });
-    let health = protoagent_protocol::client::Connection::connect()
-        .and_then(|mut c| c.call(&protoagent_protocol::Request::Health));
+    let mut conn = protoagent_protocol::client::Connection::connect();
+    let health = match conn.as_mut() {
+        Ok(c) => c.call(&protoagent_protocol::Request::Health),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    };
     let daemon_ok = health.is_ok();
     let health = health
         .ok()
         .and_then(|r| r.data)
         .and_then(|d| serde_json::from_value(d).ok());
-
-    let mut cards = Vec::new();
-    if let Ok(g) = protoagent_core::store::general_store() {
-        cards.push(card(
-            &general_path(),
-            "General",
-            "default workspace — ask anything, no project folder required",
-            true,
-            "",
-            &g,
-            &daemon,
-        ));
-    }
-    for e in protoagent_core::store::recent_load().projects {
-        // папку удалили/переименовали — не воскрешаем (Store::open создал бы её)
-        if e.path == general_path() || !project_exists(&e.path) {
-            continue;
-        }
-        if let Ok(store) = Store::open(&e.path) {
-            cards.push(card(
-                &e.path,
-                &e.name,
-                &e.description,
-                false,
-                &e.last_opened,
-                &store,
-                &daemon,
-            ));
-        }
-    }
+    // shortcut: a daemon that is down or too old to know `projects` falls back to the local
+    // files; drop the fallback once a client may talk to a remote node (M6 stage 4)
+    let projects = conn
+        .and_then(|mut c| protoagent_core::daemon::projects(&mut c))
+        .unwrap_or_else(|_| protoagent_core::project::summaries());
     HomeData {
-        cards,
+        cards: projects.into_iter().map(|p| card(p, &daemon)).collect(),
         daemon_ok,
         health,
     }
 }
 
-fn card(
-    path: &str,
-    name: &str,
-    desc: &str,
-    general: bool,
-    opened: &str,
-    store: &Store,
-    daemon: &[SessionInfo],
-) -> HomeCard {
-    let list = store.list().unwrap_or_default();
+fn card(p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
+    let list = p.assignments;
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
     let in_state = |s| count_state(&list, daemon, s);
     HomeCard {
-        path: path.into(),
-        name: name.into(),
-        desc: desc.into(),
-        general,
-        opened: if general { "".into() } else { rel_time(opened) },
+        opened: if p.general {
+            "".into()
+        } else {
+            rel_time(&p.last_opened)
+        },
+        path: p.path,
+        name: p.name,
+        desc: p.description,
+        general: p.general,
         running: in_state(SessionState::Running),
         waiting: in_state(SessionState::Waiting),
         failed: statuses
@@ -223,19 +174,9 @@ fn count_state(list: &[Assignment], daemon: &[SessionInfo], s: SessionState) -> 
         .count()
 }
 
-/// Открытие проекта: валидирует, обновляет recents, читает задания и статусы.
+/// Opening a project: validates it, moves it to the top of the recents, reads it.
 pub fn open_project(path: &str) -> anyhow::Result<ProjectState> {
-    let general = path == general_path();
-    if general {
-        protoagent_core::store::general_store()?;
-    }
-    let abs = protoagent_core::store::validate_workdir(path)?;
-    let abs_str = abs.to_string_lossy().to_string();
-    let info = protoagent_core::store::project_load(&abs_str)?;
-    if !general {
-        protoagent_core::store::recent_add(&abs_str, &info)?;
-    }
-    refresh_state(&abs_str)
+    load_state(path, true)
 }
 
 impl ProjectState {
@@ -250,18 +191,22 @@ impl ProjectState {
 }
 
 pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
-    let info = protoagent_core::store::project_load(path)?;
-    let store = Store::open(path)?;
-    let assignments = store.list()?;
-    let (artifacts, peaks, cpu_hist) = collect_extras(&store, &assignments);
-    let data_bytes = assignments
-        .iter()
-        .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
-        .collect();
-    let branches = live_branches(&assignments);
-    let full = protoagent_core::profiles::load_all(Some(&store.workdir)).0;
-    let (history, titles) = agent_history(&full, path, &assignments);
-    let profiles = full
+    load_state(path, false)
+}
+
+/// The project as the daemon reads it; branches and agent history are still read here.
+fn load_state(path: &str, open: bool) -> anyhow::Result<ProjectState> {
+    // shortcut: same local fallback as `load_home`, until remote nodes (M6 stage 4)
+    let snap = match protoagent_protocol::client::Connection::connect()
+        .and_then(|mut c| protoagent_core::daemon::project(&mut c, path, open))
+    {
+        Ok(s) => s,
+        Err(_) => protoagent_core::project::snapshot(path, open)?,
+    };
+    let branches = live_branches(&snap.assignments);
+    let (history, titles) = agent_history(&snap.profiles, &snap.path, &snap.assignments);
+    let profiles = snap
+        .profiles
         .into_iter()
         .map(|p| ProfileInfo {
             detects: p.detect.kind != protoagent_core::profiles::DetectKind::None
@@ -275,19 +220,19 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
         })
         .collect();
     Ok(ProjectState {
-        path: path.into(),
-        info,
-        assignments,
+        path: snap.path,
+        info: snap.info,
+        assignments: snap.assignments,
         daemon_status: Vec::new(), // filled from the daemon watch (`set_sessions`)
-        artifacts,
-        peaks,
-        cpu_hist,
-        data_bytes,
+        artifacts: snap.artifacts,
+        peaks: snap.peaks,
+        cpu_hist: snap.cpu_hist,
+        data_bytes: snap.data_bytes,
         profiles,
         history,
         titles,
         review: Default::default(),
-        roles: protoagent_core::roles::load(path),
+        roles: snap.roles,
         branches,
     })
 }
@@ -343,88 +288,6 @@ fn agent_history(
     out.sort_by_key(|a| std::cmp::Reverse(a.1.updated));
     out.truncate(30);
     (out, titles)
-}
-
-/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;
-/// None = no transcript.
-fn transcript_artifacts(a: &Assignment) -> Option<Vec<protoagent_core::extract::Artifact>> {
-    use protoagent_core::{extract::Artifact, paths};
-    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
-    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
-    if a.agent_session_id.is_empty() {
-        return None;
-    }
-    let path = paths::claude_projects_dir()
-        .join(paths::claude_encode_path(&a.workdir))
-        .join(format!("{}.jsonl", a.agent_session_id));
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    let mut cache = CACHE.lock().unwrap();
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some((t, arts)) = cache.get(&path) {
-        if *t == mtime {
-            return Some(arts.clone());
-        }
-    }
-    let arts = protoagent_core::extract::transcript_artifacts(&path);
-    cache.insert(path, (mtime, arts.clone()));
-    Some(arts)
-}
-
-fn collect_extras(
-    store: &Store,
-    assignments: &[Assignment],
-) -> (Vec<UiArtifact>, HashMap<String, u64>, HashMap<String, u64>) {
-    let mut artifacts = Vec::new();
-    let mut peaks = HashMap::new();
-    let mut cpu_hist = HashMap::new();
-    let base = store.workdir.join(".protoagent").join("assignments");
-    for a in assignments {
-        let mut arts = protoagent_core::extract::Extractor::load_artifacts(
-            base.join(format!("{}.extracted.json", a.id)),
-        );
-        // the whole conversation from the agent's transcript, live or not
-        if let Some(proven) = transcript_artifacts(a) {
-            // the transcript is the truth: links seen in the terminal are quotes, this also
-            // clears those cached in `extracted.json` by older versions
-            arts.retain(|x| !matches!(x.kind.as_str(), "pr" | "issue" | "link"));
-            arts.extend(proven);
-        }
-        // `/issues/N` of a PR the session also has as `/pull/N` is the same item
-        let prs: std::collections::HashSet<String> = arts
-            .iter()
-            .filter(|x| x.kind == "pr")
-            .map(|x| x.url.clone())
-            .collect();
-        arts.retain(|x| {
-            x.kind != "issue" || !prs.contains(&x.url.replacen("/issues/", "/pull/", 1))
-        });
-        // newest first
-        arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
-        for art in arts {
-            // files: the path inside the project
-            let text = match art.text.strip_prefix(&a.workdir) {
-                Some(rel) if art.kind == "file" => rel.trim_start_matches('/').to_string(),
-                _ => art.text,
-            };
-            artifacts.push(UiArtifact {
-                assign: a.id.clone(),
-                kind: art.kind,
-                text,
-                url: art.url,
-                count: art.count,
-                created: art.created,
-                proven: art.proven,
-            });
-        }
-        if let Ok(data) = std::fs::read(base.join(format!("{}.stats.json", a.id))) {
-            if let Ok(st) = serde_json::from_slice::<protoagent_core::stats::Stats>(&data) {
-                let peak = st.runs.iter().map(|r| r.peak_mem_kb).max().unwrap_or(0);
-                peaks.insert(a.id.clone(), peak);
-                cpu_hist.insert(a.id.clone(), st.runs.iter().map(|r| r.cpu_ms).sum());
-            }
-        }
-    }
-    (artifacts, peaks, cpu_hist)
 }
 
 // ——— время ———

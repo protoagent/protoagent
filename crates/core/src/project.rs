@@ -1,0 +1,236 @@
+//! What clients show of projects, read on the machine that holds them. The daemon answers
+//! `Request::Projects` / `Request::Project` with these, so a client never opens
+//! `~/.protoagent` or `<project>/.protoagent` itself and a remote node looks the same.
+
+use crate::profiles::Profile;
+use crate::roles::Role;
+use crate::store::{project_exists, Assignment, ProjectInfo, Store};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// A card on Home: General first, then the recent projects whose folders still exist.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub general: bool,
+    /// RFC3339; empty for General
+    #[serde(default)]
+    pub last_opened: String,
+    /// in store order
+    #[serde(default)]
+    pub assignments: Vec<Assignment>,
+}
+
+/// An artifact of one assignment, ready to show (newest first per assignment).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectArtifact {
+    pub assign: String,
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub count: u32,
+    /// the session opened this PR itself
+    #[serde(default)]
+    pub created: bool,
+    /// the transcript proves it: GitHub's "not found" means no access, not junk
+    #[serde(default)]
+    pub proven: bool,
+}
+
+/// One project as its files say.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectSnapshot {
+    /// canonical path, the key clients use
+    pub path: String,
+    pub info: ProjectInfo,
+    pub assignments: Vec<Assignment>,
+    #[serde(default)]
+    pub artifacts: Vec<ProjectArtifact>,
+    /// peak memory (KB) over the finished runs, by assignment id
+    #[serde(default)]
+    pub peaks: HashMap<String, u64>,
+    /// CPU (ms) of the finished runs, by assignment id
+    #[serde(default)]
+    pub cpu_hist: HashMap<String, u64>,
+    /// bytes on disk: logs, artifacts, stats, JSON — by assignment id
+    #[serde(default)]
+    pub data_bytes: HashMap<String, u64>,
+    /// global profiles with the project's overrides
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+}
+
+/// Canonical path of General (the same project key as `validate_workdir` gives).
+pub fn general_path() -> String {
+    let d = crate::store::general_dir();
+    std::fs::canonicalize(&d)
+        .unwrap_or(d)
+        .to_string_lossy()
+        .to_string()
+}
+
+/// General + recent projects with their assignments (the folders are the source of truth).
+pub fn summaries() -> Vec<ProjectSummary> {
+    // once per process: callers poll this and reconcile rewrites index.json; best effort,
+    // a stale index only shows a stale list
+    static RECONCILE: std::sync::Once = std::sync::Once::new();
+    RECONCILE.call_once(|| {
+        let _ = crate::store::index_reconcile();
+    });
+    let general = general_path();
+    let mut out = Vec::new();
+    if let Ok(g) = crate::store::general_store() {
+        out.push(ProjectSummary {
+            path: general.clone(),
+            name: "General".into(),
+            description: "default workspace — ask anything, no project folder required".into(),
+            general: true,
+            last_opened: String::new(),
+            assignments: g.list().unwrap_or_default(),
+        });
+    }
+    for e in crate::store::recent_load().projects {
+        // the folder was removed or renamed: do not resurrect it (Store::open would create it)
+        if e.path == general || !project_exists(&e.path) {
+            continue;
+        }
+        if let Ok(store) = Store::open(&e.path) {
+            out.push(ProjectSummary {
+                assignments: store.list().unwrap_or_default(),
+                path: e.path,
+                name: e.name,
+                description: e.description,
+                general: false,
+                last_opened: e.last_opened,
+            });
+        }
+    }
+    out
+}
+
+/// Reads one project. `open`: the user opens it — it goes to the top of the recents.
+pub fn snapshot(path: &str, open: bool) -> Result<ProjectSnapshot> {
+    let general = path == general_path();
+    if general {
+        crate::store::general_store()?;
+    }
+    let abs = crate::store::validate_workdir(path)?
+        .to_string_lossy()
+        .to_string();
+    let info = crate::store::project_load(&abs)?;
+    if open && !general {
+        crate::store::recent_add(&abs, &info)?;
+    }
+    let store = Store::open(&abs)?;
+    let assignments = store.list()?;
+    let (artifacts, peaks, cpu_hist) = collect_extras(&store, &assignments);
+    let data_bytes = assignments
+        .iter()
+        .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
+        .collect();
+    Ok(ProjectSnapshot {
+        profiles: crate::profiles::load_all(Some(&store.workdir)).0,
+        roles: crate::roles::load(&abs),
+        path: abs,
+        info,
+        assignments,
+        artifacts,
+        peaks,
+        cpu_hist,
+        data_bytes,
+    })
+}
+
+/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;
+/// None = no transcript.
+fn transcript_artifacts(a: &Assignment) -> Option<Vec<crate::extract::Artifact>> {
+    use crate::{extract::Artifact, paths};
+    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    if a.agent_session_id.is_empty() {
+        return None;
+    }
+    let path = paths::claude_projects_dir()
+        .join(paths::claude_encode_path(&a.workdir))
+        .join(format!("{}.jsonl", a.agent_session_id));
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((t, arts)) = cache.get(&path) {
+        if *t == mtime {
+            return Some(arts.clone());
+        }
+    }
+    let arts = crate::extract::transcript_artifacts(&path);
+    cache.insert(path, (mtime, arts.clone()));
+    Some(arts)
+}
+
+type Extras = (
+    Vec<ProjectArtifact>,
+    HashMap<String, u64>,
+    HashMap<String, u64>,
+);
+
+fn collect_extras(store: &Store, assignments: &[Assignment]) -> Extras {
+    let mut artifacts = Vec::new();
+    let mut peaks = HashMap::new();
+    let mut cpu_hist = HashMap::new();
+    let base = store.workdir.join(".protoagent").join("assignments");
+    for a in assignments {
+        let mut arts = crate::extract::Extractor::load_artifacts(
+            base.join(format!("{}.extracted.json", a.id)),
+        );
+        // the whole conversation from the agent's transcript, live or not
+        if let Some(proven) = transcript_artifacts(a) {
+            // the transcript is the truth: links seen in the terminal are quotes, this also
+            // clears those cached in `extracted.json` by older versions
+            arts.retain(|x| !matches!(x.kind.as_str(), "pr" | "issue" | "link"));
+            arts.extend(proven);
+        }
+        // `/issues/N` of a PR the session also has as `/pull/N` is the same item
+        let prs: std::collections::HashSet<String> = arts
+            .iter()
+            .filter(|x| x.kind == "pr")
+            .map(|x| x.url.clone())
+            .collect();
+        arts.retain(|x| {
+            x.kind != "issue" || !prs.contains(&x.url.replacen("/issues/", "/pull/", 1))
+        });
+        // newest first
+        arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
+        for art in arts {
+            // files: the path inside the project
+            let text = match art.text.strip_prefix(&a.workdir) {
+                Some(rel) if art.kind == "file" => rel.trim_start_matches('/').to_string(),
+                _ => art.text,
+            };
+            artifacts.push(ProjectArtifact {
+                assign: a.id.clone(),
+                kind: art.kind,
+                text,
+                url: art.url,
+                count: art.count,
+                created: art.created,
+                proven: art.proven,
+            });
+        }
+        if let Ok(data) = std::fs::read(base.join(format!("{}.stats.json", a.id))) {
+            if let Ok(st) = serde_json::from_slice::<crate::stats::Stats>(&data) {
+                let peak = st.runs.iter().map(|r| r.peak_mem_kb).max().unwrap_or(0);
+                peaks.insert(a.id.clone(), peak);
+                cpu_hist.insert(a.id.clone(), st.runs.iter().map(|r| r.cpu_ms).sum());
+            }
+        }
+    }
+    (artifacts, peaks, cpu_hist)
+}

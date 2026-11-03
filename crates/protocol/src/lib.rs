@@ -226,7 +226,7 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
-    /// Assignments: the daemon is their only writer, clients only read the files.
+    /// Assignments: the daemon is their only writer; clients read them with `Project(s)`.
     /// Each returns the assignment as written.
     AssignmentNew {
         workdir: String,
@@ -254,6 +254,17 @@ pub enum Request {
     AssignmentDelete {
         workdir: String,
         key: String,
+    },
+    /// General and the recent projects with their assignments, as the daemon reads them
+    /// (`core::project::ProjectSummary` list). An old daemon rejects it.
+    Projects,
+    /// One project: info, assignments, artifacts, run stats, profiles, roles
+    /// (`core::project::ProjectSnapshot`). `open` also moves it to the top of the recents.
+    /// An old daemon rejects it.
+    Project {
+        workdir: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open: bool,
     },
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
     /// right away and again whenever it changes — clients stop polling `List`.

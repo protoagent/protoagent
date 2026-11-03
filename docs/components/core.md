@@ -11,7 +11,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 детекторы session id, экстракция артефактов, учёт ресурсов, бюджеты, клиентские
 хелперы демона.
 
-Модули: `paths`, `store`, `profiles`, `detect`, `extract`, `stats`, `budgets`, `daemon`.
+Модули: `paths`, `store`, `project` (что демон отдаёт клиентам по `projects` / `project`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `daemon`.
 
 ## Хранилища
 
