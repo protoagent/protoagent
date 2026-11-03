@@ -138,3 +138,18 @@ fn notify_request_wire_shape() {
         Request::Notify { kind: NotifyKind::Clear, ref message, .. } if message.is_empty()
     ));
 }
+
+#[test]
+fn project_read_requests_wire_shape() {
+    let v = serde_json::to_value(Request::Projects).unwrap();
+    assert_eq!(v, serde_json::json!({"action": "projects"}));
+    let v = serde_json::to_value(Request::Project {
+        workdir: "/w".into(),
+        open: false,
+    })
+    .unwrap();
+    assert_eq!(v, serde_json::json!({"action": "project", "workdir": "/w"}));
+    let w: WireRequest =
+        serde_json::from_str(r#"{"id":4,"action":"project","workdir":"/w","open":true}"#).unwrap();
+    assert!(matches!(w.action, Request::Project { open: true, .. }));
+}

@@ -38,6 +38,8 @@ assignment_new    {workdir, spec: NewAssignment, start, fork_from?}
 assignment_open   {workdir, key}
 assignment_update {workdir, key, patch: AssignmentPatch}
 assignment_delete {workdir, key}
+projects                             // General + недавние проекты с заданиями
+project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли; open → в recents
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода
 ```
@@ -45,7 +47,8 @@ attach  {name, after_off}            // коннект → поток вывод
 Ответ — `{"id", "ok", "error"?, "code"?, "data"?}`. `data` для create/ensure —
 `SessionInfo` (в т.ч. `agent_session_id`: id, назначенный профилем при
 запуске, напр. `claude --session-id`, и метрики сессии); для `assignment_*` —
-задание в том виде, как его записал демон. `code` — машиночитаемый вид ошибки,
+задание в том виде, как его записал демон; для `projects` / `project` —
+`core::project::ProjectSummary` / `ProjectSnapshot` (клиенты не читают файлы проектов сами). `code` — машиночитаемый вид ошибки,
 клиенты не парсят текст: сейчас один код `ERR_NOT_FOUND = "not_found"`
 (сессии нет); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
 запрос → ответ с `id: 0`.
@@ -110,4 +113,4 @@ flags bit0: payload — сырые байты (вывод/ввод PTY), ина�
   маркеры чужой сессии в env; doctests в `lib.rs`.
 - `crates/daemon/tests/`: `e2e.rs` (attach через настоящий сокет — tail_end{offset},
   status, реконнект по cursor без повторов), `error_codes.rs` (`not_found`),
-  `watch.rs`, `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).
+  `watch.rs`, `projects.rs` (чтение `projects` / `project`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).

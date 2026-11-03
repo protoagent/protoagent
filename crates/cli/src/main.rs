@@ -249,14 +249,25 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Ls { all, json } => {
             if all {
-                let rec = protoagent_core::store::recent_load();
+                // the recents as the daemon reads them, in the old `recent.json` shape
+                let rec: Vec<protoagent_core::store::RecentEntry> =
+                    protoagent_core::daemon::projects(&mut connect_with_daemon_autostart()?)?
+                        .into_iter()
+                        .filter(|p| !p.general)
+                        .map(|p| protoagent_core::store::RecentEntry {
+                            path: p.path,
+                            name: p.name,
+                            description: p.description,
+                            last_opened: p.last_opened,
+                        })
+                        .collect();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&rec.projects)?);
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
                     return Ok(());
                 }
                 let hdr = ("NAME", "AGENT", "STATUS", "FOLDER");
                 println!("{:<16} {:<9} {:<10} {}", hdr.0, hdr.1, hdr.2, hdr.3);
-                for e in &rec.projects {
+                for e in &rec {
                     println!("{:<16} {:<9} {:<10} {}", e.name, "-", "-", e.path);
                 }
                 return Ok(());

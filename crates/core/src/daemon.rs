@@ -15,6 +15,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+use crate::project::{ProjectSnapshot, ProjectSummary};
 use crate::store::Assignment;
 use anyhow::Result;
 use protoagent_protocol::client::{self, Connection};
@@ -58,10 +59,30 @@ pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
 }
 
 /// The daemon is the only writer of assignment files; these send it the change and return the
-/// assignment as written. Reading stays with `Store`.
+/// assignment as written.
 fn assignment_call(conn: &mut Connection, req: &Request) -> Result<Assignment> {
+    call_as(conn, req)
+}
+
+fn call_as<T: serde::de::DeserializeOwned>(conn: &mut Connection, req: &Request) -> Result<T> {
     let data = conn.call(req)?.data.unwrap_or_default();
     Ok(serde_json::from_value(data)?)
+}
+
+/// General and the recent projects with their assignments, read by the daemon.
+pub fn projects(conn: &mut Connection) -> Result<Vec<ProjectSummary>> {
+    call_as(conn, &Request::Projects)
+}
+
+/// One project read by the daemon; `open` also moves it to the top of the recents.
+pub fn project(conn: &mut Connection, workdir: &str, open: bool) -> Result<ProjectSnapshot> {
+    call_as(
+        conn,
+        &Request::Project {
+            workdir: workdir.into(),
+            open,
+        },
+    )
 }
 
 /// Writes a new assignment; with `start` it also opens it, with `fork_from` starts it as a

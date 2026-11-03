@@ -268,6 +268,15 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::AssignmentDelete { workdir, key } => {
             wrap_assignment(manager.assignment_delete(&workdir, &key))
         }
+        Request::Projects => {
+            json_ok(serde_json::to_value(protoagent_core::project::summaries()).unwrap_or_default())
+        }
+        Request::Project { workdir, open } => {
+            match protoagent_core::project::snapshot(&workdir, open) {
+                Ok(s) => json_ok(serde_json::to_value(s).unwrap_or_default()),
+                Err(e) => error_response(&e),
+            }
+        }
         _ => err(0, "misplaced action on control connection"),
     }
 }

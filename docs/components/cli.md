@@ -8,7 +8,8 @@ Milestone: M1
 Консольный клиент для скриптов/CI и терминального attach. Бинарь
 `protoagent`; демон — отдельный бинарь `protoagentd` рядом, UI —
 `protoagent-ui`. Задания меняет только демон (запросы `assignment_*`);
-чтение (`ls`, `id`, `attach`, `log`) — из файлов задания через `core::store`.
+`ls --all` получает проекты у демона (`projects`); остальное чтение (`ls`, `id`, `attach`,
+`log`) — из файлов задания в cwd через `core::store`, до `--node` (M6, этап 4).
 
 ## Команды (`crates/cli/src/main.rs`)
 
