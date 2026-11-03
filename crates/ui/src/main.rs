@@ -242,14 +242,7 @@ pub enum Msg {
         url: String,
         id: String,
     },
-    /// GitHub token chain walked (+ the disk cache on the first run)
-    GhConnected(
-        Result<protoagent_core::github::Client, protoagent_core::github::Problem>,
-        Option<protoagent_core::github::Cache>,
-    ),
-    /// one batched GitHub refresh finished
-    GhFetched(Box<app::GhFetch>),
-    /// the node's answer to `github`; Err = no daemon or one too old for it
+    /// the node's answer to `github`; Err = no daemon
     GhNode(Box<Result<protoagent_core::github::View, String>>),
     /// header button: open / close the queue
     ToggleQueue,
@@ -873,9 +866,7 @@ impl App {
                 self.project_tab = t;
                 Task::none()
             }
-            msg @ (Msg::GhConnected(..) | Msg::GhFetched(..) | Msg::GhNode(..)) => {
-                self.handle_gh(msg)
-            }
+            msg @ Msg::GhNode(..) => self.handle_gh(msg),
             msg @ (Msg::ModalRole { .. }
             | Msg::RoleQuery(..)
             | Msg::RoleAgent(..)

@@ -8,8 +8,9 @@ Milestone: M1
 Консольный клиент для скриптов/CI и терминального attach. Бинарь
 `protoagent`; демон — отдельный бинарь `protoagentd` рядом, UI —
 `protoagent-ui`. Задания меняет только демон (запросы `assignment_*`);
-`ls --all` получает проекты у демона (`projects`); остальное чтение (`ls`, `id`, `attach`,
-`log`) — из файлов задания в cwd через `core::store`, до `--node` (M6, этап 4).
+всё чтение (`ls`, `id`, `attach`, `log`, `signal`) — у демона (`projects` / `project`), файлов
+задания CLI не читает. `--node <id>` направляет любую команду, которая говорит с демоном, в демон
+ноды через SSH-туннель (fleet.md, «Транспорт»); `--workdir` — папка проекта (на ноде — путь ноды).
 
 ## Команды (`crates/cli/src/main.rs`)
 
@@ -17,7 +18,7 @@ Milestone: M1
 protoagent init [-n name] [-d description]
 protoagent new  [-a agent=claude] [-n name] [-d dir] [--no-attach]   # нужен init; имя по умолч. <agent>-<4 символа>
 protoagent open <name|id> [--no-attach]          # ensure + attach
-protoagent attach <name|id> [--workdir dir]      # интерактивный raw-attach
+protoagent attach <name|id>                      # интерактивный raw-attach
 protoagent ls [-a|--all] [--json]                # --all — проекты из глобального индекса
 protoagent rm <name|id>
 protoagent set-id <name|id> <session-id>
@@ -26,10 +27,17 @@ protoagent log <name|id>                         # поток вывода бе�
 protoagent signal <name|id> [sig=15]             # сигнал группе процессов сессии
 protoagent sync                                  # сверка глобального индекса
 protoagent daemon [--restart]                    # protoagentd в foreground / перезапуск с resume
+protoagent node add <id> <ssh-host>              # проверка по шагам (ssh, protoagent, версия, сокет) и запись в nodes.json
+protoagent node rm <id>                          # туннели к ноде во всех процессах закрываются за ~1с
+protoagent node ls
+protoagent node info <id>                        # те же шаги для известной ноды
+protoagent node-info                             # JSON {socket, proto, version}; зовёт `node add` по ssh
 ```
 
+Общие флаги: `--node <id>` (не у `init`, `sync`, `daemon`, `notify`, `node*`) и `--workdir <dir>`.
+С `--node` CLI держит свой процесс `ssh` на время команды и гасит его на выходе.
+
 `new` для claude-профилей добавляет `SKIP_PERMISSIONS` (как UI по умолчанию).
-Запланировано: `pair` / `unpair` (M6).
 
 Коды выхода: 0 ok, 1 ошибка операции (`error: …` в stderr), 2 usage (clap).
 `--json` — только у `ls` (serde, задания или проекты индекса).
@@ -42,7 +50,8 @@ protoagent daemon [--restart]                    # protoagentd в foreground / �
   Enter/Backspace/Tab/Esc, стрелки, Home/End; прочие клавиши и Ctrl+Shift
   не передаются. Resize терминала → `resize`.
 - Детач: `Ctrl-]`; статус сессии от демона → печатаем и выходим; `Gap` → очистка экрана.
-- Разрыв коннекта → реконнект с cursor раз в секунду, пока не `Ctrl-]`.
+- Разрыв коннекта → реконнект с cursor раз в секунду, пока не `Ctrl-]`. Клавиши, нажатые во время
+  реконнекта, отбрасываются, а не копятся до возврата (решение по FLEET-DESIGN: ввод блокируется).
 
 ## Автостарт демона
 

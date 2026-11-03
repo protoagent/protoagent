@@ -2,12 +2,11 @@
 
 use protoagent_core::nodes::{self, Node};
 
-fn node(id: &str, host: &str, fp: &str) -> Node {
+fn node(id: &str, host: &str) -> Node {
     Node {
         id: id.into(),
         host: host.into(),
-        port: 7601,
-        fingerprint: fp.repeat(32),
+        socket: "/home/u/.protoagent/daemon.sock".into(),
     }
 }
 
@@ -21,24 +20,26 @@ fn nodes_file_lifecycle() {
     assert!(nodes::list().unwrap().is_empty());
     assert!(!nodes::remove("a").unwrap());
 
-    nodes::add(node("a", "10.0.0.1", "AB")).unwrap();
-    assert_eq!(nodes::list().unwrap(), [node("a", "10.0.0.1", "ab")]);
+    nodes::add(node("a", "u@10.0.0.1")).unwrap();
+    assert_eq!(nodes::list().unwrap(), [node("a", "u@10.0.0.1")]);
+    assert_eq!(nodes::get("a").unwrap(), node("a", "u@10.0.0.1"));
+    assert!(nodes::get("b").is_err());
 
-    // the pin cannot be replaced: not by id, not by address under a new id
-    assert!(nodes::add(node("a", "10.0.0.2", "cd")).is_err());
-    assert!(nodes::add(node("b", "10.0.0.1", "cd")).is_err());
-    assert_eq!(nodes::list().unwrap(), [node("a", "10.0.0.1", "ab")]);
+    // neither the id nor the ssh host can be taken twice
+    assert!(nodes::add(node("a", "u@10.0.0.2")).is_err());
+    assert!(nodes::add(node("b", "u@10.0.0.1")).is_err());
+    assert_eq!(nodes::list().unwrap(), [node("a", "u@10.0.0.1")]);
 
-    // a tampered pin fails closed and stays for inspection
+    // a tampered entry fails closed and stays for inspection
     let good = std::fs::read_to_string(&file).unwrap();
-    let bad = good.replace("abab", "zzzz");
+    let bad = good.replace("u@10.0.0.1", "-oProxyCommand=x");
     std::fs::write(&file, &bad).unwrap();
     assert!(nodes::list().is_err());
-    assert!(nodes::add(node("c", "10.0.0.3", "cd")).is_err());
+    assert!(nodes::add(node("c", "u@10.0.0.3")).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
 
-    // a file from a newer build is left alone
-    std::fs::write(&file, r#"{"version":2,"nodes":[]}"#).unwrap();
+    // a file of another version is left alone
+    std::fs::write(&file, r#"{"version":3,"nodes":[]}"#).unwrap();
     assert!(nodes::list().is_err());
     assert!(file.exists());
 

@@ -1,10 +1,10 @@
 //! GitHub status of every session (own branch + PR/issue artifacts) and the "has a PR in
 //! review" set that makes the `review` state reachable. The daemon (the node) polls GitHub
-//! with its own token (`Request::Github`); this asks it every tick. A daemon too old for that
-//! leaves the local poller below in charge. Network and disk work run off the UI thread.
+//! with its own token (`Request::Github`); this asks it every tick. With no daemon the views
+//! keep the last answer and show the daemon-down state. Work runs off the UI thread.
 
 use crate::*;
-use protoagent_core::github::{self, Cache, Client, Problem, Rate, Status, Target};
+use protoagent_core::github::{self, Cache, Problem, Rate, Status, Target};
 use protoagent_protocol::GithubHead;
 use std::collections::HashSet;
 
@@ -12,12 +12,8 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub struct Gh {
     pub cache: Cache,
-    /// whose token answers: the node's, or the local client's
+    /// whose token answers on the node
     pub viewer: Option<github::Viewer>,
-    /// the daemon answered the last `github` poll; PR actions go through it then
-    pub via_node: bool,
-    /// local poller only: validated token; None until the chain finds one
-    pub client: Option<Client>,
     /// the last failure (connect or fetch); None = fine or still connecting
     pub problem: Option<Problem>,
     pub rate: Option<Rate>,
@@ -25,20 +21,8 @@ pub struct Gh {
     pub review: HashSet<String>,
     /// one request in flight at most
     busy: bool,
-    /// unix seconds; nothing is sent before it (after a failure)
-    retry_at: u64,
     /// GitHub (owner, repo) of a session's cwd; None = not a GitHub checkout
     remotes: HashMap<String, Option<(String, String)>>,
-    /// the disk cache has been read
-    loaded: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct GhFetch {
-    remotes: Vec<(String, Option<(String, String)>)>,
-    /// the rate limit of the last response
-    result: Result<Option<Rate>, Problem>,
-    cache: Cache,
 }
 
 /// Title of the "no PR data" block: a missing token is not a network failure.
@@ -47,12 +31,6 @@ pub fn gh_problem_title(p: &Problem) -> &'static str {
         Problem::Unreachable(_) => "GitHub is unreachable",
         _ => "GitHub is not connected",
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 impl Gh {
@@ -195,172 +173,22 @@ impl App {
         )
     }
 
-    /// shortcut: the local poller with the window's own token, for a daemon that is down or
-    /// too old to know `github`; drop it with remote nodes (M6 stage 4).
-    /// Connects (token chain) or sends one batched refresh of what `github::plan` says is due.
-    fn gh_poll_local(&mut self) -> Task<Msg> {
-        let now = unix_now();
-        if self.gh.busy || now < self.gh.retry_at {
-            return Task::none();
-        }
-        let Some(client) = self.gh.client.clone() else {
-            self.gh.busy = true;
-            let load = !self.gh.loaded;
-            return perform(
-                move || (github::connect(), load.then(github::load_cache)),
-                |(r, cache)| Msg::GhConnected(r, cache),
-            );
-        };
-        let mut targets: Vec<Target> = Vec::new();
-        // cwds whose remote is unknown yet, with their branches
-        let mut unresolved: Vec<(String, Vec<String>)> = Vec::new();
-        for a in self.all_assignments().filter(|a| !a.branch.is_empty()) {
-            if let Some(t) = self.gh.head(a) {
-                targets.push(t);
-            } else if !self.gh.remotes.contains_key(a.cwd()) {
-                match unresolved.iter_mut().find(|(d, _)| d == a.cwd()) {
-                    Some((_, b)) => b.push(a.branch.clone()),
-                    None => unresolved.push((a.cwd().to_string(), vec![a.branch.clone()])),
-                }
-            }
-        }
-        // shortcut: artifacts only of projects opened in this window (`states`); loading
-        // every project's artifacts belongs to the Today screen (stage 10)
-        targets.extend(
-            self.states
-                .values()
-                .flat_map(|p| &p.artifacts)
-                .filter(|x| x.kind == "pr" || x.kind == "issue")
-                .filter_map(|x| Target::from_url(&x.url)),
-        );
-        let keys: Vec<String> = targets.iter().map(Target::key).collect();
-        let paused = self.gh.rate.as_ref().is_some_and(|r| {
-            r.remaining < github::RATE_FLOOR && r.reset_at.get(..19) > now_utc().get(..19)
-        });
-        let due = github::plan(&self.gh.cache, &keys, now, self.window_focused, paused);
-        let mut due_targets: Vec<Target> = Vec::new();
-        for t in targets {
-            if due.contains(&t.key()) && !due_targets.contains(&t) {
-                due_targets.push(t);
-            }
-        }
-        if due_targets.is_empty() && unresolved.is_empty() {
-            return Task::none();
-        }
-        self.gh.busy = true;
-        let mut cache = self.gh.cache.clone();
-        perform(
-            move || {
-                let mut targets = due_targets;
-                let mut remotes = Vec::new();
-                for (dir, branches) in unresolved {
-                    let remote = github::repo_of(std::path::Path::new(&dir));
-                    if let Some((owner, repo)) = &remote {
-                        targets.extend(branches.into_iter().map(|branch| Target::Head {
-                            owner: owner.clone(),
-                            repo: repo.clone(),
-                            branch,
-                        }));
-                    }
-                    remotes.push((dir, remote));
-                }
-                let result = github::fetch(&client, &targets, now).map(|f| {
-                    if !f.entries.is_empty() {
-                        cache.extend(f.entries);
-                        github::save_cache(&mut cache, now);
-                    }
-                    f.rate
-                });
-                GhFetch {
-                    remotes,
-                    result,
-                    cache,
-                }
-            },
-            |f| Msg::GhFetched(Box::new(f)),
-        )
-    }
-
     pub(crate) fn handle_gh(&mut self, msg: Msg) -> Task<Msg> {
-        let now = unix_now();
-        match msg {
-            Msg::GhNode(r) => {
-                self.gh.busy = false;
-                match *r {
-                    Ok(v) => {
-                        if !self.gh.via_node {
-                            // the local poller's state is not the node's
-                            self.gh.client = None;
-                            self.gh.retry_at = 0;
-                        }
-                        self.gh.via_node = true;
-                        self.gh.cache.extend(v.entries);
-                        self.gh.remotes.extend(v.remotes);
-                        self.gh.viewer = v.viewer;
-                        self.gh.problem = v.problem;
-                        self.gh.rate = v.rate;
-                        self.gh_review();
-                        return Task::none();
-                    }
-                    Err(_) => {
-                        self.gh.via_node = false;
-                        return self.gh_poll_local();
-                    }
-                }
-            }
-            Msg::GhConnected(r, cache) => {
-                self.gh.busy = false;
-                if let Some(cache) = cache {
-                    self.gh.cache = cache;
-                    self.gh.loaded = true;
-                }
-                match r {
-                    Ok(c) => {
-                        self.gh.viewer = Some(c.viewer());
-                        self.gh.client = Some(c);
-                        self.gh.problem = None;
-                    }
-                    Err(p) => {
-                        // a missing or rejected token changes rarely; the network comes back
-                        let wait = if matches!(p, Problem::Unreachable(_)) {
-                            60
-                        } else {
-                            600
-                        };
-                        self.gh.retry_at = now + wait;
-                        self.gh.problem = Some(p);
-                    }
-                }
-            }
-            Msg::GhFetched(f) => {
-                self.gh.busy = false;
-                self.gh.remotes.extend(f.remotes);
-                match f.result {
-                    Ok(rate) => {
-                        self.gh.cache = f.cache;
-                        self.gh.rate = rate.or(self.gh.rate.take());
-                        self.gh.problem = None;
-                    }
-                    Err(p) => {
-                        if p == Problem::BadToken {
-                            // revoked since connect: walk the chain again
-                            self.gh.client = None;
-                            self.gh.viewer = None;
-                        }
-                        self.gh.retry_at = now + 60;
-                        self.gh.problem = Some(p);
-                    }
-                }
-            }
-            _ => return Task::none(),
+        let Msg::GhNode(r) = msg else {
+            return Task::none();
+        };
+        self.gh.busy = false;
+        // Err: no daemon; the views show that, the last answer stays
+        if let Ok(v) = *r {
+            self.gh.cache.extend(v.entries);
+            self.gh.remotes.extend(v.remotes);
+            self.gh.viewer = v.viewer;
+            self.gh.problem = v.problem;
+            self.gh.rate = v.rate;
+            self.gh_review();
         }
-        self.gh_review();
-        self.gh_poll_local()
+        Task::none()
     }
-}
-
-fn now_utc() -> String {
-    protoagent_protocol::now_rfc3339()
 }
 
 #[cfg(test)]

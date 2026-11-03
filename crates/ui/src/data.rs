@@ -130,11 +130,10 @@ pub fn load_home(daemon: Vec<SessionInfo>) -> HomeData {
         .ok()
         .and_then(|r| r.data)
         .and_then(|d| serde_json::from_value(d).ok());
-    // shortcut: a daemon that is down or too old to know `projects` falls back to the local
-    // files; drop the fallback once a client may talk to a remote node (M6 stage 4)
+    // the daemon is the one reader: down or too old, the list stays empty and `daemon_ok` says why
     let projects = conn
         .and_then(|mut c| protoagent_core::daemon::projects(&mut c))
-        .unwrap_or_else(|_| protoagent_core::project::summaries());
+        .unwrap_or_default();
     HomeData {
         cards: projects.into_iter().map(|p| card(p, &daemon)).collect(),
         daemon_ok,
@@ -196,13 +195,8 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
 
 /// The project as the daemon reads it (branches too); agent history is still read here.
 fn load_state(path: &str, open: bool) -> anyhow::Result<ProjectState> {
-    // shortcut: same local fallback as `load_home`, until remote nodes (M6 stage 4)
-    let snap = match protoagent_protocol::client::Connection::connect()
-        .and_then(|mut c| protoagent_core::daemon::project(&mut c, path, open))
-    {
-        Ok(s) => s,
-        Err(_) => protoagent_core::project::snapshot(path, open)?,
-    };
+    let snap = protoagent_protocol::client::Connection::connect()
+        .and_then(|mut c| protoagent_core::daemon::project(&mut c, path, open))?;
     let (history, titles) = agent_history(&snap.profiles, &snap.path, &snap.assignments);
     let profiles = snap
         .profiles
