@@ -213,7 +213,7 @@ impl App {
         items.push(Item {
             section: "View",
             label: "Density: compact / comfortable".into(),
-            msg: Msg::ToggleDensity,
+            msg: Msg::Pref(PrefMsg::ToggleDensity),
         });
         items
     }

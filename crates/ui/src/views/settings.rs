@@ -2,6 +2,7 @@
 //! one on the right. A section is a `SettingsPage` variant, its `label` and its `body` arm.
 
 use super::*;
+use crate::data::PrefMsg;
 use crate::SettingsPage;
 use components::{area, btn, hline, kbd, semi, t, Kind};
 use iced::widget::column;
@@ -106,7 +107,7 @@ fn general(app: &App) -> El<'_> {
             choice(
                 scale,
                 &[(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")],
-                Msg::SetScale
+                |x| Msg::Pref(PrefMsg::SetScale(x))
             )
         ),
         line(
@@ -120,7 +121,7 @@ fn general(app: &App) -> El<'_> {
                     (16.0, "16 px"),
                     (18.0, "18 px")
                 ],
-                Msg::SetTermFont
+                |x| Msg::Pref(PrefMsg::SetTermFont(x))
             )
         ),
         line(
@@ -128,16 +129,22 @@ fn general(app: &App) -> El<'_> {
             choice(
                 app.prefs.ctrl_scroll,
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
-                Msg::SetCtrlScroll
+                |x| Msg::Pref(PrefMsg::SetCtrlScroll(x))
             )
         ),
         line(
             "Density",
-            btn(dens, Kind::Normal, true, None, Msg::ToggleDensity)
+            btn(
+                dens,
+                Kind::Normal,
+                true,
+                None,
+                Msg::Pref(PrefMsg::ToggleDensity)
+            )
         ),
         line(
             "Desktop notifications (experimental)",
-            toggle(app.prefs.notify, Msg::ToggleNotify)
+            toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify))
         ),
     ]
     .spacing(SP3);
@@ -145,7 +152,10 @@ fn general(app: &App) -> El<'_> {
     if cfg!(target_os = "macos") {
         c = c.push(line(
             "Option key as Meta in the terminal",
-            toggle(app.prefs.option_as_meta, Msg::ToggleOptionMeta),
+            toggle(
+                app.prefs.option_as_meta,
+                Msg::Pref(PrefMsg::ToggleOptionMeta),
+            ),
         ));
     }
     c.into()
