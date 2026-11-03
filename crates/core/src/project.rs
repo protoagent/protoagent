@@ -67,6 +67,9 @@ pub struct ProjectSnapshot {
     pub profiles: Vec<Profile>,
     #[serde(default)]
     pub roles: Vec<Role>,
+    /// the checked-out branch of each session without a recorded one, read by the node's `git`
+    #[serde(default)]
+    pub branches: HashMap<String, String>,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -140,6 +143,7 @@ pub fn snapshot(path: &str, open: bool) -> Result<ProjectSnapshot> {
     Ok(ProjectSnapshot {
         profiles: crate::profiles::load_all(Some(&store.workdir)).0,
         roles: crate::roles::load(&abs),
+        branches: live_branches(&assignments),
         path: abs,
         info,
         assignments,
@@ -148,6 +152,21 @@ pub fn snapshot(path: &str, open: bool) -> Result<ProjectSnapshot> {
         cpu_hist,
         data_bytes,
     })
+}
+
+/// The checked-out branch of every session without a recorded one; one `git` per folder.
+fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
+    let mut by_cwd: HashMap<&str, Option<String>> = HashMap::new();
+    assignments
+        .iter()
+        .filter(|a| a.branch.is_empty())
+        .filter_map(|a| {
+            let b = by_cwd
+                .entry(a.cwd())
+                .or_insert_with(|| crate::github::branch_of(std::path::Path::new(a.cwd())));
+            Some((a.id.clone(), b.clone()?))
+        })
+        .collect()
 }
 
 /// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;

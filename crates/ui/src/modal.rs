@@ -184,7 +184,7 @@ pub fn view<'a>(
                 (
                     format!(
                         " will be merged by {}. This cannot be undone.",
-                        method_name(detail.method)
+                        method_name(detail.method.as_deref())
                     ),
                     FG_2
                 ),

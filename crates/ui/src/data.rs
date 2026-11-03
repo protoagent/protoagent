@@ -194,7 +194,7 @@ pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
     load_state(path, false)
 }
 
-/// The project as the daemon reads it; branches and agent history are still read here.
+/// The project as the daemon reads it (branches too); agent history is still read here.
 fn load_state(path: &str, open: bool) -> anyhow::Result<ProjectState> {
     // shortcut: same local fallback as `load_home`, until remote nodes (M6 stage 4)
     let snap = match protoagent_protocol::client::Connection::connect()
@@ -203,7 +203,6 @@ fn load_state(path: &str, open: bool) -> anyhow::Result<ProjectState> {
         Ok(s) => s,
         Err(_) => protoagent_core::project::snapshot(path, open)?,
     };
-    let branches = live_branches(&snap.assignments);
     let (history, titles) = agent_history(&snap.profiles, &snap.path, &snap.assignments);
     let profiles = snap
         .profiles
@@ -233,23 +232,8 @@ fn load_state(path: &str, open: bool) -> anyhow::Result<ProjectState> {
         titles,
         review: Default::default(),
         roles: snap.roles,
-        branches,
+        branches: snap.branches,
     })
-}
-
-/// The checked-out branch of every session without a recorded one; one `git` per folder.
-fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
-    let mut by_cwd: HashMap<&str, Option<String>> = HashMap::new();
-    assignments
-        .iter()
-        .filter(|a| a.branch.is_empty())
-        .filter_map(|a| {
-            let b = by_cwd.entry(a.cwd()).or_insert_with(|| {
-                protoagent_core::github::branch_of(std::path::Path::new(a.cwd()))
-            });
-            Some((a.id.clone(), b.clone()?))
-        })
-        .collect()
 }
 
 /// Разговоры агентов в этой папке, которых нет среди заданий (свежие первыми).

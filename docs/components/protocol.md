@@ -39,7 +39,11 @@ assignment_open   {workdir, key}
 assignment_update {workdir, key, patch: AssignmentPatch}
 assignment_delete {workdir, key}
 projects                             // General + недавние проекты с заданиями
-project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли; open → в recents
+project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли, ветки сессий; open → в recents
+github {urls?, heads?: [{cwd, branch}], focused?}  // статус PR/issue, считает нода своим токеном
+github_pr {url}                      // mergeability, метод, упавший Actions job — свежо
+github_merge {url, head_oid}         // merge токеном ноды, только при этом head (необратимо)
+github_ci_log {url, lines}           // упавший job и хвост его лога, безопасный для терминала
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода
 ```
@@ -48,7 +52,11 @@ attach  {name, after_off}            // коннект → поток вывод
 `SessionInfo` (в т.ч. `agent_session_id`: id, назначенный профилем при
 запуске, напр. `claude --session-id`, и метрики сессии); для `assignment_*` —
 задание в том виде, как его записал демон; для `projects` / `project` —
-`core::project::ProjectSummary` / `ProjectSnapshot` (клиенты не читают файлы проектов сами). `code` — машиночитаемый вид ошибки,
+`core::project::ProjectSummary` / `ProjectSnapshot` (клиенты не читают файлы проектов сами);
+для `github` — `core::github::View` (`viewer {login, source}`, `problem` — `{"kind":"no_token"}` /
+`bad_token` / `unreachable` + `detail`, `rate`, `entries` по ключу цели, `remotes`), для
+`github_pr` — `PrDetail`, для `github_ci_log` — `CiLog {job, tail}`; ошибка GitHub — текстом в
+`error`. Токен по протоколу не ходит ни в одну сторону. `code` — машиночитаемый вид ошибки,
 клиенты не парсят текст: сейчас один код `ERR_NOT_FOUND = "not_found"`
 (сессии нет); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
 запрос → ответ с `id: 0`.
@@ -113,4 +121,4 @@ flags bit0: payload — сырые байты (вывод/ввод PTY), ина�
   маркеры чужой сессии в env; doctests в `lib.rs`.
 - `crates/daemon/tests/`: `e2e.rs` (attach через настоящий сокет — tail_end{offset},
   status, реконнект по cursor без повторов), `error_codes.rs` (`not_found`),
-  `watch.rs`, `projects.rs` (чтение `projects` / `project`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).
+  `watch.rs`, `projects.rs` (чтение `projects` / `project`), `github.rs` (ветки и GitHub нодой, фейковые GitHub и git), `github_no_token.rs` (`no_token`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).

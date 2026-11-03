@@ -249,6 +249,8 @@ pub enum Msg {
     ),
     /// one batched GitHub refresh finished
     GhFetched(Box<app::GhFetch>),
+    /// the node's answer to `github`; Err = no daemon or one too old for it
+    GhNode(Box<Result<protoagent_core::github::View, String>>),
     /// header button: open / close the queue
     ToggleQueue,
     OverlayClose,
@@ -871,7 +873,9 @@ impl App {
                 self.project_tab = t;
                 Task::none()
             }
-            msg @ (Msg::GhConnected(..) | Msg::GhFetched(..)) => self.handle_gh(msg),
+            msg @ (Msg::GhConnected(..) | Msg::GhFetched(..) | Msg::GhNode(..)) => {
+                self.handle_gh(msg)
+            }
             msg @ (Msg::ModalRole { .. }
             | Msg::RoleQuery(..)
             | Msg::RoleAgent(..)

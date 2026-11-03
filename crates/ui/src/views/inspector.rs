@@ -331,7 +331,7 @@ fn pr_area<'a>(
         };
         let pending = pr_art().any(|x| app.gh_status(&x.url).is_none());
         let has_pr_art = pr_art().next().is_some();
-        return state_block(match (&app.gh.problem, &app.gh.client) {
+        return state_block(match (&app.gh.problem, &app.gh.viewer) {
             (Some(e), _) => Block::Empty {
                 title: crate::app::gh_problem_title(e).into(),
                 why: e.to_string(),

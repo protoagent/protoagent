@@ -43,6 +43,8 @@ pub struct Manager {
     spawn_lock: Mutex<()>,
     /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery)
     pub(crate) assign_lock: Arc<Mutex<()>>,
+    /// GitHub poller: this node's token, cache and intervals (`Request::Github`)
+    pub github: Mutex<protoagent_core::github::Poller>,
 }
 
 impl Manager {
@@ -55,6 +57,7 @@ impl Manager {
             daemon_pid,
             spawn_lock: Mutex::new(()),
             assign_lock: Arc::default(),
+            github: Mutex::default(),
         }
     }
 
