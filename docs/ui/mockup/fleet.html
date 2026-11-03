@@ -1,0 +1,683 @@
+<title>protoagent fleet design</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* B4 — the strict system. Every value below is a token; components only read tokens.
+   The rules are in docs/ui/SYSTEM.md. Summary:
+   - hue means a state (session or system) and nothing else; PR/CI states are glyphs + brightness
+   - 4 text sizes, 2 weights; mono only for identifiers (paths, branches, commands, #numbers, hashes)
+   - 4px grid; radii 4/6/10/pill; surfaces canvas/raised/overlay, hover is a tint
+   - one SessionRow (compact | standard | header) and one Row for everything else */
+:root {
+  color-scheme: dark;
+  /* surfaces */
+  --page: #0c0c0d; --canvas: #111113; --raised: #18191b; --overlay: #212225;
+  --hover: rgba(255,255,255,.04); --press: rgba(255,255,255,.07);
+  --line: #2e3135; --line-2: #363a3f; --decor: #5a6169;
+  /* text: never dimmer than --fg-3 (>=4.8:1 on every surface above) */
+  --fg: #edeef0; --fg-2: #b0b4ba; --fg-3: #8b8d98;
+  /* state: the only hues in the app. -t = text on dark, -b = tint behind */
+  --run: #0090ff; --run-t: #70b8ff; --run-b: #0d2847;
+  --wait: #ffc53d; --wait-t: #ffca16; --wait-b: #302008;
+  --ready: #f76b15; --ready-t: #ff801f; --ready-b: #331e0b;
+  --err: #e5484d; --err-t: #ff9592; --err-b: #3b1219;
+  --done: #696e77;
+  --ok: #30a46c; /* system healthy (daemon) — a state too */
+  /* terminal surface: the agent's own output, slightly darker than the canvas */
+  --term-bg: #0b0b0c; --term-fg: #e6e6e6; --term-ask: #15120a;
+  /* GitHub palette (dark): used ONLY inside PR components (.gh*, .pb-*), see SYSTEM.md § 1a */
+  --gh-open: #3fb950; --gh-merged: #ab7df8; --gh-closed: #f85149; --gh-draft: #9198a1; --gh-pending: #d29922; --gh-link: #4493f8;
+  /* diff signal: muted, so it never reads as a session state */
+  --pos: #6cc596; --neg: #d99a9a;
+  /* type */
+  --sans: "Geist", "Inter", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --t-meta: 12px; --t-body: 13px; --t-title: 15px; --t-page: 20px;
+  --lh-meta: 16px; --lh-body: 18px; --lh-title: 20px; --lh-page: 26px;
+  /* space, radius, size */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px;
+  --r-s: 4px; --r-m: 6px; --r-l: 10px; --r-pill: 999px;
+  --h-ctl: 28px; --h-ctl-s: 24px; --h-row-c: 32px; --h-row: 52px;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--fg); font: 400 var(--t-body)/var(--lh-body) var(--sans); font-variant-numeric: tabular-nums;
+  padding-block: var(--s4) 32px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; text-align: left; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.id { font-family: var(--mono); font-size: var(--t-meta); }   /* identifiers only */
+.m3 { color: var(--fg-3); } .m2 { color: var(--fg-2); }
+.pos { color: var(--pos); } .neg { color: var(--neg); }
+
+/* mockup strip (outside the app) */
+.strip { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); align-items: center; margin-bottom: var(--s3); font-size: var(--t-meta); color: var(--fg-2); }
+.strip h1 { font-size: var(--t-body); margin: 0; font-weight: 600; color: var(--fg); }
+.strip .grp { display: flex; gap: var(--s1); flex-wrap: wrap; align-items: center; }
+.strip .grp > span { color: var(--fg-3); margin-right: var(--s1); }
+.strip button { border: 1px solid var(--line-2); border-radius: var(--r-m); padding: 2px var(--s2); background: var(--raised); color: var(--fg-2); }
+.strip button[aria-pressed="true"] { background: var(--fg); color: var(--canvas); border-color: var(--fg); }
+.stage { overflow-x: auto; border: 1px solid var(--line-2); border-radius: var(--r-l); }
+
+/* ── primitives ── */
+.app { width: 1440px; height: 1000px; background: var(--canvas); position: relative; display: grid; grid-template-rows: 48px 1fr; overflow: hidden; }
+.body { display: grid; grid-template-columns: 264px minmax(0, 1fr) 344px; min-height: 0; }
+.body.wide { grid-template-columns: 264px minmax(0, 1fr); } .body.wide .insp { display: none; }
+
+/* StateMark: hue + shape. run ●  wait ◯  ready ■  err ◆  done · */
+.sm { width: 8px; height: 8px; flex: none; display: inline-block; border-radius: 50%; }
+.sm.run { background: var(--run); }
+.sm.wait { box-shadow: inset 0 0 0 2px var(--wait); }   /* static: no endless animation, SYSTEM.md § 9 */
+.sm.ready { background: var(--ready); border-radius: 2px; }
+.sm.err { background: var(--err); border-radius: 1px; transform: rotate(45deg) scale(.85); }
+.sm.done { background: var(--done); transform: scale(.6); }
+.sm.ok { background: var(--ok); }
+/* StateWord: the state label, the only coloured text */
+.sw { font-size: var(--t-meta); line-height: var(--lh-meta); font-weight: 600; white-space: nowrap; }
+.sw.run { color: var(--run-t); } .sw.wait { color: var(--wait-t); } .sw.ready { color: var(--ready-t); } .sw.err { color: var(--err-t); } .sw.done { color: var(--fg-3); }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--s2); height: var(--h-ctl); padding: 0 var(--s3); border-radius: var(--r-m); border: 1px solid var(--line-2); background: var(--raised); font-size: var(--t-body); font-weight: 600; white-space: nowrap; transition: background-color .12s ease-out, border-color .12s ease-out; }
+.btn:hover { background: var(--overlay); border-color: var(--decor); }
+.btn:active { transform: scale(.97); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--fg); color: var(--canvas); border-color: var(--fg); } .btn.primary:hover { background: #fff; }
+.btn.quiet { background: none; border-color: transparent; color: var(--fg-2); padding: 0 var(--s2); } .btn.quiet:hover { background: var(--hover); color: var(--fg); }
+.btn.s { height: var(--h-ctl-s); font-size: var(--t-meta); padding: 0 var(--s2); }
+.btn .kbd { margin-right: -2px; }
+.kbd { font-family: var(--mono); font-size: var(--t-meta); line-height: 16px; color: var(--fg-2); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: var(--r-s); padding: 0 var(--s1); background: var(--canvas); white-space: nowrap; }
+.ag { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--r-s); flex: none; background: var(--line-2); color: var(--fg); font-size: var(--t-meta); font-weight: 600; line-height: 1; }
+.ag.oc { font-family: var(--mono); font-size: 9px; letter-spacing: -.04em; }
+.chips { display: flex; gap: var(--s1); flex-wrap: wrap; }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: var(--h-ctl-s); padding: 0 var(--s2); border-radius: var(--r-pill); border: 1px solid var(--line); color: var(--fg-2); font-size: var(--t-meta); }
+.chip:hover { color: var(--fg); border-color: var(--decor); }
+.chip.on { background: var(--fg); color: var(--canvas); border-color: var(--fg); }
+.chip .n { opacity: .75; }
+.label { font-size: var(--t-meta); line-height: var(--lh-meta); font-weight: 600; color: var(--fg-3); }
+.card { background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-l); }
+input, select, textarea { font: var(--t-body)/var(--lh-body) var(--sans); color: var(--fg); background: var(--canvas); border: 1px solid var(--line-2); border-radius: var(--r-m); padding: 0 var(--s3); height: var(--h-ctl); }
+textarea { font-family: var(--mono); font-size: var(--t-meta); line-height: 18px; padding: var(--s2) var(--s3); height: auto; resize: vertical; }
+input::placeholder, textarea::placeholder { color: var(--fg-3); }
+select { appearance: none; padding-right: 28px; background: var(--canvas) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238b8d98' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--fg-2); outline-offset: -1px; border-color: transparent; }
+input:invalid { border-color: var(--err); }
+.fld { display: grid; gap: var(--s1); }
+.fld > label { font-size: var(--t-meta); font-weight: 600; color: var(--fg-2); }
+.fld .hint { font-size: var(--t-meta); color: var(--fg-3); }
+.unit { display: flex; gap: var(--s2); } .unit input { flex: 1; min-width: 0; } .unit select { width: 64px; }
+.check { display: flex; gap: var(--s2); align-items: center; color: var(--fg-2); }
+.link { color: var(--fg); text-decoration: underline; text-decoration-color: var(--decor); text-underline-offset: 3px; font-size: var(--t-meta); }
+.link:hover { text-decoration-color: var(--fg-2); }
+
+/* ── SessionRow: one component, three variants. Slots, in truncation order:
+   1 mark · 2 name · 3 state word + age · 4 why (one token) · 5 secondary · 6 Ctrl number · 7 actions ── */
+.sr { position: relative; display: grid; align-items: center; column-gap: var(--s3); width: 100%; border-radius: var(--r-m); color: var(--fg); }
+.sr:hover { background: var(--hover); }
+.sr.on { background: var(--raised); box-shadow: inset 2px 0 0 var(--fg); }
+.sr .nm { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr .l2 { display: flex; align-items: baseline; gap: var(--s2); min-width: 0; font-size: var(--t-meta); line-height: var(--lh-meta); color: var(--fg-2); white-space: nowrap; overflow: hidden; }
+.sr .l2 .why { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sr .age { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.sr .num { display: none; }
+.app.ctrl .sr .num { display: inline-block; }
+/* compact: rail — slots 1, 2, 3 (age only while it needs you), 6 */
+.sr.c { grid-template-columns: 8px minmax(0, 1fr) auto auto; height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s3); column-gap: var(--s2); }
+.sr.c .age.need { color: var(--fg-2); }
+/* standard: table, queue, Today — all slots */
+.sr.s { grid-template-columns: 8px minmax(0, 1fr) 150px 96px 116px; min-height: var(--h-row); padding: var(--s2) var(--s3); }
+.sr.s .main { display: grid; gap: 2px; min-width: 0; }
+.sr.s .sec { display: flex; gap: var(--s2); align-items: center; min-width: 0; color: var(--fg-3); font-size: var(--t-meta); white-space: nowrap; overflow: hidden; }
+.sr.s .sec .id { overflow: hidden; text-overflow: ellipsis; }
+.sr.s .res { display: grid; gap: var(--s1); font-size: var(--t-meta); color: var(--fg-2); }
+.sr.s .bar { height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; } .sr.s .bar i { display: block; height: 100%; background: var(--fg-3); } .sr.s .bar i.hi { background: var(--fg); }
+.sr.s .acts { display: flex; gap: var(--s1); justify-content: flex-end; }
+.sr.q { grid-template-columns: 8px minmax(0, 1fr) auto; }   /* standard without secondary/resources: queue */
+/* header: inspector, peek, terminal pane — always two lines, fixed height */
+.sr.h { grid-template-columns: 8px minmax(0, 1fr) auto; height: 52px; padding: 0; align-content: center; }
+.sr.h:hover { background: none; }
+.sr.h .nm { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+.sr.h .main { display: grid; gap: 2px; min-width: 0; }
+
+/* ── Row: everything that is not a session (PRs, roles, history, links, reviews) ── */
+.row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s3); min-height: 44px; padding: var(--s2) var(--s3); border-radius: var(--r-m); width: 100%; }
+.row:hover { background: var(--hover); }
+.row .ic { display: grid; place-items: center; color: var(--fg-2); font-size: var(--t-body); }
+.row .ic.hot { color: var(--fg); font-weight: 600; }
+.row .tx { display: grid; gap: 2px; min-width: 0; }
+.row .tt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .st { display: flex; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; overflow: hidden; }
+.row .st > * { flex: none; } .row .st > :last-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row .rt { display: flex; gap: var(--s2); align-items: center; }
+.list { display: grid; gap: 2px; }
+.list.boxed { background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-l); padding: var(--s1); }
+.lhead { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s2); padding: var(--s3) var(--s1) var(--s1); }
+
+/* ── StateBlock: empty | loading | error — icon, one line why, one action ── */
+.sb { display: grid; justify-items: start; gap: var(--s2); padding: var(--s4); border-radius: var(--r-l); border: 1px dashed var(--line-2); color: var(--fg-2); }
+.sb b { color: var(--fg); font-weight: 600; }
+.sb .sbh { display: flex; align-items: center; gap: var(--s2); }
+.sb.error { border-style: solid; border-color: var(--err-b); background: var(--err-b); }
+.sb.error b { color: var(--err-t); }
+.sb.error pre { margin: 0; width: 100%; padding: var(--s2) var(--s3); background: var(--canvas); border-radius: var(--r-m); font: var(--t-meta)/18px var(--mono); color: var(--fg-2); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.sb.error pre b { color: var(--fg); font-weight: 400; }
+.sb .acts { display: flex; gap: var(--s2); }
+.sk { display: grid; gap: var(--s2); }
+.sk i { display: block; height: 10px; border-radius: var(--r-s); background: var(--overlay); }
+
+/* ── header ── */
+.top { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3) 0 var(--s4); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: var(--s2); width: 232px; font-weight: 600; }
+.brand .logo { width: 20px; height: 20px; border-radius: var(--r-s); background: var(--fg); color: var(--canvas); display: grid; place-items: center; font: 600 var(--t-meta) var(--mono); }
+.search { flex: 0 1 400px; height: var(--h-ctl); display: flex; align-items: center; gap: var(--s2); padding: 0 var(--s2) 0 var(--s3); border: 1px solid var(--line); border-radius: var(--r-m); color: var(--fg-3); }
+.search .kbd { margin-left: auto; }
+.top .right { margin-left: auto; display: flex; align-items: center; gap: var(--s2); }
+/* attention: neutral surface, the marks inside carry the states */
+.attn { display: inline-flex; align-items: center; gap: var(--s3); height: var(--h-ctl); padding: 0 var(--s2) 0 var(--s3); border-radius: var(--r-m); border: 1px solid var(--line-2); background: var(--raised); font-weight: 600; }
+.attn:hover { border-color: var(--decor); }
+.attn .c { display: inline-flex; align-items: center; gap: 6px; }
+.attn.zero { color: var(--fg-2); font-weight: 400; }
+.daemon { display: inline-flex; align-items: center; gap: var(--s2); color: var(--fg-2); font-size: var(--t-meta); padding: 0 var(--s2); }
+
+/* ── rail ── */
+.rail { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.rhead { display: flex; align-items: center; justify-content: space-between; padding: var(--s3) var(--s3) var(--s1) var(--s4); }
+.tree { flex: 1; min-height: 0; overflow: hidden; padding: 0 var(--s2) var(--s2); display: grid; align-content: start; gap: var(--s2); }
+.pgrp { position: relative; display: grid; gap: 0; }
+.pgrp.dragging { opacity: .35; }
+.pgrp.drop-before::before { content: ""; position: absolute; left: var(--s1); right: var(--s1); top: -5px; height: 2px; background: var(--fg); border-radius: 1px; }
+.ph { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; align-items: center; gap: var(--s2); height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s1); border-radius: var(--r-m); width: 100%; color: var(--fg-2); }
+.ph:hover { background: var(--hover); }
+.ph.cur { color: var(--fg); }
+.ph .chev { color: var(--fg-3); font-size: 9px; text-align: center; transition: transform .12s ease-out; }
+.pgrp.closed .ph .chev { transform: rotate(-90deg); }
+.pgrp.closed .sr { display: none; }
+.ph .nm { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph .star { margin-right: var(--s1); }
+/* project badge: needs_me count + the shape of the most urgent state */
+.ph .need { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-meta); font-weight: 600; color: var(--fg); }
+.ph .cnt { font-size: var(--t-meta); color: var(--fg-3); }
+.ph .plus { color: var(--fg-3); opacity: 0; padding: 0 var(--s1); border-radius: var(--r-s); } .ph:hover .plus { opacity: 1; } .ph .plus:hover { background: var(--press); color: var(--fg); }
+.rfoot { padding: var(--s2) var(--s4); border-top: 1px solid var(--line); display: flex; gap: var(--s2); align-items: center; color: var(--fg-3); font-size: var(--t-meta); }
+
+/* ── main ── */
+.main { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.page { padding: var(--s5); display: flex; flex-direction: column; gap: var(--s4); min-height: 0; overflow: hidden; }
+.ph2 { display: flex; align-items: baseline; gap: var(--s3); }
+.ph2 h2 { margin: 0; font-size: var(--t-page); line-height: var(--lh-page); font-weight: 600; letter-spacing: -.01em; }
+.ph2 .r { margin-left: auto; display: flex; gap: var(--s2); align-self: center; }
+.tabs { display: flex; gap: var(--s1); border-bottom: 1px solid var(--line); }
+.tabs button { padding: var(--s2) var(--s3); font-weight: 600; color: var(--fg-3); border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; gap: 6px; }
+.tabs button:hover { color: var(--fg-2); }
+.tabs button.on { color: var(--fg); border-bottom-color: var(--fg); }
+.tabs .n { font-weight: 400; color: var(--fg-3); }
+.newbar { position: relative; display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s2) var(--s2) var(--s3); border: 1px solid var(--line); background: var(--raised); border-radius: var(--r-l); color: var(--fg-2); }
+.newbar select { width: 132px; }
+.lsum { display: inline-flex; gap: var(--s1); flex-wrap: wrap; }
+.lsum span { font-size: var(--t-meta); color: var(--fg-2); border: 1px solid var(--line-2); border-radius: var(--r-pill); padding: 0 var(--s2); line-height: 20px; }
+.lsum span.risk { color: var(--fg); border-color: var(--decor); }
+.lsum span.risk::before { content: "⚠ "; }
+.ib { width: var(--h-ctl); height: var(--h-ctl); border-radius: var(--r-m); display: inline-grid; place-items: center; color: var(--fg-2); border: 1px solid transparent; }
+.ib:hover { background: var(--hover); color: var(--fg); }
+.ib:active { transform: scale(.97); }
+.ib.on { background: var(--overlay); color: var(--fg); border-color: var(--line-2); }
+.ib svg { width: 15px; height: 15px; }
+.lspop { position: absolute; z-index: 7; top: 44px; left: 120px; width: 380px; padding: var(--s4); display: grid; gap: var(--s3); background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); box-shadow: 0 16px 40px rgba(0,0,0,.55); }
+.tbl { background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r-l); overflow: hidden; padding: var(--s1); display: grid; gap: 2px; }
+.th { display: grid; align-items: center; column-gap: var(--s3); padding: var(--s1) var(--s3); font-size: var(--t-meta); color: var(--fg-3); font-weight: 600; }
+.th.s { grid-template-columns: 8px minmax(0, 1fr) 150px 96px 116px; }
+.toolbar { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; }
+.toolbar input { width: 260px; }
+.hist .row { grid-template-columns: 20px minmax(0, 1fr) 120px auto; }
+
+/* Today */
+.today { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--s5); min-height: 0; }
+.today .col { display: grid; align-content: start; gap: var(--s2); min-width: 0; }
+.today .proj { grid-template-columns: 20px minmax(0, 1fr) auto auto; }
+.marks { display: inline-flex; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-2); }
+.marks span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* PR screen */
+/* ── PR, GitHub look: octicons, GitHub's state colours and wording, a bordered list with dividers ── */
+.ghbox { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--canvas); overflow: hidden; }
+.ghbox-h { display: flex; align-items: center; gap: var(--s4); padding: var(--s3) var(--s4); background: var(--raised); border-bottom: 1px solid var(--line); }
+.ghbox-h button { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-3); font-weight: 600; }
+.ghbox-h button:hover, .ghbox-h button.on { color: var(--fg); }
+.ghbox-h .oi { margin: 0; }
+.gh { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; column-gap: var(--s2); align-items: start; padding: var(--s2) var(--s3); border-top: 1px solid var(--line); width: 100%; }
+.ghbox > .gh:first-child, .ghbox-h + .gh { border-top: 0; }
+.gh:hover { background: var(--hover); }
+.oi { width: 16px; height: 16px; flex: none; fill: currentColor; }
+.gh > .oi { margin-top: 1px; }
+.oi.open { color: var(--gh-open); } .oi.merged { color: var(--gh-merged); } .oi.draft { color: var(--gh-draft); }
+.gh .gb { display: grid; gap: 2px; min-width: 0; }
+.gh .gt { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gh .gtt { font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gh .gtt:hover { color: var(--gh-link); text-decoration: underline; }
+.gh .ci { width: 14px; height: 14px; } .ci.ok { color: var(--gh-open); } .ci.fail { color: var(--gh-closed); } .ci.run { color: var(--gh-pending); }
+.gh .gm { font-size: var(--t-meta); line-height: var(--lh-meta); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gh .gm b { font-weight: 400; color: var(--fg-2); }
+.rv { display: inline-flex; align-items: center; gap: 4px; vertical-align: bottom; } .rv .oi { width: 12px; height: 12px; }
+.rv.ok { color: var(--gh-open); } .rv.ch { color: var(--gh-closed); } .rv.new { color: var(--gh-pending); }
+.gh .gr { display: flex; align-items: center; gap: var(--s3); align-self: center; color: var(--fg-3); font-size: var(--t-meta); }
+.gh .gr .cm { display: inline-flex; align-items: center; gap: 4px; } .gh .gr .cm .oi { width: 14px; height: 14px; }
+.avs { display: inline-flex; } .av { width: 20px; height: 20px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 9px; font-weight: 600; background: var(--line-2); color: var(--fg); box-shadow: 0 0 0 2px var(--canvas); }
+.avs .av + .av { margin-left: -4px; }
+
+/* terminal */
+.ttabs { display: flex; align-items: center; gap: var(--s1); height: 40px; padding: 0 var(--s2); border-bottom: 1px solid var(--line); }
+.ttab { display: flex; align-items: center; gap: var(--s2); height: var(--h-ctl); padding: 0 var(--s3); border-radius: var(--r-m); color: var(--fg-2); max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ttab:hover { background: var(--hover); } .ttab.on { background: var(--raised); color: var(--fg); }
+.ttabs .r { margin-left: auto; }
+.panes { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); padding: var(--s2); }
+.pane { border: 1px solid var(--line); border-radius: var(--r-l); display: flex; flex-direction: column; min-height: 0; overflow: hidden; position: relative; background: var(--term-bg); }
+.pane.focus { border-color: var(--fg-3); }
+.pane .phd { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3); border-bottom: 1px solid var(--line); background: var(--canvas); }
+.pane .phd .sr.h { height: 44px; flex: 1; min-width: 0; }
+.pane .phd .sr.h .nm { font-size: var(--t-body); line-height: var(--lh-body); }
+.pane .res { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.progress { position: absolute; left: 0; right: 0; top: 44px; height: 2px; overflow: hidden; }
+.progress i { position: absolute; top: 0; bottom: 0; left: 0; right: 0; background: var(--run); }
+.term { margin: 0; padding: var(--s3); font: var(--t-body)/19px var(--mono); white-space: pre-wrap; color: var(--term-fg); flex: 1; overflow: hidden; }
+.term .g { color: var(--fg-3); } .term .b { font-weight: 600; color: #fff; } .term .c { color: var(--fg); text-decoration: underline; text-decoration-color: var(--decor); } .term .o { color: var(--fg-2); }
+.term .q { display: block; border: 1px solid var(--wait-b); border-left: 2px solid var(--wait); border-radius: var(--r-m); padding: var(--s2) var(--s3); margin: 6px 0; background: var(--term-ask); }
+.term .sel { color: var(--fg); font-weight: 600; }
+
+/* inspector */
+.insp { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.ihead { padding: var(--s2) var(--s4); border-bottom: 1px solid var(--line); }
+.insp .tabs { padding: 0 var(--s3); }
+.ipane { padding: var(--s3); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s2); min-height: 0; scrollbar-width: thin; }
+.ipane > * { flex: none; }
+.psum { padding: var(--s3); display: grid; gap: var(--s3); }
+.psum .h { display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; }
+.psum .h b { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+/* PR stack bar: brightness = urgency; changes-requested is an outlined segment (iced has no hatching) */
+.pbar { display: flex; gap: 2px; height: 8px; }
+.pbar i { flex: 1; border-radius: 2px; min-width: 3px; }
+.pb-m { background: var(--gh-merged); } .pb-ok { background: var(--gh-open); } .pb-rv { background: var(--gh-draft); } .pb-dr { background: var(--line-2); }
+.pb-fail { background: var(--gh-closed); } .pb-ch { background: rgba(248,81,73,.35); box-shadow: inset 0 0 0 1px var(--gh-closed); }
+.legend { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); font-size: var(--t-meta); color: var(--fg-2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.next { border-top: 1px solid var(--line); padding-top: var(--s3); display: grid; gap: var(--s1); font-size: var(--t-meta); color: var(--fg-2); }
+.next b { color: var(--fg); font-weight: 600; }
+
+/* overlays */
+.scrim { position: absolute; inset: 0; background: rgba(5,5,6,.6); z-index: 5; }
+.ov { position: absolute; z-index: 6; background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); box-shadow: 0 16px 40px rgba(0,0,0,.55); overflow: hidden; }
+.queue { top: 44px; right: 220px; width: 460px; }
+.queue .qh { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); border-bottom: 1px solid var(--line-2); }
+.queue .list { padding: var(--s1); }
+.queue .sr.on { background: var(--press); }
+.foot { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); padding: var(--s2) var(--s3); border-top: 1px solid var(--line-2); font-size: var(--t-meta); color: var(--fg-3); }
+.foot span { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.peek { left: 50%; top: 88px; transform: translateX(-50%); width: 800px; }
+.peek .pkh { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s4); border-bottom: 1px solid var(--line-2); }
+.peek .pkh .sr.h { flex: 1; min-width: 0; }
+.peek .pos { font-size: var(--t-meta); color: var(--fg-2); white-space: nowrap; }
+.peek .term { background: var(--term-bg); height: 280px; font-size: var(--t-meta); line-height: 18px; flex: none; }
+.peek .body2 { padding: var(--s3) var(--s4); display: grid; gap: var(--s3); }
+.peek .answers { display: flex; gap: var(--s2); flex-wrap: wrap; }
+.peek .reply { display: flex; gap: var(--s2); } .peek .reply input { flex: 1; height: 32px; }
+.keys { left: 50%; top: 120px; transform: translateX(-50%); width: 640px; }
+.keys .kg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s4) var(--s5); padding: var(--s4); }
+.keys .kr { display: flex; justify-content: space-between; gap: var(--s3); font-size: var(--t-meta); color: var(--fg-2); padding: 2px 0; }
+.drawer { position: absolute; z-index: 6; top: 48px; right: 0; bottom: 0; width: 520px; background: var(--overlay); border-left: 1px solid var(--line-2); box-shadow: -16px 0 40px rgba(0,0,0,.45); display: flex; flex-direction: column; }
+.drawer .dh { display: flex; align-items: baseline; gap: var(--s2); padding: var(--s4) var(--s5); border-bottom: 1px solid var(--line-2); }
+.drawer .dh b { font-size: var(--t-title); font-weight: 600; }
+.drawer .db { padding: var(--s4) var(--s5); display: flex; flex-direction: column; gap: var(--s4); overflow-y: auto; flex: 1; }
+.drawer .df { display: flex; gap: var(--s2); padding: var(--s3) var(--s5); border-top: 1px solid var(--line-2); }
+.banner { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) var(--s5); background: var(--err-b); color: var(--fg); border-bottom: 1px solid var(--line); }
+.banner b { color: var(--err-t); font-weight: 600; }
+.banner .btn { margin-left: auto; }
+.app.offline .tree, .app.offline .page .tbl { opacity: .5; }
+.toast { position: absolute; z-index: 8; right: var(--s4); bottom: var(--s4); background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); padding: var(--s2) var(--s3); box-shadow: 0 12px 30px rgba(0,0,0,.5); display: flex; gap: var(--s2); align-items: center; }
+<style>
+/* ── fleet additions: tokens only, nothing new in :root (docs/ui/FLEET-DESIGN.md § Компоненты) ── */
+/* NodeHeader: the top level of the rail tree, one per machine */
+.ngrp { display: grid; gap: 0; }
+.ngrp + .ngrp { border-top: 1px solid var(--line); padding-top: var(--s2); }
+.nh { display: grid; grid-template-columns: 12px 8px minmax(0, 1fr) auto; align-items: center; gap: var(--s2); height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s1); border-radius: var(--r-m); width: 100%; }
+.nh:hover { background: var(--hover); }
+.nh.on { background: var(--raised); box-shadow: inset 2px 0 0 var(--fg); }
+.nh .chev { color: var(--fg-3); font-size: 9px; text-align: center; }
+.nh .host { font: 600 var(--t-meta)/var(--lh-meta) var(--mono); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nh .why { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.ngrp > .pgrp { margin-left: var(--s2); }
+/* a node we cannot reach: its own projects dim, the header keeps full contrast and says why */
+.ngrp.dead > .pgrp, .dead-body { opacity: .5; }
+.addnode { color: var(--fg-3); font-size: var(--t-meta); height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s4); border-radius: var(--r-m); width: 100%; display: flex; align-items: center; gap: var(--s2); }
+.addnode:hover { background: var(--hover); color: var(--fg); }
+/* Gauge: the session table's resource bar, promoted; brighter than --fg-3 only above 50 % (SYSTEM.md § 1) */
+.gauges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s5); padding: var(--s4); }
+.gauge { display: grid; gap: var(--s1); min-width: 0; }
+.gauge .v { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+.gauge .u { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar { height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; } .bar i { display: block; height: 100%; background: var(--fg-3); } .bar i.hi { background: var(--fg); }
+.facts { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); padding: var(--s3) var(--s4); border-top: 1px solid var(--line); font-size: var(--t-meta); color: var(--fg-2); }
+.facts span { display: inline-flex; align-items: center; gap: 6px; }
+/* Where: the node a session runs on, an identifier pill (the .lsum pill) */
+.where { font: var(--t-meta)/20px var(--mono); color: var(--fg-2); border: 1px solid var(--line-2); border-radius: var(--r-pill); padding: 0 var(--s2); white-space: nowrap; display: inline-flex; gap: 6px; align-items: center; }
+/* the pane while its tunnel is down: output frozen under a scrim, one card says what happens next */
+.pane .hold { position: absolute; inset: 45px 0 0 0; background: rgba(5,5,6,.6); display: grid; place-items: center; }
+.pane .hold .card { width: 360px; padding: var(--s4); display: grid; gap: var(--s2); background: var(--overlay); border-color: var(--line-2); }
+.pane .hold b { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+/* dialogs: the peek frame at dialog width */
+.dlg { left: 50%; top: 88px; transform: translateX(-50%); width: 560px; }
+.dlg .dh { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line-2); }
+.dlg .dh b { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+.dlg .db { padding: var(--s4); display: grid; gap: var(--s3); }
+.dlg .df { display: flex; gap: var(--s2); align-items: center; padding: var(--s3) var(--s4); border-top: 1px solid var(--line-2); }
+.row.on { background: var(--press); box-shadow: inset 2px 0 0 var(--fg); }
+.row:disabled { cursor: default; } .row:disabled .tx { opacity: .5; } .row:disabled:hover { background: none; }
+.step { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: var(--s2); align-items: center; min-height: var(--h-ctl-s); font-size: var(--t-meta); color: var(--fg-2); }
+.step .sm { justify-self: center; } .step .pend { width: 8px; height: 8px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--decor); justify-self: center; }
+.cmd { margin: 0; padding: var(--s2) var(--s3); background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r-m); font: var(--t-meta)/18px var(--mono); color: var(--fg); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.menu { width: 260px; padding: var(--s1); }
+.ib:disabled { opacity: .45; cursor: default; } .ib:disabled:hover { background: none; color: var(--fg-2); }
+.menu hr { border: 0; border-top: 1px solid var(--line-2); margin: var(--s1) 0; }
+</style>
+
+<div class="strip" id="strip"></div>
+
+<div class="stage">
+<div class="app" id="app">
+  <header class="top">
+    <span class="brand"><span class="logo">p</span>protoagent</span>
+    <button class="search">⌕ Search sessions, projects, nodes, commands<span class="kbd">Ctrl P</span></button>
+    <div class="right">
+      <button class="attn" id="attn" title="Needs you"></button>
+      <button class="daemon" id="nodes" title="Nodes"></button>
+      <button class="btn primary" data-go="newsess">+ New session</button>
+      <button class="btn quiet" title="Keyboard shortcuts (?)">?</button>
+    </div>
+  </header>
+  <div class="body" id="body">
+    <nav class="rail">
+      <div class="rhead"><span class="label">Workspace</span><span style="display:flex;gap:2px"><button class="btn quiet s" title="Collapse what does not need you">⊟</button><button class="btn quiet s" title="Add project">+</button></span></div>
+      <div class="tree" id="tree"></div>
+      <div class="rfoot" id="rfoot"></div>
+    </nav>
+    <main class="main" id="main"></main>
+    <aside class="insp" id="insp"></aside>
+  </div>
+  <div class="scrim" id="scrim" hidden></div>
+  <div id="ovl"></div>
+  <div class="toast" id="toast" hidden></div>
+</div>
+</div>
+
+<script>
+(() => {
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  // ── vocabulary (SYSTEM.md § 7): session states as in B4, node states new ──
+  const SESSION = { run: 'running', wait: 'waiting', ready: 'ready', err: 'error', done: 'done' };
+  // node: [word, StateMark]. err only when the user must act; transient or expected → neutral done mark
+  const NODE = { ok: ['connected', 'ok'], conn: ['connecting', 'done'], re: ['reconnecting', 'done'], off: ['offline', 'done'], auth: ['auth failed', 'err'], ver: ['outdated', 'err'] };
+  const mark = k => `<span class="sm ${k}"></span>`;
+  const word = k => `<span class="sw ${k}">${SESSION[k]}</span>`;
+  const AGENT = { claude: ['✻', ''], opencode: ['oc', 'oc'] };
+  const ag = a => `<span class="ag ${AGENT[a][1]}" title="${a}">${AGENT[a][0]}</span>`;
+  const ICON_TERM = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2 1.5-2 1.5M8.5 10h3"/></svg>';
+  const PR_OI = '<svg class="oi open" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg>';
+
+  // ── data ──
+  const nodes = [
+    { id: 'local', host: 'laptop', ssh: 'this machine', st: 'ok', lat: '', ver: '0.9.1', cores: 16, cpu: 18, ram: [11.4, 32], disk: [402, 1000], load: 2.9, rss: '36 MB', gh: 'gh auth token', up: '3d' },
+    { id: 'b1', host: 'build-01', ssh: 'mike@10.0.4.21', st: 'ok', lat: '18 ms', ver: '0.9.1', cores: 32, cpu: 62, ram: [41.2, 64], disk: [312, 500], load: 18.4, rss: '41 MB', gh: 'GITHUB_TOKEN', up: '12d' },
+    { id: 'gpu', host: 'gpu-box', ssh: 'mike@gpu-box.tail3a2f.ts.net', st: 're', lat: '64 ms', ver: '0.9.1', cores: 24, cpu: 91, ram: [118, 128], disk: [1.71, 2], du: 'TB', load: 23.1, rss: '38 MB', gh: '', up: '41d', attempt: 3, seen: '14m' },
+    { id: 'mac', host: 'mac-mini.local', ssh: 'mike@mac-mini.local', st: 'ver', lat: '3 ms', ver: '0.7.4', cores: 10, cpu: 4, ram: [9.1, 16], disk: [188, 512], load: 0.8, rss: '—', gh: 'gh auth token', up: '6d' },
+  ];
+  const projects = [
+    { id: 'protoagent', node: 'local', name: 'protoagent', pinned: true, path: '~/projects/mike/protoagent' },
+    { id: 'general', node: 'local', name: 'General', path: '~' },
+    { id: 'meta', node: 'b1', name: 'cancore-meta', path: '/home/mike/src/cancore-meta' },
+    { id: 'xyro', node: 'b1', name: 'xyro', path: '/home/mike/src/xyro' },
+    { id: 'ml', node: 'gpu', name: 'ranker', path: '/data/mike/ranker' },
+    { id: 'ios', node: 'mac', name: 'cancore-ios', path: '/Users/mike/dev/cancore-ios' },
+  ];
+  const sessions = [
+    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', cpu: 3, ram: '2.3 GB' },
+    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', cpu: 412, ram: '176 MB' },
+    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'ready', age: '1h', why: 'PR #47 review required', agent: 'claude', branch: 'pa/warp-latency', cpu: 0, ram: '96 MB' },
+    { id: 'ssh', pid: 'general', name: 'Почему не стартует ssh-agent', st: 'err', age: '40s', why: 'Exited with code 1 after 40s', agent: 'claude', branch: '~', cpu: 0, ram: '—' },
+    { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB' },
+    { id: 'idx', pid: 'meta', name: 'Индексы для отчётов', st: 'run', age: '4m', why: 'Bash cargo test -p reports', agent: 'opencode', branch: 'pa/report-indexes', cpu: 1840, ram: '3.1 GB' },
+    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', cpu: 22, ram: '310 MB' },
+    { id: 'vm', pid: 'xyro', name: 'Обновить viem до 2.21', st: 'ready', age: '25m', why: 'PR #212 approved', agent: 'claude', branch: 'pa/viem-2-21', cpu: 0, ram: '88 MB' },
+    { id: 'ft', pid: 'ml', name: 'LoRA для ранжировщика', st: 'run', age: '2h', why: 'python train.py --epochs 4 · epoch 3/4', agent: 'claude', branch: 'pa/ranker-lora', cpu: 2100, ram: '96 GB' },
+    { id: 'ev', pid: 'ml', name: 'Оценка на holdout', st: 'wait', age: '9m', why: 'Какой порог брать: 0.42 или 0.5?', agent: 'claude', branch: 'pa/holdout-eval', cpu: 0, ram: '1.2 GB' },
+    { id: 'xc', pid: 'ios', name: 'Сборка под Xcode 17', st: 'done', age: '1d', why: 'No changes', agent: 'claude', branch: 'main', cpu: 0, ram: '—' },
+  ];
+  const node = id => nodes.find(n => n.id === id);
+  const proj = id => projects.find(p => p.id === id);
+  const nodeOf = s => node(proj(s.pid).node);
+  const live = n => n.st === 'ok';
+  const st = { view: 'node', node: 'b1', sel: 'mg', ov: '', add: '', toast: '' };
+
+  const RANK = { wait: 0, err: 1, ready: 2 };
+  // needs_me reads only reachable nodes: a dead node's last known "waiting" is not a question you can answer now
+  const needsMe = s => live(nodeOf(s)) && (s.st === 'wait' || s.st === 'err' || s.st === 'ready');
+  const flat = () => nodes.flatMap(n => projects.filter(p => p.node === n.id).flatMap(p => sessions.filter(s => s.pid === p.id)));
+  const pct = (a, b) => Math.round(a / b * 100);
+
+  function compact(s) {
+    const i = flat().indexOf(s);
+    return `<button class="sr c ${st.view === 'term' && s.id === st.sel ? 'on' : ''}" data-sid="${s.id}">${mark(s.st)}<span class="nm">${esc(s.name)}</span>
+      <span class="age ${needsMe(s) ? 'need' : ''}">${s.st === 'wait' || s.st === 'err' ? s.age : ''}</span>${i < 10 ? `<span class="kbd num">${(i + 1) % 10}</span>` : '<span></span>'}</button>`;
+  }
+  const l2 = s => `<span class="l2">${word(s.st)}<span class="age">${live(nodeOf(s)) ? s.age : 'last known'}</span><span class="why">${esc(s.why)}</span></span>`;
+  function standard(s, n) {
+    const share = s.cpu / n.cores;
+    const act = !live(n) ? '' : s.st === 'wait' ? '<button class="btn s">Answer</button>' : s.st === 'ready' ? '<button class="btn s">Review</button>' : '';
+    return `<div class="sr s" data-sid="${s.id}">${mark(s.st)}<span class="main"><span class="nm">${esc(s.name)}</span>${l2(s)}</span>
+      <span class="sec">${ag(s.agent)}<span class="id">${esc(s.branch)}</span></span>
+      <span class="res"><span>${share >= 10 ? Math.round(share) : share.toFixed(1)}% · ${s.ram}</span><span class="bar"><i class="${share > 50 ? 'hi' : ''}" style="width:${Math.min(100, share)}%"></i></span></span>
+      <span class="acts">${act}<button class="ib" ${live(n) ? '' : 'disabled'} title="Open its terminal (Enter)">${ICON_TERM}</button></span></div>`;
+  }
+  const header = (s, right = '') => `<div class="sr h">${mark(s.st)}<span class="main"><span class="nm">${esc(s.name)}</span>${l2(s)}</span>${right}</div>`;
+
+  // ── header: attention + one fleet indicator instead of "daemon · 36 MB" ──
+  function renderHeader() {
+    const nm = sessions.filter(needsMe);
+    const t = ['wait', 'err', 'ready'].map(k => [k, nm.filter(s => s.st === k).length]).filter(([, n]) => n);
+    $('#attn').innerHTML = t.map(([k, n]) => `<span class="c">${mark(k)}${n} ${SESSION[k]}</span>`).join('') + '<span class="kbd">Ctrl ⇧ J</span>';
+    const up = nodes.filter(live).length, bad = nodes.find(n => NODE[n.st][1] === 'err');
+    $('#nodes').innerHTML = `${mark(bad ? 'err' : up === nodes.length ? 'ok' : 'done')}${up} of ${nodes.length} nodes`;
+    $('#nodes').title = bad ? `${bad.host}: ${NODE[bad.st][0]}` : 'All nodes connected';
+  }
+
+  // ── rail: node → project → session ──
+  function nodeWhy(n) {
+    if (n.st === 'ok') return n.id === 'local' ? 'this machine' : '';
+    if (n.st === 're') return `<span class="sw done">reconnecting · ${n.attempt}</span>`;
+    if (n.st === 'off') return `<span class="sw done">offline · ${n.seen}</span>`;
+    return `<span class="sw ${NODE[n.st][1]}">${NODE[n.st][0]}</span>`;
+  }
+  function renderTree() {
+    $('#tree').innerHTML = nodes.map(n => {
+      const pp = projects.filter(p => p.node === n.id);
+      return `<div class="ngrp ${live(n) ? '' : 'dead'}"><button class="nh ${st.view === 'node' && st.node === n.id ? 'on' : ''}" data-node="${n.id}" title="${esc(n.ssh)}"><span class="chev">▼</span>${mark(NODE[n.st][1])}<span class="host">${esc(n.host)}</span><span class="why">${nodeWhy(n)}</span></button>
+        ${pp.map(p => {
+          const ss = sessions.filter(s => s.pid === p.id), nm = ss.filter(needsMe).sort((a, b) => RANK[a.st] - RANK[b.st]);
+          return `<div class="pgrp"><button class="ph"><span class="chev">▼</span><span class="nm">${p.pinned ? '<span class="star">★</span>' : ''}${esc(p.name)}</span>
+            ${nm.length ? `<span class="need">${mark(nm[0].st)}${nm.length}</span>` : '<span></span>'}<span class="plus">+</span></button>${ss.map(compact).join('')}</div>`;
+        }).join('')}</div>`;
+    }).join('') + `<button class="addnode" data-go="add-suggest">+ Add node</button>`;
+    const run = sessions.filter(s => s.st === 'run' && live(nodeOf(s))).length;
+    $('#rfoot').innerHTML = `${run} running<span style="margin-left:auto;display:flex;gap:var(--s1)"><span class="kbd">Alt ↑↓</span><span class="kbd">Ctrl 1–0</span></span>`;
+  }
+
+  // ── node screen: the card owns machine facts; the rail only says where and in what state ──
+  function gauge(label, v, unit, p) {
+    return `<div class="gauge"><span class="label">${label}</span><span class="v">${v}</span><span class="bar"><i class="${p > 50 ? 'hi' : ''}" style="width:${Math.min(100, p)}%"></i></span><span class="u">${unit}</span></div>`;
+  }
+  function nodeCard(n) {
+    const dead = !live(n);
+    const du = n.du || 'GB';
+    return `<div class="card ${dead ? 'dead-body' : ''}">
+      <div class="gauges">
+        ${gauge('CPU', pct(n.cpu, 100) + '%', `${n.cores} cores`, n.cpu)}
+        ${gauge('Memory', pct(n.ram[0], n.ram[1]) + '%', `${n.ram[0]} of ${n.ram[1]} GB`, pct(n.ram[0], n.ram[1]))}
+        ${gauge('Disk', pct(n.disk[0], n.disk[1]) + '%', `${n.disk[0]} of ${n.disk[1]} ${du} · /home`, pct(n.disk[0], n.disk[1]))}
+        ${gauge('Load', n.load, `1 min · ${n.cores} cores`, n.load / n.cores * 100)}
+      </div>
+      <div class="facts"><span>${sessions.filter(s => proj(s.pid).node === n.id && s.st === 'run').length} running</span>${n.lat && !dead ? `<span>latency ${n.lat}</span>` : ''}<span>up ${n.up}</span><span>daemon ${n.rss}</span>
+        <span>GitHub: ${n.gh ? `<span class="id">${n.gh}</span> on the node` : 'no token on the node'}</span>${dead ? `<span>as of ${n.seen || '14m'} ago</span>` : ''}</div></div>`;
+  }
+  function nodeProblem(n) {
+    if (n.st === 'ok') return n.gh ? '' : `<div class="sb"><b>No GitHub token on ${n.host}</b><span>Branches show, PRs do not. The node uses only its own token; yours never leaves this machine.</span><pre class="cmd">ssh ${n.host} gh auth login</pre></div>`;
+    if (n.st === 're') return `<div class="sb"><span class="sbh">${mark('done')}<b>Reconnecting to ${n.host} · attempt ${n.attempt}</b></span><span>The tunnel dropped 40s ago; next try in 8s. Agents keep running on the node.</span><span class="acts"><button class="btn s">Retry now</button></span></div>`;
+    if (n.st === 'off') return `<div class="sb"><span class="sbh">${mark('done')}<b>${n.host} is offline · last seen ${n.seen} ago</b></span><span>Sessions below show their last known state. Retrying every minute.</span><pre class="cmd">ssh: connect to host ${n.host} port 22: No route to host</pre><span class="acts"><button class="btn s">Retry now</button></span></div>`;
+    if (n.st === 'ver') return `<div class="sb error"><span class="sbh">${mark('err')}<b>protoagent ${n.ver} on ${n.host} is too old</b></span><span>This app speaks protocol 7, the node speaks 5. Update it on the node:</span><pre>ssh ${n.host} cargo install --locked --git https://github.com/mikeshukshin/protoagent protoagent</pre><span class="acts"><button class="btn s primary">Copy command</button><button class="btn s">Test again</button></span></div>`;
+    if (n.st === 'auth') return `<div class="sb error"><span class="sbh">${mark('err')}<b>${n.host} refused the key</b></span><pre>${n.ssh}: Permission denied (publickey,keyboard-interactive).</pre><span>protoagent runs ssh without prompts. Load your key into the agent or add it on the node:</span><pre>ssh-copy-id ${n.host}</pre><span class="acts"><button class="btn s">Test again</button></span></div>`;
+    return '';
+  }
+  function renderNode() {
+    const n = node(st.node), pp = projects.filter(p => p.node === n.id);
+    const ss = sessions.filter(s => pp.some(p => p.id === s.pid));
+    $('#main').innerHTML = `<section class="page">
+      <div class="ph2"><h2 style="font-family:var(--mono)">${esc(n.host)}</h2><span style="display:inline-flex;gap:6px;align-items:center">${mark(NODE[n.st][1])}<span class="m2">${NODE[n.st][0]}</span></span><span class="id m3">${esc(n.ssh)} · protoagent ${n.ver}</span>
+        <span class="r"><button class="btn" ${live(n) ? '' : 'disabled'}>Open shell</button><button class="btn" data-go="menu" title="Node actions">⋯</button></span></div>
+      ${nodeProblem(n)}
+      ${nodeCard(n)}
+      <div class="lhead" style="padding:0"><span class="label">Sessions on ${esc(n.host)}</span><span class="m3" style="font-size:var(--t-meta)">${pp.map(p => `<span class="id">${esc(p.path)}</span>`).join(' · ')}</span></div>
+      <div class="tbl ${live(n) ? '' : 'dead-body'}"><div class="th s"><span></span><span>Session</span><span>Agent · branch</span><span>CPU · RAM</span><span></span></div>${ss.map(s => standard(s, n)).join('')}</div>
+    </section>`;
+    $('#body').classList.add('wide');
+  }
+
+  // ── terminal: one local pane, one remote pane; the remote one says where it runs ──
+  const TERM_L = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Теперь прогоню тесты и clippy по UI.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const TERM_R = '<span class="g">● Bash(python train.py --epochs 4 --lora-r 16)</span>\n  ⎿  epoch 1/4  loss 0.412  ndcg@10 0.611\n     epoch 2/4  loss 0.338  ndcg@10 0.648\n     epoch 3/4  loss 0.301  ndcg@10 0.667\n\n● Третья эпоха лучше на 2 п.п. по ndcg@10. Жду четвёртую,\n  потом сравню с базовой моделью на holdout.\n\n<span class="o">✻ Training… (1h 52m · GPU 0–3 at 97%)</span>';
+  function renderTerm() {
+    const a = sessions.find(s => s.id === 'cc'), b = sessions.find(s => s.id === 'ft'), n = nodeOf(b);
+    const drop = st.view === 'drop';
+    const right = `<span class="where" title="${esc(n.ssh)}">${esc(n.host)}${drop ? ' · reconnecting' : ' · ' + n.lat}</span>`;
+    $('#main').innerHTML = `<section style="display:flex;flex-direction:column;min-height:0;flex:1"><div class="panes">
+      <div class="pane"><div class="phd">${header(a, '<span class="res">CPU 0.2% · RAM 2.3 GB</span>')}</div><pre class="term">${TERM_L}</pre></div>
+      <div class="pane focus"><div class="phd">${header(b, right)}</div>${drop ? '' : '<div class="progress"><i></i></div>'}<pre class="term" ${drop ? 'style="opacity:.5"' : ''}>${TERM_R}</pre>
+        ${drop ? `<div class="hold"><div class="card"><span class="sbh" style="display:flex;gap:var(--s2);align-items:center">${mark('done')}<b>Tunnel to ${n.host} dropped</b></span>
+          <span class="m2">Reconnecting · attempt ${n.attempt}, next in 8s. The agent keeps running on the node; the screen comes back where it stopped.</span>
+          <span class="m3" style="font-size:var(--t-meta)">Typing is paused until then.</span><span style="display:flex;gap:var(--s2)"><button class="btn s primary">Retry now</button><button class="btn s quiet" data-node="gpu">Node details</button></span></div></div>` : ''}</div>
+    </div></section>`;
+    $('#body').classList.remove('wide');
+    // inspector: where it runs is the first artifact row
+    $('#insp').innerHTML = `<div class="ihead">${header(b, ag(b.agent))}</div>
+      <div class="tabs"><button class="on">Artifacts<span class="n">3</span></button><button>Resources</button><button>Events<span class="n">31</span></button></div>
+      <div class="ipane">
+        <div class="list boxed"><button class="row" data-node="gpu"><span class="ic">⌂</span><span class="tx"><span class="tt">Runs on <span class="id" style="font-size:var(--t-body)">${n.host}</span></span><span class="st"><span>${drop ? 'reconnecting' : n.lat}</span><span class="id">${proj(b.pid).path}/.worktrees/pa-ranker-lora</span></span></span><span class="m3">›</span></button></div>
+        <div class="lhead"><span class="label">Pull requests</span><span class="m3" style="font-size:var(--t-meta)">via ${n.host}</span></div>
+        ${n.gh ? '' : `<div class="sb"><b>No GitHub token on ${n.host}</b><span>Branch <span class="id">pa/ranker-lora</span> is pushed; PR state needs a token on the node.</span></div>`}
+        <div class="list"><div class="row"><span class="ic">↗</span><span class="tx"><span class="tt">wandb.ai</span><span class="st"><span class="id">/mike/ranker/runs/lora-r16-0311</span></span></span><span></span></div>
+        <div class="row"><span class="ic">≡</span><span class="tx"><span class="tt">eval/holdout.md</span><span class="st"><span class="id">on ${n.host}</span></span></span><span></span></div></div>
+      </div>`;
+  }
+
+  // ── overlays ──
+  const SSHCFG = [['build-01', 'mike@10.0.4.21', 'added'], ['gpu-box', 'mike@gpu-box.tail3a2f.ts.net', 'added'], ['mac-mini.local', 'mike@mac-mini.local', 'added'], ['staging-eu', 'deploy@51.15.204.7 · port 2222', ''], ['pi-garage', 'pi@192.168.1.40', '']];
+  const STEPS = ['ssh staging-eu', 'protoagent node-info', 'protocol version', 'GitHub token on the node'];
+  function steps(okUpTo, failAt, extra = {}) {
+    return `<div style="display:grid;gap:2px">${STEPS.map((t, i) => `<div class="step">${i < okUpTo ? mark('ok') : i === failAt ? mark('err') : i === okUpTo && failAt < 0 ? '<span class="pend"></span>' : '<span class="pend"></span>'}<span class="id" style="color:var(--fg-2)">${t}</span><span class="m3">${extra[i] || (i < okUpTo ? '' : i === failAt ? 'failed' : i === okUpTo && failAt < 0 ? 'running…' : '')}</span></div>`).join('')}</div>`;
+  }
+  function addDialog(k) {
+    const host = k === 'suggest' ? '' : 'staging-eu';
+    let body = '', foot = '';
+    const field = `<div class="fld"><label for="an-host">SSH host</label><input id="an-host" class="id" value="${host}" placeholder="alias from ~/.ssh/config or user@host" style="font-size:var(--t-body)" ${k === 'suggest' ? 'autofocus' : ''}><span class="hint">Your ssh config and agent do the login. protoagent stores the host name and the remote socket path, no keys.</span></div>`;
+    if (k === 'suggest') {
+      body = field + `<div class="lhead" style="padding:0"><span class="label">From ~/.ssh/config</span></div><div class="list boxed">${SSHCFG.map(([h, t, added], i) => `<button class="row ${i === 3 ? 'on' : ''}" ${added ? 'disabled' : ''}><span class="ic">⌂</span><span class="tx"><span class="tt id" style="font-size:var(--t-body)">${h}</span><span class="st"><span class="id">${t}</span></span></span><span class="m3" style="font-size:var(--t-meta)">${added ? 'already a node' : ''}</span></button>`).join('')}</div>`;
+      foot = `<span class="foot" style="border:0;padding:0"><span><span class="kbd">↑↓</span>choose</span><span><span class="kbd">Enter</span>test connection</span></span><button class="btn primary" style="margin-left:auto">Test connection<span class="kbd">Enter</span></button>`;
+    } else if (k === 'testing') {
+      body = field + steps(1, -1, { 0: '42 ms' });
+      foot = `<button class="btn quiet" style="margin-left:auto">Cancel</button><button class="btn primary" disabled>Testing…</button>`;
+    } else if (k === 'ok') {
+      body = field + steps(4, -1, { 0: '42 ms', 1: 'protoagent 0.9.1', 2: '7, matches', 3: 'gh auth token' }) +
+        `<div class="card" style="padding:var(--s3);display:grid;gap:var(--s1)"><span style="display:flex;gap:var(--s2);align-items:center">${mark('ok')}<b>staging-eu is ready</b></span><span class="m2" style="font-size:var(--t-meta)">Ubuntu 24.04 · 8 cores · 16 GB · 2 projects already on the node: <span class="id">billing-api</span>, <span class="id">infra</span></span></div>`;
+      foot = `<button class="btn quiet" style="margin-left:auto">Cancel</button><button class="btn primary">Add node<span class="kbd">Enter</span></button>`;
+    } else if (k === 'noproto') {
+      body = field + steps(1, 1, { 0: '42 ms' }) + `<div class="sb error"><span class="sbh">${mark('err')}<b>protoagent is not on the node's PATH</b></span><pre>bash: line 1: protoagent: command not found</pre><span>Install it on staging-eu. Non-interactive ssh must find it, so <span class="id">~/.cargo/bin</span> has to be in PATH from <span class="id">~/.bashrc</span> before its interactive check.</span><pre class="cmd" style="width:100%">ssh staging-eu cargo install --locked --git https://github.com/mikeshukshin/protoagent protoagent</pre><span class="acts"><button class="btn s primary">Copy command</button><button class="btn s">Open shell on staging-eu</button><button class="btn s">Test again</button></span></div>`;
+      foot = `<button class="btn quiet" style="margin-left:auto">Cancel</button><button class="btn primary" disabled>Add node</button>`;
+    } else if (k === 'hostkey') {
+      body = field + steps(0, 0) + `<div class="sb"><span class="sbh">${mark('done')}<b>staging-eu is not in known_hosts</b></span><span>protoagent never accepts a host key itself. Check this fingerprint with whoever runs the server, then connect once in a shell and answer “yes”.</span><pre class="cmd" style="width:100%">ED25519 SHA256:p3Vq0n1cJk8sX4mZ2yF7tR9wLhA6eDgU5oBvNi0KxQc</pre><span class="acts"><button class="btn s primary">Open shell: ssh staging-eu</button><button class="btn s">Test again</button></span></div>`;
+      foot = `<button class="btn quiet" style="margin-left:auto">Cancel</button><button class="btn primary" disabled>Add node</button>`;
+    } else if (k === 'denied') {
+      body = field + steps(0, 0) + `<div class="sb error"><span class="sbh">${mark('err')}<b>Permission denied</b></span><pre>deploy@51.15.204.7: Permission denied (publickey).</pre><span>protoagent runs ssh in batch mode: no password prompts. Load the key into your agent or install it on the node.</span><pre class="cmd" style="width:100%">ssh-add ~/.ssh/id_ed25519      # or: ssh-copy-id staging-eu</pre><span class="acts"><button class="btn s">Test again</button></span></div>`;
+      foot = `<button class="btn quiet" style="margin-left:auto">Cancel</button><button class="btn primary" disabled>Add node</button>`;
+    }
+    return `<div class="ov dlg"><div class="dh"><b>Add node</b><button class="btn quiet s" style="margin-left:auto">Esc</button></div><div class="db">${body}</div><div class="df">${foot}</div></div>`;
+  }
+  function menu() {
+    const n = node(st.node);
+    return `<div class="ov menu" style="top:112px;right:24px"><button class="row"><span class="ic">›_</span><span class="tx"><span class="tt">Open shell</span><span class="st"><span class="id">ssh ${n.host}</span></span></span><span></span></button>
+      <button class="row"><span class="ic">↻</span><span class="tx"><span class="tt">Restart daemon</span><span class="st"><span>sessions pause a few seconds, then resume</span></span></span><span></span></button>
+      <button class="row"><span class="ic">⇄</span><span class="tx"><span class="tt">Reconnect tunnel</span><span class="st"><span>new ssh process; nothing restarts on the node</span></span></span><span></span></button>
+      <button class="row"><span class="ic">⧉</span><span class="tx"><span class="tt">Copy ssh target</span><span class="st"><span class="id">${n.ssh}</span></span></span><span></span></button>
+      <hr><button class="row" data-go="remove"><span class="ic">−</span><span class="tx"><span class="tt">Remove node…</span></span><span></span></button></div>`;
+  }
+  function removeDlg() {
+    const n = node(st.node), k = sessions.filter(s => proj(s.pid).node === n.id).length;
+    return `<div class="ov dlg" style="width:460px"><div class="dh"><b>Remove ${n.host}?</b></div><div class="db"><span class="m2">The tunnel closes and its ${k} sessions leave the rail. They keep running on the node, and nothing on ${n.host} is deleted. Add the node back to see them again.</span></div>
+      <div class="df"><button class="btn quiet" style="margin-left:auto">Cancel<span class="kbd">Esc</span></button><button class="btn primary">Remove node<span class="kbd">Enter</span></button></div></div>`;
+  }
+  function newSession() {
+    const rows = nodes.flatMap(n => projects.filter(p => p.node === n.id).map(p => [n, p]));
+    return `<div class="ov dlg"><div class="dh"><b>New session</b><button class="btn quiet s" style="margin-left:auto">Esc</button></div><div class="db">
+      <input placeholder="Filter projects and nodes" value="">
+      <div class="list boxed">${rows.map(([n, p]) => `<button class="row ${p.id === 'meta' ? 'on' : ''}" ${live(n) ? '' : 'disabled'}><span class="ic">${live(n) ? '' : mark(NODE[n.st][1])}</span><span class="tx"><span class="tt"><b style="font-weight:600">${esc(p.name)}</b> <span class="m3">on</span> <span class="id">${esc(n.host)}</span></span><span class="st"><span class="id">${esc(p.path)}</span></span></span><span class="m3" style="font-size:var(--t-meta)">${live(n) ? (n.id === 'local' ? '' : `${pct(n.cpu, 100)}% CPU · ${pct(n.ram[0], n.ram[1])}% RAM`) : NODE[n.st][0]}</span></button>`).join('')}
+        <button class="row"><span class="ic">+</span><span class="tx"><span class="tt m2">Other folder on a node…</span></span><span></span></button></div>
+      <div style="display:flex;gap:var(--s2);align-items:center"><select style="width:132px" aria-label="Agent"><option>claude</option><option>opencode</option></select><span class="lsum"><span>opus</span><span>worktree</span><span class="risk">bypass</span></span></div>
+    </div><div class="df"><span class="foot" style="border:0;padding:0"><span><span class="kbd">↑↓</span>where</span><span><span class="kbd">Tab</span>agent</span></span><button class="btn primary" style="margin-left:auto">Start on build-01<span class="kbd">Enter</span></button></div></div>`;
+  }
+
+  // ── states (strip + #hash for screenshots) ──
+  const STATES = {
+    'Rail & node': {
+      overview: ['rail + node build-01', () => { st.view = 'node'; st.node = 'b1'; node('gpu').st = 're'; node('mac').st = 'ver'; }],
+      gpu: ['node without GitHub token', () => { st.view = 'node'; st.node = 'gpu'; node('gpu').st = 'ok'; node('mac').st = 'ver'; }],
+      offline: ['gpu-box offline', () => { st.view = 'node'; st.node = 'gpu'; node('gpu').st = 'off'; node('mac').st = 'auth'; }],
+      version: ['version mismatch', () => { st.view = 'node'; st.node = 'mac'; node('gpu').st = 'ok'; node('mac').st = 'ver'; }],
+    },
+    'Add node': Object.fromEntries(['suggest', 'testing', 'ok', 'noproto', 'hostkey', 'denied'].map(k => ['add-' + k, [{ suggest: 'ssh config', testing: 'testing', ok: 'success', noproto: 'no protoagent', hostkey: 'unknown host key', denied: 'permission denied' }[k], () => { st.view = 'node'; st.node = 'b1'; node('gpu').st = 'ok'; node('mac').st = 'ok'; st.ov = 'add'; st.add = k; }]])),
+    'Remote session': {
+      remote: ['running on gpu-box', () => { st.view = 'term'; st.sel = 'ft'; node('gpu').st = 'ok'; node('mac').st = 'ok'; }],
+      drop: ['tunnel dropped', () => { st.view = 'drop'; st.sel = 'ft'; node('gpu').st = 're'; node('mac').st = 'ok'; }],
+      restored: ['screen restored', () => { st.view = 'term'; st.sel = 'ft'; node('gpu').st = 'ok'; node('mac').st = 'ok'; st.toast = `${mark('ok')}Back on gpu-box · screen restored, 2.1 MB of output skipped`; }],
+    },
+    'Node actions': {
+      menu: ['menu', () => { st.view = 'node'; st.node = 'b1'; node('gpu').st = 'ok'; node('mac').st = 'ok'; st.ov = 'menu'; }],
+      remove: ['remove', () => { st.view = 'node'; st.node = 'b1'; node('gpu').st = 'ok'; node('mac').st = 'ok'; st.ov = 'remove'; }],
+    },
+    'New session': { newsess: ['choose node / project', () => { st.view = 'node'; st.node = 'b1'; node('gpu').st = 'off'; node('mac').st = 'ok'; st.ov = 'new'; }] },
+  };
+  const ALL = Object.assign({}, ...Object.values(STATES));
+  let cur = 'overview';
+  $('#strip').innerHTML = '<h1>protoagent · fleet (M6) on B4</h1>' + Object.entries(STATES).map(([g, ss]) => `<div class="grp"><span>${g}</span>${Object.entries(ss).map(([k, [l]]) => `<button data-state="${k}">${l}</button>`).join('')}</div>`).join('');
+
+  function render() {
+    st.ov = ''; st.toast = '';
+    ALL[cur][1]();
+    renderHeader(); renderTree();
+    if (st.view === 'node') renderNode(); else renderTerm();
+    $('#scrim').hidden = !['add', 'remove', 'new'].includes(st.ov);
+    $('#ovl').innerHTML = st.ov === 'add' ? addDialog(st.add) : st.ov === 'menu' ? menu() : st.ov === 'remove' ? removeDlg() : st.ov === 'new' ? newSession() : '';
+    $('#toast').hidden = !st.toast; $('#toast').innerHTML = st.toast;
+    document.querySelectorAll('[data-state]').forEach(b => b.setAttribute('aria-pressed', b.dataset.state === cur));
+    if (location.hash.slice(1) !== cur) history.replaceState(null, '', '#' + cur);
+  }
+  document.addEventListener('click', e => {
+    const t = e.target.closest('[data-state],[data-go],[data-node],[data-sid]'); if (!t) return;
+    if (t.dataset.state) cur = t.dataset.state;
+    else if (t.dataset.go) cur = { newsess: 'newsess', menu: 'menu', remove: 'remove', 'add-suggest': 'add-suggest' }[t.dataset.go];
+    else if (t.dataset.node) { cur = { b1: 'overview', gpu: node('gpu').st === 'ok' ? 'gpu' : 'offline', mac: 'version', local: 'overview' }[t.dataset.node]; }
+    else if (t.dataset.sid === 'ft') cur = 'remote';
+    render();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { cur = cur.startsWith('add') || cur === 'menu' || cur === 'remove' || cur === 'newsess' ? 'overview' : cur; render(); }
+    if (e.ctrlKey) document.getElementById('app').classList.add('ctrl');
+  });
+  document.addEventListener('keyup', e => { if (!e.ctrlKey) document.getElementById('app').classList.remove('ctrl'); });
+  cur = ALL[location.hash.slice(1)] ? location.hash.slice(1) : 'overview';
+  render();
+})();
+</script>
