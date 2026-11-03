@@ -397,8 +397,6 @@ pub struct UiState {
     pub rail_open: bool,
     #[serde(default = "yes")]
     pub inspector_open: bool,
-    #[serde(default)]
-    pub density: protoagent_ui_lib::theme::Density,
     #[serde(default = "default_agent")]
     pub new_agent: String,
     /// открытые терминалы: вкладки с панелями
@@ -406,12 +404,6 @@ pub struct UiState {
     pub tabs: Vec<SavedTab>,
     #[serde(default)]
     pub active_tab: usize,
-    /// масштаб интерфейса (окно настроек)
-    #[serde(default = "default_scale")]
-    pub scale: f64,
-    /// terminal font size, px (independent of `scale`)
-    #[serde(default = "default_term_font")]
-    pub term_font: f32,
     /// настройки запуска новых сессий claude
     #[serde(default)]
     pub launch: LaunchOpts,
@@ -422,16 +414,6 @@ pub struct UiState {
     /// ручной порядок сессий в левой панели: путь проекта → id
     #[serde(default)]
     pub order: HashMap<String, Vec<String>>,
-    /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
-    #[serde(default = "default_ctrl_scroll")]
-    pub ctrl_scroll: u32,
-    /// desktop notifications (settings); off by default while "waiting for input" misfires.
-    /// New key so an old saved `notify: true` doesn't turn them back on.
-    #[serde(default, rename = "desktop_notify")]
-    pub notify: bool,
-    /// a Mac: Option + key reaches the agent as Meta (ESC b), not as the character it types
-    #[serde(default = "yes")]
-    pub option_as_meta: bool,
     /// manual project order in the rail and on Home (paths)
     #[serde(default)]
     pub project_order: Vec<String>,
@@ -444,9 +426,63 @@ pub struct UiState {
     /// session id → the ready time (`model::state_since`) last seen; `model::needs_me` skips it
     #[serde(default)]
     pub seen_ready: BTreeMap<String, String>,
+    /// the user's settings, stored as top-level keys of ui.json
+    #[serde(flatten)]
+    pub prefs: Prefs,
+}
+
+/// What the user picks in Settings (and the key config). One struct so `App` holds it as is
+/// and saving cannot forget a field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Prefs {
+    /// масштаб интерфейса (окно настроек)
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+    /// terminal font size, px (independent of `scale`)
+    #[serde(default = "default_term_font")]
+    pub term_font: f32,
+    /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
+    #[serde(default = "default_ctrl_scroll")]
+    pub ctrl_scroll: u32,
+    #[serde(default)]
+    pub density: protoagent_ui_lib::theme::Density,
+    /// desktop notifications (settings); off by default while "waiting for input" misfires.
+    /// New key so an old saved `notify: true` doesn't turn them back on.
+    #[serde(default, rename = "desktop_notify")]
+    pub notify: bool,
+    /// a Mac: Option + key reaches the agent as Meta (ESC b), not as the character it types
+    #[serde(default = "yes")]
+    pub option_as_meta: bool,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            scale: default_scale(),
+            term_font: default_term_font(),
+            ctrl_scroll: default_ctrl_scroll(),
+            density: Default::default(),
+            notify: false,
+            option_as_meta: true,
+            keys: Default::default(),
+        }
+    }
+}
+
+impl Prefs {
+    /// Values a hand-edited ui.json may push out of range, clamped.
+    pub fn sanitized(self) -> Self {
+        let font = protoagent_ui_lib::termw::FONT_RANGE;
+        Self {
+            scale: self.scale.clamp(0.8, 2.0),
+            term_font: self.term_font.clamp(*font.start(), *font.end()),
+            ctrl_scroll: self.ctrl_scroll.clamp(1, 200),
+            ..self
+        }
+    }
 }
 
 fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
@@ -631,7 +667,6 @@ impl Default for UiState {
             screen: SavedScreen::Home,
             rail_open: true,
             inspector_open: true,
-            density: Default::default(),
             new_agent: default_agent(),
             launch: Default::default(),
             rail_w: default_rail_w(),
@@ -639,16 +674,11 @@ impl Default for UiState {
             order: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,
-            scale: default_scale(),
-            term_font: default_term_font(),
-            ctrl_scroll: default_ctrl_scroll(),
-            notify: false,
-            option_as_meta: true,
             project_order: Vec::new(),
             pinned: BTreeSet::new(),
             collapsed: BTreeSet::new(),
             seen_ready: BTreeMap::new(),
-            keys: Default::default(),
+            prefs: Prefs::default(),
         }
     }
 }
@@ -874,9 +904,12 @@ mod tests {
                 path: "/p".into(),
                 id: "a1".into(),
             },
-            keys: crate::keys_table::KeysConfig {
-                preset: "linux".into(),
-                bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+            prefs: Prefs {
+                keys: crate::keys_table::KeysConfig {
+                    preset: "linux".into(),
+                    bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+                },
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -887,6 +920,93 @@ mod tests {
         assert!(!plain.contains("\"keys\""), "{plain}");
         // старый/пустой файл → дефолты, а не ошибка
         let empty: UiState = serde_json::from_str("{}").unwrap();
-        assert!(empty.rail_open && !empty.notify && empty.screen == SavedScreen::Home);
+        assert!(empty.rail_open && !empty.prefs.notify && empty.screen == SavedScreen::Home);
+        assert_eq!(empty, UiState::default());
+    }
+
+    /// `prefs` is flattened: a ui.json from before `Prefs` (flat keys) reads the same and
+    /// writes the same keys back.
+    #[test]
+    fn ui_state_prefs_keep_flat_keys() {
+        let old = r#"{"screen":{"kind":"home"},"rail_open":false,"scale":1.15,"term_font":18.0,
+            "ctrl_scroll":20,"density":"Compact","desktop_notify":true,"option_as_meta":false,
+            "keys":{"preset":"linux","bind":{"new_terminal":["Ctrl+N"]}}}"#;
+        let ui: UiState = serde_json::from_str(old).expect("old ui.json");
+        let want = Prefs {
+            scale: 1.15,
+            term_font: 18.0,
+            ctrl_scroll: 20,
+            density: protoagent_ui_lib::theme::Density::Compact,
+            notify: true,
+            option_as_meta: false,
+            keys: crate::keys_table::KeysConfig {
+                preset: "linux".into(),
+                bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+            },
+        };
+        assert_eq!(ui.prefs, want);
+        assert!(!ui.rail_open);
+        let json = serde_json::to_value(&ui).unwrap();
+        let obj = json.as_object().unwrap();
+        for k in [
+            "scale",
+            "term_font",
+            "ctrl_scroll",
+            "density",
+            "desktop_notify",
+            "option_as_meta",
+            "keys",
+        ] {
+            assert!(obj.contains_key(k), "{k} missing in {json}");
+        }
+        assert!(
+            !obj.contains_key("prefs") && !obj.contains_key("notify"),
+            "{json}"
+        );
+        let back: UiState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, ui);
+        // a default file has exactly the keys written before `Prefs` (no `keys`)
+        let plain = serde_json::to_value(UiState::default()).unwrap();
+        let mut got: Vec<&str> = plain
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "active_tab",
+                "collapsed",
+                "ctrl_scroll",
+                "density",
+                "desktop_notify",
+                "insp_w",
+                "inspector_open",
+                "launch",
+                "new_agent",
+                "option_as_meta",
+                "order",
+                "pinned",
+                "project_order",
+                "rail_open",
+                "rail_w",
+                "scale",
+                "screen",
+                "seen_ready",
+                "tabs",
+                "term_font",
+            ]
+        );
+        // a partial file: the missing prefs get their own defaults
+        let ui: UiState = serde_json::from_str(r#"{"desktop_notify":true}"#).unwrap();
+        assert_eq!(
+            ui.prefs,
+            Prefs {
+                notify: true,
+                ..Prefs::default()
+            }
+        );
     }
 }

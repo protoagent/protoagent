@@ -88,14 +88,14 @@ fn general(app: &App) -> El<'_> {
     let near = |a: f64, b: f64| (a - b).abs() < 0.01;
     let scale = [0.9, 1.0, 1.15, 1.3]
         .into_iter()
-        .find(|x| near(*x, app.scale))
-        .unwrap_or(app.scale);
+        .find(|x| near(*x, app.prefs.scale))
+        .unwrap_or(app.prefs.scale);
     let font = protoagent_ui_lib::termw::font_size();
     let font = [13.0, 14.0, 15.0, 16.0, 18.0]
         .into_iter()
         .find(|x| near(f64::from(*x), f64::from(font)))
         .unwrap_or(font);
-    let dens = if app.density == Density::Compact {
+    let dens = if app.prefs.density == Density::Compact {
         "compact"
     } else {
         "comfortable"
@@ -126,7 +126,7 @@ fn general(app: &App) -> El<'_> {
         line(
             format!("{} + wheel, lines", app.keys.mouse_label()),
             choice(
-                app.ctrl_scroll,
+                app.prefs.ctrl_scroll,
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
                 Msg::SetCtrlScroll
             )
@@ -137,7 +137,7 @@ fn general(app: &App) -> El<'_> {
         ),
         line(
             "Desktop notifications (experimental)",
-            toggle(app.notify, Msg::ToggleNotify)
+            toggle(app.prefs.notify, Msg::ToggleNotify)
         ),
     ]
     .spacing(SP3);
@@ -145,7 +145,7 @@ fn general(app: &App) -> El<'_> {
     if cfg!(target_os = "macos") {
         c = c.push(line(
             "Option key as Meta in the terminal",
-            toggle(app.option_as_meta, Msg::ToggleOptionMeta),
+            toggle(app.prefs.option_as_meta, Msg::ToggleOptionMeta),
         ));
     }
     c.into()

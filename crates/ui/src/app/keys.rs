@@ -187,7 +187,7 @@ impl App {
                 _ => key,
             };
             let (typed, m) = if cfg!(target_os = "macos") {
-                option_key(&key, typed, m, self.option_as_meta)
+                option_key(&key, typed, m, self.prefs.option_as_meta)
             } else {
                 (typed, m)
             };

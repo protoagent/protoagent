@@ -73,16 +73,18 @@ impl App {
                 Task::none()
             }
             Msg::SetScale(x) => {
-                self.scale = x;
+                self.prefs.scale = x;
                 Task::none()
             }
             Msg::SetTermFont(px) => {
                 // panes refit (and resize their PTYs) on the next layout
                 protoagent_ui_lib::termw::set_font_size(px);
+                // the clamped value, as panes see it
+                self.prefs.term_font = protoagent_ui_lib::termw::font_size();
                 Task::none()
             }
             Msg::SetCtrlScroll(n) => {
-                self.ctrl_scroll = n;
+                self.prefs.ctrl_scroll = n;
                 Task::none()
             }
             Msg::ToggleKeys => {

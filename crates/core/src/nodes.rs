@@ -90,6 +90,14 @@ pub enum NodeState {
 }
 
 impl NodeState {
+    /// Offline, never seen up: what a failed attempt reports (the tunnel loop keeps `last_seen`).
+    pub fn offline(error: impl Into<String>) -> Self {
+        NodeState::Offline {
+            error: error.into(),
+            last_seen: 0,
+        }
+    }
+
     /// The state word of the design's vocabulary.
     pub fn word(&self) -> &'static str {
         match self {
@@ -161,10 +169,7 @@ pub fn classify(code: Option<i32>, stderr: &str) -> NodeState {
             node_proto: None,
         }
     } else {
-        NodeState::Offline {
-            error,
-            last_seen: 0,
-        }
+        NodeState::offline(error)
     }
 }
 
@@ -216,10 +221,7 @@ pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
     let out = ssh()
         .args(["--", host, NODE_INFO])
         .output()
-        .map_err(|e| NodeState::Offline {
-            error: format!("cannot run ssh: {e}"),
-            last_seen: 0,
-        })?;
+        .map_err(|e| NodeState::offline(format!("cannot run ssh: {e}")))?;
     let ms = format!("{} ms", t0.elapsed().as_millis());
     let fail = |step: Step, st: NodeState, report: Report| {
         report(step, Err(&st));
@@ -266,10 +268,7 @@ pub fn check(id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
     };
     let tunnel = validate(&node)
         .map(|()| crate::tunnel::Tunnel::start(node.clone(), false))
-        .map_err(|e| NodeState::Offline {
-            error: format!("{e:#}"),
-            last_seen: 0,
-        });
+        .map_err(|e| NodeState::offline(format!("{e:#}")));
     match tunnel.and_then(|t| t.wait_connected(std::time::Duration::from_secs(30))) {
         Ok(()) => {
             report(Step::Socket, Ok(node.socket.clone()));
