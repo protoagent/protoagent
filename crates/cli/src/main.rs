@@ -474,7 +474,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Sync => {
-            let (kept, dropped) = protoagent_core::store::index_reconcile()?;
+            let (kept, dropped) =
+                protoagent_core::store::index_reconcile(&protoagent_core::paths::home())?;
             println!("index: {kept} kept, {dropped} dropped");
             Ok(())
         }

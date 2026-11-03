@@ -18,7 +18,7 @@ impl Manager {
         fork_from: Option<String>,
     ) -> anyhow::Result<Assignment> {
         self.resolve_profile(workdir, &spec.agent)?; // unknown agent fails before anything is written
-        let store = Store::open(workdir)?;
+        let store = Store::open_in(&self.reg.home, workdir)?;
         let a = {
             let _guard = self.assign_lock.lock().unwrap();
             let name = spec.name.trim();
@@ -89,7 +89,7 @@ impl Manager {
     }
 
     pub fn assignment_open(&self, workdir: &str, key: &str) -> anyhow::Result<Assignment> {
-        let store = Store::open(workdir)?;
+        let store = Store::open_in(&self.reg.home, workdir)?;
         let a = store.get(key)?;
         // the spawn happens outside the lock: discovery of another session must not wait on it
         let info = self.ensure(
@@ -116,7 +116,7 @@ impl Manager {
         key: &str,
         patch: AssignmentPatch,
     ) -> anyhow::Result<Assignment> {
-        let store = Store::open(workdir)?;
+        let store = Store::open_in(&self.reg.home, workdir)?;
         let _guard = self.assign_lock.lock().unwrap();
         let mut a = store.get(key)?;
         if let Some(name) = patch.name {
@@ -142,7 +142,7 @@ impl Manager {
     }
 
     pub fn assignment_delete(&self, workdir: &str, key: &str) -> anyhow::Result<Assignment> {
-        let store = Store::open(workdir)?;
+        let store = Store::open_in(&self.reg.home, workdir)?;
         let a = store.get(key)?;
         self.delete(&a.id)?; // the agent is stopped before its worktree is touched
         let kept = (!a.worktree.is_empty())

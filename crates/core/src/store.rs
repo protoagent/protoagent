@@ -187,9 +187,8 @@ fn write_index(path: &Path, idx: &Index) -> Result<()> {
 }
 
 /// Эксклюзивный flock на index.lock; снимается при drop файла.
-fn lock_index() -> Result<std::fs::File> {
-    let home = crate::paths::home();
-    std::fs::create_dir_all(&home)?;
+fn lock_index(home: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(home)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -215,14 +214,25 @@ pub fn new_id() -> String {
 pub struct Store {
     pub workdir: PathBuf,
     dir: PathBuf,
+    /// protoagent home: the global index and the session logs live there
+    home: PathBuf,
 }
 
 impl Store {
+    /// The store of `workdir` with the home from the env (`paths::home`).
     pub fn open(workdir: &str) -> Result<Self> {
+        Self::open_in(&crate::paths::home(), workdir)
+    }
+
+    pub fn open_in(home: &Path, workdir: &str) -> Result<Self> {
         let abs = std::fs::canonicalize(workdir).unwrap_or_else(|_| PathBuf::from(workdir));
         let dir = abs.join(ASSIGNMENTS_DIR);
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        Ok(Self { workdir: abs, dir })
+        Ok(Self {
+            workdir: abs,
+            dir,
+            home: home.to_path_buf(),
+        })
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -239,8 +249,8 @@ impl Store {
     }
 
     fn sync_index(&self, a: &Assignment) -> Result<()> {
-        let _lock = lock_index()?;
-        let idx_path = crate::paths::home().join("index.json");
+        let _lock = lock_index(&self.home)?;
+        let idx_path = self.home.join("index.json");
 
         let mut idx: Index = crate::paths::read_json_or_set_aside(&idx_path).unwrap_or_default();
         let mut entry = IndexEntry {
@@ -313,7 +323,10 @@ impl Store {
             self.dir.join(format!("{id}.extracted.json")),
             self.dir.join(format!("{id}.stats.json")),
         ];
-        v.extend(crate::paths::session_logs(&crate::paths::logs_dir(), id));
+        v.extend(crate::paths::session_logs(
+            &crate::paths::logs_dir(&self.home),
+            id,
+        ));
         v
     }
 
@@ -339,8 +352,8 @@ impl Store {
     }
 
     fn remove_from_index(&self, id: &str) -> Result<()> {
-        let _lock = lock_index()?;
-        let idx_path = crate::paths::home().join("index.json");
+        let _lock = lock_index(&self.home)?;
+        let idx_path = self.home.join("index.json");
         let Some(mut idx) = crate::paths::read_json_or_set_aside::<Index>(&idx_path) else {
             return Ok(());
         };
@@ -436,9 +449,9 @@ pub struct Recent {
 
 /// Сверка глобального индекса с файлами в папках: битые записи удаляются,
 /// поля обновляются из файлов. Возвращает (kept, dropped).
-pub fn index_reconcile() -> Result<(usize, usize)> {
-    let _lock = lock_index()?;
-    let idx_path = crate::paths::home().join("index.json");
+pub fn index_reconcile(home: &Path) -> Result<(usize, usize)> {
+    let _lock = lock_index(home)?;
+    let idx_path = home.join("index.json");
 
     let mut idx: Index = crate::paths::read_json_or_set_aside(&idx_path).unwrap_or_default();
     let mut out: Vec<IndexEntry> = Vec::new();

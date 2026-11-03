@@ -1,5 +1,5 @@
 //! A state file cut short by a crash or a power cut is set aside as `<file>.bad`, never
-//! silently replaced by an empty one. Separate file: PROTOAGENT_HOME is process-global.
+//! silently replaced by an empty one.
 
 use protoagent_core::store::{Assignment, Store};
 
@@ -8,14 +8,13 @@ fn damaged_index_is_kept_aside_not_overwritten() {
     let home = std::env::temp_dir().join(format!("pa-damaged-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let idx = home.join("index.json");
     let damaged = br#"{"version": 1, "assignments": [{"id": "old1""#;
     std::fs::write(&idx, damaged).unwrap();
 
     let proj = home.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
-    let store = Store::open(proj.to_str().unwrap()).unwrap();
+    let store = Store::open_in(&home, proj.to_str().unwrap()).unwrap();
     let a = Assignment {
         id: "beef01".into(),
         name: "n".into(),

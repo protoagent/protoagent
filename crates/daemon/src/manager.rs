@@ -49,8 +49,8 @@ pub struct Manager {
 
 impl Manager {
     pub fn new(home: PathBuf, daemon_pid: i32) -> Self {
-        std::fs::create_dir_all(home.join("logs")).ok();
-        let reg = Registry::new(home.join("logs"));
+        let reg = Registry::new(home);
+        std::fs::create_dir_all(&reg.logs_dir).ok();
         Self {
             shutdown: Arc::clone(&reg.shutdown),
             reg,
@@ -221,7 +221,7 @@ impl Manager {
         profile_name: &str,
     ) -> anyhow::Result<Profile> {
         let pd = PathBuf::from(workdir);
-        let (profiles, warnings) = load_all(Some(&pd));
+        let (profiles, warnings) = load_all(&self.reg.home, Some(&pd));
         for w in warnings {
             eprintln!("[daemon] profile warning: {w}");
         }
@@ -234,7 +234,7 @@ impl Manager {
     /// Загрузка sessions.json (формат v1): всё running → stopped.
     /// Возвращает имена сессий, которые были running (кандидаты resume-on-start).
     pub fn load_persisted(&self) -> Vec<String> {
-        let path = protoagent_core::paths::sessions_file();
+        let path = protoagent_core::paths::sessions_file(&self.reg.home);
         let Some(infos) = protoagent_core::paths::read_json_or_set_aside::<Vec<SessionInfo>>(&path)
         else {
             return Vec::new();
@@ -598,7 +598,7 @@ impl Manager {
             .spawn(move || {
                 let workdir = session.workdir.to_string_lossy().to_string();
                 let deadline = std::time::Instant::now() + Duration::from_secs(600);
-                let store = protoagent_core::store::Store::open(&workdir).ok();
+                let store = protoagent_core::store::Store::open_in(&reg.home, &workdir).ok();
                 let mut marker = marker;
                 // новый файл может оказаться разговором параллельного запуска —
                 // такой id пропускаем и ищем дальше

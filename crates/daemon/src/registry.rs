@@ -288,6 +288,9 @@ pub struct Registry {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     /// pid → exit code. Пишет reaper-поток, читает ридер сессии при EOF.
     pub exits: Arc<Mutex<HashMap<i32, i32>>>,
+    /// protoagent home this daemon serves: sessions.json, logs, the index and agents.d derive
+    /// from it (projects, recents and the GitHub cache still read `paths::home()`)
+    pub home: PathBuf,
     pub logs_dir: PathBuf,
     /// Демон гасится: сессии останавливает он сам — в sessions.json они
     /// остаются running, чтобы следующий старт их поднял (resume-on-start).
@@ -299,11 +302,12 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn new(logs_dir: PathBuf) -> Self {
+    pub fn new(home: PathBuf) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             exits: Arc::new(Mutex::new(HashMap::new())),
-            logs_dir,
+            logs_dir: protoagent_core::paths::logs_dir(&home),
+            home,
             shutdown: Arc::new(AtomicBool::new(false)),
             persist_lock: Arc::new(Mutex::new(())),
             changes: Arc::default(),
@@ -343,7 +347,7 @@ impl Registry {
         infos.sort_by(|a, b| a.name.cmp(&b.name));
         if let Ok(data) = serde_json::to_vec_pretty(&infos) {
             let _ = protoagent_core::paths::atomic_write(
-                &protoagent_core::paths::sessions_file(),
+                &protoagent_core::paths::sessions_file(&self.home),
                 &data,
             );
         }

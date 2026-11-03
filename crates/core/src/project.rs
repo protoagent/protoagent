@@ -87,7 +87,7 @@ pub fn summaries() -> Vec<ProjectSummary> {
     // a stale index only shows a stale list
     static RECONCILE: std::sync::Once = std::sync::Once::new();
     RECONCILE.call_once(|| {
-        let _ = crate::store::index_reconcile();
+        let _ = crate::store::index_reconcile(&crate::paths::home());
     });
     let general = general_path();
     let mut out = Vec::new();
@@ -141,7 +141,7 @@ pub fn snapshot(path: &str, open: bool) -> Result<ProjectSnapshot> {
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
     Ok(ProjectSnapshot {
-        profiles: crate::profiles::load_all(Some(&store.workdir)).0,
+        profiles: crate::profiles::load_all(&crate::paths::home(), Some(&store.workdir)).0,
         roles: crate::roles::load(&abs),
         branches: live_branches(&assignments),
         path: abs,
