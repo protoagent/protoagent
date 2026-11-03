@@ -10,6 +10,9 @@ Open in a browser; each file is self-contained (Google Fonts only).
   set (needs_me) behind the header, rail badges, queue, Ctrl ⇧ J/K and peek, Today home,
   StateBlock for empty / loading / error, keymap-rendered hints and a `?` sheet. Rules:
   `docs/ui/SYSTEM.md`. The strip switches screens, overlays and system states.
+- `fleet.html` — fleet (M6) on B4 (proposal): node → project → session rail, node screen with
+  machine gauges, add-node dialog over ssh, a remote session and a dropped tunnel, node actions,
+  new session on a node. Decisions and open questions: `docs/ui/FLEET-DESIGN.md`.
 - `b3.html` — B2 after the UX audit of 2026-10-28 (proposal): text never dimmer than 4.5:1
   (`--fg-3` #8b8d98, 12px floor), state = colour + shape (wait ◯, ready ■, error ◆), neutral
   selection and focus, error inspector with last output and Restart, actions on every PR
