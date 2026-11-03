@@ -85,6 +85,48 @@ pub fn project(conn: &mut Connection, workdir: &str, open: bool) -> Result<Proje
     )
 }
 
+/// GitHub status computed by the node with its own token; see `Request::Github`.
+pub fn github(
+    conn: &mut Connection,
+    urls: Vec<String>,
+    heads: Vec<protoagent_protocol::GithubHead>,
+    focused: bool,
+) -> Result<crate::github::View> {
+    call_as(
+        conn,
+        &Request::Github {
+            urls,
+            heads,
+            focused,
+        },
+    )
+}
+
+/// The PR's merge / CI details, read fresh by the node.
+pub fn github_pr(conn: &mut Connection, url: &str) -> Result<crate::github::PrDetail> {
+    call_as(conn, &Request::GithubPr { url: url.into() })
+}
+
+/// Merges with the node's token, pinned to the confirmed `head_oid`. Irreversible.
+pub fn github_merge(conn: &mut Connection, url: &str, head_oid: &str) -> Result<()> {
+    conn.call(&Request::GithubMerge {
+        url: url.into(),
+        head_oid: head_oid.into(),
+    })?;
+    Ok(())
+}
+
+/// The failed CI job of the PR and its log tail, fetched by the node.
+pub fn github_ci_log(conn: &mut Connection, url: &str, lines: u32) -> Result<crate::github::CiLog> {
+    call_as(
+        conn,
+        &Request::GithubCiLog {
+            url: url.into(),
+            lines,
+        },
+    )
+}
+
 /// Writes a new assignment; with `start` it also opens it, with `fork_from` starts it as a
 /// fork of that conversation.
 pub fn new_assignment(

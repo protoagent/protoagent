@@ -1,6 +1,7 @@
 use crate::hub::HubEvent;
 use crate::manager::Manager;
 use crate::registry::Status;
+use protoagent_core::github;
 use protoagent_protocol::{
     read_frame, read_json, write_frame, write_json, AttachEvent, Hello, HelloAck, Request,
     Response, SessionInfo, WireRequest, PROTO_VERSION,
@@ -277,7 +278,47 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
                 Err(e) => error_response(&e),
             }
         }
+        Request::Github {
+            urls,
+            heads,
+            focused,
+        } => json_ok(
+            serde_json::to_value(github::poll(&manager.github, &urls, &heads, focused))
+                .unwrap_or_default(),
+        ),
+        Request::GithubPr { url } => gh_answer(
+            github::client(&manager.github)
+                .map_err(|p| p.to_string())
+                .and_then(|c| github::pr_detail(&c, &url)),
+        ),
+        Request::GithubMerge { url, head_oid } => {
+            let r = github::client(&manager.github)
+                .map_err(|p| p.to_string())
+                .and_then(|c| {
+                    let mut d = github::pr_detail(&c, &url)?;
+                    // pin the head the user confirmed: GitHub refuses if commits landed since
+                    d.head_oid = head_oid;
+                    github::merge(&c, &d)
+                });
+            if r.is_ok() {
+                github::invalidate(&manager.github, &url);
+            }
+            gh_answer(r.map(|()| serde_json::Value::Null))
+        }
+        Request::GithubCiLog { url, lines } => gh_answer(
+            github::client(&manager.github)
+                .map_err(|p| p.to_string())
+                .and_then(|c| github::ci_log(&c, &url, lines as usize)),
+        ),
         _ => err(0, "misplaced action on control connection"),
+    }
+}
+
+/// A GitHub action's result; the error is GitHub's (or the node's token problem) as text.
+fn gh_answer<T: serde::Serialize>(r: Result<T, String>) -> Response {
+    match r {
+        Ok(v) => json_ok(serde_json::to_value(v).unwrap_or_default()),
+        Err(e) => err(0, &e),
     }
 }
 

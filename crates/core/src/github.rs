@@ -9,7 +9,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
-const API: &str = "https://api.github.com/graphql";
+/// GitHub's API root; `PROTOAGENT_GITHUB_API` replaces it (tests point it at a fake server).
+fn api() -> String {
+    std::env::var("PROTOAGENT_GITHUB_API").unwrap_or_else(|_| "https://api.github.com".into())
+}
 /// Aliases per request (github.md §4); more targets → several requests.
 pub const MAX_ALIASES: usize = 50;
 
@@ -577,7 +580,7 @@ impl Entry {
 /// Fetched targets by `Target::key`.
 pub type Cache = BTreeMap<String, Entry>;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rate {
     pub cost: u64,
     pub remaining: u64,
@@ -721,8 +724,10 @@ pub fn save_cache(cache: &mut Cache, now: u64) {
 /// Token sources in the order they are tried (github.md §3; device flow comes later).
 pub const SOURCES: [&str; 4] = ["GITHUB_TOKEN", "GH_TOKEN", "gh CLI", "git credentials"];
 
-/// Why there is no GitHub data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why there is no GitHub data. On the wire: `{"kind": "no_token"}`,
+/// `{"kind": "unreachable", "detail": "…"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum Problem {
     /// no source had a token
     NoToken,
@@ -851,7 +856,7 @@ fn post(token: &str, query: &str) -> Result<String, Problem> {
         .into();
     let body = serde_json::json!({ "query": query }).to_string();
     let mut resp = agent
-        .post(API)
+        .post(format!("{}/graphql", api()))
         .header("Authorization", format!("bearer {token}"))
         .content_type("application/json")
         .send(body)
@@ -895,7 +900,7 @@ fn lit(s: &str) -> String {
 }
 
 /// What the PR actions need, read fresh when the user acts (the cache may be a minute old).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrDetail {
     /// node id for the mutation
     pub id: String,
@@ -904,7 +909,7 @@ pub struct PrDetail {
     pub mergeable: String,
     pub head_oid: String,
     /// first method the repository allows; None = none reported
-    pub method: Option<&'static str>,
+    pub method: Option<String>,
     /// id of the failed Actions job on the head commit
     pub failed_job: Option<u64>,
 }
@@ -993,7 +998,8 @@ pub fn parse_detail(body: &str) -> Result<PrDetail, String> {
             flag("mergeCommitAllowed"),
             flag("squashMergeAllowed"),
             flag("rebaseMergeAllowed"),
-        ),
+        )
+        .map(String::from),
         failed_job: failed_job(&p["commits"]["nodes"][0]["commit"]),
     })
 }
@@ -1027,7 +1033,7 @@ pub fn merge(client: &Client, d: &PrDetail) -> Result<(), String> {
     if let Some(why) = d.merge_blocker() {
         return Err(why);
     }
-    let method = d.method.ok_or("no merge method")?;
+    let method = d.method.as_deref().ok_or("no merge method")?;
     let q = merge_mutation(&d.id, method, &d.head_oid);
     let body = post(&client.token, &q).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
@@ -1080,7 +1086,7 @@ pub fn job_log(client: &Client, pr_url: &str, job: u64) -> Result<String, String
     let Some(Target::Pr { owner, repo, .. }) = Target::from_url(pr_url) else {
         return Err(format!("not a PR url: {pr_url}"));
     };
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/actions/jobs/{job}/logs");
+    let url = format!("{}/repos/{owner}/{repo}/actions/jobs/{job}/logs", api());
     download_log(&client.token, &url)
 }
 
@@ -1095,6 +1101,210 @@ pub fn log_tail(log: &str, lines: usize) -> String {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
+}
+
+/// The failed Actions job of the PR's head commit and the last `lines` lines of its log.
+pub fn ci_log(client: &Client, pr_url: &str, lines: usize) -> Result<CiLog, String> {
+    let job = pr_detail(client, pr_url)?
+        .failed_job
+        .ok_or("no failed Actions job on the head commit")?;
+    let tail = log_tail(&job_log(client, pr_url, job)?, lines);
+    Ok(CiLog { job, tail })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiLog {
+    pub job: u64,
+    /// safe terminal input (`log_tail`)
+    pub tail: String,
+}
+
+// ——— the node's poller: the daemon polls GitHub with its own token (fleet.md, Р7) ———
+
+/// Whose token the node uses. Never the token itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Viewer {
+    pub login: String,
+    /// one of `SOURCES`
+    pub source: String,
+}
+
+impl Client {
+    pub fn viewer(&self) -> Viewer {
+        Viewer {
+            login: self.login.clone(),
+            source: self.source.into(),
+        }
+    }
+}
+
+/// One answer of the node's poller: the cache entries of what was asked, and why GitHub may be
+/// unavailable on this node (`problem: no_token` is "No GitHub token on <node>").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    /// None until a token is found and validated
+    #[serde(default)]
+    pub viewer: Option<Viewer>,
+    /// the last failure (connect or fetch); None = fine or still connecting
+    #[serde(default)]
+    pub problem: Option<Problem>,
+    #[serde(default)]
+    pub rate: Option<Rate>,
+    /// by `Target::key`; only targets fetched at least once
+    #[serde(default)]
+    pub entries: Cache,
+    /// GitHub (owner, repo) of each asked checkout; None = not a GitHub checkout
+    #[serde(default)]
+    pub remotes: BTreeMap<String, Option<(String, String)>>,
+}
+
+/// Poller state: one per node. The cache is `cache_path()`, intervals are `plan`'s.
+#[derive(Default)]
+pub struct Poller {
+    client: Option<Client>,
+    problem: Option<Problem>,
+    rate: Option<Rate>,
+    cache: Cache,
+    loaded: bool,
+    /// unix seconds; nothing is sent before it (after a failure)
+    retry_at: u64,
+    /// a connect or fetch in flight: other polls answer from the cache
+    busy: bool,
+    remotes: BTreeMap<String, Option<(String, String)>>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Answers from the cache after refreshing what `plan` says is due: PR / issue `urls` and the
+/// PRs opened from each (checkout dir, branch) of `heads`. Blocks for the network; the lock is
+/// not held meanwhile, and only one refresh runs at a time.
+pub fn poll(
+    p: &std::sync::Mutex<Poller>,
+    urls: &[String],
+    heads: &[protoagent_protocol::GithubHead],
+    focused: bool,
+) -> View {
+    let now = unix_now();
+    let mut g = p.lock().unwrap();
+    if !g.loaded {
+        g.cache = load_cache();
+        g.loaded = true;
+    }
+    let mut targets: Vec<Target> = Vec::new();
+    for h in heads.iter().filter(|h| !h.branch.is_empty()) {
+        let remote = g
+            .remotes
+            .entry(h.cwd.clone())
+            .or_insert_with(|| repo_of(std::path::Path::new(&h.cwd)));
+        if let Some((owner, repo)) = remote.clone() {
+            targets.push(Target::Head {
+                owner,
+                repo,
+                branch: h.branch.clone(),
+            });
+        }
+    }
+    targets.extend(urls.iter().filter_map(|u| Target::from_url(u)));
+    let keys: Vec<String> = targets.iter().map(Target::key).collect();
+    if !g.busy && now >= g.retry_at {
+        if g.client.is_none() {
+            g.busy = true;
+            drop(g);
+            let r = connect();
+            g = p.lock().unwrap();
+            g.busy = false;
+            match r {
+                Ok(c) => {
+                    g.client = Some(c);
+                    g.problem = None;
+                }
+                Err(e) => {
+                    // a missing or rejected token changes rarely; the network comes back
+                    let wait = if matches!(e, Problem::Unreachable(_)) {
+                        60
+                    } else {
+                        600
+                    };
+                    g.retry_at = now + wait;
+                    g.problem = Some(e);
+                }
+            }
+        }
+        if let Some(client) = g.client.clone() {
+            let now_utc = protoagent_protocol::now_rfc3339();
+            let paused = g.rate.as_ref().is_some_and(|r| {
+                r.remaining < RATE_FLOOR && r.reset_at.get(..19) > now_utc.get(..19)
+            });
+            let due = plan(&g.cache, &keys, now, focused, paused);
+            let mut due_targets: Vec<Target> = Vec::new();
+            for t in &targets {
+                if due.contains(&t.key()) && !due_targets.contains(t) {
+                    due_targets.push(t.clone());
+                }
+            }
+            if !due_targets.is_empty() {
+                g.busy = true;
+                drop(g);
+                let r = fetch(&client, &due_targets, now);
+                g = p.lock().unwrap();
+                g.busy = false;
+                match r {
+                    Ok(f) => {
+                        if !f.entries.is_empty() {
+                            g.cache.extend(f.entries);
+                            save_cache(&mut g.cache, now);
+                        }
+                        g.rate = f.rate.or(g.rate.take());
+                        g.problem = None;
+                    }
+                    Err(e) => {
+                        if e == Problem::BadToken {
+                            // revoked since connect: walk the chain again
+                            g.client = None;
+                        }
+                        g.retry_at = now + 60;
+                        g.problem = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    View {
+        viewer: g.client.as_ref().map(Client::viewer),
+        problem: g.problem.clone(),
+        rate: g.rate.clone(),
+        entries: keys
+            .iter()
+            .filter_map(|k| Some((k.clone(), g.cache.get(k)?.clone())))
+            .collect(),
+        remotes: heads
+            .iter()
+            .filter_map(|h| Some((h.cwd.clone(), g.remotes.get(&h.cwd)?.clone())))
+            .collect(),
+    }
+}
+
+/// The node's validated client for an explicit action, connecting if needed.
+pub fn client(p: &std::sync::Mutex<Poller>) -> Result<Client, Problem> {
+    if let Some(c) = p.lock().unwrap().client.clone() {
+        return Ok(c);
+    }
+    let c = connect()?;
+    p.lock().unwrap().client = Some(c.clone());
+    Ok(c)
+}
+
+/// After a merge: entries holding `url` refresh on the next poll.
+pub fn invalidate(p: &std::sync::Mutex<Poller>, url: &str) {
+    for e in p.lock().unwrap().cache.values_mut() {
+        if e.prs.iter().any(|s| s.url == url) {
+            e.fetched_at = 0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1116,7 +1326,7 @@ mod tests {
     #[test]
     fn detail_picks_method_and_the_failed_actions_job() {
         let d = parse_detail(DETAIL).expect("valid");
-        assert_eq!(d.method, Some("SQUASH"));
+        assert_eq!(d.method.as_deref(), Some("SQUASH"));
         assert_eq!(d.failed_job, Some(4), "skips non-Actions suites and passes");
         assert_eq!(d.merge_blocker(), None);
         assert_eq!(

@@ -153,3 +153,46 @@ fn project_read_requests_wire_shape() {
         serde_json::from_str(r#"{"id":4,"action":"project","workdir":"/w","open":true}"#).unwrap();
     assert!(matches!(w.action, Request::Project { open: true, .. }));
 }
+
+#[test]
+fn github_requests_wire_shape() {
+    let v = serde_json::to_value(Request::Github {
+        urls: vec!["https://github.com/o/r/pull/1".into()],
+        heads: vec![protoagent_protocol::GithubHead {
+            cwd: "/w".into(),
+            branch: "feat/x".into(),
+        }],
+        focused: true,
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "github", "urls": ["https://github.com/o/r/pull/1"],
+            "heads": [{"cwd": "/w", "branch": "feat/x"}], "focused": true})
+    );
+    // every field may be left out
+    let w: WireRequest = serde_json::from_str(r#"{"id":5,"action":"github"}"#).unwrap();
+    assert!(
+        matches!(w.action, Request::Github { ref urls, focused: false, .. } if urls.is_empty())
+    );
+    let v = serde_json::to_value(Request::GithubMerge {
+        url: "u".into(),
+        head_oid: "abc".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "github_merge", "url": "u", "head_oid": "abc"})
+    );
+    let v = serde_json::to_value(Request::GithubCiLog {
+        url: "u".into(),
+        lines: 150,
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "github_ci_log", "url": "u", "lines": 150})
+    );
+    let v = serde_json::to_value(Request::GithubPr { url: "u".into() }).unwrap();
+    assert_eq!(v, serde_json::json!({"action": "github_pr", "url": "u"}));
+}

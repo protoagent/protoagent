@@ -266,6 +266,35 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         open: bool,
     },
+    /// GitHub status computed by the node with its own token (`core::github::View`): PR / issue
+    /// `urls` and the PRs opened from each session branch in `heads`. The node refreshes what
+    /// is due (its own cache and intervals, slower when no client is `focused`) and answers
+    /// from its cache; `problem` says why it has no data (`no_token` on this node).
+    /// No token ever crosses the protocol. An old daemon rejects it.
+    Github {
+        #[serde(default)]
+        urls: Vec<String>,
+        #[serde(default)]
+        heads: Vec<GithubHead>,
+        #[serde(default)]
+        focused: bool,
+    },
+    /// What a PR action needs, read fresh by the node (`core::github::PrDetail`).
+    GithubPr {
+        url: String,
+    },
+    /// Merges the PR with the node's token; GitHub refuses if its head is no longer
+    /// `head_oid` (the one the user confirmed). Irreversible.
+    GithubMerge {
+        url: String,
+        head_oid: String,
+    },
+    /// The failed Actions job of the PR's head commit and the last `lines` lines of its log,
+    /// stripped to safe terminal input (`core::github::CiLog`).
+    GithubCiLog {
+        url: String,
+        lines: u32,
+    },
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
     /// right away and again whenever it changes — clients stop polling `List`.
     Watch,
@@ -426,6 +455,13 @@ pub struct AssignmentPatch {
     /// pin: the role this session now belongs to
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+}
+
+/// A session branch in [`Request::Github`]: the PRs opened from `branch` of the checkout `cwd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubHead {
+    pub cwd: String,
+    pub branch: String,
 }
 
 /// A frame on a [`Request::Watch`] connection: the full session list, not a diff.

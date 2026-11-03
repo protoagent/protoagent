@@ -1,16 +1,22 @@
-//! GitHub poller: PRs of every session (own branch + PR/issue artifacts) in one batched
-//! GraphQL request at a time, the disk cache, and the "has a PR in review" set that makes
-//! the `review` state reachable. Network and disk work run off the UI thread.
+//! GitHub status of every session (own branch + PR/issue artifacts) and the "has a PR in
+//! review" set that makes the `review` state reachable. The daemon (the node) polls GitHub
+//! with its own token (`Request::Github`); this asks it every tick. A daemon too old for that
+//! leaves the local poller below in charge. Network and disk work run off the UI thread.
 
 use crate::*;
 use protoagent_core::github::{self, Cache, Client, Problem, Rate, Status, Target};
+use protoagent_protocol::GithubHead;
 use std::collections::HashSet;
 
 /// What the views read: the cache, who we are, and why GitHub may be unavailable.
 #[derive(Default)]
 pub struct Gh {
     pub cache: Cache,
-    /// validated token; None until the chain finds one
+    /// whose token answers: the node's, or the local client's
+    pub viewer: Option<github::Viewer>,
+    /// the daemon answered the last `github` poll; PR actions go through it then
+    pub via_node: bool,
+    /// local poller only: validated token; None until the chain finds one
     pub client: Option<Client>,
     /// the last failure (connect or fetch); None = fine or still connecting
     pub problem: Option<Problem>,
@@ -52,7 +58,7 @@ fn unix_now() -> u64 {
 impl Gh {
     /// "@login via gh CLI", the problem, or "connecting…": a line for the views.
     pub fn status_line(&self) -> String {
-        match (&self.problem, &self.client) {
+        match (&self.problem, &self.viewer) {
             (Some(p), _) => format!("GitHub {p}"),
             (None, Some(c)) => {
                 let left = self.rate.as_ref().map_or(String::new(), |r| {
@@ -65,7 +71,7 @@ impl Gh {
     }
 
     pub fn login(&self) -> &str {
-        self.client.as_ref().map_or("", |c| c.login.as_str())
+        self.viewer.as_ref().map_or("", |c| c.login.as_str())
     }
 
     fn head(&self, a: &Assignment) -> Option<Target> {
@@ -154,9 +160,45 @@ impl App {
         self.gh.review = review;
     }
 
-    /// Called on every tick: connects (token chain) or sends one batched refresh of what
-    /// `github::plan` says is due. Never more than one request in flight.
+    /// Called on every tick: asks the node for what this window shows; the node refreshes
+    /// what is due. Never more than one request in flight.
     pub(crate) fn gh_poll(&mut self) -> Task<Msg> {
+        if self.gh.busy {
+            return Task::none();
+        }
+        let heads: Vec<GithubHead> = self
+            .all_assignments()
+            .filter(|a| !a.branch.is_empty())
+            .map(|a| GithubHead {
+                cwd: a.cwd().to_string(),
+                branch: a.branch.clone(),
+            })
+            .collect();
+        // shortcut: artifacts only of projects opened in this window (`states`); loading
+        // every project's artifacts belongs to the Today screen (stage 10)
+        let urls: Vec<String> = self
+            .states
+            .values()
+            .flat_map(|p| &p.artifacts)
+            .filter(|x| x.kind == "pr" || x.kind == "issue")
+            .map(|x| x.url.clone())
+            .collect();
+        let focused = self.window_focused;
+        self.gh.busy = true;
+        perform(
+            move || {
+                protoagent_protocol::client::Connection::connect()
+                    .and_then(|mut c| protoagent_core::daemon::github(&mut c, urls, heads, focused))
+                    .map_err(|e| format!("{e:#}"))
+            },
+            |r| Msg::GhNode(Box::new(r)),
+        )
+    }
+
+    /// shortcut: the local poller with the window's own token, for a daemon that is down or
+    /// too old to know `github`; drop it with remote nodes (M6 stage 4).
+    /// Connects (token chain) or sends one batched refresh of what `github::plan` says is due.
+    fn gh_poll_local(&mut self) -> Task<Msg> {
         let now = unix_now();
         if self.gh.busy || now < self.gh.retry_at {
             return Task::none();
@@ -242,6 +284,30 @@ impl App {
     pub(crate) fn handle_gh(&mut self, msg: Msg) -> Task<Msg> {
         let now = unix_now();
         match msg {
+            Msg::GhNode(r) => {
+                self.gh.busy = false;
+                match *r {
+                    Ok(v) => {
+                        if !self.gh.via_node {
+                            // the local poller's state is not the node's
+                            self.gh.client = None;
+                            self.gh.retry_at = 0;
+                        }
+                        self.gh.via_node = true;
+                        self.gh.cache.extend(v.entries);
+                        self.gh.remotes.extend(v.remotes);
+                        self.gh.viewer = v.viewer;
+                        self.gh.problem = v.problem;
+                        self.gh.rate = v.rate;
+                        self.gh_review();
+                        return Task::none();
+                    }
+                    Err(_) => {
+                        self.gh.via_node = false;
+                        return self.gh_poll_local();
+                    }
+                }
+            }
             Msg::GhConnected(r, cache) => {
                 self.gh.busy = false;
                 if let Some(cache) = cache {
@@ -250,6 +316,7 @@ impl App {
                 }
                 match r {
                     Ok(c) => {
+                        self.gh.viewer = Some(c.viewer());
                         self.gh.client = Some(c);
                         self.gh.problem = None;
                     }
@@ -278,6 +345,7 @@ impl App {
                         if p == Problem::BadToken {
                             // revoked since connect: walk the chain again
                             self.gh.client = None;
+                            self.gh.viewer = None;
                         }
                         self.gh.retry_at = now + 60;
                         self.gh.problem = Some(p);
@@ -287,7 +355,7 @@ impl App {
             _ => return Task::none(),
         }
         self.gh_review();
-        self.gh_poll()
+        self.gh_poll_local()
     }
 }
 

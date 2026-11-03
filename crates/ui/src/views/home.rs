@@ -103,7 +103,7 @@ pub(super) fn home(app: &App) -> El<'_> {
         app.gh.login(),
     );
     let prs = if mine.is_empty() {
-        state_block(match (&app.gh.problem, &app.gh.client) {
+        state_block(match (&app.gh.problem, &app.gh.viewer) {
             (Some(e), _) => Block::Empty {
                 title: crate::app::gh_problem_title(e).into(),
                 why: e.to_string(),
