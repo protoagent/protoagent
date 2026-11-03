@@ -274,6 +274,17 @@ fn node_cmd(cmd: NodeCmd) -> Result<()> {
                 println!("note: the node's socket moved to {}", node.socket);
             }
             println!("node {id}: connected");
+            open_node(&id)?;
+            let mut conn = connect_with_daemon_autostart()?;
+            let m = protoagent_core::daemon::machine(&mut conn)?;
+            const GB: f64 = (1u64 << 30) as f64;
+            println!(
+                "cpu {:.0}% of {} cores, load {:.2}\nmem {:.1} / {:.1} GB\ndisk {:.1} / {:.1} GB ({})\nup {}h{:02}m, {} agents running",
+                m.cpu_pct, m.cores, m.load1,
+                m.mem_used as f64 / GB, m.mem_total as f64 / GB,
+                m.disk_used as f64 / GB, m.disk_total as f64 / GB, m.disk_path,
+                m.uptime_s / 3600, m.uptime_s / 60 % 60, m.agents,
+            );
         }
     }
     Ok(())

@@ -58,6 +58,30 @@ pub fn peek_exited() -> std::io::Result<Option<i32>> {
     Ok((pid > 0).then_some(pid))
 }
 
+/// Online CPU cores (not the process's affinity mask).
+pub fn cores() -> u32 {
+    // SAFETY: sysconf only reads a system constant; no pointers involved.
+    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32
+}
+
+/// `(used, total)` bytes of the filesystem holding `path`; used counts root-reserved blocks,
+/// as `df` does. `(0, 0)` if it cannot be read.
+pub fn disk_usage(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return (0, 0);
+    };
+    // SAFETY: statvfs is plain data, all-zero is a valid value.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path and `st` a writable statvfs, both outlive the call.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return (0, 0);
+    }
+    let frsize = st.f_frsize as u64;
+    let total = st.f_blocks as u64 * frsize;
+    (total.saturating_sub(st.f_bfree as u64 * frsize), total)
+}
+
 /// Run a helper without waiting for it; reap it off-thread so it does not linger as a zombie.
 fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     let mut child = cmd
@@ -80,6 +104,8 @@ mod tests {
         assert_eq!((p.pid, p.sid, p.pgid, p.zombie), (me, sid, pgid, false));
         assert!(p.ppid > 0 && p.rss_kb > 0 && !p.comm.is_empty(), "{p:?}");
         assert!(super::pids().contains(&me));
+        let (used, total) = super::disk_usage(std::path::Path::new("/"));
+        assert!(total > 0 && used <= total && super::cores() > 0);
         assert!(super::processes().iter().any(|p| p.pid == me));
         assert!(!super::args(me).expect("own argv").is_empty());
         assert!(super::env(me)
