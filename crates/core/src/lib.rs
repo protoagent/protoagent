@@ -11,3 +11,4 @@ pub mod project;
 pub mod roles;
 pub mod stats;
 pub mod store;
+pub mod tunnel;

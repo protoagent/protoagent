@@ -117,19 +117,9 @@ impl App {
                 }
             }
             Msg::PrMerge(url) => {
-                let gh = match self.gh_actor() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        self.push_event(e, None);
-                        return Task::none();
-                    }
-                };
                 let u = url.clone();
                 return perform(
-                    move || match gh {
-                        None => node(|c| protoagent_core::daemon::github_pr(c, &u)),
-                        Some(c) => github::pr_detail(&c, &u),
-                    },
+                    move || node(|c| protoagent_core::daemon::github_pr(c, &u)),
                     move |r| Msg::PrMergeReady(url, r),
                 );
             }
@@ -155,20 +145,10 @@ impl App {
             },
             Msg::PrMergeConfirm(url, detail) => {
                 self.modal = None;
-                let gh = match self.gh_actor() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        self.push_event(e, None);
-                        return Task::none();
-                    }
-                };
                 let u = url.clone();
                 return perform(
-                    move || match gh {
-                        None => {
-                            node(|c| protoagent_core::daemon::github_merge(c, &u, &detail.head_oid))
-                        }
-                        Some(c) => github::merge(&c, &detail),
+                    move || {
+                        node(|c| protoagent_core::daemon::github_merge(c, &u, &detail.head_oid))
                     },
                     move |r| Msg::PrMerged(url, r),
                 );
@@ -190,19 +170,12 @@ impl App {
                     self.push_event("the session is waiting for an answer: log not sent", None);
                     return Task::none();
                 }
-                let gh = match self.gh_actor() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        self.push_event(e, None);
-                        return Task::none();
-                    }
-                };
                 if !self.prs.sending.insert(url.clone()) {
                     return Task::none();
                 }
                 let (u, sid) = (url.clone(), id.clone());
                 return perform(
-                    move || send_log(gh, &u, &sid),
+                    move || send_log(&u, &sid),
                     move |r| Msg::PrLogSent(url, id, r),
                 );
             }
@@ -216,21 +189,6 @@ impl App {
     }
 }
 
-impl App {
-    /// Who runs a GitHub action: the node (None) when it answers `github` polls, else the
-    /// window's own client. shortcut: the local client goes with remote nodes (M6 stage 4).
-    fn gh_actor(&self) -> Result<Option<github::Client>, &'static str> {
-        if self.gh.via_node {
-            return Ok(None);
-        }
-        self.gh
-            .client
-            .clone()
-            .map(Some)
-            .ok_or("GitHub is not connected")
-    }
-}
-
 /// One call to the daemon, its error as text.
 fn node<T>(f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
     Connection::connect()
@@ -238,13 +196,10 @@ fn node<T>(f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, St
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Fetches the failed job's log (the node does, or the local client `c`) and types its tail
-/// into session `id`, then Enter.
-fn send_log(c: Option<github::Client>, url: &str, id: &str) -> Result<String, String> {
-    let github::CiLog { job, tail } = match c {
-        None => node(|n| protoagent_core::daemon::github_ci_log(n, url, LOG_LINES as u32))?,
-        Some(c) => github::ci_log(&c, url, LOG_LINES)?,
-    };
+/// The node fetches the failed job's log; its tail is typed into session `id`, then Enter.
+fn send_log(url: &str, id: &str) -> Result<String, String> {
+    let github::CiLog { job, tail } =
+        node(|n| protoagent_core::daemon::github_ci_log(n, url, LOG_LINES as u32))?;
     let text = format!("CI job {job} failed on {url}. Last lines of its log:\n{tail}\n");
     let e = |x: anyhow::Error| format!("{x:#}");
     let mut conn = Connection::connect().map_err(e)?;

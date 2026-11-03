@@ -1,25 +1,294 @@
-//! Remote nodes this machine knows: `~/.protoagent/nodes.json`, the client's side of pairing.
+//! Remote nodes this machine knows: `~/.protoagent/nodes.json`, plus the connection states
+//! and the add-node checks a client shows for them (docs/components/fleet.md, M6 stage 4).
 //!
-//! Holds addresses and pinned TLS fingerprints only. Nothing here connects anywhere, and
-//! private keys or tokens never go in this file. A pin is never replaced in place: re-pairing
-//! needs an explicit `remove` first, so a changed certificate cannot slip in through `add`.
+//! A node is reached through an SSH tunnel to its daemon's unix socket (`crate::tunnel`).
+//! The file holds the ssh host and the remote socket path only: keys stay with ssh-agent and
+//! `~/.ssh`, host keys with `known_hosts`, which this code never touches.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Instant;
 
-const VERSION: u32 = 1;
+/// 2: TLS `port` and `fingerprint` gave way to the ssh host and the remote socket path.
+const VERSION: u32 = 2;
 /// The always-present local node of PLAN §3.10; a remote one cannot take its name.
 const LOCAL: &str = "local";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
-    /// Stable name, later `--node <id>`.
+    /// Stable name, `--node <id>`.
     pub id: String,
-    /// DNS name or IP, IPv6 without brackets.
+    /// What `ssh` gets: an alias from `~/.ssh/config`, `host` or `user@host`.
     pub host: String,
-    pub port: u16,
-    /// SHA-256 of the node's certificate: 64 lowercase hex digits.
-    pub fingerprint: String,
+    /// Absolute path of the daemon socket on the node, from `protoagent node-info`.
+    pub socket: String,
+}
+
+/// What `protoagent node-info` prints on the node, one JSON line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub socket: String,
+    pub proto: u16,
+    /// The node's protoagent version, for "update protoagent on the node".
+    pub version: String,
+}
+
+impl NodeInfo {
+    /// This machine's answer: starts the daemon if needed, so the socket exists.
+    pub fn here() -> Result<Self> {
+        protoagent_protocol::client::connect_or_spawn()?;
+        Ok(NodeInfo {
+            socket: protoagent_protocol::client::sock_path()
+                .to_string_lossy()
+                .into_owned(),
+            proto: protoagent_protocol::PROTO_VERSION,
+            version: env!("CARGO_PKG_VERSION").into(),
+        })
+    }
+}
+
+/// The connection state of a node as the fleet UI shows it (docs/ui/FLEET-DESIGN.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeState {
+    /// First attempt, nothing failed yet.
+    Connecting,
+    Connected,
+    /// The tunnel failed or dropped; retrying by itself. Input to the node's sessions is
+    /// blocked until it is back, not buffered.
+    Reconnecting {
+        attempt: u32,
+        /// Unix seconds of the next try.
+        retry_at: u64,
+        error: String,
+    },
+    /// Still retrying, once a minute; sessions show their last known state.
+    Offline {
+        error: String,
+        /// Unix seconds of the last time the tunnel was up; 0 if never.
+        last_seen: u64,
+    },
+    /// The node refused the key. ssh runs in batch mode, so no prompt could help.
+    AuthFailed {
+        error: String,
+    },
+    /// The host key is not in `known_hosts` (or changed). Never accepted on the user's behalf.
+    HostKeyUnknown {
+        error: String,
+    },
+    /// `protoagent` is not on the node's non-interactive PATH.
+    NoProtoagent {
+        error: String,
+    },
+    /// The node speaks another protocol version; `node_proto` is None for a build that
+    /// does not know `node-info`.
+    Outdated {
+        node_version: String,
+        node_proto: Option<u16>,
+    },
+}
+
+impl NodeState {
+    /// The state word of the design's vocabulary.
+    pub fn word(&self) -> &'static str {
+        match self {
+            NodeState::Connecting => "connecting",
+            NodeState::Connected => "connected",
+            NodeState::Reconnecting { .. } => "reconnecting",
+            NodeState::Offline { .. } => "offline",
+            NodeState::AuthFailed { .. } => "auth failed",
+            NodeState::HostKeyUnknown { .. } => "unknown host key",
+            NodeState::NoProtoagent { .. } => "no protoagent",
+            NodeState::Outdated { .. } => "outdated",
+        }
+    }
+
+    /// Only the user can fix it: no automatic retries, the UI offers "Test again".
+    pub fn needs_user(&self) -> bool {
+        matches!(
+            self,
+            NodeState::AuthFailed { .. }
+                | NodeState::HostKeyUnknown { .. }
+                | NodeState::NoProtoagent { .. }
+                | NodeState::Outdated { .. }
+        )
+    }
+
+    /// The text under the word: ssh's own message, or the two versions.
+    pub fn detail(&self) -> String {
+        match self {
+            NodeState::Connecting | NodeState::Connected => String::new(),
+            NodeState::Reconnecting { error, .. }
+            | NodeState::Offline { error, .. }
+            | NodeState::AuthFailed { error }
+            | NodeState::HostKeyUnknown { error }
+            | NodeState::NoProtoagent { error } => error.clone(),
+            NodeState::Outdated {
+                node_version,
+                node_proto,
+            } => format!(
+                "node: protoagent {} (protocol {}), here: {} (protocol {})",
+                if node_version.is_empty() {
+                    "?"
+                } else {
+                    node_version
+                },
+                node_proto.map_or("?".into(), |p| p.to_string()),
+                env!("CARGO_PKG_VERSION"),
+                protoagent_protocol::PROTO_VERSION
+            ),
+        }
+    }
+}
+
+/// The state behind a failed `ssh` run, from its exit code and stderr.
+pub fn classify(code: Option<i32>, stderr: &str) -> NodeState {
+    let error = stderr.trim().to_string();
+    let has = |s: &str| stderr.contains(s);
+    if has("Host key verification failed")
+        || has("host key is known")
+        || has("REMOTE HOST IDENTIFICATION HAS CHANGED")
+    {
+        NodeState::HostKeyUnknown { error }
+    } else if has("Permission denied") {
+        NodeState::AuthFailed { error }
+    } else if code == Some(127) || has("command not found") {
+        NodeState::NoProtoagent { error }
+    } else if has("unrecognized subcommand") {
+        NodeState::Outdated {
+            node_version: String::new(),
+            node_proto: None,
+        }
+    } else {
+        NodeState::Offline {
+            error,
+            last_seen: 0,
+        }
+    }
+}
+
+/// The add-node checks, in order (the design's step list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// ssh logs in (batch mode, known host key)
+    Ssh,
+    /// `protoagent node-info` runs on the node
+    Protoagent,
+    /// its protocol matches ours
+    Version,
+    /// a tunnel to its socket passes the handshake
+    Socket,
+}
+
+impl Step {
+    pub fn label(self) -> &'static str {
+        match self {
+            Step::Ssh => "ssh",
+            Step::Protoagent => "protoagent node-info",
+            Step::Version => "protocol version",
+            Step::Socket => "daemon socket",
+        }
+    }
+}
+
+/// How a step ended: a short result (latency, version) or the state it failed with.
+pub type Report<'a> = &'a mut dyn FnMut(Step, Result<String, &NodeState>);
+
+/// `ssh` with the options every call shares: never prompt, give up on a dead host in 10 s.
+/// The caller appends `-- host`; `--` keeps a host from ever being read as an option.
+pub(crate) fn ssh() -> Command {
+    let mut c = Command::new("ssh");
+    c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .stdin(Stdio::null());
+    c
+}
+
+/// Runs `protoagent node-info` on `host`: steps Ssh, Protoagent and Version.
+pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
+    let t0 = Instant::now();
+    let out = ssh()
+        .args(["--", host, "protoagent", "node-info"])
+        .output()
+        .map_err(|e| NodeState::Offline {
+            error: format!("cannot run ssh: {e}"),
+            last_seen: 0,
+        })?;
+    let ms = format!("{} ms", t0.elapsed().as_millis());
+    let fail = |step: Step, st: NodeState, report: Report| {
+        report(step, Err(&st));
+        Err(st)
+    };
+    if !out.status.success() {
+        let st = classify(out.status.code(), &String::from_utf8_lossy(&out.stderr));
+        // 255 is ssh's own failure; any other code came from the remote command
+        if out.status.code() == Some(255) && !matches!(st, NodeState::NoProtoagent { .. }) {
+            return fail(Step::Ssh, st, report);
+        }
+        report(Step::Ssh, Ok(ms));
+        return fail(Step::Protoagent, st, report);
+    }
+    report(Step::Ssh, Ok(ms));
+    // an answer we cannot read comes from a build older than this format
+    let Ok(info) = serde_json::from_slice::<NodeInfo>(&out.stdout) else {
+        let st = NodeState::Outdated {
+            node_version: String::new(),
+            node_proto: None,
+        };
+        return fail(Step::Protoagent, st, report);
+    };
+    report(Step::Protoagent, Ok(format!("protoagent {}", info.version)));
+    if info.proto != protoagent_protocol::PROTO_VERSION {
+        let st = NodeState::Outdated {
+            node_version: info.version.clone(),
+            node_proto: Some(info.proto),
+        };
+        return fail(Step::Version, st, report);
+    }
+    report(Step::Version, Ok(format!("{}, matches", info.proto)));
+    Ok(info)
+}
+
+/// All add-node steps for `host`: [`probe`], then a tunnel to the reported socket must pass
+/// the handshake. Returns the node to save; does not save it.
+pub fn check(id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
+    let info = probe(host, report)?;
+    let node = Node {
+        id: id.into(),
+        host: host.into(),
+        socket: info.socket,
+    };
+    let tunnel = validate(&node)
+        .map(|()| crate::tunnel::Tunnel::start(node.clone(), false))
+        .map_err(|e| NodeState::Offline {
+            error: format!("{e:#}"),
+            last_seen: 0,
+        });
+    match tunnel.and_then(|t| t.wait_connected(std::time::Duration::from_secs(30))) {
+        Ok(()) => {
+            report(Step::Socket, Ok(node.socket.clone()));
+            Ok(node)
+        }
+        Err(st) => {
+            report(Step::Socket, Err(&st));
+            Err(st)
+        }
+    }
+}
+
+/// Local end of the tunnel to node `id`.
+pub fn local_sock(id: &str) -> PathBuf {
+    crate::paths::home()
+        .join("nodes")
+        .join(format!("{id}.sock"))
+}
+
+/// A known node by id.
+pub fn get(id: &str) -> Result<Node> {
+    list()?
+        .into_iter()
+        .find(|n| n.id == id)
+        .with_context(|| format!("no node {id:?}; see `protoagent node ls`"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,21 +297,7 @@ struct NodesFile {
     nodes: Vec<Node>,
 }
 
-/// Lowercase 64-hex form of a SHA-256 fingerprint; also takes the `AB:CD:…` form tools print.
-pub fn normalize_fingerprint(s: &str) -> Result<String> {
-    let hex: String = s
-        .trim()
-        .chars()
-        .filter(|c| *c != ':')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("not a SHA-256 fingerprint: {s:?}");
-    }
-    Ok(hex)
-}
-
-fn validate(n: &Node) -> Result<()> {
+pub(crate) fn validate(n: &Node) -> Result<()> {
     let id_ok = (1..=64).contains(&n.id.len())
         && n.id != LOCAL
         && !n.id.starts_with(['-', '.'])
@@ -56,22 +311,24 @@ fn validate(n: &Node) -> Result<()> {
         && !n.host.starts_with('-')
         && n.host
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b));
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:@".contains(&b));
     if !host_ok {
         bail!("bad node host {:?}", n.host);
     }
-    if n.port == 0 {
-        bail!("bad node port 0");
-    }
-    if normalize_fingerprint(&n.fingerprint)? != n.fingerprint {
-        bail!("fingerprint of node {:?} is not normalized", n.id);
+    // `-L local:remote` splits on ':'
+    let sock_ok = n.socket.starts_with('/')
+        && !n
+            .socket
+            .bytes()
+            .any(|b| b == b':' || b.is_ascii_whitespace() || b.is_ascii_control());
+    if !sock_ok {
+        bail!("bad remote socket path {:?}", n.socket);
     }
     Ok(())
 }
 
-/// Known nodes. A damaged file goes aside (`nodes.json.bad`) and reads as empty. A newer
-/// version or an invalid entry is an error and leaves the file alone: connecting must not go
-/// ahead on a pin that was not understood.
+/// Known nodes. A damaged file goes aside (`nodes.json.bad`) and reads as empty. Another
+/// version or an invalid entry is an error and leaves the file alone.
 pub fn list() -> Result<Vec<Node>> {
     let path = crate::paths::nodes_file();
     let Some(file) = crate::paths::read_json_or_set_aside::<NodesFile>(&path) else {
@@ -113,15 +370,14 @@ fn lock() -> Result<std::fs::File> {
     Ok(lock)
 }
 
-/// Adds a node. An id or address already present is refused, whatever its fingerprint.
-pub fn add(mut node: Node) -> Result<()> {
-    node.fingerprint = normalize_fingerprint(&node.fingerprint)?;
+/// Adds a node. An id or ssh host already present is refused.
+pub fn add(node: Node) -> Result<()> {
     validate(&node)?;
     let _lock = lock()?;
     let mut nodes = list()?;
     if let Some(old) = nodes
         .iter()
-        .find(|n| n.id == node.id || (n.host == node.host && n.port == node.port))
+        .find(|n| n.id == node.id || n.host == node.host)
     {
         bail!("node {:?} already exists; remove it first", old.id);
     }
@@ -129,7 +385,8 @@ pub fn add(mut node: Node) -> Result<()> {
     write(nodes)
 }
 
-/// Forgets a node; `false` if it was not known.
+/// Forgets a node; `false` if it was not known. A tunnel to it in any process sees the node
+/// gone within a second and kills its ssh.
 pub fn remove(id: &str) -> Result<bool> {
     let _lock = lock()?;
     let mut nodes = list()?;
@@ -147,20 +404,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fingerprint_forms() {
-        let colons = vec!["AB"; 32].join(":");
-        assert_eq!(normalize_fingerprint(&colons).unwrap(), "ab".repeat(32));
-        assert!(normalize_fingerprint("ab").is_err());
-        assert!(normalize_fingerprint(&"zz".repeat(32)).is_err());
-    }
-
-    #[test]
     fn rejects_bad_fields() {
         let ok = Node {
             id: "gpu-box".into(),
-            host: "fd7a::1".into(),
-            port: 7601,
-            fingerprint: "ab".repeat(32),
+            host: "mike@gpu-box.ts.net".into(),
+            socket: "/home/mike/.protoagent/daemon.sock".into(),
         };
         validate(&ok).unwrap();
         for id in ["", "local", "-x", ".x", "a/b", "a b"] {
@@ -177,15 +425,52 @@ mod tests {
             };
             assert!(validate(&n).is_err(), "{host}");
         }
-        let n = Node {
-            port: 0,
-            ..ok.clone()
-        };
-        assert!(validate(&n).is_err());
-        let n = Node {
-            fingerprint: "AB".repeat(32),
-            ..ok
-        };
-        assert!(validate(&n).is_err());
+        for socket in ["", "~/.protoagent/daemon.sock", "/a:b", "/a b"] {
+            let n = Node {
+                socket: socket.into(),
+                ..ok.clone()
+            };
+            assert!(validate(&n).is_err(), "{socket}");
+        }
+    }
+
+    #[test]
+    fn ssh_failures_map_to_design_states() {
+        let word = |code, err| classify(Some(code), err).word();
+        assert_eq!(
+            word(
+                255,
+                "mike@h: Permission denied (publickey,keyboard-interactive).\n"
+            ),
+            "auth failed"
+        );
+        assert_eq!(
+            word(255, "Host key verification failed.\n"),
+            "unknown host key"
+        );
+        assert_eq!(
+            word(
+                255,
+                "No ED25519 host key is known for h and you have requested strict checking."
+            ),
+            "unknown host key"
+        );
+        assert_eq!(
+            word(127, "bash: line 1: protoagent: command not found"),
+            "no protoagent"
+        );
+        assert_eq!(
+            word(2, "error: unrecognized subcommand 'node-info'"),
+            "outdated"
+        );
+        assert_eq!(
+            word(255, "ssh: connect to host h port 22: No route to host"),
+            "offline"
+        );
+        let auth = classify(Some(255), "Permission denied");
+        assert!(auth.needs_user());
+        assert_eq!(auth.detail(), "Permission denied");
+        assert!(!NodeState::Connecting.needs_user());
+        assert!(!classify(Some(255), "Connection refused").needs_user());
     }
 }

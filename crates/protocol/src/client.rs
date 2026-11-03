@@ -181,13 +181,24 @@ pub struct Connection {
 impl Connection {
     /// Something accepts connections on [`sock_path`].
     pub fn available() -> bool {
-        UnixStream::connect(sock_path()).is_ok()
+        Self::available_at(&sock_path())
+    }
+
+    /// Something accepts connections on `sock`.
+    pub fn available_at(sock: &std::path::Path) -> bool {
+        UnixStream::connect(sock).is_ok()
     }
 
     /// Connects to a running daemon and does the handshake; fails on a [`PROTO_VERSION`]
     /// mismatch. Does not start the daemon (see [`connect_or_spawn`]).
     pub fn connect() -> Result<Self> {
-        let stream = UnixStream::connect(sock_path()).context("daemon connect")?;
+        Self::connect_to(&sock_path())
+    }
+
+    /// [`connect`](Self::connect) to the daemon socket at `sock`: the local one, or the local
+    /// end of an SSH tunnel to a node's daemon. The wire is the same.
+    pub fn connect_to(sock: &std::path::Path) -> Result<Self> {
+        let stream = UnixStream::connect(sock).context("daemon connect")?;
         let mut conn = Connection { stream, next: 0 };
         let hello = Hello {
             proto: PROTO_VERSION,

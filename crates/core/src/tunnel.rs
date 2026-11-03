@@ -1,0 +1,324 @@
+//! The SSH tunnel to one node: `ssh -N -L <local.sock>:<remote.sock> <host>`, restarted with
+//! backoff, killed when the [`Tunnel`] drops or the node leaves `nodes.json`.
+//!
+//! Every (re)connect first runs `protoagent node-info` on the node: it starts the node's
+//! daemon if it is down (after a reboot, say) and catches a version change. A [`Connection`]
+//! opened on [`Tunnel::sock`] is its own channel inside the one SSH session.
+//!
+//! ```no_run
+//! let node = protoagent_core::nodes::get("gpu-box")?;
+//! let tunnel = protoagent_core::tunnel::Tunnel::start(node, true);
+//! tunnel.wait_connected(std::time::Duration::from_secs(30)).map_err(|s| anyhow::anyhow!(s.word()))?;
+//! let sessions = tunnel.connect()?.list()?;
+//! # let _ = sessions;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+
+use crate::nodes::{self, Node, NodeState};
+use anyhow::{bail, Result};
+use protoagent_protocol::client::Connection;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Retries 1..=5 back off 1, 2, 4, 8, 16 s ("reconnecting"); then once a minute ("offline").
+const FAST_TRIES: u32 = 5;
+const SLOW_RETRY: u64 = 60;
+const UP_TIMEOUT: Duration = Duration::from_secs(20);
+
+enum Cmd {
+    Retry,
+    Stop,
+}
+
+pub struct Tunnel {
+    id: String,
+    sock: PathBuf,
+    state: Arc<Mutex<NodeState>>,
+    cmd: Sender<Cmd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Tunnel {
+    /// Starts supervising. `saved`: the node is in `nodes.json`, and the tunnel ends once it
+    /// is removed from there; false for the add-node check.
+    pub fn start(node: Node, saved: bool) -> Tunnel {
+        let sock = nodes::local_sock(&node.id);
+        let state = Arc::new(Mutex::new(NodeState::Connecting));
+        let (cmd, rx) = channel();
+        let sup = Supervisor {
+            node: node.clone(),
+            saved,
+            sock: sock.clone(),
+            state: state.clone(),
+            rx,
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("tunnel-{}", node.id))
+            .spawn(move || sup.run())
+            .ok();
+        Tunnel {
+            id: node.id,
+            sock,
+            state,
+            cmd,
+            thread,
+        }
+    }
+
+    /// The local end; a [`Connection`] to it reaches the node's daemon.
+    pub fn sock(&self) -> &Path {
+        &self.sock
+    }
+
+    pub fn state(&self) -> NodeState {
+        self.state.lock().unwrap().clone()
+    }
+
+    /// "Retry now" / "Test again": skip the backoff, or retry a state that waits for the user.
+    pub fn retry_now(&self) {
+        let _ = self.cmd.send(Cmd::Retry);
+    }
+
+    /// Waits for [`NodeState::Connected`]; a state that needs the user ends the wait at once.
+    pub fn wait_connected(&self, timeout: Duration) -> Result<(), NodeState> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let st = self.state();
+            if st == NodeState::Connected {
+                return Ok(());
+            }
+            if st.needs_user() || Instant::now() >= deadline {
+                return Err(st);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A connection to the node's daemon. Refused while the tunnel is not up, so nothing a
+    /// caller sends waits in a buffer for a reconnect.
+    pub fn connect(&self) -> Result<Connection> {
+        let st = self.state();
+        if st != NodeState::Connected {
+            bail!("node {} is {}: {}", self.id, st.word(), st.detail());
+        }
+        Connection::connect_to(&self.sock)
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.cmd.send(Cmd::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn kill(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct Supervisor {
+    node: Node,
+    saved: bool,
+    sock: PathBuf,
+    state: Arc<Mutex<NodeState>>,
+    rx: Receiver<Cmd>,
+}
+
+/// How one connection attempt ended.
+enum End {
+    Stop,
+    Failed { state: NodeState, was_up: bool },
+}
+
+impl Supervisor {
+    fn set(&self, s: NodeState) {
+        *self.state.lock().unwrap() = s;
+    }
+
+    fn removed(&self) -> bool {
+        self.saved && nodes::list().is_ok_and(|l| !l.iter().any(|n| n.id == self.node.id))
+    }
+
+    /// Waits `d` for a command; true = go on (timeout or Retry), false = stop.
+    fn pause(&self, d: Duration) -> bool {
+        match self.rx.recv_timeout(d) {
+            Ok(Cmd::Retry) | Err(RecvTimeoutError::Timeout) => true,
+            Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => false,
+        }
+    }
+
+    fn run(self) {
+        let (mut attempt, mut last_seen) = (0u32, 0u64);
+        loop {
+            let (state, was_up) = match self.attempt() {
+                End::Stop => return,
+                End::Failed { state, was_up } => (state, was_up),
+            };
+            if was_up {
+                (attempt, last_seen) = (0, now());
+            }
+            if state.needs_user() {
+                self.set(state);
+                // no retries on our own: only "Test again" or the end
+                if !matches!(self.rx.recv(), Ok(Cmd::Retry)) {
+                    return;
+                }
+                attempt = 0;
+                self.set(NodeState::Connecting);
+                continue;
+            }
+            attempt += 1;
+            let error = state.detail();
+            let delay = if attempt <= FAST_TRIES {
+                let d = 1u64 << (attempt - 1);
+                self.set(NodeState::Reconnecting {
+                    attempt,
+                    retry_at: now() + d,
+                    error,
+                });
+                d
+            } else {
+                self.set(NodeState::Offline { error, last_seen });
+                SLOW_RETRY
+            };
+            if !self.pause(Duration::from_secs(delay)) {
+                return;
+            }
+        }
+    }
+
+    fn attempt(&self) -> End {
+        if Connection::available_at(&self.sock) {
+            return self.follow_shared();
+        }
+        let info = match nodes::probe(&self.node.host, &mut |_, _| {}) {
+            Ok(i) => i,
+            Err(state) => {
+                return End::Failed {
+                    state,
+                    was_up: false,
+                }
+            }
+        };
+        if let Some(dir) = self.sock.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let spawned = nodes::ssh()
+            .args(["-N", "-o", "ExitOnForwardFailure=yes"])
+            .args(["-o", "StreamLocalBindUnlink=yes"])
+            .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
+            .arg("-L")
+            .arg(format!("{}:{}", self.sock.display(), info.socket))
+            .args(["--", &self.node.host])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                return End::Failed {
+                    state: NodeState::Offline {
+                        error: format!("cannot run ssh: {e}"),
+                        last_seen: 0,
+                    },
+                    was_up: false,
+                }
+            }
+        };
+        let started = Instant::now();
+        let mut up = false;
+        for tick in 0u64.. {
+            match self.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                    kill(&mut child);
+                    return End::Stop;
+                }
+                Ok(Cmd::Retry) => {
+                    kill(&mut child);
+                    let error = "reconnect requested".into();
+                    return End::Failed {
+                        state: NodeState::Offline {
+                            error,
+                            last_seen: 0,
+                        },
+                        was_up: up,
+                    };
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                if err.trim().is_empty() {
+                    err = format!("ssh exited: {status}");
+                }
+                return End::Failed {
+                    state: nodes::classify(status.code(), &err),
+                    was_up: up,
+                };
+            }
+            if !up {
+                // the handshake, not just a bound socket: the far end must answer
+                if Connection::connect_to(&self.sock).is_ok() {
+                    up = true;
+                    self.set(NodeState::Connected);
+                } else if started.elapsed() > UP_TIMEOUT {
+                    kill(&mut child);
+                    let error = format!("the tunnel did not answer in {}s", UP_TIMEOUT.as_secs());
+                    return End::Failed {
+                        state: NodeState::Offline {
+                            error,
+                            last_seen: 0,
+                        },
+                        was_up: false,
+                    };
+                }
+            }
+            if tick % 5 == 4 && self.removed() {
+                kill(&mut child);
+                return End::Stop;
+            }
+        }
+        unreachable!("the tick loop only ends by returning")
+    }
+
+    /// Another process (the window, another CLI) already keeps this tunnel up: use it while
+    /// it lasts.
+    /// shortcut: two processes starting at the same moment both run ssh and the later bind
+    /// wins; a shared tunnel per machine would need a broker process, add one if this bites.
+    fn follow_shared(&self) -> End {
+        self.set(NodeState::Connected);
+        loop {
+            if !self.pause(Duration::from_secs(1)) {
+                return End::Stop;
+            }
+            if self.removed() {
+                return End::Stop;
+            }
+            if !Connection::available_at(&self.sock) {
+                return End::Failed {
+                    state: NodeState::Offline {
+                        error: "the shared tunnel closed".into(),
+                        last_seen: 0,
+                    },
+                    was_up: true,
+                };
+            }
+        }
+    }
+}

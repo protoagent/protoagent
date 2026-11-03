@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use protoagent_core::store::{project_exists, project_init, Store};
+use protoagent_core::store::{project_exists, project_init};
 use protoagent_protocol::client::{sock_path, Connection};
 
 #[derive(Parser)]
@@ -10,6 +10,13 @@ use protoagent_protocol::client::{sock_path, Connection};
     about = "менеджер сессий агентной разработки"
 )]
 struct Cli {
+    /// talk to the daemon of this node (`protoagent node ls`) through its SSH tunnel
+    #[arg(long, global = true)]
+    node: Option<String>,
+    /// project folder for commands that name an assignment (default: the current one); with
+    /// `--node`, a path on the node
+    #[arg(long, global = true)]
+    workdir: Option<String>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -44,11 +51,7 @@ enum Cmd {
         no_attach: bool,
     },
     /// подключиться к живому выводу сессии (raw-режим)
-    Attach {
-        name: String,
-        #[arg(long)]
-        workdir: Option<String>,
-    },
+    Attach { name: String },
     /// список заданий
     Ls {
         #[arg(short = 'a', long)]
@@ -80,6 +83,14 @@ enum Cmd {
         kind: String,
         message: Option<String>,
     },
+    /// remote nodes reached over SSH
+    Node {
+        #[command(subcommand)]
+        cmd: NodeCmd,
+    },
+    /// print this machine's daemon socket and protocol version as JSON (run by `node add`
+    /// over ssh); starts the daemon if needed
+    NodeInfo,
     /// запустить демон
     Daemon {
         /// перезапустить работающий демон (сессии поднимутся через resume)
@@ -87,6 +98,26 @@ enum Cmd {
         restart: bool,
     },
 }
+
+#[derive(Subcommand)]
+enum NodeCmd {
+    /// check the node step by step and remember it
+    Add {
+        id: String,
+        /// what ssh gets: an alias from ~/.ssh/config or user@host
+        host: String,
+    },
+    /// forget a node; tunnels to it close
+    Rm { id: String },
+    /// known nodes
+    Ls,
+    /// connect to a known node and print its state
+    Info { id: String },
+}
+
+/// The tunnel of `--node`; dropped before exit so its ssh goes with us.
+static TUNNEL: std::sync::Mutex<Option<protoagent_core::tunnel::Tunnel>> =
+    std::sync::Mutex::new(None);
 
 fn main() {
     let cli = Cli::parse();
@@ -99,7 +130,9 @@ fn main() {
         }
         std::process::exit(0);
     }
-    if let Err(e) = run(cli) {
+    let result = run(cli);
+    drop(TUNNEL.lock().unwrap().take());
+    if let Err(e) = result {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
@@ -152,12 +185,11 @@ fn cwd() -> String {
         .unwrap_or_else(|_| ".".into())
 }
 
-fn store_here() -> Result<Store> {
-    Store::open(&cwd())
-}
-
 fn connect_with_daemon_autostart() -> Result<Connection> {
     use protoagent_core::daemon::{connect_fresh, DaemonBuild};
+    if let Some(t) = TUNNEL.lock().unwrap().as_ref() {
+        return t.connect();
+    }
     let (conn, build) = connect_fresh()?;
     if build == DaemonBuild::Stale {
         eprintln!(
@@ -172,7 +204,95 @@ fn abs_path(dir: &str) -> Result<String> {
     Ok(std::fs::canonicalize(dir)?.to_string_lossy().to_string())
 }
 
+/// Brings up the tunnel of `--node` for the commands that talk to a daemon.
+fn open_node(id: &str) -> Result<()> {
+    let tunnel = protoagent_core::tunnel::Tunnel::start(protoagent_core::nodes::get(id)?, true);
+    if let Err(st) = tunnel.wait_connected(std::time::Duration::from_secs(30)) {
+        bail!("node {id}: {}\n{}", st.word(), st.detail());
+    }
+    *TUNNEL.lock().unwrap() = Some(tunnel);
+    Ok(())
+}
+
+/// An assignment of the project at `wd`, by id or name, as the daemon reads it.
+fn find_assignment(
+    conn: &mut Connection,
+    wd: &str,
+    key: &str,
+) -> Result<protoagent_core::store::Assignment> {
+    protoagent_core::daemon::project(conn, wd, false)?
+        .assignments
+        .into_iter()
+        .find(|a| a.id == key || a.name == key)
+        .ok_or_else(|| anyhow::anyhow!("assignment \"{key}\" not found"))
+}
+
+fn print_step(
+    step: protoagent_core::nodes::Step,
+    r: Result<String, &protoagent_core::nodes::NodeState>,
+) {
+    match r {
+        Ok(s) => println!("  ok    {:<22} {s}", step.label()),
+        Err(st) => {
+            println!("  FAIL  {:<22} {}", step.label(), st.word());
+            for l in st.detail().lines() {
+                println!("        {l}");
+            }
+        }
+    }
+}
+
+fn node_cmd(cmd: NodeCmd) -> Result<()> {
+    use protoagent_core::nodes;
+    match cmd {
+        NodeCmd::Add { id, host } => {
+            if nodes::list()?.iter().any(|n| n.id == id || n.host == host) {
+                bail!("node {id:?} or host {host:?} is already known; `protoagent node rm` first");
+            }
+            let node = nodes::check(&id, &host, &mut print_step)
+                .map_err(|st| anyhow::anyhow!("node {id} not added: {}", st.word()))?;
+            nodes::add(node)?;
+            println!("added node {id}");
+        }
+        NodeCmd::Rm { id } => {
+            if !nodes::remove(&id)? {
+                bail!("no node {id:?}");
+            }
+            println!("removed node {id}");
+        }
+        NodeCmd::Ls => {
+            println!("{:<16} {:<32} SOCKET", "ID", "HOST");
+            for n in nodes::list()? {
+                println!("{:<16} {:<32} {}", n.id, n.host, n.socket);
+            }
+        }
+        NodeCmd::Info { id } => {
+            let n = nodes::get(&id)?;
+            let node = nodes::check(&n.id, &n.host, &mut print_step)
+                .map_err(|st| anyhow::anyhow!("node {id}: {}", st.word()))?;
+            if node.socket != n.socket {
+                println!("note: the node's socket moved to {}", node.socket);
+            }
+            println!("node {id}: connected");
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
+    let remote = cli.node.is_some();
+    if let Some(id) = &cli.node {
+        match cli.command {
+            Cmd::Init { .. }
+            | Cmd::Sync
+            | Cmd::Daemon { .. }
+            | Cmd::Node { .. }
+            | Cmd::NodeInfo
+            | Cmd::Notify { .. } => bail!("this command does not take --node"),
+            _ => open_node(id)?,
+        }
+    }
+    let wd = cli.workdir.clone().unwrap_or_else(cwd);
     match cli.command {
         Cmd::Init { name, description } => {
             let wd = cwd();
@@ -192,12 +312,17 @@ fn run(cli: Cli) -> Result<()> {
             no_attach,
             worktree,
         } => {
-            let workdir = dir.unwrap_or_else(cwd);
-            if !project_exists(&workdir) {
-                bail!("no .protoagent in {workdir} — run `protoagent init` first");
-            }
-            // the daemon has its own cwd: send an absolute path
-            let workdir = abs_path(&workdir)?;
+            let workdir = dir.unwrap_or(wd);
+            // a path on the node is checked by the node's daemon
+            let workdir = if remote {
+                workdir
+            } else {
+                if !project_exists(&workdir) {
+                    bail!("no .protoagent in {workdir} — run `protoagent init` first");
+                }
+                // the daemon has its own cwd: send an absolute path
+                abs_path(&workdir)?
+            };
             let short = new_short();
             let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
             let spec = protoagent_protocol::NewAssignment {
@@ -216,8 +341,10 @@ fn run(cli: Cli) -> Result<()> {
             // без назначенного id его найдёт демон (discovery в фоне)
             let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
             println!("launched {agent} session \"{}\" ({})", a.name, a.id);
-            let info = protoagent_core::store::project_load(&workdir)?;
-            protoagent_core::store::recent_add(&workdir, &info)?;
+            if !remote {
+                let info = protoagent_core::store::project_load(&workdir)?;
+                protoagent_core::store::recent_add(&workdir, &info)?;
+            }
             if !a.worktree.is_empty() {
                 println!("worktree {} on branch {}", a.worktree, a.branch);
             }
@@ -229,17 +356,16 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Open { name, no_attach } => {
             let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::open_assignment(&mut conn, &cwd(), &name)?;
+            let a = protoagent_core::daemon::open_assignment(&mut conn, &wd, &name)?;
             if !no_attach {
                 run_attach(&a.id)?;
             }
             Ok(())
         }
-        Cmd::Attach { name, workdir } => {
-            let wd = workdir.unwrap_or_else(cwd);
-            let store = Store::open(&wd)?;
-            let a = store.get(&name)?;
-            connect_with_daemon_autostart()?.ensure(
+        Cmd::Attach { name } => {
+            let mut conn = connect_with_daemon_autostart()?;
+            let a = find_assignment(&mut conn, &wd, &name)?;
+            conn.ensure(
                 &a.id,
                 &a.agent,
                 &a.workdir,
@@ -272,9 +398,8 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 return Ok(());
             }
-            let store = store_here()?;
-            let assignments = store.list()?;
             let mut conn = connect_with_daemon_autostart()?;
+            let assignments = protoagent_core::daemon::project(&mut conn, &wd, false)?.assignments;
             let infos = conn.list()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&assignments)?);
@@ -303,7 +428,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Rm { name } => {
             let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::delete_assignment(&mut conn, &cwd(), &name)?;
+            let a = protoagent_core::daemon::delete_assignment(&mut conn, &wd, &name)?;
             println!("deleted {}", a.name);
             if !a.worktree.is_empty() {
                 println!(
@@ -319,20 +444,18 @@ fn run(cli: Cli) -> Result<()> {
                 ..Default::default()
             };
             let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::update_assignment(&mut conn, &cwd(), &name, patch)?;
+            let a = protoagent_core::daemon::update_assignment(&mut conn, &wd, &name, patch)?;
             println!("linked {} -> {}", a.name, a.agent_session_id);
             Ok(())
         }
         Cmd::Id { name } => {
-            let store = store_here()?;
-            let a = store.get(&name)?;
+            let a = find_assignment(&mut connect_with_daemon_autostart()?, &wd, &name)?;
             println!("{}", a.agent_session_id);
             Ok(())
         }
         Cmd::Log { name } => {
-            let store = store_here()?;
-            let a = store.get(&name)?;
             let mut conn = connect_with_daemon_autostart()?;
+            let a = find_assignment(&mut conn, &wd, &name)?;
             let mut stream = conn.attach(&a.id)?;
             let mut stdout = std::io::stdout();
             loop {
@@ -344,9 +467,8 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Signal { name, sig } => {
-            let store = store_here()?;
-            let a = store.get(&name)?;
             let mut conn = connect_with_daemon_autostart()?;
+            let a = find_assignment(&mut conn, &wd, &name)?;
             conn.signal(&a.id, sig)?;
             println!("signal {sig} → {name}");
             Ok(())
@@ -357,6 +479,12 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Notify { .. } => Ok(()), // handled in main: it always exits 0
+        Cmd::Node { cmd } => node_cmd(cmd),
+        Cmd::NodeInfo => {
+            let info = protoagent_core::nodes::NodeInfo::here()?;
+            println!("{}", serde_json::to_string(&info)?);
+            Ok(())
+        }
         Cmd::Daemon { restart: true } => {
             protoagent_protocol::client::restart_daemon()?;
             println!("daemon restarted; running sessions resume");
@@ -511,8 +639,13 @@ fn reattach(
             return Some(stream);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
-        if let Err(std::sync::mpsc::TryRecvError::Disconnected) = rx.try_recv() {
-            return None;
+        // keys typed while away are dropped, not replayed into the agent on return
+        loop {
+            match rx.try_recv() {
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            }
         }
     }
 }
