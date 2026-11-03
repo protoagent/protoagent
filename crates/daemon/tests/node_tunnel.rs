@@ -17,6 +17,10 @@ const FWD: &str = r#"
 import os, socket, sys, threading
 a = sys.argv
 local, remote = a[a.index('-L') + 1].split(':', 1)
+# real ssh writes a line per channel it cannot open; unread, a full pipe blocks it
+if os.path.exists(os.path.join(os.path.dirname(a[0]), 'noisy')):
+    sys.stderr.write('channel 2: open failed: connect failed\n' * 6000)
+    sys.stderr.flush()
 try:
     os.unlink(local)
 except OSError:
@@ -41,7 +45,13 @@ def pipe(x, y):
 while True:
     c, _ = srv.accept()
     u = socket.socket(socket.AF_UNIX)
-    u.connect(remote)
+    try:
+        u.connect(remote)
+    except OSError as e:
+        # as ssh: the channel fails, the tunnel stays
+        sys.stderr.write('channel 3: open failed: connect failed: %s\n' % e)
+        c.close()
+        continue
     threading.Thread(target=pipe, args=(c, u), daemon=True).start()
     threading.Thread(target=pipe, args=(u, c), daemon=True).start()
 "#;
@@ -103,18 +113,24 @@ fn add_states_and_tunnel_reconnect() {
     );
     std::env::set_var("PATH", path);
 
-    let err = std::fs::File::create(node_home.join("daemon.err")).unwrap();
-    let node = Command::new(env!("CARGO_BIN_EXE_protoagentd"))
-        .env("PROTOAGENT_HOME", &node_home)
-        .env_remove("PROTOAGENT_RESUME_ON_START")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(err)
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let _cleanup = Cleanup {
-        node,
+    let node_daemon = || {
+        let err = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(node_home.join("daemon.err"))
+            .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_protoagentd"))
+            .env("PROTOAGENT_HOME", &node_home)
+            .env_remove("PROTOAGENT_RESUME_ON_START")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(err)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    let mut cleanup = Cleanup {
+        node: node_daemon(),
         dir: dir.clone(),
     };
     let node_sock = node_home.join("daemon.sock");
@@ -261,6 +277,42 @@ esac
         seq.windows(2).all(|w| w[1] == w[0] + 1),
         "no line lost or repeated across the reconnect: {seq:?}"
     );
+
+    // a noisy ssh: 200 KB on stderr before it serves; read as it comes, the tunnel comes up
+    std::fs::write(bin.join("noisy"), "").unwrap();
+    let pid: i32 = std::fs::read_to_string(bin.join("ssh.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: plain integers; the pid is our fake ssh.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    wait_for(
+        "reconnect through a noisy ssh",
+        Duration::from_secs(30),
+        || {
+            let new = std::fs::read_to_string(bin.join("ssh.pid")).unwrap_or_default();
+            new.trim() != pid.to_string() && tunnel.state() == NodeState::Connected
+        },
+    );
+    assert!(tunnel.connect().is_ok());
+    std::fs::remove_file(bin.join("noisy")).unwrap();
+
+    // the node's daemon dies, ssh lives on: the health check takes the tunnel down, and it
+    // comes back once the daemon is up again (in real life `node-info` on reconnect starts it)
+    // SAFETY: plain integers; the pid is the node daemon we started.
+    unsafe { libc::kill(cleanup.node.id() as i32, libc::SIGTERM) };
+    let _ = cleanup.node.wait();
+    wait_for("dead node daemon noticed", Duration::from_secs(20), || {
+        tunnel.state() != NodeState::Connected
+    });
+    cleanup.node = node_daemon();
+    wait_for(
+        "tunnel back to the new daemon",
+        Duration::from_secs(40),
+        || tunnel.state() == NodeState::Connected,
+    );
+    assert!(tunnel.connect().and_then(|mut c| c.list()).is_ok());
 
     // removing the node closes its tunnel
     let pid: i32 = std::fs::read_to_string(bin.join("ssh.pid"))
