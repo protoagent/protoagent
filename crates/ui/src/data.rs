@@ -98,6 +98,8 @@ pub struct HomeData {
     pub cards: Vec<HomeCard>,
     pub daemon_ok: bool,
     pub health: Option<protoagent_protocol::Health>,
+    /// The daemon answers but cannot list projects (an old build): why the list is empty
+    pub projects_error: Option<String>,
 }
 
 impl HomeData {
@@ -130,14 +132,18 @@ pub fn load_home(daemon: Vec<SessionInfo>) -> HomeData {
         .ok()
         .and_then(|r| r.data)
         .and_then(|d| serde_json::from_value(d).ok());
-    // the daemon is the one reader: down or too old, the list stays empty and `daemon_ok` says why
-    let projects = conn
-        .and_then(|mut c| protoagent_core::daemon::projects(&mut c))
-        .unwrap_or_default();
+    // the daemon is the one reader: down, the list stays empty and `daemon_ok` says why; up
+    // but too old to know `projects`, `projects_error` does
+    let (projects, projects_error) =
+        match conn.and_then(|mut c| protoagent_core::daemon::projects(&mut c)) {
+            Ok(p) => (p, None),
+            Err(e) => (Vec::new(), daemon_ok.then(|| format!("{e:#}"))),
+        };
     HomeData {
         cards: projects.into_iter().map(|p| card(p, &daemon)).collect(),
         daemon_ok,
         health,
+        projects_error,
     }
 }
 

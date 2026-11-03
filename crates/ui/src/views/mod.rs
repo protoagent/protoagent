@@ -59,15 +59,23 @@ pub fn shell(app: &App) -> El<'_> {
         main = main.push(drag_handle(true));
     }
     // the first slot stays when empty: the banner must not shift `center` in the widget tree
-    let notice: El = if app.daemon_ok {
-        column![].into()
-    } else {
+    let notice: El = if !app.daemon_ok {
         components::banner(
             "Daemon is not running",
             "Sessions keep their state on disk and resume on start.",
             "Start daemon",
             Msg::StartDaemon,
         )
+    } else if app.home.projects_error.is_some() {
+        // after an update the old daemon cannot list projects: the empty list is not "no projects"
+        components::banner(
+            "Daemon cannot list projects",
+            "It runs an older build. Restart it; sessions resume.",
+            "Restart daemon",
+            Msg::RestartDaemon,
+        )
+    } else {
+        column![].into()
     };
     main = main.push(
         container(column![notice, center])
