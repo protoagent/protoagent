@@ -1,0 +1,182 @@
+//! What to fetch: PR / issue URLs and branches as query targets, and the git checkouts they
+//! come from.
+
+use std::process::{Command, Stdio};
+
+/// One alias of the batched query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Pr {
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+    Issue {
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+    /// PRs opened from `branch` (open or merged): a session's own PRs.
+    Head {
+        owner: String,
+        repo: String,
+        branch: String,
+    },
+}
+
+impl Target {
+    /// `https://github.com/<owner>/<repo>/(pull|issues)/<n>…` → a PR / issue target.
+    pub fn from_url(url: &str) -> Option<Self> {
+        let rest = url.strip_prefix("https://github.com/")?;
+        let mut it = rest.split(['/', '#', '?']);
+        let (owner, repo, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        let (owner, repo) = (owner.to_string(), repo.to_string());
+        if owner.is_empty() || repo.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let number = n.parse().ok()?;
+        match kind {
+            "pull" => Some(Self::Pr {
+                owner,
+                repo,
+                number,
+            }),
+            "issues" => Some(Self::Issue {
+                owner,
+                repo,
+                number,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Cache key: the canonical URL (for PR / issue artifacts, the artifact URL itself).
+    pub fn key(&self) -> String {
+        match self {
+            Self::Pr {
+                owner,
+                repo,
+                number,
+            } => format!("https://github.com/{owner}/{repo}/pull/{number}"),
+            Self::Issue {
+                owner,
+                repo,
+                number,
+            } => format!("https://github.com/{owner}/{repo}/issues/{number}"),
+            Self::Head {
+                owner,
+                repo,
+                branch,
+            } => format!("https://github.com/{owner}/{repo}/tree/{branch}"),
+        }
+    }
+}
+
+/// `https://github.com/<owner>/<repo>/(pull|issues)/<n>…` → `repo#n`.
+pub fn short_ref(url: &str) -> Option<String> {
+    match Target::from_url(url)? {
+        Target::Pr { repo, number, .. } | Target::Issue { repo, number, .. } => {
+            Some(format!("{repo}#{number}"))
+        }
+        Target::Head { .. } => None,
+    }
+}
+
+/// `origin` remote URL (ssh, https, `ssh://`) → (owner, repo) when it is on github.com.
+pub fn parse_remote(url: &str) -> Option<(String, String)> {
+    let (_, rest) = url.trim().split_once("github.com")?;
+    let rest = rest.strip_prefix([':', '/'])?.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    let ok = !owner.is_empty() && !repo.is_empty() && !repo.contains('/');
+    ok.then(|| (owner.to_string(), repo.to_string()))
+}
+
+/// GitHub (owner, repo) of the git checkout at `dir`, from its `origin` remote.
+/// shortcut: `origin` only; a fork whose PRs go to `upstream` is not found — read the
+/// other remotes if that comes up.
+pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(())?;
+    parse_remote(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Current branch of the checkout at `dir`; None when detached or not a git checkout.
+pub fn branch_of(dir: &std::path::Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_targets_and_short_refs() {
+        assert_eq!(
+            Target::from_url("https://github.com/mikeshukshin/protoagent/pull/45"),
+            Some(Target::Pr {
+                owner: "mikeshukshin".into(),
+                repo: "protoagent".into(),
+                number: 45
+            })
+        );
+        let issue = Target::from_url("https://github.com/o/r/issues/7#issuecomment-1").expect("ok");
+        assert_eq!(issue.key(), "https://github.com/o/r/issues/7");
+        assert_eq!(Target::from_url("https://github.com/o/r/pull/x"), None);
+        assert_eq!(Target::from_url("https://github.com/o/r/tree/main"), None);
+        assert_eq!(
+            short_ref("https://github.com/mikeshukshin/protoagent/pull/45").as_deref(),
+            Some("protoagent#45")
+        );
+        assert_eq!(
+            short_ref("https://github.com/o/r/issues/7#issuecomment-1").as_deref(),
+            Some("r#7")
+        );
+        assert_eq!(short_ref("https://example.com/x"), None);
+    }
+
+    #[test]
+    fn remotes() {
+        let want = Some(("o".to_string(), "r".to_string()));
+        assert_eq!(parse_remote("git@github.com:o/r.git\n"), want);
+        assert_eq!(parse_remote("https://github.com/o/r"), want);
+        assert_eq!(parse_remote("https://x@github.com/o/r.git/"), want);
+        assert_eq!(parse_remote("ssh://git@github.com/o/r.git"), want);
+        assert_eq!(parse_remote("git@gitlab.com:o/r.git"), None);
+        assert_eq!(parse_remote("https://github.com/o"), None);
+    }
+
+    #[test]
+    fn branch_of_reads_the_checkout() {
+        let dir = std::env::temp_dir().join(format!("pa-branch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |a: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(a)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(branch_of(&dir.join("nope")), None);
+        git(&["init", "-q", "-b", "feat/z"]);
+        assert_eq!(branch_of(&dir).as_deref(), Some("feat/z"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
