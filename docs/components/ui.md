@@ -14,8 +14,9 @@ Milestone: M3 (дашборд) / M4 (терминал) / M6 (fleet-рельс, �
 по watch, `project` при открытии и обновлении проекта), а не из файлов; см. fleet.md, этап 2.
 Ветки сессий и статус GitHub тоже считает демон своим `git` и своим токеном: ветки — в
 `project`, PR/issue — запрос `github` раз в Tick (`app/gh.rs`), Merge и CI-лог — `github_pr` /
-`github_merge` / `github_ci_log` (`app/prs.rs`); см. fleet.md, этап 3. Старый демон — прежний
-локальный опрос с токеном окна (до этапа 4).
+`github_merge` / `github_ci_log` (`app/prs.rs`); см. fleet.md, этап 3. Своего GitHub-клиента и
+фолбэков на файлы у UI нет (убраны на этапе 4): демон недоступен — виды держат последний ответ
+и показывают «демон недоступен».
 
 ## Каркас (layout)
 
@@ -31,7 +32,8 @@ Milestone: M3 (дашборд) / M4 (терминал) / M6 (fleet-рельс, �
 └──────────┴────────────────────────────────┴───────────────┘
 ```
 
-- Экраны: `Screen { Home, Project(path), Terminal }`; вкладки и панели терминалов — в
+- Экраны: `Screen { Home, Project(path), Terminal, Prs(path, id), Settings(SettingsPage) }`;
+  вкладки и панели терминалов — в
   `Workspace` (`workspace.rs`, `pane_grid`): одна сессия — не больше чем в одной панели;
   закрыть панель = отсоединиться, агент живёт в демоне.
 - Рельс и инспектор сворачиваются (Ctrl+B / Ctrl+I), ширина тянется мышью; сессии в
@@ -45,18 +47,33 @@ Milestone: M3 (дашборд) / M4 (терминал) / M6 (fleet-рельс, �
 
 `main.rs`: `Screen`, `Msg`, `App`, `update`/`view`/`subscription`. `App::handle`
 раскидывает `Msg` по доменным обработчикам в `app/*.rs`: `daemon` (Tick, список сессий,
-старт/рестарт демона), `view` (панели, плотность, вкладки инспектора), `keys` (таблица
-хоткеев `HOTKEYS`, ввод в терминал), `nav` (Home/проект/папка), `sessions` (создание,
-adopt/fork разговора, stop/restart/pin/delete, бюджет), `term` (вывод/ввод/копирование),
-`panes` (вкладки, сплиты, фокус), `palette`, `modal`, `window` (буфер обмена, URL, рестарт
-UI, скриншоты).
+старт/рестарт демона), `view` (панели, плотность, вкладки инспектора), `keys` (ввод: клавиши
+действий из `keys_table`, остальное — в терминал), `nav` (Home/проект/папка), `sessions`
+(создание, adopt/fork разговора, stop/restart/pin/delete, бюджет), `term`
+(вывод/ввод/копирование), `panes` (вкладки, сплиты, фокус), `palette`, `modal`, `window`
+(буфер обмена, URL, рестарт UI, скриншоты), `gh` (статус GitHub от ноды, `Gh`), `prs` (экран
+PR, `PrsUi`), `roles` (вкладка и редактор ролей), `drag` (перетаскивание в рельсе). Очередь и
+peek — `handle_queue` в `views/queue.rs`.
+
+Сгруппированные части состояния — своя структура и свой `Msg`:
+
+| Состояние | Сообщение | Обработчик |
+|---|---|---|
+| `App.prefs: data::Prefs` (настройки, ключи верхнего уровня `ui.json`) | `Msg::Pref(PrefMsg)` | `Prefs::update` — видит только `Prefs`; `ui.json` пишет `App::update` после него |
+| `App.drag: RailDrag` (перенос и hover в рельсе; порядок — `App::order` / `project_order`) | `Msg::Drag(DragMsg)` | `App::handle_drag` (`app/drag.rs`) |
+
+Остальное (раскладка, рельс, peek, экран PR, роли) — пока поля `App`; план —
+`components/refactor.md`, B1.
 
 - IO — через `Task::perform` и потоки воркеров; в UI-поток только готовые `Msg`.
   Никаких блокирующих вызовов в update/view.
-- Список сессий демон пушит (`watch`-поток, реконнект через 1.5с); файлы (assignments,
-  артефакты, ресурсы) опрашиваются по Tick раз в 2с.
+- Список сессий демон пушит (`watch`-поток, реконнект через 1.5с); проекты, задания,
+  артефакты и `health` — запросы к демону по Tick раз в 2с (`data::load_home`).
 - Каждый открытый терминал — свой воркер-поток (`termworker.rs`): attach, разбор вывода
-  вне UI-потока, ввод/resize в PTY, реконнект по cursor (см. terminal.md).
+  вне UI-потока, ввод/resize в PTY, реконнект по cursor (см. terminal.md). Воркер — машина
+  фаз `Phase`: `Attach` → `Stream` → (`Backoff` → `Attach`) / `Exited` (ждёт клавишу) /
+  `Gone` (сессия удалена — панель закрывается) / `Done` (подписка закрыта); каждая фаза
+  возвращает следующую, `worker_loop` их диспатчит.
 - Демон на старой сборке: `core::client::daemon::connect_fresh`; рестарт — кнопкой в шапке.
 
 ## Командная палитра
@@ -69,8 +86,8 @@ UI, скриншоты).
 
 ## Диалог папки
 
-`zenity --file-selection --directory` в `spawn_blocking` — не блокирует UI. Нет zenity —
-ошибка в событиях.
+Linux: `zenity --file-selection --directory` в `spawn_blocking` — не блокирует UI. Нет
+zenity — ошибка в событиях. macOS: NSOpenPanel через `rfd` (см. macos.md, этап 4).
 
 ## Стиль/шрифт
 
