@@ -35,7 +35,7 @@ pub(super) fn inspector(app: &App) -> El<'_> {
         .into(),
     };
     container(body)
-        .width(app.insp_w)
+        .width(app.layout.insp_w)
         .height(Length::Fill)
         .into()
 }
@@ -49,16 +49,17 @@ struct Pr<'a> {
 fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let info = p.info_of(&a.id);
     let state = p.dot_status(a);
+    let node = &p.key().node;
     let prs: Vec<Pr> = app
-        .session_prs(a)
+        .session_prs(node, a)
         .into_iter()
         .map(|st| Pr {
             st,
-            class: app.pr_class(a, st),
+            class: app.pr_class(node, a, st),
         })
         .collect();
     // the row's "why" names the session's own open PR
-    let own_pr = app.own_pr(a).and_then(adapt::pr_view);
+    let own_pr = app.own_pr(node, a).and_then(adapt::pr_view);
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
     let open_term = Msg::OpenTerminal {
         project: p.key(),
@@ -87,7 +88,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .copied()
         .filter(|x| x.kind != "pr" || !prs.iter().any(|p| p.st.url == x.url))
         // no proof and GitHub has no such PR: a quote; with proof it is a repo we can't see
-        .filter(|x| x.proven || !app.gh_missing(&x.url))
+        .filter(|x| x.proven || !app.gh_missing(node, &x.url))
         .collect();
     // as in the mockup: links under the PRs, not mixed by age
     others.sort_by_key(|x| kind_rank(&x.kind));
@@ -205,7 +206,7 @@ fn artifacts<'a>(
     if show("pr") {
         let summary = github::summarize(&prs.iter().map(|x| x.class).collect::<Vec<_>>());
         col = col.push(if summary.reviewer {
-            reviewer(app, prs, &summary.needs_action)
+            reviewer(app, &p.key().node, prs, &summary.needs_action)
         } else {
             pr_area(app, p, a, prs, &summary.needs_action)
         });
@@ -221,14 +222,16 @@ fn artifacts<'a>(
         let list: Vec<&Pr> = prs.iter().filter(closed).collect();
         col = pr_section(col, "Closed", &list, &session);
     }
+    let node = &p.key().node;
     for x in others.iter().filter(|x| show(&x.kind)) {
-        col = col.push(art_row(app, x));
+        col = col.push(art_row(app, node, x));
     }
     // the PR block already names the problem when there is nothing else to show
-    if app.gh.problem.is_none() || app.session_prs(a).is_empty() {
+    let gh = app.gh(node);
+    if gh.problem.is_none() || app.session_prs(node, a).is_empty() {
         return col.into();
     }
-    col.push(t(app.gh.status_line(), T_META, FG_3)).into()
+    col.push(t(gh.status_line(), T_META, FG_3)).into()
 }
 
 /// A labelled list of PRs outside the groups; a closed PR has no `PrView` state, so its row
@@ -382,9 +385,11 @@ fn no_own_prs<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, prs: &[P
             .iter()
             .filter(|x| x.assign == a.id && x.kind == "pr")
     };
-    let pending = pr_art().any(|x| app.gh_status(&x.url).is_none());
+    let node = &p.key().node;
+    let pending = pr_art().any(|x| app.gh_status(node, &x.url).is_none());
     let has_pr_art = pr_art().next().is_some();
-    state_block(match (&app.gh.problem, &app.gh.viewer) {
+    let gh = app.gh(node);
+    state_block(match (&gh.problem, &gh.viewer) {
         (Some(e), _) => Block::Empty {
             title: crate::app::gh_problem_title(e).into(),
             why: e.to_string(),
@@ -453,10 +458,10 @@ fn pr_card<'a>(
         legend
     ]
     .spacing(SP3);
-    let all_prs = Msg::OpenPrs {
+    let all_prs = Msg::Pr(PrMsg::Open {
         project: p.key(),
         session: p.key().session(&a.id),
-    };
+    });
     let statuses: Vec<&Status> = prs.iter().map(|x| x.st).collect();
     let classes: Vec<Class> = prs.iter().map(|x| x.class).collect();
     let todo = todo_lines(&statuses, &classes, need);
@@ -631,8 +636,8 @@ fn todo_line<'a>(what: String, tail: String) -> El<'a> {
 
 /// Reviewer session (no PRs of its own, reviewed some): verdict counts, re-reviews, the
 /// reviewed PRs with our latest verdict.
-fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
-    let me = app.gh.login();
+fn reviewer<'a>(app: &'a App, node: &crate::NodeId, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
+    let me = app.gh(node).login();
     let rv: Vec<(&Pr, Verdict, &str)> = prs
         .iter()
         .filter(|x| x.class.relation == Relation::Reviewed)
@@ -783,19 +788,19 @@ fn my_review<'s>(st: &'s Status, me: &str) -> (Verdict, &'s str) {
 }
 
 /// A non-PR artifact (or a PR / issue that is not a session PR) as a row.
-fn art_row<'a>(app: &'a App, x: &'a UiArtifact) -> El<'a> {
+fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact) -> El<'a> {
     let icon = ART_KINDS
         .iter()
         .find(|(k, ..)| *k == x.kind)
         .map_or("◇", |(_, i, _)| *i);
     if let Some(r) = github::short_ref(&x.url) {
-        let sub = match app.gh_status(&x.url) {
+        let sub = match app.gh_status(node, &x.url) {
             Some(Some(st)) => st.title.clone(),
-            Some(None) if app.gh_missing(&x.url) => {
-                format!("no access for @{}", app.gh.login())
+            Some(None) if app.gh_missing(node, &x.url) => {
+                format!("no access for @{}", app.gh(node).login())
             }
             Some(None) => "status unavailable".into(),
-            None => match &app.gh.problem {
+            None => match &app.gh(node).problem {
                 Some(p) => format!("no status: {p}"),
                 None => "loading…".into(),
             },
@@ -902,7 +907,7 @@ impl App {
         if !tail_stale(&self.insp_tail, &key) {
             return Task::none();
         }
-        let (name, d) = (a.id.clone(), self.daemon.clone());
+        let (name, d) = (a.id.clone(), crate::Daemon::for_node(&p.key().node));
         self.insp_tail = (key.clone(), Vec::new());
         crate::perform(
             move || {

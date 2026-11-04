@@ -360,10 +360,10 @@ impl Worker {
 
 /// Subscription that runs the worker of one pane; dropped by iced when the pane closes,
 /// which closes the channel and ends the worker.
-pub fn subscription(t: &crate::TermScreen, daemon: &Daemon) -> iced::Subscription<Msg> {
+pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
     let (key, path) = (t.session.clone(), t.project.path.clone());
     let shared = Arc::clone(&t.shared);
-    let daemon = daemon.clone();
+    let daemon = Daemon::for_node(&key.node);
     let sub = TermSub {
         key,
         path,

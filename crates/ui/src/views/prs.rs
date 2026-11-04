@@ -15,17 +15,17 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
                 .spacing(theme::SP_S)
                 .align_y(Alignment::Center),
             false,
-            Msg::PrMergedTab(icon == "merged"),
+            Msg::Pr(PrMsg::MergedTab(icon == "merged")),
         )
         .into()
     };
-    let (open, merged) = app.pr_counts(id);
+    let (open, merged) = app.pr_counts(session);
     let head = row![
         tab("pr", open, "Open", !app.prs.merged),
         tab("merged", merged, "Merged", app.prs.merged)
     ]
     .spacing(SP4);
-    let list = app.pr_rows(id);
+    let list = app.pr_rows(session);
     let rows: Vec<El<'a>> = list
         .iter()
         .enumerate()
@@ -37,7 +37,12 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
                 action_off: adapt::action_off(v, st),
                 ..Default::default()
             };
-            pr_row(v, o, Msg::PrSelect(i), adapt::pr_action(v, st, session))
+            pr_row(
+                v,
+                o,
+                Msg::Pr(PrMsg::Select(i)),
+                adapt::pr_action(v, st, session),
+            )
         })
         .collect();
     let body: El<'a> = if rows.is_empty() && open + merged == 0 {
@@ -61,7 +66,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         .and_then(|p| p.assignments.iter().find(|a| a.id == id))
         .map_or_else(String::new, |a| a.name.clone());
     let search = text_input("Filter by title or #number", &app.prs.query)
-        .on_input(Msg::PrQuery)
+        .on_input(|q| Msg::Pr(PrMsg::Query(q)))
         .size(T_BODY)
         .padding([SP1, SP3])
         .width(260)

@@ -53,7 +53,11 @@ pub(super) fn header(app: &App) -> El<'_> {
 
     container(
         row![
-            toggle("◧", app.rail_open, Msg::ToggleRail),
+            toggle(
+                "◧",
+                app.layout.rail_open,
+                Msg::Layout(LayoutMsg::ToggleRail)
+            ),
             brand,
             container(search).padding(Padding::ZERO.left(SP4)),
             space::horizontal(),
@@ -68,7 +72,11 @@ pub(super) fn header(app: &App) -> El<'_> {
             ),
             btn("↻", Kind::Quiet, false, None, Msg::RestartUi),
             btn("⚙", Kind::Quiet, false, None, Msg::OpenSettings),
-            toggle("◨", app.inspector_open, Msg::ToggleInspector),
+            toggle(
+                "◨",
+                app.layout.inspector_open,
+                Msg::Layout(LayoutMsg::ToggleInspector)
+            ),
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),
@@ -114,19 +122,20 @@ fn attention(app: &App) -> El<'_> {
             ),
             ..Default::default()
         })
-        .on_press(Msg::ToggleQueue)
+        .on_press(Msg::Queue(QueueMsg::Toggle))
         .into()
 }
 
-/// Daemon state: mark + memory (zombies when any), or why it is not running + the fix.
+/// Local daemon state: mark + memory (zombies when any), or why it is not running + the fix.
 fn daemon(app: &App) -> El<'_> {
+    let local = app.local();
     let mut r = row![].spacing(SP2).align_y(Alignment::Center);
-    if !app.daemon_ok {
+    if !local.ok {
         r = r
             .push(state_mark(SessionState::Error))
             .push(t("daemon stopped", T_META, FG_2))
             .push(btn("Start", Kind::Normal, true, None, Msg::StartDaemon));
-    } else if app.daemon_stale {
+    } else if local.stale {
         r = r
             .push(state_mark(SessionState::Waiting))
             .push(t("daemon · old build", T_META, FG_2))
@@ -140,7 +149,7 @@ fn daemon(app: &App) -> El<'_> {
     } else {
         let mut s = "daemon".to_string();
         // §4.5.6 health: daemon memory always, zombies only when there are any
-        if let Some(h) = &app.home.health {
+        if let Some(h) = &local.home.health {
             s += &format!(" · {}", mb(h.daemon_rss_kb));
             if h.zombies > 0 {
                 s += &format!(" · {} zombies", h.zombies);

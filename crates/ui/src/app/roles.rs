@@ -3,25 +3,75 @@
 use crate::*;
 use iced::widget::text_editor;
 use protoagent_core::roles::{self, Role};
+use std::collections::BTreeSet;
+
+/// Roles tab and role editor messages, `Msg::Role`.
+#[derive(Debug, Clone)]
+pub enum RoleMsg {
+    /// role editor; role None: a new role
+    Edit {
+        project: ProjectKey,
+        role: Option<String>,
+    },
+    Query(String),
+    Agent(String),
+    Worktree(bool),
+    Mem(String),
+    Launch(data::LaunchOpts),
+    Extra(String),
+    Prompt(text_editor::Action),
+    /// `start`: Save & start
+    Save {
+        start: bool,
+    },
+    Star {
+        project: ProjectKey,
+        role: String,
+    },
+    /// a live session of the role is opened instead
+    Start {
+        project: ProjectKey,
+        role: String,
+    },
+    /// the session started, or why not
+    Started {
+        project: ProjectKey,
+        role: String,
+        result: Result<SessionKey, String>,
+    },
+    Delete,
+}
+
+/// Roles state of the window; the editor's other fields are `App::fields`, like every modal.
+#[derive(Default)]
+pub struct RolesUi {
+    /// prompt of the role editor
+    pub prompt: text_editor::Content,
+    pub query: String,
+    /// the project `query` was typed in: other projects start with an empty search
+    pub query_project: Option<ProjectKey>,
+    /// roles whose session is being created
+    pub starting: BTreeSet<String>,
+}
 
 impl App {
     /// The role search of this project.
     pub(crate) fn role_query_of(&self, project: &ProjectKey) -> &str {
-        if self.role_query_project.as_ref() == Some(project) {
-            &self.role_query
+        if self.roles.query_project.as_ref() == Some(project) {
+            &self.roles.query
         } else {
             ""
         }
     }
 
-    pub(crate) fn handle_roles(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_roles(&mut self, msg: RoleMsg) -> Task<Msg> {
         match msg {
-            Msg::RoleQuery(q) => {
-                self.role_query_project = self.current_project();
-                self.role_query = q;
+            RoleMsg::Query(q) => {
+                self.roles.query_project = self.current_project();
+                self.roles.query = q;
                 Task::none()
             }
-            Msg::ModalRole { project, role } => {
+            RoleMsg::Edit { project, role } => {
                 let r = role.as_ref().and_then(|id| {
                     self.states
                         .get(&project)?
@@ -50,7 +100,7 @@ impl App {
                         ..Default::default()
                     },
                 };
-                self.role_prompt =
+                self.roles.prompt =
                     text_editor::Content::with_text(r.map_or("", |r| r.prompt.as_str()));
                 self.modal = Some(modal::Kind::Role {
                     project,
@@ -59,31 +109,31 @@ impl App {
                 });
                 modal_focus()
             }
-            Msg::RoleAgent(v) => {
+            RoleMsg::Agent(v) => {
                 self.fields.agent = v;
                 Task::none()
             }
-            Msg::RoleWorktree(v) => {
+            RoleMsg::Worktree(v) => {
                 self.fields.worktree = v;
                 Task::none()
             }
-            Msg::RoleMem(v) => {
+            RoleMsg::Mem(v) => {
                 self.fields.mem = v;
                 Task::none()
             }
-            Msg::RoleLaunch(o) => {
+            RoleMsg::Launch(o) => {
                 self.fields.launch = o;
                 Task::none()
             }
-            Msg::RoleExtra(v) => {
+            RoleMsg::Extra(v) => {
                 self.fields.launch.extra_args = v;
                 Task::none()
             }
-            Msg::RolePrompt(a) => {
-                self.role_prompt.perform(a);
+            RoleMsg::Prompt(a) => {
+                self.roles.prompt.perform(a);
                 Task::none()
             }
-            Msg::RoleSave { start } => {
+            RoleMsg::Save { start } => {
                 let Some(modal::Kind::Role { project, role, .. }) = self.modal.clone() else {
                     return Task::none();
                 };
@@ -95,7 +145,7 @@ impl App {
                     id: role.unwrap_or_default(),
                     name: f.name.trim().to_string(),
                     agent: f.agent.clone(),
-                    prompt: self.role_prompt.text().trim_end().to_string(),
+                    prompt: self.roles.prompt.text().trim_end().to_string(),
                     args: f.launch.args(&f.agent),
                     worktree: f.worktree,
                     mem_max: f.mem.trim().to_uppercase(),
@@ -107,14 +157,14 @@ impl App {
                 perform(
                     move || roles::save(&p2, role),
                     move |r| match r {
-                        Ok(role) if start => Msg::RoleStart { project, role },
+                        Ok(role) if start => Msg::Role(RoleMsg::Start { project, role }),
                         Ok(_) => Msg::Done(Ok(format!("saved role {name}")), None),
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
                     },
                 )
                 .chain(refresh)
             }
-            Msg::RoleStar { project, role } => {
+            RoleMsg::Star { project, role } => {
                 let refresh = self.refresh(&project);
                 perform(
                     move || roles::toggle_star(&project.path, &role).map(|_| String::new()),
@@ -122,7 +172,7 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::RoleDelete => {
+            RoleMsg::Delete => {
                 // irreversible and the prompt can be long: the first press only arms the button
                 if !self.fields.confirm {
                     self.fields.confirm = true;
@@ -143,7 +193,7 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::RoleStart { project, role } => {
+            RoleMsg::Start { project, role } => {
                 // a role has one live session: pressing again goes to it
                 let live = self
                     .states
@@ -153,25 +203,31 @@ impl App {
                 if let Some(session) = live {
                     return Task::done(Msg::OpenTerminal { project, session });
                 }
-                if !self.role_starting.insert(role.clone()) {
+                if !self.roles.starting.insert(role.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile
                 }
-                let (p2, r2, d) = (project.path.clone(), role.clone(), self.daemon.clone());
+                let (p2, r2, d) = (
+                    project.path.clone(),
+                    role.clone(),
+                    Daemon::for_node(&project.node),
+                );
                 perform(
                     move || start_role(&d, &p2, &r2).map_err(|e| format!("{e:#}")),
-                    move |r| Msg::RoleStarted {
-                        result: r.map(|id| project.session(id)),
-                        project,
-                        role,
+                    move |r| {
+                        Msg::Role(RoleMsg::Started {
+                            result: r.map(|id| project.session(id)),
+                            project,
+                            role,
+                        })
                     },
                 )
             }
-            Msg::RoleStarted {
+            RoleMsg::Started {
                 project,
                 role,
                 result,
             } => {
-                self.role_starting.remove(&role);
+                self.roles.starting.remove(&role);
                 let refresh = self.refresh(&project);
                 match result {
                     Ok(session) => {
@@ -182,7 +238,6 @@ impl App {
                 }
                 refresh
             }
-            _ => Task::none(),
         }
     }
 }
@@ -243,4 +298,74 @@ pub(crate) fn pin_as_role(
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a role message may change, and the rest it must not.
+    #[derive(Debug, PartialEq)]
+    struct Snap {
+        query: String,
+        query_project: Option<ProjectKey>,
+        prompt: String,
+        starting: BTreeSet<String>,
+        fields: modal::Fields,
+        modal_open: bool,
+        screen: Screen,
+        ui: data::UiState,
+    }
+
+    fn snap(app: &App) -> Snap {
+        Snap {
+            query: app.roles.query.clone(),
+            query_project: app.roles.query_project.clone(),
+            prompt: app.roles.prompt.text(),
+            starting: app.roles.starting.clone(),
+            fields: app.fields.clone(),
+            modal_open: app.modal.is_some(),
+            screen: app.screen.clone(),
+            ui: app.ui_state(),
+        }
+    }
+
+    /// The tab and editor inputs write `App::roles` or the editor's `App::fields` alone.
+    #[test]
+    fn input_msgs_touch_only_the_roles_state() {
+        type Change = fn(&mut Snap);
+        let typed = text_editor::Action::Edit(text_editor::Edit::Insert('x'));
+        let opts = data::LaunchOpts {
+            extra_args: "--y".into(),
+            ..Default::default()
+        };
+        let cases: [(RoleMsg, Change); 7] = [
+            (RoleMsg::Query("q".into()), |s| {
+                s.query = "q".into();
+                s.query_project = Some(ProjectKey::local("/p"));
+            }),
+            (RoleMsg::Prompt(typed), |s| s.prompt = "x".into()),
+            (RoleMsg::Agent("codex".into()), |s| {
+                s.fields.agent = "codex".into()
+            }),
+            (RoleMsg::Worktree(true), |s| s.fields.worktree = true),
+            (RoleMsg::Mem("4G".into()), |s| s.fields.mem = "4G".into()),
+            (RoleMsg::Launch(opts), |s| {
+                s.fields.launch.extra_args = "--y".into()
+            }),
+            (RoleMsg::Extra("--x".into()), |s| {
+                s.fields.launch.extra_args = "--x".into()
+            }),
+        ];
+        for (msg, change) in cases {
+            let mut app = App {
+                screen: Screen::Project(ProjectKey::local("/p")),
+                ..App::default()
+            };
+            let mut want = snap(&app);
+            change(&mut want);
+            let _ = app.update(Msg::Role(msg.clone()));
+            assert_eq!(snap(&app), want, "{msg:?}");
+        }
+    }
 }

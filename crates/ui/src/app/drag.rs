@@ -57,7 +57,8 @@ impl App {
                     return Task::none();
                 };
                 // the rail lists the home card's sessions in the manual order
-                let Some(card) = self.home.cards.iter().find(|c| c.key() == project) else {
+                let cards = &self.node(&project.node).home.cards;
+                let Some(card) = cards.iter().find(|c| c.key() == project) else {
                     return Task::none();
                 };
                 let mut ids: Vec<String> =
@@ -85,7 +86,7 @@ impl App {
                 Task::none()
             }
             DragMsg::SessRelease { project, session } => {
-                self.panel_drag = None;
+                self.layout.panel_drag = None;
                 let Some(from) = self.drag.sess.take() else {
                     return Task::none();
                 };
@@ -161,7 +162,7 @@ mod tests {
 
     fn app(cards: Vec<data::HomeCard>) -> App {
         let mut app = App::default();
-        app.home.cards = cards;
+        app.local_node().home.cards = cards;
         app
     }
 

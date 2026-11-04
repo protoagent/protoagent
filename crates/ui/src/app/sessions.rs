@@ -9,7 +9,7 @@ impl App {
                 // opening a ready session in the inspector takes it out of `needs_me`
                 self.mark_seen(&session);
                 self.selected = Some((project, session));
-                self.inspector_open = true;
+                self.layout.inspector_open = true;
                 Task::none()
             }
             Msg::OpenTerminal { project, session } => {
@@ -27,7 +27,7 @@ impl App {
                 let (p2, i2, d) = (
                     project.path.clone(),
                     session.id.clone(),
-                    self.daemon.clone(),
+                    Daemon::for_node(&session.node),
                 );
                 self.selected = Some((project, session.clone()));
                 Task::batch([
@@ -49,7 +49,7 @@ impl App {
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
                 let args = self.launch.args(&agent);
                 let mem_max = self.launch.mem_max.clone();
-                let (d, path) = (self.daemon.clone(), project.path.clone());
+                let (d, path) = (Daemon::for_node(&project.node), project.path.clone());
                 perform(
                     move || {
                         adopt_session(
@@ -68,7 +68,7 @@ impl App {
             }
             Msg::NewAdhoc { project, agent } => {
                 self.push_event(&format!("starting {agent}…"), None);
-                let (opts, d) = (self.launch.clone(), self.daemon.clone());
+                let (opts, d) = (self.launch.clone(), Daemon::for_node(&project.node));
                 let path = project.path.clone();
                 perform(
                     move || new_adhoc_session(&d, &path, &agent, opts),
@@ -82,7 +82,7 @@ impl App {
                     Some(session.clone()),
                 );
                 let refresh = self.refresh(&project);
-                let (i2, d) = (session.id.clone(), self.daemon.clone());
+                let (i2, d) = (session.id.clone(), Daemon::for_node(&session.node));
                 perform(
                     move || {
                         d.connect_or_start()?.call_stop(&i2)?;
@@ -99,7 +99,8 @@ impl App {
                     Some(session.clone()),
                 );
                 let refresh = self.refresh(&project);
-                let (path, i2, d) = (project.path, session.id.clone(), self.daemon.clone());
+                let d = Daemon::for_node(&session.node);
+                let (path, i2) = (project.path, session.id.clone());
                 perform(
                     move || {
                         // Restart из терминала работающей сессии = stop + resume
@@ -127,7 +128,8 @@ impl App {
                     self.selected = None;
                 }
                 let refresh = self.refresh(&project);
-                let (path, id, d) = (project.path, session.id, self.daemon.clone());
+                let d = Daemon::for_node(&session.node);
+                let (path, id) = (project.path, session.id);
                 perform(
                     move || {
                         let a = protoagent_core::client::daemon::delete_assignment(
@@ -163,7 +165,8 @@ impl App {
                     .states
                     .get(&project)
                     .and_then(|p| p.assignments.iter().find(|a| a.id == session.id).cloned());
-                let (path, i2, d) = (project.path, session.id.clone(), self.daemon.clone());
+                let d = Daemon::for_node(&session.node);
+                let (path, i2) = (project.path, session.id.clone());
                 perform(
                     move || {
                         super::roles::pin_as_role(&d, &path, &i2, &n, a)?;

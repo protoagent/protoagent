@@ -2,7 +2,7 @@
 
 use super::{mb, session_label};
 use crate::data::{self, ProjectState, SessionState};
-use crate::{Msg, SessionKey};
+use crate::{Msg, PrMsg, SessionKey};
 use protoagent_core::github::{Checks, Review, State, Status};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
@@ -126,11 +126,11 @@ pub fn action_off(v: &PrView, s: &Status) -> bool {
 /// The message of the row's action button (`PrState::action`).
 pub fn pr_action(v: &PrView, s: &Status, session: &SessionKey) -> Msg {
     match v.state() {
-        PrState::Approved => Msg::PrMerge(s.url.clone()),
-        PrState::CiFailing => Msg::PrSendLog {
+        PrState::Approved => Msg::Pr(PrMsg::Merge(session.node.clone(), s.url.clone())),
+        PrState::CiFailing => Msg::Pr(PrMsg::SendLog {
             url: s.url.clone(),
             session: session.clone(),
-        },
+        }),
         _ => Msg::OpenUrl(s.url.clone()),
     }
 }
@@ -206,7 +206,7 @@ mod tests {
         assert!(!action_off(&v, &s));
         assert!(matches!(
             pr_action(&v, &s, &SessionKey::local("a")),
-            Msg::PrMerge(_)
+            Msg::Pr(PrMsg::Merge(..))
         ));
     }
 

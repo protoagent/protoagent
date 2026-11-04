@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::DragMsg;
+use app::{DragMsg, LayoutMsg, PrMsg, RoleMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -27,8 +27,9 @@ use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
 use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use termworker::{debug, term_cmd, Conn, TermCmd};
+use views::QueueMsg;
 pub use workspace::{TermScreen, Workspace};
 
 // ═══ модель ═══
@@ -80,8 +81,9 @@ pub struct Event {
     pub session: Option<SessionKey>,
 }
 
-/// Daemon session list as a stream: reconnects after a pause while the daemon is down.
-fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
+/// A node's session list as a stream: reconnects after a pause while its daemon is down.
+fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
+    let daemon = Daemon::for_node(&node);
     iced::stream::channel(
         4,
         |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
@@ -91,12 +93,12 @@ fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
             std::thread::spawn(move || loop {
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
                     while let Ok(list) = w.next_update() {
-                        if tx.send(Msg::Sessions(Some(list))).is_err() {
+                        if tx.send(Msg::Sessions(node.clone(), Some(list))).is_err() {
                             return;
                         }
                     }
                 }
-                if tx.send(Msg::Sessions(None)).is_err() {
+                if tx.send(Msg::Sessions(node.clone(), None)).is_err() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -117,9 +119,9 @@ fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Tick,
-    /// session list pushed by the daemon watch; None — the daemon is unreachable
-    Sessions(Option<Vec<protoagent_protocol::SessionInfo>>),
-    HomeLoaded(HomeData),
+    /// session list pushed by a node's daemon watch; None — the daemon is unreachable
+    Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
+    HomeLoaded(NodeId, HomeData),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
     /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
     KeyInput(
@@ -128,7 +130,6 @@ pub enum Msg {
         keyboard::Modifiers,
         Option<keyboard::Key>,
     ),
-    WindowResized(f32),
     // навигация
     GoHome,
     OpenGeneral,
@@ -194,8 +195,6 @@ pub enum Msg {
     SetAgent(String),
     OpenLaunch,
     RestartUi,
-    /// Some(true) — тянем границу левой панели, Some(false) — правой, None — отпустили
-    PanelDrag(Option<bool>),
     /// rail drag-and-drop, handled by `App::handle_drag`
     Drag(DragMsg),
     /// rail project header: fold / unfold its sessions
@@ -204,59 +203,25 @@ pub enum Msg {
     PinProject(ProjectKey),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     StepSession(i32),
-    RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
     CopyText(String, &'static str),
     /// open (Some) / close the `⋯` menu of a sessions table row
     RowMenu(Option<SessionKey>),
     ProjectTab(ProjectTab),
     OpenUrl(String),
-    OpenPrs {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    PrQuery(String),
-    /// Open (false) / Merged (true) side of the PR screen
-    PrMergedTab(bool),
-    PrSelect(usize),
-    PrMove(i32),
-    /// M: read the PR afresh, then ask (url)
-    PrMerge(String),
-    PrMergeReady(String, Result<protoagent_core::github::PrDetail, String>),
-    PrMergeConfirm(String, protoagent_core::github::PrDetail),
-    PrMerged(String, Result<(), String>),
-    /// L: failed job's log tail into the session
-    /// the log went out or failed: (PR url, session, result)
-    PrLogSent(String, SessionKey, Result<String, String>),
-    PrSendLog {
-        url: String,
-        session: SessionKey,
-    },
-    /// the node's answer to `github`; Err = no daemon
-    GhNode(Box<Result<protoagent_core::github::View, String>>),
-    /// header button: open / close the queue
-    ToggleQueue,
-    OverlayClose,
-    QueueFilter(Option<data::SessionState>),
-    /// peek a session
-    PeekAt(SessionKey),
-    /// next (+1) / previous (-1) of `needs_me`, in peek
-    PeekStep(i32),
-    PeekScreen(SessionKey, Vec<protoagent_protocol::ScreenLine>),
-    /// an answer button: the option's key goes to the agent
-    PeekSend(String),
-    PeekReply(String),
-    /// Enter: send the reply; not waiting — open the terminal
-    PeekSubmit,
-    /// session, the reply text, why it was not sent
-    PeekReplyFailed(SessionKey, String, String),
+    /// the PR screen and its actions, handled by `App::handle_prs`
+    Pr(PrMsg),
+    /// a node's answer to `github`; Err = no daemon
+    GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
+    /// the queue and peek overlay, handled by `App::handle_queue`
+    Queue(QueueMsg),
     // демон
     StartDaemon,
     RestartDaemon,
     DaemonReady(Result<String, String>),
     // вид
-    ToggleRail,
-    ToggleInspector,
+    /// side panels and their widths, handled by `App::handle_layout`
+    Layout(LayoutMsg),
     ToggleKeys,
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
@@ -291,38 +256,8 @@ pub enum Msg {
         project: ProjectKey,
         session: SessionKey,
     },
-    /// role editor; role None: a new role
-    ModalRole {
-        project: ProjectKey,
-        role: Option<String>,
-    },
-    RoleQuery(String),
-    RoleAgent(String),
-    RoleWorktree(bool),
-    RoleMem(String),
-    RoleLaunch(data::LaunchOpts),
-    RoleExtra(String),
-    RolePrompt(iced::widget::text_editor::Action),
-    /// `start`: Save & start
-    RoleSave {
-        start: bool,
-    },
-    RoleStar {
-        project: ProjectKey,
-        role: String,
-    },
-    /// a live session of the role is opened instead
-    RoleStart {
-        project: ProjectKey,
-        role: String,
-    },
-    /// the session started, or why not
-    RoleStarted {
-        project: ProjectKey,
-        role: String,
-        result: Result<SessionKey, String>,
-    },
-    RoleDelete,
+    /// the Roles tab and the role editor, handled by `App::handle_roles`
+    Role(RoleMsg),
     ModalName(String),
     ModalDesc(String),
     CloseModal,
@@ -375,27 +310,23 @@ pub enum Overlay {
 
 pub struct App {
     pub screen: Screen,
-    pub home: HomeData,
+    /// what each node's daemon provides (`app/daemon.rs`); one entry, the local node, until
+    /// the fleet (M6 stage 5) adds the nodes of `nodes.json`
+    pub nodes: BTreeMap<NodeId, app::NodeView>,
     /// загруженные проекты по каноническому пути
     pub states: HashMap<ProjectKey, ProjectState>,
     /// PR screen: search, side, cursor
     pub prs: app::PrsUi,
-    /// last session list from the daemon watch
-    pub sessions: Vec<protoagent_protocol::SessionInfo>,
     /// открытые терминалы: вкладки × панели
     pub ws: Workspace,
     /// следующий открытый терминал встанет сплитом рядом с активной панелью
     pending_split: Option<pane_grid::Axis>,
-    /// the daemon every call goes to (`daemon.rs`)
-    pub daemon: Daemon,
-    pub daemon_ok: bool,
-    pub daemon_stale: bool,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
     pub prefs: data::Prefs,
-    pub rail_open: bool,
-    pub inspector_open: bool,
+    /// side panels, their widths, the window width
+    pub layout: app::Layout,
     /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
     pub digit_mods_held: bool,
     /// The effective key table
@@ -410,41 +341,22 @@ pub struct App {
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
     /// screen tail of the inspected errored session: (run key, lines)
     pub insp_tail: (String, Vec<(String, bool)>),
-    pub overlay: Overlay,
-    /// queue chip: None = all
-    pub queue_filter: Option<data::SessionState>,
-    pub peek_reply: String,
-    /// last screen of the peeked session: (id, rows)
-    pub peek_screen: (Option<SessionKey>, Vec<protoagent_protocol::ScreenLine>),
-    /// an answer went out on this screen; its options are spent
-    pub peek_sent: bool,
+    /// the queue / peek overlay, its filter and the peek's reply and screen
+    pub queue: views::QueueUi,
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
-    /// prompt of the role editor
-    pub role_prompt: iced::widget::text_editor::Content,
-    pub role_query: String,
-    /// the project `role_query` was typed in: other projects start with an empty search
-    pub role_query_project: Option<ProjectKey>,
-    /// roles whose session is being created
-    pub role_starting: std::collections::BTreeSet<String>,
+    /// Roles tab search, role editor prompt, roles being started
+    pub roles: app::RolesUi,
     pub new_agent: String,
     pub launch: data::LaunchOpts,
-    /// ширина левой панели и идёт ли перетаскивание её границы
-    pub rail_w: f32,
-    pub panel_drag: Option<bool>,
-    pub insp_w: f32,
     /// rail tree: manual session order (ids) per project
     pub order: HashMap<ProjectKey, Vec<String>>,
     /// rail tree: manual project order, pinned and collapsed projects
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
-    /// ready sessions already looked at (`UiState::seen_ready`)
-    pub seen_ready: std::collections::BTreeMap<String, String>,
     pub drag: app::RailDrag,
-    /// daemon sessions for `dot_status` of any project's session (the rail shows them all)
-    pub live: ProjectState,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<SessionKey>,
     pub project_tab: ProjectTab,
@@ -452,10 +364,6 @@ pub struct App {
     pub settings_back: Screen,
     /// the session in the inspector outside the terminal screen
     pub selected: Option<(ProjectKey, SessionKey)>,
-    pub window_w: f32,
-    /// GitHub PRs of all sessions, connection state (`app/gh.rs`)
-    pub gh: app::Gh,
-    pub notify_seen: HashMap<String, notify::Seen>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
     saved: UiState,
@@ -465,19 +373,14 @@ impl Default for App {
     fn default() -> Self {
         Self {
             screen: Screen::Home,
-            home: HomeData::default(),
+            nodes: BTreeMap::from([(NodeId::local(), app::NodeView::default())]),
             states: HashMap::new(),
-            sessions: Vec::new(),
             ws: Workspace::default(),
             pending_split: None,
-            daemon: Daemon::local(),
-            daemon_ok: false,
-            daemon_stale: false,
             status_msg: String::new(),
             events: vec![],
             prefs: data::Prefs::default(),
-            rail_open: true,
-            inspector_open: true,
+            layout: app::Layout::default(),
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
@@ -487,37 +390,22 @@ impl Default for App {
             insp_open: Vec::new(),
             prs: app::PrsUi::default(),
             insp_tail: Default::default(),
-            overlay: Overlay::default(),
-            queue_filter: None,
-            peek_reply: String::new(),
-            peek_screen: Default::default(),
-            peek_sent: false,
+            queue: views::QueueUi::default(),
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
-            role_prompt: Default::default(),
-            role_query: String::new(),
-            role_query_project: None,
-            role_starting: Default::default(),
+            roles: app::RolesUi::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
-            rail_w: views::RAIL_W,
-            panel_drag: None,
-            insp_w: views::INSPECTOR_W,
             order: HashMap::new(),
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
-            seen_ready: Default::default(),
             drag: Default::default(),
-            live: ProjectState::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),
             settings_back: Screen::Home,
             selected: None,
-            window_w: 1440.0,
-            gh: app::Gh::default(),
-            notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
         }
@@ -552,10 +440,13 @@ fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let app = App::from_ui(data::load_ui_state());
-        let (d1, d2) = (app.daemon.clone(), app.daemon.clone());
+        let (d1, d2) = (Daemon::local(), Daemon::local());
         let mut tasks = vec![
             perform(move || bring_up_daemon(&d1), Msg::DaemonReady),
-            perform(move || data::load_home(&d2, Vec::new()), Msg::HomeLoaded),
+            perform(
+                move || data::load_home(&d2, Vec::new()),
+                |h| Msg::HomeLoaded(NodeId::local(), h),
+            ),
         ];
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
             let delay = std::env::var("PROTOAGENT_UI_SHOT_DELAY")
@@ -574,6 +465,10 @@ impl App {
     /// The window as `ui.json` left it; the screen and the tabs open once the daemon is up.
     /// The file holds the local node's paths, as before the keys (`ui_state` writes them back).
     fn from_ui(ui: UiState) -> Self {
+        let mut nodes = App::default().nodes;
+        if let Some(n) = nodes.get_mut(&NodeId::local()) {
+            n.seen_ready = ui.seen_ready.clone();
+        }
         let prefs = ui.prefs.clone().sanitized();
         termw::set_font_size(prefs.term_font);
         let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
@@ -581,19 +476,22 @@ impl App {
             eprintln!("[keys] {w}");
         }
         App {
-            rail_open: ui.rail_open,
-            inspector_open: ui.inspector_open,
+            layout: app::Layout {
+                rail_open: ui.rail_open,
+                inspector_open: ui.inspector_open,
+                rail_w: ui.rail_w.clamp(160.0, 520.0),
+                insp_w: ui.insp_w.clamp(220.0, 640.0),
+                ..Default::default()
+            },
             new_agent: ui.new_agent.clone(),
             launch: ui.launch.clone(),
-            rail_w: ui.rail_w.clamp(160.0, 520.0),
-            insp_w: ui.insp_w.clamp(220.0, 640.0),
             order: (ui.order.iter())
                 .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
                 .collect(),
             project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
             pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
             collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
-            seen_ready: ui.seen_ready.clone(),
+            nodes,
             prefs,
             keys,
             key_warnings,
@@ -680,7 +578,7 @@ impl App {
             },
         };
         // ui.json keeps its format: the local node's paths. Only that node exists yet; where
-        // another node's rail state goes is decided with the node rail (refactor.md A3).
+        // another node's rail state goes is decided with the node rail (M6 stage 5).
         let local = |k: &&ProjectKey| k.node.is_local();
         let paths = |keys: &mut dyn Iterator<Item = &ProjectKey>| {
             keys.filter(local)
@@ -688,12 +586,12 @@ impl App {
                 .collect::<Vec<_>>()
         };
         let state = UiState {
-            rail_open: self.rail_open,
-            inspector_open: self.inspector_open,
+            rail_open: self.layout.rail_open,
+            inspector_open: self.layout.inspector_open,
             new_agent: self.new_agent.clone(),
             launch: self.launch.clone(),
-            rail_w: self.rail_w,
-            insp_w: self.insp_w,
+            rail_w: self.layout.rail_w,
+            insp_w: self.layout.insp_w,
             order: (self.order.iter())
                 .filter(|(k, _)| k.node.is_local())
                 .map(|(k, ids)| (k.path.clone(), ids.clone()))
@@ -701,7 +599,7 @@ impl App {
             project_order: paths(&mut self.project_order.iter()),
             pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
             collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
-            seen_ready: self.seen_ready.clone(),
+            seen_ready: self.local().seen_ready.clone(),
             prefs: self.prefs.clone(),
             ..self.saved.clone()
         };
@@ -717,9 +615,10 @@ impl App {
         }
     }
 
-    /// Projects in rail order (pinned, manual, new).
+    /// Projects of every node in rail order (pinned, manual, new).
     pub fn rail_cards(&self) -> Vec<&data::HomeCard> {
-        data::rail_order(&self.home.cards, &self.project_order, &self.pinned)
+        let cards = self.nodes.values().flat_map(|n| &n.home.cards);
+        data::rail_order(cards, &self.project_order, &self.pinned)
     }
 
     /// Every session in rail tree order.
@@ -735,7 +634,7 @@ impl App {
     }
 
     fn refresh(&self, project: &ProjectKey) -> Task<Msg> {
-        let (d, path) = (self.daemon.clone(), project.path.clone());
+        let (d, path) = (Daemon::for_node(&project.node), project.path.clone());
         perform(
             move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
             |r| match r {
@@ -749,8 +648,8 @@ impl App {
         let mut subs = vec![
             // files (assignments, artifacts) are polled; session state is pushed by the daemon
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
-            Subscription::run_with(self.daemon.clone(), |d| daemon_watch(d.clone())),
-            iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
+            iced::window::resize_events()
+                .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
@@ -773,8 +672,13 @@ impl App {
                 None
             }));
         }
+        for id in self.nodes.keys() {
+            subs.push(Subscription::run_with(id.clone(), |n| {
+                daemon_watch(n.clone())
+            }));
+        }
         for t in self.ws.terms.values() {
-            subs.push(termworker::subscription(t, &self.daemon));
+            subs.push(termworker::subscription(t));
         }
         Subscription::batch(subs)
     }
@@ -790,9 +694,17 @@ impl App {
                 self.peek_poll(),
             ]);
         }
-        for st in self.states.values_mut().chain([&mut self.live]) {
-            if st.review != self.gh.review {
-                st.review = self.gh.review.clone();
+        // each project shows the review set of its own node's GitHub
+        for (k, st) in &mut self.states {
+            if let Some(n) = self.nodes.get(&k.node) {
+                if st.review != n.gh.review {
+                    st.review = n.gh.review.clone();
+                }
+            }
+        }
+        for n in self.nodes.values_mut() {
+            if n.live.review != n.gh.review {
+                n.live.review = n.gh.review.clone();
             }
         }
         self.sync_overlay();
@@ -832,59 +744,23 @@ impl App {
                 Task::none()
             }
             msg @ Msg::GhNode(..) => self.handle_gh(msg),
-            msg @ (Msg::ModalRole { .. }
-            | Msg::RoleQuery(..)
-            | Msg::RoleAgent(..)
-            | Msg::RoleWorktree(..)
-            | Msg::RoleMem(..)
-            | Msg::RoleLaunch(..)
-            | Msg::RoleExtra(..)
-            | Msg::RolePrompt(..)
-            | Msg::RoleSave { .. }
-            | Msg::RoleStar { .. }
-            | Msg::RoleStart { .. }
-            | Msg::RoleStarted { .. }
-            | Msg::RoleDelete) => self.handle_roles(msg),
-            msg @ (Msg::OpenPrs { .. }
-            | Msg::PrQuery(..)
-            | Msg::PrMergedTab(..)
-            | Msg::PrSelect(..)
-            | Msg::PrMove(..)
-            | Msg::PrMerge(..)
-            | Msg::PrMergeReady(..)
-            | Msg::PrMergeConfirm(..)
-            | Msg::PrMerged(..)
-            | Msg::PrLogSent(..)
-            | Msg::PrSendLog { .. }) => self.handle_prs(msg),
+            Msg::Role(m) => self.handle_roles(m),
+            Msg::Pr(m) => self.handle_prs(m),
             msg @ (Msg::Tick
             | Msg::Sessions(..)
             | Msg::HomeLoaded(..)
             | Msg::StartDaemon
             | Msg::RestartDaemon
             | Msg::DaemonReady(..)) => self.handle_daemon(msg),
-            msg @ (Msg::WindowResized(..)
-            | Msg::ModifiersChanged(..)
+            msg @ (Msg::ModifiersChanged(..)
             | Msg::WindowFocused(..)
             | Msg::SetAgent(..)
-            | Msg::PanelDrag(..)
-            | Msg::RailResize(..)
             | Msg::OpenLaunch
             | Msg::SetLaunch(..)
-            | Msg::ToggleRail
-            | Msg::ToggleInspector
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
-            msg @ (Msg::ToggleQueue
-            | Msg::OverlayClose
-            | Msg::QueueFilter(..)
-            | Msg::PeekAt(..)
-            | Msg::PeekStep(..)
-            | Msg::PeekScreen(..)
-            | Msg::PeekSend(..)
-            | Msg::PeekReply(..)
-            | Msg::PeekSubmit
-            | Msg::PeekReplyFailed(..)) => self.handle_queue(msg),
+            Msg::Queue(m) => self.handle_queue(m),
             Msg::KeyInput(key, typed, modifiers, latin) => {
                 self.handle_key(key, typed, modifiers, latin)
             }
@@ -943,6 +819,7 @@ impl App {
                 Task::none()
             }
             Msg::Drag(m) => self.handle_drag(m),
+            Msg::Layout(m) => self.handle_layout(m),
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
             | Msg::Term(..)
@@ -987,7 +864,7 @@ impl App {
             let (path, id, d) = (
                 project.path.clone(),
                 session.id.clone(),
-                self.daemon.clone(),
+                Daemon::for_node(&session.node),
             );
             if !projects.contains(&project) {
                 projects.push(project);
@@ -1018,8 +895,11 @@ impl App {
 
     /// Session transitions → desktop notifications. The baseline is tracked even when they are
     /// off, so turning them on does not fire for what happened meanwhile.
-    fn notify_transitions(&mut self) {
-        let notes = notify::transitions(&mut self.notify_seen, &self.sessions);
+    fn notify_transitions(&mut self, node: &NodeId) {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return;
+        };
+        let notes = notify::transitions(&mut n.notify_seen, &n.sessions);
         if !self.prefs.notify {
             return;
         }
@@ -1028,8 +908,10 @@ impl App {
             .then(|| self.ws.focused_key())
             .flatten();
         for n in notes {
-            // the notes come from the local daemon's watch
-            let s = SessionKey::local(&n.session);
+            let s = SessionKey {
+                node: node.clone(),
+                id: n.session,
+            };
             if watched != Some(&s) {
                 protoagent_sys::notify(&format!("{}: {}", self.name_of(&s), n.what));
             }
@@ -1062,7 +944,7 @@ impl App {
                 kind,
                 &self.fields,
                 &self.launch,
-                &self.role_prompt,
+                &self.roles.prompt,
                 &self.keys,
             ));
         }
@@ -1289,11 +1171,11 @@ mod tests {
     #[test]
     fn toggles_and_tabs() {
         let mut app = App::default();
-        let _ = app.update(Msg::ToggleRail);
-        let _ = app.update(Msg::ToggleInspector);
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleInspector));
         let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
         let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
-        assert!(!app.rail_open && !app.inspector_open);
+        assert!(!app.layout.rail_open && !app.layout.inspector_open);
         assert_eq!(app.prefs.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
     }
@@ -1329,6 +1211,47 @@ mod tests {
             assert_eq!(app.ui_state(), want, "{msg:?}");
         }
         termw::set_font_size(termw::FONT_DEFAULT);
+    }
+
+    /// Each `LayoutMsg` changes `App::layout` alone; of `ui.json`, only the layout keys.
+    #[test]
+    fn layout_msgs_touch_only_the_layout() {
+        use LayoutMsg::*;
+        type Change = fn(&mut app::Layout);
+        let at = |x| Resize(iced::Point::new(x, 0.0));
+        let cases: [(Vec<LayoutMsg>, Change); 6] = [
+            (vec![ToggleRail], |l| l.rail_open = false),
+            (vec![ToggleInspector], |l| l.inspector_open = false),
+            (vec![WindowResized(1000.0)], |l| l.window_w = 1000.0),
+            (vec![PanelDrag(Some(true))], |l| l.panel_drag = Some(true)),
+            (
+                vec![PanelDrag(Some(true)), at(300.0), PanelDrag(None)],
+                |l| l.rail_w = 300.0,
+            ),
+            (
+                vec![PanelDrag(Some(false)), at(1040.0), PanelDrag(None)],
+                |l| l.insp_w = 400.0,
+            ),
+        ];
+        for (msgs, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = app.layout.clone();
+            change(&mut want);
+            for m in &msgs {
+                let _ = app.update(Msg::Layout(m.clone()));
+            }
+            assert_eq!(app.layout, want, "{msgs:?}");
+            let ui = app.ui_state();
+            let rest = UiState {
+                rail_open: before.rail_open,
+                inspector_open: before.inspector_open,
+                rail_w: before.rail_w,
+                insp_w: before.insp_w,
+                ..ui
+            };
+            assert_eq!(rest, before, "{msgs:?}");
+        }
     }
 
     /// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it
@@ -1386,7 +1309,7 @@ mod tests {
             ..App::default()
         };
         let _ = app.update(Msg::ProjectLoaded(state("/a", vec![]), true));
-        let _ = app.update(Msg::RoleQuery("test".into()));
+        let _ = app.update(Msg::Role(RoleMsg::Query("test".into())));
         assert_eq!(app.role_query_of(&ProjectKey::local("/a")), "test");
         let _ = app.update(Msg::ProjectLoaded(state("/b", vec![]), true));
         assert_eq!(app.role_query_of(&ProjectKey::local("/b")), "");

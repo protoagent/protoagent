@@ -15,7 +15,33 @@ use std::collections::HashSet;
 /// Lines of a CI log sent to the agent.
 const LOG_LINES: usize = 150;
 
-#[derive(Default)]
+/// PR screen messages, `Msg::Pr`: the list (search, side, cursor) and the row actions.
+#[derive(Debug, Clone)]
+pub enum PrMsg {
+    Open {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Query(String),
+    /// Open (false) / Merged (true) side of the PR screen
+    MergedTab(bool),
+    Select(usize),
+    Move(i32),
+    /// M: read the PR afresh, then ask (the node of the session, url)
+    Merge(NodeId, String),
+    MergeReady(NodeId, String, Result<github::PrDetail, String>),
+    MergeConfirm(NodeId, String, github::PrDetail),
+    Merged(NodeId, String, Result<(), String>),
+    /// L: failed job's log tail into the session
+    SendLog {
+        url: String,
+        session: SessionKey,
+    },
+    /// the log went out or failed: (PR url, session, result)
+    LogSent(String, SessionKey, Result<String, String>),
+}
+
+#[derive(Default, Debug, PartialEq)]
 pub struct PrsUi {
     pub query: String,
     /// showing the Merged side
@@ -28,25 +54,21 @@ pub struct PrsUi {
 
 impl App {
     /// The session's authored PRs, as in the inspector: PRs it only viewed offer no Merge.
-    fn session_pr_views(&self, id: &str) -> Vec<(PrView, &Status)> {
-        let Some(a) = self
-            .states
-            .values()
-            .flat_map(|p| &p.assignments)
-            .find(|a| a.id == id)
-        else {
+    fn session_pr_views(&self, session: &SessionKey) -> Vec<(PrView, &Status)> {
+        let Some((_, a)) = self.find(session) else {
             return Vec::new();
         };
-        self.session_prs(a)
+        let node = &session.node;
+        self.session_prs(node, a)
             .into_iter()
-            .filter(|s| self.pr_class(a, s).relation == Relation::Authored)
+            .filter(|s| self.pr_class(node, a, s).relation == Relation::Authored)
             .filter_map(|s| Some((adapt::pr_view(s)?, s)))
             .collect()
     }
 
     /// (open, merged) of the session.
-    pub fn pr_counts(&self, id: &str) -> (usize, usize) {
-        let all = self.session_pr_views(id);
+    pub fn pr_counts(&self, session: &SessionKey) -> (usize, usize) {
+        let all = self.session_pr_views(session);
         let merged = all
             .iter()
             .filter(|(v, _)| v.review == PrState::Merged)
@@ -55,9 +77,9 @@ impl App {
     }
 
     /// The rows on screen: current side, search, most urgent first, newest first.
-    pub fn pr_rows(&self, id: &str) -> Vec<(PrView, &Status)> {
+    pub fn pr_rows(&self, session: &SessionKey) -> Vec<(PrView, &Status)> {
         let mut rows: Vec<_> = self
-            .session_pr_views(id)
+            .session_pr_views(session)
             .into_iter()
             .filter(|(v, _)| (v.review == PrState::Merged) == self.prs.merged)
             .filter(|(v, _)| adapt::pr_matches(v, &self.prs.query))
@@ -72,8 +94,7 @@ impl App {
         let Screen::Prs(_, s) = &self.screen else {
             return None;
         };
-        let id = &s.id;
-        let rows = self.pr_rows(id);
+        let rows = self.pr_rows(s);
         let (v, st) = rows.get(self.prs.sel)?;
         match action {
             Action::Merge | Action::SendCiLog => {
@@ -94,48 +115,50 @@ impl App {
             .is_some_and(|(p, a)| p.dot_status(a) == data::SessionState::Waiting)
     }
 
-    pub(crate) fn handle_prs(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_prs(&mut self, msg: PrMsg) -> Task<Msg> {
         match msg {
-            Msg::OpenPrs { project, session } => {
+            PrMsg::Open { project, session } => {
                 self.set_overlay(Overlay::Closed);
                 self.selected = Some((project.clone(), session.clone()));
                 self.screen = Screen::Prs(project, session);
                 self.prs = PrsUi::default();
             }
-            Msg::PrQuery(q) => {
+            PrMsg::Query(q) => {
                 self.prs.query = q;
                 self.prs.sel = 0;
             }
-            Msg::PrMergedTab(m) => {
+            PrMsg::MergedTab(m) => {
                 self.prs.merged = m;
                 self.prs.sel = 0;
             }
-            Msg::PrSelect(i) => self.prs.sel = i,
-            Msg::PrMove(d) => {
+            PrMsg::Select(i) => self.prs.sel = i,
+            PrMsg::Move(d) => {
                 if let Screen::Prs(_, s) = &self.screen {
-                    let last = self.pr_rows(&s.id).len().saturating_sub(1) as i32;
+                    let last = self.pr_rows(s).len().saturating_sub(1) as i32;
                     self.prs.sel = (self.prs.sel as i32 + d).clamp(0, last) as usize;
                 }
             }
-            Msg::PrMerge(url) => {
-                let (u, d) = (url.clone(), self.daemon.clone());
+            // the node of the session merges, with its own token
+            PrMsg::Merge(node, url) => {
+                let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
-                    move || node(&d, |c| protoagent_core::client::daemon::github_pr(c, &u)),
-                    move |r| Msg::PrMergeReady(url, r),
+                    move || call(&d, |c| protoagent_core::client::daemon::github_pr(c, &u)),
+                    move |r| Msg::Pr(PrMsg::MergeReady(node, url, r)),
                 );
             }
-            Msg::PrMergeReady(url, r) => match r.and_then(|d| match d.merge_blocker() {
+            PrMsg::MergeReady(node, url, r) => match r.and_then(|d| match d.merge_blocker() {
                 Some(why) => Err(why),
                 None => Ok(d),
             }) {
                 Ok(detail) => {
                     let found = self
-                        .gh
+                        .gh(&node)
                         .cache
                         .values()
                         .flat_map(|e| &e.prs)
                         .find(|s| s.url == url);
                     self.modal = Some(modal::Kind::Merge {
+                        node,
                         number: found.map_or(0, |s| s.number as u32),
                         title: found.map_or_else(|| url.clone(), |s| s.title.clone()),
                         url,
@@ -144,22 +167,23 @@ impl App {
                 }
                 Err(e) => self.push_event(&format!("can't merge: {e}"), None),
             },
-            Msg::PrMergeConfirm(url, detail) => {
+            PrMsg::MergeConfirm(node, url, detail) => {
                 self.modal = None;
-                let (u, d) = (url.clone(), self.daemon.clone());
+                let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
                     move || {
-                        node(&d, |c| {
+                        call(&d, |c| {
                             protoagent_core::client::daemon::github_merge(c, &u, &detail.head_oid)
                         })
                     },
-                    move |r| Msg::PrMerged(url, r),
+                    move |r| Msg::Pr(PrMsg::Merged(node, url, r)),
                 );
             }
-            Msg::PrMerged(url, r) => match r {
+            PrMsg::Merged(node, url, r) => match r {
                 Ok(()) => {
                     // refetch on the next poll
-                    for e in self.gh.cache.values_mut() {
+                    let cache = self.nodes.get_mut(&node).map(|n| &mut n.gh.cache);
+                    for e in cache.into_iter().flat_map(|c| c.values_mut()) {
                         if e.prs.iter().any(|s| s.url == url) {
                             e.fetched_at = 0;
                         }
@@ -168,7 +192,7 @@ impl App {
                 }
                 Err(e) => self.push_event(&format!("merge failed: {e}"), None),
             },
-            Msg::PrSendLog { url, session } => {
+            PrMsg::SendLog { url, session } => {
                 if self.answering(&session) {
                     self.push_event("the session is waiting for an answer: log not sent", None);
                     return Task::none();
@@ -176,24 +200,24 @@ impl App {
                 if !self.prs.sending.insert(url.clone()) {
                     return Task::none();
                 }
-                let (u, sid, d) = (url.clone(), session.id.clone(), self.daemon.clone());
+                let (u, sid) = (url.clone(), session.id.clone());
+                let d = Daemon::for_node(&session.node);
                 return perform(
                     move || send_log(&d, &u, &sid),
-                    move |r| Msg::PrLogSent(url, session, r),
+                    move |r| Msg::Pr(PrMsg::LogSent(url, session, r)),
                 );
             }
-            Msg::PrLogSent(url, session, r) => {
+            PrMsg::LogSent(url, session, r) => {
                 self.prs.sending.remove(&url);
                 return Task::done(Msg::Done(r, Some(session)));
             }
-            _ => {}
         }
         Task::none()
     }
 }
 
 /// One call to the daemon, its error as text.
-fn node<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
+fn call<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
     d.connect()
         .and_then(|mut c| f(&mut c))
         .map_err(|e| format!("{e:#}"))
@@ -201,7 +225,7 @@ fn node<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> 
 
 /// The node fetches the failed job's log; its tail is typed into session `id`, then Enter.
 fn send_log(d: &Daemon, url: &str, id: &str) -> Result<String, String> {
-    let github::CiLog { job, tail } = node(d, |n| {
+    let github::CiLog { job, tail } = call(d, |n| {
         protoagent_core::client::daemon::github_ci_log(n, url, LOG_LINES as u32)
     })?;
     let text = format!("CI job {job} failed on {url}. Last lines of its log:\n{tail}\n");
@@ -222,11 +246,50 @@ mod tests {
     use protoagent_core::store::Assignment;
     use protoagent_protocol::SessionInfo;
 
+    /// The list messages change `App::prs` alone: not the screen, the selection or ui.json.
+    #[test]
+    fn list_msgs_touch_only_the_pr_screen_state() {
+        let on = |sel| PrsUi {
+            sel,
+            ..Default::default()
+        };
+        type Change = fn(&mut PrsUi);
+        let cases: [(PrMsg, Change); 4] = [
+            (PrMsg::Query("x".into()), |p| {
+                p.query = "x".into();
+                p.sel = 0
+            }),
+            (PrMsg::MergedTab(true), |p| {
+                p.merged = true;
+                p.sel = 0
+            }),
+            (PrMsg::Select(1), |p| p.sel = 1),
+            // no rows: the cursor stays in range
+            (PrMsg::Move(1), |p| p.sel = 0),
+        ];
+        for (msg, change) in cases {
+            let screen = Screen::Prs(ProjectKey::local("/p"), SessionKey::local("s"));
+            let mut app = App {
+                screen: screen.clone(),
+                prs: on(2),
+                ..App::default()
+            };
+            let before = app.ui_state();
+            let mut want = on(2);
+            change(&mut want);
+            let _ = app.update(Msg::Pr(msg.clone()));
+            assert_eq!(app.prs, want, "{msg:?}");
+            assert_eq!(app.screen, screen, "{msg:?}");
+            assert_eq!(app.selected, None, "{msg:?}");
+            assert_eq!(app.ui_state(), before, "{msg:?}");
+        }
+    }
+
     #[test]
     fn finished_log_can_be_sent_again() {
         let mut app = App::default();
         app.prs.sending.insert("u".into());
-        let _ = app.handle_prs(Msg::PrLogSent(
+        let _ = app.handle_prs(PrMsg::LogSent(
             "u".into(),
             SessionKey::local("s"),
             Ok(String::new()),
