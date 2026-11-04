@@ -14,11 +14,11 @@ impl App {
                     let s = t.shared.lock().unwrap();
                     (s.cols() as u16, s.rows() as u16)
                 };
-                let id = t.id.clone();
+                let (id, d) = (t.id.clone(), self.daemon.clone());
                 // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
                 perform(
                     move || {
-                        if let Ok(mut conn) = Connection::connect() {
+                        if let Ok(mut conn) = d.connect() {
                             let _ = conn.resize(&id, c, r.saturating_sub(1));
                             std::thread::sleep(std::time::Duration::from_millis(120));
                             let _ = conn.resize(&id, c, r);

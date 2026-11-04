@@ -23,8 +23,9 @@ impl App {
                     self.modal = Some(modal::Kind::Init { path });
                     return modal_focus();
                 }
+                let d = self.daemon.clone();
                 perform(
-                    move || data::open_project(&path),
+                    move || data::open_project(&d, &path),
                     |r| match r {
                         Ok(s) => Msg::ProjectLoaded(s, true),
                         Err(e) => Msg::ProjectError(format!("{e:#}")),

@@ -124,8 +124,8 @@ pub fn general_path() -> String {
 
 /// General + recent projects with status counters, read by the daemon.
 /// `daemon` — the last session list pushed by the daemon watch.
-pub fn load_home(daemon: Vec<SessionInfo>) -> HomeData {
-    let mut conn = protoagent_protocol::client::Connection::connect();
+pub fn load_home(d: &crate::Daemon, daemon: Vec<SessionInfo>) -> HomeData {
+    let mut conn = d.connect();
     let health = match conn.as_mut() {
         Ok(c) => c.call(&protoagent_protocol::Request::Health),
         Err(e) => Err(anyhow::anyhow!("{e}")),
@@ -183,8 +183,8 @@ fn count_state(list: &[Assignment], daemon: &[SessionInfo], s: SessionState) -> 
 }
 
 /// Opening a project: validates it, moves it to the top of the recents, reads it.
-pub fn open_project(path: &str) -> anyhow::Result<ProjectState> {
-    load_state(path, true)
+pub fn open_project(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectState> {
+    load_state(d, path, true)
 }
 
 impl ProjectState {
@@ -198,13 +198,14 @@ impl ProjectState {
     }
 }
 
-pub fn refresh_state(path: &str) -> anyhow::Result<ProjectState> {
-    load_state(path, false)
+pub fn refresh_state(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectState> {
+    load_state(d, path, false)
 }
 
 /// The project as the daemon reads it (branches too); agent history is still read here.
-fn load_state(path: &str, open: bool) -> anyhow::Result<ProjectState> {
-    let snap = protoagent_protocol::client::Connection::connect()
+fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<ProjectState> {
+    let snap = d
+        .connect()
         .and_then(|mut c| protoagent_core::daemon::project(&mut c, path, open))?;
     let (history, titles) = agent_history(&snap.profiles, &snap.path, &snap.assignments);
     let profiles = snap

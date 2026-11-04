@@ -483,11 +483,11 @@ impl App {
         menu_options(&lines)
     }
 
-    fn fetch_screen(id: String) -> Task<Msg> {
+    fn fetch_screen(d: crate::Daemon, id: String) -> Task<Msg> {
         let name = id.clone();
         crate::perform(
             move || {
-                protoagent_protocol::client::Connection::connect()
+                d.connect()
                     .and_then(|mut c| c.screen(&name, SCREEN_ROWS))
                     // an old daemon or a session it no longer holds: no screen
                     .unwrap_or_default()
@@ -499,17 +499,23 @@ impl App {
     /// Called on every tick: keeps the peeked screen fresh.
     pub(crate) fn peek_poll(&self) -> Task<Msg> {
         match &self.overlay {
-            Overlay::Peek(id) => Self::fetch_screen(id.clone()),
+            Overlay::Peek(id) => Self::fetch_screen(self.daemon.clone(), id.clone()),
             _ => Task::none(),
         }
     }
 
     /// `keep`: the reply text to hand back if sending fails.
-    fn send_input(id: String, data: Vec<u8>, enter: bool, keep: String) -> Task<Msg> {
+    fn send_input(
+        d: crate::Daemon,
+        id: String,
+        data: Vec<u8>,
+        enter: bool,
+        keep: String,
+    ) -> Task<Msg> {
         let i = id.clone();
         crate::perform(
             move || {
-                let mut c = protoagent_protocol::client::Connection::connect()?;
+                let mut c = d.connect()?;
                 c.input(&i, &data)?;
                 if enter {
                     // in one read a TUI takes the Enter for a newline of pasted text
@@ -551,7 +557,7 @@ impl App {
                     self.peek_screen = Default::default();
                 }
                 self.set_overlay(Overlay::Peek(id.clone()));
-                return Self::fetch_screen(id);
+                return Self::fetch_screen(self.daemon.clone(), id);
             }
             Msg::PeekStep(d) => {
                 let list = self.needs_list();
@@ -575,7 +581,13 @@ impl App {
                     let id = a.id.clone();
                     // the menu is spent until the next screen: a double press sends nothing
                     self.peek_sent = true;
-                    return Self::send_input(id, key.into_bytes(), false, String::new());
+                    return Self::send_input(
+                        self.daemon.clone(),
+                        id,
+                        key.into_bytes(),
+                        false,
+                        String::new(),
+                    );
                 }
             }
             Msg::PeekSubmit => {
@@ -589,7 +601,13 @@ impl App {
                 let id = a.id.clone();
                 let text = std::mem::take(&mut self.peek_reply);
                 if !text.trim().is_empty() {
-                    return Self::send_input(id, text.clone().into_bytes(), true, text);
+                    return Self::send_input(
+                        self.daemon.clone(),
+                        id,
+                        text.clone().into_bytes(),
+                        true,
+                        text,
+                    );
                 }
             }
             Msg::PeekReplyFailed(id, text, e) => {

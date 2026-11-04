@@ -163,9 +163,10 @@ impl App {
             .collect();
         let focused = self.window_focused;
         self.gh.busy = true;
+        let d = self.daemon.clone();
         perform(
             move || {
-                protoagent_protocol::client::Connection::connect()
+                d.connect()
                     .and_then(|mut c| protoagent_core::daemon::github(&mut c, urls, heads, focused))
                     .map_err(|e| format!("{e:#}"))
             },

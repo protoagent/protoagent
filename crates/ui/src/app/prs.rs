@@ -3,6 +3,7 @@
 
 use crate::keys_table::Action;
 use crate::views::adapt;
+use crate::Daemon;
 use crate::*;
 use protoagent_core::github::{self, Relation, Status};
 use protoagent_protocol::client::Connection;
@@ -117,9 +118,9 @@ impl App {
                 }
             }
             Msg::PrMerge(url) => {
-                let u = url.clone();
+                let (u, d) = (url.clone(), self.daemon.clone());
                 return perform(
-                    move || node(|c| protoagent_core::daemon::github_pr(c, &u)),
+                    move || node(&d, |c| protoagent_core::daemon::github_pr(c, &u)),
                     move |r| Msg::PrMergeReady(url, r),
                 );
             }
@@ -145,10 +146,12 @@ impl App {
             },
             Msg::PrMergeConfirm(url, detail) => {
                 self.modal = None;
-                let u = url.clone();
+                let (u, d) = (url.clone(), self.daemon.clone());
                 return perform(
                     move || {
-                        node(|c| protoagent_core::daemon::github_merge(c, &u, &detail.head_oid))
+                        node(&d, |c| {
+                            protoagent_core::daemon::github_merge(c, &u, &detail.head_oid)
+                        })
                     },
                     move |r| Msg::PrMerged(url, r),
                 );
@@ -173,9 +176,9 @@ impl App {
                 if !self.prs.sending.insert(url.clone()) {
                     return Task::none();
                 }
-                let (u, sid) = (url.clone(), id.clone());
+                let (u, sid, d) = (url.clone(), id.clone(), self.daemon.clone());
                 return perform(
-                    move || send_log(&u, &sid),
+                    move || send_log(&d, &u, &sid),
                     move |r| Msg::PrLogSent(url, id, r),
                 );
             }
@@ -190,19 +193,20 @@ impl App {
 }
 
 /// One call to the daemon, its error as text.
-fn node<T>(f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
-    Connection::connect()
+fn node<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
+    d.connect()
         .and_then(|mut c| f(&mut c))
         .map_err(|e| format!("{e:#}"))
 }
 
 /// The node fetches the failed job's log; its tail is typed into session `id`, then Enter.
-fn send_log(url: &str, id: &str) -> Result<String, String> {
-    let github::CiLog { job, tail } =
-        node(|n| protoagent_core::daemon::github_ci_log(n, url, LOG_LINES as u32))?;
+fn send_log(d: &Daemon, url: &str, id: &str) -> Result<String, String> {
+    let github::CiLog { job, tail } = node(d, |n| {
+        protoagent_core::daemon::github_ci_log(n, url, LOG_LINES as u32)
+    })?;
     let text = format!("CI job {job} failed on {url}. Last lines of its log:\n{tail}\n");
     let e = |x: anyhow::Error| format!("{x:#}");
-    let mut conn = Connection::connect().map_err(e)?;
+    let mut conn = d.connect().map_err(e)?;
     // shortcut: always bracketed, the session may have no open terminal to ask; without it
     // every log line would be submitted on its own
     conn.input(id, &paste_bytes(&text, true)).map_err(e)?;

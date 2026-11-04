@@ -2,6 +2,7 @@
 //! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
 mod app;
+mod daemon;
 mod data;
 mod keys_table;
 mod modal;
@@ -15,12 +16,12 @@ mod w;
 mod workspace;
 
 use app::DragMsg;
+use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
 use iced::{keyboard, Element, Subscription, Task};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment, Store};
-use protoagent_protocol::client::{self, Connection};
 use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
 use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;
@@ -78,7 +79,7 @@ pub struct Event {
 }
 
 /// Daemon session list as a stream: reconnects after a pause while the daemon is down.
-fn daemon_watch() -> impl iced::futures::Stream<Item = Msg> {
+fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
     iced::stream::channel(
         4,
         |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
@@ -86,7 +87,7 @@ fn daemon_watch() -> impl iced::futures::Stream<Item = Msg> {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
             // the thread ends on the first send after the window closed (heartbeat ≤ 5 s)
             std::thread::spawn(move || loop {
-                if let Ok(mut w) = Connection::connect().and_then(|c| c.watch()) {
+                if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
                     while let Ok(list) = w.next_update() {
                         if tx.send(Msg::Sessions(Some(list))).is_err() {
                             return;
@@ -382,6 +383,8 @@ pub struct App {
     pub ws: Workspace,
     /// следующий открытый терминал встанет сплитом рядом с активной панелью
     pending_split: Option<pane_grid::Axis>,
+    /// the daemon every call goes to (`daemon.rs`)
+    pub daemon: Daemon,
     pub daemon_ok: bool,
     pub daemon_stale: bool,
     pub status_msg: String,
@@ -463,6 +466,7 @@ impl Default for App {
             sessions: Vec::new(),
             ws: Workspace::default(),
             pending_split: None,
+            daemon: Daemon::local(),
             daemon_ok: false,
             daemon_stale: false,
             status_msg: String::new(),
@@ -569,9 +573,10 @@ impl App {
             saved: ui,
             ..Default::default()
         };
+        let (d1, d2) = (app.daemon.clone(), app.daemon.clone());
         let mut tasks = vec![
-            perform(bring_up_daemon, Msg::DaemonReady),
-            perform(|| data::load_home(Vec::new()), Msg::HomeLoaded),
+            perform(move || bring_up_daemon(&d1), Msg::DaemonReady),
+            perform(move || data::load_home(&d2, Vec::new()), Msg::HomeLoaded),
         ];
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
             let delay = std::env::var("PROTOAGENT_UI_SHOT_DELAY")
@@ -711,8 +716,9 @@ impl App {
     }
 
     fn refresh(&self, path: String) -> Task<Msg> {
+        let d = self.daemon.clone();
         perform(
-            move || termw::prof::timed("refresh_state", || data::refresh_state(&path)),
+            move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
             |r| match r {
                 Ok(s) => Msg::ProjectLoaded(s, false),
                 Err(_) => Msg::Noop,
@@ -724,7 +730,7 @@ impl App {
         let mut subs = vec![
             // files (assignments, artifacts) are polled; session state is pushed by the daemon
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
-            Subscription::run(daemon_watch),
+            Subscription::run_with(self.daemon.clone(), |d| daemon_watch(d.clone())),
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
@@ -749,7 +755,7 @@ impl App {
             }));
         }
         for t in self.ws.terms.values() {
-            subs.push(termworker::subscription(t));
+            subs.push(termworker::subscription(t, &self.daemon));
         }
         Subscription::batch(subs)
     }
@@ -962,9 +968,9 @@ impl App {
             if !paths.contains(&path) {
                 paths.push(path.clone());
             }
-            let i2 = id.clone();
+            let (i2, d) = (id.clone(), self.daemon.clone());
             tasks.push(perform(
-                move || app::ensure_unless_failed(&path, &i2).map(|_| String::new()),
+                move || app::ensure_unless_failed(&d, &path, &i2).map(|_| String::new()),
                 move |r| done(r, Some(id)),
             ));
         }
@@ -1046,9 +1052,9 @@ fn modal_focus() -> Task<Msg> {
 
 /// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
 /// когда никто не работает (рестарт прервал бы агентов на полуслове).
-fn bring_up_daemon() -> Result<String, String> {
-    use protoagent_core::daemon::{connect_fresh, DaemonBuild};
-    match connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
+fn bring_up_daemon(daemon: &Daemon) -> Result<String, String> {
+    use protoagent_core::daemon::DaemonBuild;
+    match daemon.connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
         DaemonBuild::Current => Ok("daemon ready".into()),
         DaemonBuild::Updated => Ok("daemon updated to the new build".into()),
         DaemonBuild::Stale => {
