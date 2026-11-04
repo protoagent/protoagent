@@ -87,8 +87,8 @@ impl App {
             Action::FocusRight => Some(Msg::FocusAdjacent(Direction::Right)),
             Action::FocusUp => Some(Msg::FocusAdjacent(Direction::Up)),
             Action::FocusDown => Some(Msg::FocusAdjacent(Direction::Down)),
-            Action::Copy => Some(Msg::TermCopy),
-            Action::Paste => Some(Msg::TermPaste),
+            Action::Copy => Some(Msg::Term(TermMsg::Copy)),
+            Action::Paste => Some(Msg::Term(TermMsg::Paste)),
         }
     }
 
@@ -202,7 +202,7 @@ impl App {
                 (typed, m)
             };
             if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
-                return Task::done(Msg::TermKey(bytes));
+                return Task::done(Msg::Term(TermMsg::Key(bytes)));
             }
         }
         Task::none()
@@ -298,8 +298,8 @@ mod tests {
                 M::ALT | M::SHIFT,
                 Msg::Session(SessionMsg::Step(-1)),
             ),
-            (ch("C"), M::CTRL | M::SHIFT, Msg::TermCopy),
-            (ch("V"), M::CTRL | M::SHIFT, Msg::TermPaste),
+            (ch("C"), M::CTRL | M::SHIFT, Msg::Term(TermMsg::Copy)),
+            (ch("V"), M::CTRL | M::SHIFT, Msg::Term(TermMsg::Paste)),
         ];
         for (key, m, want) in cases {
             let label = format!("{key:?} {m:?}");

@@ -3,7 +3,7 @@
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
 use crate::app::ensure_unless_failed;
-use crate::{Daemon, Msg, SessionKey};
+use crate::{Daemon, Msg, SessionKey, TermMsg};
 use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
@@ -193,7 +193,9 @@ fn worker_loop(
 impl Worker {
     fn attach(&mut self) -> Phase {
         let Ok(mut conn) = self.daemon.connect() else {
-            let _ = self.tx.send(Msg::TermConn(self.key.clone(), Conn::Lost));
+            let _ = self
+                .tx
+                .send(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Lost)));
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
@@ -253,7 +255,7 @@ impl Worker {
             if dirty && last_sent.elapsed() >= FRAME {
                 // скрытая панель: содержимое уже в TermShared, нарисуется при показе
                 if shared.lock().unwrap().visible {
-                    let _ = tx.send(Msg::TermOutput(key.clone()));
+                    let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
                 }
                 dirty = false;
                 last_sent = std::time::Instant::now();
@@ -269,8 +271,8 @@ impl Worker {
                             fed / 1024
                         );
                     }
-                    let _ = tx.send(Msg::TermConn(key.clone(), Conn::Connected));
-                    let _ = tx.send(Msg::TermTailEnd(key.clone()));
+                    let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Connected)));
+                    let _ = tx.send(Msg::Term(TermMsg::TailEnd(key.clone())));
                 }
                 Ok(Some(AttachEvent::Gap { .. })) => {
                     // дальше полный хвост; сброс тут же — до следующего feed
@@ -280,18 +282,18 @@ impl Worker {
                     s.focused = focused;
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
-                    let _ = tx.send(Msg::TermConn(
+                    let _ = tx.send(Msg::Term(TermMsg::Conn(
                         key.clone(),
                         Conn::Exited {
                             status: status.clone(),
                             code: exit_code,
                         },
-                    ));
+                    )));
                     break Phase::Exited(status);
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = tx.send(Msg::TermConn(key.clone(), Conn::Lost));
+                    let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Lost)));
                     break Phase::Backoff(RECONNECT);
                 }
             }
@@ -313,7 +315,7 @@ impl Worker {
             stream.wait_ready(&self.cmd_rx, stream_wait(frame_left, until_sync));
         };
         if dirty {
-            let _ = tx.send(Msg::TermOutput(key.clone()));
+            let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
         }
         self.cursor = stream.cursor;
         next
@@ -329,7 +331,7 @@ impl Worker {
                     self.restart_ok = true;
                     let _ = self
                         .tx
-                        .send(Msg::TermConn(self.key.clone(), Conn::Connecting));
+                        .send(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Connecting)));
                     return Phase::Attach;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {

@@ -18,7 +18,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PrMsg, RoleMsg, SessionMsg,
-    WindowMsg,
+    TermMsg, WindowMsg,
 };
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
@@ -127,6 +127,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// terminal output, widget events and input, handled by `App::handle_term`
+    Term(TermMsg),
     /// clipboard, URLs, screenshots, restarting the UI; handled by `App::handle_window`
     Window(WindowMsg),
     /// modal dialogs and the settings screen, handled by `App::handle_modal`
@@ -184,17 +186,6 @@ pub enum Msg {
     WindowFocused(bool),
     /// a settings change, handled by `Prefs::update`
     Pref(PrefMsg),
-    // терминал (id сессии — у событий воркера и виджета)
-    /// воркер дописал вывод в TermShared — перерисовка
-    TermOutput(SessionKey),
-    TermTailEnd(SessionKey),
-    TermConn(SessionKey, Conn),
-    Term(SessionKey, TermWidgetMsg),
-    TermKey(Vec<u8>),
-    TermPaste,
-    TermCopy,
-    /// второй шаг отправки из редактора: Enter отдельной записью
-    TermSendRaw(SessionKey, Vec<u8>),
     // вкладки и панели
     ShowTerminals,
     CloseTab(usize),
@@ -693,14 +684,7 @@ impl App {
             }
             Msg::Drag(m) => self.handle_drag(m),
             Msg::Layout(m) => self.handle_layout(m),
-            msg @ (Msg::TermOutput(..)
-            | Msg::TermTailEnd(..)
-            | Msg::Term(..)
-            | Msg::TermConn(..)
-            | Msg::TermKey(..)
-            | Msg::TermPaste
-            | Msg::TermCopy
-            | Msg::TermSendRaw(..)) => self.handle_term(msg),
+            Msg::Term(m) => self.handle_term(m),
             msg @ (Msg::ShowTerminals
             | Msg::CloseTab(..)
             | Msg::CycleTab(..)

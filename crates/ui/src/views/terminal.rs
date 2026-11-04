@@ -175,7 +175,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             .width(Length::Fill)
             .height(Length::Fill),
         )
-        .map(move |m: TermWidgetMsg| Msg::Term(id.clone(), m));
+        .map(move |m: TermWidgetMsg| Msg::Term(TermMsg::Widget(id.clone(), m)));
         iced::widget::stack![grid, canvas].into()
     });
     // inside the pane's rounded border, as b4.html `.term` pads its text
