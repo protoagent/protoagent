@@ -1,12 +1,13 @@
 //! `NewAssignment::worktree`: the agent runs in its own git worktree on `pa/<slug>`; delete
 //! removes the worktree only when nothing in it can be lost and always keeps the branch.
 
+mod common;
+
 use protoagent_core::client::daemon::{delete_assignment, new_assignment};
 use protoagent_core::store::Store;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::NewAssignment;
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,23 +26,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 #[test]
 fn worktree_per_assignment() {
-    let home = std::env::temp_dir().join(format!("pa-worktree-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-worktree");
     let home = std::fs::canonicalize(&home).unwrap();
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     // the probe records its cwd outside any worktree, so the worktree itself stays clean
     let cwd_file = home.join("cwd.txt");
     let profile = format!(

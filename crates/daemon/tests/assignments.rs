@@ -2,6 +2,8 @@
 //! runs, the file gets the agent session id, status running, open time. New/update/delete,
 //! and parallel writers do not lose each other's changes.
 
+mod common;
+
 use protoagent_core::client::daemon::{
     delete_assignment, new_assignment, open_assignment, update_assignment,
 };
@@ -9,27 +11,15 @@ use protoagent_core::store::{AssignmentStatus, Store};
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::{AssignmentPatch, NewAssignment};
-use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 #[test]
 fn assignments_are_written_by_the_daemon() {
-    let home = std::env::temp_dir().join(format!("pa-open-assignment-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-open-assignment");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     let proj = home.join("proj");
     let agents = proj.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();

@@ -1,28 +1,21 @@
 //! Reading through the protocol: `projects` and `project` answer from the daemon's files, so a
 //! client needs no access to them (M6 stage 2). A real daemon on a temp socket.
 
+mod common;
+
 use protoagent_core::client::daemon::{new_assignment, project, projects};
 use protoagent_core::roles::{self, Role};
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::NewAssignment;
-use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 #[test]
 fn projects_are_read_through_the_daemon() {
-    let home = std::env::temp_dir().join(format!("pa-proj-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-proj");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(&sock).unwrap();
-    std::thread::spawn(move || {
-        for s in listener.incoming().flatten() {
-            let m = Arc::clone(&manager);
-            std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-        }
-    });
+    common::listen(&manager, &sock);
     let proj = home.join("proj");
     let agents = proj.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();

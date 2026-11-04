@@ -3,6 +3,8 @@
 //! cgroup `cpu.weight` (the daemon does not set it yet) and CI runners have no delegated
 //! cgroups, so this checks the outcome (round-trip latency under full CPU load), not the cgroup.
 
+mod common;
+
 use protoagent_daemon::hub::HubEvent;
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
@@ -20,9 +22,7 @@ fn cpu_ms(pgid: i32) -> u64 {
 
 #[test]
 fn busy_loops_do_not_starve_a_neighbour() {
-    let home = std::env::temp_dir().join(format!("pa-inv-cpu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-inv-cpu");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

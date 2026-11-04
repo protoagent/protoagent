@@ -3,6 +3,9 @@
 //! unoptimized daemon (artifact regexes) is several times slower, so debug runs 256 MB —
 //! still three full log rotations.
 
+mod common;
+
+use common::rss_kb;
 use protoagent_daemon::hub::HubEvent;
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
@@ -15,17 +18,9 @@ const BYTES: u64 = if cfg!(debug_assertions) {
     1_000_000_000
 };
 
-fn rss_kb() -> u64 {
-    protoagent_sys::proc_info(std::process::id() as i32)
-        .expect("own process is readable")
-        .rss_kb
-}
-
 #[test]
 fn gigabyte_of_output_keeps_memory_bounded_and_neighbours_responsive() {
-    let home = std::env::temp_dir().join(format!("pa-inv-flood-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-inv-flood");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

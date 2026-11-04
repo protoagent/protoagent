@@ -1,11 +1,12 @@
 //! A node without a GitHub token says so through the protocol ("No GitHub token on <node>"),
 //! instead of the client filling in with its own. Separate file: the env is process-global.
 
+mod common;
+
 use protoagent_core::client::daemon::{github, github_pr};
 use protoagent_core::github::Problem;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
-use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 #[test]
@@ -20,13 +21,7 @@ fn a_node_without_a_token_reports_no_token() {
     std::env::set_var("PATH", home.join("empty"));
     std::env::set_var("PROTOAGENT_GITHUB_API", "http://127.0.0.1:1");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(&sock).unwrap();
-    std::thread::spawn(move || {
-        for s in listener.incoming().flatten() {
-            let m = Arc::clone(&manager);
-            std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-        }
-    });
+    common::listen(&manager, &sock);
     let mut conn = Connection::connect_to(&sock).unwrap();
     let urls = vec!["https://github.com/o/r/pull/7".to_string()];
     let v = github(&mut conn, urls, vec![], true).unwrap();

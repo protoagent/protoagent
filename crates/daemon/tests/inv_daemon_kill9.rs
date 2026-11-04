@@ -3,12 +3,14 @@
 //! daemon found next to their own executable (`client::spawn_daemon`); a test executable lives
 //! in `target/*/deps`, so the test spawns `CARGO_BIN_EXE_protoagentd` the same way instead.
 
+mod common;
+
+use common::{spawn_daemon, wait_for};
 use protoagent_core::client::daemon::{new_assignment, open_assignment};
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::{NewAssignment, SessionInfo, Status};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 /// Any live process in the agent's process group (the agent leads it: setsid on the PTY).
@@ -16,32 +18,6 @@ fn alive(pgid: i32) -> bool {
     protoagent_sys::processes()
         .iter()
         .any(|p| !p.zombie && p.pgid == pgid)
-}
-
-fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !ok() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Like `client::spawn_daemon`: own process group, stderr to daemon.err.
-fn spawn_daemon(home: &Path) -> Child {
-    let err = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(home.join("daemon.err"))
-        .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_protoagentd"))
-        .env("PROTOAGENT_HOME", home)
-        .env_remove("PROTOAGENT_RESUME_ON_START")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(err)
-        .process_group(0)
-        .spawn()
-        .unwrap()
 }
 
 fn session(sock: &Path, name: &str) -> Option<SessionInfo> {

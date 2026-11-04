@@ -1,19 +1,19 @@
 //! Отставший attach-клиент: хаб его отцепляет — демон обязан закрыть сокет,
 //! иначе клиент ждёт данных вечно (терминал в UI замирает до перезапуска).
 
+mod common;
+
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::{read_frame, read_json, write_frame, write_json, Hello, HelloAck};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
 fn lagging_attach_client_gets_eof() {
-    let home = std::env::temp_dir().join(format!("pa-attach-lag-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-attach-lag");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
 
@@ -35,16 +35,7 @@ fn lagging_attach_client_gets_eof() {
         )
         .expect("create");
 
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &home.join("daemon.sock"));
 
     // сырой клиент: AttachStream читает сокет фоновым потоком и отстать не может
     let mut s = UnixStream::connect(home.join("daemon.sock")).unwrap();

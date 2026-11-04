@@ -2,19 +2,18 @@
 //! how often the hub drops the client (EOF → reattach). `cargo test --release -p
 //! protoagent-daemon --test throughput -- --ignored --nocapture`
 
+mod common;
+
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::{AttachEvent, Connection};
 use std::collections::BTreeMap;
-use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
 #[ignore]
 fn flood_reaches_the_client() {
-    let home = std::env::temp_dir().join(format!("pa-throughput-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-throughput");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
@@ -27,16 +26,7 @@ fn flood_reaches_the_client() {
         "name = \"flood\"\nlaunch = \"seq 1 100000000\"\n\n[detect]\nkind = \"none\"\n",
     )
     .unwrap();
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     manager
         .create(
             "flood",

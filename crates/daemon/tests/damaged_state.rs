@@ -1,12 +1,12 @@
 //! A damaged sessions.json is set aside on daemon start, not overwritten by the next persist.
 
+mod common;
+
 use protoagent_daemon::manager::Manager;
 
 #[test]
 fn damaged_sessions_file_is_kept_aside() {
-    let home = std::env::temp_dir().join(format!("pa-damaged-sessions-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-damaged-sessions");
     let sessions = protoagent_core::paths::sessions_file(&home);
     let damaged = br#"[{"id": "a", "name": "x", "status": "runn"#;
     std::fs::write(&sessions, damaged).unwrap();
