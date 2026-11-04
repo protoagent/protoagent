@@ -71,7 +71,7 @@ pub struct Fields {
     pub worktree: bool,
     pub mem: String,
     /// role editor: permissions, model, effort and extra arguments
-    pub launch: crate::data::LaunchOpts,
+    pub launch: crate::persist::LaunchOpts,
     /// Delete was pressed once
     pub confirm: bool,
 }
@@ -139,7 +139,7 @@ fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
 pub fn view<'a>(
     kind: &Kind,
     f: &Fields,
-    launch: &crate::data::LaunchOpts,
+    launch: &crate::persist::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
     keys: &crate::keys_table::Keymap,
 ) -> Element<'a, Msg> {
@@ -493,7 +493,7 @@ fn role_drawer<'a>(
                                 selection: LINE_2,
                             }),
                         t(
-                            if crate::data::claude_only(&f.agent) {
+                            if crate::persist::claude_only(&f.agent) {
                                 "Sent as the first message when a session starts from this role."
                             } else {
                                 "Only claude takes a first message: this agent starts without it."
@@ -515,7 +515,7 @@ fn role_drawer<'a>(
                     "Memory limit",
                     line("no limit — 4G, 512M", &f.mem, |x| Msg::Role(RoleMsg::Mem(x))).into()
                 ),
-                if crate::data::claude_only(&f.agent) {
+                if crate::persist::claude_only(&f.agent) {
                     claude_fields(&f.launch, |x| Msg::Role(RoleMsg::Launch(x)), field)
                 } else {
                     column![].into()
@@ -556,11 +556,11 @@ fn role_drawer<'a>(
 
 /// Chips that set one launch option; `on` says where the changed settings go.
 fn launch_chips<'a>(
-    launch: &crate::data::LaunchOpts,
+    launch: &crate::persist::LaunchOpts,
     opts: &[(&'static str, &'static str)],
     cur: &str,
-    set: fn(&mut crate::data::LaunchOpts, String),
-    on: fn(crate::data::LaunchOpts) -> Msg,
+    set: fn(&mut crate::persist::LaunchOpts, String),
+    on: fn(crate::persist::LaunchOpts) -> Msg,
 ) -> Element<'a, Msg> {
     let mut r = row![].spacing(SP1);
     for (val, title) in opts {
@@ -573,11 +573,11 @@ fn launch_chips<'a>(
 
 /// Model, effort and permissions: the launch popover and the role editor.
 fn claude_fields<'a>(
-    launch: &crate::data::LaunchOpts,
-    on: fn(crate::data::LaunchOpts) -> Msg,
+    launch: &crate::persist::LaunchOpts,
+    on: fn(crate::persist::LaunchOpts) -> Msg,
     field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
 ) -> Element<'a, Msg> {
-    use crate::data::Perm;
+    use crate::persist::Perm;
     let chips = |opts: &[(&'static str, &'static str)], cur: &str, set| {
         launch_chips(launch, opts, cur, set, on)
     };
@@ -639,8 +639,8 @@ fn claude_fields<'a>(
 }
 
 /// The `.lspop` of the mockup. Model, effort, permissions and the first message are claude's.
-fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a, Msg> {
-    use crate::data::LaunchOpts as O;
+fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<'a, Msg> {
+    use crate::persist::LaunchOpts as O;
     use components::{label, Kind as Btn};
     use iced::widget::Column;
 
@@ -679,7 +679,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
     };
 
     let mut c: Column<'a, Msg> = column![].spacing(SP3);
-    if crate::data::claude_only(agent) {
+    if crate::persist::claude_only(agent) {
         c = c.push(claude_fields(
             launch,
             |m| Msg::View(ViewMsg::SetLaunch(m)),
@@ -704,7 +704,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
         limit = limit.push(t("Use a size such as 4G or 512M", T_META, FG_3));
     }
     c = c.push(field("Memory limit", limit.into()));
-    if crate::data::claude_only(agent) {
+    if crate::persist::claude_only(agent) {
         c = c.push(field(
             "First message",
             entry(

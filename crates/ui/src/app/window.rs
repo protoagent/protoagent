@@ -142,7 +142,7 @@ impl App {
                 ))
             }
             WindowMsg::RestartUi => {
-                data::save_ui_state(&self.ui_state());
+                persist::save_ui_state(&self.ui_state());
                 // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
                 match std::env::current_exe().and_then(|exe| {
                     use std::os::unix::process::CommandExt;

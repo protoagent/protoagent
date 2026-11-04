@@ -1,6 +1,7 @@
 use super::adapt;
 use super::*;
 use crate::data::SessionState;
+use crate::persist;
 use crate::ProjectTab;
 use components::{
     boxed, btn, icon_btn, id, label, semi, session_row, state_block, t, tab, Block, Kind, RowCtx,
@@ -318,17 +319,17 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 /// The `.lsum` tags of the launch settings: (text, risky). Mockup `renderLaunch`.
-fn launch_tags(o: &data::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
-    let claude = data::claude_only(agent);
+fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
+    let claude = persist::claude_only(agent);
     let mut v = Vec::new();
     if claude && !o.model.is_empty() {
         v.push((o.model.clone(), false));
     }
     if claude {
         match o.perm {
-            data::Perm::Ask => {}
-            data::Perm::AcceptEdits => v.push(("accept edits".into(), false)),
-            data::Perm::Bypass => v.push(("⚠ bypass".into(), true)),
+            persist::Perm::Ask => {}
+            persist::Perm::AcceptEdits => v.push(("accept edits".into(), false)),
+            persist::Perm::Bypass => v.push(("⚠ bypass".into(), true)),
         }
     }
     if o.worktree {
@@ -527,12 +528,12 @@ mod tests {
 
     #[test]
     fn launch_tags_follow_the_settings() {
-        let mut o = data::LaunchOpts {
-            perm: data::Perm::Ask,
+        let mut o = persist::LaunchOpts {
+            perm: persist::Perm::Ask,
             ..Default::default()
         };
         assert!(launch_tags(&o, "claude").is_empty());
-        o.perm = data::Perm::Bypass;
+        o.perm = persist::Perm::Bypass;
         o.worktree = true;
         o.model = "opus".into();
         o.prompt = "  hi ".into();
@@ -557,7 +558,7 @@ mod tests {
                 ("+args".into(), false)
             ]
         );
-        o.perm = data::Perm::AcceptEdits;
+        o.perm = persist::Perm::AcceptEdits;
         assert!(launch_tags(&o, "claude").contains(&("accept edits".into(), false)));
     }
 

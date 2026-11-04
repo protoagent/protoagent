@@ -2,7 +2,7 @@
 //! one on the right. A section is a `SettingsPage` variant, its `label` and its `body` arm.
 
 use super::*;
-use crate::data::PrefMsg;
+use crate::persist::{self, PrefMsg};
 use crate::SettingsPage;
 use components::{area, btn, hline, kbd, semi, t, Kind};
 use iced::widget::column;
@@ -180,7 +180,7 @@ fn shortcuts(app: &App) -> El<'_> {
                 .align_y(Alignment::Center),
         );
     }
-    let path = tilde(&data::ui_state_path().display().to_string());
+    let path = tilde(&persist::ui_state_path().display().to_string());
     c = c.push(t(format!("Rebind in {path} → keys"), T_META, FG_3));
     c.into()
 }
