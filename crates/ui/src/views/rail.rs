@@ -139,7 +139,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         components::hline(),
         foot,
     ])
-    .width(app.rail_w)
+    .width(app.layout.rail_w)
     .height(Length::Fill)
     .into()
 }

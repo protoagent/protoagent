@@ -9,7 +9,7 @@ impl App {
                 // opening a ready session in the inspector takes it out of `needs_me`
                 self.mark_seen(&session);
                 self.selected = Some((project, session));
-                self.inspector_open = true;
+                self.layout.inspector_open = true;
                 Task::none()
             }
             Msg::OpenTerminal { project, session } => {

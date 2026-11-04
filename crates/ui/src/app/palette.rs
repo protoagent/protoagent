@@ -240,12 +240,12 @@ fn palette_view(items: &mut Vec<palette::Item>) {
     items.push(Item {
         section: "View",
         label: "Inspector: show / hide".into(),
-        msg: Msg::ToggleInspector,
+        msg: Msg::Layout(LayoutMsg::ToggleInspector),
     });
     items.push(Item {
         section: "View",
         label: "Rail: show / hide".into(),
-        msg: Msg::ToggleRail,
+        msg: Msg::Layout(LayoutMsg::ToggleRail),
     });
     items.push(Item {
         section: "View",

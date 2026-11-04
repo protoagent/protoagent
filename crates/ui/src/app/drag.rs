@@ -86,7 +86,7 @@ impl App {
                 Task::none()
             }
             DragMsg::SessRelease { project, session } => {
-                self.panel_drag = None;
+                self.layout.panel_drag = None;
                 let Some(from) = self.drag.sess.take() else {
                     return Task::none();
                 };

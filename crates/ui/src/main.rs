@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::DragMsg;
+use app::{DragMsg, LayoutMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -129,7 +129,6 @@ pub enum Msg {
         keyboard::Modifiers,
         Option<keyboard::Key>,
     ),
-    WindowResized(f32),
     // навигация
     GoHome,
     OpenGeneral,
@@ -195,8 +194,6 @@ pub enum Msg {
     SetAgent(String),
     OpenLaunch,
     RestartUi,
-    /// Some(true) — тянем границу левой панели, Some(false) — правой, None — отпустили
-    PanelDrag(Option<bool>),
     /// rail drag-and-drop, handled by `App::handle_drag`
     Drag(DragMsg),
     /// rail project header: fold / unfold its sessions
@@ -205,7 +202,6 @@ pub enum Msg {
     PinProject(ProjectKey),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     StepSession(i32),
-    RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
     CopyText(String, &'static str),
     /// open (Some) / close the `⋯` menu of a sessions table row
@@ -260,8 +256,8 @@ pub enum Msg {
     RestartDaemon,
     DaemonReady(Result<String, String>),
     // вид
-    ToggleRail,
-    ToggleInspector,
+    /// side panels and their widths, handled by `App::handle_layout`
+    Layout(LayoutMsg),
     ToggleKeys,
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
@@ -395,8 +391,8 @@ pub struct App {
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
     pub prefs: data::Prefs,
-    pub rail_open: bool,
-    pub inspector_open: bool,
+    /// side panels, their widths, the window width
+    pub layout: app::Layout,
     /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
     pub digit_mods_held: bool,
     /// The effective key table
@@ -431,10 +427,6 @@ pub struct App {
     pub role_starting: std::collections::BTreeSet<String>,
     pub new_agent: String,
     pub launch: data::LaunchOpts,
-    /// ширина левой панели и идёт ли перетаскивание её границы
-    pub rail_w: f32,
-    pub panel_drag: Option<bool>,
-    pub insp_w: f32,
     /// rail tree: manual session order (ids) per project
     pub order: HashMap<ProjectKey, Vec<String>>,
     /// rail tree: manual project order, pinned and collapsed projects
@@ -449,7 +441,6 @@ pub struct App {
     pub settings_back: Screen,
     /// the session in the inspector outside the terminal screen
     pub selected: Option<(ProjectKey, SessionKey)>,
-    pub window_w: f32,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
     saved: UiState,
@@ -466,8 +457,7 @@ impl Default for App {
             status_msg: String::new(),
             events: vec![],
             prefs: data::Prefs::default(),
-            rail_open: true,
-            inspector_open: true,
+            layout: app::Layout::default(),
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
@@ -491,9 +481,6 @@ impl Default for App {
             role_starting: Default::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
-            rail_w: views::RAIL_W,
-            panel_drag: None,
-            insp_w: views::INSPECTOR_W,
             order: HashMap::new(),
             project_order: Vec::new(),
             pinned: Default::default(),
@@ -503,7 +490,6 @@ impl Default for App {
             project_tab: ProjectTab::default(),
             settings_back: Screen::Home,
             selected: None,
-            window_w: 1440.0,
             restore: None,
             saved: UiState::default(),
         }
@@ -574,12 +560,15 @@ impl App {
             eprintln!("[keys] {w}");
         }
         App {
-            rail_open: ui.rail_open,
-            inspector_open: ui.inspector_open,
+            layout: app::Layout {
+                rail_open: ui.rail_open,
+                inspector_open: ui.inspector_open,
+                rail_w: ui.rail_w.clamp(160.0, 520.0),
+                insp_w: ui.insp_w.clamp(220.0, 640.0),
+                ..Default::default()
+            },
             new_agent: ui.new_agent.clone(),
             launch: ui.launch.clone(),
-            rail_w: ui.rail_w.clamp(160.0, 520.0),
-            insp_w: ui.insp_w.clamp(220.0, 640.0),
             order: (ui.order.iter())
                 .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
                 .collect(),
@@ -681,12 +670,12 @@ impl App {
                 .collect::<Vec<_>>()
         };
         let state = UiState {
-            rail_open: self.rail_open,
-            inspector_open: self.inspector_open,
+            rail_open: self.layout.rail_open,
+            inspector_open: self.layout.inspector_open,
             new_agent: self.new_agent.clone(),
             launch: self.launch.clone(),
-            rail_w: self.rail_w,
-            insp_w: self.insp_w,
+            rail_w: self.layout.rail_w,
+            insp_w: self.layout.insp_w,
             order: (self.order.iter())
                 .filter(|(k, _)| k.node.is_local())
                 .map(|(k, ids)| (k.path.clone(), ids.clone()))
@@ -743,7 +732,8 @@ impl App {
         let mut subs = vec![
             // files (assignments, artifacts) are polled; session state is pushed by the daemon
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
-            iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
+            iced::window::resize_events()
+                .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
@@ -868,16 +858,11 @@ impl App {
             | Msg::StartDaemon
             | Msg::RestartDaemon
             | Msg::DaemonReady(..)) => self.handle_daemon(msg),
-            msg @ (Msg::WindowResized(..)
-            | Msg::ModifiersChanged(..)
+            msg @ (Msg::ModifiersChanged(..)
             | Msg::WindowFocused(..)
             | Msg::SetAgent(..)
-            | Msg::PanelDrag(..)
-            | Msg::RailResize(..)
             | Msg::OpenLaunch
             | Msg::SetLaunch(..)
-            | Msg::ToggleRail
-            | Msg::ToggleInspector
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
@@ -949,6 +934,7 @@ impl App {
                 Task::none()
             }
             Msg::Drag(m) => self.handle_drag(m),
+            Msg::Layout(m) => self.handle_layout(m),
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
             | Msg::Term(..)
@@ -1293,11 +1279,11 @@ mod tests {
     #[test]
     fn toggles_and_tabs() {
         let mut app = App::default();
-        let _ = app.update(Msg::ToggleRail);
-        let _ = app.update(Msg::ToggleInspector);
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleInspector));
         let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
         let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
-        assert!(!app.rail_open && !app.inspector_open);
+        assert!(!app.layout.rail_open && !app.layout.inspector_open);
         assert_eq!(app.prefs.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
     }
@@ -1333,6 +1319,47 @@ mod tests {
             assert_eq!(app.ui_state(), want, "{msg:?}");
         }
         termw::set_font_size(termw::FONT_DEFAULT);
+    }
+
+    /// Each `LayoutMsg` changes `App::layout` alone; of `ui.json`, only the layout keys.
+    #[test]
+    fn layout_msgs_touch_only_the_layout() {
+        use LayoutMsg::*;
+        type Change = fn(&mut app::Layout);
+        let at = |x| Resize(iced::Point::new(x, 0.0));
+        let cases: [(Vec<LayoutMsg>, Change); 6] = [
+            (vec![ToggleRail], |l| l.rail_open = false),
+            (vec![ToggleInspector], |l| l.inspector_open = false),
+            (vec![WindowResized(1000.0)], |l| l.window_w = 1000.0),
+            (vec![PanelDrag(Some(true))], |l| l.panel_drag = Some(true)),
+            (
+                vec![PanelDrag(Some(true)), at(300.0), PanelDrag(None)],
+                |l| l.rail_w = 300.0,
+            ),
+            (
+                vec![PanelDrag(Some(false)), at(1040.0), PanelDrag(None)],
+                |l| l.insp_w = 400.0,
+            ),
+        ];
+        for (msgs, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = app.layout.clone();
+            change(&mut want);
+            for m in &msgs {
+                let _ = app.update(Msg::Layout(m.clone()));
+            }
+            assert_eq!(app.layout, want, "{msgs:?}");
+            let ui = app.ui_state();
+            let rest = UiState {
+                rail_open: before.rail_open,
+                inspector_open: before.inspector_open,
+                rail_w: before.rail_w,
+                insp_w: before.insp_w,
+                ..ui
+            };
+            assert_eq!(rest, before, "{msgs:?}");
+        }
     }
 
     /// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it

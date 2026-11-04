@@ -64,14 +64,14 @@ impl App {
             }
             Action::SendReply => Some(Msg::PeekSubmit),
             Action::NewTerminal => Some(self.new_terminal_msg()),
-            Action::ToggleInspector => Some(Msg::ToggleInspector),
+            Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
             Action::Search => Some(Msg::PaletteOpen),
             Action::KeySheet => Some(Msg::ToggleKeys),
             Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
                 self.pr_key(h.action)
             }
             Action::OpenSettings => Some(Msg::OpenSettings),
-            Action::ToggleRail => Some(Msg::ToggleRail),
+            Action::ToggleRail => Some(Msg::Layout(LayoutMsg::ToggleRail)),
             Action::SplitRight => Some(Msg::SplitPane(Axis::Vertical)),
             Action::SplitDown => Some(Msg::SplitPane(Axis::Horizontal)),
             Action::ClosePane => Some(Msg::ClosePane(None)),
@@ -252,7 +252,7 @@ mod tests {
         let ch = |s: &str| Key::Character(s.into());
         let cases = [
             (ch(","), M::CTRL, Msg::OpenSettings),
-            (ch("b"), M::CTRL, Msg::ToggleRail),
+            (ch("b"), M::CTRL, Msg::Layout(LayoutMsg::ToggleRail)),
             (ch("D"), M::CTRL | M::SHIFT, Msg::SplitPane(Axis::Vertical)),
             (
                 ch("E"),

@@ -53,7 +53,11 @@ pub(super) fn header(app: &App) -> El<'_> {
 
     container(
         row![
-            toggle("◧", app.rail_open, Msg::ToggleRail),
+            toggle(
+                "◧",
+                app.layout.rail_open,
+                Msg::Layout(LayoutMsg::ToggleRail)
+            ),
             brand,
             container(search).padding(Padding::ZERO.left(SP4)),
             space::horizontal(),
@@ -68,7 +72,11 @@ pub(super) fn header(app: &App) -> El<'_> {
             ),
             btn("↻", Kind::Quiet, false, None, Msg::RestartUi),
             btn("⚙", Kind::Quiet, false, None, Msg::OpenSettings),
-            toggle("◨", app.inspector_open, Msg::ToggleInspector),
+            toggle(
+                "◨",
+                app.layout.inspector_open,
+                Msg::Layout(LayoutMsg::ToggleInspector)
+            ),
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),

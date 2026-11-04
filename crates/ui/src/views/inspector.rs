@@ -35,7 +35,7 @@ pub(super) fn inspector(app: &App) -> El<'_> {
         .into(),
     };
     container(body)
-        .width(app.insp_w)
+        .width(app.layout.insp_w)
         .height(Length::Fill)
         .into()
 }
