@@ -155,6 +155,35 @@ fn project_read_requests_wire_shape() {
 }
 
 #[test]
+fn machine_wire_shape() {
+    let v = serde_json::to_value(Request::Machine).unwrap();
+    assert_eq!(v, serde_json::json!({"action": "machine"}));
+    let m = protoagent_protocol::Machine {
+        cpu_pct: 12.5,
+        cores: 8,
+        mem_used: 1,
+        mem_total: 2,
+        disk_used: 3,
+        disk_total: 4,
+        disk_path: "/h".into(),
+        load1: 0.5,
+        uptime_s: 60,
+        agents: 2,
+    };
+    let v = serde_json::to_value(&m).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"cpu_pct": 12.5, "cores": 8, "mem_used": 1, "mem_total": 2,
+            "disk_used": 3, "disk_total": 4, "disk_path": "/h", "load1": 0.5,
+            "uptime_s": 60, "agents": 2})
+    );
+    assert_eq!(
+        serde_json::from_value::<protoagent_protocol::Machine>(v).unwrap(),
+        m
+    );
+}
+
+#[test]
 fn github_requests_wire_shape() {
     let v = serde_json::to_value(Request::Github {
         urls: vec!["https://github.com/o/r/pull/1".into()],

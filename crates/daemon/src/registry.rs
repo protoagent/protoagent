@@ -349,6 +349,15 @@ impl Registry {
         }
     }
 
+    /// Sessions whose agent is running now.
+    pub fn running(&self) -> usize {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .values()
+            .filter(|s| s.info.lock().unwrap().status == Status::Running)
+            .count()
+    }
+
     pub fn health(&self, daemon_pid: i32) -> Health {
         let (sessions, zombies) = {
             let sessions = self.sessions.lock().unwrap();

@@ -100,8 +100,76 @@ pub fn notify(summary: &str) {
     );
 }
 
+/// Whole-machine CPU ticks `(busy, total)` since boot, from the `cpu` line of /proc/stat.
+pub fn cpu_ticks() -> Option<(u64, u64)> {
+    parse_cpu_ticks(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// user nice system idle iowait irq softirq steal …; idle + iowait are not busy.
+fn parse_cpu_ticks(stat: &str) -> Option<(u64, u64)> {
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let f: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    // guest/guest_nice (8, 9) are already counted in user/nice
+    let total: u64 = f.iter().take(8).sum();
+    let idle = f.get(3)? + f.get(4).unwrap_or(&0);
+    Some((total - idle, total))
+}
+
+/// `(used, total)` RAM in bytes; used = total − MemAvailable, as `free` counts it.
+pub fn memory() -> (u64, u64) {
+    std::fs::read_to_string("/proc/meminfo").map_or((0, 0), |m| parse_meminfo(&m))
+}
+
+fn parse_meminfo(m: &str) -> (u64, u64) {
+    // "MemTotal:   16000 kB"
+    let kb = |key: &str| {
+        m.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k == key).then(|| v.split_whitespace().next()?.parse::<u64>().ok())?
+        })
+    };
+    let kb = |key| kb(key).map(|v| v * 1024);
+    let total = kb("MemTotal").unwrap_or(0);
+    let avail = kb("MemAvailable").or_else(|| kb("MemFree")).unwrap_or(0);
+    (total.saturating_sub(avail), total)
+}
+
+/// The first number of a one-line /proc file (`loadavg`, `uptime`).
+fn first_f64(file: &str) -> f64 {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+pub fn load1() -> f32 {
+    first_f64("/proc/loadavg") as f32
+}
+
+pub fn uptime_s() -> u64 {
+    first_f64("/proc/uptime") as u64
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn machine_proc_files() {
+        let stat = "cpu  100 5 50 800 20 3 2 10 7 0\ncpu0 1 2 3 4 5 6 7 8 0 0\nintr 1\n";
+        assert_eq!(super::parse_cpu_ticks(stat), Some((170, 990)));
+        let mem = "MemTotal:       16000 kB\nMemFree:  1000 kB\nMemAvailable:   4000 kB\n";
+        assert_eq!(super::parse_meminfo(mem), (12000 * 1024, 16000 * 1024));
+        assert_eq!(
+            super::parse_meminfo("MemTotal: 10 kB\nMemFree: 4 kB\n"),
+            (6144, 10240)
+        );
+        assert!(super::memory().1 > 0 && super::uptime_s() > 0);
+        assert!(super::cpu_ticks().is_some_and(|(b, t)| b <= t && t > 0));
+    }
+
     #[test]
     fn stat_with_parens_in_comm() {
         let s = "42 (a) (b) S 1 40 41 0 -1 0 0 0 0 0 7 3 2 1 20 0 1 0 0 0 5 0";

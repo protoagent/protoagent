@@ -201,6 +201,86 @@ pub fn notify(summary: &str) {
     ]));
 }
 
+/// A fixed-size value of `sysctlbyname`; `None` if the name is unknown.
+fn sysctl_value<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    let mut v = std::mem::MaybeUninit::<T>::uninit();
+    let mut len = size_of::<T>();
+    // SAFETY: `v` is writable for `len` bytes; the kernel writes at most that many.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            v.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // SAFETY: success with the full size means the kernel initialised all of `v`.
+    (rc == 0 && len == size_of::<T>()).then(|| unsafe { v.assume_init() })
+}
+
+/// `host_statistics64` of one flavor into `T`; `None` on a kernel error.
+// libc deprecates mach_host_self in favour of the mach2 crate; one call is not worth a dependency
+#[allow(deprecated)]
+fn host_stats<T>(flavor: i32, count: u32) -> Option<T> {
+    // SAFETY: both flavors used here fill plain-data structs, all-zero is a valid value.
+    let mut v: T = unsafe { std::mem::zeroed() };
+    let mut n = count;
+    // SAFETY: `v` is writable for `count` natural_t words, the size of T for its flavor.
+    let rc = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            flavor,
+            (&mut v as *mut T).cast(),
+            &mut n,
+        )
+    };
+    (rc == libc::KERN_SUCCESS).then_some(v)
+}
+
+/// Whole-machine CPU ticks `(busy, total)` since boot.
+pub fn cpu_ticks() -> Option<(u64, u64)> {
+    let info: libc::host_cpu_load_info =
+        host_stats(libc::HOST_CPU_LOAD_INFO, libc::HOST_CPU_LOAD_INFO_COUNT)?;
+    let t = info.cpu_ticks.map(u64::from);
+    let total: u64 = t.iter().sum();
+    Some((total - t[libc::CPU_STATE_IDLE as usize], total))
+}
+
+/// `(used, total)` RAM in bytes; used = active + wired + compressed pages, as Activity Monitor.
+pub fn memory() -> (u64, u64) {
+    let total = sysctl_value::<u64>(c"hw.memsize").unwrap_or(0);
+    let Some(vm) =
+        host_stats::<libc::vm_statistics64>(libc::HOST_VM_INFO64, libc::HOST_VM_INFO64_COUNT)
+    else {
+        return (0, total);
+    };
+    // SAFETY: vm_page_size is a constant the kernel sets before any user code runs.
+    let page = unsafe { libc::vm_page_size } as u64;
+    let pages = vm.active_count as u64 + vm.wire_count as u64 + vm.compressor_page_count as u64;
+    ((pages * page).min(total), total)
+}
+
+pub fn load1() -> f32 {
+    let mut l = [0f64; 1];
+    // SAFETY: `l` holds the one sample asked for.
+    let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 1) };
+    if n == 1 {
+        l[0] as f32
+    } else {
+        0.0
+    }
+}
+
+pub fn uptime_s() -> u64 {
+    let Some(boot) = sysctl_value::<libc::timeval>(c"kern.boottime") else {
+        return 0;
+    };
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs().saturating_sub(boot.tv_sec as u64))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

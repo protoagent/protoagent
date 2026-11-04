@@ -69,6 +69,11 @@ fn call_as<T: serde::de::DeserializeOwned>(conn: &mut Connection, req: &Request)
     Ok(serde_json::from_value(data)?)
 }
 
+/// Load of the daemon's machine; the first call takes ~1 s (CPU is measured over it).
+pub fn machine(conn: &mut Connection) -> Result<protoagent_protocol::Machine> {
+    call_as(conn, &Request::Machine)
+}
+
 /// General and the recent projects with their assignments, read by the daemon.
 pub fn projects(conn: &mut Connection) -> Result<Vec<ProjectSummary>> {
     call_as(conn, &Request::Projects)

@@ -167,6 +167,26 @@ pub struct Health {
     pub daemon_rss_kb: u64,
 }
 
+/// The answer to [`Request::Machine`]. A value the OS does not give is 0.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Machine {
+    /// whole machine, 0..100, averaged since the previous `machine` call (over ~1 s on the first)
+    pub cpu_pct: f32,
+    pub cores: u32,
+    /// bytes
+    pub mem_used: u64,
+    pub mem_total: u64,
+    /// bytes of the filesystem holding `disk_path`
+    pub disk_used: u64,
+    pub disk_total: u64,
+    /// the node's PROTOAGENT_HOME
+    pub disk_path: String,
+    pub load1: f32,
+    pub uptime_s: u64,
+    /// running sessions of the daemon
+    pub agents: u32,
+}
+
 /// A control request. On the wire it is a JSON object tagged by `action` (snake_case variant
 /// name) with an `id` added by the client; [`client::Connection::call`] does both.
 ///
@@ -258,6 +278,9 @@ pub enum Request {
     /// General and the recent projects with their assignments, as the daemon reads them
     /// (`core::project::ProjectSummary` list). An old daemon rejects it.
     Projects,
+    /// Load of the node's machine ([`Machine`]), for the gauges on its card.
+    /// An old daemon rejects it.
+    Machine,
     /// One project: info, assignments, artifacts, run stats, profiles, roles
     /// (`core::project::ProjectSnapshot`). `open` also moves it to the top of the recents.
     /// An old daemon rejects it.

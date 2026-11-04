@@ -269,6 +269,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::AssignmentDelete { workdir, key } => {
             wrap_assignment(manager.assignment_delete(&workdir, &key))
         }
+        Request::Machine => json_ok(serde_json::to_value(machine(manager)).unwrap_or_default()),
         Request::Projects => {
             json_ok(serde_json::to_value(protoagent_core::project::summaries()).unwrap_or_default())
         }
@@ -543,4 +544,40 @@ struct ResizeMsg {
     cols: u16,
     #[serde(default)]
     rows: u16,
+}
+
+/// CPU ticks `(busy, total)` of the previous `machine` call: cpu_pct averages since then.
+static LAST_CPU: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+fn machine(manager: &Manager) -> protoagent_protocol::Machine {
+    let mut now = protoagent_sys::cpu_ticks();
+    let mut prev = LAST_CPU.lock().unwrap().take();
+    if prev.is_none() {
+        // the first call has nothing to average over: measure for a second
+        prev = now;
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        now = protoagent_sys::cpu_ticks();
+    }
+    *LAST_CPU.lock().unwrap() = now;
+    let cpu_pct = match (prev, now) {
+        (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
+            (b1.saturating_sub(b0) as f32 * 100.0 / (t1 - t0) as f32).clamp(0.0, 100.0)
+        }
+        _ => 0.0,
+    };
+    let home = protoagent_core::paths::home();
+    let (mem_used, mem_total) = protoagent_sys::memory();
+    let (disk_used, disk_total) = protoagent_sys::disk_usage(&home);
+    protoagent_protocol::Machine {
+        cpu_pct,
+        cores: protoagent_sys::cores(),
+        mem_used,
+        mem_total,
+        disk_used,
+        disk_total,
+        disk_path: home.to_string_lossy().into_owned(),
+        load1: protoagent_sys::load1(),
+        uptime_s: protoagent_sys::uptime_s(),
+        agents: manager.reg.running() as u32,
+    }
 }
