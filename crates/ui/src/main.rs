@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DragMsg, LayoutMsg, PrMsg, RoleMsg};
+use app::{DaemonMsg, DragMsg, LayoutMsg, PrMsg, RoleMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -93,12 +93,18 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
             std::thread::spawn(move || loop {
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
                     while let Ok(list) = w.next_update() {
-                        if tx.send(Msg::Sessions(node.clone(), Some(list))).is_err() {
+                        if tx
+                            .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list))))
+                            .is_err()
+                        {
                             return;
                         }
                     }
                 }
-                if tx.send(Msg::Sessions(node.clone(), None)).is_err() {
+                if tx
+                    .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
+                    .is_err()
+                {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -118,10 +124,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Tick,
-    /// session list pushed by a node's daemon watch; None — the daemon is unreachable
-    Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
-    HomeLoaded(NodeId, HomeData),
+    /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
+    Daemon(DaemonMsg),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
     /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
     KeyInput(
@@ -215,10 +219,6 @@ pub enum Msg {
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
     /// the queue and peek overlay, handled by `App::handle_queue`
     Queue(QueueMsg),
-    // демон
-    StartDaemon,
-    RestartDaemon,
-    DaemonReady(Result<String, String>),
     // вид
     /// side panels and their widths, handled by `App::handle_layout`
     Layout(LayoutMsg),
@@ -442,10 +442,13 @@ impl App {
         let app = App::from_ui(data::load_ui_state());
         let (d1, d2) = (Daemon::local(), Daemon::local());
         let mut tasks = vec![
-            perform(move || bring_up_daemon(&d1), Msg::DaemonReady),
+            perform(
+                move || bring_up_daemon(&d1),
+                |r| Msg::Daemon(DaemonMsg::Ready(r)),
+            ),
             perform(
                 move || data::load_home(&d2, Vec::new()),
-                |h| Msg::HomeLoaded(NodeId::local(), h),
+                |h| Msg::Daemon(DaemonMsg::HomeLoaded(NodeId::local(), h)),
             ),
         ];
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
@@ -647,7 +650,8 @@ impl App {
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             // files (assignments, artifacts) are polled; session state is pushed by the daemon
-            iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
+            iced::time::every(std::time::Duration::from_secs(2))
+                .map(|_| Msg::Daemon(DaemonMsg::Tick)),
             iced::window::resize_events()
                 .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
@@ -684,7 +688,7 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let tick = matches!(msg, Msg::Tick);
+        let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
         let mut task = self.handle(msg);
         if tick {
             task = Task::batch([
@@ -746,12 +750,7 @@ impl App {
             msg @ Msg::GhNode(..) => self.handle_gh(msg),
             Msg::Role(m) => self.handle_roles(m),
             Msg::Pr(m) => self.handle_prs(m),
-            msg @ (Msg::Tick
-            | Msg::Sessions(..)
-            | Msg::HomeLoaded(..)
-            | Msg::StartDaemon
-            | Msg::RestartDaemon
-            | Msg::DaemonReady(..)) => self.handle_daemon(msg),
+            Msg::Daemon(m) => self.handle_daemon(m),
             msg @ (Msg::ModifiersChanged(..)
             | Msg::WindowFocused(..)
             | Msg::SetAgent(..)

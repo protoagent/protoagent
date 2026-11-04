@@ -134,7 +134,13 @@ fn daemon(app: &App) -> El<'_> {
         r = r
             .push(state_mark(SessionState::Error))
             .push(t("daemon stopped", T_META, FG_2))
-            .push(btn("Start", Kind::Normal, true, None, Msg::StartDaemon));
+            .push(btn(
+                "Start",
+                Kind::Normal,
+                true,
+                None,
+                Msg::Daemon(DaemonMsg::Start),
+            ));
     } else if local.stale {
         r = r
             .push(state_mark(SessionState::Waiting))
@@ -144,7 +150,7 @@ fn daemon(app: &App) -> El<'_> {
                 Kind::Normal,
                 true,
                 None,
-                Msg::RestartDaemon,
+                Msg::Daemon(DaemonMsg::Restart),
             ));
     } else {
         let mut s = "daemon".to_string();

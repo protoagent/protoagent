@@ -3,8 +3,8 @@
 
 use crate::data::{self, HomeCard, ProjectState};
 use crate::{
-    App, Conn, InspectorTab, LayoutMsg, Msg, PrMsg, ProjectKey, RoleMsg, Screen, SessionKey,
-    TermScreen,
+    App, Conn, DaemonMsg, InspectorTab, LayoutMsg, Msg, PrMsg, ProjectKey, RoleMsg, Screen,
+    SessionKey, TermScreen,
 };
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
@@ -70,7 +70,7 @@ pub fn shell(app: &App) -> El<'_> {
             "Daemon is not running",
             "Sessions keep their state on disk and resume on start.",
             "Start daemon",
-            Msg::StartDaemon,
+            Msg::Daemon(DaemonMsg::Start),
         )
     } else if local.home.projects_error.is_some() {
         // after an update the old daemon cannot list projects: the empty list is not "no projects"
@@ -78,7 +78,7 @@ pub fn shell(app: &App) -> El<'_> {
             "Daemon cannot list projects",
             "It runs an older build. Restart it; sessions resume.",
             "Restart daemon",
-            Msg::RestartDaemon,
+            Msg::Daemon(DaemonMsg::Restart),
         )
     } else {
         column![].into()

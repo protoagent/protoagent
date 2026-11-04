@@ -180,7 +180,7 @@ impl App {
             items.push(Item {
                 section: "Actions",
                 label: "Restart daemon (new build · sessions resume)".into(),
-                msg: Msg::RestartDaemon,
+                msg: Msg::Daemon(DaemonMsg::Restart),
             });
         }
     }
