@@ -2,7 +2,7 @@
 //! runs, the file gets the agent session id, status running, open time. New/update/delete,
 //! and parallel writers do not lose each other's changes.
 
-use protoagent_core::daemon::{
+use protoagent_core::client::daemon::{
     delete_assignment, new_assignment, open_assignment, update_assignment,
 };
 use protoagent_core::store::{AssignmentStatus, Store};

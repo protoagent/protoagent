@@ -3,7 +3,7 @@
 //! daemon found next to their own executable (`client::spawn_daemon`); a test executable lives
 //! in `target/*/deps`, so the test spawns `CARGO_BIN_EXE_protoagentd` the same way instead.
 
-use protoagent_core::daemon::{new_assignment, open_assignment};
+use protoagent_core::client::daemon::{new_assignment, open_assignment};
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::{NewAssignment, SessionInfo, Status};
 use std::os::unix::process::CommandExt;

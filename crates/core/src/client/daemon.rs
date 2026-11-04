@@ -2,7 +2,7 @@
 //! opening an assignment. They were written twice, once in each client, and drifted.
 //!
 //! ```no_run
-//! use protoagent_core::daemon::{self, DaemonBuild};
+//! use protoagent_core::client::daemon::{self, DaemonBuild};
 //! use protoagent_protocol::NewAssignment;
 //!
 //! let (mut conn, build) = daemon::connect_fresh()?;
@@ -39,7 +39,7 @@ pub enum DaemonBuild {
 /// no session runs; if the list cannot be read, it counts as busy.
 ///
 /// ```no_run
-/// let (mut conn, _build) = protoagent_core::daemon::connect_fresh()?;
+/// let (mut conn, _build) = protoagent_core::client::daemon::connect_fresh()?;
 /// println!("{} sessions", conn.list()?.len());
 /// # Ok::<(), anyhow::Error>(())
 /// ```
@@ -169,9 +169,9 @@ pub fn open_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Resul
 /// ```no_run
 /// use protoagent_protocol::AssignmentPatch;
 ///
-/// let (mut conn, _) = protoagent_core::daemon::connect_fresh()?;
+/// let (mut conn, _) = protoagent_core::client::daemon::connect_fresh()?;
 /// let patch = AssignmentPatch { name: Some("renamed".into()), ..Default::default() };
-/// protoagent_core::daemon::update_assignment(&mut conn, "/path/to/project", "key", patch)?;
+/// protoagent_core::client::daemon::update_assignment(&mut conn, "/path/to/project", "key", patch)?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn update_assignment(

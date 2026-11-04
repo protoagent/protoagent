@@ -116,7 +116,7 @@ enum NodeCmd {
 }
 
 /// The tunnel of `--node`; dropped before exit so its ssh goes with us.
-static TUNNEL: std::sync::Mutex<Option<protoagent_core::tunnel::Tunnel>> =
+static TUNNEL: std::sync::Mutex<Option<protoagent_core::client::tunnel::Tunnel>> =
     std::sync::Mutex::new(None);
 
 fn main() {
@@ -186,7 +186,7 @@ fn cwd() -> String {
 }
 
 fn connect_with_daemon_autostart() -> Result<Connection> {
-    use protoagent_core::daemon::{connect_fresh, DaemonBuild};
+    use protoagent_core::client::daemon::{connect_fresh, DaemonBuild};
     if let Some(t) = TUNNEL.lock().unwrap().as_ref() {
         return t.connect();
     }
@@ -206,7 +206,10 @@ fn abs_path(dir: &str) -> Result<String> {
 
 /// Brings up the tunnel of `--node` for the commands that talk to a daemon.
 fn open_node(id: &str) -> Result<()> {
-    let tunnel = protoagent_core::tunnel::Tunnel::start(protoagent_core::nodes::get(id)?, true);
+    let tunnel = protoagent_core::client::tunnel::Tunnel::start(
+        protoagent_core::client::nodes::get(id)?,
+        true,
+    );
     if let Err(st) = tunnel.wait_connected(std::time::Duration::from_secs(30)) {
         bail!("node {id}: {}\n{}", st.word(), st.detail());
     }
@@ -220,7 +223,7 @@ fn find_assignment(
     wd: &str,
     key: &str,
 ) -> Result<protoagent_core::store::Assignment> {
-    protoagent_core::daemon::project(conn, wd, false)?
+    protoagent_core::client::daemon::project(conn, wd, false)?
         .assignments
         .into_iter()
         .find(|a| a.id == key || a.name == key)
@@ -228,8 +231,8 @@ fn find_assignment(
 }
 
 fn print_step(
-    step: protoagent_core::nodes::Step,
-    r: Result<String, &protoagent_core::nodes::NodeState>,
+    step: protoagent_core::client::nodes::Step,
+    r: Result<String, &protoagent_core::client::nodes::NodeState>,
 ) {
     match r {
         Ok(s) => println!("  ok    {:<22} {s}", step.label()),
@@ -243,7 +246,7 @@ fn print_step(
 }
 
 fn node_cmd(cmd: NodeCmd) -> Result<()> {
-    use protoagent_core::nodes;
+    use protoagent_core::client::nodes;
     match cmd {
         NodeCmd::Add { id, host } => {
             if nodes::list()?.iter().any(|n| n.id == id || n.host == host) {
@@ -276,7 +279,7 @@ fn node_cmd(cmd: NodeCmd) -> Result<()> {
             println!("node {id}: connected");
             open_node(&id)?;
             let mut conn = connect_with_daemon_autostart()?;
-            let m = protoagent_core::daemon::machine(&mut conn)?;
+            let m = protoagent_core::client::daemon::machine(&mut conn)?;
             const GB: f64 = (1u64 << 30) as f64;
             println!(
                 "cpu {:.0}% of {} cores, load {:.2}\nmem {:.1} / {:.1} GB\ndisk {:.1} / {:.1} GB ({})\nup {}h{:02}m, {} agents running",
@@ -389,7 +392,7 @@ fn new(
         agent: agent.clone(),
         // как в UI по умолчанию: claude без запросов разрешений
         args: if agent.starts_with("claude") {
-            vec![protoagent_core::daemon::SKIP_PERMISSIONS.into()]
+            vec![protoagent_core::client::daemon::SKIP_PERMISSIONS.into()]
         } else {
             Vec::new()
         },
@@ -398,7 +401,7 @@ fn new(
     };
     let mut conn = connect_with_daemon_autostart()?;
     // без назначенного id его найдёт демон (discovery в фоне)
-    let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
+    let a = protoagent_core::client::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
     println!("launched {agent} session \"{}\" ({})", a.name, a.id);
     if !remote {
         let info = protoagent_core::store::project_load(&workdir)?;
@@ -415,7 +418,7 @@ fn new(
 }
 
 fn open(conn: &mut Connection, wd: &str, name: &str, no_attach: bool) -> Result<()> {
-    let a = protoagent_core::daemon::open_assignment(conn, wd, name)?;
+    let a = protoagent_core::client::daemon::open_assignment(conn, wd, name)?;
     if !no_attach {
         run_attach(&a.id)?;
     }
@@ -435,16 +438,17 @@ fn attach(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
 
 /// `ls --all`: the recents as the daemon reads them, in the old `recent.json` shape.
 fn ls_projects(conn: &mut Connection, json: bool) -> Result<()> {
-    let rec: Vec<protoagent_core::store::RecentEntry> = protoagent_core::daemon::projects(conn)?
-        .into_iter()
-        .filter(|p| !p.general)
-        .map(|p| protoagent_core::store::RecentEntry {
-            path: p.path,
-            name: p.name,
-            description: p.description,
-            last_opened: p.last_opened,
-        })
-        .collect();
+    let rec: Vec<protoagent_core::store::RecentEntry> =
+        protoagent_core::client::daemon::projects(conn)?
+            .into_iter()
+            .filter(|p| !p.general)
+            .map(|p| protoagent_core::store::RecentEntry {
+                path: p.path,
+                name: p.name,
+                description: p.description,
+                last_opened: p.last_opened,
+            })
+            .collect();
     if json {
         println!("{}", serde_json::to_string_pretty(&rec)?);
         return Ok(());
@@ -459,7 +463,7 @@ fn ls_projects(conn: &mut Connection, json: bool) -> Result<()> {
 
 /// `ls`: the assignments of the project at `wd`.
 fn ls(conn: &mut Connection, wd: &str, json: bool) -> Result<()> {
-    let assignments = protoagent_core::daemon::project(conn, wd, false)?.assignments;
+    let assignments = protoagent_core::client::daemon::project(conn, wd, false)?.assignments;
     let infos = conn.list()?;
     if json {
         println!("{}", serde_json::to_string_pretty(&assignments)?);
@@ -488,7 +492,7 @@ fn ls(conn: &mut Connection, wd: &str, json: bool) -> Result<()> {
 }
 
 fn rm(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
-    let a = protoagent_core::daemon::delete_assignment(conn, wd, name)?;
+    let a = protoagent_core::client::daemon::delete_assignment(conn, wd, name)?;
     println!("deleted {}", a.name);
     if !a.worktree.is_empty() {
         println!(
@@ -504,7 +508,7 @@ fn set_id(conn: &mut Connection, wd: &str, name: &str, session_id: String) -> Re
         agent_session_id: Some(session_id),
         ..Default::default()
     };
-    let a = protoagent_core::daemon::update_assignment(conn, wd, name, patch)?;
+    let a = protoagent_core::client::daemon::update_assignment(conn, wd, name, patch)?;
     println!("linked {} -> {}", a.name, a.agent_session_id);
     Ok(())
 }
@@ -542,7 +546,7 @@ fn sync() -> Result<()> {
 }
 
 fn node_info() -> Result<()> {
-    let info = protoagent_core::nodes::NodeInfo::here()?;
+    let info = protoagent_core::client::nodes::NodeInfo::here()?;
     println!("{}", serde_json::to_string(&info)?);
     Ok(())
 }

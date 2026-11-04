@@ -3,7 +3,7 @@
 //! server here (`PROTOAGENT_GITHUB_API`); nothing reaches the real one.
 //! Separate file: the GitHub env is process-global.
 
-use protoagent_core::daemon::{github, github_ci_log, github_merge, github_pr, project};
+use protoagent_core::client::daemon::{github, github_ci_log, github_merge, github_pr, project};
 use protoagent_core::github::State;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
@@ -138,7 +138,8 @@ fn the_node_computes_git_and_github_with_its_own_token() {
         agent: "probe".into(),
         ..Default::default()
     };
-    let a = protoagent_core::daemon::new_assignment(&mut conn, &wd, spec, false, None).unwrap();
+    let a =
+        protoagent_core::client::daemon::new_assignment(&mut conn, &wd, spec, false, None).unwrap();
 
     // git: the session's live branch comes with the project
     let snap = project(&mut conn, &wd, false).unwrap();

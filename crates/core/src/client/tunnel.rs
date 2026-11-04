@@ -6,15 +6,15 @@
 //! opened on [`Tunnel::sock`] is its own channel inside the one SSH session.
 //!
 //! ```no_run
-//! let node = protoagent_core::nodes::get("gpu-box")?;
-//! let tunnel = protoagent_core::tunnel::Tunnel::start(node, true);
+//! let node = protoagent_core::client::nodes::get("gpu-box")?;
+//! let tunnel = protoagent_core::client::tunnel::Tunnel::start(node, true);
 //! tunnel.wait_connected(std::time::Duration::from_secs(30)).map_err(|s| anyhow::anyhow!(s.word()))?;
 //! let sessions = tunnel.connect()?.list()?;
 //! # let _ = sessions;
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
-use crate::nodes::{self, Node, NodeState};
+use crate::client::nodes::{self, Node, NodeState};
 use anyhow::{bail, Result};
 use protoagent_protocol::client::Connection;
 use std::io::Read;

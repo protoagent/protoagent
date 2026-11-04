@@ -1053,7 +1053,7 @@ fn modal_focus() -> Task<Msg> {
 /// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
 /// когда никто не работает (рестарт прервал бы агентов на полуслове).
 fn bring_up_daemon(daemon: &Daemon) -> Result<String, String> {
-    use protoagent_core::daemon::DaemonBuild;
+    use protoagent_core::client::daemon::DaemonBuild;
     match daemon.connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
         DaemonBuild::Current => Ok("daemon ready".into()),
         DaemonBuild::Updated => Ok("daemon updated to the new build".into()),

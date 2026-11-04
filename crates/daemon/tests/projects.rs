@@ -1,7 +1,7 @@
 //! Reading through the protocol: `projects` and `project` answer from the daemon's files, so a
 //! client needs no access to them (M6 stage 2). A real daemon on a temp socket.
 
-use protoagent_core::daemon::{new_assignment, project, projects};
+use protoagent_core::client::daemon::{new_assignment, project, projects};
 use protoagent_core::roles::{self, Role};
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;

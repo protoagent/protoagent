@@ -1,14 +1,28 @@
+//! Shared library of the daemon, the CLI and the window. It has two sides.
+//!
+//! Node side (top-level modules): code that runs on the machine that holds the projects,
+//! next to its daemon: the on-disk state (`paths`, `store`, `project`, `stats`), agent
+//! profiles and roles (`profiles`, `roles`, `budgets`), session-id detection and artifact
+//! extraction (`detect`, `extract`) and GitHub (`github`). `menu` (parsing an agent's
+//! on-screen menu) has no I/O and sits here too. A local client may read these files
+//! directly; what it may write is said in each module.
+//!
+//! Client side ([`client`]): code that runs wherever a client talks to a daemon, local or
+//! remote: typed requests over a socket ([`client::daemon`]), the known remote nodes
+//! ([`client::nodes`]) and the SSH tunnel to one of them ([`client::tunnel`]).
+//!
+//! Rule: node-side modules must not depend on `client`. The client side may use node-side
+//! types (the wire carries `store::Assignment`, `project::ProjectSnapshot`, ...).
+
 pub mod budgets;
-pub mod daemon;
+pub mod client;
 pub mod detect;
 pub mod extract;
 pub mod github;
 pub mod menu;
-pub mod nodes;
 pub mod paths;
 pub mod profiles;
 pub mod project;
 pub mod roles;
 pub mod stats;
 pub mod store;
-pub mod tunnel;

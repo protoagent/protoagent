@@ -11,7 +11,8 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 детекторы session id, экстракция артефактов, учёт ресурсов, бюджеты, клиентские
 хелперы демона.
 
-Модули: `paths`, `store`, `project` (что демон отдаёт клиентам по `projects` / `project`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `daemon`.
+Модули узла (рядом с демоном): `paths`, `store`, `project` (что демон отдаёт клиентам по `projects` / `project`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`.
+Клиентские (`client::`, говорят с демоном по сокету): `daemon`, `nodes`, `tunnel`. Модули узла не зависят от `client::` (см. `lib.rs`).
 
 ## Хранилища
 
@@ -24,7 +25,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 | Проект | `<dir>/.protoagent/project.json` | `{name, description}` |
 | Recents | `~/.protoagent/recent.json` | cap 20, dedup по path |
 | General | `$HOME` (задания — `~/.protoagent/assignments`); при нестандартном `PROTOAGENT_HOME` — `<home>/general` | та же схема |
-| Ноды (M6) | `~/.protoagent/nodes.json` | `{version, nodes: [{id, host, port, fingerprint}]}` (`nodes.rs`): адреса и pinned SHA-256, без секретов; flock на `nodes.lock`; пин не заменяется на месте. Пока никем не вызывается, см. `fleet.md` |
+| Ноды (M6) | `~/.protoagent/nodes.json` | `{version, nodes: [{id, host, port, fingerprint}]}` (`client/nodes.rs`): адреса и pinned SHA-256, без секретов; flock на `nodes.lock`; пин не заменяется на месте. Пока никем не вызывается, см. `fleet.md` |
 
 Дом — `PROTOAGENT_HOME` или `~/.protoagent`, права 0700 (`paths::ensure_home`: там логи
 и сокет).
@@ -34,7 +35,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 (уникальный tmp + fsync + rename); индекс — rebuildable (`index_reconcile`), никогда не
 единственный источник. Непарсящийся JSON-файл состояния не затирается — уходит в
 `<file>.bad` (`read_json_or_set_aside`). Пишет assignment-файлы только демон; клиенты
-читают `Store` и меняют через `core::daemon`.
+читают `Store` и меняют через `core::client::daemon`.
 
 ## Профили агентов (TOML, слои)
 
@@ -114,7 +115,7 @@ re-parses a transcript only when its mtime changes.
 
 ## Resume-движок
 
-Живёт в демоне (`Manager::ensure`, `assignment_open`); core даёт клиентам `daemon.rs`:
+Живёт в демоне (`Manager::ensure`, `assignment_open`); core даёт клиентам `client/daemon.rs`:
 `connect_fresh` (поднять демона; старую сборку перезапустить, только если ничего не
 running → `DaemonBuild::{Current,Updated,Stale}`), `new_assignment`, `open_assignment`,
 `update_assignment`, `delete_assignment`.
