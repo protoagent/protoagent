@@ -973,40 +973,7 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     // ── now: the process with all its children
     let mut col = column![h5("Now · agent + all child processes", true)];
     match running {
-        Some(i) => {
-            let ram = match &limit {
-                Some(l) => format!("{} of {l}", mb(i.rss_kb)),
-                None => mb(i.rss_kb),
-            };
-            let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
-            let pct = (i.rss_kb as f32 / denom * 100.0).clamp(0.0, 100.0) as u16;
-            let meter = boxed(
-                frac(
-                    container(space::horizontal())
-                        .width(Length::Fill)
-                        .height(4)
-                        .style(|_| surface(FG_3, FG_3, R_S)),
-                    pct,
-                ),
-                OVERLAY,
-                OVERLAY,
-                R_S,
-            )
-            .width(Length::Fill);
-            col = col
-                .push(kv("CPU", format!("{}%", i.cpu_pct)))
-                .push(kv("RAM", ram))
-                .push(container(meter).padding([SP1, 0.0]));
-            if i.shmem_kb > 0 {
-                col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb)));
-            }
-            col = col
-                .push(kv(
-                    "Disk read / written",
-                    format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
-                ))
-                .push(kv("Processes", i.pids.to_string()));
-        }
+        Some(i) => col = running_rows(col, i, limit.as_deref(), limit_kb, peak),
         None => col = col.push(t("not running", T_BODY, FG_3)),
     }
 
@@ -1055,6 +1022,47 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         );
     }
     col.into()
+}
+
+/// CPU, RAM against the limit, disk and processes of the running session.
+fn running_rows<'a>(
+    mut col: Column<'a, Msg>,
+    i: &protoagent_protocol::SessionInfo,
+    limit: Option<&str>,
+    limit_kb: Option<u64>,
+    peak: u64,
+) -> Column<'a, Msg> {
+    let ram = match limit {
+        Some(l) => format!("{} of {l}", mb(i.rss_kb)),
+        None => mb(i.rss_kb),
+    };
+    let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
+    let pct = (i.rss_kb as f32 / denom * 100.0).clamp(0.0, 100.0) as u16;
+    let meter = boxed(
+        frac(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(4)
+                .style(|_| surface(FG_3, FG_3, R_S)),
+            pct,
+        ),
+        OVERLAY,
+        OVERLAY,
+        R_S,
+    )
+    .width(Length::Fill);
+    col = col
+        .push(kv("CPU", format!("{}%", i.cpu_pct)))
+        .push(kv("RAM", ram))
+        .push(container(meter).padding([SP1, 0.0]));
+    if i.shmem_kb > 0 {
+        col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb)));
+    }
+    col.push(kv(
+        "Disk read / written",
+        format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
+    ))
+    .push(kv("Processes", i.pids.to_string()))
 }
 
 /// 5.5 s · 12m 03s · 2h 14m
