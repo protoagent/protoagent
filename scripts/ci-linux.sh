@@ -36,6 +36,8 @@ step fmt cargo fmt --all --check
 step build cargo build --workspace --locked
 step clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 step test cargo test --workspace --locked
+# heavy invariants are #[ignore]d to keep the everyday run fast; throughput stays manual
+step heavy cargo test -p protoagent-daemon --locked --test inv_flood --test inv_many_sessions --test inv_slow_client -- --ignored
 if [ ${#failed[@]} -eq 0 ]; then
     echo "== CI OK =="
 else

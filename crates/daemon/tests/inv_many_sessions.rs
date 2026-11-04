@@ -22,6 +22,7 @@ const PER_SESSION: u64 = if cfg!(debug_assertions) {
 const WARM: u64 = PER_SESSION / 4;
 
 #[test]
+#[ignore = "heavy: run with --ignored or scripts/ci-*.sh"]
 fn hundred_streaming_sessions_keep_memory_flat() {
     let home = common::temp_home("pa-inv-many");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));

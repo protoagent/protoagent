@@ -15,4 +15,9 @@ cargo clippy --workspace -- -D warnings
 echo "== test =="
 cargo test --workspace
 
+# heavy invariants are #[ignore]d to keep the everyday run fast; throughput (also ignored) is a
+# manual release measurement and stays out
+echo "== heavy invariants =="
+cargo test -p protoagent-daemon --test inv_flood --test inv_many_sessions --test inv_slow_client -- --ignored
+
 echo "== CI OK =="

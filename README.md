@@ -79,6 +79,12 @@ GitHub CI не запускается, проверки — локально. `.
 по каждому шагу печатает OK/FAIL, при ошибке выходит с ненулевым кодом. Нужен запущенный Docker:
 `colima start --cpu 4 --memory 8` (или Docker Desktop).
 
+Тяжёлые инварианты (`inv_flood`, `inv_many_sessions`, `inv_slow_client` — десятки секунд, под
+нагрузкой упираются в таймауты) помечены `#[ignore]`, так что обычный `cargo test --workspace`
+быстрый. Оба скрипта гоняют их отдельным шагом; вручную:
+`cargo test -p protoagent-daemon --test inv_flood --test inv_many_sessions --test inv_slow_client -- --ignored`
+(лучше на ненагруженной машине). `throughput` тоже `#[ignore]`, но это ручной замер, в CI его нет.
+
 ## Быстрые факты
 
 - **Данные не мигрируют**: форматы `.protoagent/` в папках проектов и глобального
