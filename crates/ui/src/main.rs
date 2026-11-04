@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DragMsg, LayoutMsg, PrMsg};
+use app::{DragMsg, LayoutMsg, PrMsg, RoleMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -269,38 +269,8 @@ pub enum Msg {
         project: ProjectKey,
         session: SessionKey,
     },
-    /// role editor; role None: a new role
-    ModalRole {
-        project: ProjectKey,
-        role: Option<String>,
-    },
-    RoleQuery(String),
-    RoleAgent(String),
-    RoleWorktree(bool),
-    RoleMem(String),
-    RoleLaunch(data::LaunchOpts),
-    RoleExtra(String),
-    RolePrompt(iced::widget::text_editor::Action),
-    /// `start`: Save & start
-    RoleSave {
-        start: bool,
-    },
-    RoleStar {
-        project: ProjectKey,
-        role: String,
-    },
-    /// a live session of the role is opened instead
-    RoleStart {
-        project: ProjectKey,
-        role: String,
-    },
-    /// the session started, or why not
-    RoleStarted {
-        project: ProjectKey,
-        role: String,
-        result: Result<SessionKey, String>,
-    },
-    RoleDelete,
+    /// the Roles tab and the role editor, handled by `App::handle_roles`
+    Role(RoleMsg),
     ModalName(String),
     ModalDesc(String),
     CloseModal,
@@ -395,13 +365,8 @@ pub struct App {
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
-    /// prompt of the role editor
-    pub role_prompt: iced::widget::text_editor::Content,
-    pub role_query: String,
-    /// the project `role_query` was typed in: other projects start with an empty search
-    pub role_query_project: Option<ProjectKey>,
-    /// roles whose session is being created
-    pub role_starting: std::collections::BTreeSet<String>,
+    /// Roles tab search, role editor prompt, roles being started
+    pub roles: app::RolesUi,
     pub new_agent: String,
     pub launch: data::LaunchOpts,
     /// rail tree: manual session order (ids) per project
@@ -452,10 +417,7 @@ impl Default for App {
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
-            role_prompt: Default::default(),
-            role_query: String::new(),
-            role_query_project: None,
-            role_starting: Default::default(),
+            roles: app::RolesUi::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
             order: HashMap::new(),
@@ -805,19 +767,7 @@ impl App {
                 Task::none()
             }
             msg @ Msg::GhNode(..) => self.handle_gh(msg),
-            msg @ (Msg::ModalRole { .. }
-            | Msg::RoleQuery(..)
-            | Msg::RoleAgent(..)
-            | Msg::RoleWorktree(..)
-            | Msg::RoleMem(..)
-            | Msg::RoleLaunch(..)
-            | Msg::RoleExtra(..)
-            | Msg::RolePrompt(..)
-            | Msg::RoleSave { .. }
-            | Msg::RoleStar { .. }
-            | Msg::RoleStart { .. }
-            | Msg::RoleStarted { .. }
-            | Msg::RoleDelete) => self.handle_roles(msg),
+            Msg::Role(m) => self.handle_roles(m),
             Msg::Pr(m) => self.handle_prs(m),
             msg @ (Msg::Tick
             | Msg::Sessions(..)
@@ -1026,7 +976,7 @@ impl App {
                 kind,
                 &self.fields,
                 &self.launch,
-                &self.role_prompt,
+                &self.roles.prompt,
                 &self.keys,
             ));
         }
@@ -1384,7 +1334,7 @@ mod tests {
             ..App::default()
         };
         let _ = app.update(Msg::ProjectLoaded(state("/a", vec![]), true));
-        let _ = app.update(Msg::RoleQuery("test".into()));
+        let _ = app.update(Msg::Role(RoleMsg::Query("test".into())));
         assert_eq!(app.role_query_of(&ProjectKey::local("/a")), "test");
         let _ = app.update(Msg::ProjectLoaded(state("/b", vec![]), true));
         assert_eq!(app.role_query_of(&ProjectKey::local("/b")), "");

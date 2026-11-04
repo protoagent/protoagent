@@ -90,13 +90,15 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
 /// Roles tab: search, order hint, one `list_row_w` per role.
 fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    let new = || Msg::ModalRole {
-        project: p.key(),
-        role: None,
+    let new = || {
+        Msg::Role(RoleMsg::Edit {
+            project: p.key(),
+            role: None,
+        })
     };
     let query = app.role_query_of(&p.key());
     let search = text_input("Search roles by name or prompt", query)
-        .on_input(Msg::RoleQuery)
+        .on_input(|x| Msg::Role(RoleMsg::Query(x)))
         .size(T_BODY)
         .padding([SP1, SP3])
         .width(260)
@@ -147,10 +149,10 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
 fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<'a> {
     let (project, role) = (p.key(), r.id.clone());
-    let edit = Msg::ModalRole {
+    let edit = Msg::Role(RoleMsg::Edit {
         project: project.clone(),
         role: Some(role.clone()),
-    };
+    });
     let live = p.live_of(&r.id);
     let (state, go): (El, El) = match live {
         Some(a) => {
@@ -180,10 +182,10 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
                 Kind::Quiet,
                 true,
                 None,
-                Msg::RoleStart {
+                Msg::Role(RoleMsg::Start {
                     project: project.clone(),
                     role: role.clone(),
-                },
+                }),
             )
             .into(),
         ),
@@ -191,7 +193,7 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
     let star = components::area(
         t(if r.star { "★" } else { "☆" }, T_BODY, FG_2),
         false,
-        Msg::RoleStar { project, role },
+        Msg::Role(RoleMsg::Star { project, role }),
     );
     components::list_row_w(
         48.0,

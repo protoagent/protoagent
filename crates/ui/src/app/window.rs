@@ -59,10 +59,10 @@ impl App {
                     Ok(d) if d.starts_with("role:") => {
                         let spec = &d["role:".len()..];
                         let (path, id) = spec.split_once('#').unwrap_or((spec, ""));
-                        Task::done(Msg::ModalRole {
+                        Task::done(Msg::Role(RoleMsg::Edit {
                             project: ProjectKey::local(path),
                             role: (!id.is_empty()).then(|| id.to_string()),
-                        })
+                        }))
                     }
                     Ok("select") => {
                         // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)
