@@ -6,10 +6,10 @@ impl App {
     pub(crate) fn handle_daemon(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Tick => {
-                self.daemon_stale = client::daemon_stale();
-                let sessions = self.sessions.clone();
+                self.daemon_stale = self.daemon.stale();
+                let (d, sessions) = (self.daemon.clone(), self.sessions.clone());
                 let mut tasks = vec![perform(
-                    || termw::prof::timed("load_home", || data::load_home(sessions)),
+                    move || termw::prof::timed("load_home", || data::load_home(&d, sessions)),
                     Msg::HomeLoaded,
                 )];
                 if let Some(p) = self.current_project_path() {
@@ -36,21 +36,25 @@ impl App {
                 self.home = h;
                 Task::none()
             }
-            Msg::StartDaemon => perform(
-                || {
-                    client::connect_or_spawn()
-                        .map(|_| "daemon started · sessions resume on start".to_string())
-                },
-                |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
-            ),
+            Msg::StartDaemon => {
+                let d = self.daemon.clone();
+                perform(
+                    move || {
+                        d.connect_or_start()
+                            .map(|_| "daemon started · sessions resume on start".to_string())
+                    },
+                    |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
+                )
+            }
             Msg::RestartDaemon => {
                 self.push_event(
                     "restarting daemon… running sessions resume with the same id",
                     None,
                 );
+                let d = self.daemon.clone();
                 perform(
-                    || {
-                        client::restart_daemon()
+                    move || {
+                        d.restart()
                             .map(|_| "daemon updated · sessions resumed".to_string())
                     },
                     |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
@@ -67,9 +71,12 @@ impl App {
                         self.push_event(&format!("daemon: {e}"), None);
                     }
                 }
-                self.daemon_stale = client::daemon_stale();
-                let sessions = self.sessions.clone();
-                let mut tasks = vec![perform(|| data::load_home(sessions), Msg::HomeLoaded)];
+                self.daemon_stale = self.daemon.stale();
+                let (d, sessions) = (self.daemon.clone(), self.sessions.clone());
+                let mut tasks = vec![perform(
+                    move || data::load_home(&d, sessions),
+                    Msg::HomeLoaded,
+                )];
                 // UI открывается там, где был: вкладки с панелями, затем экран
                 if let Some(ui) = self.restore.take() {
                     tasks.extend(self.restore_ui(ui));

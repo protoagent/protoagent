@@ -846,11 +846,11 @@ impl App {
         if !tail_stale(&self.insp_tail, &key) {
             return Task::none();
         }
-        let name = a.id.clone();
+        let (name, d) = (a.id.clone(), self.daemon.clone());
         self.insp_tail = (key.clone(), Vec::new());
         crate::perform(
             move || {
-                protoagent_protocol::client::Connection::connect()
+                d.connect()
                     .and_then(|mut c| c.screen(&name, TAIL))
                     .map(tail_lines)
                     // an old daemon or a session it no longer holds: no tail

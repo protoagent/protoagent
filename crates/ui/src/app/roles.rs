@@ -150,9 +150,9 @@ impl App {
                 if !self.role_starting.insert(id.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile
                 }
-                let (p2, i2) = (path.clone(), id.clone());
+                let (p2, i2, d) = (path.clone(), id.clone(), self.daemon.clone());
                 perform(
-                    move || start_role(&p2, &i2).map_err(|e| format!("{e:#}")),
+                    move || start_role(&d, &p2, &i2).map_err(|e| format!("{e:#}")),
                     move |result| Msg::RoleStarted { path, id, result },
                 )
             }
@@ -174,13 +174,13 @@ impl App {
 }
 
 /// Starts a session from the role on disk (just saved roles are not in `states` yet).
-fn start_role(path: &str, id: &str) -> anyhow::Result<String> {
+fn start_role(d: &Daemon, path: &str, id: &str) -> anyhow::Result<String> {
     let role = roles::load(path)
         .into_iter()
         .find(|r| r.id == id)
         .ok_or_else(|| anyhow::anyhow!("the role is gone"))?;
     let a = protoagent_core::daemon::new_assignment(
-        &mut client::connect_or_spawn()?,
+        &mut d.connect_or_start()?,
         path,
         role.assignment(),
         true,
@@ -193,6 +193,7 @@ fn start_role(path: &str, id: &str) -> anyhow::Result<String> {
 
 /// Pin: the session gets a role with its own settings, so the Roles tab can start it again.
 pub(crate) fn pin_as_role(
+    d: &Daemon,
     path: &str,
     id: &str,
     name: &str,
@@ -217,12 +218,8 @@ pub(crate) fn pin_as_role(
         role: Some(role.clone()),
         ..Default::default()
     };
-    let pinned = protoagent_core::daemon::update_assignment(
-        &mut client::connect_or_spawn()?,
-        path,
-        id,
-        patch,
-    );
+    let pinned =
+        protoagent_core::daemon::update_assignment(&mut d.connect_or_start()?, path, id, patch);
     if let Err(e) = pinned {
         let _ = roles::delete(path, &role); // a taken name: no orphan in the Roles tab
         return Err(e);

@@ -3,8 +3,8 @@
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
 use crate::app::ensure_unless_failed;
-use crate::Msg;
-use protoagent_protocol::client::{AttachEvent, AttachStream, Connection};
+use crate::{Daemon, Msg};
+use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,7 @@ pub struct TermSub {
     id: String,
     path: String,
     shared: Arc<Mutex<TermShared>>,
+    daemon: Daemon,
 }
 
 impl std::hash::Hash for TermSub {
@@ -128,6 +129,7 @@ fn stream_wait(
 
 /// Worker state that outlives a single connection.
 struct Worker {
+    daemon: Daemon,
     id: String,
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
@@ -144,6 +146,7 @@ struct Worker {
 
 /// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
+    daemon: Daemon,
     id: String,
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
@@ -151,6 +154,7 @@ fn worker_loop(
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
 ) {
     let mut w = Worker {
+        daemon,
         id,
         workdir,
         shared,
@@ -184,12 +188,12 @@ fn worker_loop(
 
 impl Worker {
     fn attach(&mut self) -> Phase {
-        let Ok(mut conn) = Connection::connect() else {
+        let Ok(mut conn) = self.daemon.connect() else {
             let _ = self.tx.send(Msg::TermConn(self.id.clone(), Conn::Lost));
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
-            let _ = ensure_unless_failed(&self.workdir, &self.id);
+            let _ = ensure_unless_failed(&self.daemon, &self.workdir, &self.id);
         }
         let t_attach = std::time::Instant::now();
         match conn.attach_at(&self.id, self.cursor) {
@@ -337,7 +341,8 @@ impl Worker {
     }
 
     fn running(&self) -> bool {
-        Connection::connect()
+        self.daemon
+            .connect()
             .and_then(|mut c| c.list())
             .map(|l| {
                 l.iter()
@@ -349,10 +354,18 @@ impl Worker {
 
 /// Subscription that runs the worker of one pane; dropped by iced when the pane closes,
 /// which closes the channel and ends the worker.
-pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
+pub fn subscription(t: &crate::TermScreen, daemon: &Daemon) -> iced::Subscription<Msg> {
     let (id, path, shared) = (t.id.clone(), t.path.clone(), Arc::clone(&t.shared));
-    iced::Subscription::run_with(TermSub { id, path, shared }, |d: &TermSub| {
+    let daemon = daemon.clone();
+    let sub = TermSub {
+        id,
+        path,
+        shared,
+        daemon,
+    };
+    iced::Subscription::run_with(sub, |d: &TermSub| {
         let (id, path, shared) = (d.id.clone(), d.path.clone(), Arc::clone(&d.shared));
+        let daemon = d.daemon.clone();
         iced::stream::channel(
             64,
             move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
@@ -364,7 +377,7 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
                     .insert(id.clone(), ctx);
-                std::thread::spawn(move || worker_loop(id, path, shared, crx, tx));
+                std::thread::spawn(move || worker_loop(daemon, id, path, shared, crx, tx));
                 while let Some(msg) = rx.recv().await {
                     if out.send(msg).await.is_err() {
                         return;

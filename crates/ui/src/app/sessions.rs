@@ -24,10 +24,10 @@ impl App {
                 // уже открыта — переход к панели; иначе новая вкладка или сплит
                 let split = self.pending_split.take();
                 self.ws.open(&path, &id, split);
-                let (p2, i2) = (path.clone(), id.clone());
+                let (p2, i2, d) = (path.clone(), id.clone(), self.daemon.clone());
                 Task::batch([
                     perform(
-                        move || ensure_unless_failed(&p2, &i2).map(|_| String::new()),
+                        move || ensure_unless_failed(&d, &p2, &i2).map(|_| String::new()),
                         move |r| done(r, Some(id)),
                     ),
                     self.refresh(path),
@@ -44,8 +44,9 @@ impl App {
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
                 let args = self.launch.args(&agent);
                 let mem_max = self.launch.mem_max.clone();
+                let d = self.daemon.clone();
                 perform(
-                    move || adopt_session(&path, &agent, &id, &title, fork, args, mem_max),
+                    move || adopt_session(&d, &path, &agent, &id, &title, fork, args, mem_max),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -54,9 +55,9 @@ impl App {
             }
             Msg::NewAdhoc { path, agent } => {
                 self.push_event(&format!("starting {agent}…"), None);
-                let opts = self.launch.clone();
+                let (opts, d) = (self.launch.clone(), self.daemon.clone());
                 perform(
-                    move || new_adhoc_session(&path, &agent, opts),
+                    move || new_adhoc_session(&d, &path, &agent, opts),
                     |r| match r {
                         Ok((id, path)) => Msg::OpenTerminal { path, id },
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
@@ -70,10 +71,10 @@ impl App {
                     Some(id.clone()),
                 );
                 let refresh = self.refresh(path);
-                let i2 = id.clone();
+                let (i2, d) = (id.clone(), self.daemon.clone());
                 perform(
                     move || {
-                        client::connect_or_spawn()?.call_stop(&i2)?;
+                        d.connect_or_start()?.call_stop(&i2)?;
                         Ok(format!("{i2} stopped"))
                     },
                     move |r| done(r.map(|_| "stopped".into()), Some(id)),
@@ -87,18 +88,18 @@ impl App {
                     Some(id.clone()),
                 );
                 let refresh = self.refresh(path.clone());
-                let i2 = id.clone();
+                let (i2, d) = (id.clone(), self.daemon.clone());
                 perform(
                     move || {
                         // Restart из терминала работающей сессии = stop + resume
-                        if let Ok(mut c) = Connection::connect() {
+                        if let Ok(mut c) = d.connect() {
                             if c.list()?.iter().any(|i| {
                                 i.name == i2 && i.status == protoagent_protocol::Status::Running
                             }) {
                                 c.call_stop(&i2)?;
                             }
                         }
-                        ensure_and_record(&path, &i2).map(|_| "running".to_string())
+                        ensure_and_record(&d, &path, &i2).map(|_| "running".to_string())
                     },
                     move |r| done(r, Some(id)),
                 )
@@ -115,10 +116,11 @@ impl App {
                     self.selected = None;
                 }
                 let refresh = self.refresh(path.clone());
+                let d = self.daemon.clone();
                 perform(
                     move || {
                         let a = protoagent_core::daemon::delete_assignment(
-                            &mut client::connect_or_spawn()?,
+                            &mut d.connect_or_start()?,
                             &path,
                             &id,
                         )?;
@@ -142,14 +144,14 @@ impl App {
                 }
                 self.modal = None;
                 let refresh = self.refresh(path.clone());
-                let i2 = id.clone();
+                let (i2, d) = (id.clone(), self.daemon.clone());
                 let a = self
                     .states
                     .get(&path)
                     .and_then(|p| p.assignments.iter().find(|a| a.id == id).cloned());
                 perform(
                     move || {
-                        super::roles::pin_as_role(&path, &i2, &n, a)?;
+                        super::roles::pin_as_role(&d, &path, &i2, &n, a)?;
                         Ok(format!("pinned as \"{n}\": role saved, session id kept"))
                     },
                     move |r| done(r, Some(id)),
@@ -228,6 +230,7 @@ pub(crate) fn step<'a>(
 }
 
 pub(crate) fn new_adhoc_session(
+    d: &Daemon,
     path: &str,
     agent: &str,
     opts: data::LaunchOpts,
@@ -249,7 +252,7 @@ pub(crate) fn new_adhoc_session(
     };
     // OpenTerminal starts it right after (ensure + the id the daemon assigns)
     let a = protoagent_core::daemon::new_assignment(
-        &mut client::connect_or_spawn()?,
+        &mut d.connect_or_start()?,
         path,
         spec,
         false,
@@ -262,7 +265,9 @@ pub(crate) fn new_adhoc_session(
 /// Тот же session id уже привязан → открываем существующее задание.
 /// `fork` — разговор живой в другом приложении: новое задание продолжает его
 /// копией (`claude --resume … --fork-session`), оригинал не трогается.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn adopt_session(
+    d: &Daemon,
     path: &str,
     agent: &str,
     sid: &str,
@@ -294,7 +299,7 @@ pub(crate) fn adopt_session(
         ..Default::default()
     };
     let a = protoagent_core::daemon::new_assignment(
-        &mut client::connect_or_spawn()?,
+        &mut d.connect_or_start()?,
         path,
         spec,
         false,
@@ -320,15 +325,15 @@ pub(crate) fn adopt_name(agent: &str, sid: &str, title: &str, fork: bool) -> Str
 }
 
 /// ensure сессии; id, назначенный демоном, записывается в задание.
-pub(crate) fn ensure_and_record(workdir: &str, key: &str) -> anyhow::Result<()> {
-    protoagent_core::daemon::open_assignment(&mut client::connect_or_spawn()?, workdir, key)?;
+pub(crate) fn ensure_and_record(d: &Daemon, workdir: &str, key: &str) -> anyhow::Result<()> {
+    protoagent_core::daemon::open_assignment(&mut d.connect_or_start()?, workdir, key)?;
     Ok(())
 }
 
 /// Looking at a session must not restart it: a failed one keeps its state and output until
 /// an explicit Restart (`RestartAssignment`).
-pub(crate) fn ensure_unless_failed(workdir: &str, key: &str) -> anyhow::Result<()> {
-    let mut c = client::connect_or_spawn()?;
+pub(crate) fn ensure_unless_failed(d: &Daemon, workdir: &str, key: &str) -> anyhow::Result<()> {
+    let mut c = d.connect_or_start()?;
     if !has_failed(&c.list()?, key) {
         protoagent_core::daemon::open_assignment(&mut c, workdir, key)?;
     }
