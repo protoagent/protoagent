@@ -2,7 +2,6 @@
 //! not grow with the output volume. Each session streams `PER_SESSION` bytes and stays alive.
 //! Memory is measured once every session has streamed `WARM` bytes (its screen history is full
 //! by then) and compared with the peak over the rest of the stream, three times the warm-up.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
@@ -30,7 +29,6 @@ fn hundred_streaming_sessions_keep_memory_flat() {
     let home = std::env::temp_dir().join(format!("pa-inv-many-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

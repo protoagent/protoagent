@@ -1,7 +1,7 @@
 //! Git and GitHub through the protocol (M6 stage 3): the daemon reads the checkout's branch
 //! and remote with its own `git` and asks GitHub with its own token. GitHub is a fake HTTP
 //! server here (`PROTOAGENT_GITHUB_API`); nothing reaches the real one.
-//! Separate file: PROTOAGENT_HOME and the GitHub env are process-global.
+//! Separate file: the GitHub env is process-global.
 
 use protoagent_core::daemon::{github, github_ci_log, github_merge, github_pr, project};
 use protoagent_core::github::State;
@@ -100,12 +100,12 @@ fn the_node_computes_git_and_github_with_its_own_token() {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
     let (api, log) = fake_github();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     std::env::set_var("PROTOAGENT_GITHUB_API", &api);
     // the first source of the chain: gh and git credentials are never asked
     std::env::set_var("GITHUB_TOKEN", "ghp_node");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let m = Arc::clone(&manager);
@@ -132,7 +132,7 @@ fn the_node_computes_git_and_github_with_its_own_token() {
         .to_string_lossy()
         .to_string();
     protoagent_core::store::project_init(&wd, "Repo", "").unwrap();
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let spec = protoagent_protocol::NewAssignment {
         name: "job".into(),
         agent: "probe".into(),

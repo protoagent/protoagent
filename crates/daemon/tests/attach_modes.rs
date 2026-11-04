@@ -1,7 +1,6 @@
 //! A client attaching after the agent set its terminal modes (alt screen, mouse, bracketed
 //! paste) and wrote more than the replayed tail still gets those modes ahead of the tail —
 //! opencode after a UI restart ignored the wheel and clicks without them.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::{AttachEvent, Connection};
@@ -16,7 +15,7 @@ fn full_tail_attach_restores_modes() {
     let home = std::env::temp_dir().join(format!("pa-attach-modes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");
@@ -29,7 +28,7 @@ fn full_tail_attach_restores_modes() {
          [detect]\nkind = \"none\"\n",
     )
     .unwrap();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -55,7 +54,7 @@ fn full_tail_attach_restores_modes() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("tui", 0).unwrap();
     let mut got = Vec::new();
     let t0 = Instant::now();

@@ -1,5 +1,5 @@
 //! A role end to end at daemon level: saved, started, linked to its session, started again,
-//! restarted with its settings. Separate file: PROTOAGENT_HOME is process-global.
+//! restarted with its settings.
 
 use protoagent_core::daemon::{new_assignment, open_assignment, update_assignment};
 use protoagent_core::roles::{self, Role};
@@ -32,9 +32,9 @@ fn role_start_link_reuse_restart() {
     let home = std::env::temp_dir().join(format!("pa-role-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -54,8 +54,8 @@ fn role_start_link_reuse_restart() {
     )
     .unwrap();
     let wd = proj.to_str().unwrap();
-    let store = Store::open(wd).unwrap();
-    let mut conn = Connection::connect().unwrap();
+    let store = Store::open_in(&home, wd).unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
 
     let id = roles::save(
         wd,

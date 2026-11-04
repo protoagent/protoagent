@@ -1,6 +1,5 @@
 //! The "waiting for the user" signal: BEL and OSC 9 from the agent and `Notify` set it, typed
-//! input and `Notify clear` clear it, focus reports do not. Separate file: PROTOAGENT_HOME is
-//! global.
+//! input and `Notify clear` clear it, focus reports do not.
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
@@ -15,10 +14,10 @@ fn waiting_set_and_cleared() {
     let home = std::env::temp_dir().join(format!("pa-waiting-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -43,7 +42,7 @@ kind = "none"
     )
     .unwrap();
 
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let mut wait = |what: &str, ok: &dyn Fn(&SessionInfo) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -75,7 +74,7 @@ kind = "none"
     );
 
     // a pane gaining and losing focus is not an answer
-    let mut c = Connection::connect().unwrap();
+    let mut c = Connection::connect_to(&sock).unwrap();
     c.input("w", b"\x1b[I\x1b[O").unwrap();
     std::thread::sleep(Duration::from_millis(100));
     wait("focus reports keep waiting", &waiting);

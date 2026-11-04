@@ -1,6 +1,5 @@
 //! `NewAssignment::worktree`: the agent runs in its own git worktree on `pa/<slug>`; delete
 //! removes the worktree only when nothing in it can be lost and always keeps the branch.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_core::daemon::{delete_assignment, new_assignment};
 use protoagent_core::store::Store;
@@ -30,10 +29,10 @@ fn worktree_per_assignment() {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
     let home = std::fs::canonicalize(&home).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -60,7 +59,7 @@ fn worktree_per_assignment() {
         worktree: true,
         ..Default::default()
     };
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
 
     // not a git repository: a clear error, nothing written
     let plain = home.join("plain");
@@ -71,7 +70,11 @@ fn worktree_per_assignment() {
         format!("{err:#}").contains("not in a git repository"),
         "{err:#}"
     );
-    assert!(Store::open(&plain).unwrap().list().unwrap().is_empty());
+    assert!(Store::open_in(&home, &plain)
+        .unwrap()
+        .list()
+        .unwrap()
+        .is_empty());
 
     let repo = home.join("repo");
     setup(&repo);
@@ -80,7 +83,7 @@ fn worktree_per_assignment() {
     git(&repo, &["add", "README"]);
     git(&repo, &["commit", "-q", "-m", "init"]);
     let wd = repo.to_str().unwrap().to_string();
-    let store = Store::open(&wd).unwrap();
+    let store = Store::open_in(&home, &wd).unwrap();
 
     // new: a worktree on pa/<slug> next to the repo; the agent runs there
     let a = new_assignment(&mut conn, &wd, spec("Fix tests"), true, None).unwrap();

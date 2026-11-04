@@ -1,6 +1,5 @@
 //! Отставший attach-клиент: хаб его отцепляет — демон обязан закрыть сокет,
 //! иначе клиент ждёт данных вечно (терминал в UI замирает до перезапуска).
-//! Отдельный файл: PROTOAGENT_HOME — глобальная переменная процесса.
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::{read_frame, read_json, write_frame, write_json, Hello, HelloAck};
@@ -15,7 +14,6 @@ fn lagging_attach_client_gets_eof() {
     let home = std::env::temp_dir().join(format!("pa-attach-lag-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
 

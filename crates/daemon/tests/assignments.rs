@@ -1,7 +1,6 @@
 //! Assignment requests — the daemon is the only writer of assignment files. Open: the session
 //! runs, the file gets the agent session id, status running, open time. New/update/delete,
 //! and parallel writers do not lose each other's changes.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_core::daemon::{
     delete_assignment, new_assignment, open_assignment, update_assignment,
@@ -18,10 +17,10 @@ fn assignments_are_written_by_the_daemon() {
     let home = std::env::temp_dir().join(format!("pa-open-assignment-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -41,8 +40,8 @@ fn assignments_are_written_by_the_daemon() {
     )
     .unwrap();
     let wd = proj.to_str().unwrap().to_string();
-    let store = Store::open(&wd).unwrap();
-    let mut conn = Connection::connect().unwrap();
+    let store = Store::open_in(&home, &wd).unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let spec = |name: &str, unique_name| NewAssignment {
         name: name.into(),
         unique_name,
@@ -122,9 +121,9 @@ fn assignments_are_written_by_the_daemon() {
     // parallel writers: each unique name is decided under the lock, none lost or doubled
     let threads: Vec<_> = (0..8)
         .map(|_| {
-            let wd = wd.clone();
+            let (wd, sock) = (wd.clone(), sock.clone());
             std::thread::spawn(move || {
-                let mut c = Connection::connect().unwrap();
+                let mut c = Connection::connect_to(&sock).unwrap();
                 new_assignment(&mut c, &wd, spec("quick", true), false, None)
                     .unwrap()
                     .name

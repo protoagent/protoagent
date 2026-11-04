@@ -273,11 +273,12 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             wrap_assignment(manager.assignment_delete(&workdir, &key))
         }
         Request::Machine => json_ok(serde_json::to_value(machine(manager)).unwrap_or_default()),
-        Request::Projects => {
-            json_ok(serde_json::to_value(protoagent_core::project::summaries()).unwrap_or_default())
-        }
+        Request::Projects => json_ok(
+            serde_json::to_value(protoagent_core::project::summaries(&manager.reg.home))
+                .unwrap_or_default(),
+        ),
         Request::Project { workdir, open } => {
-            match protoagent_core::project::snapshot(&workdir, open) {
+            match protoagent_core::project::snapshot(&manager.reg.home, &workdir, open) {
                 Ok(s) => json_ok(serde_json::to_value(s).unwrap_or_default()),
                 Err(e) => error_response(&e),
             }
@@ -287,8 +288,14 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             heads,
             focused,
         } => json_ok(
-            serde_json::to_value(github::poll(&manager.github, &urls, &heads, focused))
-                .unwrap_or_default(),
+            serde_json::to_value(github::poll(
+                &manager.github,
+                &manager.reg.home,
+                &urls,
+                &heads,
+                focused,
+            ))
+            .unwrap_or_default(),
         ),
         Request::GithubPr { url } => {
             gh_answer(with_github(manager, |c| github::pr_detail(c, &url)))
@@ -572,9 +579,9 @@ fn machine(manager: &Manager) -> protoagent_protocol::Machine {
         }
         _ => 0.0,
     };
-    let home = protoagent_core::paths::home();
+    let home = &manager.reg.home;
     let (mem_used, mem_total) = protoagent_sys::memory();
-    let (disk_used, disk_total) = protoagent_sys::disk_usage(&home);
+    let (disk_used, disk_total) = protoagent_sys::disk_usage(home);
     protoagent_protocol::Machine {
         cpu_pct,
         cores: protoagent_sys::cores(),

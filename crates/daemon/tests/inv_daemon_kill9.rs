@@ -2,7 +2,6 @@
 //! restored by policy (resume-on-start). Runs the real `protoagentd` binary. Clients spawn the
 //! daemon found next to their own executable (`client::spawn_daemon`); a test executable lives
 //! in `target/*/deps`, so the test spawns `CARGO_BIN_EXE_protoagentd` the same way instead.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_core::daemon::{new_assignment, open_assignment};
 use protoagent_protocol::client::Connection;
@@ -45,8 +44,8 @@ fn spawn_daemon(home: &Path) -> Child {
         .unwrap()
 }
 
-fn session(name: &str) -> Option<SessionInfo> {
-    let mut conn = Connection::connect().ok()?;
+fn session(sock: &Path, name: &str) -> Option<SessionInfo> {
+    let mut conn = Connection::connect_to(sock).ok()?;
     conn.list().ok()?.into_iter().find(|s| s.name == name)
 }
 
@@ -73,7 +72,7 @@ fn daemon_kill9_is_restarted_and_resumes_running_sessions() {
     let home = std::env::temp_dir().join(format!("pa-inv-dkill9-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let workdir = home.join("work");
     let agents = workdir.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();
@@ -88,8 +87,10 @@ fn daemon_kill9_is_restarted_and_resumes_running_sessions() {
         daemon: Some(spawn_daemon(&home)),
         agents: Vec::new(),
     };
-    wait_for("daemon up", Duration::from_secs(10), Connection::available);
-    let mut conn = Connection::connect().unwrap();
+    wait_for("daemon up", Duration::from_secs(10), || {
+        Connection::available_at(&sock)
+    });
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let spec = NewAssignment {
         name: "job".into(),
         agent: "sleeper".into(),
@@ -98,7 +99,7 @@ fn daemon_kill9_is_restarted_and_resumes_running_sessions() {
     let a = new_assignment(&mut conn, &wd, spec, false, None).unwrap();
     open_assignment(&mut conn, &wd, "job").unwrap();
     drop(conn);
-    let before = session(&a.id).unwrap();
+    let before = session(&sock, &a.id).unwrap();
     assert_eq!(before.status, Status::Running);
     assert!(before.pid > 0);
     cleanup.agents.push(before.pid);
@@ -113,18 +114,19 @@ fn daemon_kill9_is_restarted_and_resumes_running_sessions() {
     });
 
     // a client finds no daemon and brings one up, as `connect_or_spawn` does
-    assert!(!Connection::available(), "the killed daemon still answers");
+    assert!(
+        !Connection::available_at(&sock),
+        "the killed daemon still answers"
+    );
     let t0 = Instant::now();
     cleanup.daemon = Some(spawn_daemon(&home));
-    wait_for(
-        "daemon back",
-        Duration::from_secs(10),
-        Connection::available,
-    );
+    wait_for("daemon back", Duration::from_secs(10), || {
+        Connection::available_at(&sock)
+    });
     let back = t0.elapsed();
     let mut after = None;
     wait_for("session resumed", Duration::from_secs(15), || {
-        after = session(&a.id).filter(|s| s.status == Status::Running && s.pid > 0);
+        after = session(&sock, &a.id).filter(|s| s.status == Status::Running && s.pid > 0);
         after.is_some()
     });
     let after = after.unwrap();

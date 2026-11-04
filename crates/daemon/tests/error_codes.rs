@@ -1,5 +1,5 @@
 //! Errors over the socket carry a code: the window closes the pane of a deleted session by
-//! `not_found`, not by matching the message text. Separate file: PROTOAGENT_HOME is global.
+//! `not_found`, not by matching the message text.
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
@@ -13,10 +13,10 @@ fn missing_session_is_reported_by_code() {
     let home = std::env::temp_dir().join(format!("pa-error-codes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -36,13 +36,13 @@ fn missing_session_is_reported_by_code() {
     .unwrap();
 
     // attach (the window's terminal worker) and a control request, to a session that is gone
-    let e = Connection::connect()
+    let e = Connection::connect_to(&sock)
         .unwrap()
         .attach_at("gone", 0)
         .err()
         .expect("attach fails");
     assert!(is_not_found(&e), "attach: {e:#}");
-    let e = Connection::connect()
+    let e = Connection::connect_to(&sock)
         .unwrap()
         .call_stop("gone")
         .unwrap_err();
@@ -63,6 +63,9 @@ fn missing_session_is_reported_by_code() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let e = Connection::connect().unwrap().call_stop("q").unwrap_err();
+    let e = Connection::connect_to(&sock)
+        .unwrap()
+        .call_stop("q")
+        .unwrap_err();
     assert!(!is_not_found(&e), "not running is a different error: {e:#}");
 }

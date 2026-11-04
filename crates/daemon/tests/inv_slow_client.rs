@@ -4,7 +4,6 @@
 //! `LAG_LIMIT` bytes are queued for it), the client is cut off with EOF. Re-attaching with the
 //! cursor it had gets `Gap { dropped: cursor }`, a screen snapshot, `TailEnd` past the cursor,
 //! then live output.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_daemon::hub::LAG_LIMIT;
 use protoagent_daemon::manager::Manager;
@@ -72,7 +71,6 @@ fn slow_subscriber_is_cut_off_and_resumes_with_gap_and_tail() {
     let home = std::env::temp_dir().join(format!("pa-inv-slow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

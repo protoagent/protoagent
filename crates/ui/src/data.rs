@@ -117,7 +117,10 @@ impl HomeData {
     }
 }
 
-pub use protoagent_core::project::general_path;
+/// General's path under the env's home: the one the daemon the UI connects to serves.
+pub fn general_path() -> String {
+    protoagent_core::project::general_path(&protoagent_core::paths::home())
+}
 
 /// General + recent projects with status counters, read by the daemon.
 /// `daemon` — the last session list pushed by the daemon watch.

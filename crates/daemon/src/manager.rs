@@ -431,8 +431,13 @@ impl Manager {
         for (k, v) in env {
             merged_env.insert(k, v);
         }
-        // agent hooks (`protoagent notify`) report for this session
+        // agent hooks (`protoagent notify`) report for this session, to this daemon: its home
+        // need not be the one the env names (a test's Manager)
         merged_env.insert("PROTOAGENT_SESSION".into(), name.to_string());
+        merged_env.insert(
+            "PROTOAGENT_HOME".into(),
+            self.reg.home.to_string_lossy().into_owned(),
+        );
 
         // id неизвестен и профиль его не назначает (opencode) — снимок до запуска
         let discover_from = session_id
