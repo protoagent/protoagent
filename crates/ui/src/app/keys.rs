@@ -169,7 +169,7 @@ impl App {
                     return Task::done(Msg::Pr(PrMsg::Move(-1)))
                 }
                 Key::Named(Named::Escape) => {
-                    return Task::done(Msg::OpenProject(path.clone()));
+                    return Task::done(Msg::Nav(NavMsg::OpenProject(path.clone())));
                 }
                 _ => {}
             }

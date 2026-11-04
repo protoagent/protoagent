@@ -82,7 +82,7 @@ impl App {
         items.push(Item {
             section: "Screens",
             label: "Home".into(),
-            msg: Msg::GoHome,
+            msg: Msg::Nav(NavMsg::Home),
         });
         for c in self.nodes.values().flat_map(|n| &n.home.cards) {
             items.push(Item {
@@ -92,7 +92,7 @@ impl App {
                 } else {
                     format!("Project {}", c.name)
                 },
-                msg: Msg::OpenProject(c.key()),
+                msg: Msg::Nav(NavMsg::OpenProject(c.key())),
             });
         }
     }
@@ -127,7 +127,7 @@ impl App {
         items.push(Item {
             section: "Actions",
             label: "Add project (system dialog)".into(),
-            msg: Msg::PickFolder,
+            msg: Msg::Nav(NavMsg::PickFolder),
         });
         if let Some((p, a)) = self.inspected() {
             if !a.agent_session_id.is_empty() {

@@ -3,7 +3,7 @@
 
 use crate::data::{self, HomeCard, ProjectState};
 use crate::{
-    App, Conn, DaemonMsg, InspectorTab, LayoutMsg, Msg, PrMsg, ProjectKey, RoleMsg, Screen,
+    App, Conn, DaemonMsg, InspectorTab, LayoutMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, Screen,
     SessionKey, TermScreen,
 };
 

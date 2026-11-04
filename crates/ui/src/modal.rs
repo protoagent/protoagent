@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{Msg, PrMsg, ProjectKey, RoleMsg, SessionKey};
+use crate::{Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -364,11 +364,11 @@ fn budget_body<'a>(
 }
 
 fn init_body<'a>(project: &ProjectKey, f: &Fields) -> Element<'a, Msg> {
-    let submit = Msg::InitProject {
+    let submit = Msg::Nav(NavMsg::InitProject {
         project: project.clone(),
         name: f.name.clone(),
         desc: f.desc.clone(),
-    };
+    });
     column![
         semi("Initialize project", T_TITLE, FG),
         para(vec![

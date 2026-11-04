@@ -44,7 +44,7 @@ impl App {
                         } else {
                             ProjectTab::History
                         };
-                        Task::done(Msg::OpenProject(ProjectKey::local(path)))
+                        Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(path))))
                             .chain(Task::done(Msg::ProjectTab(tab)))
                     }
                     // `prs:<path>#<id>`: the PR screen of a session
@@ -97,7 +97,7 @@ impl App {
                             .split_once('#')
                             .unwrap_or((&d["project:".len()..], ""));
                         let project = ProjectKey::local(path);
-                        let open = Task::done(Msg::OpenProject(project.clone()));
+                        let open = Task::done(Msg::Nav(NavMsg::OpenProject(project.clone())));
                         if id.is_empty() {
                             open
                         } else {

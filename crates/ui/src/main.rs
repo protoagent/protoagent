@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DaemonMsg, DragMsg, LayoutMsg, PrMsg, RoleMsg};
+use app::{DaemonMsg, DragMsg, LayoutMsg, NavMsg, PrMsg, RoleMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -124,6 +124,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
+    Nav(NavMsg),
     /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
     Daemon(DaemonMsg),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
@@ -134,19 +136,6 @@ pub enum Msg {
         keyboard::Modifiers,
         Option<keyboard::Key>,
     ),
-    // навигация
-    GoHome,
-    OpenGeneral,
-    OpenProject(ProjectKey),
-    ProjectLoaded(ProjectState, bool),
-    ProjectError(String),
-    PickFolder,
-    FolderPicked(Result<String, String>),
-    InitProject {
-        project: ProjectKey,
-        name: String,
-        desc: String,
-    },
     // сессии
     /// выбор строки в таблице — детали в инспекторе
     SelectSession {
@@ -641,7 +630,7 @@ impl App {
         perform(
             move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
             |r| match r {
-                Ok(s) => Msg::ProjectLoaded(s, false),
+                Ok(s) => Msg::Nav(NavMsg::ProjectLoaded(s, false)),
                 Err(_) => Msg::Noop,
             },
         )
@@ -763,14 +752,7 @@ impl App {
             Msg::KeyInput(key, typed, modifiers, latin) => {
                 self.handle_key(key, typed, modifiers, latin)
             }
-            msg @ (Msg::GoHome
-            | Msg::OpenGeneral
-            | Msg::OpenProject(..)
-            | Msg::ProjectLoaded(..)
-            | Msg::ProjectError(..)
-            | Msg::PickFolder
-            | Msg::FolderPicked(..)
-            | Msg::InitProject { .. }) => self.handle_nav(msg),
+            Msg::Nav(m) => self.handle_nav(m),
             msg @ (Msg::SelectSession { .. }
             | Msg::OpenTerminal { .. }
             | Msg::NewAdhoc { .. }
@@ -878,7 +860,9 @@ impl App {
         }
         match ui.screen {
             SavedScreen::Project { path } if project_exists(&path) => {
-                tasks.push(Task::done(Msg::OpenProject(ProjectKey::local(path))));
+                tasks.push(Task::done(Msg::Nav(NavMsg::OpenProject(
+                    ProjectKey::local(path),
+                ))));
             }
             SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
                 self.screen = Screen::Terminal;
@@ -1286,7 +1270,7 @@ mod tests {
             restore: None,
             ..App::default()
         };
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/p", vec![]), true)));
         let _ = app.update(Msg::OpenSettings);
         let _ = app.update(Msg::SettingsGo(SettingsPage::Shortcuts));
         // opening again keeps the section and the screen to return to
@@ -1307,10 +1291,10 @@ mod tests {
             restore: None,
             ..App::default()
         };
-        let _ = app.update(Msg::ProjectLoaded(state("/a", vec![]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/a", vec![]), true)));
         let _ = app.update(Msg::Role(RoleMsg::Query("test".into())));
         assert_eq!(app.role_query_of(&ProjectKey::local("/a")), "test");
-        let _ = app.update(Msg::ProjectLoaded(state("/b", vec![]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/b", vec![]), true)));
         assert_eq!(app.role_query_of(&ProjectKey::local("/b")), "");
     }
 
@@ -1320,11 +1304,17 @@ mod tests {
             restore: None,
             ..App::default()
         };
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+            state("/p", vec![adhoc("a1")]),
+            true,
+        )));
         assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
         // фоновое обновление не уводит с экрана
-        let _ = app.update(Msg::GoHome);
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), false));
+        let _ = app.update(Msg::Nav(NavMsg::Home));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+            state("/p", vec![adhoc("a1")]),
+            false,
+        )));
         assert_eq!(app.screen, Screen::Home);
         let _ = app.update(Msg::OpenTerminal {
             project: ProjectKey::local("/p"),
@@ -1338,7 +1328,7 @@ mod tests {
             1,
             "вкладка сохраняется в ui.json"
         );
-        let _ = app.update(Msg::GoHome);
+        let _ = app.update(Msg::Nav(NavMsg::Home));
         assert!(!app.ws.is_empty(), "терминалы живут во вкладках");
         let _ = app.update(Msg::ClosePane(None));
         assert!(app.ws.is_empty());
@@ -1347,7 +1337,10 @@ mod tests {
     #[test]
     fn modals_open_and_close() {
         let mut app = App::default();
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+            state("/p", vec![adhoc("a1")]),
+            true,
+        )));
         let _ = app.update(Msg::ModalPin {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
@@ -1372,7 +1365,9 @@ mod tests {
         // папка без .protoagent → модалка инициализации, имя из папки
         let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let _ = app.update(Msg::OpenProject(ProjectKey::local(dir.to_string_lossy())));
+        let _ = app.update(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(
+            dir.to_string_lossy(),
+        ))));
         assert!(matches!(app.modal, Some(modal::Kind::Init { .. })));
         assert!(app.fields.name.starts_with("pa-ui-init-"));
     }

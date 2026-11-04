@@ -93,7 +93,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
                 Kind::Quiet,
                 false,
                 None,
-                Msg::OpenProject(project.clone())
+                Msg::Nav(NavMsg::OpenProject(project.clone()))
             ),
             semi("Pull requests", T_PAGE, FG),
             t(name, T_BODY, FG_3),

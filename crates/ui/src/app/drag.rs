@@ -123,7 +123,7 @@ impl App {
                     return Task::none();
                 };
                 if from == target {
-                    return self.update(Msg::OpenProject(target));
+                    return self.update(Msg::Nav(NavMsg::OpenProject(target)));
                 }
                 let mut keys: Vec<ProjectKey> = self.rail_cards().iter().map(|c| c.key()).collect();
                 keys.retain(|p| *p != from);

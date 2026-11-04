@@ -108,7 +108,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
     let head = row![
         label("Workspace"),
         space::horizontal(),
-        btn("+", Kind::Quiet, true, None, Msg::PickFolder),
+        btn("+", Kind::Quiet, true, None, Msg::Nav(NavMsg::PickFolder)),
     ]
     .align_y(Alignment::Center)
     .padding(Padding {

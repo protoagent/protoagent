@@ -22,6 +22,7 @@ pub(crate) use drag::{DragMsg, RailDrag};
 pub(crate) use gh::Gh;
 pub(crate) use keys::hotkey_list;
 pub(crate) use layout::{Layout, LayoutMsg};
+pub(crate) use nav::NavMsg;
 pub(crate) use prs::{PrMsg, PrsUi};
 pub(crate) use roles::{RoleMsg, RolesUi};
 pub(crate) use sessions::{ensure_unless_failed, step};

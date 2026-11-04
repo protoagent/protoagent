@@ -158,7 +158,13 @@ pub(super) fn home(app: &App) -> El<'_> {
         semi("Today", T_PAGE, FG),
         t(sub, T_BODY, FG_3),
         space::horizontal(),
-        btn("Add project", Kind::Normal, false, None, Msg::PickFolder),
+        btn(
+            "Add project",
+            Kind::Normal,
+            false,
+            None,
+            Msg::Nav(NavMsg::PickFolder)
+        ),
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
@@ -172,9 +178,9 @@ pub(super) fn home(app: &App) -> El<'_> {
 /// Pin, name and path, a mark with a count per state that has sessions, Open.
 fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     let open = if c.general {
-        Msg::OpenGeneral
+        Msg::Nav(NavMsg::General)
     } else {
-        Msg::OpenProject(c.key())
+        Msg::Nav(NavMsg::OpenProject(c.key()))
     };
     let pinned = app.pinned.contains(&c.key());
     let live = &app.node(&c.key().node).live;
