@@ -290,225 +290,273 @@ fn node_cmd(cmd: NodeCmd) -> Result<()> {
     Ok(())
 }
 
+impl Cmd {
+    /// Whether the global `--node` applies: only the commands that talk to a daemon. No `_`
+    /// arm on purpose, so a new subcommand has to decide here.
+    fn takes_node(&self) -> bool {
+        match self {
+            Cmd::New { .. }
+            | Cmd::Open { .. }
+            | Cmd::Attach { .. }
+            | Cmd::Ls { .. }
+            | Cmd::Rm { .. }
+            | Cmd::SetId { .. }
+            | Cmd::Id { .. }
+            | Cmd::Log { .. }
+            | Cmd::Signal { .. } => true,
+            Cmd::Init { .. }
+            | Cmd::Sync
+            | Cmd::Notify { .. }
+            | Cmd::Node { .. }
+            | Cmd::NodeInfo
+            | Cmd::Daemon { .. } => false,
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let remote = cli.node.is_some();
     if let Some(id) = &cli.node {
-        match cli.command {
-            Cmd::Init { .. }
-            | Cmd::Sync
-            | Cmd::Daemon { .. }
-            | Cmd::Node { .. }
-            | Cmd::NodeInfo
-            | Cmd::Notify { .. } => bail!("this command does not take --node"),
-            _ => open_node(id)?,
+        if !cli.command.takes_node() {
+            bail!("this command does not take --node");
         }
+        open_node(id)?;
     }
-    let wd = cli.workdir.clone().unwrap_or_else(cwd);
+    let wd = cli.workdir.unwrap_or_else(cwd);
+    let connect = connect_with_daemon_autostart;
     match cli.command {
-        Cmd::Init { name, description } => {
-            let wd = cwd();
-            let info = project_init(
-                &wd,
-                name.as_deref().unwrap_or(""),
-                description.as_deref().unwrap_or(""),
-            )?;
-            println!("initialized protoagent project \"{}\" in {wd}", info.name);
-            protoagent_core::store::recent_add(&abs_path(&wd)?, &info)?;
-            Ok(())
-        }
+        Cmd::Init { name, description } => init(name, description),
         Cmd::New {
             agent,
             name,
             dir,
             no_attach,
             worktree,
-        } => {
-            let workdir = dir.unwrap_or(wd);
-            // a path on the node is checked by the node's daemon
-            let workdir = if remote {
-                workdir
-            } else {
-                if !project_exists(&workdir) {
-                    bail!("no .protoagent in {workdir} — run `protoagent init` first");
-                }
-                // the daemon has its own cwd: send an absolute path
-                abs_path(&workdir)?
-            };
-            let short = new_short();
-            let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
-            let spec = protoagent_protocol::NewAssignment {
-                name,
-                agent: agent.clone(),
-                // как в UI по умолчанию: claude без запросов разрешений
-                args: if agent.starts_with("claude") {
-                    vec![protoagent_core::daemon::SKIP_PERMISSIONS.into()]
-                } else {
-                    Vec::new()
-                },
-                worktree,
-                ..Default::default()
-            };
-            let mut conn = connect_with_daemon_autostart()?;
-            // без назначенного id его найдёт демон (discovery в фоне)
-            let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
-            println!("launched {agent} session \"{}\" ({})", a.name, a.id);
-            if !remote {
-                let info = protoagent_core::store::project_load(&workdir)?;
-                protoagent_core::store::recent_add(&workdir, &info)?;
-            }
-            if !a.worktree.is_empty() {
-                println!("worktree {} on branch {}", a.worktree, a.branch);
-            }
-
-            if !no_attach {
-                run_attach(&a.id)?;
-            }
-            Ok(())
-        }
-        Cmd::Open { name, no_attach } => {
-            let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::open_assignment(&mut conn, &wd, &name)?;
-            if !no_attach {
-                run_attach(&a.id)?;
-            }
-            Ok(())
-        }
-        Cmd::Attach { name } => {
-            let mut conn = connect_with_daemon_autostart()?;
-            let a = find_assignment(&mut conn, &wd, &name)?;
-            conn.ensure(
-                &a.id,
-                &a.agent,
-                &a.workdir,
-                Some(a.agent_session_id.clone()),
-            )?;
-            run_attach(&a.id)
-        }
-        Cmd::Ls { all, json } => {
-            if all {
-                // the recents as the daemon reads them, in the old `recent.json` shape
-                let rec: Vec<protoagent_core::store::RecentEntry> =
-                    protoagent_core::daemon::projects(&mut connect_with_daemon_autostart()?)?
-                        .into_iter()
-                        .filter(|p| !p.general)
-                        .map(|p| protoagent_core::store::RecentEntry {
-                            path: p.path,
-                            name: p.name,
-                            description: p.description,
-                            last_opened: p.last_opened,
-                        })
-                        .collect();
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&rec)?);
-                    return Ok(());
-                }
-                let hdr = ("NAME", "AGENT", "STATUS", "FOLDER");
-                println!("{:<16} {:<9} {:<10} {}", hdr.0, hdr.1, hdr.2, hdr.3);
-                for e in &rec {
-                    println!("{:<16} {:<9} {:<10} {}", e.name, "-", "-", e.path);
-                }
-                return Ok(());
-            }
-            let mut conn = connect_with_daemon_autostart()?;
-            let assignments = protoagent_core::daemon::project(&mut conn, &wd, false)?.assignments;
-            let infos = conn.list()?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&assignments)?);
-                return Ok(());
-            }
-            let hdr = ("NAME", "AGENT", "STATUS", "SESSION ID", "UPDATED");
-            println!(
-                "{:<16} {:<9} {:<10} {:<18} {}",
-                hdr.0, hdr.1, hdr.2, hdr.3, hdr.4
-            );
-            for a in &assignments {
-                let status = a.effective_status(&infos);
-                let sid = if a.agent_session_id.len() > 16 {
-                    format!("{}…", &a.agent_session_id[..16])
-                } else if a.agent_session_id.is_empty() {
-                    "-".into()
-                } else {
-                    a.agent_session_id.clone()
-                };
-                println!(
-                    "{:<16} {:<9} {:<10} {:<18} {}",
-                    a.name, a.agent, status, sid, a.updated_at
-                );
-            }
-            Ok(())
-        }
-        Cmd::Rm { name } => {
-            let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::delete_assignment(&mut conn, &wd, &name)?;
-            println!("deleted {}", a.name);
-            if !a.worktree.is_empty() {
-                println!(
-                    "worktree kept (uncommitted or unmerged work): {} on branch {}",
-                    a.worktree, a.branch
-                );
-            }
-            Ok(())
-        }
-        Cmd::SetId { name, session_id } => {
-            let patch = protoagent_protocol::AssignmentPatch {
-                agent_session_id: Some(session_id),
-                ..Default::default()
-            };
-            let mut conn = connect_with_daemon_autostart()?;
-            let a = protoagent_core::daemon::update_assignment(&mut conn, &wd, &name, patch)?;
-            println!("linked {} -> {}", a.name, a.agent_session_id);
-            Ok(())
-        }
-        Cmd::Id { name } => {
-            let a = find_assignment(&mut connect_with_daemon_autostart()?, &wd, &name)?;
-            println!("{}", a.agent_session_id);
-            Ok(())
-        }
-        Cmd::Log { name } => {
-            let mut conn = connect_with_daemon_autostart()?;
-            let a = find_assignment(&mut conn, &wd, &name)?;
-            let mut stream = conn.attach(&a.id)?;
-            let mut stdout = std::io::stdout();
-            loop {
-                if stream.pump(&mut stdout)?.is_some() {
-                    break; // сессия завершилась
-                }
-                std::thread::sleep(std::time::Duration::from_millis(8));
-            }
-            Ok(())
-        }
-        Cmd::Signal { name, sig } => {
-            let mut conn = connect_with_daemon_autostart()?;
-            let a = find_assignment(&mut conn, &wd, &name)?;
-            conn.signal(&a.id, sig)?;
-            println!("signal {sig} → {name}");
-            Ok(())
-        }
-        Cmd::Sync => {
-            let (kept, dropped) =
-                protoagent_core::store::index_reconcile(&protoagent_core::paths::home())?;
-            println!("index: {kept} kept, {dropped} dropped");
-            Ok(())
-        }
+        } => new(agent, name, dir.unwrap_or(wd), no_attach, worktree, remote),
+        Cmd::Open { name, no_attach } => open(&mut connect()?, &wd, &name, no_attach),
+        Cmd::Attach { name } => attach(&mut connect()?, &wd, &name),
+        Cmd::Ls { all: true, json } => ls_projects(&mut connect()?, json),
+        Cmd::Ls { all: false, json } => ls(&mut connect()?, &wd, json),
+        Cmd::Rm { name } => rm(&mut connect()?, &wd, &name),
+        Cmd::SetId { name, session_id } => set_id(&mut connect()?, &wd, &name, session_id),
+        Cmd::Id { name } => id(&mut connect()?, &wd, &name),
+        Cmd::Log { name } => log(&mut connect()?, &wd, &name),
+        Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
+        Cmd::Sync => sync(),
         Cmd::Notify { .. } => Ok(()), // handled in main: it always exits 0
         Cmd::Node { cmd } => node_cmd(cmd),
-        Cmd::NodeInfo => {
-            let info = protoagent_core::nodes::NodeInfo::here()?;
-            println!("{}", serde_json::to_string(&info)?);
-            Ok(())
-        }
-        Cmd::Daemon { restart: true } => {
-            protoagent_protocol::client::restart_daemon()?;
-            println!("daemon restarted; running sessions resume");
-            Ok(())
-        }
-        Cmd::Daemon { restart: false } => {
-            // демон — отдельный бинарь protoagentd (рядом с cli)
-            let daemon_bin = protoagent_protocol::client::sibling_bin("protoagentd")?;
-            std::process::Command::new(daemon_bin).status()?;
-            Ok(())
-        }
+        Cmd::NodeInfo => node_info(),
+        Cmd::Daemon { restart } => daemon(restart),
     }
+}
+
+/// `init` always works on the current folder: `--workdir` is not for it.
+fn init(name: Option<String>, description: Option<String>) -> Result<()> {
+    let wd = cwd();
+    let info = project_init(
+        &wd,
+        name.as_deref().unwrap_or(""),
+        description.as_deref().unwrap_or(""),
+    )?;
+    println!("initialized protoagent project \"{}\" in {wd}", info.name);
+    protoagent_core::store::recent_add(&abs_path(&wd)?, &info)?;
+    Ok(())
+}
+
+/// Connects only after the local checks, so a missing `init` fails without a daemon.
+fn new(
+    agent: String,
+    name: Option<String>,
+    workdir: String,
+    no_attach: bool,
+    worktree: bool,
+    remote: bool,
+) -> Result<()> {
+    // a path on the node is checked by the node's daemon
+    let workdir = if remote {
+        workdir
+    } else {
+        if !project_exists(&workdir) {
+            bail!("no .protoagent in {workdir} — run `protoagent init` first");
+        }
+        // the daemon has its own cwd: send an absolute path
+        abs_path(&workdir)?
+    };
+    let short = new_short();
+    let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
+    let spec = protoagent_protocol::NewAssignment {
+        name,
+        agent: agent.clone(),
+        // как в UI по умолчанию: claude без запросов разрешений
+        args: if agent.starts_with("claude") {
+            vec![protoagent_core::daemon::SKIP_PERMISSIONS.into()]
+        } else {
+            Vec::new()
+        },
+        worktree,
+        ..Default::default()
+    };
+    let mut conn = connect_with_daemon_autostart()?;
+    // без назначенного id его найдёт демон (discovery в фоне)
+    let a = protoagent_core::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
+    println!("launched {agent} session \"{}\" ({})", a.name, a.id);
+    if !remote {
+        let info = protoagent_core::store::project_load(&workdir)?;
+        protoagent_core::store::recent_add(&workdir, &info)?;
+    }
+    if !a.worktree.is_empty() {
+        println!("worktree {} on branch {}", a.worktree, a.branch);
+    }
+
+    if !no_attach {
+        run_attach(&a.id)?;
+    }
+    Ok(())
+}
+
+fn open(conn: &mut Connection, wd: &str, name: &str, no_attach: bool) -> Result<()> {
+    let a = protoagent_core::daemon::open_assignment(conn, wd, name)?;
+    if !no_attach {
+        run_attach(&a.id)?;
+    }
+    Ok(())
+}
+
+fn attach(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
+    let a = find_assignment(conn, wd, name)?;
+    conn.ensure(
+        &a.id,
+        &a.agent,
+        &a.workdir,
+        Some(a.agent_session_id.clone()),
+    )?;
+    run_attach(&a.id)
+}
+
+/// `ls --all`: the recents as the daemon reads them, in the old `recent.json` shape.
+fn ls_projects(conn: &mut Connection, json: bool) -> Result<()> {
+    let rec: Vec<protoagent_core::store::RecentEntry> = protoagent_core::daemon::projects(conn)?
+        .into_iter()
+        .filter(|p| !p.general)
+        .map(|p| protoagent_core::store::RecentEntry {
+            path: p.path,
+            name: p.name,
+            description: p.description,
+            last_opened: p.last_opened,
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rec)?);
+        return Ok(());
+    }
+    let hdr = ("NAME", "AGENT", "STATUS", "FOLDER");
+    println!("{:<16} {:<9} {:<10} {}", hdr.0, hdr.1, hdr.2, hdr.3);
+    for e in &rec {
+        println!("{:<16} {:<9} {:<10} {}", e.name, "-", "-", e.path);
+    }
+    Ok(())
+}
+
+/// `ls`: the assignments of the project at `wd`.
+fn ls(conn: &mut Connection, wd: &str, json: bool) -> Result<()> {
+    let assignments = protoagent_core::daemon::project(conn, wd, false)?.assignments;
+    let infos = conn.list()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&assignments)?);
+        return Ok(());
+    }
+    let hdr = ("NAME", "AGENT", "STATUS", "SESSION ID", "UPDATED");
+    println!(
+        "{:<16} {:<9} {:<10} {:<18} {}",
+        hdr.0, hdr.1, hdr.2, hdr.3, hdr.4
+    );
+    for a in &assignments {
+        let status = a.effective_status(&infos);
+        let sid = if a.agent_session_id.len() > 16 {
+            format!("{}…", &a.agent_session_id[..16])
+        } else if a.agent_session_id.is_empty() {
+            "-".into()
+        } else {
+            a.agent_session_id.clone()
+        };
+        println!(
+            "{:<16} {:<9} {:<10} {:<18} {}",
+            a.name, a.agent, status, sid, a.updated_at
+        );
+    }
+    Ok(())
+}
+
+fn rm(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
+    let a = protoagent_core::daemon::delete_assignment(conn, wd, name)?;
+    println!("deleted {}", a.name);
+    if !a.worktree.is_empty() {
+        println!(
+            "worktree kept (uncommitted or unmerged work): {} on branch {}",
+            a.worktree, a.branch
+        );
+    }
+    Ok(())
+}
+
+fn set_id(conn: &mut Connection, wd: &str, name: &str, session_id: String) -> Result<()> {
+    let patch = protoagent_protocol::AssignmentPatch {
+        agent_session_id: Some(session_id),
+        ..Default::default()
+    };
+    let a = protoagent_core::daemon::update_assignment(conn, wd, name, patch)?;
+    println!("linked {} -> {}", a.name, a.agent_session_id);
+    Ok(())
+}
+
+fn id(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
+    println!("{}", find_assignment(conn, wd, name)?.agent_session_id);
+    Ok(())
+}
+
+/// `log`: the session's output without raw mode, until the session ends.
+fn log(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
+    let a = find_assignment(conn, wd, name)?;
+    let mut stream = conn.attach(&a.id)?;
+    let mut stdout = std::io::stdout();
+    loop {
+        if stream.pump(&mut stdout)?.is_some() {
+            break; // сессия завершилась
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+fn signal(conn: &mut Connection, wd: &str, name: &str, sig: i32) -> Result<()> {
+    let a = find_assignment(conn, wd, name)?;
+    conn.signal(&a.id, sig)?;
+    println!("signal {sig} → {name}");
+    Ok(())
+}
+
+fn sync() -> Result<()> {
+    let (kept, dropped) = protoagent_core::store::index_reconcile(&protoagent_core::paths::home())?;
+    println!("index: {kept} kept, {dropped} dropped");
+    Ok(())
+}
+
+fn node_info() -> Result<()> {
+    let info = protoagent_core::nodes::NodeInfo::here()?;
+    println!("{}", serde_json::to_string(&info)?);
+    Ok(())
+}
+
+fn daemon(restart: bool) -> Result<()> {
+    if restart {
+        protoagent_protocol::client::restart_daemon()?;
+        println!("daemon restarted; running sessions resume");
+        return Ok(());
+    }
+    // демон — отдельный бинарь protoagentd (рядом с cli)
+    let daemon_bin = protoagent_protocol::client::sibling_bin("protoagentd")?;
+    std::process::Command::new(daemon_bin).status()?;
+    Ok(())
 }
 
 fn run_attach(assignment_id: &str) -> Result<()> {
@@ -666,4 +714,44 @@ fn reattach(
 #[allow(dead_code)]
 fn sock_path_debug() -> std::path::PathBuf {
     sock_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn takes_node(args: &[&str]) -> bool {
+        let argv = std::iter::once(&"protoagent").chain(args);
+        Cli::try_parse_from(argv)
+            .expect("valid args")
+            .command
+            .takes_node()
+    }
+
+    #[test]
+    fn node_only_for_daemon_commands() {
+        for args in [
+            &["new"][..],
+            &["open", "x"],
+            &["attach", "x"],
+            &["ls"],
+            &["rm", "x"],
+            &["set-id", "x", "y"],
+            &["id", "x"],
+            &["log", "x"],
+            &["signal", "x"],
+        ] {
+            assert!(takes_node(args), "{args:?}");
+        }
+        for args in [
+            &["init"][..],
+            &["sync"],
+            &["notify"],
+            &["node", "ls"],
+            &["node-info"],
+            &["daemon"],
+        ] {
+            assert!(!takes_node(args), "{args:?}");
+        }
+    }
 }
