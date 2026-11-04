@@ -1,4 +1,4 @@
-//! Session operations: open, adopt, start/stop/restart/delete assignments, rail press/hover.
+//! Session operations: open, adopt, start/stop/restart/delete assignments, rail fold/pin.
 
 use crate::*;
 
@@ -172,62 +172,6 @@ impl App {
                 }
                 self.refresh(path)
             }
-            Msg::SessPress(id) => {
-                self.sess_drag = Some(id);
-                self.sess_moved = false;
-                Task::none()
-            }
-            Msg::SessExit(id) => {
-                if self.sess_hover.as_deref() == Some(id.as_str()) {
-                    self.sess_hover = None;
-                }
-                Task::none()
-            }
-            Msg::SessEnter { path, id } => {
-                self.sess_hover = Some(id.clone());
-                let Some(from) = self.sess_drag.clone().filter(|f| *f != id) else {
-                    return Task::none();
-                };
-                // the rail lists the home card's sessions in the manual order
-                let Some(card) = self.home.cards.iter().find(|c| c.path == path) else {
-                    return Task::none();
-                };
-                let mut ids: Vec<String> = data::ordered(&card.assignments, self.order.get(&path))
-                    .iter()
-                    .map(|a| a.id.clone())
-                    .collect();
-                // `from` of another project is not in `ids`: no cross-project moves
-                if let (Some(i), Some(j)) = (
-                    ids.iter().position(|x| *x == from),
-                    ids.iter().position(|x| *x == id),
-                ) {
-                    let a = ids.remove(i);
-                    ids.insert(j, a);
-                    if let Some(p) = self.states.get_mut(&path) {
-                        p.assignments.sort_by_key(|a| {
-                            ids.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
-                        });
-                    }
-                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск при отпускании
-                    self.order.insert(path, ids);
-                    self.sess_moved = true;
-                }
-                Task::none()
-            }
-            Msg::SessRelease { path, id } => {
-                self.panel_drag = None;
-                let Some(from) = self.sess_drag.take() else {
-                    return Task::none();
-                };
-                if self.sess_moved {
-                    data::save_ui_state(&self.ui_state());
-                    return Task::none();
-                }
-                if from == id {
-                    return self.update(Msg::OpenTerminal { path, id });
-                }
-                Task::none()
-            }
             Msg::ToggleProject(path) => {
                 if !self.collapsed.remove(&path) {
                     self.collapsed.insert(path);
@@ -238,49 +182,6 @@ impl App {
                 if !self.pinned.remove(&path) {
                     self.pinned.insert(path);
                 }
-                Task::none()
-            }
-            Msg::ProjPress(path) => {
-                self.proj_drag = Some(path);
-                self.proj_drop = None;
-                Task::none()
-            }
-            Msg::ProjEnter(path) => {
-                self.proj_hover = Some(path.clone());
-                if self.proj_drag.as_ref().is_some_and(|d| *d != path) {
-                    self.proj_drop = Some(path);
-                }
-                Task::none()
-            }
-            Msg::ProjExit(path) => {
-                if self.proj_hover.as_ref() == Some(&path) {
-                    self.proj_hover = None;
-                }
-                Task::none()
-            }
-            Msg::ProjRelease(target) => {
-                self.proj_drop = None;
-                let Some(from) = self.proj_drag.take() else {
-                    return Task::none();
-                };
-                if from == target {
-                    return self.update(Msg::OpenProject(target));
-                }
-                let mut paths: Vec<String> =
-                    self.rail_cards().iter().map(|c| c.path.clone()).collect();
-                paths.retain(|p| *p != from);
-                let to = paths
-                    .iter()
-                    .position(|p| *p == target)
-                    .unwrap_or(paths.len());
-                paths.insert(to, from.clone());
-                // dropped among pinned projects pins it, among the rest unpins it
-                if self.pinned.contains(&target) {
-                    self.pinned.insert(from);
-                } else {
-                    self.pinned.remove(&from);
-                }
-                self.project_order = paths;
                 Task::none()
             }
             Msg::StepSession(d) => {

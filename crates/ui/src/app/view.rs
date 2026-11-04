@@ -25,9 +25,9 @@ impl App {
             Msg::PanelDrag(side) => {
                 self.panel_drag = side;
                 // a project drag released outside any header: cancel it
-                self.proj_drag = None;
-                self.proj_drop = None;
-                if self.sess_drag.take().is_some() && self.sess_moved {
+                self.drag.proj = None;
+                self.drag.proj_drop = None;
+                if self.drag.sess.take().is_some() && self.drag.sess_moved {
                     data::save_ui_state(&self.ui_state());
                 }
                 Task::none()

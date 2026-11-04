@@ -14,6 +14,7 @@ mod views;
 mod w;
 mod workspace;
 
+use app::DragMsg;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
 use iced::{keyboard, Element, Subscription, Task};
@@ -191,27 +192,12 @@ pub enum Msg {
     RestartUi,
     /// Some(true) — тянем границу левой панели, Some(false) — правой, None — отпустили
     PanelDrag(Option<bool>),
-    /// перетаскивание сессии в левой панели: нажали / отпустили над сессией
-    SessPress(String),
-    SessRelease {
-        path: String,
-        id: String,
-    },
-    /// курсор вошёл на сессию (во время переноса — сразу меняем местами)
-    SessEnter {
-        path: String,
-        id: String,
-    },
-    SessExit(String),
+    /// rail drag-and-drop, handled by `App::handle_drag`
+    Drag(DragMsg),
     /// rail project header: fold / unfold its sessions
     ToggleProject(String),
     /// ★: pin a project to the top of the rail and Home (or unpin)
     PinProject(String),
-    /// project drag in the rail, like `Sess*`: press on a header, enter another, release
-    ProjPress(String),
-    ProjEnter(String),
-    ProjExit(String),
-    ProjRelease(String),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     StepSession(i32),
     RailResize(iced::Point),
@@ -443,20 +429,13 @@ pub struct App {
     pub panel_drag: Option<bool>,
     pub insp_w: f32,
     pub order: HashMap<String, Vec<String>>,
-    pub sess_drag: Option<String>,
-    /// за этот перенос порядок уже менялся (тогда отпускание — не клик)
-    pub sess_moved: bool,
-    pub sess_hover: Option<String>,
     /// rail tree: manual project order, pinned and collapsed projects (paths)
     pub project_order: Vec<String>,
     pub pinned: std::collections::BTreeSet<String>,
     pub collapsed: std::collections::BTreeSet<String>,
     /// ready sessions already looked at (`UiState::seen_ready`)
     pub seen_ready: std::collections::BTreeMap<String, String>,
-    /// project header being dragged, the header under the cursor (drop goes before it)
-    pub proj_drag: Option<String>,
-    pub proj_drop: Option<String>,
-    pub proj_hover: Option<String>,
+    pub drag: app::RailDrag,
     /// daemon sessions for `dot_status` of any project's session (the rail shows them all)
     pub live: ProjectState,
     /// assignment whose `⋯` row menu is open
@@ -518,16 +497,11 @@ impl Default for App {
             panel_drag: None,
             insp_w: views::INSPECTOR_W,
             order: HashMap::new(),
-            sess_drag: None,
-            sess_moved: false,
-            sess_hover: None,
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
             seen_ready: Default::default(),
-            proj_drag: None,
-            proj_drop: None,
-            proj_hover: None,
+            drag: Default::default(),
             live: ProjectState::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),
@@ -906,16 +880,8 @@ impl App {
             | Msg::DeleteAssignment { .. }
             | Msg::PinAssignment { .. }
             | Msg::BudgetApply { .. }
-            | Msg::SessPress(..)
-            | Msg::SessRelease { .. }
-            | Msg::SessEnter { .. }
-            | Msg::SessExit(..)
             | Msg::ToggleProject(..)
             | Msg::PinProject(..)
-            | Msg::ProjPress(..)
-            | Msg::ProjEnter(..)
-            | Msg::ProjExit(..)
-            | Msg::ProjRelease(..)
             | Msg::StepSession(..)) => self.handle_sessions(msg),
             Msg::Done(r, id) => {
                 match r {
@@ -951,6 +917,7 @@ impl App {
                 self.prefs.update(m);
                 Task::none()
             }
+            Msg::Drag(m) => self.handle_drag(m),
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
             | Msg::Term(..)

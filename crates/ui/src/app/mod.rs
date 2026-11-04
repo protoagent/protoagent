@@ -1,6 +1,7 @@
 //! `App::handle` split by domain: each module handles its group of `Msg` variants.
 
 mod daemon;
+mod drag;
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;
@@ -15,6 +16,7 @@ mod term;
 mod view;
 mod window;
 
+pub(crate) use drag::{DragMsg, RailDrag};
 pub(crate) use gh::Gh;
 pub(crate) use keys::hotkey_list;
 pub(crate) use prs::PrsUi;
