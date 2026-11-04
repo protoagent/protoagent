@@ -2,7 +2,7 @@
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
-use crate::{App, Conn, InspectorTab, Msg, Screen, TermScreen};
+use crate::{App, Conn, InspectorTab, Msg, ProjectKey, Screen, SessionKey, TermScreen};
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
 use iced::{Alignment, Element, Length, Padding};
@@ -49,7 +49,7 @@ pub fn shell(app: &App) -> El<'_> {
             None => loading(),
         },
         Screen::Terminal => terminals(app),
-        Screen::Prs(path, id) => prs(app, path, id),
+        Screen::Prs(project, session) => prs(app, project, session),
         Screen::Settings(page) => settings::settings(app, *page),
     };
     let mut main = Row::new().height(Length::Fill);

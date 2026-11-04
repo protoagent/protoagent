@@ -46,8 +46,8 @@ impl App {
         self.palette_attention(&mut items);
         self.palette_screens(&mut items);
         let here = self
-            .current_project_path()
-            .unwrap_or_else(|| general.clone());
+            .current_project()
+            .unwrap_or_else(|| ProjectKey::local(general.clone()));
         self.palette_new_terminals(&mut items, &here);
         self.palette_actions(&mut items);
         // все сессии загруженных проектов → терминал
@@ -68,8 +68,8 @@ impl App {
                         section: "Attention",
                         label: format!("⟳ Restart (resume): {} · {st}", a.name),
                         msg: Msg::RestartAssignment {
-                            path: p.path.clone(),
-                            id: a.id.clone(),
+                            project: p.key(),
+                            session: p.key().session(&a.id),
                         },
                     });
                 }
@@ -92,13 +92,13 @@ impl App {
                 } else {
                     format!("Project {}", c.name)
                 },
-                msg: Msg::OpenProject(c.path.clone()),
+                msg: Msg::OpenProject(c.key()),
             });
         }
     }
 
     /// "New terminal" per agent of the current project.
-    fn palette_new_terminals(&self, items: &mut Vec<palette::Item>, here: &str) {
+    fn palette_new_terminals(&self, items: &mut Vec<palette::Item>, here: &ProjectKey) {
         use palette::Item;
         let here_name = self
             .states
@@ -115,7 +115,7 @@ impl App {
                 section: "Actions",
                 label: format!("New terminal ({agent}) · {here_name}"),
                 msg: Msg::NewAdhoc {
-                    path: here.to_string(),
+                    project: here.clone(),
                     agent,
                 },
             });
@@ -142,21 +142,21 @@ impl App {
                     section: "Actions",
                     label: format!("Pin {} as assignment", a.name),
                     msg: Msg::ModalPin {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
+                        project: p.key(),
+                        session: p.key().session(&a.id),
                     },
                 });
             }
         }
         // the focused pane: its header has no buttons
         if self.screen == Screen::Terminal {
-            if let Some((p, a)) = self.ws.focused_id().and_then(|id| self.find(id)) {
+            if let Some((p, a)) = self.ws.focused_key().and_then(|k| self.find(k)) {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Restart session {}", a.name),
                     msg: Msg::RestartAssignment {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
+                        project: p.key(),
+                        session: p.key().session(&a.id),
                     },
                 });
             }
@@ -198,15 +198,15 @@ impl App {
                         p.info.name
                     ),
                     msg: Msg::OpenTerminal {
-                        path: p.path.clone(),
-                        id: a.id.clone(),
+                        project: p.key(),
+                        session: p.key().session(&a.id),
                     },
                 });
             }
         }
     }
 
-    fn palette_earlier(&self, items: &mut Vec<palette::Item>, here: &str) {
+    fn palette_earlier(&self, items: &mut Vec<palette::Item>, here: &ProjectKey) {
         use palette::Item;
         if let Some(p) = self.states.get(here) {
             for (agent, s) in p.history.iter().filter(|(_, s)| !s.busy) {
@@ -218,9 +218,9 @@ impl App {
                         data::rel_secs(s.updated)
                     ),
                     msg: Msg::AdoptSession {
-                        path: p.path.clone(),
+                        project: p.key(),
                         agent: agent.clone(),
-                        id: s.id.clone(),
+                        conversation: s.id.clone(),
                         title: s.title.clone(),
                         fork: false,
                     },

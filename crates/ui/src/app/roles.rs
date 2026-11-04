@@ -6,8 +6,8 @@ use protoagent_core::roles::{self, Role};
 
 impl App {
     /// The role search of this project.
-    pub(crate) fn role_query_of(&self, path: &str) -> &str {
-        if self.role_query_path == path {
+    pub(crate) fn role_query_of(&self, project: &ProjectKey) -> &str {
+        if self.role_query_project.as_ref() == Some(project) {
             &self.role_query
         } else {
             ""
@@ -17,17 +17,21 @@ impl App {
     pub(crate) fn handle_roles(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::RoleQuery(q) => {
-                self.role_query_path = self.current_project_path().unwrap_or_default();
+                self.role_query_project = self.current_project();
                 self.role_query = q;
                 Task::none()
             }
-            Msg::ModalRole { path, id } => {
-                let r = id
-                    .as_ref()
-                    .and_then(|id| self.states.get(&path)?.roles.iter().find(|r| r.id == *id));
+            Msg::ModalRole { project, role } => {
+                let r = role.as_ref().and_then(|id| {
+                    self.states
+                        .get(&project)?
+                        .roles
+                        .iter()
+                        .find(|r| r.id == *id)
+                });
                 let agents: Vec<String> = self
                     .states
-                    .get(&path)
+                    .get(&project)
                     .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
                     .unwrap_or_default();
                 self.fields = match r {
@@ -49,8 +53,8 @@ impl App {
                 self.role_prompt =
                     text_editor::Content::with_text(r.map_or("", |r| r.prompt.as_str()));
                 self.modal = Some(modal::Kind::Role {
-                    path,
-                    id: r.map(|r| r.id.clone()),
+                    project,
+                    role: r.map(|r| r.id.clone()),
                     agents,
                 });
                 modal_focus()
@@ -80,7 +84,7 @@ impl App {
                 Task::none()
             }
             Msg::RoleSave { start } => {
-                let Some(modal::Kind::Role { path, id, .. }) = self.modal.clone() else {
+                let Some(modal::Kind::Role { project, role, .. }) = self.modal.clone() else {
                     return Task::none();
                 };
                 let f = &self.fields;
@@ -88,7 +92,7 @@ impl App {
                     return Task::none(); // the buttons are off in this state; Enter gets here
                 }
                 let role = Role {
-                    id: id.unwrap_or_default(),
+                    id: role.unwrap_or_default(),
                     name: f.name.trim().to_string(),
                     agent: f.agent.clone(),
                     prompt: self.role_prompt.text().trim_end().to_string(),
@@ -98,22 +102,22 @@ impl App {
                     ..Default::default()
                 };
                 self.modal = None;
-                let (p2, name) = (path.clone(), role.name.clone());
-                let refresh = self.refresh(path.clone());
+                let (p2, name) = (project.path.clone(), role.name.clone());
+                let refresh = self.refresh(&project);
                 perform(
                     move || roles::save(&p2, role),
                     move |r| match r {
-                        Ok(id) if start => Msg::RoleStart { path, id },
+                        Ok(role) if start => Msg::RoleStart { project, role },
                         Ok(_) => Msg::Done(Ok(format!("saved role {name}")), None),
                         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
                     },
                 )
                 .chain(refresh)
             }
-            Msg::RoleStar { path, id } => {
-                let refresh = self.refresh(path.clone());
+            Msg::RoleStar { project, role } => {
+                let refresh = self.refresh(&project);
                 perform(
-                    move || roles::toggle_star(&path, &id).map(|_| String::new()),
+                    move || roles::toggle_star(&project.path, &role).map(|_| String::new()),
                     |r| done(r, None),
                 )
                 .chain(refresh)
@@ -125,44 +129,54 @@ impl App {
                     return Task::none();
                 }
                 let Some(modal::Kind::Role {
-                    path, id: Some(id), ..
+                    project,
+                    role: Some(role),
+                    ..
                 }) = self.modal.take()
                 else {
                     return Task::none();
                 };
-                let refresh = self.refresh(path.clone());
+                let refresh = self.refresh(&project);
                 perform(
-                    move || roles::delete(&path, &id).map(|_| "role deleted".to_string()),
+                    move || roles::delete(&project.path, &role).map(|_| "role deleted".to_string()),
                     |r| done(r, None),
                 )
                 .chain(refresh)
             }
-            Msg::RoleStart { path, id } => {
+            Msg::RoleStart { project, role } => {
                 // a role has one live session: pressing again goes to it
                 let live = self
                     .states
-                    .get(&path)
-                    .and_then(|p| p.live_of(&id))
-                    .map(|a| a.id.clone());
-                if let Some(id) = live {
-                    return Task::done(Msg::OpenTerminal { path, id });
+                    .get(&project)
+                    .and_then(|p| p.live_of(&role))
+                    .map(|a| project.session(&a.id));
+                if let Some(session) = live {
+                    return Task::done(Msg::OpenTerminal { project, session });
                 }
-                if !self.role_starting.insert(id.clone()) {
+                if !self.role_starting.insert(role.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile
                 }
-                let (p2, i2, d) = (path.clone(), id.clone(), self.daemon.clone());
+                let (p2, r2, d) = (project.path.clone(), role.clone(), self.daemon.clone());
                 perform(
-                    move || start_role(&d, &p2, &i2).map_err(|e| format!("{e:#}")),
-                    move |result| Msg::RoleStarted { path, id, result },
+                    move || start_role(&d, &p2, &r2).map_err(|e| format!("{e:#}")),
+                    move |r| Msg::RoleStarted {
+                        result: r.map(|id| project.session(id)),
+                        project,
+                        role,
+                    },
                 )
             }
-            Msg::RoleStarted { path, id, result } => {
-                self.role_starting.remove(&id);
-                let refresh = self.refresh(path.clone());
+            Msg::RoleStarted {
+                project,
+                role,
+                result,
+            } => {
+                self.role_starting.remove(&role);
+                let refresh = self.refresh(&project);
                 match result {
-                    Ok(aid) => {
-                        self.push_event("role started", Some(aid.clone()));
-                        self.selected = Some((path, aid));
+                    Ok(session) => {
+                        self.push_event("role started", Some(session.clone()));
+                        self.selected = Some((project, session));
                     }
                     Err(e) => self.push_event(&format!("role: {e}"), None),
                 }

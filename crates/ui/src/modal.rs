@@ -9,26 +9,26 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::Msg;
+use crate::{Msg, ProjectKey, SessionKey};
 
 pub const INPUT_ID: &str = "modal-input";
 
 #[derive(Debug, Clone)]
 pub enum Kind {
     Pin {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
         /// куда сохранится роль (показывается пользователю)
         dest: String,
     },
     Delete {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
         name: String,
     },
     Budget {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
         agent: String,
         peak_mb: u64,
         limit: Option<String>,
@@ -36,7 +36,7 @@ pub enum Kind {
         max: String,
     },
     Init {
-        path: String,
+        project: ProjectKey,
     },
     /// настройки запуска новых сессий claude
     Launch {
@@ -44,10 +44,10 @@ pub enum Kind {
     },
     /// the `?` key sheet
     Keys,
-    /// role editor (mockup `.drawer`); id None: a new role
+    /// role editor (mockup `.drawer`); role None: a new role
     Role {
-        path: String,
-        id: Option<String>,
+        project: ProjectKey,
+        role: Option<String>,
         agents: Vec<String>,
     },
     /// confirm an irreversible merge
@@ -142,27 +142,35 @@ pub fn view<'a>(
     keys: &crate::keys_table::Keymap,
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
-        Kind::Role { id, agents, .. } => return role_drawer(id.is_some(), agents, f, prompt),
+        Kind::Role { role, agents, .. } => return role_drawer(role.is_some(), agents, f, prompt),
         Kind::Launch { agent } => launch_body(launch, agent),
-        Kind::Pin { path, id, dest } => pin_body(path, id, dest, f),
+        Kind::Pin {
+            project,
+            session,
+            dest,
+        } => pin_body(project, session, dest, f),
         Kind::Merge {
             url,
             number,
             title,
             detail,
         } => merge_body(url, *number, title, detail),
-        Kind::Delete { path, id, name } => delete_body(path, id, name),
+        Kind::Delete {
+            project,
+            session,
+            name,
+        } => delete_body(project, session, name),
         Kind::Budget {
-            path,
+            project,
             agent,
             peak_mb,
             limit,
             high,
             max,
             ..
-        } => budget_body(path, agent, *peak_mb, limit.as_deref(), high, max),
+        } => budget_body(project, agent, *peak_mb, limit.as_deref(), high, max),
         Kind::Keys => keys_sheet(keys),
-        Kind::Init { path } => init_body(path, f),
+        Kind::Init { project } => init_body(project, f),
     };
 
     let card = boxed(body, OVERLAY, LINE, R_L)
@@ -199,10 +207,15 @@ pub fn view<'a>(
     .into()
 }
 
-fn pin_body<'a>(path: &str, id: &str, dest: &str, f: &Fields) -> Element<'a, Msg> {
+fn pin_body<'a>(
+    project: &ProjectKey,
+    session: &SessionKey,
+    dest: &str,
+    f: &Fields,
+) -> Element<'a, Msg> {
     let submit = Msg::PinAssignment {
-        path: path.to_string(),
-        id: id.to_string(),
+        project: project.clone(),
+        session: session.clone(),
         name: f.name.clone(),
     };
     column![
@@ -262,7 +275,7 @@ fn merge_body<'a>(
     .into()
 }
 
-fn delete_body<'a>(path: &str, id: &str, name: &str) -> Element<'a, Msg> {
+fn delete_body<'a>(project: &ProjectKey, session: &SessionKey, name: &str) -> Element<'a, Msg> {
     column![
         semi("Delete session?", T_TITLE, FG),
         para(vec![
@@ -276,8 +289,8 @@ fn delete_body<'a>(path: &str, id: &str, name: &str) -> Element<'a, Msg> {
         buttons(
             "Cancel",
             btn("Delete", B::Danger, false, None, Msg::DeleteAssignment {
-                    path: path.to_string(),
-                    id: id.to_string(),
+                    project: project.clone(),
+                    session: session.clone(),
                 })
                 .into()
         ),
@@ -287,7 +300,7 @@ fn delete_body<'a>(path: &str, id: &str, name: &str) -> Element<'a, Msg> {
 }
 
 fn budget_body<'a>(
-    path: &str,
+    project: &ProjectKey,
     agent: &str,
     peak_mb: u64,
     limit: Option<&str>,
@@ -329,7 +342,7 @@ fn budget_body<'a>(
                 false,
                 None,
                 Msg::BudgetApply {
-                    path: path.to_string(),
+                    project: project.clone(),
                     agent: agent.to_string(),
                     high: high.to_string(),
                     max: max.to_string(),
@@ -342,9 +355,9 @@ fn budget_body<'a>(
     .into()
 }
 
-fn init_body<'a>(path: &str, f: &Fields) -> Element<'a, Msg> {
+fn init_body<'a>(project: &ProjectKey, f: &Fields) -> Element<'a, Msg> {
     let submit = Msg::InitProject {
-        path: path.to_string(),
+        project: project.clone(),
         name: f.name.clone(),
         desc: f.desc.clone(),
     };
@@ -354,7 +367,7 @@ fn init_body<'a>(path: &str, f: &Fields) -> Element<'a, Msg> {
             ("No ".into(), FG_2),
             (".protoagent/".into(), FG),
             (" marker in ".into(), FG_2),
-            (path.to_string(), FG),
+            (project.path.clone(), FG),
             (
                 ". Create it — open a folder, see its sessions.".into(),
                 FG_2

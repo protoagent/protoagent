@@ -6,7 +6,8 @@ use iced::widget::{column, text_input};
 use protoagent_ui_lib::components::*;
 use protoagent_ui_lib::theme::*;
 
-pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
+pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a SessionKey) -> El<'a> {
+    let id = session.id.as_str();
     let tab = |icon: &'static str, n: usize, l: &str, on: bool| -> El<'a> {
         let c = if on { FG } else { FG_3 };
         area(
@@ -36,7 +37,7 @@ pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
                 action_off: adapt::action_off(v, st),
                 ..Default::default()
             };
-            pr_row(v, o, Msg::PrSelect(i), adapt::pr_action(v, st, id))
+            pr_row(v, o, Msg::PrSelect(i), adapt::pr_action(v, st, session))
         })
         .collect();
     let body: El<'a> = if rows.is_empty() && open + merged == 0 {
@@ -56,7 +57,7 @@ pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
     };
     let name = app
         .states
-        .get(path)
+        .get(project)
         .and_then(|p| p.assignments.iter().find(|a| a.id == id))
         .map_or_else(String::new, |a| a.name.clone());
     let search = text_input("Filter by title or #number", &app.prs.query)
@@ -87,7 +88,7 @@ pub(super) fn prs<'a>(app: &'a App, path: &'a str, id: &'a str) -> El<'a> {
                 Kind::Quiet,
                 false,
                 None,
-                Msg::OpenProject(path.to_string())
+                Msg::OpenProject(project.clone())
             ),
             semi("Pull requests", T_PAGE, FG),
             t(name, T_BODY, FG_3),

@@ -16,8 +16,8 @@ impl App {
                 self.after_close()
             }
             Msg::CycleTab(d) => {
-                let path = self.current_project_path();
-                self.ws.cycle_tab(d, path.as_deref());
+                let project = self.current_project();
+                self.ws.cycle_tab(d, project.as_ref());
                 Task::none()
             }
             Msg::PaneClicked(pane) => {
@@ -52,21 +52,21 @@ impl App {
                     return Task::done(self.new_terminal_msg());
                 };
                 let agent = self
-                    .find(&t.id)
+                    .find(&t.session)
                     .map(|(_, a)| a.agent.clone())
                     .unwrap_or_else(|| self.new_agent.clone());
-                let path = t.path.clone();
+                let project = t.project.clone();
                 self.pending_split = Some(axis);
-                Task::done(Msg::NewAdhoc { path, agent })
+                Task::done(Msg::NewAdhoc { project, agent })
             }
-            Msg::ClosePane(id) => {
-                let id = id.or_else(|| self.ws.focused_id().map(String::from));
-                if let Some(id) = id {
-                    let name = self.name_of(&id);
-                    self.ws.close_id(&id);
+            Msg::ClosePane(session) => {
+                let session = session.or_else(|| self.ws.focused_key().cloned());
+                if let Some(session) = session {
+                    let name = self.name_of(&session);
+                    self.ws.close_session(&session);
                     self.push_event(
                         &format!("{name}: detached — keeps running in the daemon"),
-                        Some(id),
+                        Some(session),
                     );
                 }
                 self.after_close()

@@ -14,7 +14,7 @@ use std::time::Instant;
 /// 2: TLS `port` and `fingerprint` gave way to the ssh host and the remote socket path.
 const VERSION: u32 = 2;
 /// The always-present local node of PLAN §3.10; a remote one cannot take its name.
-const LOCAL: &str = "local";
+pub const LOCAL: &str = "local";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {

@@ -11,9 +11,9 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
         .take(n)
         .map(|(agent, s)| {
             let adopt = |fork| Msg::AdoptSession {
-                path: p.path.clone(),
+                project: p.key(),
                 agent: agent.clone(),
-                id: s.id.clone(),
+                conversation: s.id.clone(),
                 title: s.title.clone(),
                 fork,
             };

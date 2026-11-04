@@ -35,13 +35,13 @@ impl App {
             Action::SessionPrev | Action::SessionPrevGlobal => Some(Msg::StepSession(-1)),
             Action::SessionNext | Action::SessionNextGlobal => Some(Msg::StepSession(1)),
             Action::SessionByNumber => {
-                let (path, id) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
-                Some(Msg::OpenTerminal { path, id })
+                let (project, session) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
+                Some(Msg::OpenTerminal { project, session })
             }
             // Enter: the selected session's terminal; nothing selected — nothing to open
             Action::OpenTerminal => {
-                let (path, id) = self.selected.clone()?;
-                Some(Msg::OpenTerminal { path, id })
+                let (project, session) = self.selected.clone()?;
+                Some(Msg::OpenTerminal { project, session })
             }
             Action::NextNeedsMe => Some(Msg::PeekStep(1)),
             Action::PrevNeedsMe => Some(Msg::PeekStep(-1)),
@@ -49,13 +49,13 @@ impl App {
             Action::SessionPrs => {
                 let (p, a) = self.inspected()?;
                 Some(Msg::OpenPrs {
-                    path: p.path.clone(),
-                    id: a.id.clone(),
+                    project: p.key(),
+                    session: p.key().session(&a.id),
                 })
             }
             Action::OpenPeek => {
-                let (_, id) = self.selected.clone()?;
-                Some(Msg::PeekAt(id))
+                let (_, s) = self.selected.clone()?;
+                Some(Msg::PeekAt(s))
             }
             Action::Close => (self.overlay != Overlay::Closed).then_some(Msg::OverlayClose),
             Action::PickAnswer => {
@@ -125,7 +125,7 @@ impl App {
         debug(&format!(
             "key {key:?} {m:?} screen={:?} focused={:?}",
             self.screen,
-            self.ws.focused_id()
+            self.ws.focused_key()
         ));
         let ctrl = m.control();
 
@@ -303,7 +303,7 @@ mod tests {
         let ctrl_t = |app: &App| msg(app, Key::Character("t".into()), keyboard::Modifiers::CTRL);
         let enter = |app: &App| msg(app, Key::Named(Named::Enter), keyboard::Modifiers::empty());
         let sel = App {
-            selected: Some(("/p".into(), "s1".into())),
+            selected: Some((ProjectKey::local("/p"), SessionKey::local("s1"))),
             ..app()
         };
         let new = Some(format!("{:?}", sel.new_terminal_msg()));
@@ -313,8 +313,8 @@ mod tests {
             Some(format!(
                 "{:?}",
                 Msg::OpenTerminal {
-                    path: "/p".into(),
-                    id: "s1".into()
+                    project: ProjectKey::local("/p"),
+                    session: SessionKey::local("s1")
                 }
             ))
         );
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(app.key_ctx(), Ctx::Terminal);
         app.overlay = Overlay::Queue;
         assert_eq!(app.key_ctx(), Ctx::Queue);
-        app.overlay = Overlay::Peek("s".into());
+        app.overlay = Overlay::Peek(SessionKey::local("s"));
         assert_eq!(app.key_ctx(), Ctx::Peek);
     }
 
@@ -367,7 +367,7 @@ mod tests {
             ..app()
         };
         assert!(msg(&app, close(), mods).is_some());
-        app.overlay = Overlay::Peek("s".into());
+        app.overlay = Overlay::Peek(SessionKey::local("s"));
         assert!(msg(&app, close(), mods).is_none());
         app.overlay = Overlay::Queue;
         assert!(msg(&app, close(), mods).is_none());
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn pr_screen_keys_yield_to_an_overlay() {
         let mut app = App {
-            screen: Screen::Prs("/p".into(), "s".into()),
+            screen: Screen::Prs(ProjectKey::local("/p"), SessionKey::local("s")),
             ..app()
         };
         assert_eq!(app.key_ctx(), Ctx::Pr);

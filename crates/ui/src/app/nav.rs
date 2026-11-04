@@ -9,23 +9,25 @@ impl App {
                 self.screen = Screen::Home;
                 Task::none()
             }
-            Msg::OpenGeneral => Task::done(Msg::OpenProject(data::general_path())),
-            Msg::OpenProject(path) => {
-                if !project_exists(&path) && path != data::general_path() {
+            Msg::OpenGeneral => {
+                Task::done(Msg::OpenProject(ProjectKey::local(data::general_path())))
+            }
+            Msg::OpenProject(project) => {
+                if !project_exists(&project.path) && project.path != data::general_path() {
                     self.fields = modal::Fields {
-                        name: std::path::Path::new(&path)
+                        name: std::path::Path::new(&project.path)
                             .file_name()
                             .map(|x| x.to_string_lossy().to_string())
                             .unwrap_or_default(),
                         desc: String::new(),
                         ..Default::default()
                     };
-                    self.modal = Some(modal::Kind::Init { path });
+                    self.modal = Some(modal::Kind::Init { project });
                     return modal_focus();
                 }
                 let d = self.daemon.clone();
                 perform(
-                    move || data::open_project(&d, &path),
+                    move || data::open_project(&d, &project.path),
                     |r| match r {
                         Ok(s) => Msg::ProjectLoaded(s, true),
                         Err(e) => Msg::ProjectError(format!("{e:#}")),
@@ -33,17 +35,17 @@ impl App {
                 )
             }
             Msg::ProjectLoaded(mut state, navigate) => {
-                let path = state.path.clone();
-                if let Some(ord) = self.order.get(&path) {
+                let key = state.key();
+                if let Some(ord) = self.order.get(&key) {
                     // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
                     state
                         .assignments
                         .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
                 }
                 state.set_sessions(&self.sessions);
-                self.states.insert(path.clone(), state);
+                self.states.insert(key.clone(), state);
                 if navigate {
-                    self.screen = Screen::Project(path);
+                    self.screen = Screen::Project(key);
                     self.selected = None;
                 }
                 Task::none()
@@ -53,22 +55,31 @@ impl App {
                 Task::none()
             }
             Msg::PickFolder => Task::perform(pick_folder(), Msg::FolderPicked),
-            Msg::FolderPicked(Ok(path)) => Task::done(Msg::OpenProject(path)),
+            // a folder of this machine
+            Msg::FolderPicked(Ok(path)) => Task::done(Msg::OpenProject(ProjectKey::local(path))),
             Msg::FolderPicked(Err(e)) => {
                 if e != "cancelled" {
                     self.push_event(&e, None);
                 }
                 Task::none()
             }
-            Msg::InitProject { path, name, desc } => {
+            Msg::InitProject {
+                project,
+                name,
+                desc,
+            } => {
                 self.modal = None;
                 perform(
                     move || {
-                        protoagent_core::store::project_init(&path, name.trim(), desc.trim())
-                            .map(|_| path)
+                        protoagent_core::store::project_init(
+                            &project.path,
+                            name.trim(),
+                            desc.trim(),
+                        )
+                        .map(|_| project)
                     },
                     |r| match r {
-                        Ok(path) => Msg::OpenProject(path),
+                        Ok(project) => Msg::OpenProject(project),
                         Err(e) => Msg::ProjectError(format!("{e:#}")),
                     },
                 )

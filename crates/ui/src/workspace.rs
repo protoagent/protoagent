@@ -3,24 +3,24 @@
 //! только отсоединиться: агент продолжает работать в демоне.
 
 use crate::data::{SavedNode, SavedTab};
-use crate::Conn;
+use crate::{Conn, ProjectKey, SessionKey};
 use iced::widget::pane_grid::{self, Axis, Configuration, Pane};
 use protoagent_ui_lib::termw::TermShared;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub struct TermScreen {
-    pub path: String,
-    pub id: String,
+    pub project: ProjectKey,
+    pub session: SessionKey,
     pub shared: Arc<Mutex<TermShared>>,
     pub conn: Conn,
 }
 
 impl TermScreen {
-    pub fn new(path: String, id: String) -> Self {
+    pub fn new(project: ProjectKey, session: SessionKey) -> Self {
         Self {
-            path,
-            id,
+            project,
+            session,
             shared: Arc::new(Mutex::new(TermShared::new(80, 24))),
             conn: Conn::Connecting,
         }
@@ -28,14 +28,14 @@ impl TermScreen {
 }
 
 pub struct WorkTab {
-    /// значение панели — id сессии (ключ в `Workspace::terms`)
-    pub grid: pane_grid::State<String>,
+    /// the pane's session (the key in `Workspace::terms`)
+    pub grid: pane_grid::State<SessionKey>,
     pub focus: Pane,
 }
 
 #[derive(Default)]
 pub struct Workspace {
-    pub terms: HashMap<String, TermScreen>,
+    pub terms: HashMap<SessionKey, TermScreen>,
     pub tabs: Vec<WorkTab>,
     pub active: usize,
 }
@@ -50,50 +50,57 @@ impl Workspace {
     }
 
     /// Сессия в активной панели активной вкладки.
-    pub fn focused_id(&self) -> Option<&str> {
+    pub fn focused_key(&self) -> Option<&SessionKey> {
         let t = self.tab()?;
-        t.grid.get(t.focus).map(String::as_str)
+        t.grid.get(t.focus)
     }
 
     pub fn focused(&self) -> Option<&TermScreen> {
-        self.terms.get(self.focused_id()?)
+        self.terms.get(self.focused_key()?)
     }
 
     pub fn focused_mut(&mut self) -> Option<&mut TermScreen> {
-        let id = self.focused_id()?.to_string();
-        self.terms.get_mut(&id)
+        let key = self.focused_key()?.clone();
+        self.terms.get_mut(&key)
     }
 
     /// Где открыта сессия: (вкладка, панель).
-    pub fn locate(&self, id: &str) -> Option<(usize, Pane)> {
+    pub fn locate(&self, session: &SessionKey) -> Option<(usize, Pane)> {
         self.tabs.iter().enumerate().find_map(|(i, t)| {
             t.grid
                 .iter()
-                .find(|(_, v)| v.as_str() == id)
+                .find(|(_, v)| *v == session)
                 .map(|(p, _)| (i, *p))
         })
     }
 
     /// Открыть сессию: уже открыта — фокус на неё; `split` — рядом с активной
     /// панелью, иначе новой вкладкой. true — создан новый терминал.
-    pub fn open(&mut self, path: &str, id: &str, split: Option<Axis>) -> bool {
-        if let Some((tab, pane)) = self.locate(id) {
+    pub fn open(
+        &mut self,
+        project: &ProjectKey,
+        session: &SessionKey,
+        split: Option<Axis>,
+    ) -> bool {
+        if let Some((tab, pane)) = self.locate(session) {
             self.focus(tab, pane);
             return false;
         }
-        self.terms
-            .insert(id.to_string(), TermScreen::new(path.into(), id.into()));
+        self.terms.insert(
+            session.clone(),
+            TermScreen::new(project.clone(), session.clone()),
+        );
         let placed = match (split, self.tabs.get_mut(self.active)) {
             (Some(axis), Some(tab)) => tab
                 .grid
-                .split(axis, tab.focus, id.to_string())
+                .split(axis, tab.focus, session.clone())
                 .map(|(p, _)| p),
             _ => None,
         };
         match placed {
             Some(pane) => self.focus(self.active, pane),
             None => {
-                let (grid, pane) = pane_grid::State::new(id.to_string());
+                let (grid, pane) = pane_grid::State::new(session.clone());
                 self.tabs.push(WorkTab { grid, focus: pane });
                 self.focus(self.tabs.len() - 1, pane);
             }
@@ -111,10 +118,10 @@ impl Workspace {
 
     /// Сплошной курсор — только у активной панели.
     pub fn sync_focus(&mut self) {
-        let focused = self.focused_id().map(String::from);
-        for (id, t) in &self.terms {
+        let focused = self.focused_key().cloned();
+        for (key, t) in &self.terms {
             let mut s = t.shared.lock().unwrap();
-            let on = Some(id) == focused.as_ref();
+            let on = Some(key) == focused.as_ref();
             if s.focused != on {
                 s.focused = on;
                 s.gen = s.gen.wrapping_add(1);
@@ -122,10 +129,10 @@ impl Workspace {
         }
     }
 
-    /// Закрыть панель (агент остаётся в демоне). Возвращает id сессии.
-    pub fn close_pane(&mut self, tab: usize, pane: Pane) -> Option<String> {
+    /// Закрыть панель (агент остаётся в демоне). Возвращает сессию панели.
+    pub fn close_pane(&mut self, tab: usize, pane: Pane) -> Option<SessionKey> {
         let t = self.tabs.get_mut(tab)?;
-        let id = t.grid.get(pane)?.clone();
+        let key = t.grid.get(pane)?.clone();
         match t.grid.close(pane) {
             Some((_, sibling)) => {
                 t.focus = sibling;
@@ -138,9 +145,9 @@ impl Workspace {
                 }
             }
         }
-        self.terms.remove(&id);
+        self.terms.remove(&key);
         self.sync_focus();
-        Some(id)
+        Some(key)
     }
 
     pub fn close_tab(&mut self, tab: usize) {
@@ -148,8 +155,8 @@ impl Workspace {
             return;
         }
         let t = self.tabs.remove(tab);
-        for (_, id) in t.grid.iter() {
-            self.terms.remove(id);
+        for (_, key) in t.grid.iter() {
+            self.terms.remove(key);
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
@@ -157,20 +164,20 @@ impl Workspace {
         self.sync_focus();
     }
 
-    pub fn close_id(&mut self, id: &str) {
-        if let Some((tab, pane)) = self.locate(id) {
+    pub fn close_session(&mut self, session: &SessionKey) {
+        if let Some((tab, pane)) = self.locate(session) {
             self.close_pane(tab, pane);
         }
     }
 
-    /// Следующая вкладка того же проекта (`path`); чужие пропускаются.
-    pub fn cycle_tab(&mut self, d: i32, path: Option<&str>) {
+    /// Следующая вкладка того же проекта; чужие пропускаются.
+    pub fn cycle_tab(&mut self, d: i32, project: Option<&ProjectKey>) {
         let n = self.tabs.len() as i32;
         for k in 1..=n {
             let i = (self.active as i32 + d * k).rem_euclid(n) as usize;
             let t = &self.tabs[i];
-            let tp = t.grid.get(t.focus).and_then(|id| self.terms.get(id));
-            if path.is_none() || tp.is_some_and(|x| Some(x.path.as_str()) == path) {
+            let tp = t.grid.get(t.focus).and_then(|key| self.terms.get(key));
+            if project.is_none() || tp.is_some_and(|x| Some(&x.project) == project) {
                 self.active = i;
                 break;
             }
@@ -179,27 +186,30 @@ impl Workspace {
     }
 
     // ——— сохранение раскладки (ui.json) ———
+    // ui.json keeps its (path, id) format: every pane is on the local node, the only one yet.
 
     pub fn save(&self) -> Vec<SavedTab> {
         self.tabs
             .iter()
             .map(|t| SavedTab {
                 layout: self.save_node(&t.grid, t.grid.layout()),
-                focus: t.grid.get(t.focus).cloned().unwrap_or_default(),
+                focus: t
+                    .grid
+                    .get(t.focus)
+                    .map(|k| k.id.clone())
+                    .unwrap_or_default(),
             })
             .collect()
     }
 
-    fn save_node(&self, grid: &pane_grid::State<String>, node: &pane_grid::Node) -> SavedNode {
+    fn save_node(&self, grid: &pane_grid::State<SessionKey>, node: &pane_grid::Node) -> SavedNode {
         match node {
             pane_grid::Node::Pane(p) => {
-                let id = grid.get(*p).cloned().unwrap_or_default();
-                let path = self
-                    .terms
-                    .get(&id)
-                    .map(|t| t.path.clone())
-                    .unwrap_or_default();
-                SavedNode::Pane { path, id }
+                let t = grid.get(*p).and_then(|key| self.terms.get(key));
+                SavedNode::Pane {
+                    path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
+                    id: t.map(|t| t.session.id.clone()).unwrap_or_default(),
+                }
             }
             pane_grid::Node::Split {
                 axis, ratio, a, b, ..
@@ -213,13 +223,13 @@ impl Workspace {
     }
 
     /// Восстановить вкладки; `valid(path, id)` отсекает удалённые задания.
-    /// Возвращает открытые (path, id) — для ensure.
+    /// Возвращает открытые сессии — для ensure.
     pub fn restore(
         &mut self,
         saved: &[SavedTab],
         active: usize,
         valid: impl Fn(&str, &str) -> bool,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(ProjectKey, SessionKey)> {
         let mut opened = Vec::new();
         for tab in saved {
             let Some(cfg) = self.config(&tab.layout, &valid, &mut opened) else {
@@ -228,7 +238,7 @@ impl Workspace {
             let grid = pane_grid::State::with_configuration(cfg);
             let focus = grid
                 .iter()
-                .find(|(_, v)| **v == tab.focus)
+                .find(|(_, v)| v.id == tab.focus)
                 .or_else(|| grid.iter().next())
                 .map(|(p, _)| *p);
             if let Some(focus) = focus {
@@ -244,17 +254,20 @@ impl Workspace {
         &mut self,
         node: &SavedNode,
         valid: &impl Fn(&str, &str) -> bool,
-        opened: &mut Vec<(String, String)>,
-    ) -> Option<Configuration<String>> {
+        opened: &mut Vec<(ProjectKey, SessionKey)>,
+    ) -> Option<Configuration<SessionKey>> {
         match node {
             SavedNode::Pane { path, id } => {
-                if !valid(path, id) || self.terms.contains_key(id) {
+                let (project, session) = (ProjectKey::local(path), SessionKey::local(id));
+                if !valid(path, id) || self.terms.contains_key(&session) {
                     return None;
                 }
-                self.terms
-                    .insert(id.clone(), TermScreen::new(path.clone(), id.clone()));
-                opened.push((path.clone(), id.clone()));
-                Some(Configuration::Pane(id.clone()))
+                self.terms.insert(
+                    session.clone(),
+                    TermScreen::new(project.clone(), session.clone()),
+                );
+                opened.push((project, session.clone()));
+                Some(Configuration::Pane(session))
             }
             SavedNode::Split {
                 vertical,
@@ -288,35 +301,43 @@ mod tests {
 
     #[test]
     fn open_split_close_and_restore() {
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
         let mut ws = Workspace::default();
-        assert!(ws.open("/p", "a", None));
+        assert!(ws.open(&p, &a, None));
         assert!(
-            ws.open("/p", "b", Some(Axis::Vertical)),
+            ws.open(&p, &b, Some(Axis::Vertical)),
             "сплит в той же вкладке"
         );
         assert_eq!(ws.tabs.len(), 1);
-        assert_eq!(ws.focused_id(), Some("b"));
-        assert!(ws.open("/p", "c", None), "новая вкладка");
+        assert_eq!(ws.focused_key(), Some(&b));
+        assert!(ws.open(&p, &c, None), "новая вкладка");
         assert_eq!((ws.tabs.len(), ws.active), (2, 1));
         // повторное открытие — переход, а не дубль
-        assert!(!ws.open("/p", "a", None));
-        assert_eq!((ws.active, ws.focused_id()), (0, Some("a")));
-        assert!(ws.terms["a"].shared.lock().unwrap().focused);
-        assert!(!ws.terms["b"].shared.lock().unwrap().focused);
+        assert!(!ws.open(&p, &a, None));
+        assert_eq!((ws.active, ws.focused_key()), (0, Some(&a)));
+        assert!(ws.terms[&a].shared.lock().unwrap().focused);
+        assert!(!ws.terms[&b].shared.lock().unwrap().focused);
 
         let saved = ws.save();
+        // ui.json keeps the (path, id) panes of before the keys
+        assert_eq!(
+            serde_json::to_value(&saved[1]).unwrap(),
+            serde_json::json!({"layout": {"kind": "pane", "path": "/p", "id": "c"}, "focus": "c"})
+        );
         let mut back = Workspace::default();
         let opened = back.restore(&saved, 0, |_, id| id != "c");
-        assert_eq!(opened.len(), 2, "c удалено — вкладка пропала");
-        assert_eq!(back.tabs.len(), 1);
-        assert_eq!(back.focused_id(), Some("a"));
+        assert_eq!(opened, [(p.clone(), a.clone()), (p.clone(), b.clone())]);
+        assert_eq!(back.tabs.len(), 1, "c удалено — вкладка пропала");
+        assert_eq!(back.focused_key(), Some(&a));
+        assert_eq!(back.save(), saved[..1]);
 
         // закрыть все панели → вкладок нет
-        let (t, p) = ws.locate("c").unwrap();
-        ws.close_pane(t, p);
+        let (t, pane) = ws.locate(&c).unwrap();
+        ws.close_pane(t, pane);
         assert_eq!(ws.tabs.len(), 1);
-        ws.close_id("a");
-        ws.close_id("b");
+        ws.close_session(&a);
+        ws.close_session(&b);
         assert!(ws.is_empty() && ws.terms.is_empty());
     }
 }

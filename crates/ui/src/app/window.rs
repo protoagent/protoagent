@@ -22,6 +22,7 @@ impl App {
 
             Msg::ShotNow => {
                 // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
+                // the specs name the local node's paths and ids
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
                     Ok("palette") => Task::done(Msg::PaletteOpen),
                     Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
@@ -34,7 +35,7 @@ impl App {
                     Ok("keys") => Task::done(Msg::ToggleKeys),
                     Ok("launch") => Task::done(Msg::OpenLaunch),
                     Ok(d) if d.starts_with("peek:") => {
-                        Task::done(Msg::PeekAt(d["peek:".len()..].to_string()))
+                        Task::done(Msg::PeekAt(SessionKey::local(&d["peek:".len()..])))
                     }
                     Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
                         let (tab, path) = d.split_once(':').unwrap_or((d, ""));
@@ -43,15 +44,15 @@ impl App {
                         } else {
                             ProjectTab::History
                         };
-                        Task::done(Msg::OpenProject(path.to_string()))
+                        Task::done(Msg::OpenProject(ProjectKey::local(path)))
                             .chain(Task::done(Msg::ProjectTab(tab)))
                     }
                     // `prs:<path>#<id>`: the PR screen of a session
                     Ok(d) if d.starts_with("prs:") => {
                         let (path, id) = d["prs:".len()..].split_once('#').unwrap_or(("", ""));
                         Task::done(Msg::OpenPrs {
-                            path: path.to_string(),
-                            id: id.to_string(),
+                            project: ProjectKey::local(path),
+                            session: SessionKey::local(id),
                         })
                     }
                     // `role:<path>[#<role id>]`: the role editor, a new role without an id
@@ -59,8 +60,8 @@ impl App {
                         let spec = &d["role:".len()..];
                         let (path, id) = spec.split_once('#').unwrap_or((spec, ""));
                         Task::done(Msg::ModalRole {
-                            path: path.to_string(),
-                            id: (!id.is_empty()).then(|| id.to_string()),
+                            project: ProjectKey::local(path),
+                            role: (!id.is_empty()).then(|| id.to_string()),
                         })
                     }
                     Ok("select") => {
@@ -74,8 +75,8 @@ impl App {
                     }
                     Ok("delete") => match self.inspected() {
                         Some((p, a)) => Task::done(Msg::ModalDelete {
-                            path: p.path.clone(),
-                            id: a.id.clone(),
+                            project: p.key(),
+                            session: p.key().session(&a.id),
                             name: a.name.clone(),
                         }),
                         None => Task::none(),
@@ -85,8 +86,8 @@ impl App {
                         let (path, ids) = d["term:".len()..].split_once('#').unwrap_or(("", ""));
                         Task::batch(ids.split(',').map(|id| {
                             Task::done(Msg::OpenTerminal {
-                                path: path.to_string(),
-                                id: id.to_string(),
+                                project: ProjectKey::local(path),
+                                session: SessionKey::local(id),
                             })
                         }))
                     }
@@ -95,17 +96,18 @@ impl App {
                         let (path, id) = d["project:".len()..]
                             .split_once('#')
                             .unwrap_or((&d["project:".len()..], ""));
-                        let open = Task::done(Msg::OpenProject(path.to_string()));
+                        let project = ProjectKey::local(path);
+                        let open = Task::done(Msg::OpenProject(project.clone()));
                         if id.is_empty() {
                             open
                         } else {
                             // select once the project has loaded (it resets the selection)
-                            let (path, id) = (path.to_string(), id.to_string());
+                            let session = project.session(id);
                             open.chain(Task::perform(
                                 async {
                                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await
                                 },
-                                move |_| Msg::SelectSession { path, id },
+                                move |_| Msg::SelectSession { project, session },
                             ))
                         }
                     }

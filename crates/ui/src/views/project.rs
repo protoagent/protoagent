@@ -91,10 +91,10 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 /// Roles tab: search, order hint, one `list_row_w` per role.
 fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let new = || Msg::ModalRole {
-        path: p.path.clone(),
-        id: None,
+        project: p.key(),
+        role: None,
     };
-    let query = app.role_query_of(&p.path);
+    let query = app.role_query_of(&p.key());
     let search = text_input("Search roles by name or prompt", query)
         .on_input(Msg::RoleQuery)
         .size(T_BODY)
@@ -146,10 +146,10 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<'a> {
-    let (path, id) = (p.path.clone(), r.id.clone());
+    let (project, role) = (p.key(), r.id.clone());
     let edit = Msg::ModalRole {
-        path: path.clone(),
-        id: Some(id.clone()),
+        project: project.clone(),
+        role: Some(role.clone()),
     };
     let live = p.live_of(&r.id);
     let (state, go): (El, El) = match live {
@@ -166,8 +166,8 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
                     true,
                     None,
                     Msg::OpenTerminal {
-                        path: path.clone(),
-                        id: a.id.clone(),
+                        project: p.key(),
+                        session: p.key().session(&a.id),
                     },
                 )
                 .into(),
@@ -181,8 +181,8 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
                 true,
                 None,
                 Msg::RoleStart {
-                    path: path.clone(),
-                    id: id.clone(),
+                    project: project.clone(),
+                    role: role.clone(),
                 },
             )
             .into(),
@@ -191,7 +191,7 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
     let star = components::area(
         t(if r.star { "★" } else { "☆" }, T_BODY, FG_2),
         false,
-        Msg::RoleStar { path, id },
+        Msg::RoleStar { project, role },
     );
     components::list_row_w(
         48.0,
@@ -291,7 +291,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 false,
                 None,
                 Msg::NewAdhoc {
-                    path: p.path.clone(),
+                    project: p.key(),
                     agent: app.new_agent.clone(),
                 }
             ),
@@ -388,12 +388,12 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
 /// What the state button does: Answer opens the peek, Restart resumes, Review opens the session's PR (its terminal when it has none).
 fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Status>) -> Msg {
-    let (path, id) = (p.path.clone(), a.id.clone());
+    let (project, session) = (p.key(), p.key().session(&a.id));
     match (state, pr) {
-        (SessionState::Error, _) => Msg::RestartAssignment { path, id },
-        (SessionState::Waiting, _) => Msg::PeekAt(id),
+        (SessionState::Error, _) => Msg::RestartAssignment { project, session },
+        (SessionState::Waiting, _) => Msg::PeekAt(session),
         (SessionState::Ready, Some(s)) => Msg::OpenUrl(s.url.clone()),
-        _ => Msg::OpenTerminal { path, id },
+        _ => Msg::OpenTerminal { project, session },
     }
 }
 
@@ -412,24 +412,25 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             right: None,
             project: "",
             press: Msg::SelectSession {
-                path: p.path.clone(),
-                id: a.id.clone(),
+                project: p.key(),
+                session: p.key().session(&a.id),
             },
             action: action(state, p, a, gh),
             terminal: Msg::OpenTerminal {
-                path: p.path.clone(),
-                id: a.id.clone(),
+                project: p.key(),
+                session: p.key().session(&a.id),
             },
         },
     );
-    let menu_open = app.row_menu.as_deref() == Some(a.id.as_str());
+    let session = p.key().session(&a.id);
+    let menu_open = app.row_menu.as_ref() == Some(&session);
     let more = crate::w::popover(
         btn(
             "⋯",
             Kind::Quiet,
             false,
             None,
-            Msg::RowMenu((!menu_open).then(|| a.id.clone())),
+            Msg::RowMenu((!menu_open).then_some(session)),
         )
         .width(H_CTL)
         .padding(0),
@@ -451,22 +452,22 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
 
 /// The `⋯` popover: lifecycle, pin, limits, delete.
 fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
-    let (path, id) = (p.path.clone(), a.id.clone());
+    let (project, session) = (p.key(), p.key().session(&a.id));
     let item = |l: &str, m: Msg| -> El<'a> {
         btn(l, Kind::Quiet, true, None, m)
             .width(Length::Fill)
             .into()
     };
     let restart = Msg::RestartAssignment {
-        path: path.clone(),
-        id: id.clone(),
+        project: project.clone(),
+        session: session.clone(),
     };
     let lifecycle = if status == "running" {
         item(
             "Stop",
             Msg::StopAssignment {
-                path: path.clone(),
-                id: id.clone(),
+                project: project.clone(),
+                session: session.clone(),
             },
         )
     } else if theme::is_failed(status) {
@@ -479,8 +480,8 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
         c = c.push(item(
             "Pin as role…",
             Msg::ModalPin {
-                path: path.clone(),
-                id: id.clone(),
+                project: project.clone(),
+                session: session.clone(),
             },
         ));
     }
@@ -488,16 +489,16 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
         .push(item(
             "Set limits",
             Msg::ShowLimits {
-                path: path.clone(),
-                id: id.clone(),
+                project: project.clone(),
+                session: session.clone(),
             },
         ))
         .push(container(components::hline()).padding([SP1, 0.0]))
         .push(item(
             "Delete…",
             Msg::ModalDelete {
-                path,
-                id,
+                project,
+                session,
                 name: a.name.clone(),
             },
         ));
@@ -601,7 +602,7 @@ mod tests {
         ));
         assert!(matches!(
             action(SessionState::Waiting, &p, &a, None),
-            Msg::PeekAt(id) if id == "s1"
+            Msg::PeekAt(s) if s == SessionKey::local("s1")
         ));
         assert!(matches!(
             action(SessionState::Ready, &p, &a, None),
