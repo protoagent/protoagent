@@ -52,19 +52,19 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 "Sessions",
                 Some(p.assignments.len()),
                 cur == ProjectTab::Sessions,
-                Msg::ProjectTab(ProjectTab::Sessions)
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Sessions))
             ),
             tab(
                 "Roles",
                 Some(p.roles.len()),
                 cur == ProjectTab::Roles,
-                Msg::ProjectTab(ProjectTab::Roles)
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Roles))
             ),
             tab(
                 "History",
                 Some(p.history.len()),
                 cur == ProjectTab::History,
-                Msg::ProjectTab(ProjectTab::History)
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
             ),
         ]
         .spacing(SP1),
@@ -246,7 +246,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                     Kind::Quiet,
                     true,
                     None,
-                    Msg::ProjectTab(ProjectTab::History)
+                    Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
                 )
                 .into()
             ),
@@ -260,7 +260,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let names: Vec<String> = p.profiles.iter().map(|x| x.name.clone()).collect();
     let selected = Some(app.new_agent.clone()).filter(|a| names.contains(a));
-    let agent = pick_list(names, selected, Msg::SetAgent)
+    let agent = pick_list(names, selected, |m| Msg::View(ViewMsg::SetAgent(m)))
         .placeholder("agent")
         .text_size(T_BODY)
         .padding([theme::SP_S, SP3])
@@ -287,7 +287,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         row![
             t("New session", T_BODY, FG_2),
             agent,
-            icon_btn(GEAR, Msg::OpenLaunch),
+            icon_btn(GEAR, Msg::View(ViewMsg::OpenLaunch)),
             lsum,
             space::horizontal(),
             btn(
@@ -435,12 +435,12 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             Kind::Quiet,
             false,
             None,
-            Msg::RowMenu((!menu_open).then_some(session)),
+            Msg::View(ViewMsg::RowMenu((!menu_open).then_some(session))),
         )
         .width(H_CTL)
         .padding(0),
         menu_open.then(|| row_menu(p, a, &a.effective_status(&p.daemon_status))),
-        Msg::RowMenu(None),
+        Msg::View(ViewMsg::RowMenu(None)),
     );
     let line = row![container(row_el).width(Length::Fill), more].align_y(Alignment::Center);
     // the selection spans the whole row, `⋯` included
@@ -493,10 +493,10 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
     c = c
         .push(item(
             "Set limits",
-            Msg::ShowLimits {
+            Msg::View(ViewMsg::ShowLimits {
                 project: project.clone(),
                 session: session.clone(),
-            },
+            }),
         ))
         .push(container(components::hline()).padding([SP1, 0.0]))
         .push(item(

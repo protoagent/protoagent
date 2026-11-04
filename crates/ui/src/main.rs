@@ -18,7 +18,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
-    SessionMsg, TermMsg, WindowMsg,
+    SessionMsg, TermMsg, ViewMsg, WindowMsg,
 };
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
@@ -127,22 +127,10 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
-    /// terminal tabs and panes, handled by `App::handle_panes`
-    Pane(PaneMsg),
-    /// terminal output, widget events and input, handled by `App::handle_term`
-    Term(TermMsg),
-    /// clipboard, URLs, screenshots, restarting the UI; handled by `App::handle_window`
-    Window(WindowMsg),
-    /// modal dialogs and the settings screen, handled by `App::handle_modal`
-    Modal(ModalMsg),
-    /// the command palette, handled by `App::handle_palette`
-    Palette(PaletteMsg),
-    /// session lifecycle and the rail tree, handled by `App::handle_sessions`
-    Session(SessionMsg),
-    /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
-    Nav(NavMsg),
-    /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
-    Daemon(DaemonMsg),
+    /// a message with nothing to do (a task's ignored result, an inert widget)
+    Noop,
+    /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
+    Done(Result<String, String>, Option<SessionKey>),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
     /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
     KeyInput(
@@ -151,44 +139,38 @@ pub enum Msg {
         keyboard::Modifiers,
         Option<keyboard::Key>,
     ),
-    /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
-    Done(Result<String, String>, Option<SessionKey>),
-    SetAgent(String),
-    OpenLaunch,
-    /// rail drag-and-drop, handled by `App::handle_drag`
-    Drag(DragMsg),
-    SetLaunch(data::LaunchOpts),
-    /// open (Some) / close the `⋯` menu of a sessions table row
-    RowMenu(Option<SessionKey>),
-    ProjectTab(ProjectTab),
-    /// the PR screen and its actions, handled by `App::handle_prs`
-    Pr(PrMsg),
-    /// a node's answer to `github`; Err = no daemon
+    /// a node's answer to `github`, handled by `App::handle_gh`; Err = no daemon
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
-    /// the queue and peek overlay, handled by `App::handle_queue`
-    Queue(QueueMsg),
-    // вид
+    /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
+    Daemon(DaemonMsg),
+    /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
+    Nav(NavMsg),
+    /// session lifecycle and the rail tree, handled by `App::handle_sessions`
+    Session(SessionMsg),
+    /// inspector, launch options, row menu, focus, modifiers; handled by `App::handle_view`
+    View(ViewMsg),
     /// side panels and their widths, handled by `App::handle_layout`
     Layout(LayoutMsg),
-    InspectorTab(InspectorTab),
-    /// artifact kind filter in the inspector; None = all
-    ArtFilter(Option<String>),
-    /// inspector PR group: show all its PRs / only the first three
-    InspectorExpand(protoagent_ui_lib::model::PrState),
-    /// screen tail of an errored session for the inspector: (run key, lines)
-    InspectorTail(String, Vec<(String, bool)>),
-    /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
-    ShowLimits {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    /// the Roles tab and the role editor, handled by `App::handle_roles`
-    Role(RoleMsg),
-    ModifiersChanged(keyboard::Modifiers),
-    WindowFocused(bool),
+    /// rail drag-and-drop, handled by `App::handle_drag`
+    Drag(DragMsg),
+    /// terminal output, widget events and input, handled by `App::handle_term`
+    Term(TermMsg),
+    /// terminal tabs and panes, handled by `App::handle_panes`
+    Pane(PaneMsg),
+    /// the command palette, handled by `App::handle_palette`
+    Palette(PaletteMsg),
+    /// modal dialogs and the settings screen, handled by `App::handle_modal`
+    Modal(ModalMsg),
+    /// clipboard, URLs, screenshots, restarting the UI; handled by `App::handle_window`
+    Window(WindowMsg),
     /// a settings change, handled by `Prefs::update`
     Pref(PrefMsg),
-    Noop,
+    /// the PR screen and its actions, handled by `App::handle_prs`
+    Pr(PrMsg),
+    /// the Roles tab and the role editor, handled by `App::handle_roles`
+    Role(RoleMsg),
+    /// the queue and peek overlay, handled by `App::handle_queue`
+    Queue(QueueMsg),
 }
 
 // ═══ приложение ═══
@@ -553,11 +535,13 @@ impl App {
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Msg::ModifiersChanged(m))
+                    Some(Msg::View(ViewMsg::ModifiersChanged(m)))
                 }
-                iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocused(true)),
+                iced::Event::Window(iced::window::Event::Focused) => {
+                    Some(Msg::View(ViewMsg::WindowFocused(true)))
+                }
                 iced::Event::Window(iced::window::Event::Unfocused) => {
-                    Some(Msg::WindowFocused(false))
+                    Some(Msg::View(ViewMsg::WindowFocused(false)))
                 }
                 _ => None,
             }),
@@ -618,47 +602,6 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
-            Msg::RowMenu(id) => {
-                self.row_menu = id;
-                Task::none()
-            }
-            Msg::InspectorExpand(k) => {
-                match self.insp_open.iter().position(|x| *x == k) {
-                    Some(i) => {
-                        self.insp_open.remove(i);
-                    }
-                    None => self.insp_open.push(k),
-                }
-                Task::none()
-            }
-            Msg::InspectorTail(key, lines) => {
-                if self.insp_tail.0 == key {
-                    self.insp_tail.1 = lines;
-                }
-                Task::none()
-            }
-            Msg::ProjectTab(t) => {
-                self.project_tab = t;
-                Task::none()
-            }
-            msg @ Msg::GhNode(..) => self.handle_gh(msg),
-            Msg::Role(m) => self.handle_roles(m),
-            Msg::Pr(m) => self.handle_prs(m),
-            Msg::Daemon(m) => self.handle_daemon(m),
-            msg @ (Msg::ModifiersChanged(..)
-            | Msg::WindowFocused(..)
-            | Msg::SetAgent(..)
-            | Msg::OpenLaunch
-            | Msg::SetLaunch(..)
-            | Msg::InspectorTab(..)
-            | Msg::ArtFilter(..)
-            | Msg::ShowLimits { .. }) => self.handle_view(msg),
-            Msg::Queue(m) => self.handle_queue(m),
-            Msg::KeyInput(key, typed, modifiers, latin) => {
-                self.handle_key(key, typed, modifiers, latin)
-            }
-            Msg::Nav(m) => self.handle_nav(m),
-            Msg::Session(m) => self.handle_sessions(m),
             Msg::Done(r, id) => {
                 match r {
                     Ok(m) if m.is_empty() => {}
@@ -667,17 +610,28 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::Window(m) => self.handle_window(m),
+            Msg::KeyInput(key, typed, modifiers, latin) => {
+                self.handle_key(key, typed, modifiers, latin)
+            }
+            Msg::GhNode(node, r) => self.handle_gh(node, *r),
+            Msg::Daemon(m) => self.handle_daemon(m),
+            Msg::Nav(m) => self.handle_nav(m),
+            Msg::Session(m) => self.handle_sessions(m),
+            Msg::View(m) => self.handle_view(m),
+            Msg::Layout(m) => self.handle_layout(m),
+            Msg::Drag(m) => self.handle_drag(m),
+            Msg::Term(m) => self.handle_term(m),
+            Msg::Pane(m) => self.handle_panes(m),
             Msg::Palette(m) => self.handle_palette(m),
             Msg::Modal(m) => self.handle_modal(m),
+            Msg::Window(m) => self.handle_window(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);
                 Task::none()
             }
-            Msg::Drag(m) => self.handle_drag(m),
-            Msg::Layout(m) => self.handle_layout(m),
-            Msg::Term(m) => self.handle_term(m),
-            Msg::Pane(m) => self.handle_panes(m),
+            Msg::Pr(m) => self.handle_prs(m),
+            Msg::Role(m) => self.handle_roles(m),
+            Msg::Queue(m) => self.handle_queue(m),
         }
     }
 
@@ -1017,7 +971,7 @@ mod tests {
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleInspector));
         let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
-        let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
+        let _ = app.update(Msg::View(ViewMsg::InspectorTab(InspectorTab::Events)));
         assert!(!app.layout.rail_open && !app.layout.inspector_open);
         assert_eq!(app.prefs.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);

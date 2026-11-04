@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg};
+use crate::{ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg, ViewMsg};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -648,7 +648,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
         column![label(title), body].spacing(SP1).into()
     };
     let chips = |opts: &[(&'static str, &'static str)], cur: &str, set: fn(&mut O, String)| {
-        launch_chips(launch, opts, cur, set, Msg::SetLaunch)
+        launch_chips(launch, opts, cur, set, |m| Msg::View(ViewMsg::SetLaunch(m)))
     };
     let entry = |hint: &'static str, value: &str, set: fn(&mut O, String)| {
         let o = launch.clone();
@@ -656,7 +656,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
             .on_input(move |v| {
                 let mut n = o.clone();
                 set(&mut n, v);
-                Msg::SetLaunch(n)
+                Msg::View(ViewMsg::SetLaunch(n))
             })
             .on_submit(Msg::Modal(ModalMsg::Close))
             .size(T_BODY)
@@ -680,7 +680,11 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
 
     let mut c: Column<'a, Msg> = column![].spacing(SP3);
     if crate::data::claude_only(agent) {
-        c = c.push(claude_fields(launch, Msg::SetLaunch, field));
+        c = c.push(claude_fields(
+            launch,
+            |m| Msg::View(ViewMsg::SetLaunch(m)),
+            field,
+        ));
     }
     c = c.push(field(
         "Working tree",
@@ -727,7 +731,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
                 Btn::Quiet,
                 true,
                 None,
-                Msg::SetLaunch(O::default())
+                Msg::View(ViewMsg::SetLaunch(O::default()))
             ),
             space::horizontal(),
             btn("Done", Btn::Normal, true, None, Msg::Modal(ModalMsg::Close))

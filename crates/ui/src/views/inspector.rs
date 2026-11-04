@@ -99,7 +99,12 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .filter(|e| (e.session.as_ref()).is_none_or(|s| *s == p.key().session(&a.id)))
         .count();
     let tab_of = |label: &str, n: Option<usize>, k: InspectorTab| {
-        tab(label, n, app.inspector_tab == k, Msg::InspectorTab(k))
+        tab(
+            label,
+            n,
+            app.inspector_tab == k,
+            Msg::View(ViewMsg::InspectorTab(k)),
+        )
     };
     let tabs = column![
         row![
@@ -164,7 +169,7 @@ fn artifacts<'a>(
             "All",
             Some(prs.len() + others.len()),
             filter.is_none(),
-            Msg::ArtFilter(None)
+            Msg::View(ViewMsg::ArtFilter(None))
         )]
         .spacing(SP1);
         for k in &kinds {
@@ -181,7 +186,7 @@ fn artifacts<'a>(
                 name,
                 Some(n),
                 filter == Some(*k),
-                Msg::ArtFilter(Some(k.to_string())),
+                Msg::View(ViewMsg::ArtFilter(Some(k.to_string()))),
             ));
         }
         col = col.push(chips.wrap());
@@ -549,9 +554,13 @@ fn merged_group<'a>(
         ]
         .spacing(SP2)
         .padding([SP2, SP3]);
-        vec![area(r, false, Msg::InspectorExpand(PrState::Merged))
-            .width(Length::Fill)
-            .into()]
+        vec![area(
+            r,
+            false,
+            Msg::View(ViewMsg::InspectorExpand(PrState::Merged)),
+        )
+        .width(Length::Fill)
+        .into()]
     };
     col = col.push(gh_box(None, list));
     if open {
@@ -583,7 +592,7 @@ fn show_toggle<'a>(k: PrState, open: bool, n: usize) -> El<'a> {
         ))
         .padding([SP1, SP1]),
         false,
-        Msg::InspectorExpand(k),
+        Msg::View(ViewMsg::InspectorExpand(k)),
     )
     .into()
 }
@@ -919,7 +928,7 @@ impl App {
                     // an old daemon or a session it no longer holds: no tail
                     .unwrap_or_default()
             },
-            move |lines| Msg::InspectorTail(key, lines),
+            move |lines| Msg::View(ViewMsg::InspectorTail(key, lines)),
         )
     }
 }

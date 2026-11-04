@@ -1,49 +1,96 @@
-//! View state: inspector tabs, launch options, window focus and modifiers.
+//! View state: inspector tabs, launch options, the row menu, the project tab, window focus
+//! and modifiers.
 
 use crate::*;
 
+/// View state messages, `Msg::View`.
+#[derive(Debug, Clone)]
+pub enum ViewMsg {
+    ModifiersChanged(keyboard::Modifiers),
+    WindowFocused(bool),
+    SetAgent(String),
+    OpenLaunch,
+    SetLaunch(data::LaunchOpts),
+    InspectorTab(InspectorTab),
+    /// artifact kind filter in the inspector; None = all
+    ArtFilter(Option<String>),
+    /// inspector PR group: show all its PRs / only the first three
+    InspectorExpand(protoagent_ui_lib::model::PrState),
+    /// screen tail of an errored session for the inspector: (run key, lines)
+    InspectorTail(String, Vec<(String, bool)>),
+    /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
+    ShowLimits {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    /// open (Some) / close the `⋯` menu of a sessions table row
+    RowMenu(Option<SessionKey>),
+    ProjectTab(ProjectTab),
+}
+
 impl App {
-    pub(crate) fn handle_view(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_view(&mut self, msg: ViewMsg) -> Task<Msg> {
         match msg {
-            Msg::ModifiersChanged(m) => {
+            ViewMsg::ModifiersChanged(m) => {
                 self.digit_mods_held = self.keys.digit_mods() == Some(m);
                 Task::none()
             }
-            Msg::WindowFocused(on) => {
+            ViewMsg::WindowFocused(on) => {
                 self.window_focused = on;
                 Task::none()
             }
 
-            Msg::SetAgent(a) => {
+            ViewMsg::SetAgent(a) => {
                 self.new_agent = a;
                 Task::none()
             }
-            Msg::OpenLaunch => {
+            ViewMsg::OpenLaunch => {
                 self.modal = Some(modal::Kind::Launch {
                     agent: self.new_agent.clone(),
                 });
                 Task::none()
             }
-            Msg::SetLaunch(o) => {
+            ViewMsg::SetLaunch(o) => {
                 self.launch = o;
                 Task::none()
             }
-            Msg::InspectorTab(t) => {
+            ViewMsg::InspectorTab(t) => {
                 self.inspector_tab = t;
                 Task::none()
             }
-            Msg::ArtFilter(k) => {
+            ViewMsg::ArtFilter(k) => {
                 self.art_filter = k;
                 Task::none()
             }
-            Msg::ShowLimits { project, session } => {
+            ViewMsg::ShowLimits { project, session } => {
                 self.selected = Some((project, session));
                 self.layout.inspector_open = true;
                 self.inspector_tab = InspectorTab::Resources;
                 Task::none()
             }
-
-            _ => Task::none(),
+            ViewMsg::InspectorExpand(k) => {
+                match self.insp_open.iter().position(|x| *x == k) {
+                    Some(i) => {
+                        self.insp_open.remove(i);
+                    }
+                    None => self.insp_open.push(k),
+                }
+                Task::none()
+            }
+            ViewMsg::InspectorTail(key, lines) => {
+                if self.insp_tail.0 == key {
+                    self.insp_tail.1 = lines;
+                }
+                Task::none()
+            }
+            ViewMsg::RowMenu(id) => {
+                self.row_menu = id;
+                Task::none()
+            }
+            ViewMsg::ProjectTab(t) => {
+                self.project_tab = t;
+                Task::none()
+            }
         }
     }
 }

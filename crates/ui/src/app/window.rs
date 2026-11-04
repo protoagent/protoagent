@@ -36,8 +36,12 @@ impl App {
                 // the specs name the local node's paths and ids
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
                     Ok("palette") => Task::done(Msg::Palette(PaletteMsg::Open)),
-                    Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
-                    Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
+                    Ok("resources") => {
+                        Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Resources)))
+                    }
+                    Ok("events") => {
+                        Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Events)))
+                    }
                     Ok("compact") => Task::done(Msg::Pref(PrefMsg::ToggleDensity)),
                     Ok("settings") => Task::done(Msg::Modal(ModalMsg::OpenSettings)),
                     Ok("shortcuts") => Task::done(Msg::Modal(ModalMsg::OpenSettings)).chain(
@@ -45,7 +49,7 @@ impl App {
                     ),
                     Ok("queue") => Task::done(Msg::Queue(QueueMsg::Toggle)),
                     Ok("keys") => Task::done(Msg::Modal(ModalMsg::ToggleKeys)),
-                    Ok("launch") => Task::done(Msg::OpenLaunch),
+                    Ok("launch") => Task::done(Msg::View(ViewMsg::OpenLaunch)),
                     Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
                         SessionKey::local(&d["peek:".len()..]),
                     ))),
@@ -57,7 +61,7 @@ impl App {
                             ProjectTab::History
                         };
                         Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(path))))
-                            .chain(Task::done(Msg::ProjectTab(tab)))
+                            .chain(Task::done(Msg::View(ViewMsg::ProjectTab(tab))))
                     }
                     // `prs:<path>#<id>`: the PR screen of a session
                     Ok(d) if d.starts_with("prs:") => {
