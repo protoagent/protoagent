@@ -144,80 +144,14 @@ pub fn view<'a>(
     let body: Element<'a, Msg> = match kind {
         Kind::Role { id, agents, .. } => return role_drawer(id.is_some(), agents, f, prompt),
         Kind::Launch { agent } => launch_body(launch, agent),
-        Kind::Pin { path, id, dest } => {
-            let submit = Msg::PinAssignment {
-                path: path.clone(),
-                id: id.clone(),
-                name: f.name.clone(),
-            };
-            column![
-                semi("Pin as assignment", T_TITLE, FG),
-                para(vec![
-                    ("Give this ad-hoc session a role. It will be saved as ".into(), FG_2),
-                    (dest.clone(), FG),
-                    (" and keep its agent session id.".into(), FG_2),
-                ]),
-                column![
-                    label("Name (unique within the folder)"),
-                    input("refactor-auth", &f.name, Msg::ModalName)
-                        .id(INPUT_ID)
-                        .on_submit(submit.clone()),
-                ]
-                .spacing(SP1),
-                buttons(
-                    "Cancel",
-                    btn("Pin", B::Primary, false, None, submit).into()
-                ),
-            ]
-            .spacing(SP3)
-            .into()
-        }
+        Kind::Pin { path, id, dest } => pin_body(path, id, dest, f),
         Kind::Merge {
             url,
             number,
             title,
             detail,
-        } => column![
-            semi(format!("Merge PR #{number}?"), T_TITLE, FG),
-            para(vec![
-                (title.clone(), FG),
-                (
-                    format!(
-                        " will be merged by {}. This cannot be undone.",
-                        method_name(detail.method.as_deref())
-                    ),
-                    FG_2
-                ),
-            ]),
-            buttons(
-                "Cancel",
-                btn("Merge", B::Danger, false, None, Msg::PrMergeConfirm(url.clone(), detail.clone()))
-                    .into(),
-            ),
-        ]
-        .spacing(SP3)
-        .into(),
-        Kind::Delete { path, id, name } => column![
-            semi("Delete session?", T_TITLE, FG),
-            para(vec![
-                (name.clone(), FG),
-                (
-                    " will be removed: assignment JSON, output log, artifacts, stats and the daemon session. The conversation itself stays in the agent's own store."
-                        .into(),
-                    FG_2
-                ),
-            ]),
-            buttons(
-                "Cancel",
-                btn("Delete", B::Danger, false, None, Msg::DeleteAssignment {
-                        path: path.clone(),
-                        id: id.clone(),
-                    })
-                    .into()
-            ),
-        ]
-        .spacing(SP3)
-        .into(),
+        } => merge_body(url, *number, title, detail),
+        Kind::Delete { path, id, name } => delete_body(path, id, name),
         Kind::Budget {
             path,
             agent,
@@ -226,84 +160,9 @@ pub fn view<'a>(
             high,
             max,
             ..
-        } => column![
-            semi("Suggest a memory budget", T_TITLE, FG),
-            para(vec![
-                ("Observed peak over recorded runs: ".into(), FG_2),
-                (format!("{peak_mb} MB"), FG),
-                (
-                    format!(" (limit: {}).", limit.as_deref().unwrap_or("none")),
-                    FG_2
-                ),
-            ]),
-            boxed(
-                column![
-                    t(format!("memory.high = \"{high}\""), T_META, FG_2),
-                    row![
-                        t(format!("memory.max  = \"{max}\""), T_META, FG_2),
-                        t("  # peak + headroom", T_META, FG_3),
-                    ],
-                ]
-                .spacing(SP_XS),
-                CANVAS,
-                LINE,
-                R_M,
-            )
-            .padding([SP2, SP3])
-            .width(Length::Fill),
-            para(vec![
-                ("Will be written to the project profile ".into(), FG_2),
-                (format!(".protoagent/agents.d/budget-{agent}.toml"), FG),
-                (". Applies on next start.".into(), FG_2),
-            ]),
-            buttons(
-                "Later",
-                btn("Apply in one click", B::Primary, false, None, Msg::BudgetApply {
-                        path: path.clone(),
-                        agent: agent.clone(),
-                        high: high.clone(),
-                        max: max.clone(),
-                    })
-                    .into()
-            ),
-        ]
-        .spacing(SP3)
-        .into(),
+        } => budget_body(path, agent, *peak_mb, limit.as_deref(), high, max),
         Kind::Keys => keys_sheet(keys),
-        Kind::Init { path } => {
-            let submit = Msg::InitProject {
-                path: path.clone(),
-                name: f.name.clone(),
-                desc: f.desc.clone(),
-            };
-            column![
-                semi("Initialize project", T_TITLE, FG),
-                para(vec![
-                    ("No ".into(), FG_2),
-                    (".protoagent/".into(), FG),
-                    (" marker in ".into(), FG_2),
-                    (path.clone(), FG),
-                    (". Create it — open a folder, see its sessions.".into(), FG_2),
-                ]),
-                column![
-                    label("Name (prefilled from the folder name)"),
-                    input("name", &f.name, Msg::ModalName).id(INPUT_ID),
-                ]
-                .spacing(SP1),
-                column![
-                    label("Description (optional)"),
-                    input("…", &f.desc, Msg::ModalDesc).on_submit(submit.clone()),
-                ]
-                .spacing(SP1),
-                buttons(
-                    "Cancel",
-                    btn("Initialize", B::Primary, false, None, submit)
-                        .into()
-                ),
-            ]
-            .spacing(SP3)
-            .into()
-        }
+        Kind::Init { path } => init_body(path, f),
     };
 
     let card = boxed(body, OVERLAY, LINE, R_L)
@@ -337,6 +196,186 @@ pub fn view<'a>(
             }),
     )
     .on_press(Msg::CloseModal)
+    .into()
+}
+
+fn pin_body<'a>(path: &str, id: &str, dest: &str, f: &Fields) -> Element<'a, Msg> {
+    let submit = Msg::PinAssignment {
+        path: path.to_string(),
+        id: id.to_string(),
+        name: f.name.clone(),
+    };
+    column![
+        semi("Pin as assignment", T_TITLE, FG),
+        para(vec![
+            (
+                "Give this ad-hoc session a role. It will be saved as ".into(),
+                FG_2
+            ),
+            (dest.to_string(), FG),
+            (" and keep its agent session id.".into(), FG_2),
+        ]),
+        column![
+            label("Name (unique within the folder)"),
+            input("refactor-auth", &f.name, Msg::ModalName)
+                .id(INPUT_ID)
+                .on_submit(submit.clone()),
+        ]
+        .spacing(SP1),
+        buttons("Cancel", btn("Pin", B::Primary, false, None, submit).into()),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn merge_body<'a>(
+    url: &str,
+    number: u32,
+    title: &str,
+    detail: &protoagent_core::github::PrDetail,
+) -> Element<'a, Msg> {
+    column![
+        semi(format!("Merge PR #{number}?"), T_TITLE, FG),
+        para(vec![
+            (title.to_string(), FG),
+            (
+                format!(
+                    " will be merged by {}. This cannot be undone.",
+                    method_name(detail.method.as_deref())
+                ),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn(
+                "Merge",
+                B::Danger,
+                false,
+                None,
+                Msg::PrMergeConfirm(url.to_string(), detail.clone())
+            )
+            .into(),
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn delete_body<'a>(path: &str, id: &str, name: &str) -> Element<'a, Msg> {
+    column![
+        semi("Delete session?", T_TITLE, FG),
+        para(vec![
+            (name.to_string(), FG),
+            (
+                " will be removed: assignment JSON, output log, artifacts, stats and the daemon session. The conversation itself stays in the agent's own store."
+                    .into(),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn("Delete", B::Danger, false, None, Msg::DeleteAssignment {
+                    path: path.to_string(),
+                    id: id.to_string(),
+                })
+                .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn budget_body<'a>(
+    path: &str,
+    agent: &str,
+    peak_mb: u64,
+    limit: Option<&str>,
+    high: &str,
+    max: &str,
+) -> Element<'a, Msg> {
+    column![
+        semi("Suggest a memory budget", T_TITLE, FG),
+        para(vec![
+            ("Observed peak over recorded runs: ".into(), FG_2),
+            (format!("{peak_mb} MB"), FG),
+            (format!(" (limit: {}).", limit.unwrap_or("none")), FG_2),
+        ]),
+        boxed(
+            column![
+                t(format!("memory.high = \"{high}\""), T_META, FG_2),
+                row![
+                    t(format!("memory.max  = \"{max}\""), T_META, FG_2),
+                    t("  # peak + headroom", T_META, FG_3),
+                ],
+            ]
+            .spacing(SP_XS),
+            CANVAS,
+            LINE,
+            R_M,
+        )
+        .padding([SP2, SP3])
+        .width(Length::Fill),
+        para(vec![
+            ("Will be written to the project profile ".into(), FG_2),
+            (format!(".protoagent/agents.d/budget-{agent}.toml"), FG),
+            (". Applies on next start.".into(), FG_2),
+        ]),
+        buttons(
+            "Later",
+            btn(
+                "Apply in one click",
+                B::Primary,
+                false,
+                None,
+                Msg::BudgetApply {
+                    path: path.to_string(),
+                    agent: agent.to_string(),
+                    high: high.to_string(),
+                    max: max.to_string(),
+                }
+            )
+            .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn init_body<'a>(path: &str, f: &Fields) -> Element<'a, Msg> {
+    let submit = Msg::InitProject {
+        path: path.to_string(),
+        name: f.name.clone(),
+        desc: f.desc.clone(),
+    };
+    column![
+        semi("Initialize project", T_TITLE, FG),
+        para(vec![
+            ("No ".into(), FG_2),
+            (".protoagent/".into(), FG),
+            (" marker in ".into(), FG_2),
+            (path.to_string(), FG),
+            (
+                ". Create it — open a folder, see its sessions.".into(),
+                FG_2
+            ),
+        ]),
+        column![
+            label("Name (prefilled from the folder name)"),
+            input("name", &f.name, Msg::ModalName).id(INPUT_ID),
+        ]
+        .spacing(SP1),
+        column![
+            label("Description (optional)"),
+            input("…", &f.desc, Msg::ModalDesc).on_submit(submit.clone()),
+        ]
+        .spacing(SP1),
+        buttons(
+            "Cancel",
+            btn("Initialize", B::Primary, false, None, submit).into()
+        ),
+    ]
+    .spacing(SP3)
     .into()
 }
 

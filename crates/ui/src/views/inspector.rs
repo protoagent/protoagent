@@ -310,6 +310,7 @@ pub(super) fn error_block<'a>(
 }
 
 /// The authored PRs: summary card, groups by `ORDER`, merged collapsed.
+/// The authored PRs: summary card, groups by `ORDER`, merged collapsed.
 fn pr_area<'a>(
     app: &'a App,
     p: &'a ProjectState,
@@ -323,34 +324,7 @@ fn pr_area<'a>(
         .filter_map(|x| Some((adapt::pr_view(x.st)?, x.st)))
         .collect();
     if own.is_empty() {
-        // a PR artifact not fetched yet, or GitHub not connected yet
-        let pr_art = || {
-            p.artifacts
-                .iter()
-                .filter(|x| x.assign == a.id && x.kind == "pr")
-        };
-        let pending = pr_art().any(|x| app.gh_status(&x.url).is_none());
-        let has_pr_art = pr_art().next().is_some();
-        return state_block(match (&app.gh.problem, &app.gh.viewer) {
-            (Some(e), _) => Block::Empty {
-                title: crate::app::gh_problem_title(e).into(),
-                why: e.to_string(),
-                action: None,
-            },
-            (None, None) => Block::Loading {
-                title: "Loading pull requests…".into(),
-            },
-            _ if pending => Block::Loading {
-                title: "Loading pull requests…".into(),
-            },
-            // listed below (viewed, closed, or no status): an empty state would contradict them
-            _ if !prs.is_empty() || has_pr_art => return column![].into(),
-            _ => Block::Empty {
-                title: "No pull requests yet".into(),
-                why: "They show up here when the agent opens one.".into(),
-                action: None,
-            },
-        });
+        return no_own_prs(app, p, a, prs);
     }
     let groups: Vec<(PrState, Vec<&(PrView, &Status)>)> =
         pr_groups(&own.iter().map(|(v, _)| v.state()).collect::<Vec<_>>())
@@ -368,6 +342,73 @@ fn pr_area<'a>(
         .chain(groups.iter().filter(|(k, _)| *k != PrState::Merged))
         .map(|(k, g)| (*k, g.len()))
         .collect();
+    let card = pr_card(p, a, prs, need, &own, &merged, &parts);
+    let mut col = column![card].spacing(SP2);
+
+    for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
+        let k = *k;
+        let open = app.insp_open.contains(&k);
+        col = col
+            .push(lhead(
+                k.label().into(),
+                Some(t(g.len().to_string(), T_META, FG_3).into()),
+            ))
+            .push(gh_box(
+                None,
+                pr_rows(g, if open { usize::MAX } else { 3 }, a),
+            ));
+        if g.len() > 3 {
+            col = col.push(show_toggle(k, open, g.len()));
+        }
+    }
+    if !merged.is_empty() {
+        col = merged_group(app, col, &merged, a);
+    }
+    col.into()
+}
+
+/// No authored PR to show: an error, loading, or an empty state.
+fn no_own_prs<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, prs: &[Pr<'a>]) -> El<'a> {
+    // a PR artifact not fetched yet, or GitHub not connected yet
+    let pr_art = || {
+        p.artifacts
+            .iter()
+            .filter(|x| x.assign == a.id && x.kind == "pr")
+    };
+    let pending = pr_art().any(|x| app.gh_status(&x.url).is_none());
+    let has_pr_art = pr_art().next().is_some();
+    state_block(match (&app.gh.problem, &app.gh.viewer) {
+        (Some(e), _) => Block::Empty {
+            title: crate::app::gh_problem_title(e).into(),
+            why: e.to_string(),
+            action: None,
+        },
+        (None, None) => Block::Loading {
+            title: "Loading pull requests…".into(),
+        },
+        _ if pending => Block::Loading {
+            title: "Loading pull requests…".into(),
+        },
+        // listed below (viewed, closed, or no status): an empty state would contradict them
+        _ if !prs.is_empty() || has_pr_art => return column![].into(),
+        _ => Block::Empty {
+            title: "No pull requests yet".into(),
+            why: "They show up here when the agent opens one.".into(),
+            action: None,
+        },
+    })
+}
+
+/// The summary card: counts, the state bar with its legend, "Needs action".
+fn pr_card<'a>(
+    p: &ProjectState,
+    a: &Assignment,
+    prs: &[Pr<'a>],
+    need: &[usize],
+    own: &[(PrView, &Status)],
+    merged: &[&(PrView, &Status)],
+    parts: &[(PrState, usize)],
+) -> El<'a> {
     let legend = row(parts
         .iter()
         .map(|(k, n)| pr_legend(*k, format!("{n} {}", first_lower(k.label())))))
@@ -401,7 +442,7 @@ fn pr_area<'a>(
         ]
         .spacing(SP2)
         .align_y(Alignment::End),
-        pr_bar(&parts),
+        pr_bar(parts),
         legend
     ]
     .spacing(SP3);
@@ -435,79 +476,74 @@ fn pr_area<'a>(
             all_prs,
         ));
     }
-    let mut col = column![boxed(card, RAISED, LINE, R_L)
+    boxed(card, RAISED, LINE, R_L)
         .padding(SP3)
-        .width(Length::Fill)]
-    .spacing(SP2);
+        .width(Length::Fill)
+        .into()
+}
 
-    let rows = |g: &[&(PrView, &Status)], n: usize| -> Vec<El<'a>> {
-        g.iter()
-            .take(n)
-            .map(|(v, st)| {
-                pr_row(
-                    v,
-                    PrOpt {
-                        narrow: true,
-                        action_off: adapt::action_off(v, st),
-                        ..Default::default()
-                    },
-                    Msg::OpenUrl(st.url.clone()),
-                    adapt::pr_action(v, st, &a.id),
+/// The first `n` PRs of a group as rows.
+fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, a: &Assignment) -> Vec<El<'a>> {
+    g.iter()
+        .take(n)
+        .map(|(v, st)| {
+            pr_row(
+                v,
+                PrOpt {
+                    narrow: true,
+                    action_off: adapt::action_off(v, st),
+                    ..Default::default()
+                },
+                Msg::OpenUrl(st.url.clone()),
+                adapt::pr_action(v, st, &a.id),
+            )
+        })
+        .collect()
+}
+
+/// Merged PRs: one collapsed row, or the full list with a "Show less" toggle.
+fn merged_group<'a>(
+    app: &App,
+    mut col: Column<'a, Msg>,
+    merged: &[&(PrView, &Status)],
+    a: &Assignment,
+) -> Column<'a, Msg> {
+    let open = app.insp_open.contains(&PrState::Merged);
+    let list = if open {
+        pr_rows(merged, usize::MAX, a)
+    } else {
+        let tail: Vec<String> = merged
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|(v, _)| format!("#{}", v.number))
+            .collect();
+        let r = row![
+            pr_icon(PrState::Merged),
+            column![
+                semi(format!("{} merged", merged.len()), T_BODY, FG),
+                t(
+                    tail.join(" ") + if merged.len() > 3 { " …" } else { "" },
+                    T_META,
+                    FG_3
                 )
-            })
-            .collect()
-    };
-    for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
-        let k = *k;
-        let open = app.insp_open.contains(&k);
-        col = col
-            .push(lhead(
-                k.label().into(),
-                Some(t(g.len().to_string(), T_META, FG_3).into()),
-            ))
-            .push(gh_box(None, rows(g, if open { usize::MAX } else { 3 })));
-        if g.len() > 3 {
-            col = col.push(show_toggle(k, open, g.len()));
-        }
-    }
-    if !merged.is_empty() {
-        let open = app.insp_open.contains(&PrState::Merged);
-        let list = if open {
-            rows(&merged, usize::MAX)
-        } else {
-            let tail: Vec<String> = merged
-                .iter()
-                .rev()
-                .take(3)
-                .rev()
-                .map(|(v, _)| format!("#{}", v.number))
-                .collect();
-            let r = row![
-                pr_icon(PrState::Merged),
-                column![
-                    semi(format!("{} merged", merged.len()), T_BODY, FG),
-                    t(
-                        tail.join(" ") + if merged.len() > 3 { " …" } else { "" },
-                        T_META,
-                        FG_3
-                    )
-                ]
-                .spacing(theme::SP_XS)
-                .width(Length::Fill),
-                t("›", T_BODY, FG_3)
             ]
-            .spacing(SP2)
-            .padding([SP2, SP3]);
-            vec![area(r, false, Msg::InspectorExpand(PrState::Merged))
-                .width(Length::Fill)
-                .into()]
-        };
-        col = col.push(gh_box(None, list));
-        if open {
-            col = col.push(show_toggle(PrState::Merged, true, merged.len()));
-        }
+            .spacing(theme::SP_XS)
+            .width(Length::Fill),
+            t("›", T_BODY, FG_3)
+        ]
+        .spacing(SP2)
+        .padding([SP2, SP3]);
+        vec![area(r, false, Msg::InspectorExpand(PrState::Merged))
+            .width(Length::Fill)
+            .into()]
+    };
+    col = col.push(gh_box(None, list));
+    if open {
+        col = col.push(show_toggle(PrState::Merged, true, merged.len()));
     }
-    col.into()
+    col
 }
 
 /// Indices of `states` per inspector group: `ORDER`, then merged; empty groups dropped.
@@ -598,6 +634,31 @@ fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
             (x, v, at)
         })
         .collect();
+    let card = reviewer_card(prs, need, &rv);
+    let rows: Vec<El<'a>> = rv
+        .iter()
+        .map(|(x, v, at)| reviewed_row(x, *v, at))
+        .collect();
+    column![
+        boxed(card, RAISED, LINE, R_L)
+            .padding(SP3)
+            .width(Length::Fill),
+        lhead(
+            "Reviewed".into(),
+            Some(t(rv.len().to_string(), T_META, FG_3).into())
+        ),
+        gh_box(None, rows),
+    ]
+    .spacing(SP2)
+    .into()
+}
+
+/// The reviewer card: verdict counts, then the PRs to review again.
+fn reviewer_card<'a>(
+    prs: &[Pr<'a>],
+    need: &[usize],
+    rv: &[(&Pr, Verdict, &str)],
+) -> Column<'a, Msg> {
     let c = |v: Verdict| rv.iter().filter(|r| r.1 == v).count();
     let mut card = column![
         row![
@@ -646,72 +707,60 @@ fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
         }
         card = card.push(hline()).push(next);
     }
-    let rows: Vec<El<'a>> = rv
-        .iter()
-        .map(|(x, v, at)| {
-            let said = match v {
-                Verdict::Approved => "You approved",
-                Verdict::ChangesRequested => "You requested changes",
-                _ => "You commented",
-            };
-            let meta = row![
-                verdict(*v, said.into()),
-                t(
-                    format!("{} ·", ago_phrase(&data::ago(at)))
-                        .trim_start()
-                        .to_string(),
-                    T_META,
-                    FG_3
-                ),
-                t(
-                    github::short_ref(&x.st.url).unwrap_or_default(),
-                    T_META,
-                    FG_2
-                ),
-                t(format!("by {}", x.st.author), T_META, FG_3)
-            ]
-            .spacing(SP1)
-            .align_y(Alignment::Center);
-            let mut right = row![];
-            if x.class.re_review {
-                right = right.push(verdict(Verdict::NewCommits, "New commits".into()));
-            }
-            let icon = if x.st.state == github::State::Merged {
-                PrState::Merged
-            } else {
-                PrState::ReviewRequired
-            };
-            area(
-                row![
-                    pr_icon(icon),
-                    column![
-                        fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
-                        container(meta).clip(true)
-                    ]
-                    .spacing(theme::SP_XS)
-                    .width(Length::Fill),
-                    right
-                ]
-                .spacing(SP2)
-                .padding([SP2, SP3]),
-                false,
-                Msg::OpenUrl(x.st.url.clone()),
-            )
-            .width(Length::Fill)
-            .into()
-        })
-        .collect();
-    column![
-        boxed(card, RAISED, LINE, R_L)
-            .padding(SP3)
-            .width(Length::Fill),
-        lhead(
-            "Reviewed".into(),
-            Some(t(rv.len().to_string(), T_META, FG_3).into())
+    card
+}
+
+/// A reviewed PR with our latest verdict on it.
+fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
+    let said = match v {
+        Verdict::Approved => "You approved",
+        Verdict::ChangesRequested => "You requested changes",
+        _ => "You commented",
+    };
+    let meta = row![
+        verdict(v, said.into()),
+        t(
+            format!("{} ·", ago_phrase(&data::ago(at)))
+                .trim_start()
+                .to_string(),
+            T_META,
+            FG_3
         ),
-        gh_box(None, rows),
+        t(
+            github::short_ref(&x.st.url).unwrap_or_default(),
+            T_META,
+            FG_2
+        ),
+        t(format!("by {}", x.st.author), T_META, FG_3)
     ]
-    .spacing(SP2)
+    .spacing(SP1)
+    .align_y(Alignment::Center);
+    let mut right = row![];
+    if x.class.re_review {
+        right = right.push(verdict(Verdict::NewCommits, "New commits".into()));
+    }
+    let icon = if x.st.state == github::State::Merged {
+        PrState::Merged
+    } else {
+        PrState::ReviewRequired
+    };
+    area(
+        row![
+            pr_icon(icon),
+            column![
+                fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
+                container(meta).clip(true)
+            ]
+            .spacing(theme::SP_XS)
+            .width(Length::Fill),
+            right
+        ]
+        .spacing(SP2)
+        .padding([SP2, SP3]),
+        false,
+        Msg::OpenUrl(x.st.url.clone()),
+    )
+    .width(Length::Fill)
     .into()
 }
 
@@ -924,40 +973,7 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     // ── now: the process with all its children
     let mut col = column![h5("Now · agent + all child processes", true)];
     match running {
-        Some(i) => {
-            let ram = match &limit {
-                Some(l) => format!("{} of {l}", mb(i.rss_kb)),
-                None => mb(i.rss_kb),
-            };
-            let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
-            let pct = (i.rss_kb as f32 / denom * 100.0).clamp(0.0, 100.0) as u16;
-            let meter = boxed(
-                frac(
-                    container(space::horizontal())
-                        .width(Length::Fill)
-                        .height(4)
-                        .style(|_| surface(FG_3, FG_3, R_S)),
-                    pct,
-                ),
-                OVERLAY,
-                OVERLAY,
-                R_S,
-            )
-            .width(Length::Fill);
-            col = col
-                .push(kv("CPU", format!("{}%", i.cpu_pct)))
-                .push(kv("RAM", ram))
-                .push(container(meter).padding([SP1, 0.0]));
-            if i.shmem_kb > 0 {
-                col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb)));
-            }
-            col = col
-                .push(kv(
-                    "Disk read / written",
-                    format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
-                ))
-                .push(kv("Processes", i.pids.to_string()));
-        }
+        Some(i) => col = running_rows(col, i, limit.as_deref(), limit_kb, peak),
         None => col = col.push(t("not running", T_BODY, FG_3)),
     }
 
@@ -1006,6 +1022,47 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         );
     }
     col.into()
+}
+
+/// CPU, RAM against the limit, disk and processes of the running session.
+fn running_rows<'a>(
+    mut col: Column<'a, Msg>,
+    i: &protoagent_protocol::SessionInfo,
+    limit: Option<&str>,
+    limit_kb: Option<u64>,
+    peak: u64,
+) -> Column<'a, Msg> {
+    let ram = match limit {
+        Some(l) => format!("{} of {l}", mb(i.rss_kb)),
+        None => mb(i.rss_kb),
+    };
+    let denom = limit_kb.unwrap_or(peak.max(1)) as f32;
+    let pct = (i.rss_kb as f32 / denom * 100.0).clamp(0.0, 100.0) as u16;
+    let meter = boxed(
+        frac(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(4)
+                .style(|_| surface(FG_3, FG_3, R_S)),
+            pct,
+        ),
+        OVERLAY,
+        OVERLAY,
+        R_S,
+    )
+    .width(Length::Fill);
+    col = col
+        .push(kv("CPU", format!("{}%", i.cpu_pct)))
+        .push(kv("RAM", ram))
+        .push(container(meter).padding([SP1, 0.0]));
+    if i.shmem_kb > 0 {
+        col = col.push(kv("  of it in /tmp files", mb(i.shmem_kb)));
+    }
+    col.push(kv(
+        "Disk read / written",
+        format!("{} / {}", bytes(i.disk_read), bytes(i.disk_write)),
+    ))
+    .push(kv("Processes", i.pids.to_string()))
 }
 
 /// 5.5 s · 12m 03s · 2h 14m

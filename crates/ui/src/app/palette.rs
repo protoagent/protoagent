@@ -39,11 +39,27 @@ impl App {
     }
 
     pub(crate) fn palette_items(&self) -> Vec<palette::Item> {
-        use palette::Item;
         let mut items = Vec::new();
         let general = data::general_path();
 
         // Attention: failed/oom-killed — первыми
+        self.palette_attention(&mut items);
+        self.palette_screens(&mut items);
+        let here = self
+            .current_project_path()
+            .unwrap_or_else(|| general.clone());
+        self.palette_new_terminals(&mut items, &here);
+        self.palette_actions(&mut items);
+        // все сессии загруженных проектов → терминал
+        self.palette_sessions(&mut items);
+        // разговоры агентов текущего проекта, ещё без задания
+        self.palette_earlier(&mut items, &here);
+        palette_view(&mut items);
+        items
+    }
+
+    fn palette_attention(&self, items: &mut Vec<palette::Item>) {
+        use palette::Item;
         for p in self.states.values() {
             for a in &p.assignments {
                 let st = a.effective_status(&p.daemon_status);
@@ -59,6 +75,10 @@ impl App {
                 }
             }
         }
+    }
+
+    fn palette_screens(&self, items: &mut Vec<palette::Item>) {
+        use palette::Item;
         items.push(Item {
             section: "Screens",
             label: "Home".into(),
@@ -75,17 +95,19 @@ impl App {
                 msg: Msg::OpenProject(c.path.clone()),
             });
         }
-        let here = self
-            .current_project_path()
-            .unwrap_or_else(|| general.clone());
+    }
+
+    /// "New terminal" per agent of the current project.
+    fn palette_new_terminals(&self, items: &mut Vec<palette::Item>, here: &str) {
+        use palette::Item;
         let here_name = self
             .states
-            .get(&here)
+            .get(here)
             .map(|p| p.info.name.clone())
             .unwrap_or_else(|| "General".into());
         let agents: Vec<String> = self
             .states
-            .get(&here)
+            .get(here)
             .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
             .unwrap_or_else(|| vec!["claude".into(), "opencode".into()]);
         for agent in agents {
@@ -93,11 +115,15 @@ impl App {
                 section: "Actions",
                 label: format!("New terminal ({agent}) · {here_name}"),
                 msg: Msg::NewAdhoc {
-                    path: here.clone(),
+                    path: here.to_string(),
                     agent,
                 },
             });
         }
+    }
+
+    fn palette_actions(&self, items: &mut Vec<palette::Item>) {
+        use palette::Item;
         items.push(Item {
             section: "Actions",
             label: "Add project (system dialog)".into(),
@@ -157,7 +183,10 @@ impl App {
                 msg: Msg::RestartDaemon,
             });
         }
-        // все сессии загруженных проектов → терминал
+    }
+
+    fn palette_sessions(&self, items: &mut Vec<palette::Item>) {
+        use palette::Item;
         for p in self.states.values() {
             for a in &p.assignments {
                 items.push(Item {
@@ -175,8 +204,11 @@ impl App {
                 });
             }
         }
-        // разговоры агентов текущего проекта, ещё без задания
-        if let Some(p) = self.states.get(&here) {
+    }
+
+    fn palette_earlier(&self, items: &mut Vec<palette::Item>, here: &str) {
+        use palette::Item;
+        if let Some(p) = self.states.get(here) {
             for (agent, s) in p.history.iter().filter(|(_, s)| !s.busy) {
                 items.push(Item {
                     section: "Earlier",
@@ -195,28 +227,31 @@ impl App {
                 });
             }
         }
-        items.push(Item {
-            section: "View",
-            label: "Settings & keyboard shortcuts".into(),
-            msg: Msg::OpenSettings,
-        });
-        items.push(Item {
-            section: "View",
-            label: "Inspector: show / hide".into(),
-            msg: Msg::ToggleInspector,
-        });
-        items.push(Item {
-            section: "View",
-            label: "Rail: show / hide".into(),
-            msg: Msg::ToggleRail,
-        });
-        items.push(Item {
-            section: "View",
-            label: "Density: compact / comfortable".into(),
-            msg: Msg::Pref(PrefMsg::ToggleDensity),
-        });
-        items
     }
+}
+
+fn palette_view(items: &mut Vec<palette::Item>) {
+    use palette::Item;
+    items.push(Item {
+        section: "View",
+        label: "Settings & keyboard shortcuts".into(),
+        msg: Msg::OpenSettings,
+    });
+    items.push(Item {
+        section: "View",
+        label: "Inspector: show / hide".into(),
+        msg: Msg::ToggleInspector,
+    });
+    items.push(Item {
+        section: "View",
+        label: "Rail: show / hide".into(),
+        msg: Msg::ToggleRail,
+    });
+    items.push(Item {
+        section: "View",
+        label: "Density: compact / comfortable".into(),
+        msg: Msg::Pref(PrefMsg::ToggleDensity),
+    });
 }
 
 #[cfg(test)]
