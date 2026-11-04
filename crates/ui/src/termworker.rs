@@ -4,7 +4,7 @@
 
 use crate::app::ensure_unless_failed;
 use crate::Msg;
-use protoagent_protocol::client::Connection;
+use protoagent_protocol::client::{AttachEvent, AttachStream, Connection};
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,73 @@ fn session_gone(attached: bool, waited: std::time::Duration) -> bool {
     attached || waited >= ENSURE_WAIT
 }
 
+/// Pause before the next attempt after a lost or refused connection.
+const RECONNECT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+// UI будим не чаще FRAME: на поток вывода — ~120 пересборок окна в секунду, а не на каждую порцию;
+// первая порция после тишины (эхо клавиши) уходит сразу
+const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Phases of a pane's worker. Each phase function returns the next one; `worker_loop`
+/// dispatches them.
+enum Phase {
+    /// Connect, ensure the session after a key, attach by cursor.
+    Attach,
+    /// Attached: output into `TermShared`, input and resizes to the PTY. The instant is
+    /// when the attach started (restore profiling).
+    Stream(AttachStream, std::time::Instant),
+    /// Wait, then attach again.
+    Backoff(std::time::Duration),
+    /// The agent exited with this status: wait for a key or an outside restart.
+    Exited(String),
+    /// The session was deleted: close the pane.
+    Gone,
+    /// The subscription or the command channel is closed.
+    Done,
+}
+
+/// A failed attach: a session not found is gone, or still starting (see `session_gone`);
+/// any other error retries after `RECONNECT`.
+fn attach_failed(not_found: bool, attached: bool, waited: std::time::Duration) -> Phase {
+    match not_found {
+        // сессию удалили (из CLI, другим окном) — панель закрывается сама
+        true if session_gone(attached, waited) => Phase::Gone,
+        true => Phase::Backoff(std::time::Duration::from_millis(100)),
+        false => Phase::Backoff(RECONNECT),
+    }
+}
+
+/// After the agent exited only a key (not a resize wake) resumes it, and never a failed one.
+fn resumes_after_exit(cmd: &TermCmd, status: &str) -> bool {
+    matches!(cmd, TermCmd::Input(_)) && key_resumes(status)
+}
+
+/// How long the stream phase sleeps: until the pending frame is due, else 500 ms to notice
+/// the subscription closing; never past a synchronized-output deadline.
+fn stream_wait(
+    frame_left: Option<std::time::Duration>,
+    until_sync: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let wait = frame_left.unwrap_or(std::time::Duration::from_millis(500));
+    until_sync.map_or(wait, |t| wait.min(t))
+}
+
+/// Worker state that outlives a single connection.
+struct Worker {
+    id: String,
+    workdir: String,
+    shared: Arc<Mutex<TermShared>>,
+    cmd_rx: crossbeam_channel::Receiver<TermCmd>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    /// Log offset to reattach after.
+    cursor: u64,
+    /// A key was typed: the next attach ensures the session first.
+    restart_ok: bool,
+    /// An attach succeeded once: not found now means deleted.
+    attached: bool,
+    opened: std::time::Instant,
+}
+
 /// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
     id: String,
@@ -83,64 +150,83 @@ fn worker_loop(
     cmd_rx: crossbeam_channel::Receiver<TermCmd>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
 ) {
-    use protoagent_protocol::client::AttachEvent;
-    let mut cursor: u64 = 0;
-    let mut restart_ok = false;
-    let mut attached = false;
-    let opened = std::time::Instant::now();
-    // подписка снята (ушли с экрана/открыли другую сессию) → tx закрыт → выходим
-    while !tx.is_closed() {
-        let Ok(mut conn) = Connection::connect() else {
-            let _ = tx.send(Msg::TermConn(id.clone(), Conn::Lost));
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            continue;
+    let mut w = Worker {
+        id,
+        workdir,
+        shared,
+        cmd_rx,
+        tx,
+        cursor: 0,
+        restart_ok: false,
+        attached: false,
+        opened: std::time::Instant::now(),
+    };
+    let mut phase = Phase::Attach;
+    loop {
+        phase = match phase {
+            // подписка снята (ушли с экрана/открыли другую сессию) → tx закрыт → выходим
+            Phase::Attach if w.tx.is_closed() => return,
+            Phase::Attach => w.attach(),
+            Phase::Stream(stream, t_attach) => w.stream(stream, t_attach),
+            Phase::Backoff(pause) => {
+                std::thread::sleep(pause);
+                Phase::Attach
+            }
+            Phase::Exited(status) => w.exited(&status),
+            Phase::Gone => {
+                let _ = w.tx.send(Msg::ClosePane(Some(w.id.clone())));
+                return;
+            }
+            Phase::Done => return,
         };
-        if restart_ok {
-            let _ = ensure_unless_failed(&workdir, &id);
+    }
+}
+
+impl Worker {
+    fn attach(&mut self) -> Phase {
+        let Ok(mut conn) = Connection::connect() else {
+            let _ = self.tx.send(Msg::TermConn(self.id.clone(), Conn::Lost));
+            return Phase::Backoff(RECONNECT);
+        };
+        if self.restart_ok {
+            let _ = ensure_unless_failed(&self.workdir, &self.id);
         }
         let t_attach = std::time::Instant::now();
-        let mut fed = 0usize;
-        let mut stream = match conn.attach_at(&id, cursor) {
-            Ok(s) => s,
-            // сессию удалили (из CLI, другим окном) — панель закрывается сама
-            Err(e) if protoagent_protocol::is_not_found(&e) => {
-                if session_gone(attached, opened.elapsed()) {
-                    let _ = tx.send(Msg::ClosePane(Some(id.clone())));
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
+        match conn.attach_at(&self.id, self.cursor) {
+            Ok(stream) => {
+                self.attached = true;
+                Phase::Stream(stream, t_attach)
             }
-            Err(_) => {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                continue;
-            }
-        };
-        attached = true;
-        // новый коннект — PTY должен узнать актуальный размер
-        if let Some((c, r)) = {
-            let s = shared.lock().unwrap();
-            Some((s.cols() as u16, s.rows() as u16))
-        } {
-            let _ = stream.send_resize(c, r);
+            Err(e) => attach_failed(
+                protoagent_protocol::is_not_found(&e),
+                self.attached,
+                self.opened.elapsed(),
+            ),
         }
-        // UI будим не чаще FRAME: на поток вывода — ~120 пересборок окна в секунду, а не на каждую порцию;
-        // первая порция после тишины (эхо клавиши) уходит сразу
-        const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+    }
+
+    fn stream(&mut self, mut stream: AttachStream, t_attach: std::time::Instant) -> Phase {
+        let (id, shared, tx) = (&self.id, &self.shared, &self.tx);
+        // новый коннект — PTY должен узнать актуальный размер
+        let (c, r) = {
+            let s = shared.lock().unwrap();
+            (s.cols() as u16, s.rows() as u16)
+        };
+        let _ = stream.send_resize(c, r);
+        let mut fed = 0usize;
         let mut dirty = false;
         let mut last_sent = std::time::Instant::now() - FRAME;
-        let mut exit_status = String::new();
-        let exited = loop {
+        let next = loop {
             loop {
-                match cmd_rx.try_recv() {
+                match self.cmd_rx.try_recv() {
                     Ok(TermCmd::Input(d)) => {
-                        restart_ok = true;
+                        self.restart_ok = true;
                         let _ = stream.send_input(&d);
                     }
                     Ok(TermCmd::Wake) => {}
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     // иначе wait_ready возвращался бы сразу — холостой цикл
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => return Phase::Done,
                 }
             }
             if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
@@ -153,7 +239,7 @@ fn worker_loop(
             // кусками — отрисовка не ждёт lock весь реплей
             if !out.is_empty() {
                 fed += out.len();
-                termw::feed_chunks(&shared, &out);
+                termw::feed_chunks(shared, &out);
                 dirty = true;
             }
             if dirty && last_sent.elapsed() >= FRAME {
@@ -185,31 +271,26 @@ fn worker_loop(
                     s.focused = focused;
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
-                    exit_status.clone_from(&status);
                     let _ = tx.send(Msg::TermConn(
                         id.clone(),
                         Conn::Exited {
-                            status,
+                            status: status.clone(),
                             code: exit_code,
                         },
                     ));
-                    break true;
+                    break Phase::Exited(status);
                 }
                 Ok(None) => {}
                 Err(_) => {
                     let _ = tx.send(Msg::TermConn(id.clone(), Conn::Lost));
-                    break false;
+                    break Phase::Backoff(RECONNECT);
                 }
             }
             if tx.is_closed() {
-                return;
+                return Phase::Done;
             }
             // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
-            let mut wait = if dirty {
-                FRAME.saturating_sub(last_sent.elapsed())
-            } else {
-                std::time::Duration::from_millis(500)
-            };
+            let frame_left = dirty.then(|| FRAME.saturating_sub(last_sent.elapsed()));
             // a synchronized update without its ESU is shown at the deadline
             let deadline = {
                 let mut s = shared.lock().unwrap();
@@ -218,50 +299,51 @@ fn worker_loop(
                 }
                 s.sync_deadline()
             };
-            if let Some(t) = deadline {
-                wait = wait.min(t.saturating_duration_since(std::time::Instant::now()));
-            }
-            stream.wait_ready(&cmd_rx, wait);
+            let until_sync =
+                deadline.map(|t| t.saturating_duration_since(std::time::Instant::now()));
+            stream.wait_ready(&self.cmd_rx, stream_wait(frame_left, until_sync));
         };
         if dirty {
             let _ = tx.send(Msg::TermOutput(id.clone()));
         }
-        cursor = stream.cursor;
-        drop(stream);
-        if !exited {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            continue;
-        }
-        // the agent exited: a key resumes it unless it failed; an outside Restart makes it
-        // running again
+        self.cursor = stream.cursor;
+        next
+    }
+
+    /// The agent exited: a key resumes it unless it failed; an outside Restart makes it
+    /// running again.
+    fn exited(&mut self, status: &str) -> Phase {
         loop {
-            match cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
-                Ok(TermCmd::Wake) => {}
-                Ok(TermCmd::Input(_)) if !key_resumes(&exit_status) => {}
-                Ok(TermCmd::Input(_)) => {
-                    restart_ok = true;
-                    let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connecting));
-                    break;
+            match self.cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(cmd) if !resumes_after_exit(&cmd, status) => {}
+                Ok(_) => {
+                    self.restart_ok = true;
+                    let _ = self
+                        .tx
+                        .send(Msg::TermConn(self.id.clone(), Conn::Connecting));
+                    return Phase::Attach;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    if tx.is_closed() {
-                        return;
+                    if self.tx.is_closed() {
+                        return Phase::Done;
                     }
-                    let running = Connection::connect()
-                        .and_then(|mut c| c.list())
-                        .map(|l| {
-                            l.iter().any(|i| {
-                                i.name == id && i.status == protoagent_protocol::Status::Running
-                            })
-                        })
-                        .unwrap_or(false);
-                    if running {
-                        break;
+                    if self.running() {
+                        return Phase::Attach;
                     }
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Phase::Done,
             }
         }
+    }
+
+    fn running(&self) -> bool {
+        Connection::connect()
+            .and_then(|mut c| c.list())
+            .map(|l| {
+                l.iter()
+                    .any(|i| i.name == self.id && i.status == protoagent_protocol::Status::Running)
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -310,5 +392,42 @@ mod tests {
         assert!(!session_gone(false, Duration::ZERO));
         assert!(session_gone(false, ENSURE_WAIT));
         assert!(session_gone(true, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_failed_attach_closes_waits_or_reconnects() {
+        assert!(matches!(
+            attach_failed(true, true, Duration::ZERO),
+            Phase::Gone
+        ));
+        assert!(matches!(
+            attach_failed(true, false, ENSURE_WAIT),
+            Phase::Gone
+        ));
+        assert!(matches!(
+            attach_failed(true, false, Duration::ZERO),
+            Phase::Backoff(d) if d < RECONNECT
+        ));
+        assert!(matches!(
+            attach_failed(false, true, ENSURE_WAIT),
+            Phase::Backoff(RECONNECT)
+        ));
+    }
+
+    #[test]
+    fn only_a_key_resumes_after_exit() {
+        let key = TermCmd::Input(b"x".to_vec());
+        assert!(resumes_after_exit(&key, "stopped"));
+        assert!(!resumes_after_exit(&key, "failed"));
+        assert!(!resumes_after_exit(&TermCmd::Wake, "stopped"));
+    }
+
+    #[test]
+    fn the_stream_sleeps_until_the_frame_or_the_sync_deadline() {
+        let ms = Duration::from_millis;
+        assert_eq!(stream_wait(None, None), ms(500));
+        assert_eq!(stream_wait(Some(ms(3)), None), ms(3));
+        assert_eq!(stream_wait(None, Some(ms(40))), ms(40));
+        assert_eq!(stream_wait(Some(ms(3)), Some(ms(1))), ms(1));
     }
 }
