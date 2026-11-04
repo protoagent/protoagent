@@ -31,12 +31,12 @@ impl App {
                     Ok("settings") => Task::done(Msg::OpenSettings),
                     Ok("shortcuts") => Task::done(Msg::OpenSettings)
                         .chain(Task::done(Msg::SettingsGo(SettingsPage::Shortcuts))),
-                    Ok("queue") => Task::done(Msg::ToggleQueue),
+                    Ok("queue") => Task::done(Msg::Queue(QueueMsg::Toggle)),
                     Ok("keys") => Task::done(Msg::ToggleKeys),
                     Ok("launch") => Task::done(Msg::OpenLaunch),
-                    Ok(d) if d.starts_with("peek:") => {
-                        Task::done(Msg::PeekAt(SessionKey::local(&d["peek:".len()..])))
-                    }
+                    Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
+                        SessionKey::local(&d["peek:".len()..]),
+                    ))),
                     Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
                         let (tab, path) = d.split_once(':').unwrap_or((d, ""));
                         let tab = if tab == "roles" {

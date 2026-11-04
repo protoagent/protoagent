@@ -393,7 +393,7 @@ fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Sta
     let (project, session) = (p.key(), p.key().session(&a.id));
     match (state, pr) {
         (SessionState::Error, _) => Msg::RestartAssignment { project, session },
-        (SessionState::Waiting, _) => Msg::PeekAt(session),
+        (SessionState::Waiting, _) => Msg::Queue(QueueMsg::Peek(session)),
         (SessionState::Ready, Some(s)) => Msg::OpenUrl(s.url.clone()),
         _ => Msg::OpenTerminal { project, session },
     }
@@ -604,7 +604,7 @@ mod tests {
         ));
         assert!(matches!(
             action(SessionState::Waiting, &p, &a, None),
-            Msg::PeekAt(s) if s == SessionKey::local("s1")
+            Msg::Queue(QueueMsg::Peek(s)) if s == SessionKey::local("s1")
         ));
         assert!(matches!(
             action(SessionState::Ready, &p, &a, None),

@@ -34,6 +34,7 @@ use inspector::mb;
 use project::{project, session_label};
 use prs::prs;
 pub use queue::overlay;
+pub(crate) use queue::{QueueMsg, QueueUi};
 use rail::rail;
 use terminal::terminals;
 

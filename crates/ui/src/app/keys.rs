@@ -43,9 +43,9 @@ impl App {
                 let (project, session) = self.selected.clone()?;
                 Some(Msg::OpenTerminal { project, session })
             }
-            Action::NextNeedsMe => Some(Msg::PeekStep(1)),
-            Action::PrevNeedsMe => Some(Msg::PeekStep(-1)),
-            Action::Queue => Some(Msg::ToggleQueue),
+            Action::NextNeedsMe => Some(Msg::Queue(QueueMsg::Step(1))),
+            Action::PrevNeedsMe => Some(Msg::Queue(QueueMsg::Step(-1))),
+            Action::Queue => Some(Msg::Queue(QueueMsg::Toggle)),
             Action::SessionPrs => {
                 let (p, a) = self.inspected()?;
                 Some(Msg::Pr(PrMsg::Open {
@@ -55,14 +55,16 @@ impl App {
             }
             Action::OpenPeek => {
                 let (_, s) = self.selected.clone()?;
-                Some(Msg::PeekAt(s))
+                Some(Msg::Queue(QueueMsg::Peek(s)))
             }
-            Action::Close => (self.overlay != Overlay::Closed).then_some(Msg::OverlayClose),
+            Action::Close => {
+                (self.queue.overlay != Overlay::Closed).then_some(Msg::Queue(QueueMsg::Close))
+            }
             Action::PickAnswer => {
                 let (key, _) = self.peek_options().into_iter().nth(h.n as usize - 1)?;
-                Some(Msg::PeekSend(key))
+                Some(Msg::Queue(QueueMsg::Send(key)))
             }
-            Action::SendReply => Some(Msg::PeekSubmit),
+            Action::SendReply => Some(Msg::Queue(QueueMsg::Submit)),
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
             Action::Search => Some(Msg::PaletteOpen),
@@ -102,7 +104,7 @@ impl App {
 
     /// An overlay takes the keys from a terminal under it.
     fn key_ctx(&self) -> Ctx {
-        match &self.overlay {
+        match &self.queue.overlay {
             Overlay::Peek(_) => Ctx::Peek,
             Overlay::Queue => Ctx::Queue,
             Overlay::Closed => match self.screen {
@@ -344,7 +346,7 @@ mod tests {
         let cs = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
         assert_eq!(
             msg(&app, Key::Character("Q".into()), cs),
-            Some(format!("{:?}", Msg::ToggleQueue))
+            Some(format!("{:?}", Msg::Queue(QueueMsg::Toggle)))
         );
     }
 
@@ -355,9 +357,9 @@ mod tests {
             ..app()
         };
         assert_eq!(app.key_ctx(), Ctx::Terminal);
-        app.overlay = Overlay::Queue;
+        app.queue.overlay = Overlay::Queue;
         assert_eq!(app.key_ctx(), Ctx::Queue);
-        app.overlay = Overlay::Peek(SessionKey::local("s"));
+        app.queue.overlay = Overlay::Peek(SessionKey::local("s"));
         assert_eq!(app.key_ctx(), Ctx::Peek);
     }
 
@@ -371,9 +373,9 @@ mod tests {
             ..app()
         };
         assert!(msg(&app, close(), mods).is_some());
-        app.overlay = Overlay::Peek(SessionKey::local("s"));
+        app.queue.overlay = Overlay::Peek(SessionKey::local("s"));
         assert!(msg(&app, close(), mods).is_none());
-        app.overlay = Overlay::Queue;
+        app.queue.overlay = Overlay::Queue;
         assert!(msg(&app, close(), mods).is_none());
     }
 
@@ -384,7 +386,7 @@ mod tests {
             ..app()
         };
         assert_eq!(app.key_ctx(), Ctx::Pr);
-        app.overlay = Overlay::Queue;
+        app.queue.overlay = Overlay::Queue;
         assert_eq!(app.key_ctx(), Ctx::Queue);
     }
 

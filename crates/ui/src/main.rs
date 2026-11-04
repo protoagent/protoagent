@@ -29,6 +29,7 @@ use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;
 use std::collections::{BTreeMap, HashMap};
 use termworker::{debug, term_cmd, Conn, TermCmd};
+use views::QueueMsg;
 pub use workspace::{TermScreen, Workspace};
 
 // ═══ модель ═══
@@ -212,22 +213,8 @@ pub enum Msg {
     Pr(PrMsg),
     /// a node's answer to `github`; Err = no daemon
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
-    /// header button: open / close the queue
-    ToggleQueue,
-    OverlayClose,
-    QueueFilter(Option<data::SessionState>),
-    /// peek a session
-    PeekAt(SessionKey),
-    /// next (+1) / previous (-1) of `needs_me`, in peek
-    PeekStep(i32),
-    PeekScreen(SessionKey, Vec<protoagent_protocol::ScreenLine>),
-    /// an answer button: the option's key goes to the agent
-    PeekSend(String),
-    PeekReply(String),
-    /// Enter: send the reply; not waiting — open the terminal
-    PeekSubmit,
-    /// session, the reply text, why it was not sent
-    PeekReplyFailed(SessionKey, String, String),
+    /// the queue and peek overlay, handled by `App::handle_queue`
+    Queue(QueueMsg),
     // демон
     StartDaemon,
     RestartDaemon,
@@ -354,14 +341,8 @@ pub struct App {
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
     /// screen tail of the inspected errored session: (run key, lines)
     pub insp_tail: (String, Vec<(String, bool)>),
-    pub overlay: Overlay,
-    /// queue chip: None = all
-    pub queue_filter: Option<data::SessionState>,
-    pub peek_reply: String,
-    /// last screen of the peeked session: (id, rows)
-    pub peek_screen: (Option<SessionKey>, Vec<protoagent_protocol::ScreenLine>),
-    /// an answer went out on this screen; its options are spent
-    pub peek_sent: bool,
+    /// the queue / peek overlay, its filter and the peek's reply and screen
+    pub queue: views::QueueUi,
     pub palette: palette::Palette,
     pub modal: Option<modal::Kind>,
     pub fields: modal::Fields,
@@ -409,11 +390,7 @@ impl Default for App {
             insp_open: Vec::new(),
             prs: app::PrsUi::default(),
             insp_tail: Default::default(),
-            overlay: Overlay::default(),
-            queue_filter: None,
-            peek_reply: String::new(),
-            peek_screen: Default::default(),
-            peek_sent: false,
+            queue: views::QueueUi::default(),
             palette: palette::Palette::default(),
             modal: None,
             fields: modal::Fields::default(),
@@ -783,16 +760,7 @@ impl App {
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
-            msg @ (Msg::ToggleQueue
-            | Msg::OverlayClose
-            | Msg::QueueFilter(..)
-            | Msg::PeekAt(..)
-            | Msg::PeekStep(..)
-            | Msg::PeekScreen(..)
-            | Msg::PeekSend(..)
-            | Msg::PeekReply(..)
-            | Msg::PeekSubmit
-            | Msg::PeekReplyFailed(..)) => self.handle_queue(msg),
+            Msg::Queue(m) => self.handle_queue(m),
             Msg::KeyInput(key, typed, modifiers, latin) => {
                 self.handle_key(key, typed, modifiers, latin)
             }

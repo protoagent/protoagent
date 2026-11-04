@@ -122,7 +122,7 @@ fn attention(app: &App) -> El<'_> {
             ),
             ..Default::default()
         })
-        .on_press(Msg::ToggleQueue)
+        .on_press(Msg::Queue(QueueMsg::Toggle))
         .into()
 }
 
