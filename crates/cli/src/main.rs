@@ -1,7 +1,8 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use protoagent_core::store::{project_exists, project_init};
-use protoagent_protocol::client::{sock_path, Connection};
+use protoagent_protocol::client::Connection;
+use std::path::Path;
 
 #[derive(Parser)]
 #[command(
@@ -205,9 +206,10 @@ fn abs_path(dir: &str) -> Result<String> {
 }
 
 /// Brings up the tunnel of `--node` for the commands that talk to a daemon.
-fn open_node(id: &str) -> Result<()> {
+fn open_node(home: &Path, id: &str) -> Result<()> {
     let tunnel = protoagent_core::client::tunnel::Tunnel::start(
-        protoagent_core::client::nodes::get(id)?,
+        home,
+        protoagent_core::client::nodes::get(home, id)?,
         true,
     );
     if let Err(st) = tunnel.wait_connected(std::time::Duration::from_secs(30)) {
@@ -245,39 +247,42 @@ fn print_step(
     }
 }
 
-fn node_cmd(cmd: NodeCmd) -> Result<()> {
+fn node_cmd(home: &Path, cmd: NodeCmd) -> Result<()> {
     use protoagent_core::client::nodes;
     match cmd {
         NodeCmd::Add { id, host } => {
-            if nodes::list()?.iter().any(|n| n.id == id || n.host == host) {
+            if nodes::list(home)?
+                .iter()
+                .any(|n| n.id == id || n.host == host)
+            {
                 bail!("node {id:?} or host {host:?} is already known; `protoagent node rm` first");
             }
-            let node = nodes::check(&id, &host, &mut print_step)
+            let node = nodes::check(home, &id, &host, &mut print_step)
                 .map_err(|st| anyhow::anyhow!("node {id} not added: {}", st.word()))?;
-            nodes::add(node)?;
+            nodes::add(home, node)?;
             println!("added node {id}");
         }
         NodeCmd::Rm { id } => {
-            if !nodes::remove(&id)? {
+            if !nodes::remove(home, &id)? {
                 bail!("no node {id:?}");
             }
             println!("removed node {id}");
         }
         NodeCmd::Ls => {
             println!("{:<16} {:<32} SOCKET", "ID", "HOST");
-            for n in nodes::list()? {
+            for n in nodes::list(home)? {
                 println!("{:<16} {:<32} {}", n.id, n.host, n.socket);
             }
         }
         NodeCmd::Info { id } => {
-            let n = nodes::get(&id)?;
-            let node = nodes::check(&n.id, &n.host, &mut print_step)
+            let n = nodes::get(home, &id)?;
+            let node = nodes::check(home, &n.id, &n.host, &mut print_step)
                 .map_err(|st| anyhow::anyhow!("node {id}: {}", st.word()))?;
             if node.socket != n.socket {
                 println!("note: the node's socket moved to {}", node.socket);
             }
             println!("node {id}: connected");
-            open_node(&id)?;
+            open_node(home, &id)?;
             let mut conn = connect_with_daemon_autostart()?;
             let m = protoagent_core::client::daemon::machine(&mut conn)?;
             const GB: f64 = (1u64 << 30) as f64;
@@ -318,24 +323,35 @@ impl Cmd {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // the env is read once here; the client's own daemon socket (`Connection::connect`,
+    // `connect_or_spawn`) follows the same env in protocol
+    let home = protoagent_core::paths::home();
     let remote = cli.node.is_some();
     if let Some(id) = &cli.node {
         if !cli.command.takes_node() {
             bail!("this command does not take --node");
         }
-        open_node(id)?;
+        open_node(&home, id)?;
     }
     let wd = cli.workdir.unwrap_or_else(cwd);
     let connect = connect_with_daemon_autostart;
     match cli.command {
-        Cmd::Init { name, description } => init(name, description),
+        Cmd::Init { name, description } => init(&home, name, description),
         Cmd::New {
             agent,
             name,
             dir,
             no_attach,
             worktree,
-        } => new(agent, name, dir.unwrap_or(wd), no_attach, worktree, remote),
+        } => new(
+            &home,
+            agent,
+            name,
+            dir.unwrap_or(wd),
+            no_attach,
+            worktree,
+            remote,
+        ),
         Cmd::Open { name, no_attach } => open(&mut connect()?, &wd, &name, no_attach),
         Cmd::Attach { name } => attach(&mut connect()?, &wd, &name),
         Cmd::Ls { all: true, json } => ls_projects(&mut connect()?, json),
@@ -345,16 +361,16 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Id { name } => id(&mut connect()?, &wd, &name),
         Cmd::Log { name } => log(&mut connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
-        Cmd::Sync => sync(),
+        Cmd::Sync => sync(&home),
         Cmd::Notify { .. } => Ok(()), // handled in main: it always exits 0
-        Cmd::Node { cmd } => node_cmd(cmd),
+        Cmd::Node { cmd } => node_cmd(&home, cmd),
         Cmd::NodeInfo => node_info(),
         Cmd::Daemon { restart } => daemon(restart),
     }
 }
 
 /// `init` always works on the current folder: `--workdir` is not for it.
-fn init(name: Option<String>, description: Option<String>) -> Result<()> {
+fn init(home: &Path, name: Option<String>, description: Option<String>) -> Result<()> {
     let wd = cwd();
     let info = project_init(
         &wd,
@@ -362,12 +378,13 @@ fn init(name: Option<String>, description: Option<String>) -> Result<()> {
         description.as_deref().unwrap_or(""),
     )?;
     println!("initialized protoagent project \"{}\" in {wd}", info.name);
-    protoagent_core::store::recent_add(&protoagent_core::paths::home(), &abs_path(&wd)?, &info)?;
+    protoagent_core::store::recent_add(home, &abs_path(&wd)?, &info)?;
     Ok(())
 }
 
 /// Connects only after the local checks, so a missing `init` fails without a daemon.
 fn new(
+    home: &Path,
     agent: String,
     name: Option<String>,
     workdir: String,
@@ -405,7 +422,7 @@ fn new(
     println!("launched {agent} session \"{}\" ({})", a.name, a.id);
     if !remote {
         let info = protoagent_core::store::project_load(&workdir)?;
-        protoagent_core::store::recent_add(&protoagent_core::paths::home(), &workdir, &info)?;
+        protoagent_core::store::recent_add(home, &workdir, &info)?;
     }
     if !a.worktree.is_empty() {
         println!("worktree {} on branch {}", a.worktree, a.branch);
@@ -539,8 +556,8 @@ fn signal(conn: &mut Connection, wd: &str, name: &str, sig: i32) -> Result<()> {
     Ok(())
 }
 
-fn sync() -> Result<()> {
-    let (kept, dropped) = protoagent_core::store::index_reconcile(&protoagent_core::paths::home())?;
+fn sync(home: &Path) -> Result<()> {
+    let (kept, dropped) = protoagent_core::store::index_reconcile(home)?;
     println!("index: {kept} kept, {dropped} dropped");
     Ok(())
 }
@@ -712,12 +729,6 @@ fn reattach(
             }
         }
     }
-}
-
-// sock_path используется автостартом (диагностика)
-#[allow(dead_code)]
-fn sock_path_debug() -> std::path::PathBuf {
-    sock_path()
 }
 
 #[cfg(test)]
