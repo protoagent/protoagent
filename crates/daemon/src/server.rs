@@ -416,6 +416,10 @@ fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
 }
 
 /// Потоковая передача сессии: tail → tail_end → live. Ввод от клиента → PTY.
+///
+/// Phases, in wire order: the replay (`Gap`, tail frames, `tail_end`), the status of a
+/// session that is already over, then live output with client input on its own thread,
+/// and the end (final status, unsubscribe, socket shutdown).
 fn attach_stream(
     manager: &Arc<Manager>,
     r: &mut UnixStream,
@@ -439,56 +443,108 @@ fn attach_stream(
 
     // Хвост, позиция и подписка — под локом лога: ридер сессии пишет лог и
     // делает broadcast под ним же, поэтому между хвостом и live нет дыр/дублей.
-    // Cursor = длина сохранённой истории; протух (ротация вытеснила старое,
-    // или отставание больше хвоста) → Gap + полный хвост.
-    const TAIL_MAX: u64 = 512 * 1024;
-    let (tail, stale, total, (sub_id, rx)) = {
+    let (tail, replay, total, (sub_id, rx)) = {
         let log = session.log.lock().unwrap();
         let total = log.total_len();
-        let stale = after_off > 0 && (after_off > total || total - after_off > TAIL_MAX);
-        // a client starting from a blank terminal gets the screen as it is now, not a replay
-        // that starts mid-screen without the modes set at startup; a plain reconnect keeps
-        // its terminal and gets the missed bytes. Counted into the client's cursor like
-        // output; TailEnd resets the cursor right after.
-        let tail = if after_off == 0 || stale {
-            session.screen.lock().unwrap().snapshot()
-        } else {
-            log.tail((total - after_off) as usize)
+        let replay = replay_from(after_off, total);
+        let tail = match replay {
+            Replay::Missed(n) => log.tail(n as usize),
+            Replay::Snapshot | Replay::Gap => session.screen.lock().unwrap().snapshot(),
         };
-        (tail, stale, total, session.hub.subscribe())
+        (tail, replay, total, session.hub.subscribe())
     };
-    if stale {
-        let _ = write_json(w, &AttachEvent::Gap { dropped: after_off });
-    }
-    for chunk in tail.chunks(32 * 1024) {
-        if write_frame(w, chunk, true).is_err() {
-            session.hub.unsubscribe(sub_id);
-            return;
-        }
-    }
-    let _ = write_json(w, &AttachEvent::TailEnd { offset: total });
-
-    // статус, если сессия уже завершилась
-    let status = session.status();
-    if status != Status::Running {
-        let code = session.snapshot().exit_code;
-        let _ = write_json(
-            w,
-            &AttachEvent::Status {
-                status: status.as_str().into(),
-                exit_code: code,
-            },
-        );
-        // у завершённой сессии live-событий не будет — не держим поток
+    if !send_tail(w, &tail, replay, after_off, total) || send_ended(w, &session) {
+        // the client is gone, or a finished session has no live events: no thread to hold
         session.hub.unsubscribe(sub_id);
         return;
     }
 
-    // читаем ввод/resize клиента
-    let session_for_input = Arc::clone(&session);
+    let input_thread = spawn_input(manager, &session, r, name);
+    if let Some((status, exit_code)) = stream_live(w, &rx) {
+        let _ = write_json(w, &AttachEvent::Status { status, exit_code });
+    }
+
+    session.hub.unsubscribe(sub_id);
+    // input-поток висит в read_frame, а r/w закроются только после join — без shutdown
+    // взаимная блокировка: хаб отцепил отставшего клиента, клиент ждёт данных вечно.
+    // EOF → клиент переподключается с cursor и получает Gap + хвост.
+    let _ = r.shutdown(std::net::Shutdown::Both);
+    let _ = input_thread.join();
+}
+
+/// A cursor further behind than this is stale: `Gap` + snapshot instead of the missed bytes.
+const TAIL_MAX: u64 = 512 * 1024;
+
+/// What an attach replays before live output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    /// `after_off == 0`: a client starting from a blank terminal gets the screen as it is
+    /// now, not a replay that starts mid-screen without the modes set at startup.
+    Snapshot,
+    /// The cursor is stale (past the history, or lagging more than `TAIL_MAX`, so the
+    /// bytes after it are rotated out or too many): `Gap`, then the snapshot; the client
+    /// resets its screen.
+    Gap,
+    /// A plain reconnect keeps its terminal and gets the bytes it missed.
+    Missed(u64),
+}
+
+/// The cursor is the length of the kept history (`total`, rotated segments included).
+fn replay_from(after_off: u64, total: u64) -> Replay {
+    if after_off == 0 {
+        Replay::Snapshot
+    } else if after_off > total || total - after_off > TAIL_MAX {
+        Replay::Gap
+    } else {
+        Replay::Missed(total - after_off)
+    }
+}
+
+/// Sends `Gap` (if stale), the tail in frames of at most 32 KB and `tail_end`. A snapshot
+/// counts into the client's cursor like output; `tail_end` resets the cursor right after.
+/// False when the client is gone.
+fn send_tail(w: &mut UnixStream, tail: &[u8], replay: Replay, after_off: u64, total: u64) -> bool {
+    if replay == Replay::Gap {
+        let _ = write_json(w, &AttachEvent::Gap { dropped: after_off });
+    }
+    for chunk in tail.chunks(32 * 1024) {
+        if write_frame(w, chunk, true).is_err() {
+            return false;
+        }
+    }
+    let _ = write_json(w, &AttachEvent::TailEnd { offset: total });
+    true
+}
+
+/// Sends the status of a session that is already over; true then: no live events follow.
+fn send_ended(w: &mut UnixStream, session: &crate::registry::Session) -> bool {
+    let status = session.status();
+    if status == Status::Running {
+        return false;
+    }
+    let code = session.snapshot().exit_code;
+    let _ = write_json(
+        w,
+        &AttachEvent::Status {
+            status: status.as_str().into(),
+            exit_code: code,
+        },
+    );
+    true
+}
+
+/// Reads client input and resizes: binary frames go to the PTY, JSON frames are resizes.
+/// Ends when the socket or the child is gone.
+fn spawn_input(
+    manager: &Arc<Manager>,
+    session: &Arc<crate::registry::Session>,
+    r: &UnixStream,
+    name: &str,
+) -> std::thread::JoinHandle<()> {
+    let session_for_input = Arc::clone(session);
     let reg = manager.reg.clone();
     let mut r2 = r.try_clone().expect("try_clone");
-    let input_thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name(format!("in-{name}"))
         .spawn(move || loop {
             match read_frame(&mut r2) {
@@ -509,47 +565,47 @@ fn attach_stream(
                 Err(_) => return,
             }
         })
-        .expect("spawn input thread");
+        .expect("spawn input thread")
+}
 
-    // стримим события сессии.
-    // The hub hands out PTY reads as they come — ~116 B each under a flood (`seq`), ~300k
-    // frames/s, three syscalls each: the 1024-event queue overflowed and the client was
-    // dropped about once a second. Whatever is already queued goes out as one frame.
-    const BATCH: usize = 256 << 10;
-    let mut status = None;
+/// Streams session output until its status (returned, to be sent as the last frame), the
+/// hub dropping a lagging subscriber (the channel closes: `None`) or a failed write (`None`).
+fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i32)> {
     while let Ok(ev) = rx.recv() {
-        let mut out = match ev {
+        let first = match ev {
             HubEvent::Output(data) => data,
-            HubEvent::Status(s, code) => {
-                status = Some((s, code));
-                break;
-            }
+            HubEvent::Status(s, code) => return Some((s, code)),
         };
-        while out.len() < BATCH && status.is_none() {
-            match rx.try_recv() {
-                Ok(HubEvent::Output(data)) => out.extend_from_slice(&data),
-                Ok(HubEvent::Status(s, code)) => status = Some((s, code)),
-                Err(_) => break,
-            }
-        }
+        let (out, status) = batch(first, || rx.try_recv().ok());
         if write_frame(w, &out, true).is_err() {
-            status = None;
-            break;
+            return None;
         }
         if status.is_some() {
-            break;
+            return status;
         }
     }
-    if let Some((status, exit_code)) = status {
-        let _ = write_json(w, &AttachEvent::Status { status, exit_code });
-    }
+    None
+}
 
-    session.hub.unsubscribe(sub_id);
-    // input-поток висит в read_frame, а r/w закроются только после join — без shutdown
-    // взаимная блокировка: хаб отцепил отставшего клиента, клиент ждёт данных вечно.
-    // EOF → клиент переподключается с cursor и получает Gap + хвост.
-    let _ = r.shutdown(std::net::Shutdown::Both);
-    let _ = input_thread.join();
+/// The hub hands out PTY reads as they come — ~116 B each under a flood (`seq`), ~300k
+/// frames/s, three syscalls each: the 1024-event queue overflowed and the client was
+/// dropped about once a second. Whatever is already queued goes out as one frame.
+const BATCH: usize = 256 << 10;
+
+/// Glues already queued output onto `first` while under `BATCH`; a status ends the batch
+/// and is returned so it goes out right after it.
+fn batch(
+    mut out: Vec<u8>,
+    mut queued: impl FnMut() -> Option<HubEvent>,
+) -> (Vec<u8>, Option<(String, i32)>) {
+    while out.len() < BATCH {
+        match queued() {
+            Some(HubEvent::Output(data)) => out.extend_from_slice(&data),
+            Some(HubEvent::Status(s, code)) => return (out, Some((s, code))),
+            None => break,
+        }
+    }
+    (out, None)
 }
 
 #[derive(serde::Deserialize)]
@@ -593,5 +649,51 @@ fn machine(manager: &Manager) -> protoagent_protocol::Machine {
         load1: protoagent_sys::load1(),
         uptime_s: protoagent_sys::uptime_s(),
         agents: manager.reg.running() as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_from_cursor() {
+        // a fresh client gets the screen, even from an empty log
+        assert_eq!(replay_from(0, 0), Replay::Snapshot);
+        assert_eq!(replay_from(0, 10 * TAIL_MAX), Replay::Snapshot);
+        // a reconnect gets what it missed, nothing when it is up to date
+        assert_eq!(replay_from(100, 100), Replay::Missed(0));
+        assert_eq!(replay_from(100, 150), Replay::Missed(50));
+        assert_eq!(replay_from(1, TAIL_MAX + 1), Replay::Missed(TAIL_MAX));
+        // lagging more than TAIL_MAX, or a cursor past the history (another log): stale
+        assert_eq!(replay_from(1, TAIL_MAX + 2), Replay::Gap);
+        assert_eq!(replay_from(101, 100), Replay::Gap);
+    }
+
+    fn queue(evs: Vec<HubEvent>) -> impl FnMut() -> Option<HubEvent> {
+        let mut evs = evs.into_iter();
+        move || evs.next()
+    }
+
+    #[test]
+    fn batch_glues_queued_output() {
+        let out = |d: &[u8]| HubEvent::Output(d.to_vec());
+        // an empty queue ends the batch
+        let (b, st) = batch(b"a".to_vec(), queue(vec![out(b"b"), out(b"c")]));
+        assert_eq!((b, st), (b"abc".to_vec(), None));
+        // a status ends it and output queued after it stays unread
+        let mut q = queue(vec![
+            out(b"b"),
+            HubEvent::Status("exited".into(), 3),
+            out(b"x"),
+        ]);
+        let (b, st) = batch(b"a".to_vec(), &mut q);
+        assert_eq!((b, st), (b"ab".to_vec(), Some(("exited".into(), 3))));
+        assert!(matches!(q(), Some(HubEvent::Output(d)) if d == b"x"));
+        // BATCH reached: the rest waits for the next frame (the last read may overshoot)
+        let mut q = queue(vec![out(&[0; 10]), out(b"next")]);
+        let (b, st) = batch(vec![0; BATCH - 1], &mut q);
+        assert_eq!((b.len(), st), (BATCH + 9, None));
+        assert!(q().is_some());
     }
 }
