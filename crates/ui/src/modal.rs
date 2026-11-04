@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{Msg, ProjectKey, SessionKey};
+use crate::{Msg, PrMsg, ProjectKey, RoleMsg, SessionKey};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -62,7 +62,7 @@ pub enum Kind {
 }
 
 /// Поля ввода модалки: имя (Pin/Init) и описание (Init).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fields {
     pub name: String,
     pub desc: String,
@@ -270,7 +270,11 @@ fn merge_body<'a>(
                 B::Danger,
                 false,
                 None,
-                Msg::PrMergeConfirm(node.clone(), url.to_string(), detail.clone())
+                Msg::Pr(PrMsg::MergeConfirm(
+                    node.clone(),
+                    url.to_string(),
+                    detail.clone()
+                ))
             )
             .into(),
         ),
@@ -431,12 +435,17 @@ fn role_drawer<'a>(
     };
     let mut pick = row![].spacing(SP1);
     for a in agents {
-        pick = pick.push(chip(a, None, *a == f.agent, Msg::RoleAgent(a.clone())));
+        pick = pick.push(chip(
+            a,
+            None,
+            *a == f.agent,
+            Msg::Role(RoleMsg::Agent(a.clone())),
+        ));
     }
     let ok = !f.name.trim().is_empty() && protoagent_core::roles::mem_ok(&f.mem);
     let save = |label, kind, start| {
         btn(label, kind, false, None, Msg::Noop)
-            .on_press_maybe(ok.then_some(Msg::RoleSave { start }))
+            .on_press_maybe(ok.then_some(Msg::Role(RoleMsg::Save { start })))
     };
     let mut foot = row![].spacing(SP2);
     if edit {
@@ -445,7 +454,7 @@ fn role_drawer<'a>(
         } else {
             "Delete role"
         };
-        foot = foot.push(btn(del, K::Quiet, false, None, Msg::RoleDelete));
+        foot = foot.push(btn(del, K::Quiet, false, None, Msg::Role(RoleMsg::Delete)));
     }
     let card = boxed(
         column![
@@ -463,7 +472,7 @@ fn role_drawer<'a>(
                     "Name",
                     line("e.g. PR reviewer", &f.name, Msg::ModalName)
                         .id(INPUT_ID)
-                        .on_submit(Msg::RoleSave { start: false })
+                        .on_submit(Msg::Role(RoleMsg::Save { start: false }))
                         .into()
                 ),
                 field("Agent", pick.into()),
@@ -472,7 +481,7 @@ fn role_drawer<'a>(
                     column![
                         text_editor(prompt)
                             .placeholder("What this agent does every time it starts")
-                            .on_action(Msg::RolePrompt)
+                            .on_action(|x| Msg::Role(RoleMsg::Prompt(x)))
                             .size(T_BODY)
                             .height(220)
                             .padding(SP2)
@@ -500,20 +509,20 @@ fn role_drawer<'a>(
                     "Run in its own git worktree",
                     None,
                     f.worktree,
-                    Msg::RoleWorktree(!f.worktree)
+                    Msg::Role(RoleMsg::Worktree(!f.worktree))
                 ),
                 field(
                     "Memory limit",
-                    line("no limit — 4G, 512M", &f.mem, Msg::RoleMem).into()
+                    line("no limit — 4G, 512M", &f.mem, |x| Msg::Role(RoleMsg::Mem(x))).into()
                 ),
                 if crate::data::claude_only(&f.agent) {
-                    claude_fields(&f.launch, Msg::RoleLaunch, field)
+                    claude_fields(&f.launch, |x| Msg::Role(RoleMsg::Launch(x)), field)
                 } else {
                     column![].into()
                 },
                 field(
                     "Extra arguments",
-                    line("--add-dir ../shared", &f.launch.extra_args, Msg::RoleExtra)
+                    line("--add-dir ../shared", &f.launch.extra_args, |x| Msg::Role(RoleMsg::Extra(x)))
                         .font(theme::MONO)
                         .into()
                 ),

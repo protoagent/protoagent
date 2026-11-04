@@ -15,7 +15,33 @@ use std::collections::HashSet;
 /// Lines of a CI log sent to the agent.
 const LOG_LINES: usize = 150;
 
-#[derive(Default)]
+/// PR screen messages, `Msg::Pr`: the list (search, side, cursor) and the row actions.
+#[derive(Debug, Clone)]
+pub enum PrMsg {
+    Open {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Query(String),
+    /// Open (false) / Merged (true) side of the PR screen
+    MergedTab(bool),
+    Select(usize),
+    Move(i32),
+    /// M: read the PR afresh, then ask (the node of the session, url)
+    Merge(NodeId, String),
+    MergeReady(NodeId, String, Result<github::PrDetail, String>),
+    MergeConfirm(NodeId, String, github::PrDetail),
+    Merged(NodeId, String, Result<(), String>),
+    /// L: failed job's log tail into the session
+    SendLog {
+        url: String,
+        session: SessionKey,
+    },
+    /// the log went out or failed: (PR url, session, result)
+    LogSent(String, SessionKey, Result<String, String>),
+}
+
+#[derive(Default, Debug, PartialEq)]
 pub struct PrsUi {
     pub query: String,
     /// showing the Merged side
@@ -89,38 +115,38 @@ impl App {
             .is_some_and(|(p, a)| p.dot_status(a) == data::SessionState::Waiting)
     }
 
-    pub(crate) fn handle_prs(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_prs(&mut self, msg: PrMsg) -> Task<Msg> {
         match msg {
-            Msg::OpenPrs { project, session } => {
+            PrMsg::Open { project, session } => {
                 self.set_overlay(Overlay::Closed);
                 self.selected = Some((project.clone(), session.clone()));
                 self.screen = Screen::Prs(project, session);
                 self.prs = PrsUi::default();
             }
-            Msg::PrQuery(q) => {
+            PrMsg::Query(q) => {
                 self.prs.query = q;
                 self.prs.sel = 0;
             }
-            Msg::PrMergedTab(m) => {
+            PrMsg::MergedTab(m) => {
                 self.prs.merged = m;
                 self.prs.sel = 0;
             }
-            Msg::PrSelect(i) => self.prs.sel = i,
-            Msg::PrMove(d) => {
+            PrMsg::Select(i) => self.prs.sel = i,
+            PrMsg::Move(d) => {
                 if let Screen::Prs(_, s) = &self.screen {
                     let last = self.pr_rows(s).len().saturating_sub(1) as i32;
                     self.prs.sel = (self.prs.sel as i32 + d).clamp(0, last) as usize;
                 }
             }
             // the node of the session merges, with its own token
-            Msg::PrMerge(node, url) => {
+            PrMsg::Merge(node, url) => {
                 let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
                     move || call(&d, |c| protoagent_core::client::daemon::github_pr(c, &u)),
-                    move |r| Msg::PrMergeReady(node, url, r),
+                    move |r| Msg::Pr(PrMsg::MergeReady(node, url, r)),
                 );
             }
-            Msg::PrMergeReady(node, url, r) => match r.and_then(|d| match d.merge_blocker() {
+            PrMsg::MergeReady(node, url, r) => match r.and_then(|d| match d.merge_blocker() {
                 Some(why) => Err(why),
                 None => Ok(d),
             }) {
@@ -141,7 +167,7 @@ impl App {
                 }
                 Err(e) => self.push_event(&format!("can't merge: {e}"), None),
             },
-            Msg::PrMergeConfirm(node, url, detail) => {
+            PrMsg::MergeConfirm(node, url, detail) => {
                 self.modal = None;
                 let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
@@ -150,10 +176,10 @@ impl App {
                             protoagent_core::client::daemon::github_merge(c, &u, &detail.head_oid)
                         })
                     },
-                    move |r| Msg::PrMerged(node, url, r),
+                    move |r| Msg::Pr(PrMsg::Merged(node, url, r)),
                 );
             }
-            Msg::PrMerged(node, url, r) => match r {
+            PrMsg::Merged(node, url, r) => match r {
                 Ok(()) => {
                     // refetch on the next poll
                     let cache = self.nodes.get_mut(&node).map(|n| &mut n.gh.cache);
@@ -166,7 +192,7 @@ impl App {
                 }
                 Err(e) => self.push_event(&format!("merge failed: {e}"), None),
             },
-            Msg::PrSendLog { url, session } => {
+            PrMsg::SendLog { url, session } => {
                 if self.answering(&session) {
                     self.push_event("the session is waiting for an answer: log not sent", None);
                     return Task::none();
@@ -178,14 +204,13 @@ impl App {
                 let d = Daemon::for_node(&session.node);
                 return perform(
                     move || send_log(&d, &u, &sid),
-                    move |r| Msg::PrLogSent(url, session, r),
+                    move |r| Msg::Pr(PrMsg::LogSent(url, session, r)),
                 );
             }
-            Msg::PrLogSent(url, session, r) => {
+            PrMsg::LogSent(url, session, r) => {
                 self.prs.sending.remove(&url);
                 return Task::done(Msg::Done(r, Some(session)));
             }
-            _ => {}
         }
         Task::none()
     }
@@ -221,11 +246,50 @@ mod tests {
     use protoagent_core::store::Assignment;
     use protoagent_protocol::SessionInfo;
 
+    /// The list messages change `App::prs` alone: not the screen, the selection or ui.json.
+    #[test]
+    fn list_msgs_touch_only_the_pr_screen_state() {
+        let on = |sel| PrsUi {
+            sel,
+            ..Default::default()
+        };
+        type Change = fn(&mut PrsUi);
+        let cases: [(PrMsg, Change); 4] = [
+            (PrMsg::Query("x".into()), |p| {
+                p.query = "x".into();
+                p.sel = 0
+            }),
+            (PrMsg::MergedTab(true), |p| {
+                p.merged = true;
+                p.sel = 0
+            }),
+            (PrMsg::Select(1), |p| p.sel = 1),
+            // no rows: the cursor stays in range
+            (PrMsg::Move(1), |p| p.sel = 0),
+        ];
+        for (msg, change) in cases {
+            let screen = Screen::Prs(ProjectKey::local("/p"), SessionKey::local("s"));
+            let mut app = App {
+                screen: screen.clone(),
+                prs: on(2),
+                ..App::default()
+            };
+            let before = app.ui_state();
+            let mut want = on(2);
+            change(&mut want);
+            let _ = app.update(Msg::Pr(msg.clone()));
+            assert_eq!(app.prs, want, "{msg:?}");
+            assert_eq!(app.screen, screen, "{msg:?}");
+            assert_eq!(app.selected, None, "{msg:?}");
+            assert_eq!(app.ui_state(), before, "{msg:?}");
+        }
+    }
+
     #[test]
     fn finished_log_can_be_sent_again() {
         let mut app = App::default();
         app.prs.sending.insert("u".into());
-        let _ = app.handle_prs(Msg::PrLogSent(
+        let _ = app.handle_prs(PrMsg::LogSent(
             "u".into(),
             SessionKey::local("s"),
             Ok(String::new()),

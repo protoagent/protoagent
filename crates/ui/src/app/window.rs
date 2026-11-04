@@ -31,12 +31,12 @@ impl App {
                     Ok("settings") => Task::done(Msg::OpenSettings),
                     Ok("shortcuts") => Task::done(Msg::OpenSettings)
                         .chain(Task::done(Msg::SettingsGo(SettingsPage::Shortcuts))),
-                    Ok("queue") => Task::done(Msg::ToggleQueue),
+                    Ok("queue") => Task::done(Msg::Queue(QueueMsg::Toggle)),
                     Ok("keys") => Task::done(Msg::ToggleKeys),
                     Ok("launch") => Task::done(Msg::OpenLaunch),
-                    Ok(d) if d.starts_with("peek:") => {
-                        Task::done(Msg::PeekAt(SessionKey::local(&d["peek:".len()..])))
-                    }
+                    Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
+                        SessionKey::local(&d["peek:".len()..]),
+                    ))),
                     Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
                         let (tab, path) = d.split_once(':').unwrap_or((d, ""));
                         let tab = if tab == "roles" {
@@ -50,19 +50,19 @@ impl App {
                     // `prs:<path>#<id>`: the PR screen of a session
                     Ok(d) if d.starts_with("prs:") => {
                         let (path, id) = d["prs:".len()..].split_once('#').unwrap_or(("", ""));
-                        Task::done(Msg::OpenPrs {
+                        Task::done(Msg::Pr(PrMsg::Open {
                             project: ProjectKey::local(path),
                             session: SessionKey::local(id),
-                        })
+                        }))
                     }
                     // `role:<path>[#<role id>]`: the role editor, a new role without an id
                     Ok(d) if d.starts_with("role:") => {
                         let spec = &d["role:".len()..];
                         let (path, id) = spec.split_once('#').unwrap_or((spec, ""));
-                        Task::done(Msg::ModalRole {
+                        Task::done(Msg::Role(RoleMsg::Edit {
                             project: ProjectKey::local(path),
                             role: (!id.is_empty()).then(|| id.to_string()),
-                        })
+                        }))
                     }
                     Ok("select") => {
                         // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)

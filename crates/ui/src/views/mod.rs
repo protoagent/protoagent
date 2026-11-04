@@ -2,7 +2,10 @@
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
-use crate::{App, Conn, InspectorTab, Msg, ProjectKey, Screen, SessionKey, TermScreen};
+use crate::{
+    App, Conn, InspectorTab, LayoutMsg, Msg, PrMsg, ProjectKey, RoleMsg, Screen, SessionKey,
+    TermScreen,
+};
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
 use iced::{Alignment, Element, Length, Padding};
@@ -31,6 +34,7 @@ use inspector::mb;
 use project::{project, session_label};
 use prs::prs;
 pub use queue::overlay;
+pub(crate) use queue::{QueueMsg, QueueUi};
 use rail::rail;
 use terminal::terminals;
 
@@ -53,7 +57,7 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Settings(page) => settings::settings(app, *page),
     };
     let mut main = Row::new().height(Length::Fill);
-    if app.rail_open {
+    if app.layout.rail_open {
         main = main.push(rail(app));
         // граница-ручка: курсор «↔», тянется мышью
         main = main.push(drag_handle(true));
@@ -85,16 +89,17 @@ pub fn shell(app: &App) -> El<'_> {
             .height(Length::Fill),
     );
     // Settings takes the whole centre, like a tab of its own
-    if app.inspector_open && !matches!(app.screen, Screen::Settings(_)) {
+    if app.layout.inspector_open && !matches!(app.screen, Screen::Settings(_)) {
         main = main.push(drag_handle(false));
         main = main.push(inspector(app));
     }
     // обёртка постоянна (дерево виджетов не меняется); движение слушаем только во время перетаскивания
-    let mut main = iced::widget::mouse_area(main).on_release(Msg::PanelDrag(None));
-    if app.panel_drag.is_some() {
+    let mut main =
+        iced::widget::mouse_area(main).on_release(Msg::Layout(LayoutMsg::PanelDrag(None)));
+    if app.layout.panel_drag.is_some() {
         main = main
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
-            .on_move(Msg::RailResize);
+            .on_move(|p| Msg::Layout(LayoutMsg::Resize(p)));
     }
     container(column![header(app), components::hline(), main,])
         .width(Length::Fill)
@@ -120,7 +125,7 @@ fn drag_handle<'a>(left: bool) -> El<'a> {
             .height(Length::Fill),
     )
     .interaction(iced::mouse::Interaction::ResizingHorizontally)
-    .on_press(Msg::PanelDrag(Some(left)))
+    .on_press(Msg::Layout(LayoutMsg::PanelDrag(Some(left))))
     .into()
 }
 

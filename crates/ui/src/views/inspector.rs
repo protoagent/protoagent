@@ -35,7 +35,7 @@ pub(super) fn inspector(app: &App) -> El<'_> {
         .into(),
     };
     container(body)
-        .width(app.insp_w)
+        .width(app.layout.insp_w)
         .height(Length::Fill)
         .into()
 }
@@ -458,10 +458,10 @@ fn pr_card<'a>(
         legend
     ]
     .spacing(SP3);
-    let all_prs = Msg::OpenPrs {
+    let all_prs = Msg::Pr(PrMsg::Open {
         project: p.key(),
         session: p.key().session(&a.id),
-    };
+    });
     let statuses: Vec<&Status> = prs.iter().map(|x| x.st).collect();
     let classes: Vec<Class> = prs.iter().map(|x| x.class).collect();
     let todo = todo_lines(&statuses, &classes, need);
