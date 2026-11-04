@@ -735,7 +735,7 @@ impl App {
     }
 
     fn refresh(&self, project: &ProjectKey) -> Task<Msg> {
-        let (d, path) = (self.daemon.clone(), project.path.clone());
+        let (d, path) = (Daemon::for_node(&project.node), project.path.clone());
         perform(
             move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
             |r| match r {
@@ -774,7 +774,7 @@ impl App {
             }));
         }
         for t in self.ws.terms.values() {
-            subs.push(termworker::subscription(t, &self.daemon));
+            subs.push(termworker::subscription(t));
         }
         Subscription::batch(subs)
     }
@@ -987,7 +987,7 @@ impl App {
             let (path, id, d) = (
                 project.path.clone(),
                 session.id.clone(),
-                self.daemon.clone(),
+                Daemon::for_node(&session.node),
             );
             if !projects.contains(&project) {
                 projects.push(project);

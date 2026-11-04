@@ -489,8 +489,8 @@ impl App {
         menu_options(&lines)
     }
 
-    fn fetch_screen(d: crate::Daemon, session: SessionKey) -> Task<Msg> {
-        let name = session.id.clone();
+    fn fetch_screen(session: SessionKey) -> Task<Msg> {
+        let (name, d) = (session.id.clone(), crate::Daemon::for_node(&session.node));
         crate::perform(
             move || {
                 d.connect()
@@ -505,20 +505,14 @@ impl App {
     /// Called on every tick: keeps the peeked screen fresh.
     pub(crate) fn peek_poll(&self) -> Task<Msg> {
         match &self.overlay {
-            Overlay::Peek(id) => Self::fetch_screen(self.daemon.clone(), id.clone()),
+            Overlay::Peek(s) => Self::fetch_screen(s.clone()),
             _ => Task::none(),
         }
     }
 
     /// `keep`: the reply text to hand back if sending fails.
-    fn send_input(
-        d: crate::Daemon,
-        session: SessionKey,
-        data: Vec<u8>,
-        enter: bool,
-        keep: String,
-    ) -> Task<Msg> {
-        let i = session.id.clone();
+    fn send_input(session: SessionKey, data: Vec<u8>, enter: bool, keep: String) -> Task<Msg> {
+        let (i, d) = (session.id.clone(), crate::Daemon::for_node(&session.node));
         crate::perform(
             move || {
                 let mut c = d.connect()?;
@@ -563,7 +557,7 @@ impl App {
                     self.peek_screen = Default::default();
                 }
                 self.set_overlay(Overlay::Peek(s.clone()));
-                return Self::fetch_screen(self.daemon.clone(), s);
+                return Self::fetch_screen(s);
             }
             Msg::PeekStep(d) => {
                 let list = self.needs_list();
@@ -590,7 +584,6 @@ impl App {
                     // the menu is spent until the next screen: a double press sends nothing
                     self.peek_sent = true;
                     return Self::send_input(
-                        self.daemon.clone(),
                         s,
                         key.into_bytes(),
                         false,
@@ -615,7 +608,6 @@ impl App {
                 let text = std::mem::take(&mut self.peek_reply);
                 if !text.trim().is_empty() {
                     return Self::send_input(
-                        self.daemon.clone(),
                         s,
                         text.clone().into_bytes(),
                         true,

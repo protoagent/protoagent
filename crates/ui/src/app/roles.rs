@@ -156,7 +156,7 @@ impl App {
                 if !self.role_starting.insert(role.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile
                 }
-                let (p2, r2, d) = (project.path.clone(), role.clone(), self.daemon.clone());
+                let (p2, r2, d) = (project.path.clone(), role.clone(), Daemon::for_node(&project.node));
                 perform(
                     move || start_role(&d, &p2, &r2).map_err(|e| format!("{e:#}")),
                     move |r| Msg::RoleStarted {

@@ -902,7 +902,7 @@ impl App {
         if !tail_stale(&self.insp_tail, &key) {
             return Task::none();
         }
-        let (name, d) = (a.id.clone(), self.daemon.clone());
+        let (name, d) = (a.id.clone(), crate::Daemon::for_node(&p.key().node));
         self.insp_tail = (key.clone(), Vec::new());
         crate::perform(
             move || {

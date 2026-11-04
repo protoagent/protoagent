@@ -176,7 +176,8 @@ impl App {
                 if !self.prs.sending.insert(url.clone()) {
                     return Task::none();
                 }
-                let (u, sid, d) = (url.clone(), session.id.clone(), self.daemon.clone());
+                let (u, sid) = (url.clone(), session.id.clone());
+                let d = Daemon::for_node(&session.node);
                 return perform(
                     move || send_log(&d, &u, &sid),
                     move |r| Msg::PrLogSent(url, session, r),

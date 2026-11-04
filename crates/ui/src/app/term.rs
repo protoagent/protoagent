@@ -14,7 +14,7 @@ impl App {
                     let s = t.shared.lock().unwrap();
                     (s.cols() as u16, s.rows() as u16)
                 };
-                let (id, d) = (t.session.id.clone(), self.daemon.clone());
+                let (id, d) = (t.session.id.clone(), Daemon::for_node(&t.session.node));
                 // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
                 perform(
                     move || {
