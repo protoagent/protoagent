@@ -32,10 +32,12 @@ pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
 
 pub fn run() -> anyhow::Result<()> {
     // private home (logs, socket) before anything is created in it
-    protoagent_core::paths::ensure_home()?;
+    // the env is read once here; everything below gets this home explicitly
+    let home = protoagent_core::paths::home();
+    protoagent_core::paths::ensure_home(&home)?;
     // до любых действий с сокетом и sessions.json
-    let _lock = acquire_lock(&protoagent_core::paths::home().join("daemon.lock"))?;
-    let sock = protoagent_core::paths::daemon_sock();
+    let _lock = acquire_lock(&home.join("daemon.lock"))?;
+    let sock = protoagent_core::paths::daemon_sock(&home);
     // живой демон уже слушает — не отбираем у него сокет (его сессии стали бы
     // недоступны); мёртвый сокет-файл — убираем
     if UnixStream::connect(&sock).is_ok() {
@@ -45,17 +47,17 @@ pub fn run() -> anyhow::Result<()> {
     let daemon_pid = std::process::id() as i32;
     // orphaned agent processes are re-parented to the daemon, so the reaper collects them
     protoagent_sys::become_subreaper()?;
-    let manager = Arc::new(Manager::new(protoagent_core::paths::home(), daemon_pid));
+    let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
     // drop index entries whose project folders are gone, pick up new ones
-    if let Err(e) = protoagent_core::store::index_reconcile() {
+    if let Err(e) = protoagent_core::store::index_reconcile(&home) {
         eprintln!("index reconcile: {e}");
     }
     // миграция логов старого именования (.log.0 → .log)
-    if let Ok(entries) = std::fs::read_dir(protoagent_core::paths::logs_dir()) {
+    if let Ok(entries) = std::fs::read_dir(&manager.reg.logs_dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if let Some(base) = name.strip_suffix(".log.0") {
-                let target = protoagent_core::paths::logs_dir().join(format!("{base}.log"));
+                let target = manager.reg.logs_dir.join(format!("{base}.log"));
                 if !target.exists() {
                     let _ = std::fs::rename(e.path(), target);
                 }
@@ -78,6 +80,7 @@ pub fn run() -> anyhow::Result<()> {
     let _ = protoagent_protocol::client::write_daemon_pid(daemon_pid);
     {
         let manager = Arc::clone(&manager);
+        let sock = sock.clone();
         std::thread::spawn(move || {
             let mut signals = signal_hook::iterator::Signals::new([
                 signal_hook::consts::SIGTERM,
@@ -97,7 +100,7 @@ pub fn run() -> anyhow::Result<()> {
                         }
                     }
                 });
-                let _ = std::fs::remove_file(protoagent_core::paths::daemon_sock());
+                let _ = std::fs::remove_file(&sock);
                 std::process::exit(0);
             }
         });

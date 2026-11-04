@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Профиль агента: как запустить, resume-ить, детектить session id.
 /// Данные, не код: встроенные claude/opencode — TOML в бинаре,
@@ -245,7 +245,7 @@ pub fn expand_tilde(s: &str) -> String {
 
 /// Загрузка профилей: builtin ← home agents.d ← project agents.d.
 /// Возвращает (профили, предупреждения по невалидным файлам).
-pub fn load_all(project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
+pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
     let mut profiles: Vec<Profile> = Vec::new();
     let mut warnings = Vec::new();
 
@@ -255,7 +255,7 @@ pub fn load_all(project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
         }
     }
 
-    let mut dirs: Vec<PathBuf> = vec![crate::paths::home().join("agents.d")];
+    let mut dirs: Vec<PathBuf> = vec![home.join("agents.d")];
     if let Some(d) = project_dir {
         let pd = d.join(".protoagent").join("agents.d");
         if pd != dirs[0] {

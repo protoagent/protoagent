@@ -1209,7 +1209,7 @@ fn main() -> iced::Result {
         let _ = std::fs::write(home.join("ui-panic.log"), format!("PANIC: {info}\n"));
         eprintln!("PANIC: {info}");
     }));
-    protoagent_core::paths::ensure_home().ok();
+    protoagent_core::paths::ensure_home(&protoagent_core::paths::home()).ok();
     iced::application(App::boot, App::update, App::view)
         .title("protoagent")
         .theme(|_: &App| iced::Theme::Dark)

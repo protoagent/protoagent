@@ -336,7 +336,7 @@ pub(crate) fn validate(n: &Node) -> Result<()> {
 /// Known nodes. A damaged file goes aside (`nodes.json.bad`) and reads as empty. Another
 /// version or an invalid entry is an error and leaves the file alone.
 pub fn list() -> Result<Vec<Node>> {
-    let path = crate::paths::nodes_file();
+    let path = crate::paths::nodes_file(&crate::paths::home());
     let Some(file) = crate::paths::read_json_or_set_aside::<NodesFile>(&path) else {
         return Ok(Vec::new());
     };
@@ -359,19 +359,20 @@ fn write(nodes: Vec<Node>) -> Result<()> {
         nodes,
     };
     crate::paths::atomic_write(
-        &crate::paths::nodes_file(),
+        &crate::paths::nodes_file(&crate::paths::home()),
         &serde_json::to_vec_pretty(&file)?,
     )
 }
 
 /// Exclusive flock for read-modify-write; released when the file drops. The UI and CLI both write.
 fn lock() -> Result<std::fs::File> {
-    crate::paths::ensure_home()?;
+    let home = crate::paths::home();
+    crate::paths::ensure_home(&home)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(crate::paths::home().join("nodes.lock"))?;
+        .open(home.join("nodes.lock"))?;
     lock.lock()?;
     Ok(lock)
 }

@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent`.
+/// The only place the env is read: binaries call it once at startup and pass the result down;
+/// tests pass their own temp dir instead of setting the process-global env.
 pub fn home() -> PathBuf {
     if let Ok(v) = std::env::var("PROTOAGENT_HOME") {
         if !v.is_empty() {
@@ -13,21 +15,21 @@ pub fn home() -> PathBuf {
     Path::new(&home).join(".protoagent")
 }
 
-pub fn daemon_sock() -> PathBuf {
-    home().join("daemon.sock")
+pub fn daemon_sock(home: &Path) -> PathBuf {
+    home.join("daemon.sock")
 }
 
-pub fn sessions_file() -> PathBuf {
-    home().join("sessions.json")
+pub fn sessions_file(home: &Path) -> PathBuf {
+    home.join("sessions.json")
 }
 
 /// Remote nodes known to this machine (`core::nodes`).
-pub fn nodes_file() -> PathBuf {
-    home().join("nodes.json")
+pub fn nodes_file(home: &Path) -> PathBuf {
+    home.join("nodes.json")
 }
 
-pub fn logs_dir() -> PathBuf {
-    home().join("logs")
+pub fn logs_dir(home: &Path) -> PathBuf {
+    home.join("logs")
 }
 
 /// Все файлы истории вывода сессии: активный лог, ротированные сегменты, старый `.deleted`.
@@ -43,11 +45,12 @@ pub fn session_logs(logs: &Path, id: &str) -> Vec<PathBuf> {
 /// Creates the home and makes it private: it holds terminal logs (tokens and keys agents
 /// printed) and the daemon socket (anyone who can connect can launch commands as the user).
 /// Created with the default 755 it let every local user read the logs.
-pub fn ensure_home() -> Result<()> {
+pub fn ensure_home(home: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(logs_dir()).with_context(|| format!("create {}", home().display()))?;
-    std::fs::set_permissions(home(), std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod {}", home().display()))
+    std::fs::create_dir_all(logs_dir(home))
+        .with_context(|| format!("create {}", home.display()))?;
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod {}", home.display()))
 }
 
 /// Path of a project in Claude Code's store: every non-alphanumeric char → `-`
