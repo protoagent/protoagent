@@ -362,7 +362,7 @@ mod tests {
             ("header.rs", include_str!("views/header.rs")),
             ("history.rs", include_str!("views/history.rs")),
             ("home.rs", include_str!("views/home.rs")),
-            ("inspector.rs", include_str!("views/inspector.rs")),
+            ("inspector/mod.rs", include_str!("views/inspector/mod.rs")),
             ("mod.rs", include_str!("views/mod.rs")),
             ("project.rs", include_str!("views/project.rs")),
             ("rail.rs", include_str!("views/rail.rs")),
