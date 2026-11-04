@@ -89,11 +89,50 @@ fn steps(host: &str) -> (Vec<(Step, bool)>, Result<nodes::Node, NodeState>) {
     (seen, r)
 }
 
+/// The counter's numbers in order. The output is a terminal stream: the first lines of an
+/// attach carry the escape sequences that restore the terminal's modes (`ESC[0m`, `ESC[?1007h`,
+/// `ESC[1G`, `ESC[2 q`), glued to whichever lines the timing puts them on, so they are cut first.
 fn numbers(out: &[u8]) -> Vec<u64> {
-    String::from_utf8_lossy(out)
+    strip_escapes(&String::from_utf8_lossy(out))
         .lines()
         .filter_map(|l| l.trim().strip_prefix('n')?.parse().ok())
         .collect()
+}
+
+/// Drops CSI sequences (`ESC [` params, intermediates, a final byte) and two-byte escapes.
+fn strip_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The raw output from the last good line before the first missing one: whether a line never
+/// came or came glued to something `numbers` cannot read (as the mode escapes once did).
+fn around_gap(out: &[u8], seq: &[u64]) -> String {
+    let missing = (0u64..)
+        .zip(seq)
+        .find(|(want, got)| want != *got)
+        .map_or(seq.len() as u64, |(want, _)| want);
+    let text = String::from_utf8_lossy(out);
+    let from = missing
+        .checked_sub(1)
+        .and_then(|last| text.find(&format!("n{last}\r")))
+        .unwrap_or(0);
+    let tail: String = text[from..].chars().take(200).collect();
+    format!("{tail:?}")
 }
 
 #[test]
@@ -274,8 +313,9 @@ esac
     });
     let seq = numbers(&out);
     assert!(
-        seq.windows(2).all(|w| w[1] == w[0] + 1),
-        "no line lost or repeated across the reconnect: {seq:?}"
+        seq.first() == Some(&0) && seq.windows(2).all(|w| w[1] == w[0] + 1),
+        "no line lost or repeated across the reconnect: {seq:?}\nraw from the gap: {}",
+        around_gap(&out, &seq)
     );
 
     // a noisy ssh: 200 KB on stderr before it serves; read as it comes, the tunnel comes up
@@ -326,4 +366,26 @@ esac
         !alive(pid)
     });
     assert!(tunnel.connect().is_err() || !Connection::available_at(tunnel.sock()));
+}
+
+#[test]
+fn numbers_read_through_terminal_escapes() {
+    let out = b"\x1b[0m\x1b[?1007h\x1b[0mn0\r\n\x1b[1G\x1b[2 qn1\r\nn2\r\n";
+    assert_eq!(numbers(out), [0, 1, 2]);
+}
+
+#[test]
+fn around_gap_shows_the_raw_bytes_where_lines_went_missing() {
+    let out = b"n0\r\nn1\r\nn\x002\r\nn3\r\n";
+    let seq = numbers(out);
+    assert_eq!(seq, [0, 1, 3]);
+    // from the last good line, the unreadable one right after it
+    let gap = around_gap(out, &seq);
+    assert!(
+        gap.starts_with(&format!("{:?}", "n1\r\nn\x002")[..10]),
+        "{gap}"
+    );
+    // the very first line gone: from the start
+    let seq = numbers(b"n1\r\nn2\r\n");
+    assert_eq!(around_gap(b"n1\r\nn2\r\n", &seq), r#""n1\r\nn2\r\n""#);
 }
