@@ -2,21 +2,14 @@ use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent`.
-/// The only place the env is read: binaries call it once at startup and pass the result down;
-/// tests pass their own temp dir instead of setting the process-global env.
+/// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent` (resolved in `protocol::client::home`,
+/// which the client side needs without core). Binaries call it once at startup.
 pub fn home() -> PathBuf {
-    if let Ok(v) = std::env::var("PROTOAGENT_HOME") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    Path::new(&home).join(".protoagent")
+    protoagent_protocol::client::home()
 }
 
 pub fn daemon_sock(home: &Path) -> PathBuf {
-    home.join("daemon.sock")
+    protoagent_protocol::client::sock_in(home)
 }
 
 pub fn sessions_file(home: &Path) -> PathBuf {

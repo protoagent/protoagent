@@ -21,22 +21,35 @@ use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The daemon socket: `$PROTOAGENT_HOME/daemon.sock`, else `~/.protoagent/daemon.sock`.
-pub fn sock_path() -> PathBuf {
+/// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent`.
+/// The one resolver of the home (`core::paths::home` delegates here). Binaries call it once at
+/// startup and pass the result down; tests pass their own temp dir instead of setting the env.
+pub fn home() -> PathBuf {
     if let Ok(v) = std::env::var("PROTOAGENT_HOME") {
         if !v.is_empty() {
-            return PathBuf::from(v).join("daemon.sock");
+            return PathBuf::from(v);
         }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".protoagent").join("daemon.sock")
+    Path::new(&home).join(".protoagent")
+}
+
+/// The daemon socket of `home`.
+pub fn sock_in(home: &Path) -> PathBuf {
+    home.join("daemon.sock")
+}
+
+/// The daemon socket of the env's [`home`]: what [`Connection::connect`] and
+/// [`connect_or_spawn`] use.
+pub fn sock_path() -> PathBuf {
+    sock_in(&home())
 }
 
 fn daemon_pid_file() -> PathBuf {
-    sock_path().with_file_name("daemon.pid")
+    home().join("daemon.pid")
 }
 
 /// Identity of a binary file: replacing it (install, rebuild) changes it.
@@ -115,7 +128,7 @@ pub fn sibling_bin(name: &str) -> std::io::Result<std::path::PathBuf> {
 pub fn spawn_daemon() -> Result<()> {
     use std::os::unix::process::CommandExt;
     let daemon_bin = sibling_bin("protoagentd")?;
-    let home = sock_path().with_file_name("");
+    let home = home();
     std::fs::create_dir_all(&home)?;
     let err = std::fs::OpenOptions::new()
         .create(true)
