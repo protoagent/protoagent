@@ -119,7 +119,7 @@ impl HomeData {
 
 /// General's path under the env's home: the one the daemon the UI connects to serves.
 pub fn general_path() -> String {
-    protoagent_core::project::general_path(&protoagent_core::paths::home())
+    protoagent_core::project::general_path(crate::home())
 }
 
 /// General + recent projects with status counters, read by the daemon.
@@ -724,7 +724,7 @@ fn default_agent() -> String {
 }
 
 pub fn ui_state_path() -> std::path::PathBuf {
-    protoagent_core::paths::home().join("ui.json")
+    crate::home().join("ui.json")
 }
 
 pub fn load_ui_state() -> UiState {
