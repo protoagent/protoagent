@@ -404,16 +404,15 @@ pub struct App {
     pub daemon_stale: bool,
     pub status_msg: String,
     pub events: Vec<Event>,
-    pub density: theme::Density,
+    /// the user's settings (Settings tab, `ui.json` → keys); saved as is
+    pub prefs: data::Prefs,
     pub rail_open: bool,
     pub inspector_open: bool,
     /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
     pub digit_mods_held: bool,
     /// The effective key table
     pub keys: keys_table::Keymap,
-    /// `ui.json` → `keys` as written; `keys` is built from it
-    pub keys_cfg: keys_table::KeysConfig,
-    /// What `keys_cfg` had that could not apply; shown in Settings
+    /// What `prefs.keys` had that could not apply; shown in Settings
     pub key_warnings: Vec<String>,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
@@ -472,16 +471,8 @@ pub struct App {
     /// задание в инспекторе вне экрана терминала: (путь проекта, id)
     pub selected: Option<(String, String)>,
     pub window_w: f32,
-    /// масштаб интерфейса (настройки)
-    pub scale: f64,
-    /// строк за щелчок колеса с Ctrl (настройки)
-    pub ctrl_scroll: u32,
     /// GitHub PRs of all sessions, connection state (`app/gh.rs`)
     pub gh: app::Gh,
-    /// desktop notifications on (settings)
-    pub notify: bool,
-    /// a Mac: Option + key goes to the agent as Meta (settings)
-    pub option_as_meta: bool,
     pub notify_seen: HashMap<String, notify::Seen>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
@@ -501,12 +492,11 @@ impl Default for App {
             daemon_stale: false,
             status_msg: String::new(),
             events: vec![],
-            density: theme::Density::default(),
+            prefs: data::Prefs::default(),
             rail_open: true,
             inspector_open: true,
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
-            keys_cfg: Default::default(),
             key_warnings: Vec::new(),
             window_focused: true,
             inspector_tab: InspectorTab::default(),
@@ -548,11 +538,7 @@ impl Default for App {
             settings_back: Screen::Home,
             selected: None,
             window_w: 1440.0,
-            scale: data::default_scale(),
-            ctrl_scroll: data::default_ctrl_scroll(),
             gh: app::Gh::default(),
-            notify: false,
-            option_as_meta: true,
             notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
@@ -588,13 +574,13 @@ fn done(r: anyhow::Result<String>, id: Option<String>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let ui = data::load_ui_state();
-        termw::set_font_size(ui.term_font);
-        let (keys, key_warnings) = keys_table::Keymap::from_config(&ui.keys);
+        let prefs = ui.prefs.clone().sanitized();
+        termw::set_font_size(prefs.term_font);
+        let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
         for w in &key_warnings {
             eprintln!("[keys] {w}");
         }
         let app = App {
-            density: ui.density,
             rail_open: ui.rail_open,
             inspector_open: ui.inspector_open,
             new_agent: ui.new_agent.clone(),
@@ -606,12 +592,8 @@ impl App {
             pinned: ui.pinned.clone(),
             collapsed: ui.collapsed.clone(),
             seen_ready: ui.seen_ready.clone(),
-            scale: ui.scale.clamp(0.8, 2.0),
-            ctrl_scroll: ui.ctrl_scroll.clamp(1, 200),
-            notify: ui.notify,
-            option_as_meta: ui.option_as_meta,
+            prefs,
             keys,
-            keys_cfg: ui.keys.clone(),
             key_warnings,
             restore: Some(ui.clone()),
             saved: ui,
@@ -713,13 +695,7 @@ impl App {
             return UiState {
                 rail_open: self.rail_open,
                 inspector_open: self.inspector_open,
-                density: self.density,
                 new_agent: self.new_agent.clone(),
-                scale: self.scale,
-                term_font: termw::font_size(),
-                ctrl_scroll: self.ctrl_scroll,
-                notify: self.notify,
-                option_as_meta: self.option_as_meta,
                 launch: self.launch.clone(),
                 rail_w: self.rail_w,
                 insp_w: self.insp_w,
@@ -728,7 +704,7 @@ impl App {
                 pinned: self.pinned.clone(),
                 collapsed: self.collapsed.clone(),
                 seen_ready: self.seen_ready.clone(),
-                keys: self.keys_cfg.clone(),
+                prefs: self.prefs.clone(),
                 ..self.saved.clone()
             };
         }
@@ -736,15 +712,9 @@ impl App {
             screen,
             rail_open: self.rail_open,
             inspector_open: self.inspector_open,
-            density: self.density,
             new_agent: self.new_agent.clone(),
             tabs: self.ws.save(),
             active_tab: self.ws.active,
-            scale: self.scale,
-            term_font: termw::font_size(),
-            ctrl_scroll: self.ctrl_scroll,
-            notify: self.notify,
-            option_as_meta: self.option_as_meta,
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
@@ -753,7 +723,7 @@ impl App {
             pinned: self.pinned.clone(),
             collapsed: self.collapsed.clone(),
             seen_ready: self.seen_ready.clone(),
-            keys: self.keys_cfg.clone(),
+            prefs: self.prefs.clone(),
         }
     }
 
@@ -1057,7 +1027,7 @@ impl App {
     /// off, so turning them on does not fire for what happened meanwhile.
     fn notify_transitions(&mut self) {
         let notes = notify::transitions(&mut self.notify_seen, &self.sessions);
-        if !self.notify {
+        if !self.prefs.notify {
             return;
         }
         // the user is already looking at this session
@@ -1220,7 +1190,7 @@ fn main() -> iced::Result {
         .font(theme::FONTS_SANS[1])
         .default_font(theme::SANS)
         // UI scale: a setting (Settings → Interface size)
-        .scale_factor(|app: &App| app.scale as f32)
+        .scale_factor(|app: &App| app.prefs.scale as f32)
         .window(window_settings())
         .subscription(App::subscription)
         .run()
@@ -1322,7 +1292,7 @@ mod tests {
         let _ = app.update(Msg::ToggleDensity);
         let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
         assert!(!app.rail_open && !app.inspector_open);
-        assert_eq!(app.density, theme::Density::Compact);
+        assert_eq!(app.prefs.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
     }
 

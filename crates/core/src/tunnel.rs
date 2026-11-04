@@ -262,10 +262,7 @@ impl Supervisor {
             Ok(c) => c,
             Err(e) => {
                 return End::Failed {
-                    state: NodeState::Offline {
-                        error: format!("cannot run ssh: {e}"),
-                        last_seen: 0,
-                    },
+                    state: NodeState::offline(format!("cannot run ssh: {e}")),
                     was_up: false,
                 }
             }
@@ -281,12 +278,8 @@ impl Supervisor {
                 }
                 Ok(Cmd::Retry) => {
                     kill(&mut child);
-                    let error = "reconnect requested".into();
                     return End::Failed {
-                        state: NodeState::Offline {
-                            error,
-                            last_seen: 0,
-                        },
+                        state: NodeState::offline("reconnect requested"),
                         was_up: up,
                     };
                 }
@@ -307,10 +300,7 @@ impl Supervisor {
                 if fails >= HEALTH_FAILS {
                     kill(&mut child);
                     return End::Failed {
-                        state: NodeState::Offline {
-                            error: "the node's daemon does not answer".into(),
-                            last_seen: 0,
-                        },
+                        state: NodeState::offline("the node's daemon does not answer"),
                         was_up: true,
                     };
                 }
@@ -324,10 +314,7 @@ impl Supervisor {
                     kill(&mut child);
                     let error = format!("the tunnel did not answer in {}s", UP_TIMEOUT.as_secs());
                     return End::Failed {
-                        state: NodeState::Offline {
-                            error,
-                            last_seen: 0,
-                        },
+                        state: NodeState::offline(error),
                         was_up: false,
                     };
                 }
@@ -355,10 +342,7 @@ impl Supervisor {
             }
             if !answers(&self.sock) {
                 return End::Failed {
-                    state: NodeState::Offline {
-                        error: "the shared tunnel closed".into(),
-                        last_seen: 0,
-                    },
+                    state: NodeState::offline("the shared tunnel closed"),
                     was_up: true,
                 };
             }

@@ -146,7 +146,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     // сетка подгоняется под реальную область виджета; размер уходит в PTY через воркер
     let shared = Arc::clone(&t.shared);
     let id = t.id.clone();
-    let ctrl_scroll = app.ctrl_scroll;
+    let ctrl_scroll = app.prefs.ctrl_scroll;
     let mouse_mods = app.keys.mouse_mods();
     let body = responsive(move |size| {
         let resized = {

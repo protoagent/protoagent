@@ -59,15 +59,15 @@ impl App {
                 Task::none()
             }
             Msg::ToggleDensity => {
-                self.density = self.density.toggle();
+                self.prefs.density = self.prefs.density.toggle();
                 Task::none()
             }
             Msg::ToggleNotify => {
-                self.notify = !self.notify;
+                self.prefs.notify = !self.prefs.notify;
                 Task::none()
             }
             Msg::ToggleOptionMeta => {
-                self.option_as_meta = !self.option_as_meta;
+                self.prefs.option_as_meta = !self.prefs.option_as_meta;
                 Task::none()
             }
             Msg::InspectorTab(t) => {

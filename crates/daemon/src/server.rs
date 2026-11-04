@@ -290,32 +290,36 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             serde_json::to_value(github::poll(&manager.github, &urls, &heads, focused))
                 .unwrap_or_default(),
         ),
-        Request::GithubPr { url } => gh_answer(
-            github::client(&manager.github)
-                .map_err(|p| p.to_string())
-                .and_then(|c| github::pr_detail(&c, &url)),
-        ),
+        Request::GithubPr { url } => {
+            gh_answer(with_github(manager, |c| github::pr_detail(c, &url)))
+        }
         Request::GithubMerge { url, head_oid } => {
-            let r = github::client(&manager.github)
-                .map_err(|p| p.to_string())
-                .and_then(|c| {
-                    let mut d = github::pr_detail(&c, &url)?;
-                    // pin the head the user confirmed: GitHub refuses if commits landed since
-                    d.head_oid = head_oid;
-                    github::merge(&c, &d)
-                });
+            let r = with_github(manager, |c| {
+                let mut d = github::pr_detail(c, &url)?;
+                // pin the head the user confirmed: GitHub refuses if commits landed since
+                d.head_oid = head_oid;
+                github::merge(c, &d)
+            });
             if r.is_ok() {
                 github::invalidate(&manager.github, &url);
             }
             gh_answer(r.map(|()| serde_json::Value::Null))
         }
-        Request::GithubCiLog { url, lines } => gh_answer(
-            github::client(&manager.github)
-                .map_err(|p| p.to_string())
-                .and_then(|c| github::ci_log(&c, &url, lines as usize)),
-        ),
+        Request::GithubCiLog { url, lines } => gh_answer(with_github(manager, |c| {
+            github::ci_log(c, &url, lines as usize)
+        })),
         _ => err(0, "misplaced action on control connection"),
     }
+}
+
+/// Runs `f` with this daemon's GitHub client; a token problem becomes the error text.
+fn with_github<T>(
+    manager: &Manager,
+    f: impl FnOnce(&github::Client) -> Result<T, String>,
+) -> Result<T, String> {
+    github::client(&manager.github)
+        .map_err(|p| p.to_string())
+        .and_then(|c| f(&c))
 }
 
 /// A GitHub action's result; the error is GitHub's (or the node's token problem) as text.
