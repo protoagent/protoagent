@@ -359,7 +359,7 @@ fn init(name: Option<String>, description: Option<String>) -> Result<()> {
         description.as_deref().unwrap_or(""),
     )?;
     println!("initialized protoagent project \"{}\" in {wd}", info.name);
-    protoagent_core::store::recent_add(&abs_path(&wd)?, &info)?;
+    protoagent_core::store::recent_add(&protoagent_core::paths::home(), &abs_path(&wd)?, &info)?;
     Ok(())
 }
 
@@ -402,7 +402,7 @@ fn new(
     println!("launched {agent} session \"{}\" ({})", a.name, a.id);
     if !remote {
         let info = protoagent_core::store::project_load(&workdir)?;
-        protoagent_core::store::recent_add(&workdir, &info)?;
+        protoagent_core::store::recent_add(&protoagent_core::paths::home(), &workdir, &info)?;
     }
     if !a.worktree.is_empty() {
         println!("worktree {} on branch {}", a.worktree, a.branch);

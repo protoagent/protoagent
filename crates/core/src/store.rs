@@ -485,21 +485,20 @@ pub fn index_reconcile(home: &Path) -> Result<(usize, usize)> {
 /// General — домашняя папка: агенты запускаются в `~`, видна их история оттуда.
 /// Его `.protoagent/` совпадает с домом protoagent (задания — в `~/.protoagent/assignments`).
 /// Нестандартный PROTOAGENT_HOME (тесты, второй дом) — прежнее место, `$HOME` не трогаем.
-pub fn general_dir() -> PathBuf {
-    let home = crate::paths::home();
+pub fn general_dir(home: &Path) -> PathBuf {
     match std::env::var("HOME") {
         Ok(h) if !h.is_empty() && Path::new(&h).join(".protoagent") == home => PathBuf::from(h),
         _ => home.join("general"),
     }
 }
 
-pub fn general_store() -> Result<Store> {
-    let dir = general_dir();
+pub fn general_store(home: &Path) -> Result<Store> {
+    let dir = general_dir(home);
     std::fs::create_dir_all(&dir)?;
     if !project_exists(&dir.to_string_lossy()) {
         project_init(&dir.to_string_lossy(), "General", "default workspace")?;
     }
-    Store::open(&dir.to_string_lossy())
+    Store::open_in(home, &dir.to_string_lossy())
 }
 
 /// Предложение бюджета по пику (p95-подобный запас).
@@ -511,16 +510,17 @@ pub fn suggest_budget(peak_mb: u64) -> (String, String) {
     (format!("{high_mb}M"), format!("{max_mb}M"))
 }
 
-pub fn recent_load() -> Recent {
-    let p = crate::paths::home().join("recent.json");
+/// `<home>/recent.json`; missing or damaged = no recents.
+pub fn recent_load(home: &Path) -> Recent {
+    let p = home.join("recent.json");
     std::fs::read(&p)
         .ok()
         .and_then(|d| serde_json::from_slice(&d).ok())
         .unwrap_or_default()
 }
 
-pub fn recent_add(workdir: &str, info: &ProjectInfo) -> Result<()> {
-    let mut r = recent_load();
+pub fn recent_add(home: &Path, workdir: &str, info: &ProjectInfo) -> Result<()> {
+    let mut r = recent_load(home);
     r.projects.retain(|e| e.path != workdir);
     r.projects.insert(
         0,
@@ -532,8 +532,10 @@ pub fn recent_add(workdir: &str, info: &ProjectInfo) -> Result<()> {
         },
     );
     r.projects.truncate(20);
-    let p = crate::paths::home().join("recent.json");
-    crate::paths::atomic_write(Path::new(&p), serde_json::to_vec_pretty(&r)?.as_slice())
+    crate::paths::atomic_write(
+        &home.join("recent.json"),
+        serde_json::to_vec_pretty(&r)?.as_slice(),
+    )
 }
 
 #[cfg(test)]

@@ -43,7 +43,8 @@ pub struct View {
     pub remotes: BTreeMap<String, Option<(String, String)>>,
 }
 
-/// Poller state: one per node. The cache is `cache_path()`, intervals are `plan`'s.
+/// Poller state: one per node. The cache is `cache_path(home)` of the home `poll` is given,
+/// intervals are `plan`'s.
 #[derive(Default)]
 pub struct Poller {
     client: Option<Client>,
@@ -72,9 +73,10 @@ fn unix_now() -> u64 {
 
 /// Answers from the cache after refreshing what `plan` says is due: PR / issue `urls` and the
 /// PRs opened from each (checkout dir, branch) of `heads`. Blocks for the network; the lock is
-/// not held meanwhile, and only one refresh runs at a time.
+/// not held meanwhile, and only one refresh runs at a time. `home` holds the disk cache.
 pub fn poll(
     p: &std::sync::Mutex<Poller>,
+    home: &std::path::Path,
     urls: &[String],
     heads: &[protoagent_protocol::GithubHead],
     focused: bool,
@@ -104,7 +106,7 @@ pub fn poll(
     }
     g.remotes.extend(found);
     if !g.loaded {
-        g.cache = load_cache();
+        g.cache = load_cache(home);
         g.loaded = true;
     }
     let mut targets: Vec<Target> = Vec::new();
@@ -166,7 +168,7 @@ pub fn poll(
                     Ok(f) => {
                         if !f.entries.is_empty() {
                             g.cache.extend(f.entries);
-                            save_cache(&mut g.cache, now);
+                            save_cache(home, &mut g.cache, now);
                         }
                         g.rate = f.rate.or(g.rate.take());
                         g.problem = None;

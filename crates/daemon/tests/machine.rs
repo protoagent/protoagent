@@ -1,5 +1,4 @@
 //! `machine`: the node's load for the gauges (M6 stage 6). A real daemon on a temp socket.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
@@ -11,16 +10,16 @@ fn machine_stats_are_sane() {
     let home = std::env::temp_dir().join(format!("pa-mach-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let m = Arc::clone(&manager);
             std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
         }
     });
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     // the first call measures CPU over ~1 s, the second averages since the first
     for _ in 0..2 {
         let m = protoagent_core::daemon::machine(&mut conn).unwrap();

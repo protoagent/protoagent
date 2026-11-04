@@ -1,6 +1,5 @@
 //! Reading through the protocol: `projects` and `project` answer from the daemon's files, so a
 //! client needs no access to them (M6 stage 2). A real daemon on a temp socket.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_core::daemon::{new_assignment, project, projects};
 use protoagent_core::roles::{self, Role};
@@ -15,9 +14,9 @@ fn projects_are_read_through_the_daemon() {
     let home = std::env::temp_dir().join(format!("pa-proj-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let m = Arc::clone(&manager);
@@ -37,7 +36,7 @@ fn projects_are_read_through_the_daemon() {
         .to_string_lossy()
         .to_string();
     protoagent_core::store::project_init(&wd, "Proj", "a test").unwrap();
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let spec = NewAssignment {
         name: "job".into(),
         agent: "probe".into(),

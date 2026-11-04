@@ -8,6 +8,7 @@ use crate::store::{project_exists, Assignment, ProjectInfo, Store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// A card on Home: General first, then the recent projects whose folders still exist.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,25 +74,30 @@ pub struct ProjectSnapshot {
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
-pub fn general_path() -> String {
-    let d = crate::store::general_dir();
+pub fn general_path(home: &Path) -> String {
+    let d = crate::store::general_dir(home);
     std::fs::canonicalize(&d)
         .unwrap_or(d)
         .to_string_lossy()
         .to_string()
 }
 
-/// General + recent projects with their assignments (the folders are the source of truth).
-pub fn summaries() -> Vec<ProjectSummary> {
-    // once per process: callers poll this and reconcile rewrites index.json; best effort,
-    // a stale index only shows a stale list
-    static RECONCILE: std::sync::Once = std::sync::Once::new();
-    RECONCILE.call_once(|| {
-        let _ = crate::store::index_reconcile(&crate::paths::home());
-    });
-    let general = general_path();
+/// General + recent projects of `home` with their assignments (the folders are the source
+/// of truth).
+pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
+    // once per home and process: callers poll this and reconcile rewrites index.json; best
+    // effort, a stale index only shows a stale list
+    static RECONCILED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut done = RECONCILED.lock().unwrap();
+        if !done.iter().any(|h| h == home) {
+            done.push(home.to_path_buf());
+            let _ = crate::store::index_reconcile(home);
+        }
+    }
+    let general = general_path(home);
     let mut out = Vec::new();
-    if let Ok(g) = crate::store::general_store() {
+    if let Ok(g) = crate::store::general_store(home) {
         out.push(ProjectSummary {
             path: general.clone(),
             name: "General".into(),
@@ -101,12 +107,12 @@ pub fn summaries() -> Vec<ProjectSummary> {
             assignments: g.list().unwrap_or_default(),
         });
     }
-    for e in crate::store::recent_load().projects {
+    for e in crate::store::recent_load(home).projects {
         // the folder was removed or renamed: do not resurrect it (Store::open would create it)
         if e.path == general || !project_exists(&e.path) {
             continue;
         }
-        if let Ok(store) = Store::open(&e.path) {
+        if let Ok(store) = Store::open_in(home, &e.path) {
             out.push(ProjectSummary {
                 assignments: store.list().unwrap_or_default(),
                 path: e.path,
@@ -120,20 +126,20 @@ pub fn summaries() -> Vec<ProjectSummary> {
     out
 }
 
-/// Reads one project. `open`: the user opens it — it goes to the top of the recents.
-pub fn snapshot(path: &str, open: bool) -> Result<ProjectSnapshot> {
-    let general = path == general_path();
+/// Reads one project of `home`. `open`: the user opens it — it goes to the top of the recents.
+pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> {
+    let general = path == general_path(home);
     if general {
-        crate::store::general_store()?;
+        crate::store::general_store(home)?;
     }
     let abs = crate::store::validate_workdir(path)?
         .to_string_lossy()
         .to_string();
     let info = crate::store::project_load(&abs)?;
     if open && !general {
-        crate::store::recent_add(&abs, &info)?;
+        crate::store::recent_add(home, &abs, &info)?;
     }
-    let store = Store::open(&abs)?;
+    let store = Store::open_in(home, &abs)?;
     let assignments = store.list()?;
     let (artifacts, peaks, cpu_hist) = collect_extras(&store, &assignments);
     let data_bytes = assignments
@@ -141,7 +147,7 @@ pub fn snapshot(path: &str, open: bool) -> Result<ProjectSnapshot> {
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
     Ok(ProjectSnapshot {
-        profiles: crate::profiles::load_all(&crate::paths::home(), Some(&store.workdir)).0,
+        profiles: crate::profiles::load_all(home, Some(&store.workdir)).0,
         roles: crate::roles::load(&abs),
         branches: live_branches(&assignments),
         path: abs,

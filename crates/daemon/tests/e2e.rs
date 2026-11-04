@@ -54,7 +54,7 @@ fn log_tail_is_newest_after_rotation() {
 #[test]
 fn session_lifecycle_echo_input_resume() {
     let home = temp_home();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let daemon_pid = std::process::id() as i32;
     let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
     manager.start_background_tasks();
@@ -131,7 +131,7 @@ kind = "none"
     assert!(got, "эхо от агента не получено");
 
     // attach через настоящий сокет: хвост → tail_end с offset = длина лога
-    let listener = std::os::unix::net::UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -141,7 +141,7 @@ kind = "none"
             }
         });
     }
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", 0).unwrap();
     let (out, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::TailEnd { .. }));
     assert!(String::from_utf8_lossy(&out).contains("got:hello"));
@@ -207,7 +207,7 @@ kind = "none"
     );
 
     // реконнект с cursor: старое не повторяется
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", cursor).unwrap();
     let (out, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::TailEnd { .. }));
     assert!(ev.is_some());
@@ -227,7 +227,7 @@ kind = "none"
 
     // ── resume-on-start: shutdown демона → новый демон поднимает running-сессии
     let wd = workdir.to_string_lossy().to_string();
-    let store = protoagent_core::store::Store::open(&wd).unwrap();
+    let store = protoagent_core::store::Store::open_in(&home, &wd).unwrap();
     for id in ["keep", "user-stopped"] {
         store
             .save(&protoagent_core::store::Assignment {

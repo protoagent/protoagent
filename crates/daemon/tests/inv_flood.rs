@@ -2,7 +2,6 @@
 //! budget, the log rotates, a second session keeps answering. 1 GB in release builds; an
 //! unoptimized daemon (artifact regexes) is several times slower, so debug runs 256 MB —
 //! still three full log rotations.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_daemon::hub::HubEvent;
 use protoagent_daemon::manager::Manager;
@@ -27,7 +26,6 @@ fn gigabyte_of_output_keeps_memory_bounded_and_neighbours_responsive() {
     let home = std::env::temp_dir().join(format!("pa-inv-flood-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

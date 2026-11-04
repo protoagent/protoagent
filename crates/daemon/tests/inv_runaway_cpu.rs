@@ -2,7 +2,6 @@
 //! session per CPU, and an echo session must still answer input quickly. The plan names
 //! cgroup `cpu.weight` (the daemon does not set it yet) and CI runners have no delegated
 //! cgroups, so this checks the outcome (round-trip latency under full CPU load), not the cgroup.
-//! Separate file: PROTOAGENT_HOME is process-global.
 
 use protoagent_daemon::hub::HubEvent;
 use protoagent_daemon::manager::Manager;
@@ -24,7 +23,6 @@ fn busy_loops_do_not_starve_a_neighbour() {
     let home = std::env::temp_dir().join(format!("pa-inv-cpu-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");

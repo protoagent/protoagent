@@ -13,21 +13,21 @@ fn a_node_without_a_token_reports_no_token() {
     let home = std::path::PathBuf::from(format!("/tmp/claude-1000/pa-gn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     // no env token, and neither `gh` nor `git` on PATH; GitHub itself is unreachable
     std::env::remove_var("GITHUB_TOKEN");
     std::env::remove_var("GH_TOKEN");
     std::env::set_var("PATH", home.join("empty"));
     std::env::set_var("PROTOAGENT_GITHUB_API", "http://127.0.0.1:1");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let m = Arc::clone(&manager);
             std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
         }
     });
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let urls = vec!["https://github.com/o/r/pull/7".to_string()];
     let v = github(&mut conn, urls, vec![], true).unwrap();
     assert_eq!(v.problem, Some(Problem::NoToken));

@@ -1,5 +1,5 @@
 //! `Screen` returns what the agent drew, with its colours, from the daemon's grid.
-//! Separate file: PROTOAGENT_HOME is global.
+//!
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
@@ -14,10 +14,10 @@ fn screen_returns_styled_tail() {
     let home = std::env::temp_dir().join(format!("pa-screen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -45,7 +45,7 @@ fn screen_returns_styled_tail() {
         )
         .unwrap();
 
-    let mut conn = Connection::connect().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let tail = loop {
         let tail = conn.screen("m", 2).unwrap();

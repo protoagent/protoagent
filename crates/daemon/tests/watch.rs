@@ -1,5 +1,5 @@
 //! `Watch` pushes the session list: right away, when a session starts, ends and is deleted —
-//! the window does not poll. Separate file: PROTOAGENT_HOME is global.
+//! the window does not poll.
 
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
@@ -14,10 +14,10 @@ fn watch_pushes_session_changes() {
     let home = std::env::temp_dir().join(format!("pa-watch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
+    let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(home.join("daemon.sock")).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     {
         let manager = Arc::clone(&manager);
         std::thread::spawn(move || {
@@ -37,7 +37,7 @@ fn watch_pushes_session_changes() {
     .unwrap();
 
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<SessionInfo>>();
-    let mut watch = Connection::connect().unwrap().watch().unwrap();
+    let mut watch = Connection::connect_to(&sock).unwrap().watch().unwrap();
     std::thread::spawn(move || {
         while let Ok(list) = watch.next_update() {
             if tx.send(list).is_err() {

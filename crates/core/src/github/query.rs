@@ -230,14 +230,14 @@ pub fn plan(cache: &Cache, keys: &[String], now: u64, focused: bool, paused: boo
     due
 }
 
-/// `~/.protoagent/cache/github.json`: derived data, safe to delete.
-pub fn cache_path() -> std::path::PathBuf {
-    crate::paths::home().join("cache").join("github.json")
+/// `<home>/cache/github.json`: derived data, safe to delete.
+pub fn cache_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("cache").join("github.json")
 }
 
 /// The disk cache; a missing or damaged file is an empty cache (it refills on the next poll).
-pub fn load_cache() -> Cache {
-    std::fs::read(cache_path())
+pub fn load_cache(home: &std::path::Path) -> Cache {
+    std::fs::read(cache_path(home))
         .ok()
         .and_then(|d| serde_json::from_slice(&d).ok())
         .unwrap_or_default()
@@ -246,10 +246,10 @@ pub fn load_cache() -> Cache {
 /// Writes the cache, dropping entries not refreshed for 30 days.
 /// shortcut: §5 drops only entries no artifact refers to; age alone is close enough while
 /// final (merged) entries are the only ones that stop refreshing.
-pub fn save_cache(cache: &mut Cache, now: u64) {
+pub fn save_cache(home: &std::path::Path, cache: &mut Cache, now: u64) {
     cache.retain(|_, e| now.saturating_sub(e.fetched_at) < 30 * 86_400);
     if let Ok(data) = serde_json::to_vec(cache) {
-        if let Err(e) = crate::paths::atomic_write(&cache_path(), &data) {
+        if let Err(e) = crate::paths::atomic_write(&cache_path(home), &data) {
             eprintln!("[github] cache not saved: {e}");
         }
     }

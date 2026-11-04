@@ -1,7 +1,7 @@
 //! Invariant 3 (PLAN §4.5.7): `kill -9` of the agent → zero zombies, the process group is
 //! clean (even children that ignore SIGHUP), status failed, resume brings it back.
-//! Separate file: PROTOAGENT_HOME is process-global. On macOS there is no subreaper (orphans go
-//! to launchd), so "no zombies" holds trivially there; the session sweep is what is checked.
+//! On macOS there is no subreaper (orphans go to launchd), so "no zombies" holds trivially
+//! there; the session sweep is what is checked.
 
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
@@ -31,7 +31,6 @@ fn kill9_leaves_no_zombies_and_resume_works() {
     let home = std::env::temp_dir().join(format!("pa-inv-kill9-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("logs")).unwrap();
-    std::env::set_var("PROTOAGENT_HOME", &home);
     // like the daemon: grandchildren reparent to us, not to init (Linux)
     protoagent_sys::become_subreaper().expect("subreaper call");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));

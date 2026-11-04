@@ -288,8 +288,8 @@ pub struct Registry {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     /// pid → exit code. Пишет reaper-поток, читает ридер сессии при EOF.
     pub exits: Arc<Mutex<HashMap<i32, i32>>>,
-    /// protoagent home this daemon serves: sessions.json, logs, the index and agents.d derive
-    /// from it (projects, recents and the GitHub cache still read `paths::home()`)
+    /// protoagent home this daemon serves: sessions.json, logs, the index, agents.d, projects,
+    /// recents, General and the GitHub cache all derive from it
     pub home: PathBuf,
     pub logs_dir: PathBuf,
     /// Демон гасится: сессии останавливает он сам — в sessions.json они
