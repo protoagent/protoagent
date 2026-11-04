@@ -67,10 +67,10 @@ impl App {
                     items.push(Item {
                         section: "Attention",
                         label: format!("⟳ Restart (resume): {} · {st}", a.name),
-                        msg: Msg::RestartAssignment {
+                        msg: Msg::Session(SessionMsg::Restart {
                             project: p.key(),
                             session: p.key().session(&a.id),
-                        },
+                        }),
                     });
                 }
             }
@@ -114,10 +114,10 @@ impl App {
             items.push(Item {
                 section: "Actions",
                 label: format!("New terminal ({agent}) · {here_name}"),
-                msg: Msg::NewAdhoc {
+                msg: Msg::Session(SessionMsg::NewAdhoc {
                     project: here.clone(),
                     agent,
-                },
+                }),
             });
         }
     }
@@ -154,10 +154,10 @@ impl App {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Restart session {}", a.name),
-                    msg: Msg::RestartAssignment {
+                    msg: Msg::Session(SessionMsg::Restart {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 });
             }
             items.push(Item {
@@ -197,10 +197,10 @@ impl App {
                         if a.adhoc { " · ad-hoc" } else { "" },
                         p.info.name
                     ),
-                    msg: Msg::OpenTerminal {
+                    msg: Msg::Session(SessionMsg::OpenTerminal {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 });
             }
         }
@@ -217,13 +217,13 @@ impl App {
                         views::short(&s.title, 60),
                         data::rel_secs(s.updated)
                     ),
-                    msg: Msg::AdoptSession {
+                    msg: Msg::Session(SessionMsg::Adopt {
                         project: p.key(),
                         agent: agent.clone(),
                         conversation: s.id.clone(),
                         title: s.title.clone(),
                         fork: false,
-                    },
+                    }),
                 });
             }
         }

@@ -57,7 +57,7 @@ impl App {
                     .unwrap_or_else(|| self.new_agent.clone());
                 let project = t.project.clone();
                 self.pending_split = Some(axis);
-                Task::done(Msg::NewAdhoc { project, agent })
+                Task::done(Msg::Session(SessionMsg::NewAdhoc { project, agent }))
             }
             Msg::ClosePane(session) => {
                 let session = session.or_else(|| self.ws.focused_key().cloned());

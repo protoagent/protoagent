@@ -95,7 +95,8 @@ impl App {
                     return Task::none();
                 }
                 if from == session {
-                    return self.update(Msg::OpenTerminal { project, session });
+                    return self
+                        .update(Msg::Session(SessionMsg::OpenTerminal { project, session }));
                 }
                 Task::none()
             }

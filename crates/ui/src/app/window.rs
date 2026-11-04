@@ -85,10 +85,10 @@ impl App {
                     Ok(d) if d.starts_with("term:") => {
                         let (path, ids) = d["term:".len()..].split_once('#').unwrap_or(("", ""));
                         Task::batch(ids.split(',').map(|id| {
-                            Task::done(Msg::OpenTerminal {
+                            Task::done(Msg::Session(SessionMsg::OpenTerminal {
                                 project: ProjectKey::local(path),
                                 session: SessionKey::local(id),
-                            })
+                            }))
                         }))
                     }
                     // `project:<path>[#<assignment id>]`: open a project (and select a session)
@@ -107,7 +107,7 @@ impl App {
                                 async {
                                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await
                                 },
-                                move |_| Msg::SelectSession { project, session },
+                                move |_| Msg::Session(SessionMsg::Select { project, session }),
                             ))
                         }
                     }

@@ -201,7 +201,7 @@ impl App {
                     .and_then(|p| p.live_of(&role))
                     .map(|a| project.session(&a.id));
                 if let Some(session) = live {
-                    return Task::done(Msg::OpenTerminal { project, session });
+                    return Task::done(Msg::Session(SessionMsg::OpenTerminal { project, session }));
                 }
                 if !self.roles.starting.insert(role.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile

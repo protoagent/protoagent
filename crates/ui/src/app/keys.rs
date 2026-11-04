@@ -32,16 +32,20 @@ impl App {
     /// The message for a table action; None — nothing to do (no such session number).
     fn action_msg(&self, h: Hit) -> Option<Msg> {
         match h.action {
-            Action::SessionPrev | Action::SessionPrevGlobal => Some(Msg::StepSession(-1)),
-            Action::SessionNext | Action::SessionNextGlobal => Some(Msg::StepSession(1)),
+            Action::SessionPrev | Action::SessionPrevGlobal => {
+                Some(Msg::Session(SessionMsg::Step(-1)))
+            }
+            Action::SessionNext | Action::SessionNextGlobal => {
+                Some(Msg::Session(SessionMsg::Step(1)))
+            }
             Action::SessionByNumber => {
                 let (project, session) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
-                Some(Msg::OpenTerminal { project, session })
+                Some(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             // Enter: the selected session's terminal; nothing selected — nothing to open
             Action::OpenTerminal => {
                 let (project, session) = self.selected.clone()?;
-                Some(Msg::OpenTerminal { project, session })
+                Some(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             Action::NextNeedsMe => Some(Msg::Queue(QueueMsg::Step(1))),
             Action::PrevNeedsMe => Some(Msg::Queue(QueueMsg::Step(-1))),
@@ -287,12 +291,12 @@ mod tests {
             (
                 Key::Named(Named::ArrowDown),
                 M::ALT | M::SHIFT,
-                Msg::StepSession(1),
+                Msg::Session(SessionMsg::Step(1)),
             ),
             (
                 Key::Named(Named::ArrowUp),
                 M::ALT | M::SHIFT,
-                Msg::StepSession(-1),
+                Msg::Session(SessionMsg::Step(-1)),
             ),
             (ch("C"), M::CTRL | M::SHIFT, Msg::TermCopy),
             (ch("V"), M::CTRL | M::SHIFT, Msg::TermPaste),
@@ -318,10 +322,10 @@ mod tests {
             enter(&sel),
             Some(format!(
                 "{:?}",
-                Msg::OpenTerminal {
+                Msg::Session(SessionMsg::OpenTerminal {
                     project: ProjectKey::local("/p"),
                     session: SessionKey::local("s1")
-                }
+                })
             ))
         );
         assert_eq!(enter(&app()), None);

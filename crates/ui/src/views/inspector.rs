@@ -61,10 +61,10 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     // the row's "why" names the session's own open PR
     let own_pr = app.own_pr(node, a).and_then(adapt::pr_view);
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
-    let open_term = Msg::OpenTerminal {
+    let open_term = Msg::Session(SessionMsg::OpenTerminal {
         project: p.key(),
         session: p.key().session(&a.id),
-    };
+    });
     let head = container(session_row(
         &v,
         Var::Header,
@@ -287,12 +287,14 @@ fn fork_msg(
     title: &str,
 ) -> Option<Msg> {
     let forks = profiles.iter().any(|x| x.name == a.agent && x.forks);
-    (forks && !a.agent_session_id.is_empty()).then(|| Msg::AdoptSession {
-        project: project.clone(),
-        agent: a.agent.clone(),
-        conversation: a.agent_session_id.clone(),
-        title: title.to_string(),
-        fork: true,
+    (forks && !a.agent_session_id.is_empty()).then(|| {
+        Msg::Session(SessionMsg::Adopt {
+            project: project.clone(),
+            agent: a.agent.clone(),
+            conversation: a.agent_session_id.clone(),
+            title: title.to_string(),
+            fork: true,
+        })
     })
 }
 
@@ -309,10 +311,10 @@ pub(super) fn error_block<'a>(
     state_block(Block::Error {
         title,
         lines,
-        restart: Msg::RestartAssignment {
+        restart: Msg::Session(SessionMsg::Restart {
             project: project.clone(),
             session: project.session(&a.id),
-        },
+        }),
         terminal,
         fork: fork_msg(project, profiles, a, &name),
     })

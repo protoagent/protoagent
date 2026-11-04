@@ -167,10 +167,10 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
                     Kind::Quiet,
                     true,
                     None,
-                    Msg::OpenTerminal {
+                    Msg::Session(SessionMsg::OpenTerminal {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 )
                 .into(),
             )
@@ -292,10 +292,10 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 Kind::Primary,
                 false,
                 None,
-                Msg::NewAdhoc {
+                Msg::Session(SessionMsg::NewAdhoc {
                     project: p.key(),
                     agent: app.new_agent.clone(),
-                }
+                })
             ),
         ]
         .spacing(SP2)
@@ -392,10 +392,10 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Status>) -> Msg {
     let (project, session) = (p.key(), p.key().session(&a.id));
     match (state, pr) {
-        (SessionState::Error, _) => Msg::RestartAssignment { project, session },
+        (SessionState::Error, _) => Msg::Session(SessionMsg::Restart { project, session }),
         (SessionState::Waiting, _) => Msg::Queue(QueueMsg::Peek(session)),
         (SessionState::Ready, Some(s)) => Msg::OpenUrl(s.url.clone()),
-        _ => Msg::OpenTerminal { project, session },
+        _ => Msg::Session(SessionMsg::OpenTerminal { project, session }),
     }
 }
 
@@ -413,15 +413,15 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             show_num: false,
             right: None,
             project: "",
-            press: Msg::SelectSession {
+            press: Msg::Session(SessionMsg::Select {
                 project: p.key(),
                 session: p.key().session(&a.id),
-            },
+            }),
             action: action(state, p, a, gh),
-            terminal: Msg::OpenTerminal {
+            terminal: Msg::Session(SessionMsg::OpenTerminal {
                 project: p.key(),
                 session: p.key().session(&a.id),
-            },
+            }),
         },
     );
     let session = p.key().session(&a.id);
@@ -460,17 +460,17 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
             .width(Length::Fill)
             .into()
     };
-    let restart = Msg::RestartAssignment {
+    let restart = Msg::Session(SessionMsg::Restart {
         project: project.clone(),
         session: session.clone(),
-    };
+    });
     let lifecycle = if status == "running" {
         item(
             "Stop",
-            Msg::StopAssignment {
+            Msg::Session(SessionMsg::Stop {
                 project: project.clone(),
                 session: session.clone(),
-            },
+            }),
         )
     } else if theme::is_failed(status) {
         item("Restart (resume)", restart)
@@ -600,7 +600,7 @@ mod tests {
         };
         assert!(matches!(
             action(SessionState::Error, &p, &a, None),
-            Msg::RestartAssignment { .. }
+            Msg::Session(SessionMsg::Restart { .. })
         ));
         assert!(matches!(
             action(SessionState::Waiting, &p, &a, None),
@@ -608,7 +608,7 @@ mod tests {
         ));
         assert!(matches!(
             action(SessionState::Ready, &p, &a, None),
-            Msg::OpenTerminal { .. }
+            Msg::Session(SessionMsg::OpenTerminal { .. })
         ));
     }
 }

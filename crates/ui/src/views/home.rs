@@ -64,15 +64,15 @@ pub(super) fn home(app: &App) -> El<'_> {
                     show_num: false,
                     right: None,
                     project: &c.name,
-                    press: Msg::SelectSession {
+                    press: Msg::Session(SessionMsg::Select {
                         project: project.clone(),
                         session: session.clone(),
-                    },
-                    action: Msg::OpenTerminal {
+                    }),
+                    action: Msg::Session(SessionMsg::OpenTerminal {
                         project: project.clone(),
                         session: session.clone(),
-                    },
-                    terminal: Msg::OpenTerminal { project, session },
+                    }),
+                    terminal: Msg::Session(SessionMsg::OpenTerminal { project, session }),
                 },
             )
         })
@@ -218,7 +218,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         area(
             t(if pinned { "★" } else { "☆" }, T_BODY, FG_2),
             false,
-            Msg::PinProject(c.key()),
+            Msg::Session(SessionMsg::PinProject(c.key())),
         )
         .into(),
         fit(c.name.clone(), T_BODY, FG, SANS_SEMI),

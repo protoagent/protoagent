@@ -136,10 +136,10 @@ fn queue_panel(app: &App) -> El<'_> {
                     project: &c.name,
                     press: Msg::Queue(QueueMsg::Peek(i.clone())),
                     action: Msg::Noop,
-                    terminal: Msg::OpenTerminal {
+                    terminal: Msg::Session(SessionMsg::OpenTerminal {
                         project: project.clone(),
                         session: i.clone(),
-                    },
+                    }),
                 },
             ))
         })
@@ -232,10 +232,10 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
     let v = view_of(app, c, a);
     let state = v.state;
     let session = c.key().session(&a.id);
-    let terminal = Msg::OpenTerminal {
+    let terminal = Msg::Session(SessionMsg::OpenTerminal {
         project: c.key(),
         session: session.clone(),
-    };
+    });
     let all = app.needs_list();
     let pos = match all.iter().position(|(_, s)| *s == session) {
         Some(i) => format!("{} of {} · {}", i + 1, all.len(), state.label()),
@@ -639,10 +639,10 @@ impl App {
                 };
                 if self.node(&s.node).live.dot_status(a) != SessionState::Waiting {
                     let project = c.key();
-                    return Task::done(Msg::OpenTerminal {
+                    return Task::done(Msg::Session(SessionMsg::OpenTerminal {
                         project,
                         session: s,
-                    });
+                    }));
                 }
                 let text = std::mem::take(&mut self.queue.reply);
                 if !text.trim().is_empty() {

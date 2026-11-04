@@ -180,22 +180,22 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
         glyph(
             if open { "▾" } else { "▸" },
             true,
-            Msg::ToggleProject(key.clone())
+            Msg::Session(SessionMsg::ToggleProject(key.clone()))
         ),
         fit(name, T_BODY, if current { FG } else { FG_2 }, SANS_SEMI),
         badge,
         glyph(
             if pinned { "★" } else { "☆" },
             hover,
-            Msg::PinProject(key.clone())
+            Msg::Session(SessionMsg::PinProject(key.clone()))
         ),
         glyph(
             "+",
             hover,
-            Msg::NewAdhoc {
+            Msg::Session(SessionMsg::NewAdhoc {
                 project: key.clone(),
                 agent: app.new_agent.clone(),
-            }
+            })
         ),
     ]
     .spacing(SP2)

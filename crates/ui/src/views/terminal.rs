@@ -102,10 +102,10 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                         project,
                         ..
                     }) if !crate::termworker::key_resumes(status) => {
-                        let restart = Msg::RestartAssignment {
+                        let restart = Msg::Session(SessionMsg::Restart {
                             project: project.clone(),
                             session: key.clone(),
-                        };
+                        });
                         row![note, btn("Restart", Kind::Primary, true, None, restart)]
                             .spacing(SP2)
                             .align_y(Alignment::Center)

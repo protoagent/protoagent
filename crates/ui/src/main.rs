@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DaemonMsg, DragMsg, LayoutMsg, NavMsg, PrMsg, RoleMsg};
+use app::{DaemonMsg, DragMsg, LayoutMsg, NavMsg, PrMsg, RoleMsg, SessionMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -124,6 +124,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// session lifecycle and the rail tree, handled by `App::handle_sessions`
+    Session(SessionMsg),
     /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
     Nav(NavMsg),
     /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
@@ -136,53 +138,6 @@ pub enum Msg {
         keyboard::Modifiers,
         Option<keyboard::Key>,
     ),
-    // сессии
-    /// выбор строки в таблице — детали в инспекторе
-    SelectSession {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    OpenTerminal {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    NewAdhoc {
-        project: ProjectKey,
-        agent: String,
-    },
-    /// разговор из хранилища агента → задание с этим session id → терминал (resume)
-    AdoptSession {
-        project: ProjectKey,
-        agent: String,
-        /// the agent's own conversation id, not ours
-        conversation: String,
-        title: String,
-        /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
-        fork: bool,
-    },
-    StopAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    RestartAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    DeleteAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    PinAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-        name: String,
-    },
-    BudgetApply {
-        project: ProjectKey,
-        agent: String,
-        high: String,
-        max: String,
-    },
     /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
     Done(Result<String, String>, Option<SessionKey>),
     SetAgent(String),
@@ -190,12 +145,6 @@ pub enum Msg {
     RestartUi,
     /// rail drag-and-drop, handled by `App::handle_drag`
     Drag(DragMsg),
-    /// rail project header: fold / unfold its sessions
-    ToggleProject(ProjectKey),
-    /// ★: pin a project to the top of the rail and Home (or unpin)
-    PinProject(ProjectKey),
-    /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
-    StepSession(i32),
     SetLaunch(data::LaunchOpts),
     CopyText(String, &'static str),
     /// open (Some) / close the `⋯` menu of a sessions table row
@@ -517,12 +466,12 @@ impl App {
 
     /// Куда «New terminal»: текущий проект или General.
     pub fn new_terminal_msg(&self) -> Msg {
-        Msg::NewAdhoc {
+        Msg::Session(SessionMsg::NewAdhoc {
             project: self
                 .current_project()
                 .unwrap_or_else(|| ProjectKey::local(data::general_path())),
             agent: self.new_agent.clone(),
-        }
+        })
     }
 
     /// Сессия в инспекторе: открытый терминал, иначе выбранная, иначе первая в проекте.
@@ -753,18 +702,7 @@ impl App {
                 self.handle_key(key, typed, modifiers, latin)
             }
             Msg::Nav(m) => self.handle_nav(m),
-            msg @ (Msg::SelectSession { .. }
-            | Msg::OpenTerminal { .. }
-            | Msg::NewAdhoc { .. }
-            | Msg::AdoptSession { .. }
-            | Msg::StopAssignment { .. }
-            | Msg::RestartAssignment { .. }
-            | Msg::DeleteAssignment { .. }
-            | Msg::PinAssignment { .. }
-            | Msg::BudgetApply { .. }
-            | Msg::ToggleProject(..)
-            | Msg::PinProject(..)
-            | Msg::StepSession(..)) => self.handle_sessions(msg),
+            Msg::Session(m) => self.handle_sessions(m),
             Msg::Done(r, id) => {
                 match r {
                     Ok(m) if m.is_empty() => {}
@@ -1316,10 +1254,10 @@ mod tests {
             false,
         )));
         assert_eq!(app.screen, Screen::Home);
-        let _ = app.update(Msg::OpenTerminal {
+        let _ = app.update(Msg::Session(SessionMsg::OpenTerminal {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
-        });
+        }));
         assert_eq!(app.screen, Screen::Terminal);
         assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
         assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
@@ -1348,11 +1286,11 @@ mod tests {
         assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
         assert_eq!(app.fields.name, "a1", "имя предзаполнено без quick-");
         // пустое имя — модалка остаётся
-        let _ = app.update(Msg::PinAssignment {
+        let _ = app.update(Msg::Session(SessionMsg::Pin {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
             name: "  ".into(),
-        });
+        }));
         assert!(app.modal.is_some());
         let _ = app.update(Msg::ModalDelete {
             project: ProjectKey::local("/p"),
@@ -1377,12 +1315,12 @@ mod tests {
         let mut app = App::default();
         let dir = std::env::temp_dir().join(format!("pa-ui-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = app.update(Msg::BudgetApply {
+        let _ = app.update(Msg::Session(SessionMsg::BudgetApply {
             project: ProjectKey::local(dir.to_string_lossy()),
             agent: "claude".into(),
             high: "1024M".into(),
             max: "1280M".into(),
-        });
+        }));
         let f =
             std::fs::read_to_string(dir.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
         assert!(f.contains("1280M"), "{f}");

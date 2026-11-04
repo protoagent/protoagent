@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey};
+use crate::{Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -216,11 +216,11 @@ fn pin_body<'a>(
     dest: &str,
     f: &Fields,
 ) -> Element<'a, Msg> {
-    let submit = Msg::PinAssignment {
+    let submit = Msg::Session(SessionMsg::Pin {
         project: project.clone(),
         session: session.clone(),
         name: f.name.clone(),
-    };
+    });
     column![
         semi("Pin as assignment", T_TITLE, FG),
         para(vec![
@@ -296,10 +296,10 @@ fn delete_body<'a>(project: &ProjectKey, session: &SessionKey, name: &str) -> El
         ]),
         buttons(
             "Cancel",
-            btn("Delete", B::Danger, false, None, Msg::DeleteAssignment {
+            btn("Delete", B::Danger, false, None, Msg::Session(SessionMsg::Delete {
                     project: project.clone(),
                     session: session.clone(),
-                })
+                }))
                 .into()
         ),
     ]
@@ -349,12 +349,12 @@ fn budget_body<'a>(
                 B::Primary,
                 false,
                 None,
-                Msg::BudgetApply {
+                Msg::Session(SessionMsg::BudgetApply {
                     project: project.clone(),
                     agent: agent.to_string(),
                     high: high.to_string(),
                     max: max.to_string(),
-                }
+                })
             )
             .into()
         ),

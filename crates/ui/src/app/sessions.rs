@@ -2,17 +2,74 @@
 
 use crate::*;
 
+/// Session messages, `Msg::Session`.
+#[derive(Debug, Clone)]
+pub enum SessionMsg {
+    /// выбор строки в таблице — детали в инспекторе
+    Select {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    OpenTerminal {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    NewAdhoc {
+        project: ProjectKey,
+        agent: String,
+    },
+    /// разговор из хранилища агента → задание с этим session id → терминал (resume)
+    Adopt {
+        project: ProjectKey,
+        agent: String,
+        /// the agent's own conversation id, not ours
+        conversation: String,
+        title: String,
+        /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
+        fork: bool,
+    },
+    Stop {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Restart {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Delete {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Pin {
+        project: ProjectKey,
+        session: SessionKey,
+        name: String,
+    },
+    BudgetApply {
+        project: ProjectKey,
+        agent: String,
+        high: String,
+        max: String,
+    },
+    /// rail project header: fold / unfold its sessions
+    ToggleProject(ProjectKey),
+    /// ★: pin a project to the top of the rail and Home (or unpin)
+    PinProject(ProjectKey),
+    /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
+    Step(i32),
+}
+
 impl App {
-    pub(crate) fn handle_sessions(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_sessions(&mut self, msg: SessionMsg) -> Task<Msg> {
         match msg {
-            Msg::SelectSession { project, session } => {
+            SessionMsg::Select { project, session } => {
                 // opening a ready session in the inspector takes it out of `needs_me`
                 self.mark_seen(&session);
                 self.selected = Some((project, session));
                 self.layout.inspector_open = true;
                 Task::none()
             }
-            Msg::OpenTerminal { project, session } => {
+            SessionMsg::OpenTerminal { project, session } => {
                 self.set_overlay(Overlay::Closed);
                 let name = self.name_of(&session);
                 self.push_event(
@@ -38,7 +95,7 @@ impl App {
                     refresh,
                 ])
             }
-            Msg::AdoptSession {
+            SessionMsg::Adopt {
                 project,
                 agent,
                 conversation,
@@ -66,7 +123,7 @@ impl App {
                     move |r| open_new(&project, r),
                 )
             }
-            Msg::NewAdhoc { project, agent } => {
+            SessionMsg::NewAdhoc { project, agent } => {
                 self.push_event(&format!("starting {agent}…"), None);
                 let (opts, d) = (self.launch.clone(), Daemon::for_node(&project.node));
                 let path = project.path.clone();
@@ -75,7 +132,7 @@ impl App {
                     move |r| open_new(&project, r),
                 )
             }
-            Msg::StopAssignment { project, session } => {
+            SessionMsg::Stop { project, session } => {
                 let name = self.name_of(&session);
                 self.push_event(
                     &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
@@ -92,7 +149,7 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::RestartAssignment { project, session } => {
+            SessionMsg::Restart { project, session } => {
                 let name = self.name_of(&session);
                 self.push_event(
                     &format!("resume {name}: same agent session id"),
@@ -117,7 +174,7 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::DeleteAssignment { project, session } => {
+            SessionMsg::Delete { project, session } => {
                 self.modal = None;
                 let name = self.name_of(&session);
                 self.ws.close_session(&session);
@@ -150,7 +207,7 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::PinAssignment {
+            SessionMsg::Pin {
                 project,
                 session,
                 name,
@@ -176,7 +233,7 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::BudgetApply {
+            SessionMsg::BudgetApply {
                 project,
                 agent,
                 high,
@@ -192,19 +249,19 @@ impl App {
                 }
                 self.refresh(&project)
             }
-            Msg::ToggleProject(project) => {
+            SessionMsg::ToggleProject(project) => {
                 if !self.collapsed.remove(&project) {
                     self.collapsed.insert(project);
                 }
                 Task::none()
             }
-            Msg::PinProject(project) => {
+            SessionMsg::PinProject(project) => {
                 if !self.pinned.remove(&project) {
                     self.pinned.insert(project);
                 }
                 Task::none()
             }
-            Msg::StepSession(d) => {
+            SessionMsg::Step(d) => {
                 let term = self.screen == Screen::Terminal;
                 // in the terminal only sessions with an open pane: stepping must not start agents
                 let list: Vec<(ProjectKey, SessionKey)> = self
@@ -225,9 +282,8 @@ impl App {
                     self.selected = Some((project, session));
                     return Task::none();
                 }
-                self.update(Msg::SelectSession { project, session })
+                self.update(Msg::Session(SessionMsg::Select { project, session }))
             }
-            _ => Task::none(),
         }
     }
 }
@@ -236,13 +292,13 @@ impl App {
 /// answers (id, workdir); the terminal's project is that workdir, as before the keys.
 fn open_new(project: &ProjectKey, r: anyhow::Result<(String, String)>) -> Msg {
     match r {
-        Ok((id, path)) => Msg::OpenTerminal {
+        Ok((id, path)) => Msg::Session(SessionMsg::OpenTerminal {
             session: project.session(id),
             project: ProjectKey {
                 node: project.node.clone(),
                 path,
             },
-        },
+        }),
         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
     }
 }
