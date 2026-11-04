@@ -3,6 +3,8 @@
 use crate::*;
 
 /// Navigation messages, `Msg::Nav`.
+// a message lives for one update: the size of a variant does not matter
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum NavMsg {
     Home,
