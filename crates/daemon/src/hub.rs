@@ -72,6 +72,11 @@ impl Hub {
         (id, HubRx { rx, pending })
     }
 
+    /// Attached clients right now; a test waits on it to see a lagging one dropped.
+    pub fn subscribers(&self) -> usize {
+        self.subs.lock().unwrap().len()
+    }
+
     pub fn unsubscribe(&self, id: u64) {
         self.subs.lock().unwrap().remove(&id);
     }
