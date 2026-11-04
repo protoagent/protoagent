@@ -46,9 +46,9 @@ pub(super) fn terminals(app: &App) -> El<'_> {
     .width(Length::Fill)
     .height(Length::Fill)
     .spacing(SP2)
-    .on_click(Msg::PaneClicked)
-    .on_drag(Msg::PaneDragged)
-    .on_resize(10, Msg::PaneResized);
+    .on_click(|m| Msg::Pane(PaneMsg::Clicked(m)))
+    .on_drag(|m| Msg::Pane(PaneMsg::Dragged(m)))
+    .on_resize(10, |m| Msg::Pane(PaneMsg::Resized(m)));
 
     // no tab strip and no margin: the room goes to the terminal; tabs switch on keys
     container(grid)

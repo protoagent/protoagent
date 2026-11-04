@@ -175,17 +175,17 @@ impl App {
             items.push(Item {
                 section: "Actions",
                 label: "Split pane right".into(),
-                msg: Msg::SplitPane(pane_grid::Axis::Vertical),
+                msg: Msg::Pane(PaneMsg::Split(pane_grid::Axis::Vertical)),
             });
             items.push(Item {
                 section: "Actions",
                 label: "Split pane down".into(),
-                msg: Msg::SplitPane(pane_grid::Axis::Horizontal),
+                msg: Msg::Pane(PaneMsg::Split(pane_grid::Axis::Horizontal)),
             });
             items.push(Item {
                 section: "Actions",
                 label: "Close pane (agent keeps running)".into(),
-                msg: Msg::ClosePane(None),
+                msg: Msg::Pane(PaneMsg::Close(None)),
             });
         }
         if self.local().stale {

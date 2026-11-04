@@ -17,8 +17,8 @@ mod w;
 mod workspace;
 
 use app::{
-    DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PrMsg, RoleMsg, SessionMsg,
-    TermMsg, WindowMsg,
+    DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
+    SessionMsg, TermMsg, WindowMsg,
 };
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
@@ -127,6 +127,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// terminal tabs and panes, handled by `App::handle_panes`
+    Pane(PaneMsg),
     /// terminal output, widget events and input, handled by `App::handle_term`
     Term(TermMsg),
     /// clipboard, URLs, screenshots, restarting the UI; handled by `App::handle_window`
@@ -186,16 +188,6 @@ pub enum Msg {
     WindowFocused(bool),
     /// a settings change, handled by `Prefs::update`
     Pref(PrefMsg),
-    // вкладки и панели
-    ShowTerminals,
-    CloseTab(usize),
-    CycleTab(i32),
-    PaneClicked(pane_grid::Pane),
-    PaneResized(pane_grid::ResizeEvent),
-    PaneDragged(pane_grid::DragEvent),
-    FocusAdjacent(pane_grid::Direction),
-    SplitPane(pane_grid::Axis),
-    ClosePane(Option<SessionKey>),
     Noop,
 }
 
@@ -685,15 +677,7 @@ impl App {
             Msg::Drag(m) => self.handle_drag(m),
             Msg::Layout(m) => self.handle_layout(m),
             Msg::Term(m) => self.handle_term(m),
-            msg @ (Msg::ShowTerminals
-            | Msg::CloseTab(..)
-            | Msg::CycleTab(..)
-            | Msg::PaneClicked(..)
-            | Msg::PaneResized(..)
-            | Msg::PaneDragged(..)
-            | Msg::FocusAdjacent(..)
-            | Msg::SplitPane(..)
-            | Msg::ClosePane(..)) => self.handle_panes(msg),
+            Msg::Pane(m) => self.handle_panes(m),
         }
     }
 
@@ -1206,7 +1190,7 @@ mod tests {
         );
         let _ = app.update(Msg::Nav(NavMsg::Home));
         assert!(!app.ws.is_empty(), "терминалы живут во вкладках");
-        let _ = app.update(Msg::ClosePane(None));
+        let _ = app.update(Msg::Pane(PaneMsg::Close(None)));
         assert!(app.ws.is_empty());
     }
 

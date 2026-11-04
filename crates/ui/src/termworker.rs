@@ -3,7 +3,7 @@
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
 use crate::app::ensure_unless_failed;
-use crate::{Daemon, Msg, SessionKey, TermMsg};
+use crate::{Daemon, Msg, PaneMsg, SessionKey, TermMsg};
 use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
@@ -182,7 +182,7 @@ fn worker_loop(
             }
             Phase::Exited(status) => w.exited(&status),
             Phase::Gone => {
-                let _ = w.tx.send(Msg::ClosePane(Some(w.key.clone())));
+                let _ = w.tx.send(Msg::Pane(PaneMsg::Close(Some(w.key.clone()))));
                 return;
             }
             Phase::Done => return,
