@@ -4,6 +4,7 @@
 mod app;
 mod daemon;
 mod data;
+mod ids;
 mod keys_table;
 mod modal;
 mod notify;
@@ -20,6 +21,7 @@ use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
 use iced::{keyboard, Element, Subscription, Task};
+pub use ids::{NodeId, ProjectKey, SessionKey};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
@@ -35,11 +37,11 @@ pub use workspace::{TermScreen, Workspace};
 pub enum Screen {
     #[default]
     Home,
-    Project(String),
+    Project(ProjectKey),
     /// вкладки и панели — в `App::ws`
     Terminal,
-    /// pull requests of a session: (project path, assignment id)
-    Prs(String, String),
+    /// pull requests of a session
+    Prs(ProjectKey, SessionKey),
     /// settings with its open section; `App::settings_back` is the screen under it
     Settings(SettingsPage),
 }
@@ -374,7 +376,7 @@ pub struct App {
     pub screen: Screen,
     pub home: HomeData,
     /// загруженные проекты по каноническому пути
-    pub states: HashMap<String, ProjectState>,
+    pub states: HashMap<ProjectKey, ProjectState>,
     /// PR screen: search, side, cursor
     pub prs: app::PrsUi,
     /// last session list from the daemon watch
@@ -422,7 +424,7 @@ pub struct App {
     pub role_prompt: iced::widget::text_editor::Content,
     pub role_query: String,
     /// the project `role_query` was typed in: other projects start with an empty search
-    pub role_query_path: String,
+    pub role_query_project: Option<ProjectKey>,
     /// roles whose session is being created
     pub role_starting: std::collections::BTreeSet<String>,
     pub new_agent: String,
@@ -431,11 +433,12 @@ pub struct App {
     pub rail_w: f32,
     pub panel_drag: Option<bool>,
     pub insp_w: f32,
-    pub order: HashMap<String, Vec<String>>,
-    /// rail tree: manual project order, pinned and collapsed projects (paths)
-    pub project_order: Vec<String>,
-    pub pinned: std::collections::BTreeSet<String>,
-    pub collapsed: std::collections::BTreeSet<String>,
+    /// rail tree: manual session order (ids) per project
+    pub order: HashMap<ProjectKey, Vec<String>>,
+    /// rail tree: manual project order, pinned and collapsed projects
+    pub project_order: Vec<ProjectKey>,
+    pub pinned: std::collections::BTreeSet<ProjectKey>,
+    pub collapsed: std::collections::BTreeSet<ProjectKey>,
     /// ready sessions already looked at (`UiState::seen_ready`)
     pub seen_ready: std::collections::BTreeMap<String, String>,
     pub drag: app::RailDrag,
@@ -446,8 +449,8 @@ pub struct App {
     pub project_tab: ProjectTab,
     /// the screen under Settings: closing returns to it, ui.json saves it
     pub settings_back: Screen,
-    /// задание в инспекторе вне экрана терминала: (путь проекта, id)
-    pub selected: Option<(String, String)>,
+    /// the session in the inspector outside the terminal screen
+    pub selected: Option<(ProjectKey, SessionKey)>,
     pub window_w: f32,
     /// GitHub PRs of all sessions, connection state (`app/gh.rs`)
     pub gh: app::Gh,
@@ -493,7 +496,7 @@ impl Default for App {
             fields: modal::Fields::default(),
             role_prompt: Default::default(),
             role_query: String::new(),
-            role_query_path: String::new(),
+            role_query_project: None,
             role_starting: Default::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
@@ -547,32 +550,7 @@ fn done(r: anyhow::Result<String>, id: Option<String>) -> Msg {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
-        let ui = data::load_ui_state();
-        let prefs = ui.prefs.clone().sanitized();
-        termw::set_font_size(prefs.term_font);
-        let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
-        for w in &key_warnings {
-            eprintln!("[keys] {w}");
-        }
-        let app = App {
-            rail_open: ui.rail_open,
-            inspector_open: ui.inspector_open,
-            new_agent: ui.new_agent.clone(),
-            launch: ui.launch.clone(),
-            rail_w: ui.rail_w.clamp(160.0, 520.0),
-            insp_w: ui.insp_w.clamp(220.0, 640.0),
-            order: ui.order.clone(),
-            project_order: ui.project_order.clone(),
-            pinned: ui.pinned.clone(),
-            collapsed: ui.collapsed.clone(),
-            seen_ready: ui.seen_ready.clone(),
-            prefs,
-            keys,
-            key_warnings,
-            restore: Some(ui.clone()),
-            saved: ui,
-            ..Default::default()
-        };
+        let app = App::from_ui(data::load_ui_state());
         let (d1, d2) = (app.daemon.clone(), app.daemon.clone());
         let mut tasks = vec![
             perform(move || bring_up_daemon(&d1), Msg::DaemonReady),
@@ -592,6 +570,38 @@ impl App {
         (app, Task::batch(tasks))
     }
 
+    /// The window as `ui.json` left it; the screen and the tabs open once the daemon is up.
+    /// The file holds the local node's paths, as before the keys (`ui_state` writes them back).
+    fn from_ui(ui: UiState) -> Self {
+        let prefs = ui.prefs.clone().sanitized();
+        termw::set_font_size(prefs.term_font);
+        let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
+        for w in &key_warnings {
+            eprintln!("[keys] {w}");
+        }
+        App {
+            rail_open: ui.rail_open,
+            inspector_open: ui.inspector_open,
+            new_agent: ui.new_agent.clone(),
+            launch: ui.launch.clone(),
+            rail_w: ui.rail_w.clamp(160.0, 520.0),
+            insp_w: ui.insp_w.clamp(220.0, 640.0),
+            order: (ui.order.iter())
+                .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
+                .collect(),
+            project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
+            pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
+            collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
+            seen_ready: ui.seen_ready.clone(),
+            prefs,
+            keys,
+            key_warnings,
+            restore: Some(ui.clone()),
+            saved: ui,
+            ..Default::default()
+        }
+    }
+
     pub fn push_event(&mut self, text: &str, id: Option<String>) {
         let time = hms();
         self.status_msg = text.to_string();
@@ -606,12 +616,11 @@ impl App {
     }
 
     /// Проект текущего экрана (для терминала — его проект).
-    pub fn current_project_path(&self) -> Option<String> {
+    pub fn current_project(&self) -> Option<ProjectKey> {
         match &self.screen {
-            Screen::Project(p) => Some(p.clone()),
-            Screen::Terminal => self.ws.focused().map(|t| t.path.clone()),
+            Screen::Project(p) | Screen::Prs(p, _) => Some(p.clone()),
+            Screen::Terminal => self.ws.focused().map(|t| t.project.clone()),
             Screen::Home | Screen::Settings(_) => None,
-            Screen::Prs(p, _) => Some(p.clone()),
         }
     }
 
@@ -619,7 +628,8 @@ impl App {
     pub fn new_terminal_msg(&self) -> Msg {
         Msg::NewAdhoc {
             path: self
-                .current_project_path()
+                .current_project()
+                .map(|p| p.path)
                 .unwrap_or_else(data::general_path),
             agent: self.new_agent.clone(),
         }
@@ -627,14 +637,14 @@ impl App {
 
     /// Сессия в инспекторе: открытый терминал, иначе выбранная, иначе первая в проекте.
     pub fn inspected(&self) -> Option<(&ProjectState, &Assignment)> {
-        let (path, id) = match (&self.screen, self.ws.focused(), &self.selected) {
-            (Screen::Terminal, Some(t), _) => (t.path.clone(), Some(t.id.clone())),
-            (_, _, Some((p, i))) => (p.clone(), Some(i.clone())),
-            _ => (self.current_project_path()?, None),
+        let (project, session) = match (&self.screen, self.ws.focused(), &self.selected) {
+            (Screen::Terminal, Some(t), _) => (t.project.clone(), Some(&t.session)),
+            (_, _, Some((p, s))) => (p.clone(), Some(s)),
+            _ => (self.current_project()?, None),
         };
-        let p = self.states.get(&path)?;
-        let a = match id {
-            Some(id) => p.assignments.iter().find(|a| a.id == id)?,
+        let p = self.states.get(&project)?;
+        let a = match session {
+            Some(s) => p.assignments.iter().find(|a| a.id == s.id)?,
             None => p.assignments.first()?,
         };
         Some((p, a))
@@ -659,46 +669,49 @@ impl App {
         };
         let screen = match screen {
             Screen::Home | Screen::Settings(_) => SavedScreen::Home,
-            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project { path: p.clone() },
+            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project {
+                path: p.path.clone(),
+            },
             Screen::Terminal => SavedScreen::Terminal {
                 path: String::new(),
                 id: String::new(),
             },
         };
-        // пока не восстановили экран — не затираем сохранённый
-        if self.restore.is_some() {
-            return UiState {
-                rail_open: self.rail_open,
-                inspector_open: self.inspector_open,
-                new_agent: self.new_agent.clone(),
-                launch: self.launch.clone(),
-                rail_w: self.rail_w,
-                insp_w: self.insp_w,
-                order: self.order.clone(),
-                project_order: self.project_order.clone(),
-                pinned: self.pinned.clone(),
-                collapsed: self.collapsed.clone(),
-                seen_ready: self.seen_ready.clone(),
-                prefs: self.prefs.clone(),
-                ..self.saved.clone()
-            };
-        }
-        UiState {
-            screen,
+        // ui.json keeps its format: the local node's paths. Only that node exists yet; where
+        // another node's rail state goes is decided with the node rail (refactor.md A3).
+        let local = |k: &&ProjectKey| k.node.is_local();
+        let paths = |keys: &mut dyn Iterator<Item = &ProjectKey>| {
+            keys.filter(local)
+                .map(|k| k.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let state = UiState {
             rail_open: self.rail_open,
             inspector_open: self.inspector_open,
             new_agent: self.new_agent.clone(),
-            tabs: self.ws.save(),
-            active_tab: self.ws.active,
             launch: self.launch.clone(),
             rail_w: self.rail_w,
             insp_w: self.insp_w,
-            order: self.order.clone(),
-            project_order: self.project_order.clone(),
-            pinned: self.pinned.clone(),
-            collapsed: self.collapsed.clone(),
+            order: (self.order.iter())
+                .filter(|(k, _)| k.node.is_local())
+                .map(|(k, ids)| (k.path.clone(), ids.clone()))
+                .collect(),
+            project_order: paths(&mut self.project_order.iter()),
+            pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
+            collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
             seen_ready: self.seen_ready.clone(),
             prefs: self.prefs.clone(),
+            ..self.saved.clone()
+        };
+        // пока не восстановили экран — не затираем сохранённый
+        if self.restore.is_some() {
+            return state;
+        }
+        UiState {
+            screen,
+            tabs: self.ws.save(),
+            active_tab: self.ws.active,
+            ..state
         }
     }
 
@@ -707,11 +720,15 @@ impl App {
         data::rail_order(&self.home.cards, &self.project_order, &self.pinned)
     }
 
-    /// Every session in rail tree order: (project path, session id).
-    pub fn flat_sessions(&self) -> Vec<(String, String)> {
+    /// Every session in rail tree order.
+    pub fn flat_sessions(&self) -> Vec<(ProjectKey, SessionKey)> {
         data::flat_sessions(&self.rail_cards(), &self.order)
             .into_iter()
-            .map(|(c, a)| (c.path.clone(), a.id.clone()))
+            .map(|(c, a)| {
+                let p = c.key();
+                let s = p.session(&a.id);
+                (p, s)
+            })
             .collect()
     }
 
@@ -964,11 +981,13 @@ impl App {
             project_exists(path) && Store::open(path).and_then(|s| s.get(id)).is_ok()
         });
         let mut paths: Vec<String> = Vec::new();
-        for (path, id) in opened {
+        for (project, session) in opened {
+            let path = project.path;
             if !paths.contains(&path) {
                 paths.push(path.clone());
             }
-            let (i2, d) = (id.clone(), self.daemon.clone());
+            let (id, d) = (session.id, self.daemon.clone());
+            let i2 = id.clone();
             tasks.push(perform(
                 move || app::ensure_unless_failed(&d, &path, &i2).map(|_| String::new()),
                 move |r| done(r, Some(id)),
@@ -983,7 +1002,10 @@ impl App {
             }
             SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
                 self.screen = Screen::Terminal;
-                self.selected = self.ws.focused().map(|t| (t.path.clone(), t.id.clone()));
+                self.selected = self
+                    .ws
+                    .focused()
+                    .map(|t| (t.project.clone(), t.session.clone()));
             }
             _ => {}
         }
@@ -999,10 +1021,11 @@ impl App {
         }
         // the user is already looking at this session
         let watched = (self.window_focused && self.screen == Screen::Terminal)
-            .then(|| self.ws.focused_id())
+            .then(|| self.ws.focused_key())
             .flatten();
         for n in notes {
-            if watched != Some(n.session.as_str()) {
+            // the notes come from the local daemon's watch
+            if watched != Some(&SessionKey::local(&n.session)) {
                 protoagent_sys::notify(&format!("{}: {}", self.name_of(&n.session), n.what));
             }
         }
@@ -1013,8 +1036,8 @@ impl App {
         let tab = (self.screen == Screen::Terminal)
             .then(|| self.ws.tab())
             .flatten();
-        for (id, t) in &self.ws.terms {
-            let on = tab.is_some_and(|tab| tab.grid.iter().any(|(_, pid)| pid == id));
+        for (key, t) in &self.ws.terms {
+            let on = tab.is_some_and(|tab| tab.grid.iter().any(|(_, k)| k == key));
             let mut s = t.shared.lock().unwrap();
             if s.visible != on {
                 s.visible = on;
@@ -1296,6 +1319,33 @@ mod tests {
         termw::set_font_size(termw::FONT_DEFAULT);
     }
 
+    /// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it
+    /// had before: what `from_ui` reads, `ui_state` writes back unchanged.
+    #[test]
+    fn ui_json_keeps_its_format_through_the_keyed_app() {
+        let json = serde_json::json!({
+            "screen": {"kind": "project", "path": "/p"},
+            "tabs": [{"layout": {"kind": "pane", "path": "/p", "id": "a1"}, "focus": "a1"}],
+            "active_tab": 0,
+            "order": {"/p": ["a2", "a1"]},
+            "project_order": ["/q", "/p"],
+            "pinned": ["/q"],
+            "collapsed": ["/p"],
+            "seen_ready": {"a1": "2026-10-27T10:00:00Z"},
+        });
+        let ui: UiState = serde_json::from_value(json.clone()).expect("ui.json");
+        let app = App::from_ui(ui.clone());
+        let (p, q) = (ProjectKey::local("/p"), ProjectKey::local("/q"));
+        assert_eq!(app.order[&p], ["a2", "a1"]);
+        assert_eq!(app.project_order, [q.clone(), p.clone()]);
+        assert!(app.pinned.contains(&q) && app.collapsed.contains(&p));
+        assert_eq!(app.ui_state(), ui);
+        let back = serde_json::to_value(app.ui_state()).expect("serializes");
+        for (k, v) in json.as_object().expect("an object") {
+            assert_eq!(&back[k], v, "{k}");
+        }
+    }
+
     #[test]
     fn settings_is_a_screen_over_the_last_one() {
         let mut app = App {
@@ -1314,7 +1364,7 @@ mod tests {
             "ui.json keeps the screen under Settings"
         );
         let _ = app.update(Msg::CloseSettings);
-        assert_eq!(app.screen, Screen::Project("/p".into()));
+        assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
     }
 
     #[test]
@@ -1325,9 +1375,9 @@ mod tests {
         };
         let _ = app.update(Msg::ProjectLoaded(state("/a", vec![]), true));
         let _ = app.update(Msg::RoleQuery("test".into()));
-        assert_eq!(app.role_query_of("/a"), "test");
+        assert_eq!(app.role_query_of(&ProjectKey::local("/a")), "test");
         let _ = app.update(Msg::ProjectLoaded(state("/b", vec![]), true));
-        assert_eq!(app.role_query_of("/b"), "");
+        assert_eq!(app.role_query_of(&ProjectKey::local("/b")), "");
     }
 
     #[test]
@@ -1337,7 +1387,7 @@ mod tests {
             ..App::default()
         };
         let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
-        assert_eq!(app.screen, Screen::Project("/p".into()));
+        assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
         // фоновое обновление не уводит с экрана
         let _ = app.update(Msg::GoHome);
         let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), false));
@@ -1347,7 +1397,7 @@ mod tests {
             id: "a1".into(),
         });
         assert_eq!(app.screen, Screen::Terminal);
-        assert_eq!(app.current_project_path().as_deref(), Some("/p"));
+        assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
         assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
         assert_eq!(
             app.ui_state().tabs.len(),

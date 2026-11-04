@@ -35,13 +35,19 @@ impl App {
             Action::SessionPrev | Action::SessionPrevGlobal => Some(Msg::StepSession(-1)),
             Action::SessionNext | Action::SessionNextGlobal => Some(Msg::StepSession(1)),
             Action::SessionByNumber => {
-                let (path, id) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
-                Some(Msg::OpenTerminal { path, id })
+                let (p, s) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
+                Some(Msg::OpenTerminal {
+                    path: p.path,
+                    id: s.id,
+                })
             }
             // Enter: the selected session's terminal; nothing selected — nothing to open
             Action::OpenTerminal => {
-                let (path, id) = self.selected.clone()?;
-                Some(Msg::OpenTerminal { path, id })
+                let (p, s) = self.selected.clone()?;
+                Some(Msg::OpenTerminal {
+                    path: p.path,
+                    id: s.id,
+                })
             }
             Action::NextNeedsMe => Some(Msg::PeekStep(1)),
             Action::PrevNeedsMe => Some(Msg::PeekStep(-1)),
@@ -54,8 +60,8 @@ impl App {
                 })
             }
             Action::OpenPeek => {
-                let (_, id) = self.selected.clone()?;
-                Some(Msg::PeekAt(id))
+                let (_, s) = self.selected.clone()?;
+                Some(Msg::PeekAt(s.id))
             }
             Action::Close => (self.overlay != Overlay::Closed).then_some(Msg::OverlayClose),
             Action::PickAnswer => {
@@ -125,7 +131,7 @@ impl App {
         debug(&format!(
             "key {key:?} {m:?} screen={:?} focused={:?}",
             self.screen,
-            self.ws.focused_id()
+            self.ws.focused_key()
         ));
         let ctrl = m.control();
 
@@ -163,7 +169,7 @@ impl App {
                 Key::Named(Named::ArrowDown) if m.is_empty() => return Task::done(Msg::PrMove(1)),
                 Key::Named(Named::ArrowUp) if m.is_empty() => return Task::done(Msg::PrMove(-1)),
                 Key::Named(Named::Escape) => {
-                    return Task::done(Msg::OpenProject(path.clone()));
+                    return Task::done(Msg::OpenProject(path.path.clone()));
                 }
                 _ => {}
             }
@@ -303,7 +309,7 @@ mod tests {
         let ctrl_t = |app: &App| msg(app, Key::Character("t".into()), keyboard::Modifiers::CTRL);
         let enter = |app: &App| msg(app, Key::Named(Named::Enter), keyboard::Modifiers::empty());
         let sel = App {
-            selected: Some(("/p".into(), "s1".into())),
+            selected: Some((ProjectKey::local("/p"), SessionKey::local("s1"))),
             ..app()
         };
         let new = Some(format!("{:?}", sel.new_terminal_msg()));
@@ -376,7 +382,7 @@ mod tests {
     #[test]
     fn pr_screen_keys_yield_to_an_overlay() {
         let mut app = App {
-            screen: Screen::Prs("/p".into(), "s".into()),
+            screen: Screen::Prs(ProjectKey::local("/p"), SessionKey::local("s")),
             ..app()
         };
         assert_eq!(app.key_ctx(), Ctx::Pr);

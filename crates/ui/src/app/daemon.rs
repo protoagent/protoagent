@@ -12,12 +12,12 @@ impl App {
                     move || termw::prof::timed("load_home", || data::load_home(&d, sessions)),
                     Msg::HomeLoaded,
                 )];
-                if let Some(p) = self.current_project_path() {
-                    tasks.push(self.refresh(p));
+                if let Some(p) = self.current_project() {
+                    tasks.push(self.refresh(p.path));
                 }
                 if let Some((p, _)) = &self.selected {
-                    if Some(p) != self.current_project_path().as_ref() {
-                        tasks.push(self.refresh(p.clone()));
+                    if Some(p) != self.current_project().as_ref() {
+                        tasks.push(self.refresh(p.path.clone()));
                     }
                 }
                 Task::batch(tasks)

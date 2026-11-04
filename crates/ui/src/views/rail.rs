@@ -45,12 +45,12 @@ pub(super) fn tally(nm: &[(&str, SessionState)]) -> Vec<(SessionState, usize)> {
 pub(super) fn rail(app: &App) -> El<'_> {
     let cards = app.rail_cards();
     let current = app
-        .current_project_path()
+        .current_project()
         .or_else(|| app.selected.as_ref().map(|(p, _)| p.clone()));
     // the session the rail highlights: the focused pane in the terminal, else the selection
-    let active_id = match app.screen {
-        Screen::Terminal => app.ws.focused_id(),
-        _ => app.selected.as_ref().map(|(_, id)| id.as_str()),
+    let active = match app.screen {
+        Screen::Terminal => app.ws.focused_key(),
+        _ => app.selected.as_ref().map(|(_, s)| s),
     };
 
     let mut tree = Column::new().spacing(SP2);
@@ -70,18 +70,15 @@ pub(super) fn rail(app: &App) -> El<'_> {
     // numbers run through collapsed projects too: same as `data::flat_sessions`
     let mut n = 0usize;
     for c in &cards {
-        let open = !app.collapsed.contains(&c.path);
-        let sessions = data::ordered(&c.assignments, app.order.get(&c.path));
-        let mut group = Column::new().push(project_header(
-            app,
-            c,
-            open,
-            current.as_deref() == Some(&c.path),
-        ));
+        let key = c.key();
+        let open = !app.collapsed.contains(&key);
+        let sessions = data::ordered(&c.assignments, app.order.get(&key));
+        let mut group =
+            Column::new().push(project_header(app, c, open, current.as_ref() == Some(&key)));
         for a in sessions {
             if open {
-                let on = active_id == Some(a.id.as_str())
-                    || app.drag.sess.as_deref() == Some(a.id.as_str());
+                let s = key.session(&a.id);
+                let on = active == Some(&s) || app.drag.sess.as_ref() == Some(&s);
                 group = group.push(rail_row(app, c, a, n, on));
             }
             n += 1;
@@ -148,8 +145,9 @@ fn glyph<'a>(s: &str, shown: bool, m: Msg) -> El<'a> {
 /// Project header: chevron, ★ name, needs-me badge (or the count when folded),
 /// ☆ and + on hover; press-drag reorders, a click opens the project.
 fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) -> El<'a> {
-    let hover = app.drag.proj_hover.as_deref() == Some(&c.path);
-    let pinned = app.pinned.contains(&c.path);
+    let key = c.key();
+    let hover = app.drag.proj_hover.as_ref() == Some(&key);
+    let pinned = app.pinned.contains(&c.key());
     let nm = needs_me(app, &[c]);
     let badge: El = match nm.first() {
         Some((_, top)) => row![state_mark(*top), semi(nm.len().to_string(), T_META, FG)]
@@ -205,12 +203,12 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
     } else {
         iced::mouse::Interaction::Pointer
     })
-    .on_press(Msg::Drag(DragMsg::ProjPress(c.path.clone())))
-    .on_release(Msg::Drag(DragMsg::ProjRelease(c.path.clone())))
-    .on_enter(Msg::Drag(DragMsg::ProjEnter(c.path.clone())))
-    .on_exit(Msg::Drag(DragMsg::ProjExit(c.path.clone())));
+    .on_press(Msg::Drag(DragMsg::ProjPress(key.clone())))
+    .on_release(Msg::Drag(DragMsg::ProjRelease(key.clone())))
+    .on_enter(Msg::Drag(DragMsg::ProjEnter(key.clone())))
+    .on_exit(Msg::Drag(DragMsg::ProjExit(key.clone())));
     // insertion line: the dragged project lands before this one
-    let drop = app.drag.proj_drop.as_deref() == Some(&c.path);
+    let drop = app.drag.proj_drop.as_ref() == Some(&key);
     column![
         container(space::horizontal())
             .height(theme::SP_XS)
@@ -230,7 +228,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         a,
         app.live.info_of(&a.id),
         app.live.dot_status(a),
-        app.states.get(&c.path),
+        app.states.get(&c.key()),
         None,
     );
     let row = session_row(
@@ -249,17 +247,15 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         },
     );
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
+    let (project, session) = (c.key(), c.key().session(&a.id));
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
-        .on_press(Msg::Drag(DragMsg::SessPress(a.id.clone())))
+        .on_press(Msg::Drag(DragMsg::SessPress(session.clone())))
         .on_enter(Msg::Drag(DragMsg::SessEnter {
-            path: c.path.clone(),
-            id: a.id.clone(),
+            project: project.clone(),
+            session: session.clone(),
         }))
-        .on_exit(Msg::Drag(DragMsg::SessExit(a.id.clone())))
-        .on_release(Msg::Drag(DragMsg::SessRelease {
-            path: c.path.clone(),
-            id: a.id.clone(),
-        }));
+        .on_exit(Msg::Drag(DragMsg::SessExit(session.clone())))
+        .on_release(Msg::Drag(DragMsg::SessRelease { project, session }));
     if app.drag.sess.is_some() {
         drag = drag.interaction(iced::mouse::Interaction::Grabbing);
     }

@@ -6,8 +6,8 @@ use protoagent_core::roles::{self, Role};
 
 impl App {
     /// The role search of this project.
-    pub(crate) fn role_query_of(&self, path: &str) -> &str {
-        if self.role_query_path == path {
+    pub(crate) fn role_query_of(&self, project: &ProjectKey) -> &str {
+        if self.role_query_project.as_ref() == Some(project) {
             &self.role_query
         } else {
             ""
@@ -17,17 +17,22 @@ impl App {
     pub(crate) fn handle_roles(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::RoleQuery(q) => {
-                self.role_query_path = self.current_project_path().unwrap_or_default();
+                self.role_query_project = self.current_project();
                 self.role_query = q;
                 Task::none()
             }
             Msg::ModalRole { path, id } => {
-                let r = id
-                    .as_ref()
-                    .and_then(|id| self.states.get(&path)?.roles.iter().find(|r| r.id == *id));
+                let project = ProjectKey::local(&path);
+                let r = id.as_ref().and_then(|id| {
+                    self.states
+                        .get(&project)?
+                        .roles
+                        .iter()
+                        .find(|r| r.id == *id)
+                });
                 let agents: Vec<String> = self
                     .states
-                    .get(&path)
+                    .get(&project)
                     .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
                     .unwrap_or_default();
                 self.fields = match r {
@@ -141,7 +146,7 @@ impl App {
                 // a role has one live session: pressing again goes to it
                 let live = self
                     .states
-                    .get(&path)
+                    .get(&ProjectKey::local(&path))
                     .and_then(|p| p.live_of(&id))
                     .map(|a| a.id.clone());
                 if let Some(id) = live {
@@ -162,7 +167,7 @@ impl App {
                 match result {
                     Ok(aid) => {
                         self.push_event("role started", Some(aid.clone()));
-                        self.selected = Some((path, aid));
+                        self.selected = Some((ProjectKey::local(path), SessionKey::local(aid)));
                     }
                     Err(e) => self.push_event(&format!("role: {e}"), None),
                 }

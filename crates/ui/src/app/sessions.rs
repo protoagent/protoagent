@@ -8,7 +8,7 @@ impl App {
             Msg::SelectSession { path, id } => {
                 // opening a ready session in the inspector takes it out of `needs_me`
                 self.mark_seen(&id);
-                self.selected = Some((path, id));
+                self.selected = Some((ProjectKey::local(path), SessionKey::local(id)));
                 self.inspector_open = true;
                 Task::none()
             }
@@ -19,11 +19,12 @@ impl App {
                     &format!("open: {name} · attached with full history"),
                     Some(id.clone()),
                 );
-                self.selected = Some((path.clone(), id.clone()));
+                let key = (ProjectKey::local(&path), SessionKey::local(&id));
                 self.screen = Screen::Terminal;
                 // уже открыта — переход к панели; иначе новая вкладка или сплит
                 let split = self.pending_split.take();
-                self.ws.open(&path, &id, split);
+                self.ws.open(&key.0, &key.1, split);
+                self.selected = Some(key);
                 let (p2, i2, d) = (path.clone(), id.clone(), self.daemon.clone());
                 Task::batch([
                     perform(
@@ -108,11 +109,11 @@ impl App {
             Msg::DeleteAssignment { path, id } => {
                 self.modal = None;
                 let name = self.name_of(&id);
-                self.ws.close_id(&id);
+                self.ws.close_session(&SessionKey::local(&id));
                 if self.screen == Screen::Terminal && self.ws.is_empty() {
-                    self.screen = Screen::Project(path.clone());
+                    self.screen = Screen::Project(ProjectKey::local(&path));
                 }
-                if self.selected.as_ref().is_some_and(|(_, i)| *i == id) {
+                if self.selected.as_ref().is_some_and(|(_, s)| s.id == id) {
                     self.selected = None;
                 }
                 let refresh = self.refresh(path.clone());
@@ -147,7 +148,7 @@ impl App {
                 let (i2, d) = (id.clone(), self.daemon.clone());
                 let a = self
                     .states
-                    .get(&path)
+                    .get(&ProjectKey::local(&path))
                     .and_then(|p| p.assignments.iter().find(|a| a.id == id).cloned());
                 perform(
                     move || {
@@ -175,39 +176,44 @@ impl App {
                 self.refresh(path)
             }
             Msg::ToggleProject(path) => {
-                if !self.collapsed.remove(&path) {
-                    self.collapsed.insert(path);
+                let key = ProjectKey::local(path);
+                if !self.collapsed.remove(&key) {
+                    self.collapsed.insert(key);
                 }
                 Task::none()
             }
             Msg::PinProject(path) => {
-                if !self.pinned.remove(&path) {
-                    self.pinned.insert(path);
+                let key = ProjectKey::local(path);
+                if !self.pinned.remove(&key) {
+                    self.pinned.insert(key);
                 }
                 Task::none()
             }
             Msg::StepSession(d) => {
                 let term = self.screen == Screen::Terminal;
                 // in the terminal only sessions with an open pane: stepping must not start agents
-                let list: Vec<(String, String)> = self
+                let list: Vec<(ProjectKey, SessionKey)> = self
                     .flat_sessions()
                     .into_iter()
-                    .filter(|(_, id)| !term || self.ws.terms.contains_key(id))
+                    .filter(|(_, s)| !term || self.ws.terms.contains_key(s))
                     .collect();
                 let cur = if term {
-                    self.ws.focused_id().map(str::to_string)
+                    self.ws.focused_key().cloned()
                 } else {
-                    self.selected.as_ref().map(|(_, id)| id.clone())
+                    self.selected.as_ref().map(|(_, s)| s.clone())
                 };
-                let Some((path, id)) = step(&list, cur.as_deref(), d).cloned() else {
+                let Some((project, session)) = step(&list, cur.as_ref(), d).cloned() else {
                     return Task::none();
                 };
                 if term {
-                    self.ws.open(&path, &id, None);
-                    self.selected = Some((path, id));
+                    self.ws.open(&project, &session, None);
+                    self.selected = Some((project, session));
                     return Task::none();
                 }
-                self.update(Msg::SelectSession { path, id })
+                self.update(Msg::SelectSession {
+                    path: project.path,
+                    id: session.id,
+                })
             }
             _ => Task::none(),
         }
@@ -216,12 +222,12 @@ impl App {
 
 /// The item `d` steps from `cur` in `list`, wrapping; no current item: the first (or last).
 pub(crate) fn step<'a>(
-    list: &'a [(String, String)],
-    cur: Option<&str>,
+    list: &'a [(ProjectKey, SessionKey)],
+    cur: Option<&SessionKey>,
     d: i32,
-) -> Option<&'a (String, String)> {
+) -> Option<&'a (ProjectKey, SessionKey)> {
     let n = list.len() as i32;
-    let i = match cur.and_then(|c| list.iter().position(|(_, id)| id == c)) {
+    let i = match cur.and_then(|c| list.iter().position(|(_, s)| s == c)) {
         Some(i) => (i as i32 + d).rem_euclid(n.max(1)),
         None if d > 0 => 0,
         None => n - 1,
@@ -367,14 +373,14 @@ mod tests {
 
     #[test]
     fn step_wraps_and_starts_at_the_ends() {
-        let l: Vec<(String, String)> = ["a", "b", "c"]
-            .iter()
-            .map(|x| ("/p".to_string(), x.to_string()))
-            .collect();
-        assert_eq!(step(&l, Some("c"), 1).map(|x| x.1.as_str()), Some("a"));
-        assert_eq!(step(&l, Some("a"), -1).map(|x| x.1.as_str()), Some("c"));
-        assert_eq!(step(&l, None, -1).map(|x| x.1.as_str()), Some("c"));
-        assert_eq!(step(&l, Some("gone"), 1).map(|x| x.1.as_str()), Some("a"));
+        let p = ProjectKey::local("/p");
+        let l: Vec<_> = ["a", "b", "c"].map(|x| (p.clone(), p.session(x))).into();
+        let at = |id: &str| Some(p.session(id));
+        let id = |x: Option<&(ProjectKey, SessionKey)>| x.map(|x| x.1.id.clone());
+        assert_eq!(id(step(&l, at("c").as_ref(), 1)).as_deref(), Some("a"));
+        assert_eq!(id(step(&l, at("a").as_ref(), -1)).as_deref(), Some("c"));
+        assert_eq!(id(step(&l, None, -1)).as_deref(), Some("c"));
+        assert_eq!(id(step(&l, at("gone").as_ref(), 1)).as_deref(), Some("a"));
         assert!(step(&[], None, 1).is_none());
     }
 

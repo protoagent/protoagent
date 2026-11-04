@@ -94,7 +94,7 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         path: p.path.clone(),
         id: None,
     };
-    let query = app.role_query_of(&p.path);
+    let query = app.role_query_of(&p.key());
     let search = text_input("Search roles by name or prompt", query)
         .on_input(Msg::RoleQuery)
         .size(T_BODY)

@@ -33,17 +33,17 @@ impl App {
                 )
             }
             Msg::ProjectLoaded(mut state, navigate) => {
-                let path = state.path.clone();
-                if let Some(ord) = self.order.get(&path) {
+                let key = state.key();
+                if let Some(ord) = self.order.get(&key) {
                     // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
                     state
                         .assignments
                         .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
                 }
                 state.set_sessions(&self.sessions);
-                self.states.insert(path.clone(), state);
+                self.states.insert(key.clone(), state);
                 if navigate {
-                    self.screen = Screen::Project(path);
+                    self.screen = Screen::Project(key);
                     self.selected = None;
                 }
                 Task::none()

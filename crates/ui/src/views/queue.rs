@@ -126,7 +126,7 @@ fn queue_panel(app: &App) -> El<'_> {
                 &v,
                 Var::Queue,
                 RowCtx {
-                    on: app.selected.as_ref().is_some_and(|(_, s)| s == i),
+                    on: app.selected.as_ref().is_some_and(|(_, s)| s.id == *i),
                     num: None,
                     show_num: false,
                     right: None,
@@ -177,7 +177,7 @@ fn view_of(app: &App, c: &HomeCard, a: &Assignment) -> components::SessionView {
         a,
         app.live.info_of(&a.id),
         app.live.dot_status(a),
-        app.states.get(&c.path),
+        app.states.get(&c.key()),
         pr.as_ref(),
     )
 }
@@ -339,7 +339,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
         SessionState::Error => (
             container(error_block(
                 &c.path,
-                app.states.get(&c.path).map_or(&[], |p| &p.profiles),
+                app.states.get(&c.key()).map_or(&[], |p| &p.profiles),
                 a,
                 v.name.clone(),
                 v.why.clone(),
@@ -551,7 +551,7 @@ impl App {
                 let Some((c, _)) = self.session_ref(&id) else {
                     return Task::none();
                 };
-                self.selected = Some((c.path.clone(), id.clone()));
+                self.selected = Some((c.key(), SessionKey::local(&id)));
                 // the last session's menu must not answer this one
                 if self.peek_screen.0 != id {
                     self.peek_screen = Default::default();
@@ -560,9 +560,12 @@ impl App {
                 return Self::fetch_screen(self.daemon.clone(), id);
             }
             Msg::PeekStep(d) => {
-                let list = self.needs_list();
-                if let Some((_, id)) = crate::app::step(&list, peeked.as_deref(), d).cloned() {
-                    return self.handle_queue(Msg::PeekAt(id));
+                let list: Vec<_> = (self.needs_list().into_iter())
+                    .map(|(p, id)| (ProjectKey::local(p), SessionKey::local(id)))
+                    .collect();
+                let cur = peeked.as_ref().map(SessionKey::local);
+                if let Some((_, s)) = crate::app::step(&list, cur.as_ref(), d).cloned() {
+                    return self.handle_queue(Msg::PeekAt(s.id));
                 }
             }
             Msg::PeekScreen(id, rows) => {
@@ -698,7 +701,10 @@ mod tests {
         assert_eq!(app.needs_list().len(), 3, "still in the set while viewed");
         let _ = app.handle_queue(Msg::PeekAt("b".into()));
         assert!(app.seen_ready.contains_key("a"));
-        assert_eq!(app.selected, Some(("/p".into(), "b".into())));
+        assert_eq!(
+            app.selected,
+            Some((ProjectKey::local("/p"), SessionKey::local("b")))
+        );
         let _ = app.handle_queue(Msg::OverlayClose);
         assert_eq!(app.overlay, Overlay::Closed);
         assert_eq!(app.needs_list().len(), 1);

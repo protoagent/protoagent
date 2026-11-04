@@ -67,7 +67,7 @@ impl App {
                 Task::none()
             }
             Msg::ShowLimits { path, id } => {
-                self.selected = Some((path, id));
+                self.selected = Some((ProjectKey::local(path), SessionKey::local(id)));
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Resources;
                 Task::none()

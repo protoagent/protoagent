@@ -46,8 +46,8 @@ impl App {
         self.palette_attention(&mut items);
         self.palette_screens(&mut items);
         let here = self
-            .current_project_path()
-            .unwrap_or_else(|| general.clone());
+            .current_project()
+            .unwrap_or_else(|| ProjectKey::local(general.clone()));
         self.palette_new_terminals(&mut items, &here);
         self.palette_actions(&mut items);
         // все сессии загруженных проектов → терминал
@@ -98,7 +98,7 @@ impl App {
     }
 
     /// "New terminal" per agent of the current project.
-    fn palette_new_terminals(&self, items: &mut Vec<palette::Item>, here: &str) {
+    fn palette_new_terminals(&self, items: &mut Vec<palette::Item>, here: &ProjectKey) {
         use palette::Item;
         let here_name = self
             .states
@@ -115,7 +115,7 @@ impl App {
                 section: "Actions",
                 label: format!("New terminal ({agent}) · {here_name}"),
                 msg: Msg::NewAdhoc {
-                    path: here.to_string(),
+                    path: here.path.clone(),
                     agent,
                 },
             });
@@ -150,7 +150,7 @@ impl App {
         }
         // the focused pane: its header has no buttons
         if self.screen == Screen::Terminal {
-            if let Some((p, a)) = self.ws.focused_id().and_then(|id| self.find(id)) {
+            if let Some((p, a)) = self.ws.focused_key().and_then(|k| self.find(&k.id)) {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Restart session {}", a.name),
@@ -206,7 +206,7 @@ impl App {
         }
     }
 
-    fn palette_earlier(&self, items: &mut Vec<palette::Item>, here: &str) {
+    fn palette_earlier(&self, items: &mut Vec<palette::Item>, here: &ProjectKey) {
         use palette::Item;
         if let Some(p) = self.states.get(here) {
             for (agent, s) in p.history.iter().filter(|(_, s)| !s.busy) {

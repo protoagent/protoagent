@@ -7,14 +7,14 @@ impl App {
         match msg {
             Msg::TermOutput(_) => Task::none(),
             Msg::TermTailEnd(id) => {
-                let Some(t) = self.ws.terms.get(&id) else {
+                let Some(t) = self.ws.terms.get(&SessionKey::local(id)) else {
                     return Task::none();
                 };
                 let (c, r) = {
                     let s = t.shared.lock().unwrap();
                     (s.cols() as u16, s.rows() as u16)
                 };
-                let (id, d) = (t.id.clone(), self.daemon.clone());
+                let (id, d) = (t.session.id.clone(), self.daemon.clone());
                 // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
                 perform(
                     move || {
@@ -29,10 +29,10 @@ impl App {
             }
             Msg::Term(id, m) => self.on_term_widget(id, m),
             Msg::TermConn(id, c) => {
-                if let Some(t) = self.ws.terms.get_mut(&id) {
+                if let Some(t) = self.ws.terms.get_mut(&SessionKey::local(id)) {
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
-                        let id = Some(t.id.clone());
+                        let id = Some(t.session.id.clone());
                         t.conn = c.clone();
                         self.push_event(&text, id);
                         return Task::none();
@@ -48,7 +48,7 @@ impl App {
                     s.scroll_to_bottom();
                     s.clear_selection();
                     drop(s);
-                    term_cmd(&t.id, TermCmd::Input(bytes));
+                    term_cmd(&t.session.id, TermCmd::Input(bytes));
                 }
                 Task::none()
             }
@@ -58,7 +58,7 @@ impl App {
                     arboard::Clipboard::new().and_then(|mut c| c.get_text()),
                 ) {
                     let bracketed = t.shared.lock().unwrap().bracketed_paste();
-                    term_cmd(&t.id, TermCmd::Input(paste_bytes(&text, bracketed)));
+                    term_cmd(&t.session.id, TermCmd::Input(paste_bytes(&text, bracketed)));
                 }
                 Task::none()
             }
@@ -99,7 +99,7 @@ impl App {
     pub(crate) fn on_term_widget(&mut self, id: String, m: TermWidgetMsg) -> Task<Msg> {
         match m {
             TermWidgetMsg::Focus => {
-                if let Some((tab, pane)) = self.ws.locate(&id) {
+                if let Some((tab, pane)) = self.ws.locate(&SessionKey::local(&id)) {
                     self.ws.focus(tab, pane);
                 }
                 Task::none()

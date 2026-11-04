@@ -1,6 +1,7 @@
 //! Данные экранов (чтение папок проектов + список демона) и состояние окна
 //! между запусками. Всё здесь блокирующее — вызывается из `Task::perform`.
 
+use crate::ProjectKey;
 use protoagent_core::project::ProjectSummary;
 use protoagent_core::store::{Assignment, ProjectInfo};
 use protoagent_protocol::SessionInfo;
@@ -48,6 +49,10 @@ pub struct ProjectState {
 }
 
 impl ProjectState {
+    /// This project's key: the UI reads projects from the local daemon only (refactor.md A3).
+    pub fn key(&self) -> ProjectKey {
+        ProjectKey::local(&self.path)
+    }
     /// One of the five session states for the status dot and the state word.
     pub fn dot_status(&self, a: &Assignment) -> SessionState {
         session_state(self.info_of(&a.id), self.review.contains(&a.id))
@@ -100,6 +105,13 @@ pub struct HomeData {
     pub health: Option<protoagent_protocol::Health>,
     /// The daemon answers but cannot list projects (an old build): why the list is empty
     pub projects_error: Option<String>,
+}
+
+impl HomeCard {
+    /// The card's project: read from the local daemon, like `ProjectState::key`.
+    pub fn key(&self) -> ProjectKey {
+        ProjectKey::local(&self.path)
+    }
 }
 
 impl HomeData {
@@ -526,18 +538,16 @@ fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
 /// (in load order). Paths in `order` that no longer exist are skipped.
 pub fn rail_order<'a>(
     cards: &'a [HomeCard],
-    order: &[String],
-    pinned: &BTreeSet<String>,
+    order: &[ProjectKey],
+    pinned: &BTreeSet<ProjectKey>,
 ) -> Vec<&'a HomeCard> {
     let mut out: Vec<&HomeCard> = cards.iter().collect();
     // stable: equal keys keep load order
-    out.sort_by_key(|c| {
+    out.sort_by_cached_key(|c| {
+        let k = c.key();
         (
-            !pinned.contains(&c.path),
-            order
-                .iter()
-                .position(|p| *p == c.path)
-                .unwrap_or(usize::MAX),
+            !pinned.contains(&k),
+            order.iter().position(|p| *p == k).unwrap_or(usize::MAX),
         )
     });
     out
@@ -556,12 +566,12 @@ pub fn ordered<'a>(list: &'a [Assignment], order: Option<&Vec<String>>) -> Vec<&
 /// stable when a project is folded. Used by Ctrl 1–9, Alt ↑↓ and the rail numbers.
 pub fn flat_sessions<'a>(
     cards: &[&'a HomeCard],
-    order: &HashMap<String, Vec<String>>,
+    order: &HashMap<ProjectKey, Vec<String>>,
 ) -> Vec<(&'a HomeCard, &'a Assignment)> {
     cards
         .iter()
         .flat_map(|c| {
-            ordered(&c.assignments, order.get(&c.path))
+            ordered(&c.assignments, order.get(&c.key()))
                 .into_iter()
                 .map(move |a| (*c, a))
         })
@@ -889,8 +899,8 @@ mod tests {
             card("/d", &[]),
         ];
         // "/gone" was deleted: ignored; "/d" is unknown: last, after the manual order
-        let order = ["/c".to_string(), "/gone".into(), "/b".into(), "/a".into()];
-        let pinned = BTreeSet::from(["/a".to_string()]);
+        let order = ["/c", "/gone", "/b", "/a"].map(ProjectKey::local);
+        let pinned = BTreeSet::from([ProjectKey::local("/a")]);
         let got: Vec<&str> = rail_order(&cards, &order, &pinned)
             .iter()
             .map(|c| c.path.as_str())
@@ -905,7 +915,7 @@ mod tests {
         // /a is collapsed in the rail, yet its sessions keep numbers 1–2 so /b stays at 3–5;
         // b3 was dragged to the top of /b
         let order = HashMap::from([(
-            "/b".to_string(),
+            ProjectKey::local("/b"),
             vec!["b3".into(), "b1".into(), "b2".into()],
         )]);
         let got: Vec<&str> = flat_sessions(&refs, &order)

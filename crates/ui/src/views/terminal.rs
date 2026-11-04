@@ -81,8 +81,9 @@ fn exit_note(status: &str, code: i32) -> String {
 
 /// Pane header: the session's Header row; right: resources, or the connection when not live.
 /// Restart, split, close, pin and copy id live in the palette; split and close also on keys.
-fn pane_head<'a>(app: &'a App, id: &'a str) -> El<'a> {
-    let conn = match app.ws.terms.get(id).map(|t| &t.conn) {
+fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
+    let id = key.id.as_str();
+    let conn = match app.ws.terms.get(key).map(|t| &t.conn) {
         Some(Conn::Connected) => None,
         Some(Conn::Exited { status, code }) => Some(exit_note(status, *code)),
         Some(Conn::Lost) => Some("reconnecting…".into()),
@@ -95,14 +96,14 @@ fn pane_head<'a>(app: &'a App, id: &'a str) -> El<'a> {
             });
             let right = right.map(|s| -> El {
                 let note = t(s, T_META, FG_3);
-                match app.ws.terms.get(id) {
+                match app.ws.terms.get(key) {
                     Some(TermScreen {
                         conn: Conn::Exited { status, .. },
-                        path,
+                        project,
                         ..
                     }) if !crate::termworker::key_resumes(status) => {
                         let restart = Msg::RestartAssignment {
-                            path: path.clone(),
+                            path: project.path.clone(),
                             id: id.to_string(),
                         };
                         row![note, btn("Restart", Kind::Primary, true, None, restart)]
@@ -145,7 +146,7 @@ fn pane_head<'a>(app: &'a App, id: &'a str) -> El<'a> {
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     // сетка подгоняется под реальную область виджета; размер уходит в PTY через воркер
     let shared = Arc::clone(&t.shared);
-    let id = t.id.clone();
+    let id = t.session.id.clone();
     let ctrl_scroll = app.prefs.ctrl_scroll;
     let mouse_mods = app.keys.mouse_mods();
     let body = responsive(move |size| {

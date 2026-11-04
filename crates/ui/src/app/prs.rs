@@ -69,9 +69,10 @@ impl App {
 
     /// M / R / L / Enter on the selected row. M and L work only where the row offers them.
     pub(crate) fn pr_key(&self, action: Action) -> Option<Msg> {
-        let Screen::Prs(_, id) = &self.screen else {
+        let Screen::Prs(_, s) = &self.screen else {
             return None;
         };
+        let id = &s.id;
         let rows = self.pr_rows(id);
         let (v, st) = rows.get(self.prs.sel)?;
         match action {
@@ -98,8 +99,9 @@ impl App {
         match msg {
             Msg::OpenPrs { path, id } => {
                 self.set_overlay(Overlay::Closed);
-                self.selected = Some((path.clone(), id.clone()));
-                self.screen = Screen::Prs(path, id);
+                let key = (ProjectKey::local(path), SessionKey::local(id));
+                self.selected = Some(key.clone());
+                self.screen = Screen::Prs(key.0, key.1);
                 self.prs = PrsUi::default();
             }
             Msg::PrQuery(q) => {
@@ -112,8 +114,8 @@ impl App {
             }
             Msg::PrSelect(i) => self.prs.sel = i,
             Msg::PrMove(d) => {
-                if let Screen::Prs(_, id) = &self.screen {
-                    let last = self.pr_rows(id).len().saturating_sub(1) as i32;
+                if let Screen::Prs(_, s) = &self.screen {
+                    let last = self.pr_rows(&s.id).len().saturating_sub(1) as i32;
                     self.prs.sel = (self.prs.sel as i32 + d).clamp(0, last) as usize;
                 }
             }
@@ -244,7 +246,7 @@ mod tests {
             waiting_since: "2026-10-27T10:00:00Z".into(),
             ..Default::default()
         });
-        app.states.insert("/p".into(), p);
+        app.states.insert(ProjectKey::local("/p"), p);
         assert!(app.answering("s"));
         assert!(!app.answering("other"));
     }

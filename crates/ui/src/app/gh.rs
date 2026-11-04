@@ -250,7 +250,7 @@ mod tests {
             };
             app.gh.cache.insert(s.url, e);
         }
-        app.states.insert("/p".into(), p);
+        app.states.insert(ProjectKey::local("/p"), p);
         let a = Assignment {
             id: "a".into(),
             branch: "mine".into(),

@@ -51,7 +51,7 @@ pub(super) fn home(app: &App) -> El<'_> {
                 a,
                 app.live.info_of(&a.id),
                 st,
-                app.states.get(&c.path),
+                app.states.get(&c.key()),
                 pr.as_ref(),
             );
             let (path, id) = (c.path.clone(), a.id.clone());
@@ -59,7 +59,10 @@ pub(super) fn home(app: &App) -> El<'_> {
                 &v,
                 Var::Queue,
                 RowCtx {
-                    on: app.selected.as_ref() == Some(&(path.clone(), id.clone())),
+                    on: app
+                        .selected
+                        .as_ref()
+                        .is_some_and(|(p, s)| p.path == path && s.id == id),
                     num: None,
                     show_num: false,
                     right: None,
@@ -170,7 +173,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     } else {
         Msg::OpenProject(c.path.clone())
     };
-    let pinned = app.pinned.contains(&c.path);
+    let pinned = app.pinned.contains(&c.key());
     let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
     let mut any = false;
     for k in [
