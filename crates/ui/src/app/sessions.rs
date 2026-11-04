@@ -5,39 +5,43 @@ use crate::*;
 impl App {
     pub(crate) fn handle_sessions(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::SelectSession { path, id } => {
+            Msg::SelectSession { project, session } => {
                 // opening a ready session in the inspector takes it out of `needs_me`
-                self.mark_seen(&id);
-                self.selected = Some((ProjectKey::local(path), SessionKey::local(id)));
+                self.mark_seen(&session);
+                self.selected = Some((project, session));
                 self.inspector_open = true;
                 Task::none()
             }
-            Msg::OpenTerminal { path, id } => {
+            Msg::OpenTerminal { project, session } => {
                 self.set_overlay(Overlay::Closed);
-                let name = self.name_of(&id);
+                let name = self.name_of(&session);
                 self.push_event(
                     &format!("open: {name} · attached with full history"),
-                    Some(id.clone()),
+                    Some(session.clone()),
                 );
-                let key = (ProjectKey::local(&path), SessionKey::local(&id));
                 self.screen = Screen::Terminal;
                 // уже открыта — переход к панели; иначе новая вкладка или сплит
                 let split = self.pending_split.take();
-                self.ws.open(&key.0, &key.1, split);
-                self.selected = Some(key);
-                let (p2, i2, d) = (path.clone(), id.clone(), self.daemon.clone());
+                self.ws.open(&project, &session, split);
+                let refresh = self.refresh(&project);
+                let (p2, i2, d) = (
+                    project.path.clone(),
+                    session.id.clone(),
+                    self.daemon.clone(),
+                );
+                self.selected = Some((project, session.clone()));
                 Task::batch([
                     perform(
                         move || ensure_unless_failed(&d, &p2, &i2).map(|_| String::new()),
-                        move |r| done(r, Some(id)),
+                        move |r| done(r, Some(session)),
                     ),
-                    self.refresh(path),
+                    refresh,
                 ])
             }
             Msg::AdoptSession {
-                path,
+                project,
                 agent,
-                id,
+                conversation,
                 title,
                 fork,
             } => {
@@ -45,51 +49,57 @@ impl App {
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
                 let args = self.launch.args(&agent);
                 let mem_max = self.launch.mem_max.clone();
-                let d = self.daemon.clone();
+                let (d, path) = (self.daemon.clone(), project.path.clone());
                 perform(
-                    move || adopt_session(&d, &path, &agent, &id, &title, fork, args, mem_max),
-                    |r| match r {
-                        Ok((id, path)) => Msg::OpenTerminal { path, id },
-                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
+                    move || {
+                        adopt_session(
+                            &d,
+                            &path,
+                            &agent,
+                            &conversation,
+                            &title,
+                            fork,
+                            args,
+                            mem_max,
+                        )
                     },
+                    move |r| open_new(&project, r),
                 )
             }
-            Msg::NewAdhoc { path, agent } => {
+            Msg::NewAdhoc { project, agent } => {
                 self.push_event(&format!("starting {agent}…"), None);
                 let (opts, d) = (self.launch.clone(), self.daemon.clone());
+                let path = project.path.clone();
                 perform(
                     move || new_adhoc_session(&d, &path, &agent, opts),
-                    |r| match r {
-                        Ok((id, path)) => Msg::OpenTerminal { path, id },
-                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
-                    },
+                    move |r| open_new(&project, r),
                 )
             }
-            Msg::StopAssignment { path, id } => {
-                let name = self.name_of(&id);
+            Msg::StopAssignment { project, session } => {
+                let name = self.name_of(&session);
                 self.push_event(
                     &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
-                    Some(id.clone()),
+                    Some(session.clone()),
                 );
-                let refresh = self.refresh(path);
-                let (i2, d) = (id.clone(), self.daemon.clone());
+                let refresh = self.refresh(&project);
+                let (i2, d) = (session.id.clone(), self.daemon.clone());
                 perform(
                     move || {
                         d.connect_or_start()?.call_stop(&i2)?;
                         Ok(format!("{i2} stopped"))
                     },
-                    move |r| done(r.map(|_| "stopped".into()), Some(id)),
+                    move |r| done(r.map(|_| "stopped".into()), Some(session)),
                 )
                 .chain(refresh)
             }
-            Msg::RestartAssignment { path, id } => {
-                let name = self.name_of(&id);
+            Msg::RestartAssignment { project, session } => {
+                let name = self.name_of(&session);
                 self.push_event(
                     &format!("resume {name}: same agent session id"),
-                    Some(id.clone()),
+                    Some(session.clone()),
                 );
-                let refresh = self.refresh(path.clone());
-                let (i2, d) = (id.clone(), self.daemon.clone());
+                let refresh = self.refresh(&project);
+                let (path, i2, d) = (project.path, session.id.clone(), self.daemon.clone());
                 perform(
                     move || {
                         // Restart из терминала работающей сессии = stop + resume
@@ -102,22 +112,22 @@ impl App {
                         }
                         ensure_and_record(&d, &path, &i2).map(|_| "running".to_string())
                     },
-                    move |r| done(r, Some(id)),
+                    move |r| done(r, Some(session)),
                 )
                 .chain(refresh)
             }
-            Msg::DeleteAssignment { path, id } => {
+            Msg::DeleteAssignment { project, session } => {
                 self.modal = None;
-                let name = self.name_of(&id);
-                self.ws.close_session(&SessionKey::local(&id));
+                let name = self.name_of(&session);
+                self.ws.close_session(&session);
                 if self.screen == Screen::Terminal && self.ws.is_empty() {
-                    self.screen = Screen::Project(ProjectKey::local(&path));
+                    self.screen = Screen::Project(project.clone());
                 }
-                if self.selected.as_ref().is_some_and(|(_, s)| s.id == id) {
+                if self.selected.as_ref().is_some_and(|(_, s)| *s == session) {
                     self.selected = None;
                 }
-                let refresh = self.refresh(path.clone());
-                let d = self.daemon.clone();
+                let refresh = self.refresh(&project);
+                let (path, id, d) = (project.path, session.id, self.daemon.clone());
                 perform(
                     move || {
                         let a = protoagent_core::client::daemon::delete_assignment(
@@ -138,54 +148,56 @@ impl App {
                 )
                 .chain(refresh)
             }
-            Msg::PinAssignment { path, id, name } => {
+            Msg::PinAssignment {
+                project,
+                session,
+                name,
+            } => {
                 let n = name.trim().to_string();
                 if n.is_empty() {
                     return Task::none();
                 }
                 self.modal = None;
-                let refresh = self.refresh(path.clone());
-                let (i2, d) = (id.clone(), self.daemon.clone());
+                let refresh = self.refresh(&project);
                 let a = self
                     .states
-                    .get(&ProjectKey::local(&path))
-                    .and_then(|p| p.assignments.iter().find(|a| a.id == id).cloned());
+                    .get(&project)
+                    .and_then(|p| p.assignments.iter().find(|a| a.id == session.id).cloned());
+                let (path, i2, d) = (project.path, session.id.clone(), self.daemon.clone());
                 perform(
                     move || {
                         super::roles::pin_as_role(&d, &path, &i2, &n, a)?;
                         Ok(format!("pinned as \"{n}\": role saved, session id kept"))
                     },
-                    move |r| done(r, Some(id)),
+                    move |r| done(r, Some(session)),
                 )
                 .chain(refresh)
             }
             Msg::BudgetApply {
-                path,
+                project,
                 agent,
                 high,
                 max,
             } => {
                 self.modal = None;
-                match profiles::write_project_budget(&path, &agent, &high, &max) {
+                match profiles::write_project_budget(&project.path, &agent, &high, &max) {
                     Ok(_) => self.push_event(
                         &format!("budget {agent}: memory.high {high} / memory.max {max} — applies on next start"),
                         None,
                     ),
                     Err(e) => self.push_event(&format!("budget: {e}"), None),
                 }
-                self.refresh(path)
+                self.refresh(&project)
             }
-            Msg::ToggleProject(path) => {
-                let key = ProjectKey::local(path);
-                if !self.collapsed.remove(&key) {
-                    self.collapsed.insert(key);
+            Msg::ToggleProject(project) => {
+                if !self.collapsed.remove(&project) {
+                    self.collapsed.insert(project);
                 }
                 Task::none()
             }
-            Msg::PinProject(path) => {
-                let key = ProjectKey::local(path);
-                if !self.pinned.remove(&key) {
-                    self.pinned.insert(key);
+            Msg::PinProject(project) => {
+                if !self.pinned.remove(&project) {
+                    self.pinned.insert(project);
                 }
                 Task::none()
             }
@@ -210,13 +222,25 @@ impl App {
                     self.selected = Some((project, session));
                     return Task::none();
                 }
-                self.update(Msg::SelectSession {
-                    path: project.path,
-                    id: session.id,
-                })
+                self.update(Msg::SelectSession { project, session })
             }
             _ => Task::none(),
         }
+    }
+}
+
+/// A session just created or adopted on `project`'s node: open its terminal. The daemon
+/// answers (id, workdir); the terminal's project is that workdir, as before the keys.
+fn open_new(project: &ProjectKey, r: anyhow::Result<(String, String)>) -> Msg {
+    match r {
+        Ok((id, path)) => Msg::OpenTerminal {
+            session: project.session(id),
+            project: ProjectKey {
+                node: project.node.clone(),
+                path,
+            },
+        },
+        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
     }
 }
 

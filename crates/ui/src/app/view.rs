@@ -66,8 +66,8 @@ impl App {
                 self.art_filter = k;
                 Task::none()
             }
-            Msg::ShowLimits { path, id } => {
-                self.selected = Some((ProjectKey::local(path), SessionKey::local(id)));
+            Msg::ShowLimits { project, session } => {
+                self.selected = Some((project, session));
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Resources;
                 Task::none()

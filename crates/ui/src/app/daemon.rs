@@ -13,11 +13,11 @@ impl App {
                     Msg::HomeLoaded,
                 )];
                 if let Some(p) = self.current_project() {
-                    tasks.push(self.refresh(p.path));
+                    tasks.push(self.refresh(&p));
                 }
                 if let Some((p, _)) = &self.selected {
                     if Some(p) != self.current_project().as_ref() {
-                        tasks.push(self.refresh(p.path.clone()));
+                        tasks.push(self.refresh(p));
                     }
                 }
                 Task::batch(tasks)

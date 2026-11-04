@@ -35,19 +35,13 @@ impl App {
             Action::SessionPrev | Action::SessionPrevGlobal => Some(Msg::StepSession(-1)),
             Action::SessionNext | Action::SessionNextGlobal => Some(Msg::StepSession(1)),
             Action::SessionByNumber => {
-                let (p, s) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
-                Some(Msg::OpenTerminal {
-                    path: p.path,
-                    id: s.id,
-                })
+                let (project, session) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
+                Some(Msg::OpenTerminal { project, session })
             }
             // Enter: the selected session's terminal; nothing selected — nothing to open
             Action::OpenTerminal => {
-                let (p, s) = self.selected.clone()?;
-                Some(Msg::OpenTerminal {
-                    path: p.path,
-                    id: s.id,
-                })
+                let (project, session) = self.selected.clone()?;
+                Some(Msg::OpenTerminal { project, session })
             }
             Action::NextNeedsMe => Some(Msg::PeekStep(1)),
             Action::PrevNeedsMe => Some(Msg::PeekStep(-1)),
@@ -55,13 +49,13 @@ impl App {
             Action::SessionPrs => {
                 let (p, a) = self.inspected()?;
                 Some(Msg::OpenPrs {
-                    path: p.path.clone(),
-                    id: a.id.clone(),
+                    project: p.key(),
+                    session: p.key().session(&a.id),
                 })
             }
             Action::OpenPeek => {
                 let (_, s) = self.selected.clone()?;
-                Some(Msg::PeekAt(s.id))
+                Some(Msg::PeekAt(s))
             }
             Action::Close => (self.overlay != Overlay::Closed).then_some(Msg::OverlayClose),
             Action::PickAnswer => {
@@ -169,7 +163,7 @@ impl App {
                 Key::Named(Named::ArrowDown) if m.is_empty() => return Task::done(Msg::PrMove(1)),
                 Key::Named(Named::ArrowUp) if m.is_empty() => return Task::done(Msg::PrMove(-1)),
                 Key::Named(Named::Escape) => {
-                    return Task::done(Msg::OpenProject(path.path.clone()));
+                    return Task::done(Msg::OpenProject(path.clone()));
                 }
                 _ => {}
             }
@@ -319,8 +313,8 @@ mod tests {
             Some(format!(
                 "{:?}",
                 Msg::OpenTerminal {
-                    path: "/p".into(),
-                    id: "s1".into()
+                    project: ProjectKey::local("/p"),
+                    session: SessionKey::local("s1")
                 }
             ))
         );
@@ -359,7 +353,7 @@ mod tests {
         assert_eq!(app.key_ctx(), Ctx::Terminal);
         app.overlay = Overlay::Queue;
         assert_eq!(app.key_ctx(), Ctx::Queue);
-        app.overlay = Overlay::Peek("s".into());
+        app.overlay = Overlay::Peek(SessionKey::local("s"));
         assert_eq!(app.key_ctx(), Ctx::Peek);
     }
 
@@ -373,7 +367,7 @@ mod tests {
             ..app()
         };
         assert!(msg(&app, close(), mods).is_some());
-        app.overlay = Overlay::Peek("s".into());
+        app.overlay = Overlay::Peek(SessionKey::local("s"));
         assert!(msg(&app, close(), mods).is_none());
         app.overlay = Overlay::Queue;
         assert!(msg(&app, close(), mods).is_none());

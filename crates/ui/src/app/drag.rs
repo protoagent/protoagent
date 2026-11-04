@@ -94,10 +94,7 @@ impl App {
                     return Task::none();
                 }
                 if from == session {
-                    return self.update(Msg::OpenTerminal {
-                        path: project.path,
-                        id: session.id,
-                    });
+                    return self.update(Msg::OpenTerminal { project, session });
                 }
                 Task::none()
             }
@@ -125,7 +122,7 @@ impl App {
                     return Task::none();
                 };
                 if from == target {
-                    return self.update(Msg::OpenProject(target.path));
+                    return self.update(Msg::OpenProject(target));
                 }
                 let mut keys: Vec<ProjectKey> = self.rail_cards().iter().map(|c| c.key()).collect();
                 keys.retain(|p| *p != from);

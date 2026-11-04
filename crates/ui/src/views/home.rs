@@ -54,28 +54,25 @@ pub(super) fn home(app: &App) -> El<'_> {
                 app.states.get(&c.key()),
                 pr.as_ref(),
             );
-            let (path, id) = (c.path.clone(), a.id.clone());
+            let (project, session) = (c.key(), c.key().session(&a.id));
             session_row(
                 &v,
                 Var::Queue,
                 RowCtx {
-                    on: app
-                        .selected
-                        .as_ref()
-                        .is_some_and(|(p, s)| p.path == path && s.id == id),
+                    on: app.selected.as_ref() == Some(&(project.clone(), session.clone())),
                     num: None,
                     show_num: false,
                     right: None,
                     project: &c.name,
                     press: Msg::SelectSession {
-                        path: path.clone(),
-                        id: id.clone(),
+                        project: project.clone(),
+                        session: session.clone(),
                     },
                     action: Msg::OpenTerminal {
-                        path: path.clone(),
-                        id: id.clone(),
+                        project: project.clone(),
+                        session: session.clone(),
                     },
-                    terminal: Msg::OpenTerminal { path, id },
+                    terminal: Msg::OpenTerminal { project, session },
                 },
             )
         })
@@ -171,7 +168,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     let open = if c.general {
         Msg::OpenGeneral
     } else {
-        Msg::OpenProject(c.path.clone())
+        Msg::OpenProject(c.key())
     };
     let pinned = app.pinned.contains(&c.key());
     let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
@@ -208,7 +205,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         area(
             t(if pinned { "★" } else { "☆" }, T_BODY, FG_2),
             false,
-            Msg::PinProject(c.path.clone()),
+            Msg::PinProject(c.key()),
         )
         .into(),
         fit(c.name.clone(), T_BODY, FG, SANS_SEMI),

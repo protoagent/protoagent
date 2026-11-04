@@ -166,20 +166,20 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
         glyph(
             if open { "▾" } else { "▸" },
             true,
-            Msg::ToggleProject(c.path.clone())
+            Msg::ToggleProject(key.clone())
         ),
         fit(name, T_BODY, if current { FG } else { FG_2 }, SANS_SEMI),
         badge,
         glyph(
             if pinned { "★" } else { "☆" },
             hover,
-            Msg::PinProject(c.path.clone())
+            Msg::PinProject(key.clone())
         ),
         glyph(
             "+",
             hover,
             Msg::NewAdhoc {
-                path: c.path.clone(),
+                project: key.clone(),
                 agent: app.new_agent.clone(),
             }
         ),

@@ -61,8 +61,8 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let own_pr = app.own_pr(a).and_then(adapt::pr_view);
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
     let open_term = Msg::OpenTerminal {
-        path: p.path.clone(),
-        id: a.id.clone(),
+        project: p.key(),
+        session: p.key().session(&a.id),
     };
     let head = container(session_row(
         &v,
@@ -95,7 +95,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let ev_count = app
         .events
         .iter()
-        .filter(|e| e.id.is_none() || e.id.as_deref() == Some(a.id.as_str()))
+        .filter(|e| (e.session.as_ref()).is_none_or(|s| *s == p.key().session(&a.id)))
         .count();
     let tab_of = |label: &str, n: Option<usize>, k: InspectorTab| {
         tab(label, n, app.inspector_tab == k, Msg::InspectorTab(k))
@@ -112,7 +112,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let pane: El = match app.inspector_tab {
         InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
         InspectorTab::Resources => resources(p, a),
-        InspectorTab::Events => events(app, &a.id),
+        InspectorTab::Events => events(app, &p.key().session(&a.id)),
     };
     column![head, hline(), tabs, scroll(container(pane).padding(SP3))].into()
 }
@@ -193,7 +193,7 @@ fn artifacts<'a>(
         };
         let name = session_label(p, a).0;
         col = col.push(error_block(
-            &p.path,
+            &p.key(),
             &p.profiles,
             a,
             name,
@@ -214,11 +214,12 @@ fn artifacts<'a>(
         // PRs the session only looked at, and closed ones (no group of their own)
         let viewed = |x: &&Pr| x.class.relation == Relation::Viewed;
         let list: Vec<&Pr> = prs.iter().filter(viewed).collect();
-        col = pr_section(col, "Viewed", &list, a);
+        let session = p.key().session(&a.id);
+        col = pr_section(col, "Viewed", &list, &session);
         let closed =
             |x: &&Pr| x.class.relation == Relation::Authored && x.class.group == Group::Closed;
         let list: Vec<&Pr> = prs.iter().filter(closed).collect();
-        col = pr_section(col, "Closed", &list, a);
+        col = pr_section(col, "Closed", &list, &session);
     }
     for x in others.iter().filter(|x| show(&x.kind)) {
         col = col.push(art_row(app, x));
@@ -236,7 +237,7 @@ fn pr_section<'a>(
     col: Column<'a, Msg>,
     name: &str,
     list: &[&Pr<'a>],
-    a: &Assignment,
+    session: &SessionKey,
 ) -> Column<'a, Msg> {
     if list.is_empty() {
         return col;
@@ -252,7 +253,7 @@ fn pr_section<'a>(
                     ..Default::default()
                 },
                 Msg::OpenUrl(x.st.url.clone()),
-                adapt::pr_action(&v, x.st, &a.id),
+                adapt::pr_action(&v, x.st, session),
             ),
             None => link_row(
                 "⌥",
@@ -276,12 +277,17 @@ fn pr_section<'a>(
 
 /// Fork of a failed session: as in `history`, only where the profile forks and there is a
 /// conversation to fork.
-fn fork_msg(path: &str, profiles: &[ProfileInfo], a: &Assignment, title: &str) -> Option<Msg> {
+fn fork_msg(
+    project: &ProjectKey,
+    profiles: &[ProfileInfo],
+    a: &Assignment,
+    title: &str,
+) -> Option<Msg> {
     let forks = profiles.iter().any(|x| x.name == a.agent && x.forks);
     (forks && !a.agent_session_id.is_empty()).then(|| Msg::AdoptSession {
-        path: path.to_string(),
+        project: project.clone(),
         agent: a.agent.clone(),
-        id: a.agent_session_id.clone(),
+        conversation: a.agent_session_id.clone(),
         title: title.to_string(),
         fork: true,
     })
@@ -289,7 +295,7 @@ fn fork_msg(path: &str, profiles: &[ProfileInfo], a: &Assignment, title: &str) -
 
 /// The failed session's block: inspector and peek. `name` titles a fork, `title` the block.
 pub(super) fn error_block<'a>(
-    path: &str,
+    project: &ProjectKey,
     profiles: &[ProfileInfo],
     a: &Assignment,
     name: String,
@@ -301,11 +307,11 @@ pub(super) fn error_block<'a>(
         title,
         lines,
         restart: Msg::RestartAssignment {
-            path: path.to_string(),
-            id: a.id.clone(),
+            project: project.clone(),
+            session: project.session(&a.id),
         },
         terminal,
-        fork: fork_msg(path, profiles, a, &name),
+        fork: fork_msg(project, profiles, a, &name),
     })
 }
 
@@ -318,6 +324,7 @@ fn pr_area<'a>(
     prs: &[Pr<'a>],
     need: &[usize],
 ) -> El<'a> {
+    let session = p.key().session(&a.id);
     let own: Vec<(PrView, &Status)> = prs
         .iter()
         .filter(|x| x.class.relation == Relation::Authored)
@@ -355,14 +362,14 @@ fn pr_area<'a>(
             ))
             .push(gh_box(
                 None,
-                pr_rows(g, if open { usize::MAX } else { 3 }, a),
+                pr_rows(g, if open { usize::MAX } else { 3 }, &session),
             ));
         if g.len() > 3 {
             col = col.push(show_toggle(k, open, g.len()));
         }
     }
     if !merged.is_empty() {
-        col = merged_group(app, col, &merged, a);
+        col = merged_group(app, col, &merged, &session);
     }
     col.into()
 }
@@ -447,8 +454,8 @@ fn pr_card<'a>(
     ]
     .spacing(SP3);
     let all_prs = Msg::OpenPrs {
-        path: p.path.clone(),
-        id: a.id.clone(),
+        project: p.key(),
+        session: p.key().session(&a.id),
     };
     let statuses: Vec<&Status> = prs.iter().map(|x| x.st).collect();
     let classes: Vec<Class> = prs.iter().map(|x| x.class).collect();
@@ -483,7 +490,7 @@ fn pr_card<'a>(
 }
 
 /// The first `n` PRs of a group as rows.
-fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, a: &Assignment) -> Vec<El<'a>> {
+fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, session: &SessionKey) -> Vec<El<'a>> {
     g.iter()
         .take(n)
         .map(|(v, st)| {
@@ -495,7 +502,7 @@ fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, a: &Assignment) -> Vec<El<'a>
                     ..Default::default()
                 },
                 Msg::OpenUrl(st.url.clone()),
-                adapt::pr_action(v, st, &a.id),
+                adapt::pr_action(v, st, session),
             )
         })
         .collect()
@@ -506,11 +513,11 @@ fn merged_group<'a>(
     app: &App,
     mut col: Column<'a, Msg>,
     merged: &[&(PrView, &Status)],
-    a: &Assignment,
+    session: &SessionKey,
 ) -> Column<'a, Msg> {
     let open = app.insp_open.contains(&PrState::Merged);
     let list = if open {
-        pr_rows(merged, usize::MAX, a)
+        pr_rows(merged, usize::MAX, session)
     } else {
         let tail: Vec<String> = merged
             .iter()
@@ -966,8 +973,8 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .and_then(protoagent_core::budgets::parse_size)
         .map(|b| b / 1024);
     let budget = Msg::ModalBudget {
-        path: p.path.clone(),
-        id: a.id.clone(),
+        project: p.key(),
+        session: p.key().session(&a.id),
     };
 
     // ── now: the process with all its children
@@ -1077,7 +1084,7 @@ fn duration(ms: u64) -> String {
 
 // ═══ Events ═══
 
-fn events<'a>(app: &'a App, id: &str) -> El<'a> {
+fn events<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
     let mut col = Column::new();
     let mut any = false;
     // events of this session plus the window-wide ones
@@ -1085,7 +1092,7 @@ fn events<'a>(app: &'a App, id: &str) -> El<'a> {
         .events
         .iter()
         .rev()
-        .filter(|e| e.id.is_none() || e.id.as_deref() == Some(id))
+        .filter(|e| e.session.as_ref().is_none_or(|s| s == session))
     {
         any = true;
         col = col
@@ -1254,13 +1261,16 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            fork_msg("/p", &profiles, &a, "t").is_none(),
+            fork_msg(&ProjectKey::local("/p"), &profiles, &a, "t").is_none(),
             "no conversation"
         );
         a.agent_session_id = "sid".into();
-        assert!(fork_msg("/p", &profiles, &a, "t").is_some());
+        assert!(fork_msg(&ProjectKey::local("/p"), &profiles, &a, "t").is_some());
         a.agent = "opencode".into();
-        assert!(fork_msg("/p", &profiles, &a, "t").is_none(), "no profile");
+        assert!(
+            fork_msg(&ProjectKey::local("/p"), &profiles, &a, "t").is_none(),
+            "no profile"
+        );
     }
 
     #[test]

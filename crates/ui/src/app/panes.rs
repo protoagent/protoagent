@@ -52,21 +52,21 @@ impl App {
                     return Task::done(self.new_terminal_msg());
                 };
                 let agent = self
-                    .find(&t.session.id)
+                    .find(&t.session)
                     .map(|(_, a)| a.agent.clone())
                     .unwrap_or_else(|| self.new_agent.clone());
-                let path = t.project.path.clone();
+                let project = t.project.clone();
                 self.pending_split = Some(axis);
-                Task::done(Msg::NewAdhoc { path, agent })
+                Task::done(Msg::NewAdhoc { project, agent })
             }
-            Msg::ClosePane(id) => {
-                let id = id.or_else(|| self.ws.focused_key().map(|k| k.id.clone()));
-                if let Some(id) = id {
-                    let name = self.name_of(&id);
-                    self.ws.close_session(&SessionKey::local(&id));
+            Msg::ClosePane(session) => {
+                let session = session.or_else(|| self.ws.focused_key().cloned());
+                if let Some(session) = session {
+                    let name = self.name_of(&session);
+                    self.ws.close_session(&session);
                     self.push_event(
                         &format!("{name}: detached — keeps running in the daemon"),
-                        Some(id),
+                        Some(session),
                     );
                 }
                 self.after_close()

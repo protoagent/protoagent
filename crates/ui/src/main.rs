@@ -76,8 +76,8 @@ pub enum ProjectTab {
 pub struct Event {
     pub time: String,
     pub text: String,
-    /// задание, к которому относится (None — общее событие окна)
-    pub id: Option<String>,
+    /// the session it is about (None: an event of the window)
+    pub session: Option<SessionKey>,
 }
 
 /// Daemon session list as a stream: reconnects after a pause while the daemon is down.
@@ -132,64 +132,65 @@ pub enum Msg {
     // навигация
     GoHome,
     OpenGeneral,
-    OpenProject(String),
+    OpenProject(ProjectKey),
     ProjectLoaded(ProjectState, bool),
     ProjectError(String),
     PickFolder,
     FolderPicked(Result<String, String>),
     InitProject {
-        path: String,
+        project: ProjectKey,
         name: String,
         desc: String,
     },
     // сессии
     /// выбор строки в таблице — детали в инспекторе
     SelectSession {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     OpenTerminal {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     NewAdhoc {
-        path: String,
+        project: ProjectKey,
         agent: String,
     },
     /// разговор из хранилища агента → задание с этим session id → терминал (resume)
     AdoptSession {
-        path: String,
+        project: ProjectKey,
         agent: String,
-        id: String,
+        /// the agent's own conversation id, not ours
+        conversation: String,
         title: String,
         /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
         fork: bool,
     },
     StopAssignment {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     RestartAssignment {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     DeleteAssignment {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     PinAssignment {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
         name: String,
     },
     BudgetApply {
-        path: String,
+        project: ProjectKey,
         agent: String,
         high: String,
         max: String,
     },
     /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
-    Done(Result<String, String>, Option<String>),
+    Done(Result<String, String>, Option<SessionKey>),
     SetAgent(String),
     OpenLaunch,
     RestartUi,
@@ -198,21 +199,21 @@ pub enum Msg {
     /// rail drag-and-drop, handled by `App::handle_drag`
     Drag(DragMsg),
     /// rail project header: fold / unfold its sessions
-    ToggleProject(String),
+    ToggleProject(ProjectKey),
     /// ★: pin a project to the top of the rail and Home (or unpin)
-    PinProject(String),
+    PinProject(ProjectKey),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     StepSession(i32),
     RailResize(iced::Point),
     SetLaunch(data::LaunchOpts),
     CopyText(String, &'static str),
-    /// open (Some(assignment id)) / close the `⋯` menu of a sessions table row
-    RowMenu(Option<String>),
+    /// open (Some) / close the `⋯` menu of a sessions table row
+    RowMenu(Option<SessionKey>),
     ProjectTab(ProjectTab),
     OpenUrl(String),
     OpenPrs {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     PrQuery(String),
     /// Open (false) / Merged (true) side of the PR screen
@@ -226,10 +227,10 @@ pub enum Msg {
     PrMerged(String, Result<(), String>),
     /// L: failed job's log tail into the session
     /// the log went out or failed: (PR url, session, result)
-    PrLogSent(String, String, Result<String, String>),
+    PrLogSent(String, SessionKey, Result<String, String>),
     PrSendLog {
         url: String,
-        id: String,
+        session: SessionKey,
     },
     /// the node's answer to `github`; Err = no daemon
     GhNode(Box<Result<protoagent_core::github::View, String>>),
@@ -237,18 +238,18 @@ pub enum Msg {
     ToggleQueue,
     OverlayClose,
     QueueFilter(Option<data::SessionState>),
-    /// peek a session by id
-    PeekAt(String),
+    /// peek a session
+    PeekAt(SessionKey),
     /// next (+1) / previous (-1) of `needs_me`, in peek
     PeekStep(i32),
-    PeekScreen(String, Vec<protoagent_protocol::ScreenLine>),
+    PeekScreen(SessionKey, Vec<protoagent_protocol::ScreenLine>),
     /// an answer button: the option's key goes to the agent
     PeekSend(String),
     PeekReply(String),
     /// Enter: send the reply; not waiting — open the terminal
     PeekSubmit,
     /// session, the reply text, why it was not sent
-    PeekReplyFailed(String, String, String),
+    PeekReplyFailed(SessionKey, String, String),
     // демон
     StartDaemon,
     RestartDaemon,
@@ -266,8 +267,8 @@ pub enum Msg {
     InspectorTail(String, Vec<(String, bool)>),
     /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
     ShowLimits {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     // палитра
     PaletteOpen,
@@ -278,22 +279,22 @@ pub enum Msg {
     PaletteRun(usize),
     // модалки
     ModalPin {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
     ModalDelete {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
         name: String,
     },
     ModalBudget {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        session: SessionKey,
     },
-    /// role editor; id None: a new role
+    /// role editor; role None: a new role
     ModalRole {
-        path: String,
-        id: Option<String>,
+        project: ProjectKey,
+        role: Option<String>,
     },
     RoleQuery(String),
     RoleAgent(String),
@@ -307,19 +308,19 @@ pub enum Msg {
         start: bool,
     },
     RoleStar {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        role: String,
     },
     /// a live session of the role is opened instead
     RoleStart {
-        path: String,
-        id: String,
+        project: ProjectKey,
+        role: String,
     },
-    /// the assignment id, or why not
+    /// the session started, or why not
     RoleStarted {
-        path: String,
-        id: String,
-        result: Result<String, String>,
+        project: ProjectKey,
+        role: String,
+        result: Result<SessionKey, String>,
     },
     RoleDelete,
     ModalName(String),
@@ -335,15 +336,15 @@ pub enum Msg {
     Pref(PrefMsg),
     // терминал (id сессии — у событий воркера и виджета)
     /// воркер дописал вывод в TermShared — перерисовка
-    TermOutput(String),
-    TermTailEnd(String),
-    TermConn(String, Conn),
-    Term(String, TermWidgetMsg),
+    TermOutput(SessionKey),
+    TermTailEnd(SessionKey),
+    TermConn(SessionKey, Conn),
+    Term(SessionKey, TermWidgetMsg),
     TermKey(Vec<u8>),
     TermPaste,
     TermCopy,
     /// второй шаг отправки из редактора: Enter отдельной записью
-    TermSendRaw(String, Vec<u8>),
+    TermSendRaw(SessionKey, Vec<u8>),
     // вкладки и панели
     ShowTerminals,
     CloseTab(usize),
@@ -353,7 +354,7 @@ pub enum Msg {
     PaneDragged(pane_grid::DragEvent),
     FocusAdjacent(pane_grid::Direction),
     SplitPane(pane_grid::Axis),
-    ClosePane(Option<String>),
+    ClosePane(Option<SessionKey>),
     // отладка: снимок окна (PROTOAGENT_UI_SHOT)
     ShotNow,
     ShotTake,
@@ -369,7 +370,7 @@ pub enum Overlay {
     #[default]
     Closed,
     Queue,
-    Peek(String),
+    Peek(SessionKey),
 }
 
 pub struct App {
@@ -414,7 +415,7 @@ pub struct App {
     pub queue_filter: Option<data::SessionState>,
     pub peek_reply: String,
     /// last screen of the peeked session: (id, rows)
-    pub peek_screen: (String, Vec<protoagent_protocol::ScreenLine>),
+    pub peek_screen: (Option<SessionKey>, Vec<protoagent_protocol::ScreenLine>),
     /// an answer went out on this screen; its options are spent
     pub peek_sent: bool,
     pub palette: palette::Palette,
@@ -445,7 +446,7 @@ pub struct App {
     /// daemon sessions for `dot_status` of any project's session (the rail shows them all)
     pub live: ProjectState,
     /// assignment whose `⋯` row menu is open
-    pub row_menu: Option<String>,
+    pub row_menu: Option<SessionKey>,
     pub project_tab: ProjectTab,
     /// the screen under Settings: closing returns to it, ui.json saves it
     pub settings_back: Screen,
@@ -544,8 +545,8 @@ fn perform<T: Send + 'static>(
     )
 }
 
-fn done(r: anyhow::Result<String>, id: Option<String>) -> Msg {
-    Msg::Done(r.map_err(|e| format!("{e:#}")), id)
+fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
+    Msg::Done(r.map_err(|e| format!("{e:#}")), session)
 }
 
 impl App {
@@ -602,13 +603,13 @@ impl App {
         }
     }
 
-    pub fn push_event(&mut self, text: &str, id: Option<String>) {
+    pub fn push_event(&mut self, text: &str, session: Option<SessionKey>) {
         let time = hms();
         self.status_msg = text.to_string();
         self.events.push(Event {
             time,
             text: text.to_string(),
-            id,
+            session,
         });
         if self.events.len() > 200 {
             self.events.remove(0);
@@ -627,10 +628,9 @@ impl App {
     /// Куда «New terminal»: текущий проект или General.
     pub fn new_terminal_msg(&self) -> Msg {
         Msg::NewAdhoc {
-            path: self
+            project: self
                 .current_project()
-                .map(|p| p.path)
-                .unwrap_or_else(data::general_path),
+                .unwrap_or_else(|| ProjectKey::local(data::general_path())),
             agent: self.new_agent.clone(),
         }
     }
@@ -650,16 +650,18 @@ impl App {
         Some((p, a))
     }
 
-    fn find(&self, id: &str) -> Option<(&ProjectState, &Assignment)> {
+    /// The session's project and assignment, among the loaded projects of its node.
+    fn find(&self, s: &SessionKey) -> Option<(&ProjectState, &Assignment)> {
         self.states
-            .values()
-            .find_map(|p| p.assignments.iter().find(|a| a.id == id).map(|a| (p, a)))
+            .iter()
+            .filter(|(k, _)| k.node == s.node)
+            .find_map(|(_, p)| p.assignments.iter().find(|a| a.id == s.id).map(|a| (p, a)))
     }
 
-    fn name_of(&self, id: &str) -> String {
-        self.find(id)
+    fn name_of(&self, s: &SessionKey) -> String {
+        self.find(s)
             .map(|(_, a)| a.name.clone())
-            .unwrap_or_else(|| id.to_string())
+            .unwrap_or_else(|| s.id.clone())
     }
 
     fn ui_state(&self) -> UiState {
@@ -732,8 +734,8 @@ impl App {
             .collect()
     }
 
-    fn refresh(&self, path: String) -> Task<Msg> {
-        let d = self.daemon.clone();
+    fn refresh(&self, project: &ProjectKey) -> Task<Msg> {
+        let (d, path) = (self.daemon.clone(), project.path.clone());
         perform(
             move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
             |r| match r {
@@ -980,25 +982,27 @@ impl App {
         let opened = self.ws.restore(&tabs, ui.active_tab, |path, id| {
             project_exists(path) && Store::open(path).and_then(|s| s.get(id)).is_ok()
         });
-        let mut paths: Vec<String> = Vec::new();
+        let mut projects: Vec<ProjectKey> = Vec::new();
         for (project, session) in opened {
-            let path = project.path;
-            if !paths.contains(&path) {
-                paths.push(path.clone());
+            let (path, id, d) = (
+                project.path.clone(),
+                session.id.clone(),
+                self.daemon.clone(),
+            );
+            if !projects.contains(&project) {
+                projects.push(project);
             }
-            let (id, d) = (session.id, self.daemon.clone());
-            let i2 = id.clone();
             tasks.push(perform(
-                move || app::ensure_unless_failed(&d, &path, &i2).map(|_| String::new()),
-                move |r| done(r, Some(id)),
+                move || app::ensure_unless_failed(&d, &path, &id).map(|_| String::new()),
+                move |r| done(r, Some(session)),
             ));
         }
-        for p in paths {
+        for p in &projects {
             tasks.push(self.refresh(p));
         }
         match ui.screen {
             SavedScreen::Project { path } if project_exists(&path) => {
-                tasks.push(Task::done(Msg::OpenProject(path)));
+                tasks.push(Task::done(Msg::OpenProject(ProjectKey::local(path))));
             }
             SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
                 self.screen = Screen::Terminal;
@@ -1025,8 +1029,9 @@ impl App {
             .flatten();
         for n in notes {
             // the notes come from the local daemon's watch
-            if watched != Some(&SessionKey::local(&n.session)) {
-                protoagent_sys::notify(&format!("{}: {}", self.name_of(&n.session), n.what));
+            let s = SessionKey::local(&n.session);
+            if watched != Some(&s) {
+                protoagent_sys::notify(&format!("{}: {}", self.name_of(&s), n.what));
             }
         }
     }
@@ -1393,8 +1398,8 @@ mod tests {
         let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), false));
         assert_eq!(app.screen, Screen::Home);
         let _ = app.update(Msg::OpenTerminal {
-            path: "/p".into(),
-            id: "a1".into(),
+            project: ProjectKey::local("/p"),
+            session: SessionKey::local("a1"),
         });
         assert_eq!(app.screen, Screen::Terminal);
         assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
@@ -1415,21 +1420,21 @@ mod tests {
         let mut app = App::default();
         let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
         let _ = app.update(Msg::ModalPin {
-            path: "/p".into(),
-            id: "a1".into(),
+            project: ProjectKey::local("/p"),
+            session: SessionKey::local("a1"),
         });
         assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
         assert_eq!(app.fields.name, "a1", "имя предзаполнено без quick-");
         // пустое имя — модалка остаётся
         let _ = app.update(Msg::PinAssignment {
-            path: "/p".into(),
-            id: "a1".into(),
+            project: ProjectKey::local("/p"),
+            session: SessionKey::local("a1"),
             name: "  ".into(),
         });
         assert!(app.modal.is_some());
         let _ = app.update(Msg::ModalDelete {
-            path: "/p".into(),
-            id: "a1".into(),
+            project: ProjectKey::local("/p"),
+            session: SessionKey::local("a1"),
             name: "x".into(),
         });
         assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
@@ -1438,7 +1443,7 @@ mod tests {
         // папка без .protoagent → модалка инициализации, имя из папки
         let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let _ = app.update(Msg::OpenProject(dir.to_string_lossy().to_string()));
+        let _ = app.update(Msg::OpenProject(ProjectKey::local(dir.to_string_lossy())));
         assert!(matches!(app.modal, Some(modal::Kind::Init { .. })));
         assert!(app.fields.name.starts_with("pa-ui-init-"));
     }
@@ -1449,7 +1454,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pa-ui-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = app.update(Msg::BudgetApply {
-            path: dir.to_string_lossy().to_string(),
+            project: ProjectKey::local(dir.to_string_lossy()),
             agent: "claude".into(),
             high: "1024M".into(),
             max: "1280M".into(),

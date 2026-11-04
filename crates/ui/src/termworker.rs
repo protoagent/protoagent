@@ -3,7 +3,7 @@
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
 use crate::app::ensure_unless_failed;
-use crate::{Daemon, Msg};
+use crate::{Daemon, Msg, SessionKey};
 use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
@@ -16,14 +16,18 @@ pub enum TermCmd {
     Wake,
 }
 
-/// Каналы команд в воркеры открытых терминалов: id сессии → отправитель.
-static CMD_TX: Mutex<Option<HashMap<String, crossbeam_channel::Sender<TermCmd>>>> =
+/// Каналы команд в воркеры открытых терминалов: сессия → отправитель.
+static CMD_TX: Mutex<Option<HashMap<SessionKey, crossbeam_channel::Sender<TermCmd>>>> =
     Mutex::new(None);
 
-pub fn term_cmd(id: &str, cmd: TermCmd) {
+pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
     let map = CMD_TX.lock().unwrap();
-    let tx = map.as_ref().and_then(|m| m.get(id));
-    debug(&format!("term_cmd {id}: worker={} {cmd:?}", tx.is_some()));
+    let tx = map.as_ref().and_then(|m| m.get(session));
+    debug(&format!(
+        "term_cmd {}: worker={} {cmd:?}",
+        session.id,
+        tx.is_some()
+    ));
     if let Some(tx) = tx {
         if matches!(cmd, TermCmd::Input(_)) {
             termw::prof::key();
@@ -49,9 +53,9 @@ pub enum Conn {
 }
 
 /// Terminal subscription data: iced tells subscriptions apart by the data hash, so only the
-/// session id is hashed (pane closed → subscription dropped → worker exits).
+/// session is hashed (pane closed → subscription dropped → worker exits).
 pub struct TermSub {
-    id: String,
+    key: SessionKey,
     path: String,
     shared: Arc<Mutex<TermShared>>,
     daemon: Daemon,
@@ -59,7 +63,7 @@ pub struct TermSub {
 
 impl std::hash::Hash for TermSub {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        ("term", &self.id).hash(h);
+        ("term", &self.key).hash(h);
     }
 }
 
@@ -130,7 +134,7 @@ fn stream_wait(
 /// Worker state that outlives a single connection.
 struct Worker {
     daemon: Daemon,
-    id: String,
+    key: SessionKey,
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
     cmd_rx: crossbeam_channel::Receiver<TermCmd>,
@@ -147,7 +151,7 @@ struct Worker {
 /// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
     daemon: Daemon,
-    id: String,
+    key: SessionKey,
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
     cmd_rx: crossbeam_channel::Receiver<TermCmd>,
@@ -155,7 +159,7 @@ fn worker_loop(
 ) {
     let mut w = Worker {
         daemon,
-        id,
+        key,
         workdir,
         shared,
         cmd_rx,
@@ -178,7 +182,7 @@ fn worker_loop(
             }
             Phase::Exited(status) => w.exited(&status),
             Phase::Gone => {
-                let _ = w.tx.send(Msg::ClosePane(Some(w.id.clone())));
+                let _ = w.tx.send(Msg::ClosePane(Some(w.key.clone())));
                 return;
             }
             Phase::Done => return,
@@ -189,14 +193,14 @@ fn worker_loop(
 impl Worker {
     fn attach(&mut self) -> Phase {
         let Ok(mut conn) = self.daemon.connect() else {
-            let _ = self.tx.send(Msg::TermConn(self.id.clone(), Conn::Lost));
+            let _ = self.tx.send(Msg::TermConn(self.key.clone(), Conn::Lost));
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
-            let _ = ensure_unless_failed(&self.daemon, &self.workdir, &self.id);
+            let _ = ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id);
         }
         let t_attach = std::time::Instant::now();
-        match conn.attach_at(&self.id, self.cursor) {
+        match conn.attach_at(&self.key.id, self.cursor) {
             Ok(stream) => {
                 self.attached = true;
                 Phase::Stream(stream, t_attach)
@@ -210,7 +214,7 @@ impl Worker {
     }
 
     fn stream(&mut self, mut stream: AttachStream, t_attach: std::time::Instant) -> Phase {
-        let (id, shared, tx) = (&self.id, &self.shared, &self.tx);
+        let (key, shared, tx) = (&self.key, &self.shared, &self.tx);
         // новый коннект — PTY должен узнать актуальный размер
         let (c, r) = {
             let s = shared.lock().unwrap();
@@ -249,7 +253,7 @@ impl Worker {
             if dirty && last_sent.elapsed() >= FRAME {
                 // скрытая панель: содержимое уже в TermShared, нарисуется при показе
                 if shared.lock().unwrap().visible {
-                    let _ = tx.send(Msg::TermOutput(id.clone()));
+                    let _ = tx.send(Msg::TermOutput(key.clone()));
                 }
                 dirty = false;
                 last_sent = std::time::Instant::now();
@@ -258,14 +262,15 @@ impl Worker {
                 Ok(Some(AttachEvent::TailEnd { .. })) => {
                     if termw::prof::on() {
                         eprintln!(
-                            "[restore] {id}: tail_end {:.0}ms after start, attach→tail {:.0}ms, {}KB",
+                            "[restore] {}: tail_end {:.0}ms after start, attach→tail {:.0}ms, {}KB",
+                            key.id,
                             termw::prof::since_start().as_secs_f64() * 1e3,
                             t_attach.elapsed().as_secs_f64() * 1e3,
                             fed / 1024
                         );
                     }
-                    let _ = tx.send(Msg::TermConn(id.clone(), Conn::Connected));
-                    let _ = tx.send(Msg::TermTailEnd(id.clone()));
+                    let _ = tx.send(Msg::TermConn(key.clone(), Conn::Connected));
+                    let _ = tx.send(Msg::TermTailEnd(key.clone()));
                 }
                 Ok(Some(AttachEvent::Gap { .. })) => {
                     // дальше полный хвост; сброс тут же — до следующего feed
@@ -276,7 +281,7 @@ impl Worker {
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
                     let _ = tx.send(Msg::TermConn(
-                        id.clone(),
+                        key.clone(),
                         Conn::Exited {
                             status: status.clone(),
                             code: exit_code,
@@ -286,7 +291,7 @@ impl Worker {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = tx.send(Msg::TermConn(id.clone(), Conn::Lost));
+                    let _ = tx.send(Msg::TermConn(key.clone(), Conn::Lost));
                     break Phase::Backoff(RECONNECT);
                 }
             }
@@ -308,7 +313,7 @@ impl Worker {
             stream.wait_ready(&self.cmd_rx, stream_wait(frame_left, until_sync));
         };
         if dirty {
-            let _ = tx.send(Msg::TermOutput(id.clone()));
+            let _ = tx.send(Msg::TermOutput(key.clone()));
         }
         self.cursor = stream.cursor;
         next
@@ -324,7 +329,7 @@ impl Worker {
                     self.restart_ok = true;
                     let _ = self
                         .tx
-                        .send(Msg::TermConn(self.id.clone(), Conn::Connecting));
+                        .send(Msg::TermConn(self.key.clone(), Conn::Connecting));
                     return Phase::Attach;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -345,8 +350,9 @@ impl Worker {
             .connect()
             .and_then(|mut c| c.list())
             .map(|l| {
-                l.iter()
-                    .any(|i| i.name == self.id && i.status == protoagent_protocol::Status::Running)
+                l.iter().any(|i| {
+                    i.name == self.key.id && i.status == protoagent_protocol::Status::Running
+                })
             })
             .unwrap_or(false)
     }
@@ -355,17 +361,17 @@ impl Worker {
 /// Subscription that runs the worker of one pane; dropped by iced when the pane closes,
 /// which closes the channel and ends the worker.
 pub fn subscription(t: &crate::TermScreen, daemon: &Daemon) -> iced::Subscription<Msg> {
-    let (id, path) = (t.session.id.clone(), t.project.path.clone());
+    let (key, path) = (t.session.clone(), t.project.path.clone());
     let shared = Arc::clone(&t.shared);
     let daemon = daemon.clone();
     let sub = TermSub {
-        id,
+        key,
         path,
         shared,
         daemon,
     };
     iced::Subscription::run_with(sub, |d: &TermSub| {
-        let (id, path, shared) = (d.id.clone(), d.path.clone(), Arc::clone(&d.shared));
+        let (key, path, shared) = (d.key.clone(), d.path.clone(), Arc::clone(&d.shared));
         let daemon = d.daemon.clone();
         iced::stream::channel(
             64,
@@ -377,8 +383,8 @@ pub fn subscription(t: &crate::TermScreen, daemon: &Daemon) -> iced::Subscriptio
                     .lock()
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
-                    .insert(id.clone(), ctx);
-                std::thread::spawn(move || worker_loop(daemon, id, path, shared, crx, tx));
+                    .insert(key.clone(), ctx);
+                std::thread::spawn(move || worker_loop(daemon, key, path, shared, crx, tx));
                 while let Some(msg) = rx.recv().await {
                     if out.send(msg).await.is_err() {
                         return;

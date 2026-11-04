@@ -37,7 +37,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
                 action_off: adapt::action_off(v, st),
                 ..Default::default()
             };
-            pr_row(v, o, Msg::PrSelect(i), adapt::pr_action(v, st, id))
+            pr_row(v, o, Msg::PrSelect(i), adapt::pr_action(v, st, session))
         })
         .collect();
     let body: El<'a> = if rows.is_empty() && open + merged == 0 {
@@ -88,7 +88,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
                 Kind::Quiet,
                 false,
                 None,
-                Msg::OpenProject(project.path.clone())
+                Msg::OpenProject(project.clone())
             ),
             semi("Pull requests", T_PAGE, FG),
             t(name, T_BODY, FG_3),

@@ -58,9 +58,9 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         .into()
 }
 
-/// The row model of session `id`, None when no project knows it (yet).
-fn view_of(app: &App, id: &str) -> Option<SessionView> {
-    let (p, a) = app.find(id)?;
+/// The row model of the session, None when no project knows it (yet).
+fn view_of(app: &App, session: &SessionKey) -> Option<SessionView> {
+    let (p, a) = app.find(session)?;
     Some(adapt::session_view(
         a,
         p.info_of(&a.id),
@@ -89,7 +89,7 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         Some(Conn::Lost) => Some("reconnecting…".into()),
         _ => Some("connecting…".into()),
     };
-    let head: El = match view_of(app, id) {
+    let head: El = match view_of(app, key) {
         Some(v) => {
             let right = conn.or_else(|| {
                 (!v.ram.is_empty()).then(|| format!("CPU {} · RAM {}", cpu_label(v.cpu), v.ram))
@@ -103,8 +103,8 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                         ..
                     }) if !crate::termworker::key_resumes(status) => {
                         let restart = Msg::RestartAssignment {
-                            path: project.path.clone(),
-                            id: id.to_string(),
+                            project: project.clone(),
+                            session: key.clone(),
                         };
                         row![note, btn("Restart", Kind::Primary, true, None, restart)]
                             .spacing(SP2)
@@ -146,7 +146,7 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     // сетка подгоняется под реальную область виджета; размер уходит в PTY через воркер
     let shared = Arc::clone(&t.shared);
-    let id = t.session.id.clone();
+    let id = t.session.clone();
     let ctrl_scroll = app.prefs.ctrl_scroll;
     let mouse_mods = app.keys.mouse_mods();
     let body = responsive(move |size| {

@@ -2,7 +2,7 @@
 
 use super::{mb, session_label};
 use crate::data::{self, ProjectState, SessionState};
-use crate::Msg;
+use crate::{Msg, SessionKey};
 use protoagent_core::github::{Checks, Review, State, Status};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
@@ -124,12 +124,12 @@ pub fn action_off(v: &PrView, s: &Status) -> bool {
 }
 
 /// The message of the row's action button (`PrState::action`).
-pub fn pr_action(v: &PrView, s: &Status, id: &str) -> Msg {
+pub fn pr_action(v: &PrView, s: &Status, session: &SessionKey) -> Msg {
     match v.state() {
         PrState::Approved => Msg::PrMerge(s.url.clone()),
         PrState::CiFailing => Msg::PrSendLog {
             url: s.url.clone(),
-            id: id.to_string(),
+            session: session.clone(),
         },
         _ => Msg::OpenUrl(s.url.clone()),
     }
@@ -204,7 +204,10 @@ mod tests {
         assert!(action_off(&v, &s), "unknown mergeable blocks Merge");
         s.mergeable = "MERGEABLE".into();
         assert!(!action_off(&v, &s));
-        assert!(matches!(pr_action(&v, &s, "a"), Msg::PrMerge(_)));
+        assert!(matches!(
+            pr_action(&v, &s, &SessionKey::local("a")),
+            Msg::PrMerge(_)
+        ));
     }
 
     #[test]

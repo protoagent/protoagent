@@ -82,26 +82,24 @@ impl App {
                 } else {
                     PrState::CiFailing
                 };
-                (v.state() == want && !adapt::action_off(v, st))
-                    .then(|| adapt::pr_action(v, st, id))
+                (v.state() == want && !adapt::action_off(v, st)).then(|| adapt::pr_action(v, st, s))
             }
             _ => Some(Msg::OpenUrl(st.url.clone())),
         }
     }
 
     /// The closing Enter of a log would pick the highlighted answer of the session's menu.
-    fn answering(&self, id: &str) -> bool {
-        self.find(id)
+    fn answering(&self, session: &SessionKey) -> bool {
+        self.find(session)
             .is_some_and(|(p, a)| p.dot_status(a) == data::SessionState::Waiting)
     }
 
     pub(crate) fn handle_prs(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::OpenPrs { path, id } => {
+            Msg::OpenPrs { project, session } => {
                 self.set_overlay(Overlay::Closed);
-                let key = (ProjectKey::local(path), SessionKey::local(id));
-                self.selected = Some(key.clone());
-                self.screen = Screen::Prs(key.0, key.1);
+                self.selected = Some((project.clone(), session.clone()));
+                self.screen = Screen::Prs(project, session);
                 self.prs = PrsUi::default();
             }
             Msg::PrQuery(q) => {
@@ -170,23 +168,23 @@ impl App {
                 }
                 Err(e) => self.push_event(&format!("merge failed: {e}"), None),
             },
-            Msg::PrSendLog { url, id } => {
-                if self.answering(&id) {
+            Msg::PrSendLog { url, session } => {
+                if self.answering(&session) {
                     self.push_event("the session is waiting for an answer: log not sent", None);
                     return Task::none();
                 }
                 if !self.prs.sending.insert(url.clone()) {
                     return Task::none();
                 }
-                let (u, sid, d) = (url.clone(), id.clone(), self.daemon.clone());
+                let (u, sid, d) = (url.clone(), session.id.clone(), self.daemon.clone());
                 return perform(
                     move || send_log(&d, &u, &sid),
-                    move |r| Msg::PrLogSent(url, id, r),
+                    move |r| Msg::PrLogSent(url, session, r),
                 );
             }
-            Msg::PrLogSent(url, id, r) => {
+            Msg::PrLogSent(url, session, r) => {
                 self.prs.sending.remove(&url);
-                return Task::done(Msg::Done(r, Some(id)));
+                return Task::done(Msg::Done(r, Some(session)));
             }
             _ => {}
         }
@@ -228,7 +226,11 @@ mod tests {
     fn finished_log_can_be_sent_again() {
         let mut app = App::default();
         app.prs.sending.insert("u".into());
-        let _ = app.handle_prs(Msg::PrLogSent("u".into(), "s".into(), Ok(String::new())));
+        let _ = app.handle_prs(Msg::PrLogSent(
+            "u".into(),
+            SessionKey::local("s"),
+            Ok(String::new()),
+        ));
         assert!(app.prs.sending.is_empty());
     }
 
@@ -247,7 +249,7 @@ mod tests {
             ..Default::default()
         });
         app.states.insert(ProjectKey::local("/p"), p);
-        assert!(app.answering("s"));
-        assert!(!app.answering("other"));
+        assert!(app.answering(&SessionKey::local("s")));
+        assert!(!app.answering(&SessionKey::local("other")));
     }
 }
