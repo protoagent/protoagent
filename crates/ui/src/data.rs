@@ -745,6 +745,11 @@ pub fn load_ui_state() -> UiState {
 }
 
 pub fn save_ui_state(s: &UiState) {
+    // Unit tests drive `App::update`, which saves after every message; without a
+    // PROTOAGENT_HOME that is the user's real ~/.protoagent/ui.json (tabs, order, settings).
+    if cfg!(test) {
+        return;
+    }
     if let Ok(data) = serde_json::to_vec_pretty(s) {
         let _ = protoagent_core::paths::atomic_write(&ui_state_path(), &data);
     }
