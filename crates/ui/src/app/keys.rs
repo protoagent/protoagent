@@ -71,7 +71,7 @@ impl App {
             Action::SendReply => Some(Msg::Queue(QueueMsg::Submit)),
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
-            Action::Search => Some(Msg::PaletteOpen),
+            Action::Search => Some(Msg::Palette(PaletteMsg::Open)),
             Action::KeySheet => Some(Msg::ToggleKeys),
             Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
                 self.pr_key(h.action)
@@ -137,15 +137,15 @@ impl App {
 
         if self.palette.open {
             return match key {
-                Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
-                Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
-                Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
+                Key::Named(Named::Escape) => Task::done(Msg::Palette(PaletteMsg::Close)),
+                Key::Named(Named::ArrowDown) => Task::done(Msg::Palette(PaletteMsg::Move(1))),
+                Key::Named(Named::ArrowUp) => Task::done(Msg::Palette(PaletteMsg::Move(-1))),
                 _ if [Some(&key), latin.as_ref()]
                     .into_iter()
                     .flatten()
                     .any(|k| self.keys.is(Action::Search, k, k, m)) =>
                 {
-                    Task::done(Msg::PaletteClose)
+                    Task::done(Msg::Palette(PaletteMsg::Close))
                 }
                 _ => Task::none(),
             };

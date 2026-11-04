@@ -49,7 +49,7 @@ pub(super) fn header(app: &App) -> El<'_> {
         .width(400),
     )
     .interaction(iced::mouse::Interaction::Pointer)
-    .on_press(Msg::PaletteOpen);
+    .on_press(Msg::Palette(PaletteMsg::Open));
 
     container(
         row![

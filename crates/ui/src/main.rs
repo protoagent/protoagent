@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DaemonMsg, DragMsg, LayoutMsg, NavMsg, PrMsg, RoleMsg, SessionMsg};
+use app::{DaemonMsg, DragMsg, LayoutMsg, NavMsg, PaletteMsg, PrMsg, RoleMsg, SessionMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -124,6 +124,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// the command palette, handled by `App::handle_palette`
+    Palette(PaletteMsg),
     /// session lifecycle and the rail tree, handled by `App::handle_sessions`
     Session(SessionMsg),
     /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
@@ -173,13 +175,6 @@ pub enum Msg {
         project: ProjectKey,
         session: SessionKey,
     },
-    // палитра
-    PaletteOpen,
-    PaletteClose,
-    PaletteQuery(String),
-    PaletteMove(i32),
-    PaletteExec,
-    PaletteRun(usize),
     // модалки
     ModalPin {
         project: ProjectKey,
@@ -717,12 +712,7 @@ impl App {
             | Msg::ShotTake
             | Msg::Shot(..)
             | Msg::RestartUi) => self.handle_window(msg),
-            msg @ (Msg::PaletteOpen
-            | Msg::PaletteClose
-            | Msg::PaletteQuery(..)
-            | Msg::PaletteMove(..)
-            | Msg::PaletteExec
-            | Msg::PaletteRun(..)) => self.handle_palette(msg),
+            Msg::Palette(m) => self.handle_palette(m),
             msg @ (Msg::ModalPin { .. }
             | Msg::ModalDelete { .. }
             | Msg::ModalBudget { .. }
@@ -1077,15 +1067,15 @@ mod tests {
     #[test]
     fn palette_open_query_nav_close() {
         let mut app = App::default();
-        let _ = app.update(Msg::PaletteOpen);
+        let _ = app.update(Msg::Palette(PaletteMsg::Open));
         assert!(app.palette.open);
-        let _ = app.update(Msg::PaletteQuery("view".into()));
-        let _ = app.update(Msg::PaletteMove(1));
+        let _ = app.update(Msg::Palette(PaletteMsg::Query("view".into())));
+        let _ = app.update(Msg::Palette(PaletteMsg::Move(1)));
         assert_eq!(app.palette.sel, 1);
-        let _ = app.update(Msg::PaletteMove(100));
+        let _ = app.update(Msg::Palette(PaletteMsg::Move(100)));
         let n = palette::filtered(&app.palette_items(), "view").len();
         assert_eq!(app.palette.sel, n - 1, "не выходит за список");
-        let _ = app.update(Msg::PaletteClose);
+        let _ = app.update(Msg::Palette(PaletteMsg::Close));
         assert!(!app.palette.open);
     }
 

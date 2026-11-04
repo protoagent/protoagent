@@ -2,30 +2,41 @@
 
 use crate::*;
 
+/// Command palette messages, `Msg::Palette`.
+#[derive(Debug, Clone)]
+pub enum PaletteMsg {
+    Open,
+    Close,
+    Query(String),
+    Move(i32),
+    Exec,
+    Run(usize),
+}
+
 impl App {
-    pub(crate) fn handle_palette(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_palette(&mut self, msg: PaletteMsg) -> Task<Msg> {
         match msg {
-            Msg::PaletteOpen => {
+            PaletteMsg::Open => {
                 self.palette.open();
                 iced::widget::operation::focus(palette::INPUT_ID)
             }
-            Msg::PaletteClose => {
+            PaletteMsg::Close => {
                 self.palette.close();
                 Task::none()
             }
-            Msg::PaletteQuery(q) => {
+            PaletteMsg::Query(q) => {
                 self.palette.query = q;
                 self.palette.sel = 0;
                 Task::none()
             }
-            Msg::PaletteMove(d) => {
+            PaletteMsg::Move(d) => {
                 let n = palette::filtered(&self.palette_items(), &self.palette.query).len();
                 let sel = self.palette.sel as i32 + d;
                 self.palette.sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
                 Task::none()
             }
-            Msg::PaletteExec => Task::done(Msg::PaletteRun(self.palette.sel)),
-            Msg::PaletteRun(i) => {
+            PaletteMsg::Exec => Task::done(Msg::Palette(PaletteMsg::Run(self.palette.sel))),
+            PaletteMsg::Run(i) => {
                 let items = self.palette_items();
                 let msg = palette::filtered(&items, &self.palette.query)
                     .get(i)
@@ -33,8 +44,6 @@ impl App {
                 self.palette.close();
                 msg.map(Task::done).unwrap_or_else(Task::none)
             }
-
-            _ => Task::none(),
         }
     }
 

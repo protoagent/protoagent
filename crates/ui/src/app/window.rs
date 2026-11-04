@@ -24,7 +24,7 @@ impl App {
                 // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
                 // the specs name the local node's paths and ids
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
-                    Ok("palette") => Task::done(Msg::PaletteOpen),
+                    Ok("palette") => Task::done(Msg::Palette(PaletteMsg::Open)),
                     Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
                     Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
                     Ok("compact") => Task::done(Msg::Pref(PrefMsg::ToggleDensity)),
