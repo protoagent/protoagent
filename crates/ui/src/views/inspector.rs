@@ -634,6 +634,31 @@ fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
             (x, v, at)
         })
         .collect();
+    let card = reviewer_card(prs, need, &rv);
+    let rows: Vec<El<'a>> = rv
+        .iter()
+        .map(|(x, v, at)| reviewed_row(x, *v, at))
+        .collect();
+    column![
+        boxed(card, RAISED, LINE, R_L)
+            .padding(SP3)
+            .width(Length::Fill),
+        lhead(
+            "Reviewed".into(),
+            Some(t(rv.len().to_string(), T_META, FG_3).into())
+        ),
+        gh_box(None, rows),
+    ]
+    .spacing(SP2)
+    .into()
+}
+
+/// The reviewer card: verdict counts, then the PRs to review again.
+fn reviewer_card<'a>(
+    prs: &[Pr<'a>],
+    need: &[usize],
+    rv: &[(&Pr, Verdict, &str)],
+) -> Column<'a, Msg> {
     let c = |v: Verdict| rv.iter().filter(|r| r.1 == v).count();
     let mut card = column![
         row![
@@ -682,72 +707,60 @@ fn reviewer<'a>(app: &'a App, prs: &[Pr<'a>], need: &[usize]) -> El<'a> {
         }
         card = card.push(hline()).push(next);
     }
-    let rows: Vec<El<'a>> = rv
-        .iter()
-        .map(|(x, v, at)| {
-            let said = match v {
-                Verdict::Approved => "You approved",
-                Verdict::ChangesRequested => "You requested changes",
-                _ => "You commented",
-            };
-            let meta = row![
-                verdict(*v, said.into()),
-                t(
-                    format!("{} ·", ago_phrase(&data::ago(at)))
-                        .trim_start()
-                        .to_string(),
-                    T_META,
-                    FG_3
-                ),
-                t(
-                    github::short_ref(&x.st.url).unwrap_or_default(),
-                    T_META,
-                    FG_2
-                ),
-                t(format!("by {}", x.st.author), T_META, FG_3)
-            ]
-            .spacing(SP1)
-            .align_y(Alignment::Center);
-            let mut right = row![];
-            if x.class.re_review {
-                right = right.push(verdict(Verdict::NewCommits, "New commits".into()));
-            }
-            let icon = if x.st.state == github::State::Merged {
-                PrState::Merged
-            } else {
-                PrState::ReviewRequired
-            };
-            area(
-                row![
-                    pr_icon(icon),
-                    column![
-                        fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
-                        container(meta).clip(true)
-                    ]
-                    .spacing(theme::SP_XS)
-                    .width(Length::Fill),
-                    right
-                ]
-                .spacing(SP2)
-                .padding([SP2, SP3]),
-                false,
-                Msg::OpenUrl(x.st.url.clone()),
-            )
-            .width(Length::Fill)
-            .into()
-        })
-        .collect();
-    column![
-        boxed(card, RAISED, LINE, R_L)
-            .padding(SP3)
-            .width(Length::Fill),
-        lhead(
-            "Reviewed".into(),
-            Some(t(rv.len().to_string(), T_META, FG_3).into())
+    card
+}
+
+/// A reviewed PR with our latest verdict on it.
+fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
+    let said = match v {
+        Verdict::Approved => "You approved",
+        Verdict::ChangesRequested => "You requested changes",
+        _ => "You commented",
+    };
+    let meta = row![
+        verdict(v, said.into()),
+        t(
+            format!("{} ·", ago_phrase(&data::ago(at)))
+                .trim_start()
+                .to_string(),
+            T_META,
+            FG_3
         ),
-        gh_box(None, rows),
+        t(
+            github::short_ref(&x.st.url).unwrap_or_default(),
+            T_META,
+            FG_2
+        ),
+        t(format!("by {}", x.st.author), T_META, FG_3)
     ]
-    .spacing(SP2)
+    .spacing(SP1)
+    .align_y(Alignment::Center);
+    let mut right = row![];
+    if x.class.re_review {
+        right = right.push(verdict(Verdict::NewCommits, "New commits".into()));
+    }
+    let icon = if x.st.state == github::State::Merged {
+        PrState::Merged
+    } else {
+        PrState::ReviewRequired
+    };
+    area(
+        row![
+            pr_icon(icon),
+            column![
+                fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
+                container(meta).clip(true)
+            ]
+            .spacing(theme::SP_XS)
+            .width(Length::Fill),
+            right
+        ]
+        .spacing(SP2)
+        .padding([SP2, SP3]),
+        false,
+        Msg::OpenUrl(x.st.url.clone()),
+    )
+    .width(Length::Fill)
     .into()
 }
 
