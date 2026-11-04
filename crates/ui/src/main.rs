@@ -1051,6 +1051,36 @@ mod tests {
         }
     }
 
+    /// Each `PaletteMsg` that does not run an item changes `App::palette` alone, not `ui.json`.
+    #[test]
+    fn palette_msgs_touch_only_the_palette() {
+        use PaletteMsg::*;
+        type Change = fn(&mut palette::Palette);
+        let cases: [(Vec<PaletteMsg>, Change); 4] = [
+            (vec![Open], |p| p.open = true),
+            (vec![Open, Close], |_| {}),
+            (vec![Open, Query("set".into())], |p| {
+                p.open = true;
+                p.query = "set".into();
+            }),
+            (vec![Open, Move(1)], |p| {
+                p.open = true;
+                p.sel = 1;
+            }),
+        ];
+        for (msgs, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = app.palette.clone();
+            change(&mut want);
+            for m in &msgs {
+                let _ = app.update(Msg::Palette(m.clone()));
+            }
+            assert_eq!(app.palette, want, "{msgs:?}");
+            assert_eq!(app.ui_state(), before, "{msgs:?}");
+        }
+    }
+
     /// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it
     /// had before: what `from_ui` reads, `ui_state` writes back unchanged.
     #[test]

@@ -18,7 +18,7 @@ pub struct Item {
     pub msg: Msg,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Palette {
     pub open: bool,
     pub query: String,
