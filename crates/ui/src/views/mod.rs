@@ -31,7 +31,7 @@ use header::header;
 use history::history;
 use home::home;
 use inspector::inspector;
-use inspector::mb;
+use inspector::resources::mb;
 use project::{project, session_label};
 use prs::prs;
 pub use queue::overlay;
@@ -115,7 +115,10 @@ pub fn shell(app: &App) -> El<'_> {
 
 /// Sort key of a PR state: inspector order, unknown last.
 pub fn pr_order(s: protoagent_ui_lib::model::PrState) -> usize {
-    inspector::ORDER.iter().position(|o| *o == s).unwrap_or(9)
+    inspector::prs::ORDER
+        .iter()
+        .position(|o| *o == s)
+        .unwrap_or(9)
 }
 
 /// Граница боковой панели (`left` — левой): курсор «↔», тянется мышью.

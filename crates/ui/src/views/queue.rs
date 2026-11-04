@@ -1,7 +1,7 @@
 //! Queue and peek overlays (SYSTEM.md §5): answer a session without leaving the screen.
 
 use super::adapt::{pr_view, session_view};
-use super::inspector::{error_block, tail_lines};
+use super::inspector::error::{error_block, tail_lines};
 use super::rail::needs_me;
 use super::*;
 use crate::data::SessionState;

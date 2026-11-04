@@ -362,7 +362,24 @@ mod tests {
             ("header.rs", include_str!("views/header.rs")),
             ("history.rs", include_str!("views/history.rs")),
             ("home.rs", include_str!("views/home.rs")),
+            (
+                "inspector/artifacts.rs",
+                include_str!("views/inspector/artifacts.rs"),
+            ),
+            (
+                "inspector/error.rs",
+                include_str!("views/inspector/error.rs"),
+            ),
+            (
+                "inspector/events.rs",
+                include_str!("views/inspector/events.rs"),
+            ),
             ("inspector/mod.rs", include_str!("views/inspector/mod.rs")),
+            ("inspector/prs.rs", include_str!("views/inspector/prs.rs")),
+            (
+                "inspector/resources.rs",
+                include_str!("views/inspector/resources.rs"),
+            ),
             ("mod.rs", include_str!("views/mod.rs")),
             ("project.rs", include_str!("views/project.rs")),
             ("rail.rs", include_str!("views/rail.rs")),
