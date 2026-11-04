@@ -537,11 +537,11 @@ fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
 /// Rail/Home project order: pinned first, then the manual order, then projects not in it
 /// (in load order). Paths in `order` that no longer exist are skipped.
 pub fn rail_order<'a>(
-    cards: &'a [HomeCard],
+    cards: impl IntoIterator<Item = &'a HomeCard>,
     order: &[ProjectKey],
     pinned: &BTreeSet<ProjectKey>,
 ) -> Vec<&'a HomeCard> {
-    let mut out: Vec<&HomeCard> = cards.iter().collect();
+    let mut out: Vec<&HomeCard> = cards.into_iter().collect();
     // stable: equal keys keep load order
     out.sort_by_cached_key(|c| {
         let k = c.key();

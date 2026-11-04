@@ -10,27 +10,40 @@ use theme::{FG, FG_2, FG_3, HOVER, H_ROW_C, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, 
 
 // ═══ rail: one tree, project → its sessions (docs/ui/mockup/b4.html) ═══
 
-/// SYSTEM.md §5 attention set of the sessions in `cards`, most urgent first.
-pub(super) fn needs_me<'a>(app: &'a App, cards: &[&'a HomeCard]) -> Vec<(&'a str, SessionState)> {
-    let all: Vec<(&str, SessionState, &str)> = cards
-        .iter()
-        .flat_map(|c| &c.assignments)
-        .map(|a| {
-            (
-                a.id.as_str(),
-                app.live.dot_status(a),
-                state_since(app.live.info_of(&a.id)),
-            )
-        })
-        .collect();
-    attention(&all, &app.seen_ready)
-        .into_iter()
-        .filter_map(|id| all.iter().find(|x| x.0 == id).map(|x| (x.0, x.1)))
-        .collect()
+/// SYSTEM.md §5 attention set of the sessions in `cards`, most urgent first. Each node's
+/// live state and `seen_ready` judge its own sessions.
+pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(SessionKey, SessionState)> {
+    let mut need: Vec<(SessionKey, SessionState, &str)> = Vec::new();
+    for (node, n) in &app.nodes {
+        let all: Vec<(&str, SessionState, &str)> = cards
+            .iter()
+            .filter(|c| c.key().node == *node)
+            .flat_map(|c| &c.assignments)
+            .map(|a| {
+                (
+                    a.id.as_str(),
+                    n.live.dot_status(a),
+                    state_since(n.live.info_of(&a.id)),
+                )
+            })
+            .collect();
+        for id in attention(&all, &n.seen_ready) {
+            if let Some(&(_, st, since)) = all.iter().find(|x| x.0 == id) {
+                let s = SessionKey {
+                    node: node.clone(),
+                    id: id.to_string(),
+                };
+                need.push((s, st, since));
+            }
+        }
+    }
+    // the nodes' lists, each in `attention` order, merged by the same key (the sort is stable)
+    need.sort_by_key(|(_, st, since)| (*st, since.is_empty(), *since));
+    need.into_iter().map(|(s, st, _)| (s, st)).collect()
 }
 
 /// Sessions per state of a `needs_me` list, in attention order, empty states left out.
-pub(super) fn tally(nm: &[(&str, SessionState)]) -> Vec<(SessionState, usize)> {
+pub(super) fn tally<K>(nm: &[(K, SessionState)]) -> Vec<(SessionState, usize)> {
     let mut v: Vec<(SessionState, usize)> = Vec::new();
     for (_, s) in nm {
         match v.iter_mut().find(|(k, _)| k == s) {
@@ -104,8 +117,9 @@ pub(super) fn rail(app: &App) -> El<'_> {
         bottom: SP1,
         left: SP4,
     });
+    let running: usize = app.nodes.values().map(|n| n.home.running()).sum();
     let foot = row![
-        t(format!("{} running", app.home.running()), T_META, FG_3),
+        t(format!("{} running", running), T_META, FG_3),
         space::horizontal(),
         kbd(&app
             .keys
@@ -224,11 +238,12 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
 
 /// Compact session row; a press-drag reorders, a click opens its terminal.
 fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: bool) -> El<'a> {
+    let (key, live) = (c.key(), &app.node(&c.key().node).live);
     let v = adapt::session_view(
         a,
-        app.live.info_of(&a.id),
-        app.live.dot_status(a),
-        app.states.get(&c.key()),
+        live.info_of(&a.id),
+        live.dot_status(a),
+        app.states.get(&key),
         None,
     );
     let row = session_row(
@@ -271,6 +286,6 @@ mod tests {
     fn tally_counts_in_attention_order() {
         let nm = [("a", Ready), ("b", Waiting), ("c", Error), ("d", Waiting)];
         assert_eq!(tally(&nm), [(Waiting, 2), (Error, 1), (Ready, 1)]);
-        assert!(tally(&[]).is_empty());
+        assert!(tally::<&str>(&[]).is_empty());
     }
 }

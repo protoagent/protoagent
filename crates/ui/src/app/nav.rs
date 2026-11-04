@@ -42,7 +42,7 @@ impl App {
                         .assignments
                         .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
                 }
-                state.set_sessions(&self.sessions);
+                state.set_sessions(&self.node(&key.node).sessions);
                 self.states.insert(key.clone(), state);
                 if navigate {
                     self.screen = Screen::Project(key);

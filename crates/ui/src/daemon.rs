@@ -10,8 +10,7 @@ use protoagent_protocol::client::{self, Connection};
 
 /// The daemon of one node. Only the local node is reachable (on `client::sock_path()`); any
 /// other node answers every call with an error, so its card shows it down (M6 stage 5).
-/// `Hash`: the session watch subscription is keyed by it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct Daemon {
     node: NodeId,
 }

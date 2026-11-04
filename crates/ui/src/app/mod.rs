@@ -16,6 +16,7 @@ mod term;
 mod view;
 mod window;
 
+pub(crate) use daemon::NodeView;
 pub(crate) use drag::{DragMsg, RailDrag};
 pub(crate) use gh::Gh;
 pub(crate) use keys::hotkey_list;

@@ -1,8 +1,10 @@
 //! GitHub status of every session (own branch + PR/issue artifacts) and the "has a PR in
-//! review" set that makes the `review` state reachable. The daemon (the node) polls GitHub
-//! with its own token (`Request::Github`); this asks it every tick. With no daemon the views
-//! keep the last answer and show the daemon-down state. Work runs off the UI thread.
+//! review" set that makes the `review` state reachable. Each node's daemon polls GitHub with
+//! its own token (`Request::Github`); this asks every node each tick and keeps the answer in
+//! its `NodeView`. With no daemon the views keep the last answer and show the daemon-down
+//! state. Work runs off the UI thread.
 
+use crate::data::UiArtifact;
 use crate::*;
 use protoagent_core::github::{self, Cache, Problem, Rate, Status, Target};
 use protoagent_protocol::GithubHead;
@@ -63,45 +65,53 @@ impl Gh {
 }
 
 impl App {
-    /// Status of a PR / issue artifact: None = not fetched yet, Some(None) = failed.
-    pub fn gh_status(&self, url: &str) -> Option<Option<&Status>> {
-        let e = self.gh.cache.get(url)?;
+    /// GitHub as `node` sees it.
+    pub fn gh(&self, node: &NodeId) -> &Gh {
+        &self.node(node).gh
+    }
+
+    /// Status of a PR / issue artifact on `node`: None = not fetched yet, Some(None) = failed.
+    pub fn gh_status(&self, node: &NodeId, url: &str) -> Option<Option<&Status>> {
+        let e = self.gh(node).cache.get(url)?;
         Some(e.prs.first().filter(|_| e.error.is_empty()))
     }
 
     /// GitHub says this PR / issue doesn't exist: junk parsed from text, not an artifact.
-    pub fn gh_missing(&self, url: &str) -> bool {
-        self.gh.cache.get(url).is_some_and(github::Entry::missing)
+    pub fn gh_missing(&self, node: &NodeId, url: &str) -> bool {
+        self.gh(node)
+            .cache
+            .get(url)
+            .is_some_and(github::Entry::missing)
     }
 
-    /// `github::classify` with what the session's artifacts know about `s`.
-    pub fn pr_class(&self, a: &Assignment, s: &Status) -> github::Class {
+    /// Artifacts of the projects of `node` opened in this window.
+    fn node_artifacts<'a>(&'a self, node: &'a NodeId) -> impl Iterator<Item = &'a UiArtifact> {
+        (self.states.iter())
+            .filter(move |(k, _)| k.node == *node)
+            .flat_map(|(_, p)| &p.artifacts)
+    }
+
+    /// `github::classify` with what the artifacts of session `a` (of `node`) know about `s`.
+    pub fn pr_class(&self, node: &NodeId, a: &Assignment, s: &Status) -> github::Class {
         let created = self
-            .states
-            .values()
-            .flat_map(|p| &p.artifacts)
+            .node_artifacts(node)
             .any(|x| x.assign == a.id && x.created && x.url == s.url);
-        github::classify(s, self.gh.login(), &a.branch, &a.created_at, created)
+        let login = self.gh(node).login();
+        github::classify(s, login, &a.branch, &a.created_at, created)
     }
 
-    /// The session's PRs: opened from its branch, then its PR artifacts; each PR once.
-    pub fn session_prs(&self, a: &Assignment) -> Vec<&Status> {
-        let head = self.gh.head(a).map(|t| t.key());
+    /// The PRs of session `a` of `node`: opened from its branch, then its PR artifacts; each
+    /// PR once.
+    pub fn session_prs(&self, node: &NodeId, a: &Assignment) -> Vec<&Status> {
+        let gh = self.gh(node);
+        let head = gh.head(a).map(|t| t.key());
         let urls = self
-            .states
-            .values()
-            .flat_map(|p| &p.artifacts)
+            .node_artifacts(node)
             .filter(|x| x.assign == a.id && x.kind == "pr")
             .map(|x| x.url.clone());
         let mut out: Vec<&Status> = Vec::new();
         for key in head.into_iter().chain(urls) {
-            for st in self
-                .gh
-                .cache
-                .get(&key)
-                .map(|e| &e.prs[..])
-                .unwrap_or_default()
-            {
+            for st in gh.cache.get(&key).map(|e| &e.prs[..]).unwrap_or_default() {
                 if !out.iter().any(|o| o.url == st.url) {
                     out.push(st);
                 }
@@ -110,42 +120,59 @@ impl App {
         out
     }
 
-    /// The session's own open PR: authored from its branch, neither merged nor closed.
-    pub fn own_pr(&self, a: &Assignment) -> Option<&Status> {
-        self.session_prs(a).into_iter().find(|s| {
-            let c = self.pr_class(a, s);
+    /// The own open PR of session `a` of `node`: authored from its branch, neither merged nor
+    /// closed.
+    pub fn own_pr(&self, node: &NodeId, a: &Assignment) -> Option<&Status> {
+        self.session_prs(node, a).into_iter().find(|s| {
+            let c = self.pr_class(node, a, s);
             c.relation == github::Relation::Authored
                 && !matches!(c.group, github::Group::Merged | github::Group::Closed)
         })
     }
 
-    fn all_assignments(&self) -> impl Iterator<Item = &Assignment> {
-        self.home.cards.iter().flat_map(|c| &c.assignments)
+    fn all_assignments(&self, node: &NodeId) -> impl Iterator<Item = &Assignment> {
+        self.node(node)
+            .home
+            .cards
+            .iter()
+            .flat_map(|c| &c.assignments)
     }
 
-    /// Recomputes `gh.review`: sessions with an open (not draft) PR from their own branch.
-    fn gh_review(&mut self) {
+    /// Recomputes `gh.review` of `node`: sessions with an open (not draft) PR from their own
+    /// branch.
+    fn gh_review(&mut self, node: &NodeId) {
         let review: HashSet<String> = self
-            .all_assignments()
+            .all_assignments(node)
             .filter(|a| {
-                self.session_prs(a).iter().any(|s| {
+                self.session_prs(node, a).iter().any(|s| {
                     s.state == github::State::Open
-                        && self.pr_class(a, s).relation == github::Relation::Authored
+                        && self.pr_class(node, a, s).relation == github::Relation::Authored
                 })
             })
             .map(|a| a.id.clone())
             .collect();
-        self.gh.review = review;
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.gh.review = review;
+        }
     }
 
-    /// Called on every tick: asks the node for what this window shows; the node refreshes
-    /// what is due. Never more than one request in flight.
+    /// Called on every tick: asks each node for what this window shows of it; the node
+    /// refreshes what is due. Never more than one request in flight per node.
     pub(crate) fn gh_poll(&mut self) -> Task<Msg> {
-        if self.gh.busy {
+        let ids: Vec<NodeId> = self.nodes.keys().cloned().collect();
+        Task::batch(
+            ids.iter()
+                .map(|id| self.gh_poll_node(id))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn gh_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
+        if self.gh(node).busy {
             return Task::none();
         }
         let heads: Vec<GithubHead> = self
-            .all_assignments()
+            .all_assignments(node)
             .filter(|a| !a.branch.is_empty())
             .map(|a| GithubHead {
                 cwd: a.cwd().to_string(),
@@ -155,15 +182,16 @@ impl App {
         // shortcut: artifacts only of projects opened in this window (`states`); loading
         // every project's artifacts belongs to the Today screen (stage 10)
         let urls: Vec<String> = self
-            .states
-            .values()
-            .flat_map(|p| &p.artifacts)
+            .node_artifacts(node)
             .filter(|x| x.kind == "pr" || x.kind == "issue")
             .map(|x| x.url.clone())
             .collect();
         let focused = self.window_focused;
-        self.gh.busy = true;
-        let d = self.daemon.clone();
+        let Some(n) = self.nodes.get_mut(node) else {
+            return Task::none();
+        };
+        n.gh.busy = true;
+        let (d, node) = (Daemon::for_node(node), node.clone());
         perform(
             move || {
                 d.connect()
@@ -172,23 +200,27 @@ impl App {
                     })
                     .map_err(|e| format!("{e:#}"))
             },
-            |r| Msg::GhNode(Box::new(r)),
+            move |r| Msg::GhNode(node, Box::new(r)),
         )
     }
 
     pub(crate) fn handle_gh(&mut self, msg: Msg) -> Task<Msg> {
-        let Msg::GhNode(r) = msg else {
+        let Msg::GhNode(node, r) = msg else {
             return Task::none();
         };
-        self.gh.busy = false;
+        let Some(n) = self.nodes.get_mut(&node) else {
+            return Task::none();
+        };
+        let gh = &mut n.gh;
+        gh.busy = false;
         // Err: no daemon; the views show that, the last answer stays
         if let Ok(v) = *r {
-            self.gh.cache.extend(v.entries);
-            self.gh.remotes.extend(v.remotes);
-            self.gh.viewer = v.viewer;
-            self.gh.problem = v.problem;
-            self.gh.rate = v.rate;
-            self.gh_review();
+            gh.cache.extend(v.entries);
+            gh.remotes.extend(v.remotes);
+            gh.viewer = v.viewer;
+            gh.problem = v.problem;
+            gh.rate = v.rate;
+            self.gh_review(&node);
         }
         Task::none()
     }
@@ -197,7 +229,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{ProjectState, UiArtifact};
+    use crate::data::ProjectState;
     use github::State;
 
     fn pr(number: u64, head: &str, state: State) -> Status {
@@ -248,7 +280,7 @@ mod tests {
                 prs: vec![s.clone()],
                 error: String::new(),
             };
-            app.gh.cache.insert(s.url, e);
+            app.local_node().gh.cache.insert(s.url, e);
         }
         app.states.insert(ProjectKey::local("/p"), p);
         let a = Assignment {
@@ -256,6 +288,12 @@ mod tests {
             branch: "mine".into(),
             ..Default::default()
         };
-        assert_eq!(app.own_pr(&a).map(|s| s.number), Some(4));
+        let local = NodeId::local();
+        assert_eq!(app.own_pr(&local, &a).map(|s| s.number), Some(4));
+        let other = NodeId::new("box");
+        assert!(
+            app.own_pr(&other, &a).is_none(),
+            "PRs of another node's session"
+        );
     }
 }

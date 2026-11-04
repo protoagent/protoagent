@@ -126,7 +126,7 @@ pub fn action_off(v: &PrView, s: &Status) -> bool {
 /// The message of the row's action button (`PrState::action`).
 pub fn pr_action(v: &PrView, s: &Status, session: &SessionKey) -> Msg {
     match v.state() {
-        PrState::Approved => Msg::PrMerge(s.url.clone()),
+        PrState::Approved => Msg::PrMerge(session.node.clone(), s.url.clone()),
         PrState::CiFailing => Msg::PrSendLog {
             url: s.url.clone(),
             session: session.clone(),
@@ -206,7 +206,7 @@ mod tests {
         assert!(!action_off(&v, &s));
         assert!(matches!(
             pr_action(&v, &s, &SessionKey::local("a")),
-            Msg::PrMerge(_)
+            Msg::PrMerge(..)
         ));
     }
 

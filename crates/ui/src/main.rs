@@ -27,7 +27,7 @@ use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
 use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use termworker::{debug, term_cmd, Conn, TermCmd};
 pub use workspace::{TermScreen, Workspace};
 
@@ -80,8 +80,9 @@ pub struct Event {
     pub session: Option<SessionKey>,
 }
 
-/// Daemon session list as a stream: reconnects after a pause while the daemon is down.
-fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
+/// A node's session list as a stream: reconnects after a pause while its daemon is down.
+fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
+    let daemon = Daemon::for_node(&node);
     iced::stream::channel(
         4,
         |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
@@ -91,12 +92,12 @@ fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
             std::thread::spawn(move || loop {
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
                     while let Ok(list) = w.next_update() {
-                        if tx.send(Msg::Sessions(Some(list))).is_err() {
+                        if tx.send(Msg::Sessions(node.clone(), Some(list))).is_err() {
                             return;
                         }
                     }
                 }
-                if tx.send(Msg::Sessions(None)).is_err() {
+                if tx.send(Msg::Sessions(node.clone(), None)).is_err() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -117,9 +118,9 @@ fn daemon_watch(daemon: Daemon) -> impl iced::futures::Stream<Item = Msg> {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Tick,
-    /// session list pushed by the daemon watch; None — the daemon is unreachable
-    Sessions(Option<Vec<protoagent_protocol::SessionInfo>>),
-    HomeLoaded(HomeData),
+    /// session list pushed by a node's daemon watch; None — the daemon is unreachable
+    Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
+    HomeLoaded(NodeId, HomeData),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
     /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
     KeyInput(
@@ -220,11 +221,15 @@ pub enum Msg {
     PrMergedTab(bool),
     PrSelect(usize),
     PrMove(i32),
-    /// M: read the PR afresh, then ask (url)
-    PrMerge(String),
-    PrMergeReady(String, Result<protoagent_core::github::PrDetail, String>),
-    PrMergeConfirm(String, protoagent_core::github::PrDetail),
-    PrMerged(String, Result<(), String>),
+    /// M: read the PR afresh, then ask (the node of the session, url)
+    PrMerge(NodeId, String),
+    PrMergeReady(
+        NodeId,
+        String,
+        Result<protoagent_core::github::PrDetail, String>,
+    ),
+    PrMergeConfirm(NodeId, String, protoagent_core::github::PrDetail),
+    PrMerged(NodeId, String, Result<(), String>),
     /// L: failed job's log tail into the session
     /// the log went out or failed: (PR url, session, result)
     PrLogSent(String, SessionKey, Result<String, String>),
@@ -232,8 +237,8 @@ pub enum Msg {
         url: String,
         session: SessionKey,
     },
-    /// the node's answer to `github`; Err = no daemon
-    GhNode(Box<Result<protoagent_core::github::View, String>>),
+    /// a node's answer to `github`; Err = no daemon
+    GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
     /// header button: open / close the queue
     ToggleQueue,
     OverlayClose,
@@ -375,21 +380,17 @@ pub enum Overlay {
 
 pub struct App {
     pub screen: Screen,
-    pub home: HomeData,
+    /// what each node's daemon provides (`app/daemon.rs`); one entry, the local node, until
+    /// the fleet (M6 stage 5) adds the nodes of `nodes.json`
+    pub nodes: BTreeMap<NodeId, app::NodeView>,
     /// загруженные проекты по каноническому пути
     pub states: HashMap<ProjectKey, ProjectState>,
     /// PR screen: search, side, cursor
     pub prs: app::PrsUi,
-    /// last session list from the daemon watch
-    pub sessions: Vec<protoagent_protocol::SessionInfo>,
     /// открытые терминалы: вкладки × панели
     pub ws: Workspace,
     /// следующий открытый терминал встанет сплитом рядом с активной панелью
     pending_split: Option<pane_grid::Axis>,
-    /// the daemon every call goes to (`daemon.rs`)
-    pub daemon: Daemon,
-    pub daemon_ok: bool,
-    pub daemon_stale: bool,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -440,11 +441,7 @@ pub struct App {
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
-    /// ready sessions already looked at (`UiState::seen_ready`)
-    pub seen_ready: std::collections::BTreeMap<String, String>,
     pub drag: app::RailDrag,
-    /// daemon sessions for `dot_status` of any project's session (the rail shows them all)
-    pub live: ProjectState,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<SessionKey>,
     pub project_tab: ProjectTab,
@@ -453,9 +450,6 @@ pub struct App {
     /// the session in the inspector outside the terminal screen
     pub selected: Option<(ProjectKey, SessionKey)>,
     pub window_w: f32,
-    /// GitHub PRs of all sessions, connection state (`app/gh.rs`)
-    pub gh: app::Gh,
-    pub notify_seen: HashMap<String, notify::Seen>,
     /// экран из ui.json, открывается когда демон готов
     restore: Option<UiState>,
     saved: UiState,
@@ -465,14 +459,10 @@ impl Default for App {
     fn default() -> Self {
         Self {
             screen: Screen::Home,
-            home: HomeData::default(),
+            nodes: BTreeMap::from([(NodeId::local(), app::NodeView::default())]),
             states: HashMap::new(),
-            sessions: Vec::new(),
             ws: Workspace::default(),
             pending_split: None,
-            daemon: Daemon::local(),
-            daemon_ok: false,
-            daemon_stale: false,
             status_msg: String::new(),
             events: vec![],
             prefs: data::Prefs::default(),
@@ -508,16 +498,12 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
-            seen_ready: Default::default(),
             drag: Default::default(),
-            live: ProjectState::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),
             settings_back: Screen::Home,
             selected: None,
             window_w: 1440.0,
-            gh: app::Gh::default(),
-            notify_seen: HashMap::new(),
             restore: None,
             saved: UiState::default(),
         }
@@ -552,10 +538,13 @@ fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let app = App::from_ui(data::load_ui_state());
-        let (d1, d2) = (app.daemon.clone(), app.daemon.clone());
+        let (d1, d2) = (Daemon::local(), Daemon::local());
         let mut tasks = vec![
             perform(move || bring_up_daemon(&d1), Msg::DaemonReady),
-            perform(move || data::load_home(&d2, Vec::new()), Msg::HomeLoaded),
+            perform(
+                move || data::load_home(&d2, Vec::new()),
+                |h| Msg::HomeLoaded(NodeId::local(), h),
+            ),
         ];
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
             let delay = std::env::var("PROTOAGENT_UI_SHOT_DELAY")
@@ -574,6 +563,10 @@ impl App {
     /// The window as `ui.json` left it; the screen and the tabs open once the daemon is up.
     /// The file holds the local node's paths, as before the keys (`ui_state` writes them back).
     fn from_ui(ui: UiState) -> Self {
+        let mut nodes = App::default().nodes;
+        if let Some(n) = nodes.get_mut(&NodeId::local()) {
+            n.seen_ready = ui.seen_ready.clone();
+        }
         let prefs = ui.prefs.clone().sanitized();
         termw::set_font_size(prefs.term_font);
         let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
@@ -593,7 +586,7 @@ impl App {
             project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
             pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
             collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
-            seen_ready: ui.seen_ready.clone(),
+            nodes,
             prefs,
             keys,
             key_warnings,
@@ -701,7 +694,7 @@ impl App {
             project_order: paths(&mut self.project_order.iter()),
             pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
             collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
-            seen_ready: self.seen_ready.clone(),
+            seen_ready: self.local().seen_ready.clone(),
             prefs: self.prefs.clone(),
             ..self.saved.clone()
         };
@@ -717,9 +710,10 @@ impl App {
         }
     }
 
-    /// Projects in rail order (pinned, manual, new).
+    /// Projects of every node in rail order (pinned, manual, new).
     pub fn rail_cards(&self) -> Vec<&data::HomeCard> {
-        data::rail_order(&self.home.cards, &self.project_order, &self.pinned)
+        let cards = self.nodes.values().flat_map(|n| &n.home.cards);
+        data::rail_order(cards, &self.project_order, &self.pinned)
     }
 
     /// Every session in rail tree order.
@@ -749,7 +743,6 @@ impl App {
         let mut subs = vec![
             // files (assignments, artifacts) are polled; session state is pushed by the daemon
             iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
-            Subscription::run_with(self.daemon.clone(), |d| daemon_watch(d.clone())),
             iced::window::resize_events().map(|(_, size)| Msg::WindowResized(size.width)),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
@@ -773,6 +766,11 @@ impl App {
                 None
             }));
         }
+        for id in self.nodes.keys() {
+            subs.push(Subscription::run_with(id.clone(), |n| {
+                daemon_watch(n.clone())
+            }));
+        }
         for t in self.ws.terms.values() {
             subs.push(termworker::subscription(t));
         }
@@ -790,9 +788,17 @@ impl App {
                 self.peek_poll(),
             ]);
         }
-        for st in self.states.values_mut().chain([&mut self.live]) {
-            if st.review != self.gh.review {
-                st.review = self.gh.review.clone();
+        // each project shows the review set of its own node's GitHub
+        for (k, st) in &mut self.states {
+            if let Some(n) = self.nodes.get(&k.node) {
+                if st.review != n.gh.review {
+                    st.review = n.gh.review.clone();
+                }
+            }
+        }
+        for n in self.nodes.values_mut() {
+            if n.live.review != n.gh.review {
+                n.live.review = n.gh.review.clone();
             }
         }
         self.sync_overlay();
@@ -1018,8 +1024,11 @@ impl App {
 
     /// Session transitions → desktop notifications. The baseline is tracked even when they are
     /// off, so turning them on does not fire for what happened meanwhile.
-    fn notify_transitions(&mut self) {
-        let notes = notify::transitions(&mut self.notify_seen, &self.sessions);
+    fn notify_transitions(&mut self, node: &NodeId) {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return;
+        };
+        let notes = notify::transitions(&mut n.notify_seen, &n.sessions);
         if !self.prefs.notify {
             return;
         }
@@ -1028,8 +1037,10 @@ impl App {
             .then(|| self.ws.focused_key())
             .flatten();
         for n in notes {
-            // the notes come from the local daemon's watch
-            let s = SessionKey::local(&n.session);
+            let s = SessionKey {
+                node: node.clone(),
+                id: n.session,
+            };
             if watched != Some(&s) {
                 protoagent_sys::notify(&format!("{}: {}", self.name_of(&s), n.what));
             }
