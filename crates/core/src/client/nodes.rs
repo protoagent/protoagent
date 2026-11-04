@@ -1,4 +1,4 @@
-//! Remote nodes this machine knows: `~/.protoagent/nodes.json`, plus the connection states
+//! Remote nodes this machine knows: `<home>/nodes.json`, plus the connection states
 //! and the add-node checks a client shows for them (docs/components/fleet.md, M6 stage 4).
 //!
 //! A node is reached through an SSH tunnel to its daemon's unix socket (`crate::client::tunnel`).
@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -258,8 +258,9 @@ pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
 }
 
 /// All add-node steps for `host`: [`probe`], then a tunnel to the reported socket must pass
-/// the handshake. Returns the node to save; does not save it.
-pub fn check(id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
+/// the handshake. Returns the node to save; does not save it. `home`: where the tunnel's
+/// local end goes.
+pub fn check(home: &Path, id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
     let info = probe(host, report)?;
     let node = Node {
         id: id.into(),
@@ -267,7 +268,7 @@ pub fn check(id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
         socket: info.socket,
     };
     let tunnel = validate(&node)
-        .map(|()| crate::client::tunnel::Tunnel::start(node.clone(), false))
+        .map(|()| crate::client::tunnel::Tunnel::start(home, node.clone(), false))
         .map_err(|e| NodeState::offline(format!("{e:#}")));
     match tunnel.and_then(|t| t.wait_connected(std::time::Duration::from_secs(30))) {
         Ok(()) => {
@@ -282,15 +283,13 @@ pub fn check(id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
 }
 
 /// Local end of the tunnel to node `id`.
-pub fn local_sock(id: &str) -> PathBuf {
-    crate::paths::home()
-        .join("nodes")
-        .join(format!("{id}.sock"))
+pub fn local_sock(home: &Path, id: &str) -> PathBuf {
+    home.join("nodes").join(format!("{id}.sock"))
 }
 
 /// A known node by id.
-pub fn get(id: &str) -> Result<Node> {
-    list()?
+pub fn get(home: &Path, id: &str) -> Result<Node> {
+    list(home)?
         .into_iter()
         .find(|n| n.id == id)
         .with_context(|| format!("no node {id:?}; see `protoagent node ls`"))
@@ -334,8 +333,8 @@ pub(crate) fn validate(n: &Node) -> Result<()> {
 
 /// Known nodes. A damaged file goes aside (`nodes.json.bad`) and reads as empty. Another
 /// version or an invalid entry is an error and leaves the file alone.
-pub fn list() -> Result<Vec<Node>> {
-    let path = crate::paths::nodes_file(&crate::paths::home());
+pub fn list(home: &Path) -> Result<Vec<Node>> {
+    let path = crate::paths::nodes_file(home);
     let Some(file) = crate::paths::read_json_or_set_aside::<NodesFile>(&path) else {
         return Ok(Vec::new());
     };
@@ -352,21 +351,20 @@ pub fn list() -> Result<Vec<Node>> {
     Ok(file.nodes)
 }
 
-fn write(nodes: Vec<Node>) -> Result<()> {
+fn write(home: &Path, nodes: Vec<Node>) -> Result<()> {
     let file = NodesFile {
         version: VERSION,
         nodes,
     };
     crate::paths::atomic_write(
-        &crate::paths::nodes_file(&crate::paths::home()),
+        &crate::paths::nodes_file(home),
         &serde_json::to_vec_pretty(&file)?,
     )
 }
 
 /// Exclusive flock for read-modify-write; released when the file drops. The UI and CLI both write.
-fn lock() -> Result<std::fs::File> {
-    let home = crate::paths::home();
-    crate::paths::ensure_home(&home)?;
+fn lock(home: &Path) -> Result<std::fs::File> {
+    crate::paths::ensure_home(home)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -377,10 +375,10 @@ fn lock() -> Result<std::fs::File> {
 }
 
 /// Adds a node. An id or ssh host already present is refused.
-pub fn add(node: Node) -> Result<()> {
+pub fn add(home: &Path, node: Node) -> Result<()> {
     validate(&node)?;
-    let _lock = lock()?;
-    let mut nodes = list()?;
+    let _lock = lock(home)?;
+    let mut nodes = list(home)?;
     if let Some(old) = nodes
         .iter()
         .find(|n| n.id == node.id || n.host == node.host)
@@ -388,20 +386,20 @@ pub fn add(node: Node) -> Result<()> {
         bail!("node {:?} already exists; remove it first", old.id);
     }
     nodes.push(node);
-    write(nodes)
+    write(home, nodes)
 }
 
 /// Forgets a node; `false` if it was not known. A tunnel to it in any process sees the node
 /// gone within a second and kills its ssh.
-pub fn remove(id: &str) -> Result<bool> {
-    let _lock = lock()?;
-    let mut nodes = list()?;
+pub fn remove(home: &Path, id: &str) -> Result<bool> {
+    let _lock = lock(home)?;
+    let mut nodes = list(home)?;
     let before = nodes.len();
     nodes.retain(|n| n.id != id);
     if nodes.len() == before {
         return Ok(false);
     }
-    write(nodes)?;
+    write(home, nodes)?;
     Ok(true)
 }
 
