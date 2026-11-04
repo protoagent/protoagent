@@ -49,8 +49,23 @@ fn lagging_attach_client_gets_eof() {
     let req = serde_json::json!({"action": "attach", "name": "flood", "after_off": 0, "id": 1});
     write_frame(&mut s, req.to_string().as_bytes(), false).unwrap();
 
-    // не читаем: сокет забивается, очередь подписчика (1024) переполняется, хаб отцепляет
-    std::thread::sleep(Duration::from_secs(2));
+    // not reading: the socket fills up, the subscriber's queue passes LAG_LIMIT and the hub
+    // drops it. Wait for that, not for a fixed time: under load `yes` may take far longer
+    // than 2 s to queue LAG_LIMIT, and reading early never sees the EOF
+    let hub = || manager.reg.get("flood").map(|s| s.hub.subscribers());
+    let attached = Instant::now() + Duration::from_secs(10);
+    while hub().unwrap_or(0) == 0 {
+        assert!(Instant::now() < attached, "the attach never subscribed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dropped = Instant::now() + Duration::from_secs(120);
+    while hub().unwrap_or(0) > 0 {
+        assert!(
+            Instant::now() < dropped,
+            "the lagging client was never dropped"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // теперь читаем: после буфера обязан прийти EOF, а не тишина
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
