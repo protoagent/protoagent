@@ -1,6 +1,7 @@
 use super::*;
 use crate::data::SessionState;
 use crate::keys_table::Action;
+use crate::DragMsg;
 use components::{area, btn, fit, kbd, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
@@ -80,7 +81,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         for a in sessions {
             if open {
                 let on = active_id == Some(a.id.as_str())
-                    || app.sess_drag.as_deref() == Some(a.id.as_str());
+                    || app.drag.sess.as_deref() == Some(a.id.as_str());
                 group = group.push(rail_row(app, c, a, n, on));
             }
             n += 1;
@@ -147,7 +148,7 @@ fn glyph<'a>(s: &str, shown: bool, m: Msg) -> El<'a> {
 /// Project header: chevron, ★ name, needs-me badge (or the count when folded),
 /// ☆ and + on hover; press-drag reorders, a click opens the project.
 fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) -> El<'a> {
-    let hover = app.proj_hover.as_deref() == Some(&c.path);
+    let hover = app.drag.proj_hover.as_deref() == Some(&c.path);
     let pinned = app.pinned.contains(&c.path);
     let nm = needs_me(app, &[c]);
     let badge: El = match nm.first() {
@@ -199,17 +200,17 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
                 ..Default::default()
             }),
     )
-    .interaction(if app.proj_drag.is_some() {
+    .interaction(if app.drag.proj.is_some() {
         iced::mouse::Interaction::Grabbing
     } else {
         iced::mouse::Interaction::Pointer
     })
-    .on_press(Msg::ProjPress(c.path.clone()))
-    .on_release(Msg::ProjRelease(c.path.clone()))
-    .on_enter(Msg::ProjEnter(c.path.clone()))
-    .on_exit(Msg::ProjExit(c.path.clone()));
+    .on_press(Msg::Drag(DragMsg::ProjPress(c.path.clone())))
+    .on_release(Msg::Drag(DragMsg::ProjRelease(c.path.clone())))
+    .on_enter(Msg::Drag(DragMsg::ProjEnter(c.path.clone())))
+    .on_exit(Msg::Drag(DragMsg::ProjExit(c.path.clone())));
     // insertion line: the dragged project lands before this one
-    let drop = app.proj_drop.as_deref() == Some(&c.path);
+    let drop = app.drag.proj_drop.as_deref() == Some(&c.path);
     column![
         container(space::horizontal())
             .height(theme::SP_XS)
@@ -249,17 +250,17 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     );
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
-        .on_press(Msg::SessPress(a.id.clone()))
-        .on_enter(Msg::SessEnter {
+        .on_press(Msg::Drag(DragMsg::SessPress(a.id.clone())))
+        .on_enter(Msg::Drag(DragMsg::SessEnter {
             path: c.path.clone(),
             id: a.id.clone(),
-        })
-        .on_exit(Msg::SessExit(a.id.clone()))
-        .on_release(Msg::SessRelease {
+        }))
+        .on_exit(Msg::Drag(DragMsg::SessExit(a.id.clone())))
+        .on_release(Msg::Drag(DragMsg::SessRelease {
             path: c.path.clone(),
             id: a.id.clone(),
-        });
-    if app.sess_drag.is_some() {
+        }));
+    if app.drag.sess.is_some() {
         drag = drag.interaction(iced::mouse::Interaction::Grabbing);
     }
     Stack::with_children([row, drag.into()]).into()
