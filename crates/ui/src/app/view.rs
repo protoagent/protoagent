@@ -1,4 +1,4 @@
-//! Layout and view state: panels, inspector, density, launch options, window focus and size.
+//! Layout and view state: panels, inspector, launch options, window focus and size.
 
 use crate::*;
 
@@ -56,18 +56,6 @@ impl App {
             }
             Msg::ToggleInspector => {
                 self.inspector_open = !self.inspector_open;
-                Task::none()
-            }
-            Msg::ToggleDensity => {
-                self.prefs.density = self.prefs.density.toggle();
-                Task::none()
-            }
-            Msg::ToggleNotify => {
-                self.prefs.notify = !self.prefs.notify;
-                Task::none()
-            }
-            Msg::ToggleOptionMeta => {
-                self.prefs.option_as_meta = !self.prefs.option_as_meta;
                 Task::none()
             }
             Msg::InspectorTab(t) => {

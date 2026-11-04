@@ -14,7 +14,7 @@ mod views;
 mod w;
 mod workspace;
 
-use data::{HomeData, ProjectState, SavedScreen, UiState};
+use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
 use iced::{keyboard, Element, Subscription, Task};
 use protoagent_core::profiles;
@@ -268,9 +268,6 @@ pub enum Msg {
     ToggleRail,
     ToggleInspector,
     ToggleKeys,
-    ToggleDensity,
-    ToggleNotify,
-    ToggleOptionMeta,
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
     ArtFilter(Option<String>),
@@ -345,9 +342,8 @@ pub enum Msg {
     CloseSettings,
     ModifiersChanged(keyboard::Modifiers),
     WindowFocused(bool),
-    SetScale(f64),
-    SetTermFont(f32),
-    SetCtrlScroll(u32),
+    /// a settings change, handled by `Prefs::update`
+    Pref(PrefMsg),
     // терминал (id сессии — у событий воркера и виджета)
     /// воркер дописал вывод в TermShared — перерисовка
     TermOutput(String),
@@ -877,9 +873,6 @@ impl App {
             | Msg::SetLaunch(..)
             | Msg::ToggleRail
             | Msg::ToggleInspector
-            | Msg::ToggleDensity
-            | Msg::ToggleNotify
-            | Msg::ToggleOptionMeta
             | Msg::InspectorTab(..)
             | Msg::ArtFilter(..)
             | Msg::ShowLimits { .. }) => self.handle_view(msg),
@@ -953,10 +946,11 @@ impl App {
             | Msg::OpenSettings
             | Msg::SettingsGo(..)
             | Msg::CloseSettings
-            | Msg::ToggleKeys
-            | Msg::SetScale(..)
-            | Msg::SetTermFont(..)
-            | Msg::SetCtrlScroll(..)) => self.handle_modal(msg),
+            | Msg::ToggleKeys) => self.handle_modal(msg),
+            Msg::Pref(m) => {
+                self.prefs.update(m);
+                Task::none()
+            }
             msg @ (Msg::TermOutput(..)
             | Msg::TermTailEnd(..)
             | Msg::Term(..)
@@ -1289,11 +1283,44 @@ mod tests {
         let mut app = App::default();
         let _ = app.update(Msg::ToggleRail);
         let _ = app.update(Msg::ToggleInspector);
-        let _ = app.update(Msg::ToggleDensity);
+        let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
         let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
         assert!(!app.rail_open && !app.inspector_open);
         assert_eq!(app.prefs.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
+    }
+
+    /// Each `PrefMsg` writes its own `Prefs` field and no other saved App state.
+    #[test]
+    fn pref_msgs_touch_only_their_field() {
+        type Change = fn(&mut data::Prefs);
+        let font = termw::FONT_DEFAULT + 2.0;
+        let cases: [(PrefMsg, Change); 6] = [
+            (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
+            (PrefMsg::SetTermFont(font), |p| {
+                p.term_font = termw::FONT_DEFAULT + 2.0
+            }),
+            (PrefMsg::SetCtrlScroll(50), |p| p.ctrl_scroll = 50),
+            (PrefMsg::ToggleDensity, |p| p.density = p.density.toggle()),
+            (PrefMsg::ToggleNotify, |p| p.notify = !p.notify),
+            (PrefMsg::ToggleOptionMeta, |p| {
+                p.option_as_meta = !p.option_as_meta
+            }),
+        ];
+        for (msg, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = before.prefs.clone();
+            change(&mut want);
+            assert_ne!(want, before.prefs, "{msg:?} is a no-op");
+            let _ = app.update(Msg::Pref(msg.clone()));
+            let want = UiState {
+                prefs: want,
+                ..before
+            };
+            assert_eq!(app.ui_state(), want, "{msg:?}");
+        }
+        termw::set_font_size(termw::FONT_DEFAULT);
     }
 
     #[test]

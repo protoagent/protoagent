@@ -26,7 +26,7 @@ impl App {
                     Ok("palette") => Task::done(Msg::PaletteOpen),
                     Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
                     Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
-                    Ok("compact") => Task::done(Msg::ToggleDensity),
+                    Ok("compact") => Task::done(Msg::Pref(PrefMsg::ToggleDensity)),
                     Ok("settings") => Task::done(Msg::OpenSettings),
                     Ok("shortcuts") => Task::done(Msg::OpenSettings)
                         .chain(Task::done(Msg::SettingsGo(SettingsPage::Shortcuts))),

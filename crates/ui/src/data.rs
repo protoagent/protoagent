@@ -483,6 +483,35 @@ impl Prefs {
             ..self
         }
     }
+
+    /// The one handler of `Msg::Pref`: it only sees `Prefs`, so a setting cannot reach
+    /// unrelated App state. App::update saves ui.json after it.
+    pub fn update(&mut self, msg: PrefMsg) {
+        match msg {
+            PrefMsg::SetScale(x) => self.scale = x,
+            PrefMsg::SetTermFont(px) => {
+                // panes refit (and resize their PTYs) on the next layout
+                protoagent_ui_lib::termw::set_font_size(px);
+                // the clamped value, as panes see it
+                self.term_font = protoagent_ui_lib::termw::font_size();
+            }
+            PrefMsg::SetCtrlScroll(n) => self.ctrl_scroll = n,
+            PrefMsg::ToggleDensity => self.density = self.density.toggle(),
+            PrefMsg::ToggleNotify => self.notify = !self.notify,
+            PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
+        }
+    }
+}
+
+/// Settings changes, `Msg::Pref`; each one writes a `Prefs` field.
+#[derive(Debug, Clone)]
+pub enum PrefMsg {
+    SetScale(f64),
+    SetTermFont(f32),
+    SetCtrlScroll(u32),
+    ToggleDensity,
+    ToggleNotify,
+    ToggleOptionMeta,
 }
 
 fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
