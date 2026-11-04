@@ -52,6 +52,8 @@ pub enum Kind {
     },
     /// confirm an irreversible merge
     Merge {
+        /// the node that merges
+        node: crate::NodeId,
         url: String,
         number: u32,
         title: String,
@@ -150,11 +152,12 @@ pub fn view<'a>(
             dest,
         } => pin_body(project, session, dest, f),
         Kind::Merge {
+            node,
             url,
             number,
             title,
             detail,
-        } => merge_body(url, *number, title, detail),
+        } => merge_body(node, url, *number, title, detail),
         Kind::Delete {
             project,
             session,
@@ -242,6 +245,7 @@ fn pin_body<'a>(
 }
 
 fn merge_body<'a>(
+    node: &crate::NodeId,
     url: &str,
     number: u32,
     title: &str,
@@ -266,7 +270,7 @@ fn merge_body<'a>(
                 B::Danger,
                 false,
                 None,
-                Msg::PrMergeConfirm(url.to_string(), detail.clone())
+                Msg::PrMergeConfirm(node.clone(), url.to_string(), detail.clone())
             )
             .into(),
         ),

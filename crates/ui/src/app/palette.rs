@@ -84,7 +84,7 @@ impl App {
             label: "Home".into(),
             msg: Msg::GoHome,
         });
-        for c in &self.home.cards {
+        for c in self.nodes.values().flat_map(|n| &n.home.cards) {
             items.push(Item {
                 section: "Screens",
                 label: if c.general {
@@ -176,7 +176,7 @@ impl App {
                 msg: Msg::ClosePane(None),
             });
         }
-        if self.daemon_stale {
+        if self.local().stale {
             items.push(Item {
                 section: "Actions",
                 label: "Restart daemon (new build · sessions resume)".into(),

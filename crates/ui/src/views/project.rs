@@ -399,7 +399,7 @@ fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Sta
 
 fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool) -> El<'a> {
     let state = p.dot_status(a);
-    let gh = app.own_pr(a);
+    let gh = app.own_pr(&p.key().node, a);
     let pr = gh.and_then(adapt::pr_view);
     let view = adapt::session_view(a, p.info_of(&a.id), state, Some(p), pr.as_ref());
     let row_el = session_row(

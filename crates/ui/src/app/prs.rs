@@ -28,25 +28,21 @@ pub struct PrsUi {
 
 impl App {
     /// The session's authored PRs, as in the inspector: PRs it only viewed offer no Merge.
-    fn session_pr_views(&self, id: &str) -> Vec<(PrView, &Status)> {
-        let Some(a) = self
-            .states
-            .values()
-            .flat_map(|p| &p.assignments)
-            .find(|a| a.id == id)
-        else {
+    fn session_pr_views(&self, session: &SessionKey) -> Vec<(PrView, &Status)> {
+        let Some((_, a)) = self.find(session) else {
             return Vec::new();
         };
-        self.session_prs(a)
+        let node = &session.node;
+        self.session_prs(node, a)
             .into_iter()
-            .filter(|s| self.pr_class(a, s).relation == Relation::Authored)
+            .filter(|s| self.pr_class(node, a, s).relation == Relation::Authored)
             .filter_map(|s| Some((adapt::pr_view(s)?, s)))
             .collect()
     }
 
     /// (open, merged) of the session.
-    pub fn pr_counts(&self, id: &str) -> (usize, usize) {
-        let all = self.session_pr_views(id);
+    pub fn pr_counts(&self, session: &SessionKey) -> (usize, usize) {
+        let all = self.session_pr_views(session);
         let merged = all
             .iter()
             .filter(|(v, _)| v.review == PrState::Merged)
@@ -55,9 +51,9 @@ impl App {
     }
 
     /// The rows on screen: current side, search, most urgent first, newest first.
-    pub fn pr_rows(&self, id: &str) -> Vec<(PrView, &Status)> {
+    pub fn pr_rows(&self, session: &SessionKey) -> Vec<(PrView, &Status)> {
         let mut rows: Vec<_> = self
-            .session_pr_views(id)
+            .session_pr_views(session)
             .into_iter()
             .filter(|(v, _)| (v.review == PrState::Merged) == self.prs.merged)
             .filter(|(v, _)| adapt::pr_matches(v, &self.prs.query))
@@ -72,8 +68,7 @@ impl App {
         let Screen::Prs(_, s) = &self.screen else {
             return None;
         };
-        let id = &s.id;
-        let rows = self.pr_rows(id);
+        let rows = self.pr_rows(s);
         let (v, st) = rows.get(self.prs.sel)?;
         match action {
             Action::Merge | Action::SendCiLog => {
@@ -113,29 +108,31 @@ impl App {
             Msg::PrSelect(i) => self.prs.sel = i,
             Msg::PrMove(d) => {
                 if let Screen::Prs(_, s) = &self.screen {
-                    let last = self.pr_rows(&s.id).len().saturating_sub(1) as i32;
+                    let last = self.pr_rows(s).len().saturating_sub(1) as i32;
                     self.prs.sel = (self.prs.sel as i32 + d).clamp(0, last) as usize;
                 }
             }
-            Msg::PrMerge(url) => {
-                let (u, d) = (url.clone(), self.daemon.clone());
+            // the node of the session merges, with its own token
+            Msg::PrMerge(node, url) => {
+                let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
-                    move || node(&d, |c| protoagent_core::client::daemon::github_pr(c, &u)),
-                    move |r| Msg::PrMergeReady(url, r),
+                    move || call(&d, |c| protoagent_core::client::daemon::github_pr(c, &u)),
+                    move |r| Msg::PrMergeReady(node, url, r),
                 );
             }
-            Msg::PrMergeReady(url, r) => match r.and_then(|d| match d.merge_blocker() {
+            Msg::PrMergeReady(node, url, r) => match r.and_then(|d| match d.merge_blocker() {
                 Some(why) => Err(why),
                 None => Ok(d),
             }) {
                 Ok(detail) => {
                     let found = self
-                        .gh
+                        .gh(&node)
                         .cache
                         .values()
                         .flat_map(|e| &e.prs)
                         .find(|s| s.url == url);
                     self.modal = Some(modal::Kind::Merge {
+                        node,
                         number: found.map_or(0, |s| s.number as u32),
                         title: found.map_or_else(|| url.clone(), |s| s.title.clone()),
                         url,
@@ -144,22 +141,23 @@ impl App {
                 }
                 Err(e) => self.push_event(&format!("can't merge: {e}"), None),
             },
-            Msg::PrMergeConfirm(url, detail) => {
+            Msg::PrMergeConfirm(node, url, detail) => {
                 self.modal = None;
-                let (u, d) = (url.clone(), self.daemon.clone());
+                let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
                     move || {
-                        node(&d, |c| {
+                        call(&d, |c| {
                             protoagent_core::client::daemon::github_merge(c, &u, &detail.head_oid)
                         })
                     },
-                    move |r| Msg::PrMerged(url, r),
+                    move |r| Msg::PrMerged(node, url, r),
                 );
             }
-            Msg::PrMerged(url, r) => match r {
+            Msg::PrMerged(node, url, r) => match r {
                 Ok(()) => {
                     // refetch on the next poll
-                    for e in self.gh.cache.values_mut() {
+                    let cache = self.nodes.get_mut(&node).map(|n| &mut n.gh.cache);
+                    for e in cache.into_iter().flat_map(|c| c.values_mut()) {
                         if e.prs.iter().any(|s| s.url == url) {
                             e.fetched_at = 0;
                         }
@@ -176,7 +174,8 @@ impl App {
                 if !self.prs.sending.insert(url.clone()) {
                     return Task::none();
                 }
-                let (u, sid, d) = (url.clone(), session.id.clone(), self.daemon.clone());
+                let (u, sid) = (url.clone(), session.id.clone());
+                let d = Daemon::for_node(&session.node);
                 return perform(
                     move || send_log(&d, &u, &sid),
                     move |r| Msg::PrLogSent(url, session, r),
@@ -193,7 +192,7 @@ impl App {
 }
 
 /// One call to the daemon, its error as text.
-fn node<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
+fn call<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
     d.connect()
         .and_then(|mut c| f(&mut c))
         .map_err(|e| format!("{e:#}"))
@@ -201,7 +200,7 @@ fn node<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> 
 
 /// The node fetches the failed job's log; its tail is typed into session `id`, then Enter.
 fn send_log(d: &Daemon, url: &str, id: &str) -> Result<String, String> {
-    let github::CiLog { job, tail } = node(d, |n| {
+    let github::CiLog { job, tail } = call(d, |n| {
         protoagent_core::client::daemon::github_ci_log(n, url, LOG_LINES as u32)
     })?;
     let text = format!("CI job {job} failed on {url}. Last lines of its log:\n{tail}\n");

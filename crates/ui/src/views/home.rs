@@ -26,8 +26,8 @@ pub(super) fn home(app: &App) -> El<'_> {
         .collect();
     let need: Vec<_> = super::rail::needs_me(app, &cards)
         .into_iter()
-        .filter_map(|(id, st)| {
-            let &(c, a) = all.iter().find(|x| x.1.id == id)?;
+        .filter_map(|(s, st)| {
+            let &(c, a) = (all.iter()).find(|(c, a)| a.id == s.id && c.key().node == s.node)?;
             Some((c, a, st))
         })
         .collect();
@@ -46,15 +46,15 @@ pub(super) fn home(app: &App) -> El<'_> {
     let rows: Vec<El> = need
         .iter()
         .map(|&(c, a, st)| {
-            let pr = app.own_pr(a).and_then(pr_view);
+            let (project, session) = (c.key(), c.key().session(&a.id));
+            let pr = app.own_pr(&project.node, a).and_then(pr_view);
             let v = session_view(
                 a,
-                app.live.info_of(&a.id),
+                app.node(&project.node).live.info_of(&a.id),
                 st,
-                app.states.get(&c.key()),
+                app.states.get(&project),
                 pr.as_ref(),
             );
-            let (project, session) = (c.key(), c.key().session(&a.id));
             session_row(
                 &v,
                 Var::Queue,
@@ -98,18 +98,24 @@ pub(super) fn home(app: &App) -> El<'_> {
     // ── pull requests for you ──
     // shortcut: only PRs the poller already tracks (sessions' own branches and PR artifacts);
     // review requests on other PRs need a search query in app/gh.rs.
-    let mine = for_me(
-        all.iter().flat_map(|(_, a)| app.session_prs(a)),
-        app.gh.login(),
-    );
+    // each node's sessions, with the GitHub login of that node's token
+    let mine = for_me(all.iter().flat_map(|(c, a)| {
+        let node = c.key().node;
+        let me = app.gh(&node).login();
+        app.session_prs(&node, a).into_iter().map(move |s| (s, me))
+    }));
+    // a node's GitHub problem first; then loading while a node is still connecting
+    let ghs = || app.nodes.values().map(|n| &n.gh);
+    let problem = ghs().find_map(|g| g.problem.as_ref());
+    let connecting = ghs().any(|g| g.problem.is_none() && g.viewer.is_none());
     let prs = if mine.is_empty() {
-        state_block(match (&app.gh.problem, &app.gh.viewer) {
+        state_block(match (problem, connecting) {
             (Some(e), _) => Block::Empty {
                 title: crate::app::gh_problem_title(e).into(),
                 why: e.to_string(),
                 action: None,
             },
-            (None, None) => Block::Loading {
+            (None, true) => Block::Loading {
                 title: "Loading pull requests…".into(),
             },
             _ => Block::Empty {
@@ -171,6 +177,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         Msg::OpenProject(c.key())
     };
     let pinned = app.pinned.contains(&c.key());
+    let live = &app.node(&c.key().node).live;
     let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
     let mut any = false;
     for k in [
@@ -182,7 +189,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         let n = c
             .assignments
             .iter()
-            .filter(|a| app.live.dot_status(a) == k)
+            .filter(|a| live.dot_status(a) == k)
             .count();
         if n > 0 {
             any = true;
@@ -231,11 +238,15 @@ fn lhead<'a>(l: String) -> El<'a> {
 }
 
 /// PRs for you: authored by you or asking your review, open and waiting on an action;
-/// each PR once, most blocking first, five at most. Pairs the row with its URL.
-fn for_me<'a>(prs: impl Iterator<Item = &'a Status>, me: &str) -> Vec<(PrView, String)> {
+/// each PR once, most blocking first, five at most. `prs` pairs a PR with the login of the
+/// node that sees it. Pairs the row with its URL.
+fn for_me<'a>(prs: impl Iterator<Item = (&'a Status, &'a str)>) -> Vec<(PrView, String)> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<(PrView, String)> = prs
-        .filter(|s| !me.is_empty() && (s.author == me || s.review_requests.iter().any(|r| r == me)))
+        .filter(|(s, me)| {
+            !me.is_empty() && (s.author == *me || s.review_requests.iter().any(|r| r == me))
+        })
+        .map(|(s, _)| s)
         .filter(|s| seen.insert(s.url.as_str()))
         .filter_map(|s| pr_view(s).map(|v| (v, s.url.clone())))
         .filter(|(v, _)| ORDER.contains(&v.state()))
@@ -287,11 +298,12 @@ mod tests {
             pr(6, "me", State::Merged, None),             // merged: no action
             asked,                                        // review asked of me
         ];
-        let got: Vec<u32> = for_me(list.iter(), "me")
+        let got: Vec<u32> = for_me(list.iter().map(|s| (s, "me")))
             .iter()
             .map(|(v, _)| v.number)
             .collect();
         assert_eq!(got, [2, 1, 4]);
-        assert!(for_me(list.iter(), "").is_empty(), "no login, no match");
+        let none = for_me(list.iter().map(|s| (s, "")));
+        assert!(none.is_empty(), "no login, no match");
     }
 }

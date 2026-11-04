@@ -19,13 +19,13 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         )
         .into()
     };
-    let (open, merged) = app.pr_counts(id);
+    let (open, merged) = app.pr_counts(session);
     let head = row![
         tab("pr", open, "Open", !app.prs.merged),
         tab("merged", merged, "Merged", app.prs.merged)
     ]
     .spacing(SP4);
-    let list = app.pr_rows(id);
+    let list = app.pr_rows(session);
     let rows: Vec<El<'a>> = list
         .iter()
         .enumerate()
