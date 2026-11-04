@@ -22,6 +22,7 @@ use crossbeam_channel::Receiver;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The daemon socket: `$PROTOAGENT_HOME/daemon.sock`, else `~/.protoagent/daemon.sock`.
 pub fn sock_path() -> PathBuf {
@@ -198,7 +199,21 @@ impl Connection {
     /// [`connect`](Self::connect) to the daemon socket at `sock`: the local one, or the local
     /// end of an SSH tunnel to a node's daemon. The wire is the same.
     pub fn connect_to(sock: &std::path::Path) -> Result<Self> {
+        Self::handshake(sock, None)
+    }
+
+    /// [`connect_to`](Self::connect_to), giving up if the handshake takes longer than
+    /// `timeout`. For an SSH tunnel: its local end accepts even when ssh or the node's daemon
+    /// is stuck, and the bare handshake would wait forever. The connection itself has no
+    /// timeout after that (an attach may stay quiet for hours).
+    pub fn connect_to_within(sock: &std::path::Path, timeout: Duration) -> Result<Self> {
+        Self::handshake(sock, Some(timeout))
+    }
+
+    fn handshake(sock: &std::path::Path, timeout: Option<Duration>) -> Result<Self> {
         let stream = UnixStream::connect(sock).context("daemon connect")?;
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
         let mut conn = Connection { stream, next: 0 };
         let hello = Hello {
             proto: PROTO_VERSION,
@@ -206,10 +221,12 @@ impl Connection {
             auth: None,
         };
         write_json(&mut conn.stream, &hello)?;
-        let ack: HelloAck = read_json(&mut conn.stream)?;
+        let ack: HelloAck = read_json(&mut conn.stream).context("daemon handshake")?;
         if ack.proto != PROTO_VERSION {
             bail!("daemon proto {} != our {}", ack.proto, PROTO_VERSION);
         }
+        conn.stream.set_read_timeout(None)?;
+        conn.stream.set_write_timeout(None)?;
         Ok(conn)
     }
 

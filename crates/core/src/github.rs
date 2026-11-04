@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 /// GitHub's API root; `PROTOAGENT_GITHUB_API` replaces it (tests point it at a fake server).
@@ -1170,8 +1170,14 @@ pub struct Poller {
     retry_at: u64,
     /// a connect or fetch in flight: other polls answer from the cache
     busy: bool,
-    remotes: BTreeMap<String, Option<(String, String)>>,
+    /// checkout dir → its GitHub (owner, repo) and when `git remote` was asked
+    remotes: BTreeMap<String, (Option<(String, String)>, u64)>,
 }
+
+/// `origin` can change: a checkout's remote is asked again after this many seconds.
+const REMOTE_TTL: u64 = 300;
+/// Clients name the checkouts: past this many, the ones not asked now are forgotten.
+const REMOTES_MAX: usize = 256;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -1189,18 +1195,37 @@ pub fn poll(
     focused: bool,
 ) -> View {
     let now = unix_now();
+    let heads: Vec<_> = heads.iter().filter(|h| !h.branch.is_empty()).collect();
+    // `git remote` runs outside the lock: other polls and the PR actions do not wait on it
+    let due: BTreeSet<&str> = {
+        let g = p.lock().unwrap();
+        heads
+            .iter()
+            .map(|h| h.cwd.as_str())
+            .filter(|c| {
+                g.remotes
+                    .get(*c)
+                    .is_none_or(|(_, at)| now >= at + REMOTE_TTL)
+            })
+            .collect()
+    };
+    let found: Vec<_> = due
+        .into_iter()
+        .map(|c| (c.to_string(), (repo_of(std::path::Path::new(c)), now)))
+        .collect();
     let mut g = p.lock().unwrap();
+    if g.remotes.len() + found.len() > REMOTES_MAX {
+        g.remotes.retain(|c, _| heads.iter().any(|h| &h.cwd == c));
+    }
+    g.remotes.extend(found);
     if !g.loaded {
         g.cache = load_cache();
         g.loaded = true;
     }
     let mut targets: Vec<Target> = Vec::new();
-    for h in heads.iter().filter(|h| !h.branch.is_empty()) {
-        let remote = g
-            .remotes
-            .entry(h.cwd.clone())
-            .or_insert_with(|| repo_of(std::path::Path::new(&h.cwd)));
-        if let Some((owner, repo)) = remote.clone() {
+    for h in &heads {
+        let remote = g.remotes.get(&h.cwd).and_then(|(r, _)| r.clone());
+        if let Some((owner, repo)) = remote {
             targets.push(Target::Head {
                 owner,
                 repo,
@@ -1283,7 +1308,7 @@ pub fn poll(
             .collect(),
         remotes: heads
             .iter()
-            .filter_map(|h| Some((h.cwd.clone(), g.remotes.get(&h.cwd)?.clone())))
+            .filter_map(|h| Some((h.cwd.clone(), g.remotes.get(&h.cwd)?.0.clone())))
             .collect(),
     }
 }

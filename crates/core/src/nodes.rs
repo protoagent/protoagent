@@ -204,11 +204,17 @@ pub(crate) fn ssh() -> Command {
     c
 }
 
+/// The command `probe` runs on the node. ssh runs it through the login shell without a
+/// login: bash skips `~/.profile` and zsh `~/.zshrc`, where `~/.local/bin` (both install
+/// scripts put protoagent there) is usually added to PATH. `sh -c '…'` reads the same under
+/// bash, zsh, fish and csh; a missing binary still exits 127 (`NoProtoagent`).
+const NODE_INFO: &str = r#"sh -c 'PATH="$PATH:$HOME/.local/bin" exec protoagent node-info'"#;
+
 /// Runs `protoagent node-info` on `host`: steps Ssh, Protoagent and Version.
 pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
     let t0 = Instant::now();
     let out = ssh()
-        .args(["--", host, "protoagent", "node-info"])
+        .args(["--", host, NODE_INFO])
         .output()
         .map_err(|e| NodeState::Offline {
             error: format!("cannot run ssh: {e}"),

@@ -19,7 +19,7 @@ use anyhow::{bail, Result};
 use protoagent_protocol::client::Connection;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStderr, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +28,16 @@ use std::time::{Duration, Instant};
 const FAST_TRIES: u32 = 5;
 const SLOW_RETRY: u64 = 60;
 const UP_TIMEOUT: Duration = Duration::from_secs(20);
+/// A tunnel's local end accepts even when ssh or the node's daemon is stuck: every handshake
+/// through it is bounded.
+const HANDSHAKE: Duration = Duration::from_secs(5);
+/// While up, the node's daemon is checked this often (in 200 ms ticks): ssh alone stays up
+/// when that daemon dies, and only a reconnect (`node-info`) starts it again.
+const HEALTH_TICKS: u64 = 25;
+/// Failed checks in a row before the tunnel is taken down.
+const HEALTH_FAILS: u32 = 2;
+/// ssh's stderr kept for `classify`.
+const ERR_TAIL: usize = 4096;
 
 enum Cmd {
     Retry,
@@ -105,7 +115,7 @@ impl Tunnel {
         if st != NodeState::Connected {
             bail!("node {} is {}: {}", self.id, st.word(), st.detail());
         }
-        Connection::connect_to(&self.sock)
+        Connection::connect_to_within(&self.sock, HANDSHAKE)
     }
 }
 
@@ -127,6 +137,28 @@ fn now() -> u64 {
 fn kill(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The far end answers a handshake through `sock` in time.
+fn answers(sock: &Path) -> bool {
+    Connection::connect_to_within(sock, HANDSHAKE).is_ok()
+}
+
+/// Reads ssh's stderr as it comes and keeps its tail for `classify`. Unread, the pipe fills
+/// (ssh writes a line per channel it fails to open) and ssh blocks on it, keepalives and all.
+fn drain(err: Option<ChildStderr>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        if let Some(mut e) = err {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = e.read(&mut buf) {
+                tail.extend_from_slice(&buf[..n]);
+                let over = tail.len().saturating_sub(ERR_TAIL);
+                tail.drain(..over);
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    })
 }
 
 struct Supervisor {
@@ -201,7 +233,7 @@ impl Supervisor {
     }
 
     fn attempt(&self) -> End {
-        if Connection::available_at(&self.sock) {
+        if answers(&self.sock) {
             return self.follow_shared();
         }
         let info = match nodes::probe(&self.node.host, &mut |_, _| {}) {
@@ -238,8 +270,9 @@ impl Supervisor {
                 }
             }
         };
+        let stderr = drain(child.stderr.take());
         let started = Instant::now();
-        let mut up = false;
+        let (mut up, mut fails) = (false, 0u32);
         for tick in 0u64.. {
             match self.rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -260,10 +293,7 @@ impl Supervisor {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if let Ok(Some(status)) = child.try_wait() {
-                let mut err = String::new();
-                if let Some(mut e) = child.stderr.take() {
-                    let _ = e.read_to_string(&mut err);
-                }
+                let mut err = stderr.join().unwrap_or_default();
                 if err.trim().is_empty() {
                     err = format!("ssh exited: {status}");
                 }
@@ -272,9 +302,22 @@ impl Supervisor {
                     was_up: up,
                 };
             }
+            if up && tick % HEALTH_TICKS == HEALTH_TICKS - 1 {
+                fails = if answers(&self.sock) { 0 } else { fails + 1 };
+                if fails >= HEALTH_FAILS {
+                    kill(&mut child);
+                    return End::Failed {
+                        state: NodeState::Offline {
+                            error: "the node's daemon does not answer".into(),
+                            last_seen: 0,
+                        },
+                        was_up: true,
+                    };
+                }
+            }
             if !up {
                 // the handshake, not just a bound socket: the far end must answer
-                if Connection::connect_to(&self.sock).is_ok() {
+                if answers(&self.sock) {
                     up = true;
                     self.set(NodeState::Connected);
                 } else if started.elapsed() > UP_TIMEOUT {
@@ -310,7 +353,7 @@ impl Supervisor {
             if self.removed() {
                 return End::Stop;
             }
-            if !Connection::available_at(&self.sock) {
+            if !answers(&self.sock) {
                 return End::Failed {
                     state: NodeState::Offline {
                         error: "the shared tunnel closed".into(),
