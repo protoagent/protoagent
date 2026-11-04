@@ -673,7 +673,7 @@ impl App {
             },
         };
         // ui.json keeps its format: the local node's paths. Only that node exists yet; where
-        // another node's rail state goes is decided with the node rail (refactor.md A3).
+        // another node's rail state goes is decided with the node rail (M6 stage 5).
         let local = |k: &&ProjectKey| k.node.is_local();
         let paths = |keys: &mut dyn Iterator<Item = &ProjectKey>| {
             keys.filter(local)

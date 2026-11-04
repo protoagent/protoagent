@@ -49,7 +49,7 @@ pub struct ProjectState {
 }
 
 impl ProjectState {
-    /// This project's key: the UI reads projects from the local daemon only (refactor.md A3).
+    /// This project's key: projects come from the local daemon only (stage 5 adds the node).
     pub fn key(&self) -> ProjectKey {
         ProjectKey::local(&self.path)
     }
