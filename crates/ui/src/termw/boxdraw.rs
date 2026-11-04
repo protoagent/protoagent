@@ -8,9 +8,18 @@ pub fn covers(c: char) -> bool {
     matches!(c as u32, 0x2500..=0x259F | 0xE0B0..=0xE0B3)
 }
 
-/// Alpha mask `w × h` for `c`, or None when the font should draw it.
-pub fn render(c: char, w: u32, h: u32) -> Option<Vec<u8>> {
-    let mut m = Mask::new(w, h);
+/// Light stroke width for a cell `cell_w` device px wide: ~1/8 of it, at least one pixel.
+/// From the nominal width, the same for every cell: rounded to device pixels cells are 19 or
+/// 20 px wide (19.15 on a Retina at 15 px), and a stroke per cell width came out 2 or 3 px,
+/// a bump on every sixth cell of a line.
+pub fn stroke(cell_w: f32) -> u32 {
+    ((cell_w / 8.0).round() as u32).max(1)
+}
+
+/// Alpha mask `w × h` for `c` with light strokes `t` px wide (`stroke`), or None when the
+/// font should draw it.
+pub fn render(c: char, w: u32, h: u32, t: u32) -> Option<Vec<u8>> {
+    let mut m = Mask::new(w, h, t);
     match c as u32 {
         0x256D..=0x2570 => m.arc(c),
         0x2571..=0x2573 => m.diagonals(c),
@@ -64,21 +73,23 @@ fn arms(c: char) -> Option<[u8; 4]> {
 struct Mask {
     w: u32,
     h: u32,
+    /// light stroke width
+    t: u32,
     a: Vec<u8>,
 }
 
 impl Mask {
-    fn new(w: u32, h: u32) -> Self {
+    fn new(w: u32, h: u32, t: u32) -> Self {
         Self {
             w,
             h,
+            t: t.max(1),
             a: vec![0; (w * h) as usize],
         }
     }
 
-    /// Light stroke width: ~1/8 of the cell width, at least one pixel.
     fn light(&self) -> u32 {
-        ((self.w as f32 / 8.0).round() as u32).max(1)
+        self.t
     }
 
     fn fill(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, alpha: u8) {
@@ -259,6 +270,7 @@ mod tests {
 
     const W: u32 = 9;
     const H: u32 = 21;
+    const T: u32 = 1;
 
     fn col(m: &[u8], x: u32) -> Vec<u8> {
         (0..H).map(|y| m[(y * W + x) as usize]).collect()
@@ -270,21 +282,21 @@ mod tests {
 
     #[test]
     fn lines_reach_the_cell_edges() {
-        let h = render('─', W, H).unwrap();
+        let h = render('─', W, H, T).unwrap();
         // the same rows are lit at both edges: neighbours join without a seam
         assert_eq!(col(&h, 0), col(&h, W - 1));
         assert!(col(&h, 0).contains(&255));
-        let v = render('│', W, H).unwrap();
+        let v = render('│', W, H, T).unwrap();
         assert_eq!(row(&v, 0), row(&v, H - 1));
         assert!(row(&v, 0).contains(&255));
     }
 
     #[test]
     fn corners_join_straight_lines() {
-        let h = render('─', W, H).unwrap();
-        let v = render('│', W, H).unwrap();
+        let h = render('─', W, H, T).unwrap();
+        let v = render('│', W, H, T).unwrap();
         for c in ['┌', '╭'] {
-            let m = render(c, W, H).unwrap();
+            let m = render(c, W, H, T).unwrap();
             assert_eq!(col(&m, W - 1), col(&h, W - 1), "{c}: right edge = ─");
             assert_eq!(row(&m, H - 1), row(&v, H - 1), "{c}: bottom edge = │");
         }
@@ -292,11 +304,23 @@ mod tests {
 
     #[test]
     fn blocks_and_fallthrough() {
-        assert!(render('█', W, H).unwrap().iter().all(|&a| a == 255));
-        let half = render('▀', W, H).unwrap();
+        assert!(render('█', W, H, T).unwrap().iter().all(|&a| a == 255));
+        let half = render('▀', W, H, T).unwrap();
         assert_eq!(row(&half, 0), vec![255; W as usize]);
         assert_eq!(row(&half, H - 1), vec![0; W as usize]);
-        assert!(render('a', W, H).is_none());
-        assert!(render('⏺', W, H).is_none());
+        assert!(render('a', W, H, T).is_none());
+        assert!(render('⏺', W, H, T).is_none());
+    }
+
+    /// Cells of one row are 19 or 20 device px wide: a line must sit on the same rows in both.
+    #[test]
+    fn a_line_does_not_bump_in_a_wider_cell() {
+        let t = stroke(19.15);
+        let lit = |w: u32| {
+            let m = render('─', w, 40, t).unwrap();
+            (0..40).map(|y| m[(y * w) as usize]).collect::<Vec<u8>>()
+        };
+        assert_eq!(lit(19), lit(20));
+        assert_eq!(lit(19).iter().filter(|&&a| a == 255).count(), 2);
     }
 }

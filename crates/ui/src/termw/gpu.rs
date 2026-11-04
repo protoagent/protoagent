@@ -358,7 +358,8 @@ impl Geo {
             // and squeezing one mask into both dropped the very row the line was on
             let (e, quad) = if super::boxdraw::covers(g.c) {
                 let (w, h) = ((cell[2] - cell[0]) as u32, (cell[3] - cell[1]) as u32);
-                let Some(e) = atlas.get_box(queue, g.c, w, h) else {
+                let t = super::boxdraw::stroke(cell_w() * self.scale);
+                let Some(e) = atlas.get_box(queue, g.c, w, h, t) else {
                     continue;
                 };
                 (e, cell)
@@ -638,11 +639,13 @@ impl Atlas {
         e
     }
 
-    fn get_box(&mut self, queue: &wgpu::Queue, c: char, w: u32, h: u32) -> Option<Entry> {
+    /// `t` follows the scale and the font size, and the atlas is cleared when either changes,
+    /// so it is not part of the key.
+    fn get_box(&mut self, queue: &wgpu::Queue, c: char, w: u32, h: u32, t: u32) -> Option<Entry> {
         if let Some(e) = self.boxes.get(&(c, w, h)) {
             return *e;
         }
-        let e = super::boxdraw::render(c, w, h).and_then(|mask| {
+        let e = super::boxdraw::render(c, w, h, t).and_then(|mask| {
             let rgba: Vec<u8> = mask.iter().flat_map(|&a| [255, 255, 255, a]).collect();
             let (u, v) = self.alloc(w, h)?;
             self.upload(queue, u, v, w, h, &rgba);
