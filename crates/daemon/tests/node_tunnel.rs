@@ -3,15 +3,17 @@
 //! `-N -L local:remote` with a small unix-socket forwarder, so killing it is killing the tunnel.
 //! Separate file: PATH and PROTOAGENT_HOME are process-global.
 
+mod common;
+
+use common::{spawn_daemon, wait_for};
 use protoagent_core::client::daemon::{new_assignment, open_assignment};
 use protoagent_core::client::nodes::{self, NodeState, Step};
 use protoagent_core::client::tunnel::Tunnel;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::NewAssignment;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Child;
+use std::time::Duration;
 
 const FWD: &str = r#"
 import os, socket, sys, threading
@@ -55,14 +57,6 @@ while True:
     threading.Thread(target=pipe, args=(c, u), daemon=True).start()
     threading.Thread(target=pipe, args=(u, c), daemon=True).start()
 "#;
-
-fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !ok() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
 
 fn alive(pid: i32) -> bool {
     protoagent_sys::proc_info(pid).is_some_and(|p| !p.zombie)
@@ -152,22 +146,7 @@ fn add_states_and_tunnel_reconnect() {
     );
     std::env::set_var("PATH", path);
 
-    let node_daemon = || {
-        let err = std::fs::File::options()
-            .create(true)
-            .append(true)
-            .open(node_home.join("daemon.err"))
-            .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_protoagentd"))
-            .env("PROTOAGENT_HOME", &node_home)
-            .env_remove("PROTOAGENT_RESUME_ON_START")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(err)
-            .process_group(0)
-            .spawn()
-            .unwrap()
-    };
+    let node_daemon = || spawn_daemon(&node_home);
     let mut cleanup = Cleanup {
         node: node_daemon(),
         dir: dir.clone(),

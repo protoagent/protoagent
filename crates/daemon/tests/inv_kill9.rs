@@ -3,10 +3,13 @@
 //! On macOS there is no subreaper (orphans go to launchd), so "no zombies" holds trivially
 //! there; the session sweep is what is checked.
 
+mod common;
+
+use common::wait_for;
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn stat(pid: i32) -> Option<(char, i32, i32)> {
     // (state, ppid, session)
@@ -18,19 +21,9 @@ fn procs() -> Vec<i32> {
     protoagent_sys::pids()
 }
 
-fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !ok() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 #[test]
 fn kill9_leaves_no_zombies_and_resume_works() {
-    let home = std::env::temp_dir().join(format!("pa-inv-kill9-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-inv-kill9");
     // like the daemon: grandchildren reparent to us, not to init (Linux)
     protoagent_sys::become_subreaper().expect("subreaper call");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));

@@ -1,31 +1,21 @@
 //! Errors over the socket carry a code: the window closes the pane of a deleted session by
 //! `not_found`, not by matching the message text.
 
+mod common;
+
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::is_not_found;
 use std::collections::BTreeMap;
-use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 #[test]
 fn missing_session_is_reported_by_code() {
-    let home = std::env::temp_dir().join(format!("pa-error-codes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-error-codes");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     let workdir = home.join("work");
     let agents = workdir.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();

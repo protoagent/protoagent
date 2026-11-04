@@ -1,32 +1,22 @@
 //! `Watch` pushes the session list: right away, when a session starts, ends and is deleted —
 //! the window does not poll.
 
+mod common;
+
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::{SessionInfo, Status};
 use std::collections::BTreeMap;
-use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
 fn watch_pushes_session_changes() {
-    let home = std::env::temp_dir().join(format!("pa-watch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-watch");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     let workdir = home.join("work");
     let agents = workdir.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();

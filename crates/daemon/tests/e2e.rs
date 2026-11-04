@@ -1,5 +1,7 @@
 //! E2E: полный жизненный цикл сессии через Manager (реальный PTY).
 
+mod common;
+
 use protoagent_core::profiles::Profile;
 use protoagent_daemon::hub::HubEvent;
 use protoagent_daemon::manager::Manager;
@@ -7,16 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn temp_home() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pa-daemon-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(d.join("logs")).unwrap();
-    d
-}
-
 use protoagent_daemon::log::RotatingLog;
 use protoagent_protocol::client::{AttachEvent, AttachStream, Connection};
-use std::path::PathBuf;
 
 /// Копит вывод, пока не придёт событие, удовлетворяющее `want` (или 3с).
 fn pump_until(
@@ -53,7 +47,7 @@ fn log_tail_is_newest_after_rotation() {
 
 #[test]
 fn session_lifecycle_echo_input_resume() {
-    let home = temp_home();
+    let home = common::temp_home("pa-daemon-e2e");
     let sock = home.join("daemon.sock");
     let daemon_pid = std::process::id() as i32;
     let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
@@ -131,16 +125,7 @@ kind = "none"
     assert!(got, "эхо от агента не получено");
 
     // attach через настоящий сокет: хвост → tail_end с offset = длина лога
-    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     let mut conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", 0).unwrap();
     let (out, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::TailEnd { .. }));

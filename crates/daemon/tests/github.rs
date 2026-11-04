@@ -3,13 +3,14 @@
 //! server here (`PROTOAGENT_GITHUB_API`); nothing reaches the real one.
 //! Separate file: the GitHub env is process-global.
 
+mod common;
+
 use protoagent_core::client::daemon::{github, github_ci_log, github_merge, github_pr, project};
 use protoagent_core::github::State;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::GithubHead;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixListener;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -105,13 +106,7 @@ fn the_node_computes_git_and_github_with_its_own_token() {
     // the first source of the chain: gh and git credentials are never asked
     std::env::set_var("GITHUB_TOKEN", "ghp_node");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    let listener = UnixListener::bind(&sock).unwrap();
-    std::thread::spawn(move || {
-        for s in listener.incoming().flatten() {
-            let m = Arc::clone(&manager);
-            std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-        }
-    });
+    common::listen(&manager, &sock);
 
     // a checkout on branch feat/x with a GitHub origin, and a session in it
     let repo = home.join("repo");

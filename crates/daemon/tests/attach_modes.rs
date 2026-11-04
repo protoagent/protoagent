@@ -2,19 +2,18 @@
 //! paste) and wrote more than the replayed tail still gets those modes ahead of the tail —
 //! opencode after a UI restart ignored the wheel and clicks without them.
 
+mod common;
+
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::{AttachEvent, Connection};
 use std::collections::BTreeMap;
-use std::os::unix::net::UnixListener;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
 fn full_tail_attach_restores_modes() {
-    let home = std::env::temp_dir().join(format!("pa-attach-modes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-attach-modes");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
@@ -28,16 +27,7 @@ fn full_tail_attach_restores_modes() {
          [detect]\nkind = \"none\"\n",
     )
     .unwrap();
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     manager
         .create(
             "tui",

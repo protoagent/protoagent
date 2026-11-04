@@ -5,6 +5,9 @@
 //! cursor it had gets `Gap { dropped: cursor }`, a screen snapshot, `TailEnd` past the cursor,
 //! then live output.
 
+mod common;
+
+use common::rss_kb;
 use protoagent_daemon::hub::LAG_LIMIT;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::{
@@ -12,7 +15,7 @@ use protoagent_protocol::{
     Response,
 };
 use std::collections::BTreeMap;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,12 +29,6 @@ const STALL_BYTES: u64 = if cfg!(debug_assertions) {
 } else {
     128 << 20
 };
-
-fn rss_kb() -> u64 {
-    protoagent_sys::proc_info(std::process::id() as i32)
-        .expect("own process is readable")
-        .rss_kb
-}
 
 fn attach(sock: &Path, after_off: u64) -> UnixStream {
     let mut s = UnixStream::connect(sock).unwrap();
@@ -68,9 +65,7 @@ fn next(s: &mut UnixStream) -> Frame {
 
 #[test]
 fn slow_subscriber_is_cut_off_and_resumes_with_gap_and_tail() {
-    let home = std::env::temp_dir().join(format!("pa-inv-slow-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-inv-slow");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");
@@ -82,16 +77,7 @@ fn slow_subscriber_is_cut_off_and_resumes_with_gap_and_tail() {
     )
     .unwrap();
     let sock = home.join("daemon.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-    {
-        let manager = Arc::clone(&manager);
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                let m = Arc::clone(&manager);
-                std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-            }
-        });
-    }
+    common::listen(&manager, &sock);
     manager
         .create(
             "flood",

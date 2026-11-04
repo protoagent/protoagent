@@ -3,6 +3,9 @@
 //! Memory is measured once every session has streamed `WARM` bytes (its screen history is full
 //! by then) and compared with the peak over the rest of the stream, three times the warm-up.
 
+mod common;
+
+use common::rss_kb;
 use protoagent_daemon::manager::Manager;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -18,17 +21,9 @@ const PER_SESSION: u64 = if cfg!(debug_assertions) {
 };
 const WARM: u64 = PER_SESSION / 4;
 
-fn rss_kb() -> u64 {
-    protoagent_sys::proc_info(std::process::id() as i32)
-        .expect("own process is readable")
-        .rss_kb
-}
-
 #[test]
 fn hundred_streaming_sessions_keep_memory_flat() {
-    let home = std::env::temp_dir().join(format!("pa-inv-many-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let home = common::temp_home("pa-inv-many");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");
