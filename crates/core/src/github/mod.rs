@@ -1,0 +1,28 @@
+//! Live status of GitHub PRs and issues: artifact URLs and the PRs opened from each session's
+//! branch, fetched with one batched GitHub GraphQL query per refresh (see
+//! `docs/components/github.md` §2–§5). Blocking: call off the UI thread.
+//! The token stays in this process's memory: never logged, never written to disk. Read-only,
+//! except the two explicit user actions: merging a PR and fetching a CI job log.
+
+mod actions;
+mod auth;
+mod poller;
+mod query;
+mod status;
+mod target;
+
+pub use actions::{
+    ci_log, detail_query, job_log, log_tail, merge, merge_method, merge_mutation, parse_detail,
+    pr_detail, CiLog, PrDetail,
+};
+pub use auth::{connect, fetch, token_from, Client, Fetched, Problem, SOURCES};
+pub use poller::{client, invalidate, poll, Poller, View, Viewer};
+pub use query::{
+    cache_path, load_cache, parse_response, plan, queries, save_cache, Cache, Entry, Rate,
+    MAX_ALIASES, RATE_FLOOR,
+};
+pub use status::{
+    classify, parse, summarize, Checks, Class, Group, Relation, Review, ReviewBy, State, Status,
+    Summary,
+};
+pub use target::{branch_of, parse_remote, repo_of, short_ref, Target};
