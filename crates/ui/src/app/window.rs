@@ -50,10 +50,10 @@ impl App {
                     // `prs:<path>#<id>`: the PR screen of a session
                     Ok(d) if d.starts_with("prs:") => {
                         let (path, id) = d["prs:".len()..].split_once('#').unwrap_or(("", ""));
-                        Task::done(Msg::OpenPrs {
+                        Task::done(Msg::Pr(PrMsg::Open {
                             project: ProjectKey::local(path),
                             session: SessionKey::local(id),
-                        })
+                        }))
                     }
                     // `role:<path>[#<role id>]`: the role editor, a new role without an id
                     Ok(d) if d.starts_with("role:") => {

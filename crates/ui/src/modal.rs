@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{Msg, ProjectKey, SessionKey};
+use crate::{Msg, PrMsg, ProjectKey, SessionKey};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -270,7 +270,11 @@ fn merge_body<'a>(
                 B::Danger,
                 false,
                 None,
-                Msg::PrMergeConfirm(node.clone(), url.to_string(), detail.clone())
+                Msg::Pr(PrMsg::MergeConfirm(
+                    node.clone(),
+                    url.to_string(),
+                    detail.clone()
+                ))
             )
             .into(),
         ),

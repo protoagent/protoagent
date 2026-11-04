@@ -16,7 +16,7 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DragMsg, LayoutMsg};
+use app::{DragMsg, LayoutMsg, PrMsg};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -208,31 +208,8 @@ pub enum Msg {
     RowMenu(Option<SessionKey>),
     ProjectTab(ProjectTab),
     OpenUrl(String),
-    OpenPrs {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    PrQuery(String),
-    /// Open (false) / Merged (true) side of the PR screen
-    PrMergedTab(bool),
-    PrSelect(usize),
-    PrMove(i32),
-    /// M: read the PR afresh, then ask (the node of the session, url)
-    PrMerge(NodeId, String),
-    PrMergeReady(
-        NodeId,
-        String,
-        Result<protoagent_core::github::PrDetail, String>,
-    ),
-    PrMergeConfirm(NodeId, String, protoagent_core::github::PrDetail),
-    PrMerged(NodeId, String, Result<(), String>),
-    /// L: failed job's log tail into the session
-    /// the log went out or failed: (PR url, session, result)
-    PrLogSent(String, SessionKey, Result<String, String>),
-    PrSendLog {
-        url: String,
-        session: SessionKey,
-    },
+    /// the PR screen and its actions, handled by `App::handle_prs`
+    Pr(PrMsg),
     /// a node's answer to `github`; Err = no daemon
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
     /// header button: open / close the queue
@@ -841,17 +818,7 @@ impl App {
             | Msg::RoleStart { .. }
             | Msg::RoleStarted { .. }
             | Msg::RoleDelete) => self.handle_roles(msg),
-            msg @ (Msg::OpenPrs { .. }
-            | Msg::PrQuery(..)
-            | Msg::PrMergedTab(..)
-            | Msg::PrSelect(..)
-            | Msg::PrMove(..)
-            | Msg::PrMerge(..)
-            | Msg::PrMergeReady(..)
-            | Msg::PrMergeConfirm(..)
-            | Msg::PrMerged(..)
-            | Msg::PrLogSent(..)
-            | Msg::PrSendLog { .. }) => self.handle_prs(msg),
+            Msg::Pr(m) => self.handle_prs(m),
             msg @ (Msg::Tick
             | Msg::Sessions(..)
             | Msg::HomeLoaded(..)

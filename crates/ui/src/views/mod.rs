@@ -2,7 +2,9 @@
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};
-use crate::{App, Conn, InspectorTab, LayoutMsg, Msg, ProjectKey, Screen, SessionKey, TermScreen};
+use crate::{
+    App, Conn, InspectorTab, LayoutMsg, Msg, PrMsg, ProjectKey, Screen, SessionKey, TermScreen,
+};
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
 use iced::{Alignment, Element, Length, Padding};

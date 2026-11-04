@@ -48,10 +48,10 @@ impl App {
             Action::Queue => Some(Msg::ToggleQueue),
             Action::SessionPrs => {
                 let (p, a) = self.inspected()?;
-                Some(Msg::OpenPrs {
+                Some(Msg::Pr(PrMsg::Open {
                     project: p.key(),
                     session: p.key().session(&a.id),
-                })
+                }))
             }
             Action::OpenPeek => {
                 let (_, s) = self.selected.clone()?;
@@ -160,8 +160,12 @@ impl App {
         }
         if let (Ctx::Pr, Screen::Prs(path, _)) = (ctx, &self.screen) {
             match key {
-                Key::Named(Named::ArrowDown) if m.is_empty() => return Task::done(Msg::PrMove(1)),
-                Key::Named(Named::ArrowUp) if m.is_empty() => return Task::done(Msg::PrMove(-1)),
+                Key::Named(Named::ArrowDown) if m.is_empty() => {
+                    return Task::done(Msg::Pr(PrMsg::Move(1)))
+                }
+                Key::Named(Named::ArrowUp) if m.is_empty() => {
+                    return Task::done(Msg::Pr(PrMsg::Move(-1)))
+                }
                 Key::Named(Named::Escape) => {
                     return Task::done(Msg::OpenProject(path.clone()));
                 }
