@@ -28,7 +28,10 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let title = row![
         semi(p.info.name.clone(), T_PAGE, FG),
         iced::widget::mouse_area(id(path_shown, FG_3))
-            .on_press(Msg::CopyText(p.path.clone(), "path copied"))
+            .on_press(Msg::Window(WindowMsg::CopyText(
+                p.path.clone(),
+                "path copied"
+            )))
             .interaction(iced::mouse::Interaction::Pointer),
         space::horizontal(),
         btn(
@@ -36,7 +39,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             Kind::Quiet,
             false,
             None,
-            Msg::OpenUrl(p.path.clone())
+            Msg::Window(WindowMsg::OpenUrl(p.path.clone()))
         ),
     ]
     .spacing(SP3)
@@ -394,7 +397,7 @@ fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Sta
     match (state, pr) {
         (SessionState::Error, _) => Msg::Session(SessionMsg::Restart { project, session }),
         (SessionState::Waiting, _) => Msg::Queue(QueueMsg::Peek(session)),
-        (SessionState::Ready, Some(s)) => Msg::OpenUrl(s.url.clone()),
+        (SessionState::Ready, Some(s)) => Msg::Window(WindowMsg::OpenUrl(s.url.clone())),
         _ => Msg::Session(SessionMsg::OpenTerminal { project, session }),
     }
 }

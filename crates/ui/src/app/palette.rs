@@ -143,7 +143,10 @@ impl App {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Copy session id of {}", a.name),
-                    msg: Msg::CopyText(a.agent_session_id.clone(), "session id copied"),
+                    msg: Msg::Window(WindowMsg::CopyText(
+                        a.agent_session_id.clone(),
+                        "session id copied",
+                    )),
                 });
             }
             if a.adhoc {

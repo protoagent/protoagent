@@ -133,7 +133,12 @@ pub(super) fn home(app: &App) -> El<'_> {
                         diff: true,
                         ..Default::default()
                     };
-                    pr_row(&v, o, Msg::OpenUrl(url.clone()), Msg::OpenUrl(url))
+                    pr_row(
+                        &v,
+                        o,
+                        Msg::Window(WindowMsg::OpenUrl(url.clone())),
+                        Msg::Window(WindowMsg::OpenUrl(url)),
+                    )
                 })
                 .collect(),
         )

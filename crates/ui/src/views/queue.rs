@@ -283,7 +283,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
                 ..Default::default()
             };
             // shortcut: PR actions open GitHub, as in the inspector; Merge lands with stage 14
-            let open = Msg::OpenUrl(s.url.clone());
+            let open = Msg::Window(WindowMsg::OpenUrl(s.url.clone()));
             Some(pr_row(&p, o, open.clone(), open))
         })
         .collect();

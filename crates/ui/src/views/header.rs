@@ -70,7 +70,13 @@ pub(super) fn header(app: &App) -> El<'_> {
                 None,
                 app.new_terminal_msg()
             ),
-            btn("↻", Kind::Quiet, false, None, Msg::RestartUi),
+            btn(
+                "↻",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Window(WindowMsg::RestartUi)
+            ),
             btn(
                 "⚙",
                 Kind::Quiet,

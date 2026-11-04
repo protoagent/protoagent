@@ -18,6 +18,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PrMsg, RoleMsg, SessionMsg,
+    WindowMsg,
 };
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
@@ -126,6 +127,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// clipboard, URLs, screenshots, restarting the UI; handled by `App::handle_window`
+    Window(WindowMsg),
     /// modal dialogs and the settings screen, handled by `App::handle_modal`
     Modal(ModalMsg),
     /// the command palette, handled by `App::handle_palette`
@@ -148,15 +151,12 @@ pub enum Msg {
     Done(Result<String, String>, Option<SessionKey>),
     SetAgent(String),
     OpenLaunch,
-    RestartUi,
     /// rail drag-and-drop, handled by `App::handle_drag`
     Drag(DragMsg),
     SetLaunch(data::LaunchOpts),
-    CopyText(String, &'static str),
     /// open (Some) / close the `⋯` menu of a sessions table row
     RowMenu(Option<SessionKey>),
     ProjectTab(ProjectTab),
-    OpenUrl(String),
     /// the PR screen and its actions, handled by `App::handle_prs`
     Pr(PrMsg),
     /// a node's answer to `github`; Err = no daemon
@@ -205,10 +205,6 @@ pub enum Msg {
     FocusAdjacent(pane_grid::Direction),
     SplitPane(pane_grid::Axis),
     ClosePane(Option<SessionKey>),
-    // отладка: снимок окна (PROTOAGENT_UI_SHOT)
-    ShotNow,
-    ShotTake,
-    Shot(iced::window::Screenshot),
     Noop,
 }
 
@@ -374,7 +370,7 @@ impl App {
             let _ = path;
             tasks.push(Task::perform(
                 async move { tokio::time::sleep(std::time::Duration::from_millis(delay)).await },
-                |_| Msg::ShotNow,
+                |_| Msg::Window(WindowMsg::ShotNow),
             ));
         }
         (app, Task::batch(tasks))
@@ -688,12 +684,7 @@ impl App {
                 }
                 Task::none()
             }
-            msg @ (Msg::CopyText(..)
-            | Msg::OpenUrl(..)
-            | Msg::ShotNow
-            | Msg::ShotTake
-            | Msg::Shot(..)
-            | Msg::RestartUi) => self.handle_window(msg),
+            Msg::Window(m) => self.handle_window(m),
             Msg::Palette(m) => self.handle_palette(m),
             Msg::Modal(m) => self.handle_modal(m),
             Msg::Pref(m) => {

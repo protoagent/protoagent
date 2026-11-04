@@ -2,17 +2,28 @@
 
 use crate::*;
 
+/// Window and OS messages, `Msg::Window`.
+#[derive(Debug, Clone)]
+pub enum WindowMsg {
+    CopyText(String, &'static str),
+    OpenUrl(String),
+    ShotNow,
+    ShotTake,
+    Shot(iced::window::Screenshot),
+    RestartUi,
+}
+
 impl App {
-    pub(crate) fn handle_window(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_window(&mut self, msg: WindowMsg) -> Task<Msg> {
         match msg {
-            Msg::CopyText(s, label) => {
+            WindowMsg::CopyText(s, label) => {
                 let ok = arboard::Clipboard::new()
                     .and_then(|mut c| c.set_text(s))
                     .is_ok();
                 self.push_event(if ok { label } else { "clipboard unavailable" }, None);
                 Task::none()
             }
-            Msg::OpenUrl(url) => {
+            WindowMsg::OpenUrl(url) => {
                 if !url.is_empty() {
                     let _ = protoagent_sys::open_url(&url);
                     self.push_event(&format!("open {url}"), None);
@@ -20,7 +31,7 @@ impl App {
                 Task::none()
             }
 
-            Msg::ShotNow => {
+            WindowMsg::ShotNow => {
                 // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
                 // the specs name the local node's paths and ids
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
@@ -123,10 +134,10 @@ impl App {
                             .unwrap_or(600);
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await
                     },
-                    |_| Msg::ShotTake,
+                    |_| Msg::Window(WindowMsg::ShotTake),
                 ))
             }
-            Msg::RestartUi => {
+            WindowMsg::RestartUi => {
                 data::save_ui_state(&self.ui_state());
                 // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
                 match std::env::current_exe().and_then(|exe| {
@@ -140,16 +151,15 @@ impl App {
                     }
                 }
             }
-            Msg::ShotTake => iced::window::latest()
+            WindowMsg::ShotTake => iced::window::latest()
                 .and_then(iced::window::screenshot)
-                .map(Msg::Shot),
-            Msg::Shot(s) => {
+                .map(|m| Msg::Window(WindowMsg::Shot(m))),
+            WindowMsg::Shot(s) => {
                 if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
                     save_ppm(&path, &s);
                 }
                 iced::exit()
             }
-            _ => Task::none(),
         }
     }
 }

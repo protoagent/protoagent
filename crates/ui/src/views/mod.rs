@@ -4,7 +4,7 @@
 use crate::data::{self, HomeCard, ProjectState};
 use crate::{
     App, Conn, DaemonMsg, InspectorTab, LayoutMsg, ModalMsg, Msg, NavMsg, PaletteMsg, PrMsg,
-    ProjectKey, RoleMsg, Screen, SessionKey, SessionMsg, TermScreen,
+    ProjectKey, RoleMsg, Screen, SessionKey, SessionMsg, TermScreen, WindowMsg,
 };
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};

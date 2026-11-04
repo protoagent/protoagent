@@ -255,7 +255,7 @@ fn pr_section<'a>(
                     no_action: true,
                     ..Default::default()
                 },
-                Msg::OpenUrl(x.st.url.clone()),
+                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
                 adapt::pr_action(&v, x.st, session),
             ),
             None => link_row(
@@ -508,7 +508,7 @@ fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, session: &SessionKey) -> Vec<
                     action_off: adapt::action_off(v, st),
                     ..Default::default()
                 },
-                Msg::OpenUrl(st.url.clone()),
+                Msg::Window(WindowMsg::OpenUrl(st.url.clone())),
                 adapt::pr_action(v, st, session),
             )
         })
@@ -772,7 +772,7 @@ fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
         .spacing(SP2)
         .padding([SP2, SP3]),
         false,
-        Msg::OpenUrl(x.st.url.clone()),
+        Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
     )
     .width(Length::Fill)
     .into()
@@ -833,7 +833,7 @@ fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El
         if url.is_empty() {
             Msg::Noop
         } else {
-            Msg::OpenUrl(url.to_string())
+            Msg::Window(WindowMsg::OpenUrl(url.to_string()))
         },
     )
 }
@@ -1007,7 +1007,7 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
             area(
                 fit(i.tmp_dir.clone(), T_META, FG_2, MONO),
                 false,
-                Msg::OpenUrl(i.tmp_dir.clone()),
+                Msg::Window(WindowMsg::OpenUrl(i.tmp_dir.clone())),
             )
             .width(Length::Fill),
         );

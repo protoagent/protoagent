@@ -107,7 +107,7 @@ impl App {
                 term_cmd(&session, TermCmd::Input(bytes));
                 Task::none()
             }
-            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::OpenUrl(url)),
+            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::Window(WindowMsg::OpenUrl(url))),
             TermWidgetMsg::Changed => Task::none(),
         }
     }

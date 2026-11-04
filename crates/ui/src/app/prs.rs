@@ -105,7 +105,7 @@ impl App {
                 };
                 (v.state() == want && !adapt::action_off(v, st)).then(|| adapt::pr_action(v, st, s))
             }
-            _ => Some(Msg::OpenUrl(st.url.clone())),
+            _ => Some(Msg::Window(WindowMsg::OpenUrl(st.url.clone()))),
         }
     }
 

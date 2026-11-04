@@ -28,3 +28,4 @@ pub(crate) use palette::PaletteMsg;
 pub(crate) use prs::{PrMsg, PrsUi};
 pub(crate) use roles::{RoleMsg, RolesUi};
 pub(crate) use sessions::{ensure_unless_failed, step, SessionMsg};
+pub(crate) use window::WindowMsg;
