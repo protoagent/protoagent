@@ -1,7 +1,7 @@
 //! A node without a GitHub token says so through the protocol ("No GitHub token on <node>"),
 //! instead of the client filling in with its own. Separate file: the env is process-global.
 
-use protoagent_core::daemon::{github, github_pr};
+use protoagent_core::client::daemon::{github, github_pr};
 use protoagent_core::github::Problem;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;

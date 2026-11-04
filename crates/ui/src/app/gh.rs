@@ -167,7 +167,9 @@ impl App {
         perform(
             move || {
                 d.connect()
-                    .and_then(|mut c| protoagent_core::daemon::github(&mut c, urls, heads, focused))
+                    .and_then(|mut c| {
+                        protoagent_core::client::daemon::github(&mut c, urls, heads, focused)
+                    })
                     .map_err(|e| format!("{e:#}"))
             },
             |r| Msg::GhNode(Box::new(r)),

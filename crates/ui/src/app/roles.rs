@@ -179,7 +179,7 @@ fn start_role(d: &Daemon, path: &str, id: &str) -> anyhow::Result<String> {
         .into_iter()
         .find(|r| r.id == id)
         .ok_or_else(|| anyhow::anyhow!("the role is gone"))?;
-    let a = protoagent_core::daemon::new_assignment(
+    let a = protoagent_core::client::daemon::new_assignment(
         &mut d.connect_or_start()?,
         path,
         role.assignment(),
@@ -218,8 +218,12 @@ pub(crate) fn pin_as_role(
         role: Some(role.clone()),
         ..Default::default()
     };
-    let pinned =
-        protoagent_core::daemon::update_assignment(&mut d.connect_or_start()?, path, id, patch);
+    let pinned = protoagent_core::client::daemon::update_assignment(
+        &mut d.connect_or_start()?,
+        path,
+        id,
+        patch,
+    );
     if let Err(e) = pinned {
         let _ = roles::delete(path, &role); // a taken name: no orphan in the Roles tab
         return Err(e);

@@ -1,7 +1,7 @@
 //! A role end to end at daemon level: saved, started, linked to its session, started again,
 //! restarted with its settings.
 
-use protoagent_core::daemon::{new_assignment, open_assignment, update_assignment};
+use protoagent_core::client::daemon::{new_assignment, open_assignment, update_assignment};
 use protoagent_core::roles::{self, Role};
 use protoagent_core::store::Store;
 use protoagent_daemon::manager::Manager;

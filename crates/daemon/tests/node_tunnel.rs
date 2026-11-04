@@ -3,9 +3,9 @@
 //! `-N -L local:remote` with a small unix-socket forwarder, so killing it is killing the tunnel.
 //! Separate file: PATH and PROTOAGENT_HOME are process-global.
 
-use protoagent_core::daemon::{new_assignment, open_assignment};
-use protoagent_core::nodes::{self, NodeState, Step};
-use protoagent_core::tunnel::Tunnel;
+use protoagent_core::client::daemon::{new_assignment, open_assignment};
+use protoagent_core::client::nodes::{self, NodeState, Step};
+use protoagent_core::client::tunnel::Tunnel;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::NewAssignment;
 use std::os::unix::fs::PermissionsExt;

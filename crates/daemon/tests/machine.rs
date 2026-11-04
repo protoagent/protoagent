@@ -22,7 +22,7 @@ fn machine_stats_are_sane() {
     let mut conn = Connection::connect_to(&sock).unwrap();
     // the first call measures CPU over ~1 s, the second averages since the first
     for _ in 0..2 {
-        let m = protoagent_core::daemon::machine(&mut conn).unwrap();
+        let m = protoagent_core::client::daemon::machine(&mut conn).unwrap();
         assert!((0.0..=100.0).contains(&m.cpu_pct), "{m:?}");
         assert!(
             m.cores > 0 && m.mem_total > 0 && m.mem_used <= m.mem_total,

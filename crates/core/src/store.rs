@@ -239,7 +239,7 @@ impl Store {
         self.dir.join(format!("{id}.json"))
     }
 
-    /// Only the daemon writes assignments (clients go through `core::daemon`); tests may too.
+    /// Only the daemon writes assignments (clients go through `core::client::daemon`); tests may too.
     pub fn save(&self, a: &Assignment) -> Result<()> {
         let mut a = a.clone();
         a.touch_updated();

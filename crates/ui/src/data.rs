@@ -138,7 +138,7 @@ pub fn load_home(d: &crate::Daemon, daemon: Vec<SessionInfo>) -> HomeData {
     // the daemon is the one reader: down, the list stays empty and `daemon_ok` says why; up
     // but too old to know `projects`, `projects_error` does
     let (projects, projects_error) =
-        match conn.and_then(|mut c| protoagent_core::daemon::projects(&mut c)) {
+        match conn.and_then(|mut c| protoagent_core::client::daemon::projects(&mut c)) {
             Ok(p) => (p, None),
             Err(e) => (Vec::new(), daemon_ok.then(|| format!("{e:#}"))),
         };
@@ -206,7 +206,7 @@ pub fn refresh_state(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectSta
 fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<ProjectState> {
     let snap = d
         .connect()
-        .and_then(|mut c| protoagent_core::daemon::project(&mut c, path, open))?;
+        .and_then(|mut c| protoagent_core::client::daemon::project(&mut c, path, open))?;
     let (history, titles) = agent_history(&snap.profiles, &snap.path, &snap.assignments);
     let profiles = snap
         .profiles
@@ -647,7 +647,7 @@ impl LaunchOpts {
                 continue;
             }
             match a.as_str() {
-                protoagent_core::daemon::SKIP_PERMISSIONS => o.perm = Perm::Bypass,
+                protoagent_core::client::daemon::SKIP_PERMISSIONS => o.perm = Perm::Bypass,
                 "--permission-mode" if it.peek().is_some_and(|v| *v == "acceptEdits") => {
                     it.next();
                     o.perm = Perm::AcceptEdits;
@@ -672,7 +672,7 @@ impl LaunchOpts {
             match self.perm {
                 Perm::Ask => {}
                 Perm::AcceptEdits => a.extend(["--permission-mode".into(), "acceptEdits".into()]),
-                Perm::Bypass => a.push(protoagent_core::daemon::SKIP_PERMISSIONS.into()),
+                Perm::Bypass => a.push(protoagent_core::client::daemon::SKIP_PERMISSIONS.into()),
             }
             for (flag, v) in [("--model", &self.model), ("--effort", &self.effort)] {
                 if !v.is_empty() {

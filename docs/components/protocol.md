@@ -97,7 +97,7 @@ attach  {name, after_off}            // коннект → поток вывод
 
 Только unix-сокет. `Connection::connect_to(path)` открывает любой сокет демона: локальный
 (`connect()` = `connect_to(sock_path())`) или локальный конец SSH-туннеля к ноде
-(`~/.protoagent/nodes/<id>.sock`, `core::tunnel`). Wire одинаковый; каждый коннект — свой канал
+(`~/.protoagent/nodes/<id>.sock`, `core::client::tunnel`). Wire одинаковый; каждый коннект — свой канал
 SSH. Версия ноды проверяется до туннеля: `protoagent node-info` печатает `proto`.
 
 ## Запланировано (M6), в коде нет

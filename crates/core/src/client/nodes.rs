@@ -1,7 +1,7 @@
 //! Remote nodes this machine knows: `~/.protoagent/nodes.json`, plus the connection states
 //! and the add-node checks a client shows for them (docs/components/fleet.md, M6 stage 4).
 //!
-//! A node is reached through an SSH tunnel to its daemon's unix socket (`crate::tunnel`).
+//! A node is reached through an SSH tunnel to its daemon's unix socket (`crate::client::tunnel`).
 //! The file holds the ssh host and the remote socket path only: keys stay with ssh-agent and
 //! `~/.ssh`, host keys with `known_hosts`, which this code never touches.
 
@@ -267,7 +267,7 @@ pub fn check(id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
         socket: info.socket,
     };
     let tunnel = validate(&node)
-        .map(|()| crate::tunnel::Tunnel::start(node.clone(), false))
+        .map(|()| crate::client::tunnel::Tunnel::start(node.clone(), false))
         .map_err(|e| NodeState::offline(format!("{e:#}")));
     match tunnel.and_then(|t| t.wait_connected(std::time::Duration::from_secs(30))) {
         Ok(()) => {

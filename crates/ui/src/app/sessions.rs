@@ -119,7 +119,7 @@ impl App {
                 let d = self.daemon.clone();
                 perform(
                     move || {
-                        let a = protoagent_core::daemon::delete_assignment(
+                        let a = protoagent_core::client::daemon::delete_assignment(
                             &mut d.connect_or_start()?,
                             &path,
                             &id,
@@ -251,7 +251,7 @@ pub(crate) fn new_adhoc_session(
         ..Default::default()
     };
     // OpenTerminal starts it right after (ensure + the id the daemon assigns)
-    let a = protoagent_core::daemon::new_assignment(
+    let a = protoagent_core::client::daemon::new_assignment(
         &mut d.connect_or_start()?,
         path,
         spec,
@@ -298,7 +298,7 @@ pub(crate) fn adopt_session(
         mem_max,
         ..Default::default()
     };
-    let a = protoagent_core::daemon::new_assignment(
+    let a = protoagent_core::client::daemon::new_assignment(
         &mut d.connect_or_start()?,
         path,
         spec,
@@ -326,7 +326,7 @@ pub(crate) fn adopt_name(agent: &str, sid: &str, title: &str, fork: bool) -> Str
 
 /// ensure сессии; id, назначенный демоном, записывается в задание.
 pub(crate) fn ensure_and_record(d: &Daemon, workdir: &str, key: &str) -> anyhow::Result<()> {
-    protoagent_core::daemon::open_assignment(&mut d.connect_or_start()?, workdir, key)?;
+    protoagent_core::client::daemon::open_assignment(&mut d.connect_or_start()?, workdir, key)?;
     Ok(())
 }
 
@@ -335,7 +335,7 @@ pub(crate) fn ensure_and_record(d: &Daemon, workdir: &str, key: &str) -> anyhow:
 pub(crate) fn ensure_unless_failed(d: &Daemon, workdir: &str, key: &str) -> anyhow::Result<()> {
     let mut c = d.connect_or_start()?;
     if !has_failed(&c.list()?, key) {
-        protoagent_core::daemon::open_assignment(&mut c, workdir, key)?;
+        protoagent_core::client::daemon::open_assignment(&mut c, workdir, key)?;
     }
     Ok(())
 }

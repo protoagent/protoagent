@@ -120,7 +120,7 @@ impl App {
             Msg::PrMerge(url) => {
                 let (u, d) = (url.clone(), self.daemon.clone());
                 return perform(
-                    move || node(&d, |c| protoagent_core::daemon::github_pr(c, &u)),
+                    move || node(&d, |c| protoagent_core::client::daemon::github_pr(c, &u)),
                     move |r| Msg::PrMergeReady(url, r),
                 );
             }
@@ -150,7 +150,7 @@ impl App {
                 return perform(
                     move || {
                         node(&d, |c| {
-                            protoagent_core::daemon::github_merge(c, &u, &detail.head_oid)
+                            protoagent_core::client::daemon::github_merge(c, &u, &detail.head_oid)
                         })
                     },
                     move |r| Msg::PrMerged(url, r),
@@ -202,7 +202,7 @@ fn node<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> 
 /// The node fetches the failed job's log; its tail is typed into session `id`, then Enter.
 fn send_log(d: &Daemon, url: &str, id: &str) -> Result<String, String> {
     let github::CiLog { job, tail } = node(d, |n| {
-        protoagent_core::daemon::github_ci_log(n, url, LOG_LINES as u32)
+        protoagent_core::client::daemon::github_ci_log(n, url, LOG_LINES as u32)
     })?;
     let text = format!("CI job {job} failed on {url}. Last lines of its log:\n{tail}\n");
     let e = |x: anyhow::Error| format!("{x:#}");

@@ -3,7 +3,7 @@
 //! for the local socket itself, so a fleet node later changes only this file.
 
 use anyhow::Result;
-use protoagent_core::daemon::DaemonBuild;
+use protoagent_core::client::daemon::DaemonBuild;
 use protoagent_protocol::client::{self, Connection};
 
 /// The daemon the UI talks to. Today always the local one on `client::sock_path()`.
@@ -29,7 +29,7 @@ impl Daemon {
 
     /// Connects, starting the daemon or restarting an idle one that runs an old build.
     pub fn connect_fresh(&self) -> Result<(Connection, DaemonBuild)> {
-        protoagent_core::daemon::connect_fresh()
+        protoagent_core::client::daemon::connect_fresh()
     }
 
     /// Restarts the daemon; running sessions resume with the same id.

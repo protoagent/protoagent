@@ -55,7 +55,7 @@ protoagent node-info                             # JSON {socket, proto, version}
 
 ## Автостарт демона
 
-`core::daemon::connect_fresh()` → `client::connect_or_spawn()`: сокет не
+`core::client::daemon::connect_fresh()` → `client::connect_or_spawn()`: сокет не
 отвечает → spawn `protoagentd` рядом с бинарём (своя группа процессов,
 stdin/stdout → null, stderr → `~/.protoagent/daemon.err`) → poll до 4с.
 Демон со старого бинаря: без running-сессий — перезапускается сам, иначе

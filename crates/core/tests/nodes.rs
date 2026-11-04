@@ -1,6 +1,6 @@
 //! One test: `nodes` reads PROTOAGENT_HOME, so parallel tests in this binary would share it.
 
-use protoagent_core::nodes::{self, Node};
+use protoagent_core::client::nodes::{self, Node};
 
 fn node(id: &str, host: &str) -> Node {
     Node {

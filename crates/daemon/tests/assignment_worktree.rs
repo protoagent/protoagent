@@ -1,7 +1,7 @@
 //! `NewAssignment::worktree`: the agent runs in its own git worktree on `pa/<slug>`; delete
 //! removes the worktree only when nothing in it can be lost and always keeps the branch.
 
-use protoagent_core::daemon::{delete_assignment, new_assignment};
+use protoagent_core::client::daemon::{delete_assignment, new_assignment};
 use protoagent_core::store::Store;
 use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
