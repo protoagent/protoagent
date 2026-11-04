@@ -19,7 +19,7 @@
 | B1 | Группировка `App` / `Msg` дальше | сделаны `Prefs` / `Msg::Pref`, `RailDrag` / `Msg::Drag` | раскладка, рельс, peek, экран PR, роли — своя структура и свой `Msg` |
 | B2 | Длинные функции вида | `modal::view`, `inspector::pr_area`, `palette_items` | разбить на части |
 | B3 | Граница клиент / нода в `core` | клиентский и нодовый код в одних модулях | явно: что зовёт клиент, что считает нода |
-| C | Явные пути до конца | `nodes.rs`, `Store::open`, `protocol::client::sock_path`, последний `set_var` в `node_tunnel` | дом передаётся явно, как в #117 / #126 |
+| C ✅ | Явные пути до конца | `nodes.rs`, `Store::open`, `protocol::client::sock_path`, последний `set_var` в `node_tunnel` | сделано: один резолвер `protocol::client::home()`, `nodes` / `Tunnel` берут дом явно, `Store::open` удалён, точки входа читают env один раз |
 | D ✅ | Гигиена | доки отстали от кода, хелперы тестов демона повторялись, CI GitHub не работает | сделано: доки сверены, `daemon/tests/common`, `scripts/ci-linux.sh` |
 
 ## Порядок
