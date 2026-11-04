@@ -108,7 +108,7 @@ pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
         });
     }
     for e in crate::store::recent_load(home).projects {
-        // the folder was removed or renamed: do not resurrect it (Store::open would create it)
+        // the folder was removed or renamed: do not resurrect it (Store::open_in would create it)
         if e.path == general || !project_exists(&e.path) {
             continue;
         }
