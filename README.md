@@ -67,6 +67,15 @@ ad-hoc (`codesign -s -`), иконка собирается встроенным
 из `.zshrc`). Клавиши приложения на Cmd, Ctrl уходит агенту. Перенос `.app` в другое место
 ломает хуки Claude у уже запущенных сессий до их рестарта.
 
+### Проверки (CI локально)
+
+GitHub CI не запускается, проверки — локально. `./scripts/ci.sh` — fmt, build, clippy, test на
+текущей машине. `./scripts/ci-linux.sh` — те же шаги на Linux с мака: Docker-образ
+`rust:1-bookworm`, репозиторий смонтирован только на чтение, `target` и реестр cargo — в
+именованных томах (`protoagent-ci-target`, `protoagent-ci-registry`), clippy с `--all-targets`;
+по каждому шагу печатает OK/FAIL, при ошибке выходит с ненулевым кодом. Нужен запущенный Docker:
+`colima start --cpu 4 --memory 8` (или Docker Desktop).
+
 ## Быстрые факты
 
 - **Данные не мигрируют**: форматы `.protoagent/` в папках проектов и глобального
