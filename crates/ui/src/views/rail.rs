@@ -73,7 +73,13 @@ pub(super) fn rail(app: &App) -> El<'_> {
             t("⚙", T_BODY, FG_2),
             semi("Settings", T_BODY, FG),
             space::horizontal(),
-            btn("×", Kind::Quiet, true, None, Msg::CloseSettings),
+            btn(
+                "×",
+                Kind::Quiet,
+                true,
+                None,
+                Msg::Modal(ModalMsg::CloseSettings)
+            ),
         ]
         .spacing(SP2)
         .align_y(Alignment::Center)

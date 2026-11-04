@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg};
+use crate::{ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -129,7 +129,7 @@ fn method_name(method: Option<&str>) -> &'static str {
 fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     row![
         iced::widget::space::horizontal(),
-        btn(cancel, B::Normal, false, None, Msg::CloseModal),
+        btn(cancel, B::Normal, false, None, Msg::Modal(ModalMsg::Close)),
         ok,
     ]
     .spacing(SP2)
@@ -206,7 +206,7 @@ pub fn view<'a>(
                 ..Default::default()
             }),
     )
-    .on_press(Msg::CloseModal)
+    .on_press(Msg::Modal(ModalMsg::Close))
     .into()
 }
 
@@ -233,7 +233,7 @@ fn pin_body<'a>(
         ]),
         column![
             label("Name (unique within the folder)"),
-            input("refactor-auth", &f.name, Msg::ModalName)
+            input("refactor-auth", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
                 .id(INPUT_ID)
                 .on_submit(submit.clone()),
         ]
@@ -383,12 +383,12 @@ fn init_body<'a>(project: &ProjectKey, f: &Fields) -> Element<'a, Msg> {
         ]),
         column![
             label("Name (prefilled from the folder name)"),
-            input("name", &f.name, Msg::ModalName).id(INPUT_ID),
+            input("name", &f.name, |m| Msg::Modal(ModalMsg::Name(m))).id(INPUT_ID),
         ]
         .spacing(SP1),
         column![
             label("Description (optional)"),
-            input("…", &f.desc, Msg::ModalDesc).on_submit(submit.clone()),
+            input("…", &f.desc, |m| Msg::Modal(ModalMsg::Desc(m))).on_submit(submit.clone()),
         ]
         .spacing(SP1),
         buttons(
@@ -461,7 +461,7 @@ fn role_drawer<'a>(
             row![
                 semi(if edit { "Edit role" } else { "New role" }, T_TITLE, FG),
                 space::horizontal(),
-                btn("Esc", K::Quiet, true, None, Msg::CloseModal)
+                btn("Esc", K::Quiet, true, None, Msg::Modal(ModalMsg::Close))
             ]
             .align_y(Alignment::Center)
             .padding([SP4, SP5]),
@@ -470,7 +470,7 @@ fn role_drawer<'a>(
                 column![
                 field(
                     "Name",
-                    line("e.g. PR reviewer", &f.name, Msg::ModalName)
+                    line("e.g. PR reviewer", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
                         .id(INPUT_ID)
                         .on_submit(Msg::Role(RoleMsg::Save { start: false }))
                         .into()
@@ -658,7 +658,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
                 set(&mut n, v);
                 Msg::SetLaunch(n)
             })
-            .on_submit(Msg::CloseModal)
+            .on_submit(Msg::Modal(ModalMsg::Close))
             .size(T_BODY)
             .padding([SP1, SP3])
             .style(|_, s| text_input::Style {
@@ -730,7 +730,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
                 Msg::SetLaunch(O::default())
             ),
             space::horizontal(),
-            btn("Done", Btn::Normal, true, None, Msg::CloseModal)
+            btn("Done", Btn::Normal, true, None, Msg::Modal(ModalMsg::Close))
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),
@@ -769,7 +769,13 @@ fn keys_sheet<'a>(keys: &crate::keys_table::Keymap) -> Element<'a, Msg> {
         row![
             semi("Keyboard", T_TITLE, FG),
             space::horizontal(),
-            btn("Esc", components::Kind::Quiet, true, None, Msg::CloseModal)
+            btn(
+                "Esc",
+                components::Kind::Quiet,
+                true,
+                None,
+                Msg::Modal(ModalMsg::Close)
+            )
         ]
         .align_y(Alignment::Center)
         .padding([SP3, SP4]),

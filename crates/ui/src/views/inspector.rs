@@ -979,10 +979,10 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .as_deref()
         .and_then(protoagent_core::budgets::parse_size)
         .map(|b| b / 1024);
-    let budget = Msg::ModalBudget {
+    let budget = Msg::Modal(ModalMsg::Budget {
         project: p.key(),
         session: p.key().session(&a.id),
-    };
+    });
 
     // ── now: the process with all its children
     let mut col = column![h5("Now · agent + all child processes", true)];

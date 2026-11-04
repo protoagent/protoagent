@@ -71,7 +71,13 @@ pub(super) fn header(app: &App) -> El<'_> {
                 app.new_terminal_msg()
             ),
             btn("↻", Kind::Quiet, false, None, Msg::RestartUi),
-            btn("⚙", Kind::Quiet, false, None, Msg::OpenSettings),
+            btn(
+                "⚙",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Modal(ModalMsg::OpenSettings)
+            ),
             toggle(
                 "◨",
                 app.layout.inspector_open,

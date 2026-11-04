@@ -150,10 +150,10 @@ impl App {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Pin {} as assignment", a.name),
-                    msg: Msg::ModalPin {
+                    msg: Msg::Modal(ModalMsg::Pin {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 });
             }
         }
@@ -244,7 +244,7 @@ fn palette_view(items: &mut Vec<palette::Item>) {
     items.push(Item {
         section: "View",
         label: "Settings & keyboard shortcuts".into(),
-        msg: Msg::OpenSettings,
+        msg: Msg::Modal(ModalMsg::OpenSettings),
     });
     items.push(Item {
         section: "View",

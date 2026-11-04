@@ -481,10 +481,10 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
     if a.adhoc {
         c = c.push(item(
             "Pin as role…",
-            Msg::ModalPin {
+            Msg::Modal(ModalMsg::Pin {
                 project: project.clone(),
                 session: session.clone(),
-            },
+            }),
         ));
     }
     c = c
@@ -498,11 +498,11 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
         .push(container(components::hline()).padding([SP1, 0.0]))
         .push(item(
             "Delete…",
-            Msg::ModalDelete {
+            Msg::Modal(ModalMsg::Delete {
                 project,
                 session,
                 name: a.name.clone(),
-            },
+            }),
         ));
     boxed(c, RAISED, LINE, R_L).padding(SP1).into()
 }

@@ -16,7 +16,9 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DaemonMsg, DragMsg, LayoutMsg, NavMsg, PaletteMsg, PrMsg, RoleMsg, SessionMsg};
+use app::{
+    DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PrMsg, RoleMsg, SessionMsg,
+};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -124,6 +126,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// modal dialogs and the settings screen, handled by `App::handle_modal`
+    Modal(ModalMsg),
     /// the command palette, handled by `App::handle_palette`
     Palette(PaletteMsg),
     /// session lifecycle and the rail tree, handled by `App::handle_sessions`
@@ -162,7 +166,6 @@ pub enum Msg {
     // вид
     /// side panels and their widths, handled by `App::handle_layout`
     Layout(LayoutMsg),
-    ToggleKeys,
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
     ArtFilter(Option<String>),
@@ -175,29 +178,8 @@ pub enum Msg {
         project: ProjectKey,
         session: SessionKey,
     },
-    // модалки
-    ModalPin {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    ModalDelete {
-        project: ProjectKey,
-        session: SessionKey,
-        name: String,
-    },
-    ModalBudget {
-        project: ProjectKey,
-        session: SessionKey,
-    },
     /// the Roles tab and the role editor, handled by `App::handle_roles`
     Role(RoleMsg),
-    ModalName(String),
-    ModalDesc(String),
-    CloseModal,
-    OpenSettings,
-    SettingsGo(SettingsPage),
-    /// back to the screen Settings was opened from
-    CloseSettings,
     ModifiersChanged(keyboard::Modifiers),
     WindowFocused(bool),
     /// a settings change, handled by `Prefs::update`
@@ -713,16 +695,7 @@ impl App {
             | Msg::Shot(..)
             | Msg::RestartUi) => self.handle_window(msg),
             Msg::Palette(m) => self.handle_palette(m),
-            msg @ (Msg::ModalPin { .. }
-            | Msg::ModalDelete { .. }
-            | Msg::ModalBudget { .. }
-            | Msg::ModalName(..)
-            | Msg::ModalDesc(..)
-            | Msg::CloseModal
-            | Msg::OpenSettings
-            | Msg::SettingsGo(..)
-            | Msg::CloseSettings
-            | Msg::ToggleKeys) => self.handle_modal(msg),
+            Msg::Modal(m) => self.handle_modal(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);
                 Task::none()
@@ -1199,17 +1172,17 @@ mod tests {
             ..App::default()
         };
         let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/p", vec![]), true)));
-        let _ = app.update(Msg::OpenSettings);
-        let _ = app.update(Msg::SettingsGo(SettingsPage::Shortcuts));
+        let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
+        let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
         // opening again keeps the section and the screen to return to
-        let _ = app.update(Msg::OpenSettings);
+        let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
         assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
         assert_eq!(
             app.ui_state().screen,
             SavedScreen::Project { path: "/p".into() },
             "ui.json keeps the screen under Settings"
         );
-        let _ = app.update(Msg::CloseSettings);
+        let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
         assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
     }
 
@@ -1269,10 +1242,10 @@ mod tests {
             state("/p", vec![adhoc("a1")]),
             true,
         )));
-        let _ = app.update(Msg::ModalPin {
+        let _ = app.update(Msg::Modal(ModalMsg::Pin {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
-        });
+        }));
         assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
         assert_eq!(app.fields.name, "a1", "имя предзаполнено без quick-");
         // пустое имя — модалка остаётся
@@ -1282,13 +1255,13 @@ mod tests {
             name: "  ".into(),
         }));
         assert!(app.modal.is_some());
-        let _ = app.update(Msg::ModalDelete {
+        let _ = app.update(Msg::Modal(ModalMsg::Delete {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
             name: "x".into(),
-        });
+        }));
         assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
-        let _ = app.update(Msg::CloseModal);
+        let _ = app.update(Msg::Modal(ModalMsg::Close));
         assert!(app.modal.is_none());
         // папка без .protoagent → модалка инициализации, имя из папки
         let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));

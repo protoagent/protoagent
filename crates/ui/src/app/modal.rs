@@ -2,10 +2,36 @@
 
 use crate::*;
 
+/// Modal and settings messages, `Msg::Modal`.
+#[derive(Debug, Clone)]
+pub enum ModalMsg {
+    Pin {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Delete {
+        project: ProjectKey,
+        session: SessionKey,
+        name: String,
+    },
+    Budget {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    Name(String),
+    Desc(String),
+    Close,
+    OpenSettings,
+    SettingsGo(SettingsPage),
+    /// back to the screen Settings was opened from
+    CloseSettings,
+    ToggleKeys,
+}
+
 impl App {
-    pub(crate) fn handle_modal(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_modal(&mut self, msg: ModalMsg) -> Task<Msg> {
         match msg {
-            Msg::ModalPin { project, session } => {
+            ModalMsg::Pin { project, session } => {
                 let name = self.name_of(&session);
                 self.fields = modal::Fields {
                     name: name.trim_start_matches("quick-").to_string(),
@@ -24,7 +50,7 @@ impl App {
                 });
                 modal_focus()
             }
-            Msg::ModalDelete {
+            ModalMsg::Delete {
                 project,
                 session,
                 name,
@@ -36,7 +62,7 @@ impl App {
                 });
                 Task::none()
             }
-            Msg::ModalBudget { project, session } => {
+            ModalMsg::Budget { project, session } => {
                 let Some((p, a)) = self.find(&session) else {
                     return Task::none();
                 };
@@ -54,15 +80,15 @@ impl App {
                 });
                 Task::none()
             }
-            Msg::ModalName(v) => {
+            ModalMsg::Name(v) => {
                 self.fields.name = v;
                 Task::none()
             }
-            Msg::ModalDesc(v) => {
+            ModalMsg::Desc(v) => {
                 self.fields.desc = v;
                 Task::none()
             }
-            Msg::OpenSettings => {
+            ModalMsg::OpenSettings => {
                 self.palette.close();
                 if !matches!(self.screen, Screen::Settings(_)) {
                     let page = Screen::Settings(SettingsPage::default());
@@ -70,29 +96,27 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::SettingsGo(page) => {
+            ModalMsg::SettingsGo(page) => {
                 self.screen = Screen::Settings(page);
                 Task::none()
             }
-            Msg::CloseSettings => {
+            ModalMsg::CloseSettings => {
                 if matches!(self.screen, Screen::Settings(_)) {
                     self.screen = std::mem::take(&mut self.settings_back);
                 }
                 Task::none()
             }
-            Msg::ToggleKeys => {
+            ModalMsg::ToggleKeys => {
                 self.modal = match self.modal {
                     Some(modal::Kind::Keys) => None,
                     _ => Some(modal::Kind::Keys),
                 };
                 Task::none()
             }
-            Msg::CloseModal => {
+            ModalMsg::Close => {
                 self.modal = None;
                 Task::none()
             }
-
-            _ => Task::none(),
         }
     }
 }

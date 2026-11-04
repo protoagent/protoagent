@@ -28,11 +28,12 @@ impl App {
                     Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
                     Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
                     Ok("compact") => Task::done(Msg::Pref(PrefMsg::ToggleDensity)),
-                    Ok("settings") => Task::done(Msg::OpenSettings),
-                    Ok("shortcuts") => Task::done(Msg::OpenSettings)
-                        .chain(Task::done(Msg::SettingsGo(SettingsPage::Shortcuts))),
+                    Ok("settings") => Task::done(Msg::Modal(ModalMsg::OpenSettings)),
+                    Ok("shortcuts") => Task::done(Msg::Modal(ModalMsg::OpenSettings)).chain(
+                        Task::done(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts))),
+                    ),
                     Ok("queue") => Task::done(Msg::Queue(QueueMsg::Toggle)),
-                    Ok("keys") => Task::done(Msg::ToggleKeys),
+                    Ok("keys") => Task::done(Msg::Modal(ModalMsg::ToggleKeys)),
                     Ok("launch") => Task::done(Msg::OpenLaunch),
                     Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
                         SessionKey::local(&d["peek:".len()..]),
@@ -74,11 +75,11 @@ impl App {
                         Task::none()
                     }
                     Ok("delete") => match self.inspected() {
-                        Some((p, a)) => Task::done(Msg::ModalDelete {
+                        Some((p, a)) => Task::done(Msg::Modal(ModalMsg::Delete {
                             project: p.key(),
                             session: p.key().session(&a.id),
                             name: a.name.clone(),
-                        }),
+                        })),
                         None => Task::none(),
                     },
                     // `term:<path>#<id>[,<id>…]`: open those sessions' terminals, one tab each

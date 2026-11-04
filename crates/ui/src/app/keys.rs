@@ -72,11 +72,11 @@ impl App {
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
             Action::Search => Some(Msg::Palette(PaletteMsg::Open)),
-            Action::KeySheet => Some(Msg::ToggleKeys),
+            Action::KeySheet => Some(Msg::Modal(ModalMsg::ToggleKeys)),
             Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
                 self.pr_key(h.action)
             }
-            Action::OpenSettings => Some(Msg::OpenSettings),
+            Action::OpenSettings => Some(Msg::Modal(ModalMsg::OpenSettings)),
             Action::ToggleRail => Some(Msg::Layout(LayoutMsg::ToggleRail)),
             Action::SplitRight => Some(Msg::SplitPane(Axis::Vertical)),
             Action::SplitDown => Some(Msg::SplitPane(Axis::Horizontal)),
@@ -162,7 +162,7 @@ impl App {
         if let (Ctx::Screen, Screen::Settings(_), Key::Named(Named::Escape)) =
             (ctx, &self.screen, &key)
         {
-            return Task::done(Msg::CloseSettings);
+            return Task::done(Msg::Modal(ModalMsg::CloseSettings));
         }
         if let (Ctx::Pr, Screen::Prs(path, _)) = (ctx, &self.screen) {
             match key {
@@ -261,7 +261,7 @@ mod tests {
         };
         let ch = |s: &str| Key::Character(s.into());
         let cases = [
-            (ch(","), M::CTRL, Msg::OpenSettings),
+            (ch(","), M::CTRL, Msg::Modal(ModalMsg::OpenSettings)),
             (ch("b"), M::CTRL, Msg::Layout(LayoutMsg::ToggleRail)),
             (ch("D"), M::CTRL | M::SHIFT, Msg::SplitPane(Axis::Vertical)),
             (
@@ -401,7 +401,7 @@ mod tests {
         let press = |app: &mut App| {
             let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT, None);
         };
-        let _ = app.update(Msg::ToggleKeys);
+        let _ = app.update(Msg::Modal(ModalMsg::ToggleKeys));
         assert!(matches!(app.modal, Some(modal::Kind::Keys)));
         press(&mut app);
         assert!(app.modal.is_none());
