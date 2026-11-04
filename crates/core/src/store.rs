@@ -219,11 +219,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// The store of `workdir` with the home from the env (`paths::home`).
-    pub fn open(workdir: &str) -> Result<Self> {
-        Self::open_in(&crate::paths::home(), workdir)
-    }
-
     pub fn open_in(home: &Path, workdir: &str) -> Result<Self> {
         let abs = std::fs::canonicalize(workdir).unwrap_or_else(|_| PathBuf::from(workdir));
         let dir = abs.join(ASSIGNMENTS_DIR);

@@ -857,7 +857,7 @@ impl App {
             }
         }
         let opened = self.ws.restore(&tabs, ui.active_tab, |path, id| {
-            project_exists(path) && Store::open(path).and_then(|s| s.get(id)).is_ok()
+            project_exists(path) && Store::open_in(home(), path).and_then(|s| s.get(id)).is_ok()
         });
         let mut projects: Vec<ProjectKey> = Vec::new();
         for (project, session) in opened {
@@ -1042,6 +1042,13 @@ fn key_msg(e: iced::Event, status: iced::event::Status) -> Option<Msg> {
     }
 }
 
+/// The protoagent home: the env is read once, on first use (in `main`, before any thread);
+/// the daemon the UI connects to (`client::sock_path`) follows the same env.
+fn home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(protoagent_core::paths::home)
+}
+
 fn main() -> iced::Result {
     termw::prof::since_start();
     // before any thread and before the daemon starts: it inherits this environment
@@ -1051,12 +1058,12 @@ fn main() -> iced::Result {
         std::env::set_var("ICED_PRESENT_MODE", PRESENT_MODE);
     }
     std::panic::set_hook(Box::new(|info| {
-        let home = protoagent_core::paths::home();
-        let _ = std::fs::create_dir_all(&home);
+        let home = home();
+        let _ = std::fs::create_dir_all(home);
         let _ = std::fs::write(home.join("ui-panic.log"), format!("PANIC: {info}\n"));
         eprintln!("PANIC: {info}");
     }));
-    protoagent_core::paths::ensure_home(&protoagent_core::paths::home()).ok();
+    protoagent_core::paths::ensure_home(home()).ok();
     iced::application(App::boot, App::update, App::view)
         .title("protoagent")
         .theme(|_: &App| iced::Theme::Dark)

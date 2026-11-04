@@ -6,8 +6,9 @@
 //! opened on [`Tunnel::sock`] is its own channel inside the one SSH session.
 //!
 //! ```no_run
-//! let node = protoagent_core::client::nodes::get("gpu-box")?;
-//! let tunnel = protoagent_core::client::tunnel::Tunnel::start(node, true);
+//! let home = protoagent_core::paths::home();
+//! let node = protoagent_core::client::nodes::get(&home, "gpu-box")?;
+//! let tunnel = protoagent_core::client::tunnel::Tunnel::start(&home, node, true);
 //! tunnel.wait_connected(std::time::Duration::from_secs(30)).map_err(|s| anyhow::anyhow!(s.word()))?;
 //! let sessions = tunnel.connect()?.list()?;
 //! # let _ = sessions;
@@ -54,14 +55,16 @@ pub struct Tunnel {
 
 impl Tunnel {
     /// Starts supervising. `saved`: the node is in `nodes.json`, and the tunnel ends once it
-    /// is removed from there; false for the add-node check.
-    pub fn start(node: Node, saved: bool) -> Tunnel {
-        let sock = nodes::local_sock(&node.id);
+    /// is removed from there; false for the add-node check. `home` holds `nodes.json` and
+    /// the local end of the tunnel.
+    pub fn start(home: &Path, node: Node, saved: bool) -> Tunnel {
+        let sock = nodes::local_sock(home, &node.id);
         let state = Arc::new(Mutex::new(NodeState::Connecting));
         let (cmd, rx) = channel();
         let sup = Supervisor {
             node: node.clone(),
             saved,
+            home: home.to_path_buf(),
             sock: sock.clone(),
             state: state.clone(),
             rx,
@@ -164,6 +167,8 @@ fn drain(err: Option<ChildStderr>) -> std::thread::JoinHandle<String> {
 struct Supervisor {
     node: Node,
     saved: bool,
+    /// where `nodes.json` is: `removed` rereads it
+    home: PathBuf,
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
     rx: Receiver<Cmd>,
@@ -181,7 +186,7 @@ impl Supervisor {
     }
 
     fn removed(&self) -> bool {
-        self.saved && nodes::list().is_ok_and(|l| !l.iter().any(|n| n.id == self.node.id))
+        self.saved && nodes::list(&self.home).is_ok_and(|l| !l.iter().any(|n| n.id == self.node.id))
     }
 
     /// Waits `d` for a command; true = go on (timeout or Retry), false = stop.

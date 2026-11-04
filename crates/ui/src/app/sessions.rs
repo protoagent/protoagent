@@ -310,7 +310,7 @@ pub(crate) fn adopt_session(
     mem_max: String,
 ) -> anyhow::Result<(String, String)> {
     if !fork {
-        let store = Store::open(path)?;
+        let store = Store::open_in(crate::home(), path)?;
         if let Some(a) = store
             .list()?
             .into_iter()

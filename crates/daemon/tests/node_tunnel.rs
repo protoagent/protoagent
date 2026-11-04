@@ -1,7 +1,8 @@
 //! M6 stage 4 without real SSH: the node is a second `protoagentd` on its own socket, and
 //! `ssh` is a fake on PATH. It answers `protoagent node-info` per test case and serves
 //! `-N -L local:remote` with a small unix-socket forwarder, so killing it is killing the tunnel.
-//! Separate file: PATH and PROTOAGENT_HOME are process-global.
+//! Separate file: PATH (the fake ssh) and HOME (inherited by the node daemon, so it stays off
+//! the developer's `~/.claude` and `~/.ssh`) are process-global.
 
 mod common;
 
@@ -12,6 +13,7 @@ use protoagent_core::client::tunnel::Tunnel;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::NewAssignment;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Child;
 use std::time::Duration;
 
@@ -77,9 +79,9 @@ impl Drop for Cleanup {
     }
 }
 
-fn steps(host: &str) -> (Vec<(Step, bool)>, Result<nodes::Node, NodeState>) {
+fn steps(home: &Path, host: &str) -> (Vec<(Step, bool)>, Result<nodes::Node, NodeState>) {
     let mut seen = Vec::new();
-    let r = nodes::check("n1", host, &mut |s, r| seen.push((s, r.is_ok())));
+    let r = nodes::check(home, "n1", host, &mut |s, r| seen.push((s, r.is_ok())));
     (seen, r)
 }
 
@@ -137,7 +139,6 @@ fn add_states_and_tunnel_reconnect() {
     for d in [&client, &node_home, &bin, &dir.join("h")] {
         std::fs::create_dir_all(d).unwrap();
     }
-    std::env::set_var("PROTOAGENT_HOME", &client);
     std::env::set_var("HOME", dir.join("h"));
     let path = format!(
         "{}:{}",
@@ -185,19 +186,19 @@ esac
 
     // the add-node steps, one failure each
     mode("denied");
-    let (s, r) = steps("mike@node");
+    let (s, r) = steps(&client, "mike@node");
     assert_eq!(s, [(Step::Ssh, false)]);
     assert!(matches!(r, Err(NodeState::AuthFailed { .. })), "{r:?}");
     mode("hostkey");
-    let (s, r) = steps("mike@node");
+    let (s, r) = steps(&client, "mike@node");
     assert_eq!(s, [(Step::Ssh, false)]);
     assert!(matches!(r, Err(NodeState::HostKeyUnknown { .. })), "{r:?}");
     mode("noproto");
-    let (s, r) = steps("mike@node");
+    let (s, r) = steps(&client, "mike@node");
     assert_eq!(s, [(Step::Ssh, true), (Step::Protoagent, false)]);
     assert!(matches!(r, Err(NodeState::NoProtoagent { .. })), "{r:?}");
     mode("old");
-    let (s, r) = steps("mike@node");
+    let (s, r) = steps(&client, "mike@node");
     assert_eq!(
         s,
         [
@@ -214,12 +215,12 @@ esac
         }
     );
     mode("ok");
-    let (s, r) = steps("mike@node");
+    let (s, r) = steps(&client, "mike@node");
     let all = [Step::Ssh, Step::Protoagent, Step::Version, Step::Socket];
     assert_eq!(s, all.map(|s| (s, true)));
     let n = r.unwrap();
     assert_eq!(n.socket, node_sock.display().to_string());
-    nodes::add(n).unwrap();
+    nodes::add(&client, n).unwrap();
     let args = std::fs::read_to_string(bin.join("ssh.args")).unwrap();
     assert!(
         args.lines()
@@ -232,7 +233,7 @@ esac
     );
 
     // a session on the node, attached through the tunnel
-    let tunnel = Tunnel::start(nodes::get("n1").unwrap(), true);
+    let tunnel = Tunnel::start(&client, nodes::get(&client, "n1").unwrap(), true);
     tunnel.wait_connected(Duration::from_secs(20)).unwrap();
     let wd = node_home.join("work");
     let agents = wd.join(".protoagent").join("agents.d");
@@ -340,7 +341,7 @@ esac
         .parse()
         .unwrap();
     assert!(alive(pid));
-    assert!(nodes::remove("n1").unwrap());
+    assert!(nodes::remove(&client, "n1").unwrap());
     wait_for("ssh killed on remove", Duration::from_secs(5), || {
         !alive(pid)
     });
