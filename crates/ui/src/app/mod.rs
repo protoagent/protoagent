@@ -28,7 +28,7 @@ pub(crate) use palette::PaletteMsg;
 pub(crate) use panes::PaneMsg;
 pub(crate) use prs::{PrMsg, PrsUi};
 pub(crate) use roles::{RoleMsg, RolesUi};
-pub(crate) use sessions::{ensure_unless_failed, step, SessionMsg};
+pub(crate) use sessions::{ensure_listed, ensure_unless_failed, step, SessionMsg};
 pub(crate) use term::TermMsg;
 pub(crate) use view::ViewMsg;
 pub(crate) use window::WindowMsg;

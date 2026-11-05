@@ -89,7 +89,7 @@ impl App {
                 self.selected = Some((project, session.clone()));
                 Task::batch([
                     perform(
-                        move || ensure_unless_failed(&d, &p2, &i2).map(|_| String::new()),
+                        move || ensure_listed(&d, &p2, &i2).map(|_| String::new()),
                         move |r| done(r, Some(session)),
                     ),
                     refresh,
@@ -429,6 +429,20 @@ pub(crate) fn ensure_unless_failed(d: &Daemon, workdir: &str, key: &str) -> anyh
     Ok(())
 }
 
+/// Opening a pane: start the session only if the daemon has none under `key`. A stopped
+/// one shows its history; only a key in the pane resumes it (termworker).
+pub(crate) fn ensure_listed(d: &Daemon, workdir: &str, key: &str) -> anyhow::Result<()> {
+    let mut c = d.connect_or_start()?;
+    if !is_listed(&c.list()?, key) {
+        protoagent_core::client::daemon::open_assignment(&mut c, workdir, key)?;
+    }
+    Ok(())
+}
+
+fn is_listed(sessions: &[protoagent_protocol::SessionInfo], name: &str) -> bool {
+    sessions.iter().any(|i| i.name == name)
+}
+
 fn has_failed(sessions: &[protoagent_protocol::SessionInfo], name: &str) -> bool {
     use protoagent_protocol::Status;
     sessions
@@ -452,6 +466,9 @@ mod tests {
         assert!(has_failed(&list, "f"));
         assert!(!has_failed(&list, "d"));
         assert!(!has_failed(&list, "new"));
+        // opening a pane leaves a stopped session as it is, starts only an unknown one
+        assert!(is_listed(&list, "d") && is_listed(&list, "f"));
+        assert!(!is_listed(&list, "new"));
     }
 
     #[test]
