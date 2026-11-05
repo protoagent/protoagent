@@ -150,6 +150,16 @@ impl App {
                 _ => Task::none(),
             };
         }
+        if self.fl.dialog.is_some() {
+            let m = match key {
+                Key::Named(Named::Escape) => FleetMsg::DialogClose,
+                Key::Named(Named::ArrowDown) => FleetMsg::Move(1),
+                Key::Named(Named::ArrowUp) => FleetMsg::Move(-1),
+                Key::Named(Named::Enter) => FleetMsg::Enter,
+                _ => return Task::none(),
+            };
+            return Task::done(Msg::Fleet(m));
+        }
         if self.modal.is_some() {
             let sheet_key = matches!(self.modal, Some(modal::Kind::Keys))
                 && typed == Key::Character("?".into());

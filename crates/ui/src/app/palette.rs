@@ -64,7 +64,36 @@ impl App {
         // разговоры агентов текущего проекта, ещё без задания
         self.palette_earlier(&mut items, &here);
         palette_view(&mut items);
+        self.palette_nodes(&mut items);
         items
+    }
+
+    /// Fleet commands: no keys of their own, only here (FLEET-DESIGN decision 4); last, so a
+    /// window without nodes lists what it did before.
+    fn palette_nodes(&self, items: &mut Vec<palette::Item>) {
+        use crate::app::FleetMsg as F;
+        let mut push = |label: String, m: F| {
+            items.push(palette::Item {
+                section: "Nodes",
+                label,
+                msg: Msg::Fleet(m),
+            })
+        };
+        push("Add node".into(), F::AddOpen);
+        if self.has_fleet() {
+            push("New session on a node…".into(), F::NewOpen);
+        }
+        for v in &self.fl.fleet.nodes {
+            let (id, host) = (v.id(), v.node.host.clone());
+            push(format!("Node {id}"), F::Open(id.clone()));
+            push(format!("Open shell on {id}"), F::Shell(host));
+            push(
+                format!("Restart daemon on {id}"),
+                F::RestartDaemon(id.clone()),
+            );
+            push(format!("Reconnect {id}"), F::Retry(id.clone()));
+            push(format!("Remove node {id}"), F::Remove(id));
+        }
     }
 
     fn palette_attention(&self, items: &mut Vec<palette::Item>) {

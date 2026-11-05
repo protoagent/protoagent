@@ -54,6 +54,7 @@ impl App {
                 .map(|_| Msg::Daemon(DaemonMsg::Tick)),
             iced::window::resize_events()
                 .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
+            iced::window::close_requests().map(|_| Msg::Window(WindowMsg::Close)),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт

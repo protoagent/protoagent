@@ -2,6 +2,7 @@
 
 mod daemon;
 mod drag;
+mod fleet;
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;
@@ -21,6 +22,7 @@ mod window;
 
 pub(crate) use daemon::{DaemonMsg, NodeView};
 pub(crate) use drag::{DragMsg, RailDrag};
+pub(crate) use fleet::{AddNode, Dialog, FleetMsg, FleetUi, ADD_INPUT, NEW_INPUT};
 pub(crate) use gh::Gh;
 pub(crate) use keys::hotkey_list;
 pub(crate) use layout::{Layout, LayoutMsg};

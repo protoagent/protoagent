@@ -1,0 +1,563 @@
+//! The fleet (M6 stage 5, docs/ui/FLEET-DESIGN.md): `nodes.json` and the tunnel states on
+//! every tick, a poll of the node screen's facts, the node actions and the add-node /
+//! remove / new-session dialogs. A node's projects, sessions and GitHub come through
+//! `App::nodes` like the local node's (`app/daemon.rs`, `app/gh.rs`).
+
+use crate::fleet::{self, Remote};
+use crate::*;
+use protoagent_core::client::nodes::{self, Node, NodeState, Step};
+use protoagent_protocol::Machine;
+
+#[derive(Debug, Clone)]
+pub enum FleetMsg {
+    /// a node's poll: latency and machine, or why it failed
+    Polled(NodeId, Result<(u64, Option<Machine>), String>),
+    /// the node screen
+    Open(NodeId),
+    /// Retry now / Test again / Reconnect tunnel
+    Retry(NodeId),
+    Menu(bool),
+    /// `ssh <host>` in a terminal window
+    Shell(String),
+    RestartDaemon(NodeId),
+    /// the remove dialog
+    Remove(NodeId),
+    RemoveConfirm(NodeId),
+    AddOpen,
+    AddHost(String),
+    AddPick(usize),
+    AddTest,
+    AddStep(u64, Step, Result<String, String>),
+    AddDone(u64, Box<Result<Node, NodeState>>),
+    AddSave,
+    NewOpen,
+    NewFilter(String),
+    NewPick(usize),
+    NewStart,
+    /// ↑↓ in a dialog
+    Move(i32),
+    /// Enter in a dialog
+    Enter,
+    DialogClose,
+    /// a pane's tunnel came back: (session, bytes of output skipped)
+    Restored(SessionKey, u64),
+    ToastClose,
+}
+
+/// What a fleet dialog holds.
+#[derive(Debug, Clone)]
+pub enum Dialog {
+    Add(AddNode),
+    Remove(NodeId),
+    NewSession { filter: String, sel: usize },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddNode {
+    pub host: String,
+    /// `~/.ssh/config` hosts: (alias, "user@host · port N")
+    pub suggestions: Vec<(String, String)>,
+    pub sel: Option<usize>,
+    /// the check in flight; answers of an older one are dropped
+    pub gen: u64,
+    pub testing: bool,
+    pub steps: Vec<(Step, Result<String, String>)>,
+    pub result: Option<Result<Node, NodeState>>,
+}
+
+/// A row of the new-session dialog: a project on a node.
+pub struct Where {
+    pub project: ProjectKey,
+    pub name: String,
+    pub host: String,
+    pub live: bool,
+}
+
+/// The fleet's part of the window.
+#[derive(Default)]
+pub struct FleetUi {
+    pub fleet: fleet::Fleet,
+    pub dialog: Option<Dialog>,
+    /// the node screen's `⋯` menu is open
+    pub menu: bool,
+    /// bottom-right note and the ticks it has left
+    pub toast: Option<(String, u8)>,
+}
+
+pub const ADD_INPUT: &str = "add-node-host";
+pub const NEW_INPUT: &str = "new-session-filter";
+/// a toast stays this many ticks (2 s each)
+const TOAST_TICKS: u8 = 3;
+
+impl App {
+    /// Show the node level in the rail: only once a remote node exists (decision 1).
+    pub fn has_fleet(&self) -> bool {
+        !self.fl.fleet.nodes.is_empty()
+    }
+
+    /// Is `node` reachable now (this machine: its daemon answers)?
+    pub fn node_live(&self, node: &NodeId) -> bool {
+        match node.is_local() {
+            true => self.local().ok,
+            false => self.fl.fleet.live(node),
+        }
+    }
+
+    /// The host shown for `node`: this machine's name, a node's id.
+    pub fn node_host(&self, node: &NodeId) -> String {
+        match node.is_local() {
+            true => fleet::hostname(),
+            false => node.to_string(),
+        }
+    }
+
+    /// What `ssh` gets for `node`.
+    pub fn node_target(&self, node: &NodeId) -> String {
+        self.fl
+            .fleet
+            .get(node)
+            .map_or_else(|| "this machine".into(), |v| v.node.host.clone())
+    }
+
+    /// The node ids in rail order: this machine, then `nodes.json`.
+    pub fn node_ids(&self) -> Vec<NodeId> {
+        std::iter::once(NodeId::local())
+            .chain(self.fl.fleet.nodes.iter().map(Remote::id))
+            .collect()
+    }
+
+    /// Every tick: follow `nodes.json` and the tunnels, poll the connected nodes.
+    pub(crate) fn fleet_tick(&mut self) -> Task<Msg> {
+        let sync = self.fl.fleet.sync();
+        for id in sync.added {
+            self.nodes.entry(id).or_default();
+        }
+        for id in &sync.removed {
+            // its projects and panes leave the window; nothing on the node changes
+            self.nodes.remove(id);
+            self.states.retain(|k, _| k.node != *id);
+            if self.screen == Screen::Node(id.clone()) {
+                self.screen = Screen::Home;
+            }
+        }
+        for (id, before, now) in sync.changed {
+            self.node_changed(&id, &before, &now);
+        }
+        if let Some((_, n)) = &mut self.fl.toast {
+            match n.checked_sub(1) {
+                Some(left) => *n = left,
+                None => self.fl.toast = None,
+            }
+        }
+        let mut tasks = Vec::new();
+        for v in &mut self.fl.fleet.nodes {
+            if !v.live() || v.busy {
+                continue;
+            }
+            v.busy = true;
+            let (id, d) = (v.id(), Daemon::for_node(&v.id()));
+            tasks.push(perform(
+                move || fleet::poll(&d).map_err(|e| format!("{e:#}")),
+                move |r| Msg::Fleet(FleetMsg::Polled(id, r)),
+            ));
+        }
+        if self.screen == Screen::Node(NodeId::local()) {
+            let d = Daemon::local();
+            tasks.push(perform(
+                move || fleet::poll(&d).map_err(|e| format!("{e:#}")),
+                |r| Msg::Fleet(FleetMsg::Polled(NodeId::local(), r)),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// A node went away or came back: an event, and one notification when it took waiting
+    /// sessions with it (they leave `needs_me`, so the header no longer counts them).
+    fn node_changed(&mut self, id: &NodeId, before: &NodeState, now: &NodeState) {
+        let up = *now == NodeState::Connected;
+        if *before == NodeState::Connected && !up {
+            let waiting = self
+                .node(id)
+                .sessions
+                .iter()
+                .filter(|s| !s.waiting_since.is_empty())
+                .count();
+            let text = format!("{id} is {}: {}", now.word(), now.detail());
+            self.push_event(&text, None);
+            if waiting > 0 && self.prefs.notify {
+                protoagent_sys::notify(&format!(
+                    "{id} is {} · {waiting} waiting session{} cannot be answered until it is back",
+                    now.word(),
+                    if waiting == 1 { "" } else { "s" }
+                ));
+            }
+        } else if up {
+            self.push_event(&format!("{id} connected"), None);
+        }
+    }
+
+    pub(crate) fn handle_fleet(&mut self, msg: FleetMsg) -> Task<Msg> {
+        match msg {
+            FleetMsg::Polled(id, r) => {
+                if id.is_local() {
+                    self.fl.fleet.local_machine = r.ok().and_then(|(_, m)| m);
+                } else if let Some(v) = self.fl.fleet.get_mut(&id) {
+                    v.busy = false;
+                    // Err: the tunnel dropped mid-poll; its state says so, the last data stays
+                    if let Ok((ms, m)) = r {
+                        v.latency_ms = ms;
+                        v.machine = m;
+                        v.seen = data::now_secs();
+                    }
+                }
+            }
+            FleetMsg::Open(id) => {
+                self.fl.menu = false;
+                self.queue.overlay = Overlay::Closed;
+                self.screen = Screen::Node(id);
+            }
+            FleetMsg::Retry(id) => {
+                self.fl.menu = false;
+                if let Some(t) = crate::daemon::tunnel(&id) {
+                    t.retry_now();
+                }
+            }
+            FleetMsg::Menu(open) => self.fl.menu = open,
+            FleetMsg::Shell(host) => {
+                self.fl.menu = false;
+                if let Err(e) = fleet::open_shell(&host) {
+                    self.push_event(&format!("{e:#}"), None);
+                }
+            }
+            FleetMsg::RestartDaemon(id) => {
+                self.fl.menu = false;
+                if id.is_local() {
+                    return Task::done(Msg::Daemon(DaemonMsg::Restart));
+                }
+                self.push_event(
+                    &format!("restarting the daemon on {id}… sessions pause, then resume"),
+                    None,
+                );
+                let d = Daemon::for_node(&id);
+                return perform(
+                    move || {
+                        d.restart()
+                            .map(|_| format!("daemon on {} restarted; sessions resume", d.node()))
+                    },
+                    |r| done(r, None),
+                );
+            }
+            FleetMsg::Remove(id) => {
+                self.fl.menu = false;
+                self.fl.dialog = Some(Dialog::Remove(id));
+            }
+            FleetMsg::RemoveConfirm(id) => {
+                self.fl.dialog = None;
+                match nodes::remove(crate::home(), id.as_str()) {
+                    Ok(_) => {
+                        self.push_event(&format!("removed node {id}; nothing on it changed"), None);
+                        return self.fleet_tick();
+                    }
+                    Err(e) => self.push_event(&format!("remove node: {e:#}"), None),
+                }
+            }
+            FleetMsg::AddOpen => {
+                self.palette.close();
+                let suggestions = fleet::ssh_config_hosts();
+                let sel = suggestions.iter().position(|(h, _)| !self.is_node(h));
+                self.fl.dialog = Some(Dialog::Add(AddNode {
+                    host: sel.map(|i| suggestions[i].0.clone()).unwrap_or_default(),
+                    suggestions,
+                    sel,
+                    ..Default::default()
+                }));
+                return iced::widget::operation::focus(ADD_INPUT);
+            }
+            FleetMsg::AddHost(h) => {
+                if let Some(Dialog::Add(a)) = &mut self.fl.dialog {
+                    a.host = h.trim().to_string();
+                    a.sel = a.suggestions.iter().position(|(x, _)| *x == a.host);
+                    a.result = None;
+                    a.steps.clear();
+                    a.testing = false;
+                }
+            }
+            FleetMsg::AddPick(i) => {
+                let pick = match &self.fl.dialog {
+                    Some(Dialog::Add(a)) => a.suggestions.get(i).map(|s| s.0.clone()),
+                    _ => None,
+                };
+                if let Some(h) = pick.filter(|h| !self.is_node(h)) {
+                    return self.handle_fleet(FleetMsg::AddHost(h));
+                }
+            }
+            FleetMsg::AddTest => {
+                let Some(Dialog::Add(a)) = &mut self.fl.dialog else {
+                    return Task::none();
+                };
+                if a.host.is_empty() || a.testing {
+                    return Task::none();
+                }
+                a.gen += 1;
+                a.testing = true;
+                a.steps.clear();
+                a.result = None;
+                return run_check(a.gen, fleet::id_for(&a.host), a.host.clone());
+            }
+            FleetMsg::AddStep(gen, step, r) => {
+                if let Some(Dialog::Add(a)) = &mut self.fl.dialog {
+                    if a.gen == gen {
+                        a.steps.push((step, r));
+                    }
+                }
+            }
+            FleetMsg::AddDone(gen, r) => {
+                if let Some(Dialog::Add(a)) = &mut self.fl.dialog {
+                    if a.gen == gen {
+                        a.testing = false;
+                        a.result = Some(*r);
+                    }
+                }
+            }
+            FleetMsg::AddSave => {
+                let Some(Dialog::Add(AddNode {
+                    result: Some(Ok(node)),
+                    ..
+                })) = &self.fl.dialog
+                else {
+                    return Task::none();
+                };
+                let id = NodeId::new(&node.id);
+                match nodes::add(crate::home(), node.clone()) {
+                    Ok(()) => {
+                        self.fl.dialog = None;
+                        self.push_event(&format!("added node {id}"), None);
+                        self.screen = Screen::Node(id);
+                        return self.fleet_tick();
+                    }
+                    Err(e) => self.push_event(&format!("add node: {e:#}"), None),
+                }
+            }
+            FleetMsg::NewOpen => {
+                self.palette.close();
+                let cur = self.current_project();
+                let sel = self
+                    .new_session_rows("")
+                    .iter()
+                    .position(|w| Some(&w.project) == cur.as_ref())
+                    .unwrap_or(0);
+                self.fl.dialog = Some(Dialog::NewSession {
+                    filter: String::new(),
+                    sel,
+                });
+                return iced::widget::operation::focus(NEW_INPUT);
+            }
+            FleetMsg::NewFilter(f) => {
+                if let Some(Dialog::NewSession { filter, sel }) = &mut self.fl.dialog {
+                    *filter = f;
+                    *sel = 0;
+                }
+            }
+            FleetMsg::NewPick(i) => {
+                if let Some(Dialog::NewSession { sel, .. }) = &mut self.fl.dialog {
+                    *sel = i;
+                }
+            }
+            FleetMsg::NewStart => {
+                let Some(Dialog::NewSession { filter, sel }) = &self.fl.dialog else {
+                    return Task::none();
+                };
+                let rows = self.new_session_rows(filter);
+                let Some(w) = rows.get(*sel).filter(|w| w.live) else {
+                    return Task::none();
+                };
+                let msg = Msg::Session(SessionMsg::NewAdhoc {
+                    project: w.project.clone(),
+                    agent: self.new_agent.clone(),
+                });
+                self.fl.dialog = None;
+                return Task::done(msg);
+            }
+            FleetMsg::Move(d) => match &self.fl.dialog {
+                Some(Dialog::Add(a)) => {
+                    let n = a.suggestions.len() as i32;
+                    let mut i = a.sel.map_or(-1, |i| i as i32);
+                    // skip hosts that are nodes already
+                    for _ in 0..n {
+                        i = (i + d).rem_euclid(n);
+                        if !self.is_node(&a.suggestions[i as usize].0) {
+                            return self.handle_fleet(FleetMsg::AddPick(i as usize));
+                        }
+                    }
+                }
+                Some(Dialog::NewSession { filter, sel }) => {
+                    // unreachable nodes stay visible but are skipped
+                    let live: Vec<usize> = (self.new_session_rows(filter).iter().enumerate())
+                        .filter(|(_, w)| w.live)
+                        .map(|(i, _)| i)
+                        .collect();
+                    let at = live.iter().position(|i| i == sel).map_or(-1, |p| p as i32);
+                    let to = (at + d).clamp(0, live.len() as i32 - 1);
+                    if let Some(&i) = usize::try_from(to).ok().and_then(|t| live.get(t)) {
+                        return self.handle_fleet(FleetMsg::NewPick(i));
+                    }
+                }
+                _ => {}
+            },
+            FleetMsg::Enter => match &self.fl.dialog {
+                Some(Dialog::Add(a)) if matches!(a.result, Some(Ok(_))) => {
+                    return self.handle_fleet(FleetMsg::AddSave)
+                }
+                Some(Dialog::Add(_)) => return self.handle_fleet(FleetMsg::AddTest),
+                Some(Dialog::Remove(id)) => {
+                    let id = id.clone();
+                    return self.handle_fleet(FleetMsg::RemoveConfirm(id));
+                }
+                Some(Dialog::NewSession { .. }) => return self.handle_fleet(FleetMsg::NewStart),
+                None => {}
+            },
+            FleetMsg::DialogClose => self.fl.dialog = None,
+            FleetMsg::Restored(session, skipped) => {
+                if !session.node.is_local() {
+                    let mut text = format!("Back on {} · screen restored", session.node);
+                    if skipped > 0 {
+                        let mb = skipped as f64 / 1024.0 / 1024.0;
+                        text += &format!(", {mb:.1} MB of output skipped");
+                    }
+                    self.fl.toast = Some((text, TOAST_TICKS));
+                }
+            }
+            FleetMsg::ToastClose => self.fl.toast = None,
+        }
+        Task::none()
+    }
+
+    /// `host` is a node already (the add dialog greys it out).
+    pub fn is_node(&self, host: &str) -> bool {
+        self.fl.fleet.nodes.iter().any(|v| v.node.host == host)
+    }
+
+    /// "project on node" rows of the new-session dialog: this machine first, then the nodes;
+    /// `filter` matches the project name, its path or the node.
+    pub fn new_session_rows(&self, filter: &str) -> Vec<Where> {
+        let q = filter.to_lowercase();
+        let mut out = Vec::new();
+        for node in self.node_ids() {
+            let (host, live) = (self.node_host(&node), self.node_live(&node));
+            for c in self.rail_cards().into_iter().filter(|c| c.node == node) {
+                let hit = [&c.name, &c.path, &host]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&q));
+                if hit {
+                    out.push(Where {
+                        project: c.key(),
+                        name: c.name.clone(),
+                        host: host.clone(),
+                        live,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `nodes::check` off the UI thread; every finished step is a message, then the result.
+fn run_check(gen: u64, id: String, host: String) -> Task<Msg> {
+    Task::run(
+        iced::stream::channel(
+            8,
+            move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+                use iced::futures::SinkExt;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+                std::thread::spawn(move || {
+                    let tx2 = tx.clone();
+                    let r = nodes::check(crate::home(), &id, &host, &mut |step, r| {
+                        let r = r.map_err(|st| st.word().to_string());
+                        let _ = tx2.send(Msg::Fleet(FleetMsg::AddStep(gen, step, r)));
+                    });
+                    let _ = tx.send(Msg::Fleet(FleetMsg::AddDone(gen, Box::new(r))));
+                });
+                while let Some(m) = rx.recv().await {
+                    if out.send(m).await.is_err() {
+                        return;
+                    }
+                }
+            },
+        ),
+        |m| m,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(node: &NodeId, path: &str, name: &str) -> data::HomeCard {
+        data::HomeCard {
+            node: node.clone(),
+            path: path.into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A node with no tunnel in this window reads as unreachable: its rows stay, inactive,
+    /// and ↑↓ skips them.
+    #[test]
+    fn new_session_rows_keep_down_nodes_but_skip_them() {
+        let mut app = App::default();
+        let gpu = NodeId::new("gpu");
+        app.fl.fleet.nodes.push(Remote {
+            node: Node {
+                id: "gpu".into(),
+                host: "mike@gpu".into(),
+                socket: "/s".into(),
+            },
+            state: NodeState::offline("gone"),
+            latency_ms: 0,
+            machine: None,
+            seen: 0,
+            busy: false,
+        });
+        app.local_node().ok = true;
+        app.local_node().home.cards = vec![card(&NodeId::local(), "/a", "alpha")];
+        app.nodes.entry(gpu.clone()).or_default().home.cards = vec![card(&gpu, "/r", "ranker")];
+        let rows = app.new_session_rows("");
+        let got: Vec<_> = rows.iter().map(|w| (w.name.as_str(), w.live)).collect();
+        assert_eq!(got, [("alpha", true), ("ranker", false)]);
+        assert_eq!(app.new_session_rows("gpu").len(), 1, "matches the node");
+        app.fl.dialog = Some(Dialog::NewSession {
+            filter: String::new(),
+            sel: 0,
+        });
+        let _ = app.handle_fleet(FleetMsg::Move(1));
+        assert!(matches!(
+            app.fl.dialog,
+            Some(Dialog::NewSession { sel: 0, .. })
+        ));
+        // Enter on a dead row starts nothing and keeps the dialog
+        app.fl.dialog = Some(Dialog::NewSession {
+            filter: String::new(),
+            sel: 1,
+        });
+        let _ = app.handle_fleet(FleetMsg::NewStart);
+        assert!(app.fl.dialog.is_some());
+    }
+
+    #[test]
+    fn restored_toast_only_for_a_node() {
+        let mut app = App::default();
+        let _ = app.handle_fleet(FleetMsg::Restored(SessionKey::local("a"), 0));
+        assert!(app.fl.toast.is_none());
+        let s = SessionKey {
+            node: NodeId::new("gpu"),
+            id: "a".into(),
+        };
+        let _ = app.handle_fleet(FleetMsg::Restored(s, 3 * 1024 * 1024 / 2));
+        assert_eq!(
+            app.fl.toast.as_ref().map(|t| t.0.as_str()),
+            Some("Back on gpu · screen restored, 1.5 MB of output skipped")
+        );
+    }
+}

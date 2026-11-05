@@ -2,6 +2,17 @@
 
 use crate::*;
 
+/// A screenshot spec's project: `@<node>:<path>` on a node, else a local path.
+fn shot_key(spec: &str) -> ProjectKey {
+    match spec.strip_prefix('@').and_then(|r| r.split_once(':')) {
+        Some((node, path)) => ProjectKey {
+            node: NodeId::new(node),
+            path: path.into(),
+        },
+        None => ProjectKey::local(spec),
+    }
+}
+
 /// Window and OS messages, `Msg::Window`.
 #[derive(Debug, Clone)]
 pub enum WindowMsg {
@@ -11,6 +22,8 @@ pub enum WindowMsg {
     ShotTake,
     Shot(iced::window::Screenshot),
     RestartUi,
+    /// the window's close button: the tunnels end first (`daemon::drop_tunnels`)
+    Close,
 }
 
 impl App {
@@ -33,7 +46,7 @@ impl App {
 
             WindowMsg::ShotNow => {
                 // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
-                // the specs name the local node's paths and ids
+                // the specs name the local node's paths and ids; `@<node>:<path>` a node's
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
                     Ok("palette") => Task::done(Msg::Palette(PaletteMsg::Open)),
                     Ok("resources") => {
@@ -53,6 +66,28 @@ impl App {
                     Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
                         SessionKey::local(&d["peek:".len()..]),
                     ))),
+                    // fleet: `node:<id>`, `menu:<id>`, `remove:<id>`, `add[:<host>]` (tests
+                    // it), `new`
+                    Ok(d) if d.starts_with("node:") || d.starts_with("menu:") => {
+                        let open = Task::done(Msg::Fleet(FleetMsg::Open(NodeId::new(&d[5..]))));
+                        match d.starts_with("menu:") {
+                            true => open.chain(Task::done(Msg::Fleet(FleetMsg::Menu(true)))),
+                            false => open,
+                        }
+                    }
+                    Ok(d) if d.starts_with("remove:") => {
+                        let id = NodeId::new(&d["remove:".len()..]);
+                        Task::done(Msg::Fleet(FleetMsg::Open(id.clone())))
+                            .chain(Task::done(Msg::Fleet(FleetMsg::Remove(id))))
+                    }
+                    Ok("add") => Task::done(Msg::Fleet(FleetMsg::AddOpen)),
+                    Ok(d) if d.starts_with("add:") => {
+                        let host = d["add:".len()..].to_string();
+                        Task::done(Msg::Fleet(FleetMsg::AddOpen))
+                            .chain(Task::done(Msg::Fleet(FleetMsg::AddHost(host))))
+                            .chain(Task::done(Msg::Fleet(FleetMsg::AddTest)))
+                    }
+                    Ok("new") => Task::done(Msg::Fleet(FleetMsg::NewOpen)),
                     Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
                         let (tab, path) = d.split_once(':').unwrap_or((d, ""));
                         let tab = if tab == "roles" {
@@ -60,7 +95,7 @@ impl App {
                         } else {
                             ProjectTab::History
                         };
-                        Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(path))))
+                        Task::done(Msg::Nav(NavMsg::OpenProject(shot_key(path))))
                             .chain(Task::done(Msg::View(ViewMsg::ProjectTab(tab))))
                     }
                     // `prs:<path>#<id>`: the PR screen of a session
@@ -100,10 +135,11 @@ impl App {
                     // `term:<path>#<id>[,<id>…]`: open those sessions' terminals, one tab each
                     Ok(d) if d.starts_with("term:") => {
                         let (path, ids) = d["term:".len()..].split_once('#').unwrap_or(("", ""));
+                        let project = shot_key(path);
                         Task::batch(ids.split(',').map(|id| {
                             Task::done(Msg::Session(SessionMsg::OpenTerminal {
-                                project: ProjectKey::local(path),
-                                session: SessionKey::local(id),
+                                project: project.clone(),
+                                session: project.session(id),
                             }))
                         }))
                     }
@@ -112,7 +148,7 @@ impl App {
                         let (path, id) = d["project:".len()..]
                             .split_once('#')
                             .unwrap_or((&d["project:".len()..], ""));
-                        let project = ProjectKey::local(path);
+                        let project = shot_key(path);
                         let open = Task::done(Msg::Nav(NavMsg::OpenProject(project.clone())));
                         if id.is_empty() {
                             open
@@ -148,7 +184,10 @@ impl App {
                     use std::os::unix::process::CommandExt;
                     std::process::Command::new(exe).process_group(0).spawn()
                 }) {
-                    Ok(_) => iced::exit(),
+                    Ok(_) => {
+                        crate::daemon::drop_tunnels();
+                        iced::exit()
+                    }
                     Err(e) => {
                         self.push_event(&format!("restart UI: {e}"), None);
                         Task::none()
@@ -162,6 +201,11 @@ impl App {
                 if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
                     save_ppm(&path, &s);
                 }
+                crate::daemon::drop_tunnels();
+                iced::exit()
+            }
+            WindowMsg::Close => {
+                crate::daemon::drop_tunnels();
                 iced::exit()
             }
         }

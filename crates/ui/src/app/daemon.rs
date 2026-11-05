@@ -132,7 +132,13 @@ impl App {
                 if list.is_none() {
                     n.projects_gen = None; // back to polling until the watch is back
                 }
-                n.sessions = list.unwrap_or_default();
+                // a node away keeps its last known sessions (FLEET-DESIGN decision 4); the
+                // local daemon down has none
+                match list {
+                    Some(l) => n.sessions = l,
+                    None if node.is_local() => n.sessions.clear(),
+                    None => return Task::none(),
+                }
                 self.notify_transitions(&node);
                 let Some(n) = self.nodes.get_mut(&node) else {
                     return Task::none();
@@ -146,7 +152,10 @@ impl App {
             DaemonMsg::HomeLoaded(node, h) => {
                 if let Some(n) = self.nodes.get_mut(&node) {
                     n.ok = h.daemon_ok;
-                    n.home = h;
+                    // a node away keeps its last known projects in the rail, dimmed
+                    if h.daemon_ok || node.is_local() {
+                        n.home = h;
+                    }
                 }
                 Task::none()
             }
@@ -205,8 +214,15 @@ mod tests {
         let other = NodeId::new("box");
         app.nodes.insert(other.clone(), NodeView::default());
         let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), Some(Vec::new())));
+        let s = protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            ..Default::default()
+        };
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), Some(vec![s])));
         let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), None));
         assert!(app.local().ok && !app.node(&other).ok);
+        // a node away keeps its last known sessions; the local daemon down has none
+        assert_eq!(app.node(&other).sessions.len(), 1);
         // a node the window does not hold reads as down and is not added
         let gone = NodeId::new("gone");
         let _ = app.handle_daemon(DaemonMsg::Sessions(gone.clone(), Some(Vec::new())));

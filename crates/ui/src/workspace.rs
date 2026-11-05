@@ -205,7 +205,9 @@ impl Workspace {
     fn save_node(&self, grid: &pane_grid::State<SessionKey>, node: &pane_grid::Node) -> SavedNode {
         match node {
             pane_grid::Node::Pane(p) => {
-                let t = grid.get(*p).and_then(|key| self.terms.get(key));
+                // a node's pane saves empty (ui.json holds local paths) and is not restored
+                let t = (grid.get(*p).and_then(|key| self.terms.get(key)))
+                    .filter(|t| t.session.node.is_local());
                 SavedNode::Pane {
                     path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
                     id: t.map(|t| t.session.id.clone()).unwrap_or_default(),

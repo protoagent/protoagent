@@ -77,3 +77,27 @@ pub fn state_word<'a>(s: SessionState) -> Text<'a> {
     };
     semi(s.label(), T_META, c)
 }
+
+/// How a node state reads (docs/ui/FLEET-DESIGN.md §3): healthy, passing or expected
+/// (connecting, offline: neutral, a laptop asleep must not turn red), or the user must act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeTone {
+    Ok,
+    Quiet,
+    Err,
+}
+
+/// The node's StateMark: ● OK, · done, ◆ error.
+pub fn node_mark<'a, M: 'a>(tone: NodeTone) -> Element<'a, M> {
+    mark(match tone {
+        NodeTone::Ok => MarkKind::Ok,
+        NodeTone::Quiet => MarkKind::State(SessionState::Done),
+        NodeTone::Err => MarkKind::State(SessionState::Error),
+    })
+}
+
+/// The node's state word: coloured only when the user must act.
+pub fn node_word<'a>(s: impl Into<String>, tone: NodeTone) -> Text<'a> {
+    let c = if tone == NodeTone::Err { ERR_T } else { FG_3 };
+    semi(s, T_META, c)
+}

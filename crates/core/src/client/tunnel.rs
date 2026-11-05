@@ -15,7 +15,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
-use crate::client::nodes::{self, Node, NodeState};
+use crate::client::nodes::{self, Node, NodeInfo, NodeState};
 use anyhow::{bail, Result};
 use protoagent_protocol::client::Connection;
 use std::io::Read;
@@ -47,8 +47,10 @@ enum Cmd {
 
 pub struct Tunnel {
     id: String,
+    host: String,
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
+    info: Arc<Mutex<Option<NodeInfo>>>,
     cmd: Sender<Cmd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -60,6 +62,7 @@ impl Tunnel {
     pub fn start(home: &Path, node: Node, saved: bool) -> Tunnel {
         let sock = nodes::local_sock(home, &node.id);
         let state = Arc::new(Mutex::new(NodeState::Connecting));
+        let info = Arc::new(Mutex::new(None));
         let (cmd, rx) = channel();
         let sup = Supervisor {
             node: node.clone(),
@@ -67,6 +70,7 @@ impl Tunnel {
             home: home.to_path_buf(),
             sock: sock.clone(),
             state: state.clone(),
+            info: info.clone(),
             rx,
         };
         let thread = std::thread::Builder::new()
@@ -75,8 +79,10 @@ impl Tunnel {
             .ok();
         Tunnel {
             id: node.id,
+            host: node.host,
             sock,
             state,
+            info,
             cmd,
             thread,
         }
@@ -89,6 +95,17 @@ impl Tunnel {
 
     pub fn state(&self) -> NodeState {
         self.state.lock().unwrap().clone()
+    }
+
+    /// What `ssh` gets for this node.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// What the node said on the last connect (its version); None until a probe passed, or
+    /// while another process keeps the tunnel up.
+    pub fn info(&self) -> Option<NodeInfo> {
+        self.info.lock().unwrap().clone()
     }
 
     /// "Retry now" / "Test again": skip the backoff, or retry a state that waits for the user.
@@ -171,6 +188,7 @@ struct Supervisor {
     home: PathBuf,
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
+    info: Arc<Mutex<Option<NodeInfo>>>,
     rx: Receiver<Cmd>,
 }
 
@@ -242,7 +260,10 @@ impl Supervisor {
             return self.follow_shared();
         }
         let info = match nodes::probe(&self.node.host, &mut |_, _| {}) {
-            Ok(i) => i,
+            Ok(i) => {
+                *self.info.lock().unwrap() = Some(i.clone());
+                i
+            }
             Err(state) => {
                 return End::Failed {
                     state,

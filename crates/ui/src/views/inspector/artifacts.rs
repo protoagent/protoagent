@@ -44,6 +44,42 @@ pub(super) fn artifacts<'a>(
     let show = |k: &str| filter.is_none_or(|f| f == k);
 
     let mut col = column![].spacing(SP2);
+    // a remote session: where it runs is the first artifact (FLEET-DESIGN decision 5)
+    let node = &p.key().node;
+    if !node.is_local() {
+        let state = app
+            .fl
+            .fleet
+            .get(node)
+            .map_or("removed".into(), |v| match v.live() {
+                true => format!("{} ms", v.latency_ms),
+                false => v.state.word().to_string(),
+            });
+        let wd = if a.worktree.is_empty() {
+            a.cwd()
+        } else {
+            &a.worktree
+        };
+        col = col.push(boxed_list(vec![list_row(
+            t("⌂", T_BODY, FG_2).into(),
+            row![
+                t("Runs on", T_BODY, FG),
+                t(node.to_string(), T_BODY, FG).font(MONO)
+            ]
+            .spacing(SP_S)
+            .into(),
+            Some(
+                row![
+                    t(state, T_META, FG_3),
+                    fit(wd.to_string(), T_META, FG_3, MONO)
+                ]
+                .spacing(SP2)
+                .into(),
+            ),
+            t("›", T_BODY, FG_3).into(),
+            Msg::Fleet(crate::FleetMsg::Open(node.clone())),
+        )]));
+    }
     if kinds.len() > 1 {
         let mut chips = row![chip(
             "All",

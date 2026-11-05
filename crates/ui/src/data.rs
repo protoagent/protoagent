@@ -1,7 +1,7 @@
 //! Screen data read from the daemon (projects, sessions, agent history) and time helpers.
 //! Everything here blocks: it runs inside `Task::perform`.
 
-use crate::ProjectKey;
+use crate::{NodeId, ProjectKey};
 use protoagent_core::project::ProjectSummary;
 use protoagent_core::store::{Assignment, ProjectInfo};
 use protoagent_protocol::SessionInfo;
@@ -23,6 +23,8 @@ pub struct ProfileInfo {
 
 #[derive(Default, Clone, Debug)]
 pub struct ProjectState {
+    /// the node whose daemon serves it
+    pub node: NodeId,
     pub path: String,
     pub info: ProjectInfo,
     pub assignments: Vec<Assignment>,
@@ -50,9 +52,12 @@ pub struct ProjectState {
 }
 
 impl ProjectState {
-    /// This project's key: projects come from the local daemon only (stage 5 adds the node).
+    /// This project's key: its node and its path there.
     pub fn key(&self) -> ProjectKey {
-        ProjectKey::local(&self.path)
+        ProjectKey {
+            node: self.node.clone(),
+            path: self.path.clone(),
+        }
     }
     /// One of the five session states for the status dot and the state word.
     pub fn dot_status(&self, a: &Assignment) -> SessionState {
@@ -85,6 +90,8 @@ impl ProjectState {
 /// Карточка проекта на Home / пункт рельса.
 #[derive(Debug, Clone, Default)]
 pub struct HomeCard {
+    /// the node whose daemon listed it
+    pub node: NodeId,
     pub path: String,
     pub name: String,
     pub desc: String,
@@ -109,9 +116,12 @@ pub struct HomeData {
 }
 
 impl HomeCard {
-    /// The card's project: read from the local daemon, like `ProjectState::key`.
+    /// The card's project, like `ProjectState::key`.
     pub fn key(&self) -> ProjectKey {
-        ProjectKey::local(&self.path)
+        ProjectKey {
+            node: self.node.clone(),
+            path: self.path.clone(),
+        }
     }
 }
 
@@ -156,18 +166,22 @@ pub fn load_home(d: &crate::Daemon, daemon: Vec<SessionInfo>) -> HomeData {
             Err(e) => (Vec::new(), daemon_ok.then(|| format!("{e:#}"))),
         };
     HomeData {
-        cards: projects.into_iter().map(|p| card(p, &daemon)).collect(),
+        cards: projects
+            .into_iter()
+            .map(|p| card(d.node(), p, &daemon))
+            .collect(),
         daemon_ok,
         health,
         projects_error,
     }
 }
 
-fn card(p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
+fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
     let list = p.assignments;
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
     let in_state = |s| count_state(&list, daemon, s);
     HomeCard {
+        node: node.clone(),
         opened: if p.general {
             "".into()
         } else {
@@ -220,7 +234,12 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
     let snap = d
         .connect()
         .and_then(|mut c| protoagent_core::client::daemon::project(&mut c, path, open))?;
-    let (history, titles) = agent_history(&snap.profiles, &snap.path, &snap.assignments);
+    // agent stores are files of this machine: a node's history is not read from here
+    let (history, titles) = if d.node().is_local() {
+        agent_history(&snap.profiles, &snap.path, &snap.assignments)
+    } else {
+        Default::default()
+    };
     let profiles = snap
         .profiles
         .into_iter()
@@ -236,6 +255,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         })
         .collect();
     Ok(ProjectState {
+        node: d.node().clone(),
         path: snap.path,
         info: snap.info,
         assignments: snap.assignments,

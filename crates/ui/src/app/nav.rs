@@ -32,7 +32,9 @@ impl App {
                 data::general_path(),
             )))),
             NavMsg::OpenProject(project) => {
-                if !project_exists(&project.path) && project.path != data::general_path() {
+                // a node's folders are not readable here: its daemon validates the path
+                let local = project.node.is_local();
+                if local && !project_exists(&project.path) && project.path != data::general_path() {
                     self.fields = modal::Fields {
                         name: std::path::Path::new(&project.path)
                             .file_name()

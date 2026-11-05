@@ -336,7 +336,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 /// The `.lsum` tags of the launch settings: (text, risky). Mockup `renderLaunch`.
-fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
+pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
     let claude = persist::claude_only(agent);
     let mut v = Vec::new();
     if claude && !o.model.is_empty() {
@@ -364,7 +364,7 @@ fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
     v
 }
 
-fn pill<'a>(l: String, risk: bool) -> El<'a> {
+pub(super) fn pill<'a>(l: String, risk: bool) -> El<'a> {
     boxed(
         t(l, T_META, if risk { FG } else { FG_2 }),
         Color::TRANSPARENT,
@@ -376,7 +376,7 @@ fn pill<'a>(l: String, risk: bool) -> El<'a> {
 }
 
 /// `.lhead`: a section label with an action on the right
-fn lhead<'a>(l: &str, right: El<'a>) -> El<'a> {
+pub(super) fn lhead<'a>(l: &str, right: El<'a>) -> El<'a> {
     container(row![label(l.to_string()), space::horizontal(), right].align_y(Alignment::Center))
         .padding(Padding {
             top: SP3,
