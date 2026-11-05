@@ -1,0 +1,162 @@
+{
+  "v": 1,
+  "id": "20261105-100000-feature",
+  "pipeline": {
+    "name": "feature",
+    "description": "plan → approve → code → lint/test → PR → CI",
+    "worktree": true,
+    "max_minutes": 240,
+    "step": [
+      {
+        "id": "plan",
+        "role": "planner"
+      },
+      {
+        "id": "approve-plan",
+        "gate": "Approve the plan?"
+      },
+      {
+        "id": "code",
+        "agent": "claude",
+        "args": [
+          "--model",
+          "opus",
+          "--permission-mode",
+          "acceptEdits"
+        ],
+        "prompt": "Implement the plan in {handoff}. Task: {task}",
+        "mem_max": ""
+      },
+      {
+        "id": "lint",
+        "run": "cargo clippy --all-targets -- -D warnings",
+        "on_fail": "code",
+        "max_attempts": 3
+      },
+      {
+        "id": "test",
+        "run": ".protoagent/steps/test.sh",
+        "timeout": "20m",
+        "on_fail": "code",
+        "max_attempts": 3
+      },
+      {
+        "id": "pr",
+        "role": "pr-writer"
+      },
+      {
+        "id": "ci",
+        "run": "gh pr checks --watch --fail-fast",
+        "on_fail": "code",
+        "max_attempts": 3
+      }
+    ]
+  },
+  "roles": [
+    {
+      "id": "planner",
+      "name": "Planner",
+      "agent": "claude",
+      "prompt": "Write a plan for {task}.",
+      "args": [
+        "--permission-mode",
+        "plan"
+      ],
+      "worktree": false,
+      "mem_max": "",
+      "star": false,
+      "last_run_at": ""
+    },
+    {
+      "id": "pr-writer",
+      "name": "PR writer",
+      "agent": "claude",
+      "prompt": "Open a PR.",
+      "args": [],
+      "worktree": false,
+      "mem_max": "",
+      "star": false,
+      "last_run_at": ""
+    }
+  ],
+  "workdir": "/home/user/proj",
+  "worktree": "/home/user/proj/.protoagent/worktrees/pa-add-json-flag",
+  "branch": "pa/add-json-flag",
+  "state": "done",
+  "cursor": 6,
+  "steps": [
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": "a-plan",
+      "ended_at": "2026-11-05T10:10:00Z"
+    },
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": null,
+      "ended_at": "2026-11-05T10:12:00Z"
+    },
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": "a-code",
+      "ended_at": "2026-11-05T10:40:00Z"
+    },
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": "a-lint",
+      "ended_at": "2026-11-05T10:42:00Z"
+    },
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": "a-test",
+      "ended_at": "2026-11-05T10:50:00Z"
+    },
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": "a-pr",
+      "ended_at": "2026-11-05T10:55:00Z"
+    },
+    {
+      "attempt": 0,
+      "state": "done",
+      "assignment": "a-ci",
+      "ended_at": "2026-11-05T11:05:00Z"
+    }
+  ],
+  "history": [
+    {
+      "at": "2026-11-05T10:00:00Z",
+      "step": "plan",
+      "attempt": 0,
+      "event": "started",
+      "detail": ""
+    },
+    {
+      "at": "2026-11-05T10:10:00Z",
+      "step": "plan",
+      "attempt": 0,
+      "event": "handoff",
+      "detail": ""
+    },
+    {
+      "at": "2026-11-05T10:12:00Z",
+      "step": "approve-plan",
+      "attempt": 0,
+      "event": "approved",
+      "detail": ""
+    },
+    {
+      "at": "2026-11-05T10:40:00Z",
+      "step": "code",
+      "attempt": 0,
+      "event": "handoff",
+      "detail": ""
+    }
+  ],
+  "created_at": "2026-11-05T10:00:00Z"
+}

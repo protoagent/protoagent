@@ -1,0 +1,39 @@
+name = "feature"
+description = "plan → approve → code → lint/test → PR → CI"
+worktree = true          # one worktree + branch pa/<slug> per run
+max_minutes = 240        # the whole run; default 240
+
+[[step]]
+id = "plan"
+role = "planner"         # agent step: a role from roles.json (id or name)
+
+[[step]]
+id = "approve-plan"
+gate = "Approve the plan?"          # gate step: shows the previous handoff
+
+[[step]]
+id = "code"
+agent = "claude"                    # agent step, inline: Role fields without roles.json
+args = ["--model", "opus", "--permission-mode", "acceptEdits"]
+prompt = "Implement the plan in {handoff}. Task: {task}"
+
+[[step]]
+id = "lint"
+run = "cargo clippy --all-targets -- -D warnings"   # run step: any command
+on_fail = "code"
+
+[[step]]
+id = "test"
+run = ".protoagent/steps/test.sh"   # a project script is a custom step
+timeout = "20m"
+on_fail = "code"
+max_attempts = 3                    # default 3 wherever on_fail is set
+
+[[step]]
+id = "pr"
+role = "pr-writer"
+
+[[step]]
+id = "ci"
+run = "gh pr checks --watch --fail-fast"
+on_fail = "code"
