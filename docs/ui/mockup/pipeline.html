@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>protoagent — pipeline run graph (proposal on B4)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Pipeline run graph on B4. Tokens are copied from b4.html unchanged; rules: docs/ui/SYSTEM.md.
+   Plan: docs/components/pipeline.md. In iced the graph is one canvas::Program (nodes, edges,
+   loop arcs); it redraws only when the run changes — nothing here asks for a timer (§ 9). */
+:root {
+  color-scheme: dark;
+  --page: #0c0c0d; --canvas: #111113; --raised: #18191b; --overlay: #212225;
+  --hover: rgba(255,255,255,.04); --press: rgba(255,255,255,.07);
+  --line: #2e3135; --line-2: #363a3f; --decor: #5a6169;
+  --fg: #edeef0; --fg-2: #b0b4ba; --fg-3: #8b8d98;
+  --run: #0090ff; --run-t: #70b8ff; --run-b: #0d2847;
+  --wait: #ffc53d; --wait-t: #ffca16; --wait-b: #302008;
+  --ready: #f76b15; --ready-t: #ff801f; --ready-b: #331e0b;
+  --err: #e5484d; --err-t: #ff9592; --err-b: #3b1219;
+  --done: #696e77;
+  --ok: #30a46c;
+  --term-bg: #0b0b0c;
+  --sans: "Geist", "Inter", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --t-meta: 12px; --t-body: 13px; --t-title: 15px; --t-page: 20px;
+  --lh-meta: 16px; --lh-body: 18px; --lh-title: 20px; --lh-page: 26px;
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px;
+  --r-s: 4px; --r-m: 6px; --r-l: 10px; --r-pill: 999px;
+  --h-ctl: 28px; --h-ctl-s: 24px; --h-row-c: 32px; --h-row: 52px;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--fg); font: 400 var(--t-body)/var(--lh-body) var(--sans); font-variant-numeric: tabular-nums; padding: var(--s4) var(--s4) 32px; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; text-align: left; }
+button:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.id { font-family: var(--mono); font-size: var(--t-meta); }
+.m3 { color: var(--fg-3); } .m2 { color: var(--fg-2); }
+
+/* mockup strip (outside the app) */
+.strip { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); align-items: center; margin-bottom: var(--s3); font-size: var(--t-meta); color: var(--fg-2); }
+.strip h1 { font-size: var(--t-body); margin: 0; font-weight: 600; color: var(--fg); }
+.strip .grp { display: flex; gap: var(--s1); flex-wrap: wrap; align-items: center; }
+.strip .grp > span { color: var(--fg-3); margin-right: var(--s1); }
+.strip button { border: 1px solid var(--line-2); border-radius: var(--r-m); padding: 2px var(--s2); background: var(--raised); color: var(--fg-2); }
+.strip button[aria-pressed="true"] { background: var(--fg); color: var(--canvas); border-color: var(--fg); }
+.stage { overflow-x: auto; border: 1px solid var(--line-2); border-radius: var(--r-l); width: max-content; }
+
+/* ── B4 primitives (same as b4.html) ── */
+.app { width: 1440px; height: 900px; background: var(--canvas); display: grid; grid-template-rows: 48px 1fr; overflow: hidden; }
+.body { display: grid; grid-template-columns: 264px minmax(0, 1fr); min-height: 0; }
+.sm { width: 8px; height: 8px; flex: none; display: inline-block; border-radius: 50%; }
+.sm.run { background: var(--run); }
+.sm.wait { box-shadow: inset 0 0 0 2px var(--wait); }
+.sm.ready { background: var(--ready); border-radius: 2px; }
+.sm.err { background: var(--err); border-radius: 1px; transform: rotate(45deg) scale(.85); }
+.sm.done { background: var(--done); transform: scale(.6); }
+.sm.ok { background: var(--ok); }
+.sw { font-size: var(--t-meta); line-height: var(--lh-meta); font-weight: 600; white-space: nowrap; }
+.sw.run { color: var(--run-t); } .sw.wait { color: var(--wait-t); } .sw.ready { color: var(--ready-t); } .sw.err { color: var(--err-t); } .sw.done { color: var(--fg-3); }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--s2); height: var(--h-ctl); padding: 0 var(--s3); border-radius: var(--r-m); border: 1px solid var(--line-2); background: var(--raised); font-size: var(--t-body); font-weight: 600; white-space: nowrap; transition: background-color .12s ease-out, border-color .12s ease-out; }
+.btn:hover { background: var(--overlay); border-color: var(--decor); }
+.btn:active { transform: scale(.97); }
+.btn.primary { background: var(--fg); color: var(--canvas); border-color: var(--fg); } .btn.primary:hover { background: #fff; }
+.btn.quiet { background: none; border-color: transparent; color: var(--fg-2); padding: 0 var(--s2); } .btn.quiet:hover { background: var(--hover); color: var(--fg); }
+.btn .kbd { margin-right: -2px; }
+.kbd { font-family: var(--mono); font-size: var(--t-meta); line-height: 16px; color: var(--fg-2); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: var(--r-s); padding: 0 var(--s1); background: var(--canvas); white-space: nowrap; }
+.ag { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--r-s); flex: none; background: var(--line-2); color: var(--fg); font-size: var(--t-meta); font-weight: 600; line-height: 1; }
+.ag.k { font-family: var(--mono); }   /* run `$` and gate `?`: kind glyphs in the agent glyph slot */
+.top { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3) 0 var(--s4); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: var(--s2); width: 232px; font-weight: 600; }
+.brand .logo { width: 20px; height: 20px; border-radius: var(--r-s); background: var(--fg); color: var(--canvas); display: grid; place-items: center; font: 600 var(--t-meta) var(--mono); }
+.search { flex: 0 1 400px; height: var(--h-ctl); display: flex; align-items: center; gap: var(--s2); padding: 0 var(--s2) 0 var(--s3); border: 1px solid var(--line); border-radius: var(--r-m); color: var(--fg-3); }
+.search .kbd { margin-left: auto; }
+.top .right { margin-left: auto; display: flex; align-items: center; gap: var(--s2); }
+.attn { display: inline-flex; align-items: center; gap: var(--s3); height: var(--h-ctl); padding: 0 var(--s2) 0 var(--s3); border-radius: var(--r-m); border: 1px solid var(--line-2); background: var(--raised); font-weight: 600; }
+.attn .c { display: inline-flex; align-items: center; gap: 6px; }
+.attn.zero { color: var(--fg-2); font-weight: 400; }
+.daemon { display: inline-flex; align-items: center; gap: var(--s2); color: var(--fg-2); font-size: var(--t-meta); padding: 0 var(--s2); }
+.rail { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.rhead { display: flex; align-items: center; justify-content: space-between; padding: var(--s3) var(--s3) var(--s1) var(--s4); font-size: var(--t-meta); font-weight: 600; color: var(--fg-3); }
+.tree { padding: 0 var(--s2) var(--s2); display: grid; gap: 0; }
+.tree .sr + .ph { margin-top: var(--s2); }
+.ph { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: var(--s2); height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s1); border-radius: var(--r-m); color: var(--fg); }
+.ph .chev { color: var(--fg-3); font-size: 9px; text-align: center; }
+.ph .nm { font-weight: 600; }
+.ph .need { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-meta); font-weight: 600; }
+.sr { display: grid; align-items: center; width: 100%; border-radius: var(--r-m); color: var(--fg); }
+.sr:hover { background: var(--hover); }
+.sr.on { background: var(--raised); box-shadow: inset 2px 0 0 var(--fg); }
+.sr .nm { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr .age { font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.sr.c { grid-template-columns: 8px minmax(0, 1fr) auto; height: var(--h-row-c); padding: 0 var(--s2) 0 var(--s3); column-gap: var(--s2); }
+.main { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.page { padding: var(--s5); display: flex; flex-direction: column; gap: var(--s4); min-height: 0; }
+.tabs { display: flex; gap: var(--s1); border-bottom: 1px solid var(--line); }
+.tabs button { padding: var(--s2) var(--s3); font-weight: 600; color: var(--fg-3); border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; gap: 6px; }
+.tabs button:hover { color: var(--fg-2); }
+.tabs button.on { color: var(--fg); border-bottom-color: var(--fg); }
+.tabs .n { font-weight: 400; color: var(--fg-3); }
+.sb { display: grid; justify-items: start; gap: var(--s2); padding: var(--s4); border-radius: var(--r-l); border: 1px solid var(--line-2); color: var(--fg-2); }
+.sb.error { border-color: var(--err-b); background: var(--err-b); }
+.sb.error b { color: var(--err-t); }
+.sb pre { margin: 0; width: 100%; padding: var(--s2) var(--s3); background: var(--canvas); border-radius: var(--r-m); font: var(--t-meta)/18px var(--mono); color: var(--fg-2); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.sb.error pre b { color: var(--fg); font-weight: 400; }
+.row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s3); min-height: 44px; padding: var(--s2) var(--s3); border-radius: var(--r-m); width: 100%; }
+.row:hover { background: var(--hover); }
+.row .tx { display: grid; gap: 2px; min-width: 0; }
+.row > .sm { justify-self: center; }
+.row .st { display: flex; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+
+/* ── run header ── */
+.crumb { display: flex; gap: var(--s2); align-items: center; font-size: var(--t-meta); color: var(--fg-3); }
+.crumb button:hover { color: var(--fg-2); }
+.rh { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--s3); }
+.rh h2 { margin: 0; font-size: var(--t-page); line-height: var(--lh-page); font-weight: 600; letter-spacing: -.01em; }
+.rh .meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); margin-top: var(--s1); color: var(--fg-2); font-size: var(--t-meta); }
+.rh .meta .state { display: inline-flex; align-items: center; gap: 6px; }
+.rh .acts { display: flex; gap: var(--s2); }
+
+/* ── the graph: the focal object of the screen ──
+   Nodes sit on one row (a pipeline is a chain); loop-backs (on_fail) are arcs below it.
+   Hue = state only: the StateMark and StateWord inside a node, the running bar, and
+   the node border of the step that needs me (waiting / error). Edges and arcs are neutral. */
+.graph { position: relative; }
+.graph svg { position: absolute; inset: 0; overflow: visible; }
+.e-done { stroke: var(--decor); stroke-width: 1.5; fill: none; }
+.e-next { stroke: var(--line-2); stroke-width: 1.5; fill: none; stroke-dasharray: 4 4; }   /* iced: Stroke::line_dash */
+.e-head { fill: var(--decor); } .e-head.next { fill: var(--line-2); }
+.arc { stroke: var(--fg-3); stroke-width: 1.5; fill: none; }
+.arc.idle { stroke: var(--line-2); }
+.a-head { fill: var(--fg-3); } .a-head.idle { fill: var(--line-2); }
+.arc-l { font-size: var(--t-meta); fill: var(--fg-2); }
+.arc-l.idle { fill: var(--fg-3); }
+.node { position: absolute; top: 0; width: var(--node-w); height: var(--node-h); padding: var(--s2) var(--s3); display: grid; grid-template-rows: 18px 16px 16px; row-gap: var(--s1); border-radius: var(--r-l); border: 1px solid var(--line); background: var(--canvas); transition: background-color .12s ease-out, border-color .12s ease-out; }
+.node:hover { background: var(--raised); border-color: var(--line-2); }
+.node .h { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+.node .nm { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node .att { margin-left: auto; font-size: var(--t-meta); color: var(--fg-2); }
+.node .s { display: flex; align-items: center; gap: 6px; font-size: var(--t-meta); line-height: var(--lh-meta); color: var(--fg-3); white-space: nowrap; }
+.node .d { font-size: var(--t-meta); line-height: var(--lh-meta); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node .d.id { font-family: var(--mono); }
+/* pending: not reached — content steps back, the frame stays legible (text never below --fg-3) */
+.node.pending { border-color: var(--line); }
+.node.pending .nm { color: var(--fg-2); font-weight: 400; }
+.node.pending .ag { background: var(--line); color: var(--fg-3); }
+/* done: quiet, finished */
+.node.done .nm { color: var(--fg-2); }
+/* current: the one thing that leads — raised + the static running bar (SYSTEM.md § 9) */
+.node.cur { background: var(--raised); border-color: var(--decor); }
+.node.cur.run::after { content: ""; position: absolute; left: var(--s3); right: var(--s3); bottom: -1px; height: 2px; border-radius: 1px; background: var(--run); }
+/* needs me: the state hue reaches the frame — the only place a node border takes a hue */
+.node.cur.wait { border-color: var(--wait); }
+.node.cur.err { border-color: var(--err); }
+.node.sel { box-shadow: 0 0 0 2px var(--canvas), 0 0 0 3px var(--fg); }   /* a step the user picked, not the current one */
+
+/* ── what the current step needs: below the graph, one panel ── */
+.now { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: var(--s5); align-items: start; }
+.panel { display: grid; gap: var(--s3); }
+.panel .ph3 { display: flex; align-items: center; gap: var(--s2); }
+.panel .ph3 b { font-size: var(--t-title); line-height: var(--lh-title); font-weight: 600; }
+.panel .why { color: var(--fg-2); }
+.panel .acts { display: flex; gap: var(--s2); flex-wrap: wrap; }
+.doc { padding: var(--s3) var(--s4); border-radius: var(--r-l); background: var(--raised); color: var(--fg-2); display: grid; gap: var(--s2); }
+.doc .fn { display: flex; justify-content: space-between; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-3); }
+.doc h4 { margin: 0; font-size: var(--t-body); font-weight: 600; color: var(--fg); }
+.doc ul { margin: 0; padding-left: var(--s4); display: grid; gap: 2px; }
+.doc code { font-family: var(--mono); font-size: var(--t-meta); color: var(--fg); }
+.term { margin: 0; padding: var(--s3); border-radius: var(--r-l); background: var(--term-bg); font: var(--t-meta)/18px var(--mono); color: var(--fg-2); white-space: pre; overflow: hidden; }
+.term b { color: var(--fg); font-weight: 400; }
+/* history: secondary — plain list, no cards */
+.hist { display: grid; gap: var(--s2); }
+.hist h3 { margin: 0; font-size: var(--t-meta); font-weight: 600; color: var(--fg-3); }
+.hist ol { margin: 0; padding: 0; list-style: none; display: grid; }
+.hist li { display: grid; grid-template-columns: 44px 104px minmax(0, 1fr); gap: var(--s2); padding: var(--s1) 0; font-size: var(--t-meta); color: var(--fg-2); }
+.hist li .t { color: var(--fg-3); }
+.hist li .k { color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── run group in the sessions table (compact strip) ── */
+.tbl { display: grid; gap: 0; }
+.rg { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 116px; align-items: center; column-gap: var(--s3); min-height: var(--h-row); padding: var(--s2) var(--s3); border-radius: var(--r-m); }
+.rg:hover { background: var(--hover); }
+.rg .tx { display: grid; gap: 2px; min-width: 0; }
+.rg .nm { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rg .age, .sub .age { font-size: var(--t-meta); color: var(--fg-3); }
+.sub .tx { display: grid; gap: 2px; min-width: 0; }
+.sub .why { font-size: var(--t-meta); color: var(--fg-2); }
+.rg .l2 { display: flex; gap: var(--s2); font-size: var(--t-meta); color: var(--fg-2); white-space: nowrap; overflow: hidden; }
+.mini { display: flex; align-items: center; gap: 0; }
+.mini .st { display: inline-flex; align-items: center; gap: 6px; height: var(--h-ctl-s); padding: 0 var(--s2); border-radius: var(--r-m); font-size: var(--t-meta); color: var(--fg-3); white-space: nowrap; }
+.mini .st.cur { background: var(--raised); color: var(--fg); font-weight: 600; }
+.mini .st.done { color: var(--fg-2); }
+.mini .sep { width: 12px; height: 1px; background: var(--line-2); }
+.sub { padding-left: var(--s5); }
+.sub .sr.s2 { grid-template-columns: 8px minmax(0, 1fr) auto 116px; min-height: 44px; padding: var(--s2) var(--s3); column-gap: var(--s3); }
+.tbl .hd { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 116px; column-gap: var(--s3); padding: 0 var(--s3) var(--s2); font-size: var(--t-meta); font-weight: 600; color: var(--fg-3); border-bottom: 1px solid var(--line); margin-bottom: var(--s1); }
+</style>
+
+<div class="strip">
+  <h1>Pipeline run graph</h1>
+  <div class="grp" id="views"><span>Run</span>
+    <button data-v="loop" aria-pressed="true">running · loop 2/3</button>
+    <button data-v="gate">gate waits for me</button>
+    <button data-v="err">paused · failed</button>
+    <button data-v="done">done</button>
+  </div>
+  <div class="grp" id="others"><span>Elsewhere</span>
+    <button data-v="preview">pipeline preview (no run)</button>
+    <button data-v="table">run in the sessions table</button>
+  </div>
+</div>
+
+<div class="stage">
+<div class="app">
+  <header class="top">
+    <div class="brand"><span class="logo">p</span>protoagent</div>
+    <div class="search">Search sessions, PRs, commands <span class="kbd">Ctrl P</span></div>
+    <div class="right">
+      <button class="attn" id="attn"></button>
+      <span class="daemon"><i class="sm ok"></i>daemon</span>
+    </div>
+  </header>
+  <div class="body">
+    <aside class="rail">
+      <div class="rhead">Projects</div>
+      <div class="tree" id="rail"></div>
+    </aside>
+    <main class="main"><div class="page" id="page"></div></main>
+  </div>
+</div>
+</div>
+
+<script>
+// ── data: one table per vocabulary (SYSTEM.md § 7) ──
+const STATE = { run: "running", wait: "waiting", err: "error", done: "done", ready: "ready" };
+const KIND = {
+  agent: s => `<span class="ag">${s.agent}</span>`,
+  run: () => `<span class="ag k">$</span>`,
+  gate: () => `<span class="ag k">?</span>`,
+};
+// the pipeline of docs/components/pipeline.md § 3.1
+const STEPS = [
+  { id: "plan", kind: "agent", agent: "C", d: "planner · opus" },
+  { id: "approve-plan", kind: "gate", d: "Approve the plan?" },
+  { id: "code", kind: "agent", agent: "C", d: "claude · opus" },
+  { id: "lint", kind: "run", d: "cargo clippy …", mono: true },
+  { id: "test", kind: "run", d: ".protoagent/steps/test.sh", mono: true },
+  { id: "pr", kind: "agent", agent: "C", d: "pr-writer · sonnet" },
+  { id: "ci", kind: "run", d: "gh pr checks --watch", mono: true },
+];
+// per view: state of each step [state, line 2], the current index, loop arcs
+const VIEWS = {
+  loop: {
+    st: [["done", "12m"], ["done", "approved"], ["run", "4m", "2/3"], ["pending"], ["pending"], ["pending"], ["pending"]],
+    cur: 2, arcs: [{ from: 4, to: 2, label: "on_fail · 1 return", live: true }],
+    run: ["run", "running", "38m of 4h"],
+  },
+  gate: {
+    st: [["done", "12m"], ["wait", "since 6m"], ["pending"], ["pending"], ["pending"], ["pending"], ["pending"]],
+    cur: 1, arcs: [],
+    run: ["wait", "waiting", "18m of 4h · gate time not counted"],
+  },
+  err: {
+    st: [["done", "12m"], ["done", "approved"], ["done", "9m", "3/3"], ["done", "14s"], ["err", "exit 1"], ["pending"], ["pending"]],
+    cur: 4, arcs: [{ from: 4, to: 2, label: "on_fail · 3 of 3 used", live: true }],
+    run: ["err", "paused", "1h 12m of 4h"],
+  },
+  done: {
+    st: [["done", "12m"], ["done", "approved"], ["done", "21m", "2/3"], ["done", "14s"], ["done", "2m 40s"], ["done", "PR #212"], ["done", "6m"]],
+    cur: -1, arcs: [{ from: 4, to: 2, label: "on_fail · 1 return", live: false }],
+    run: ["done", "done", "1h 04m"],
+  },
+};
+
+const $ = s => document.querySelector(s);
+// graph geometry: the only source; the .graph element gets it as --node-w / --node-h
+const W = 136, H = 76, GAP = 24;
+const x = i => i * (W + GAP);
+
+function node(s, i, v, sel) {
+  const [state, l2, att] = v.st[i];
+  const cur = i === v.cur;
+  const cls = ["node", state === "pending" ? "pending" : state === "done" ? "done" : "", cur ? "cur " + state : "", sel ? "sel" : ""].join(" ");
+  const status = state === "pending"
+    ? `<span class="s">not started</span>`
+    : state === "done"
+      ? `<span class="s"><i class="sm done"></i>${l2}</span>`
+      : `<span class="s"><i class="sm ${state}"></i><span class="sw ${state}">${STATE[state]}</span><span>${l2}</span></span>`;
+  return `<button class="${cls}" style="left:${x(i)}px" title="${s.id}">
+    <span class="h">${KIND[s.kind](s)}<span class="nm">${s.id}</span>${att ? `<span class="att" title="attempt">${att}</span>` : ""}</span>
+    ${status}
+    <span class="d ${s.mono ? "id" : ""}">${s.d}</span>
+  </button>`;
+}
+
+function edges(v) {
+  let out = "";
+  for (let i = 0; i < STEPS.length - 1; i++) {
+    const reached = v.cur === -1 || i < v.cur;
+    const x1 = x(i) + W, x2 = x(i + 1) - 6, y = H / 2;
+    out += `<path class="${reached ? "e-done" : "e-next"}" d="M${x1} ${y} H${x2}"/>`;
+    out += `<path class="e-head ${reached ? "" : "next"}" d="M${x2} ${y - 4} L${x2 + 6} ${y} L${x2} ${y + 4} Z"/>`;
+  }
+  // loop-backs: arcs below the row, deeper for longer jumps; the live one is brighter and labelled
+  v.arcs.forEach((a, k) => {
+    const n = v.arcs.length, spread = (k - (n - 1) / 2) * 16;
+    const xa = x(a.from) + W / 2, xb = x(a.to) + W / 2 + spread, depth = 20 + k * 14;
+    const y0 = H + 2, y1 = H + depth;
+    out += `<path class="arc ${a.live ? "" : "idle"}" d="M${xa} ${y0} V${y1 - 8} Q${xa} ${y1} ${xa - 8} ${y1} H${xb + 8} Q${xb} ${y1} ${xb} ${y1 - 8} V${y0 + 6}"/>`;
+    out += `<path class="a-head ${a.live ? "" : "idle"}" d="M${xb - 4} ${y0 + 6} L${xb} ${y0} L${xb + 4} ${y0 + 6} Z"/>`;
+    if (a.label) out += `<text class="arc-l ${a.live ? "" : "idle"}" x="${(xa + xb) / 2}" y="${y1 + 16}" text-anchor="middle">${a.label}</text>`;
+  });
+  return `<svg width="${x(STEPS.length - 1) + W}" height="${graphH(v)}">${out}</svg>`;
+}
+
+// height follows the arcs: no dead band under a graph without loops
+const graphH = v => v.arcs.length ? H + 20 + (v.arcs.length - 1) * 14 + 24 : H;
+
+function graph(v, sel) {
+  return `<div class="graph" style="width:${x(STEPS.length - 1) + W}px; height:${graphH(v)}px; --node-w:${W}px; --node-h:${H}px">${edges(v)}${STEPS.map((s, i) => node(s, i, v, sel === i)).join("")}</div>`;
+}
+
+const HIST = {
+  loop: [["10:02", "plan", "started"], ["10:14", "plan", "handoff"], ["10:15", "approve-plan", "approved by you"], ["10:31", "code", "handoff"], ["10:31", "lint", "passed · 14s"], ["10:33", "test", "failed · exit 1"], ["10:33", "code", "returned · attempt 2"]],
+  gate: [["10:02", "plan", "started"], ["10:14", "plan", "handoff"], ["10:14", "approve-plan", "waits for you"]],
+  err: [["10:33", "test", "failed · exit 1"], ["10:33", "code", "returned · attempt 2"], ["10:51", "test", "failed · exit 1"], ["10:51", "code", "returned · attempt 3"], ["11:13", "test", "failed · exit 1"], ["11:13", "", "paused · attempts used"]],
+  done: [["10:51", "test", "passed · 2m 40s"], ["10:58", "pr", "handoff · PR #212"], ["11:04", "ci", "passed"], ["11:04", "", "done"]],
+};
+const hist = k => `<section class="hist"><h3>History</h3><ol>${HIST[k].map(([t, s, e]) => `<li><span class="t">${t}</span><span class="${s ? "id" : ""}">${s || "run"}</span><span class="k">${e}</span></li>`).join("")}</ol></section>`;
+
+// the panel under the graph: what the current step needs, one primary action
+const NOW = {
+  loop: () => `<div class="panel">
+      <div class="ph3"><i class="sm run"></i><b>code</b><span class="sw run">running</span><span class="m3">4m · attempt 2 of 3</span></div>
+      <div class="why">Fixing the test failure: <span class="id">runs --json</span> prints an empty array for a project without runs.</div>
+      <div class="acts"><button class="btn primary">Open terminal</button></div>
+      <pre class="term"><span class="m3">⏺ Read</span> <b>.protoagent/runs/a1b2/feedback-code-2.md</b>
+<span class="m3">⏺ Update</span> <b>crates/cli/src/main.rs</b>  +6 −2
+<span class="m3">⏺ Bash</span> <b>cargo test -p protoagent-cli runs_json</b></pre>
+    </div>`,
+  gate: () => `<div class="panel">
+      <div class="ph3"><i class="sm wait"></i><b>Approve the plan?</b><span class="sw wait">waiting</span><span class="m3">6m</span></div>
+      <div class="acts"><button class="btn primary">Approve</button><button class="btn">Reject…</button><button class="btn quiet">Open plan terminal</button></div>
+      <div class="doc">
+        <div class="fn"><span class="id">handoff-plan.md</span><span>from plan · 12m</span></div>
+        <h4>Add --json to protoagent runs</h4>
+        <ul>
+          <li><code>Cmd::Runs</code> gets <code>--json</code>; prints <code>Vec&lt;Run&gt;</code> as returned by the daemon</li>
+          <li>Table output stays the default</li>
+          <li>Test in <code>crates/cli/tests</code>: empty project → <code>[]</code></li>
+        </ul>
+        <div class="m3">Open question: include finished runs? The plan assumes yes.</div>
+      </div>
+    </div>`,
+  err: () => `<div class="panel">
+      <div class="sb error">
+        <div class="ph3"><i class="sm err"></i><b>test failed 3 times — run paused</b></div>
+        <div>The return to <span class="id">code</span> is used up (3 of 3). Retry gives <span class="id">test</span> one more attempt.</div>
+        <pre>---- runs_json_empty_project stdout ----
+thread 'runs_json_empty_project' panicked at crates/cli/tests/runs.rs:41:5:
+<b>assertion \`left == right\` failed</b>
+  left: "null"
+ right: "[]"</pre>
+        <div class="acts"><button class="btn primary">Retry test</button><button class="btn">Skip</button><button class="btn quiet">Open code terminal</button></div>
+      </div>
+    </div>`,
+  done: () => `<div class="panel">
+      <div class="ph3"><i class="sm done"></i><b>Run finished</b><span class="m3">1h 04m · 2 attempts at code</span></div>
+      <div class="row"><span class="ag">C</span><span class="tx"><span class="tt">Add --json to protoagent runs</span><span class="st"><span class="id">#212</span><span>opened 6m ago by pr-writer · CI passed</span></span></span><span><button class="btn primary">Review</button></span></div>
+      <div class="acts"><button class="btn quiet">Run again</button><button class="btn quiet">Delete run</button></div>
+    </div>`,
+};
+
+function runScreen(k) {
+  const v = VIEWS[k];
+  const [rs, word, time] = v.run;
+  return `
+    <div class="crumb"><button>Pipelines</button><span>/</span><span class="id">feature</span></div>
+    <div class="rh">
+      <div>
+        <h2>Add --json to protoagent runs</h2>
+        <div class="meta">
+          <span class="state"><i class="sm ${rs}"></i><span class="sw ${rs}">${word}</span></span>
+          <span>${time}</span>
+          <span class="id">pa/feature-a1b2</span>
+          <span class="id m3">run a1b2</span>
+        </div>
+      </div>
+      <div class="acts">${k === "done" ? "" : `${k === "err" ? "" : `<button class="btn quiet">Pause</button>`}<button class="btn quiet">Abort</button>`}</div>
+    </div>
+    ${graph(v, -1)}
+    <div class="now">${NOW[k]()}${hist(k)}</div>`;
+}
+
+function preview() {
+  const v = { st: STEPS.map(() => ["pending"]), cur: -2, arcs: [{ from: 3, to: 2, label: "", live: false }, { from: 4, to: 2, label: "", live: false }, { from: 6, to: 2, label: "on_fail → code · max 3 each", live: false }] };
+  return `
+    <div class="tabs"><button>Sessions<span class="n">6</span></button><button>Roles<span class="n">4</span></button><button class="on">Pipelines<span class="n">2</span></button><button>History</button></div>
+    <div class="rh">
+      <div>
+        <h2>feature</h2>
+        <div class="meta"><span>plan → approve → code → lint/test → PR → CI</span><span class="id">.protoagent/pipelines/feature.toml</span></div>
+      </div>
+      <div class="acts"><button class="btn">Edit TOML</button><button class="btn primary">Run…</button></div>
+    </div>
+    ${graph(v, -1)}
+    <div class="now">
+      <div class="panel">
+        <div class="ph3"><b>Runs</b></div>
+        <div class="row"><i class="sm run"></i><span class="tx"><span class="tt">Add --json to protoagent runs</span><span class="st"><span class="sw run">running</span><span>code · attempt 2/3 · 38m</span></span></span><span class="id m3">a1b2</span></div>
+        <div class="row"><i class="sm done"></i><span class="tx"><span class="tt">Hide the sh profile from pickers</span><span class="st"><span>done · PR #209 · yesterday</span></span></span><span class="id m3">9f3c</span></div>
+      </div>
+      <section class="hist"><h3>Run steps</h3><ol>
+        <li><span class="t">run</span><span class="id">lint</span><span class="k id">cargo clippy --all-targets -- -D warnings</span></li>
+        <li><span class="t">run</span><span class="id">test</span><span class="k id">.protoagent/steps/test.sh</span></li>
+        <li><span class="t">run</span><span class="id">ci</span><span class="k id">gh pr checks --watch --fail-fast</span></li>
+      </ol></section>
+    </div>`;
+}
+
+function table() {
+  const l = VIEWS.loop;
+  const mini = STEPS.map((s, i) => {
+    const [st] = l.st[i];
+    const cls = i === l.cur ? "cur" : st === "done" ? "done" : "";
+    const mark = st === "pending" ? "" : `<i class="sm ${st}"></i>`;
+    return (i ? `<i class="sep"></i>` : "") + `<span class="st ${cls}">${mark}${i === l.cur ? s.id + " 2/3" : s.id}</span>`;
+  }).join("");
+  return `
+    <div class="tabs"><button class="on">Sessions<span class="n">6</span></button><button>Roles<span class="n">4</span></button><button>Pipelines<span class="n">2</span></button><button>History</button></div>
+    <div class="tbl">
+      <div class="hd"><span></span><span>Session</span><span></span><span>Age</span></div>
+      <div class="rg"><i class="sm run"></i><span class="tx"><span class="nm">Add --json to protoagent runs</span><span class="l2"><span class="id">feature</span><span>pipeline · 38m of 4h</span></span></span><span class="mini">${mini}</span><span class="age">38m</span></div>
+      <div class="sub"><div class="sr s2"><i class="sm run"></i><span class="tx"><span class="nm">feature·a1b2: code</span><span class="why">Fixing the test failure in runs --json</span></span><span></span><span class="age">4m</span></div></div>
+      <div class="rg"><i class="sm wait"></i><span class="tx"><span class="nm">review auth middleware</span><span class="l2"><span class="sw wait">waiting</span><span>Allow Bash(cargo test)?</span></span></span><span></span><span class="age">2m</span></div>
+      <div class="rg"><i class="sm done"></i><span class="tx"><span class="nm">refactor manager split</span><span class="l2"><span>done · PR #183</span></span></span><span></span><span class="age">1d</span></div>
+    </div>`;
+}
+
+function rail(k) {
+  const v = VIEWS[k] || VIEWS.loop;
+  const curState = v.cur >= 0 ? v.st[v.cur][0] : "done";
+  const step = v.cur >= 0 ? STEPS[v.cur].id : "ci";
+  const needs = curState === "wait" || curState === "err";
+  return `
+    <div class="ph"><span class="chev">▾</span><span class="nm">protoagent</span>${needs ? `<span class="need"><i class="sm ${curState}"></i>1</span>` : ""}</div>
+    <div class="sr c on"><i class="sm ${curState}"></i><span class="nm">feature·a1b2: ${step}</span><span class="age">${needs ? "6m" : ""}</span></div>
+    <div class="sr c"><i class="sm wait"></i><span class="nm">review auth middleware</span><span class="age">2m</span></div>
+    <div class="sr c"><i class="sm done"></i><span class="nm">refactor manager split</span><span class="age"></span></div>
+    <div class="ph"><span class="chev">▸</span><span class="nm">fleet-lab</span></div>`;
+}
+
+function attn(k) {
+  const v = VIEWS[k] || VIEWS.loop;
+  const s = v.cur >= 0 ? v.st[v.cur][0] : "";
+  const w = 1 + (s === "wait" ? 1 : 0), e = s === "err" ? 1 : 0;
+  return `<span class="c"><i class="sm wait"></i>${w} waiting</span>${e ? `<span class="c"><i class="sm err"></i>${e} error</span>` : ""}<span class="kbd">Ctrl ⇧ J</span>`;
+}
+
+function show(k) {
+  document.querySelectorAll(".strip button").forEach(b => b.setAttribute("aria-pressed", b.dataset.v === k));
+  $("#page").innerHTML = k === "preview" ? preview() : k === "table" ? table() : runScreen(k);
+  $("#rail").innerHTML = rail(k);
+  $("#attn").innerHTML = attn(k);
+}
+document.querySelectorAll(".strip button").forEach(b => b.onclick = () => show(b.dataset.v));
+show(new URLSearchParams(location.search).get("v") || "loop");
+</script>
