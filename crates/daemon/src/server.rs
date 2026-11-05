@@ -260,7 +260,10 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             spec,
             start,
             fork_from,
-        } => wrap_assignment(manager, manager.assignment_new(&workdir, spec, start, fork_from)),
+        } => wrap_assignment(
+            manager,
+            manager.assignment_new(&workdir, spec, start, fork_from),
+        ),
         Request::AssignmentOpen { workdir, key } => {
             wrap_assignment(manager, manager.assignment_open(&workdir, &key))
         }

@@ -68,6 +68,12 @@ attach  {name, after_off}            // коннект → поток вывод
 дальше — при каждом изменении реестра (статус, сессия добавлена/удалена, stats
 раз в секунду); одинаковый список не повторяется, кроме heartbeat после 5с тишины.
 
+`SessionsUpdate.projects_gen` (optional, since #146): a counter the daemon bumps on every
+assignment request, discovery write, new artifact and session-registry change. The UI reloads
+projects only when it moves, plus a 30 s safety reload while focused. Backward compatible: an
+old client ignores the field; a new client of an old daemon sees no field and polls every 2 s.
+The counter restarts with the daemon; the client compares per watch connection.
+
 ### Attach-коннект
 
 После `attach` коннект становится выделенным:
