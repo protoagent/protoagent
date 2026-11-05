@@ -26,3 +26,7 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# Drops debug info (std's included) but keeps symbol names, so a RUST_BACKTRACE of a
+# panicking daemon thread still names its functions. No panic = "abort": the daemon is
+# crash-only per thread, a panicking connection must not take the process down.
+strip = "debuginfo"
