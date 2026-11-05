@@ -431,7 +431,7 @@ pub struct Response {
 /// };
 /// # let _ = spec;
 /// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewAssignment {
     pub name: String,
     /// name taken: add " (2)", " (3)"… instead of failing

@@ -4,9 +4,11 @@
 //! This module is the shared contract (§5 of the plan): the spec ([`spec`]), the on-disk run
 //! state ([`run`]), the engine's [`Event`]s and [`Action`]s, and the pure transition [`next`].
 
+mod next;
 pub mod run;
 pub mod spec;
 
+pub use next::{next, render_prompt, run_dir, STEP_CONTRACT};
 pub use run::{HistoryItem, Run, RunState, StepRun, StepState};
 pub use spec::{duration_opt, parse, Pipeline, SpecError, Step, StepKind};
 
@@ -50,7 +52,7 @@ pub enum Event {
 }
 
 /// A side effect [`next`] asks the engine to perform. Results come back as new events.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     CreateWorktree,
     /// the engine fills `run`, `worktree` and `branch`
@@ -79,10 +81,4 @@ pub enum Action {
     },
     /// a line for the UI / needs-me
     Notify(String),
-}
-
-/// Pure transition: no IO, no clock. Same `(run, event)` gives the same result.
-pub fn next(_run: &Run, _ev: &Event) -> (Run, Vec<Action>) {
-    // Stub until T3 (#172): an explicit exception to the unwrap rule; no test calls it.
-    unimplemented!("T3")
 }

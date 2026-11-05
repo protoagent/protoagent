@@ -46,6 +46,10 @@ pub struct Run {
     pub history: Vec<HistoryItem>,
     /// RFC 3339
     pub created_at: String,
+    /// the last `Event::Now` seen, RFC 3339; `next` stamps states and history with it
+    /// (empty: `created_at`). `next` reads no clock, so this is its only notion of time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub now: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

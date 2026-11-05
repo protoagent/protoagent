@@ -1,0 +1,537 @@
+//! The pure transition function of a run (§5.3, T3 of the plan). No IO and no clock: time
+//! comes in only through [`Event::Now`] and is kept in [`Run::now`].
+//!
+//! `next` never writes `Starting` / `Running`: the engine does, as it executes `CreateStep`
+//! (assignment id → `Starting`) and `OpenStep` (→ `Running { since: <its clock> }`).
+
+use super::{Action, Event, HistoryItem, Run, RunState, StepKind, StepState};
+use crate::roles::{claude_only, Role};
+use protoagent_protocol::NewAssignment;
+
+/// Appended to the prompt of an agent step; `{run_dir}` and `{step}` are filled in.
+pub const STEP_CONTRACT: &str = "When the step is complete, write a summary for the next step \
+to `{run_dir}/handoff-{step}.md` and run `protoagent handoff`. If you cannot complete it, run \
+`protoagent handoff --blocked \"<reason>\"`.";
+
+const HISTORY_CAP: usize = 500;
+const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const AGENT_TIMEOUT_SECS: i64 = 120 * 60;
+const RUN_TIMEOUT_SECS: i64 = 30 * 60;
+
+/// `<workdir>/.protoagent/runs/<run_id>`
+pub fn run_dir(run: &Run) -> String {
+    format!("{}/.protoagent/runs/{}", run.workdir, run.id)
+}
+
+fn find_role<'a>(run: &'a Run, key: &str) -> Option<&'a Role> {
+    run.roles.iter().find(|r| r.id == key || r.name == key)
+}
+
+/// The prompt of agent step `step` (§3.2): its template with paths substituted, plus
+/// [`STEP_CONTRACT`]. Empty for run and gate steps.
+pub fn render_prompt(run: &Run, step: usize) -> String {
+    let template = match &run.pipeline.steps[step].kind {
+        StepKind::Role { role } => find_role(run, role).map_or("", |r| r.prompt.as_str()),
+        StepKind::Agent { prompt, .. } => prompt.as_str(),
+        StepKind::Run { .. } | StepKind::Gate { .. } => return String::new(),
+    };
+    let dir = run_dir(run);
+    let id = &run.pipeline.steps[step].id;
+    // the nearest earlier step that ended with a session (a gate leaves no handoff)
+    let handoff = run.steps[..step]
+        .iter()
+        .zip(&run.pipeline.steps)
+        .rev()
+        .find(|(s, _)| {
+            matches!(
+                s.state,
+                StepState::Done {
+                    assignment: Some(_),
+                    ..
+                }
+            )
+        })
+        .map(|(_, p)| format!("{dir}/handoff-{}.md", p.id))
+        .unwrap_or_default();
+    let attempt = run.steps[step].attempt;
+    let feedback = if attempt > 0 {
+        format!("{dir}/feedback-{id}-{attempt}.md")
+    } else {
+        String::new()
+    };
+    let body = template
+        .replace("{task}", &format!("{dir}/task.md"))
+        .replace("{handoff}", &handoff)
+        .replace("{feedback}", &feedback)
+        .replace("{run_dir}", &dir);
+    let contract = STEP_CONTRACT
+        .replace("{run_dir}", &dir)
+        .replace("{step}", id);
+    if body.is_empty() {
+        contract
+    } else {
+        format!("{body}\n\n{contract}")
+    }
+}
+
+/// Pure transition: no IO, no clock. Same `(run, event)` gives the same result, and an event
+/// applied twice leaves the run as one application does (replays after a crash are safe).
+pub fn next(run: &Run, ev: &Event) -> (Run, Vec<Action>) {
+    let mut t = Step {
+        r: run.clone(),
+        acts: Vec::new(),
+    };
+    t.apply(ev);
+    (t.r, t.acts)
+}
+
+/// One transition in progress.
+struct Step {
+    r: Run,
+    acts: Vec<Action>,
+}
+
+impl Step {
+    fn now(&self) -> String {
+        if self.r.now.is_empty() {
+            self.r.created_at.clone()
+        } else {
+            self.r.now.clone()
+        }
+    }
+
+    fn id(&self, i: usize) -> String {
+        self.r.pipeline.steps[i].id.clone()
+    }
+
+    fn cur(&self) -> &StepState {
+        &self.r.steps[self.r.cursor].state
+    }
+
+    /// The assignment of the current step while its session may be alive.
+    fn live(&self) -> Option<String> {
+        match self.cur() {
+            StepState::Starting { assignment } | StepState::Running { assignment, .. } => {
+                Some(assignment.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn is_running(&self, a: &str) -> bool {
+        matches!(self.cur(), StepState::Running { assignment, .. } if assignment == a)
+    }
+
+    fn log(&mut self, step: Option<usize>, event: &str, detail: &str) {
+        let (step, attempt) = match step {
+            Some(i) => (self.id(i), self.r.steps[i].attempt),
+            None => (String::new(), 0),
+        };
+        let item = HistoryItem {
+            at: self.now(),
+            step,
+            attempt,
+            event: event.into(),
+            detail: detail.into(),
+        };
+        // a replayed event (Recover twice) must not double the history
+        if self.r.history.last() == Some(&item) {
+            return;
+        }
+        self.r.history.push(item);
+        let over = self.r.history.len().saturating_sub(HISTORY_CAP);
+        self.r.history.drain(..over);
+    }
+
+    fn notify(&mut self, text: String) {
+        self.acts
+            .push(Action::Notify(format!("{}: {text}", self.r.pipeline.name)));
+    }
+
+    fn stop_live(&mut self) {
+        if let Some(assignment) = self.live() {
+            self.acts.push(Action::Stop { assignment });
+        }
+    }
+
+    fn apply(&mut self, ev: &Event) {
+        use RunState::{Aborted, Done, Failed, Paused, Running};
+        if matches!(self.r.state, Done | Failed | Aborted) || self.r.cursor >= self.r.steps.len() {
+            return;
+        }
+        let running = self.r.state == Running;
+        let i = self.r.cursor;
+        match ev {
+            Event::Now(t) => {
+                self.r.now = t.clone();
+                if running {
+                    self.check_deadlines();
+                }
+            }
+            Event::Handoff { assignment } => {
+                if self.is_running(assignment) {
+                    self.finish(Some(assignment.clone()), "handoff");
+                }
+            }
+            Event::Blocked { assignment, reason } => {
+                let current = self.live().as_deref() == Some(assignment.as_str())
+                    // a failed CreateStep has no assignment yet
+                    || (assignment.is_empty() && *self.cur() == StepState::Pending);
+                if current {
+                    self.fail(reason);
+                }
+            }
+            Event::Session {
+                assignment,
+                alive,
+                exit_code,
+                ..
+            } => {
+                // alive (idle or waiting for the human): nothing to decide
+                if *alive || !self.is_running(assignment) {
+                    return;
+                }
+                let is_run = matches!(self.r.pipeline.steps[i].kind, StepKind::Run { .. });
+                match (is_run, exit_code) {
+                    (true, Some(0)) => self.finish(Some(assignment.clone()), "exited"),
+                    (true, Some(c)) => self.fail(&format!("exit code {c}")),
+                    (true, None) => self.fail("exited without exit code"),
+                    (false, _) => self.fail("session exited without handoff"),
+                }
+            }
+            Event::Approve => {
+                if running && matches!(self.cur(), StepState::Gate { .. }) {
+                    self.finish(None, "approved");
+                }
+            }
+            Event::Reject { reason } => {
+                if running && matches!(self.cur(), StepState::Gate { .. }) {
+                    self.log(Some(i), "rejected", reason);
+                    self.fail(reason);
+                }
+            }
+            Event::Retry => {
+                if self.r.state == Paused && matches!(self.cur(), StepState::Failed { .. }) {
+                    self.r.state = Running;
+                    self.log(Some(i), "retry", "");
+                    self.restart(i);
+                }
+            }
+            Event::Skip => {
+                if self.r.state == Paused {
+                    self.stop_live();
+                    let assignment = match self.cur() {
+                        StepState::Starting { assignment }
+                        | StepState::Running { assignment, .. } => Some(assignment.clone()),
+                        StepState::Done { assignment, .. }
+                        | StepState::Failed { assignment, .. } => assignment.clone(),
+                        StepState::Pending | StepState::Gate { .. } => None,
+                    };
+                    self.r.steps[i].state = StepState::Done {
+                        assignment,
+                        ended_at: self.now(),
+                    };
+                    self.r.state = Running;
+                    self.log(Some(i), "skipped", "");
+                    self.advance();
+                }
+            }
+            Event::Pause => {
+                if running {
+                    self.r.state = Paused;
+                    self.log(None, "paused", "");
+                }
+            }
+            Event::Resume => {
+                // a failed step waits for Retry or Skip
+                if self.r.state == Paused && !matches!(self.cur(), StepState::Failed { .. }) {
+                    self.r.state = Running;
+                    self.log(None, "resumed", "");
+                    self.recover();
+                }
+            }
+            Event::Abort => {
+                self.stop_live();
+                self.r.state = Aborted;
+                self.log(None, "aborted", "");
+            }
+            Event::Recover => {
+                if running {
+                    self.recover();
+                }
+            }
+        }
+    }
+
+    /// Re-issue what the current step needs to make progress; a no-op when it is under way.
+    fn recover(&mut self) {
+        let i = self.r.cursor;
+        match self.cur().clone() {
+            StepState::Pending => self.start(i),
+            StepState::Starting { assignment } => self.acts.push(Action::OpenStep {
+                step: i,
+                assignment,
+            }),
+            StepState::Gate { .. } => self.notify_gate(i),
+            StepState::Done { .. } => self.advance(),
+            StepState::Running { .. } | StepState::Failed { .. } => {}
+        }
+    }
+
+    /// The current step succeeded. While paused the run holds; Resume advances it.
+    fn finish(&mut self, assignment: Option<String>, event: &str) {
+        let i = self.r.cursor;
+        self.r.steps[i].state = StepState::Done {
+            assignment,
+            ended_at: self.now(),
+        };
+        self.log(Some(i), event, "");
+        if self.r.state == RunState::Running {
+            self.advance();
+        }
+    }
+
+    fn advance(&mut self) {
+        let i = self.r.cursor;
+        if i + 1 < self.r.steps.len() {
+            self.start(i + 1);
+        } else {
+            self.r.state = RunState::Done;
+            self.log(None, "done", "");
+            self.notify("done".into());
+        }
+    }
+
+    fn notify_gate(&mut self, i: usize) {
+        if let StepKind::Gate { gate } = &self.r.pipeline.steps[i].kind {
+            let text = gate.clone();
+            self.notify(text);
+        }
+    }
+
+    /// Start step `i` from scratch.
+    fn start(&mut self, i: usize) {
+        self.r.cursor = i;
+        if matches!(self.r.pipeline.steps[i].kind, StepKind::Gate { .. }) {
+            self.r.steps[i].state = StepState::Gate { since: self.now() };
+            self.log(Some(i), "gate", "");
+            self.notify_gate(i);
+            return;
+        }
+        self.r.steps[i].state = StepState::Pending;
+        match self.spec(i) {
+            Some(spec) => {
+                if self.r.pipeline.worktree && self.r.worktree.is_empty() {
+                    self.acts.push(Action::CreateWorktree);
+                }
+                self.acts.push(Action::CreateStep { step: i, spec });
+                self.log(Some(i), "started", "");
+            }
+            // `parse` rejects unknown roles; a run.json edited by hand can still have one
+            None => self.fail("unknown role"),
+        }
+    }
+
+    /// Start step `i` again, reusing its session when it had one.
+    fn restart(&mut self, i: usize) {
+        let assignment = match &self.r.steps[i].state {
+            StepState::Done { assignment, .. } | StepState::Failed { assignment, .. } => {
+                assignment.clone()
+            }
+            _ => None,
+        };
+        match assignment {
+            Some(assignment) => {
+                self.r.cursor = i;
+                self.r.steps[i].state = StepState::Starting {
+                    assignment: assignment.clone(),
+                };
+                self.log(Some(i), "started", "");
+                self.acts.push(Action::OpenStep {
+                    step: i,
+                    assignment,
+                });
+            }
+            None => self.start(i),
+        }
+    }
+
+    /// The assignment of agent / run step `i`; None for a gate or an unknown role.
+    fn spec(&self, i: usize) -> Option<NewAssignment> {
+        let step = &self.r.pipeline.steps[i];
+        let mut spec = match &step.kind {
+            StepKind::Role { role } => find_role(&self.r, role)?.assignment(),
+            StepKind::Agent {
+                agent,
+                args,
+                mem_max,
+                ..
+            } => NewAssignment {
+                agent: agent.clone(),
+                args: args.clone(),
+                mem_max: mem_max.clone(),
+                ..Default::default()
+            },
+            StepKind::Run { run } => NewAssignment {
+                agent: "sh".into(),
+                prompt: run.clone(),
+                ..Default::default()
+            },
+            StepKind::Gate { .. } => return None,
+        };
+        spec.name = format!("{}: {}", self.r.pipeline.name, step.id);
+        spec.unique_name = true;
+        // the engine places the step in the run's worktree
+        spec.worktree = false;
+        if spec.agent != "sh" && claude_only(&spec.agent) {
+            spec.prompt = render_prompt(&self.r, i);
+            // run_dir lies outside the worktree; without this acceptEdits asks for the handoff
+            spec.args.extend(["--add-dir".into(), run_dir(&self.r)]);
+        }
+        Some(spec)
+    }
+
+    /// The current step failed: return via `on_fail` while attempts last, else pause.
+    fn fail(&mut self, reason: &str) {
+        let i = self.r.cursor;
+        let assignment = match self.cur() {
+            StepState::Starting { assignment } | StepState::Running { assignment, .. } => {
+                Some(assignment.clone())
+            }
+            _ => None,
+        };
+        self.r.steps[i].state = StepState::Failed {
+            assignment,
+            reason: reason.into(),
+        };
+        self.log(Some(i), "failed", reason);
+        if self.r.state != RunState::Running {
+            return;
+        }
+        let step = &self.r.pipeline.steps[i];
+        let target = step
+            .on_fail
+            .as_ref()
+            .and_then(|id| self.r.pipeline.steps[..i].iter().position(|s| &s.id == id));
+        let max = step.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        if let Some(t) = target {
+            if self.r.steps[t].attempt < max {
+                return self.go_back(t, reason);
+            }
+        }
+        self.r.state = RunState::Paused;
+        self.log(None, "paused", reason);
+        let id = self.id(i);
+        self.notify(format!("step `{id}` failed: {reason}"));
+    }
+
+    /// Loop back from the current step to earlier step `t` (§9 T3).
+    fn go_back(&mut self, t: usize, reason: &str) {
+        let i = self.r.cursor;
+        let from = self.id(i);
+        self.r.steps[t].attempt += 1;
+        let attempt = self.r.steps[t].attempt;
+        self.acts.push(Action::WriteFeedback {
+            step: t,
+            attempt,
+            from: from.clone(),
+            reason: reason.into(),
+        });
+        for s in &mut self.r.steps[t + 1..=i] {
+            s.state = StepState::Pending;
+        }
+        self.log(Some(t), "returned", &from);
+        self.restart(t);
+        let is_agent = matches!(
+            self.r.pipeline.steps[t].kind,
+            StepKind::Role { .. } | StepKind::Agent { .. }
+        );
+        if let (true, StepState::Starting { assignment }) = (is_agent, self.cur()) {
+            // a resumed session got its prompt long ago; tell it what failed. The engine sends
+            // this only when the session is idle and not waiting.
+            let text = format!(
+                "Step `{from}` failed: {reason}. Read {}/feedback-{}-{attempt}.md, fix it, then \
+                 run `protoagent handoff`.",
+                run_dir(&self.r),
+                self.id(t)
+            );
+            let assignment = assignment.clone();
+            self.acts.push(Action::Input { assignment, text });
+        }
+    }
+
+    fn check_deadlines(&mut self) {
+        let Some(now) = secs(&self.now()) else {
+            return;
+        };
+        if let Some(created) = secs(&self.r.created_at) {
+            if now >= created + i64::from(self.r.pipeline.max_minutes) * 60 {
+                self.stop_live();
+                self.r.state = RunState::Failed;
+                let reason = format!("run exceeded {} min", self.r.pipeline.max_minutes);
+                self.log(None, "failed", &reason);
+                self.notify(reason);
+                return;
+            }
+        }
+        let StepState::Running { assignment, since } = self.cur().clone() else {
+            return;
+        };
+        let step = &self.r.pipeline.steps[self.r.cursor];
+        let limit = match (step.timeout, &step.kind) {
+            (Some(d), _) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            (None, StepKind::Run { .. }) => RUN_TIMEOUT_SECS,
+            (None, _) => AGENT_TIMEOUT_SECS,
+        };
+        if secs(&since).is_some_and(|s| now >= s.saturating_add(limit)) {
+            self.acts.push(Action::Stop { assignment });
+            self.fail(&format!("timeout after {} min", limit / 60));
+        }
+    }
+}
+
+/// RFC 3339 (`2026-10-23T17:06:41+02:00`, `...Z`) → unix seconds.
+// shortcut: a copy of ui::data::parse_rfc3339; move it to core when a second core caller needs it
+fn secs(s: &str) -> Option<i64> {
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let rest = s
+        .get(19..)?
+        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let off = match rest.as_bytes().first() {
+        Some(b'+') | Some(b'-') if rest.len() >= 6 => {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            sign * (rest.get(1..3)?.parse::<i64>().ok()? * 3600
+                + rest.get(4..6)?.parse::<i64>().ok()? * 60)
+        }
+        _ => 0,
+    };
+    // days_from_civil (Howard Hinnant)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + se - off)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn secs_offsets() {
+        assert_eq!(
+            super::secs("2026-11-05T10:00:00Z"),
+            super::secs("2026-11-05T12:00:00+02:00")
+        );
+        assert_eq!(
+            super::secs("2026-11-05T10:30:00Z")
+                .zip(super::secs("2026-11-05T10:00:00Z"))
+                .map(|(a, b)| a - b),
+            Some(1800)
+        );
+        assert_eq!(super::secs("garbage"), None);
+    }
+}
