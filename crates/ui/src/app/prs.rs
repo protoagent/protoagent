@@ -39,6 +39,8 @@ pub enum PrMsg {
     },
     /// the log went out or failed: (PR url, session, result)
     LogSent(String, SessionKey, Result<String, String>),
+    /// M or L on a PR it does not apply to: say why in Events
+    Blocked(String),
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -97,14 +99,18 @@ impl App {
         let rows = self.pr_rows(s);
         let (v, st) = rows.get(self.prs.sel)?;
         match action {
-            Action::Merge | Action::SendCiLog => {
-                let want = if action == Action::Merge {
-                    PrState::Approved
-                } else {
-                    PrState::CiFailing
-                };
-                (v.state() == want && !adapt::action_off(v, st)).then(|| adapt::pr_action(v, st, s))
-            }
+            Action::Merge | Action::SendCiLog => Some(
+                match key_blocked(
+                    action,
+                    v.state(),
+                    adapt::action_off(v, st),
+                    st.number,
+                    &st.mergeable,
+                ) {
+                    Some(why) => Msg::Pr(PrMsg::Blocked(why)),
+                    None => adapt::pr_action(v, st, s),
+                },
+            ),
             _ => Some(Msg::Window(WindowMsg::OpenUrl(st.url.clone()))),
         }
     }
@@ -139,6 +145,7 @@ impl App {
                 }
             }
             // the node of the session merges, with its own token
+            PrMsg::Blocked(why) => self.push_event(&why, None),
             PrMsg::Merge(node, url) => {
                 let (u, d) = (url.clone(), Daemon::for_node(&node));
                 return perform(
@@ -240,11 +247,51 @@ fn send_log(d: &Daemon, url: &str, id: &str) -> Result<String, String> {
     Ok(format!("sent CI log of job {job} to the agent"))
 }
 
+/// Why M (merge) or L (send CI log) does not apply to this PR, None when it does.
+/// `off`: approved, but GitHub does not call it mergeable.
+fn key_blocked(
+    action: Action,
+    state: PrState,
+    off: bool,
+    n: u64,
+    mergeable: &str,
+) -> Option<String> {
+    match action {
+        Action::Merge if state != PrState::Approved => Some(format!(
+            "can't merge #{n}: {}",
+            state.label().to_lowercase()
+        )),
+        Action::Merge if off => Some(format!("can't merge #{n}: mergeable is {mergeable}")),
+        Action::SendCiLog if state != PrState::CiFailing => {
+            Some(format!("no failed CI to send on #{n}"))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use protoagent_core::store::Assignment;
     use protoagent_protocol::SessionInfo;
+
+    /// M and L on a PR they don't apply to say why instead of doing nothing.
+    #[test]
+    fn a_key_that_does_not_apply_says_why() {
+        let why = |a, s, off| key_blocked(a, s, off, 7, "CONFLICTING");
+        assert_eq!(
+            why(Action::Merge, PrState::Approved, true).as_deref(),
+            Some("can't merge #7: mergeable is CONFLICTING")
+        );
+        assert_eq!(
+            why(Action::Merge, PrState::ReviewRequired, false).as_deref(),
+            Some("can't merge #7: review required")
+        );
+        assert!(why(Action::Merge, PrState::Approved, false).is_none());
+        assert!(why(Action::SendCiLog, PrState::Approved, false).is_some());
+        assert!(why(Action::SendCiLog, PrState::CiFailing, false).is_none());
+        assert!(why(Action::OpenPr, PrState::Draft, false).is_none());
+    }
 
     /// The list messages change `App::prs` alone: not the screen, the selection or ui.json.
     #[test]
