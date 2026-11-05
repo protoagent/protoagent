@@ -2,6 +2,7 @@
 
 use crate::roles::Role;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::Duration;
 
 fn default_max_minutes() -> u32 {
@@ -31,7 +32,7 @@ pub struct Step {
     pub id: String,
     #[serde(flatten)]
     pub kind: StepKind,
-    /// None: the kind's default (agent 120m, run 30m)
+    /// `parse` fills the kind's default (agent 120m, run 30m); None for a gate
     #[serde(
         default,
         with = "duration_opt",
@@ -91,11 +92,139 @@ pub enum SpecError {
     BadTimeout { step: String, value: String },
 }
 
+const KINDS: [&str; 4] = ["role", "agent", "run", "gate"];
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn find_role<'a>(roles: &'a [Role], key: &str) -> Option<&'a Role> {
+    roles.iter().find(|r| r.id == key || r.name == key)
+}
+
+fn toml_err(e: toml::de::Error) -> SpecError {
+    SpecError::Toml(e.to_string())
+}
+
 /// Parses and validates: unique ids, one kind per step, `on_fail` names an earlier step,
-/// `role` exists in `roles`, timeouts > 0. Fills defaults.
-pub fn parse(_toml: &str, _roles: &[Role]) -> Result<Pipeline, SpecError> {
-    // Stub until T2 (#171): an explicit exception to the unwrap rule; no test calls it.
-    unimplemented!("T2")
+/// `role` exists in `roles` (id or name), timeouts > 0. Fills defaults: `max_attempts = 3`
+/// where `on_fail` is set, `timeout` agent 120m / run 30m.
+///
+/// Two passes: the raw `toml::Table` gives step-named errors that `untagged` cannot, then serde.
+pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
+    let table: toml::Table = toml.parse().map_err(toml_err)?;
+    let raw_steps = match table.get("step") {
+        None => return Err(SpecError::NoSteps),
+        Some(toml::Value::Array(a)) if a.is_empty() => return Err(SpecError::NoSteps),
+        Some(toml::Value::Array(a)) => a,
+        Some(_) => return Err(SpecError::Toml("`step` must be an array of tables".into())),
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, raw) in raw_steps.iter().enumerate() {
+        let t = raw
+            .as_table()
+            .ok_or_else(|| SpecError::Toml(format!("step #{}: not a table", i + 1)))?;
+        let id = t
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| SpecError::Toml(format!("step #{}: missing string `id`", i + 1)))?;
+        if !valid_id(id) {
+            return Err(SpecError::BadId(id.into()));
+        }
+        if seen.contains(&id) {
+            return Err(SpecError::DuplicateId(id.into()));
+        }
+        match KINDS.iter().filter(|k| t.contains_key(**k)).count() {
+            0 => return Err(SpecError::NoKind(id.into())),
+            1 => {}
+            _ => return Err(SpecError::ManyKinds(id.into())),
+        }
+        if let Some(role) = t.get("role").and_then(|v| v.as_str()) {
+            if find_role(roles, role).is_none() {
+                return Err(SpecError::UnknownRole {
+                    step: id.into(),
+                    role: role.into(),
+                });
+            }
+        }
+        // `seen` holds only earlier steps, so self and forward references both fail here.
+        if let Some(target) = t.get("on_fail").and_then(|v| v.as_str()) {
+            if !seen.contains(&target) {
+                return Err(SpecError::OnFailForward {
+                    step: id.into(),
+                    target: target.into(),
+                });
+            }
+        }
+        if let Some(v) = t.get("timeout") {
+            let ok = v
+                .as_str()
+                .and_then(duration_opt::from_str)
+                .is_some_and(|d| !d.is_zero());
+            if !ok {
+                return Err(SpecError::BadTimeout {
+                    step: id.into(),
+                    value: v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                });
+            }
+        }
+        seen.push(id);
+    }
+    let mut p: Pipeline = toml::Value::Table(table).try_into().map_err(toml_err)?;
+    for s in &mut p.steps {
+        if s.on_fail.is_some() && s.max_attempts.is_none() {
+            s.max_attempts = Some(3);
+        }
+        if s.timeout.is_none() {
+            s.timeout = match s.kind {
+                StepKind::Role { .. } | StepKind::Agent { .. } => {
+                    Some(Duration::from_secs(120 * 60))
+                }
+                StepKind::Run { .. } => Some(Duration::from_secs(30 * 60)),
+                StepKind::Gate { .. } => None,
+            };
+        }
+    }
+    Ok(p)
+}
+
+/// `<workdir>/.protoagent/pipelines/*.toml` by file stem, sorted; a missing dir gives none.
+/// An unreadable file is reported as `SpecError::Toml`.
+pub fn list(workdir: &Path, roles: &[Role]) -> Vec<(String, Result<Pipeline, SpecError>)> {
+    let Ok(rd) = std::fs::read_dir(workdir.join(".protoagent/pipelines")) else {
+        return Vec::new();
+    };
+    let mut v: Vec<_> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .filter_map(|p| {
+            let name = p.file_stem()?.to_string_lossy().into_owned();
+            let res = std::fs::read_to_string(&p)
+                .map_err(|e| SpecError::Toml(format!("{}: {e}", p.display())))
+                .and_then(|text| parse(&text, roles));
+            Some((name, res))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// Snapshot for `Run.roles`: the roles the `role` steps name, in step order, without repeats.
+pub fn resolve_roles(p: &Pipeline, roles: &[Role]) -> Vec<Role> {
+    let mut out: Vec<Role> = Vec::new();
+    for s in &p.steps {
+        if let StepKind::Role { role } = &s.kind {
+            if let Some(r) = find_role(roles, role) {
+                if !out.iter().any(|o| o.id == r.id) {
+                    out.push(r.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Serde for `Option<Duration>` as `"90s"`, `"20m"`, `"2h"`. Serializes in the largest unit
