@@ -273,3 +273,52 @@ fn sync_prints_the_index_counts() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "index: 0 kept, 0 dropped\n");
 }
+
+#[test]
+fn run_against_this_daemon_says_not_implemented() {
+    let mut t = Cleanup::new("run");
+    t.init_project();
+    t.start_daemon();
+    let out = t.run(&t.proj(), &["run", "x", "y"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        "error: pipelines are not implemented in this daemon\n"
+    );
+}
+
+/// `handoff` runs from an agent's shell: it never fails and never hangs the agent.
+#[test]
+fn handoff_always_exits_zero() {
+    let mut t = Cleanup::new("handoff");
+    let handoff = |t: &Cleanup, session: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_protoagent"));
+        cmd.args(["handoff", "--blocked", "why"])
+            .current_dir(t.proj())
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env_remove("PROTOAGENT_SESSION")
+            .stdin(Stdio::null());
+        if let Some(s) = session {
+            cmd.env("PROTOAGENT_SESSION", s);
+        }
+        let t0 = Instant::now();
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        (t0.elapsed(), text(&out.stderr))
+    };
+
+    // daemon down: gives up fast and does not start one
+    let (took, _) = handoff(&t, Some("s1"));
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert!(!t.home().join("daemon.sock").exists());
+
+    t.start_daemon();
+    // not a protoagent session: nothing is sent, so no daemon answer is printed
+    assert_eq!(handoff(&t, None).1, "");
+    // a session: the request reaches the daemon (it answers "not implemented" before T6)
+    assert_eq!(
+        handoff(&t, Some("s1")).1,
+        "protoagent handoff: pipelines are not implemented in this daemon\n"
+    );
+}

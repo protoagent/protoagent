@@ -84,6 +84,28 @@ enum Cmd {
         kind: String,
         message: Option<String>,
     },
+    /// pipelines of the project, with parse errors
+    Pipelines,
+    /// `run <pipeline> "<task>"` (or `--task-file F`) starts a run;
+    /// `run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]` acts on one
+    Run {
+        #[arg(required = true, num_args = 1..=3)]
+        args: Vec<String>,
+        /// read the task from this file
+        #[arg(long)]
+        task_file: Option<String>,
+        /// confirm the pipeline's commands
+        #[arg(long)]
+        trust: bool,
+    },
+    /// runs of the project
+    Runs,
+    /// from a pipeline step: the step is done (its handoff file is written), or blocked.
+    /// The session comes from PROTOAGENT_SESSION. Always exits 0 within ~1 s.
+    Handoff {
+        #[arg(long)]
+        blocked: Option<String>,
+    },
     /// remote nodes reached over SSH
     Node {
         #[command(subcommand)]
@@ -122,12 +144,24 @@ static TUNNEL: std::sync::Mutex<Option<protoagent_core::client::tunnel::Tunnel>>
 
 fn main() {
     let cli = Cli::parse();
-    if let Cmd::Notify { kind, message } = cli.command {
+    type Hook = Box<dyn FnOnce() -> Result<()> + Send>;
+    let hook: Option<(&str, Hook)> = match &cli.command {
+        Cmd::Notify { kind, message } => {
+            let (kind, message) = (kind.clone(), message.clone());
+            Some(("notify", Box::new(move || notify(&kind, message))))
+        }
+        Cmd::Handoff { blocked } => {
+            let blocked = blocked.clone();
+            Some(("handoff", Box::new(move || handoff(blocked))))
+        }
+        _ => None,
+    };
+    if let Some((what, f)) = hook {
         // the daemon may be gone or stuck: give up after 1 s either way
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(notify(&kind, message)));
+        std::thread::spawn(move || tx.send(f()));
         if let Ok(Err(e)) = rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            eprintln!("protoagent notify: {e:#}");
+            eprintln!("protoagent {what}: {e:#}");
         }
         std::process::exit(0);
     }
@@ -160,6 +194,66 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
         kind,
         message,
     })?;
+    Ok(())
+}
+
+fn handoff(blocked: Option<String>) -> Result<()> {
+    let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
+        return Ok(()); // not started by protoagent
+    };
+    Connection::connect()?.handoff(&name, blocked)
+}
+
+/// An old daemon cannot parse pipeline requests: say what to do instead of serde's text.
+fn pipeline_err(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<protoagent_protocol::DaemonError>() {
+        Some(d) if d.code.is_none() && d.message.contains("unknown variant") => anyhow::anyhow!(
+            "this daemon does not know pipelines; update it with `protoagent daemon --restart`"
+        ),
+        _ => e,
+    }
+}
+
+const RUN_VERBS: [&str; 8] = [
+    "approve", "reject", "retry", "skip", "pause", "resume", "abort", "rm",
+];
+
+/// `protoagent run …`: a verb first acts on a run, anything else names a pipeline.
+fn run_cmd(
+    conn: &mut Connection,
+    wd: &str,
+    args: &[String],
+    task_file: Option<String>,
+    trust: bool,
+) -> Result<()> {
+    let verb = args[0].as_str();
+    if RUN_VERBS.contains(&verb) {
+        let Some(run) = args.get(1) else {
+            bail!("usage: protoagent run {verb} <run> [reason]");
+        };
+        let reason = args.get(2).map_or("", String::as_str);
+        if verb == "rm" {
+            return conn.run_delete(wd, run).map_err(pipeline_err);
+        }
+        let verb = serde_json::from_value(serde_json::json!(verb))?;
+        return conn.run_action(wd, run, verb, reason).map_err(pipeline_err);
+    }
+    let task = match (args.get(1), task_file) {
+        (Some(t), None) if args.len() == 2 => t.clone(),
+        (None, Some(f)) => {
+            std::fs::read_to_string(&f).map_err(|e| anyhow::anyhow!("--task-file {f}: {e}"))?
+        }
+        _ => bail!("usage: protoagent run <pipeline> \"<task>\" | --task-file F"),
+    };
+    let r = conn
+        .run_start(wd, verb, &task, trust)
+        .map_err(pipeline_err)?;
+    print_json(&r)
+}
+
+// shortcut: pipeline answers print as JSON; a table once the engine (T6) serves real runs
+fn print_json(v: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
 }
 
@@ -311,10 +405,14 @@ impl Cmd {
             | Cmd::SetId { .. }
             | Cmd::Id { .. }
             | Cmd::Log { .. }
-            | Cmd::Signal { .. } => true,
+            | Cmd::Signal { .. }
+            | Cmd::Pipelines
+            | Cmd::Run { .. }
+            | Cmd::Runs => true,
             Cmd::Init { .. }
             | Cmd::Sync
             | Cmd::Notify { .. }
+            | Cmd::Handoff { .. }
             | Cmd::Node { .. }
             | Cmd::NodeInfo
             | Cmd::Daemon { .. } => false,
@@ -362,7 +460,14 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Log { name } => log(&mut connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Sync => sync(&home),
-        Cmd::Notify { .. } => Ok(()), // handled in main: it always exits 0
+        Cmd::Notify { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
+        Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
+        Cmd::Run {
+            args,
+            task_file,
+            trust,
+        } => run_cmd(&mut connect()?, &wd, &args, task_file, trust),
         Cmd::Node { cmd } => node_cmd(&home, cmd),
         Cmd::NodeInfo => node_info(),
         Cmd::Daemon { restart } => daemon(restart),
@@ -755,6 +860,9 @@ mod tests {
             &["id", "x"],
             &["log", "x"],
             &["signal", "x"],
+            &["pipelines"],
+            &["run", "p", "t"],
+            &["runs"],
         ] {
             assert!(takes_node(args), "{args:?}");
         }
@@ -762,6 +870,7 @@ mod tests {
             &["init"][..],
             &["sync"],
             &["notify"],
+            &["handoff"],
             &["node", "ls"],
             &["node-info"],
             &["daemon"],

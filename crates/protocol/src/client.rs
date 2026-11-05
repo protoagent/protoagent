@@ -405,6 +405,74 @@ impl Connection {
         })
     }
 
+    /// The project's pipelines with parse errors, as JSON (`core` types them).
+    pub fn pipelines(&mut self, workdir: &str) -> Result<serde_json::Value> {
+        let resp = self.call(&Request::Pipelines {
+            workdir: workdir.into(),
+        })?;
+        Ok(resp.data.unwrap_or_default())
+    }
+
+    /// Starts a run; the answer is the run as JSON.
+    pub fn run_start(
+        &mut self,
+        workdir: &str,
+        pipeline: &str,
+        task: &str,
+        trust: bool,
+    ) -> Result<serde_json::Value> {
+        let resp = self.call(&Request::RunStart {
+            workdir: workdir.into(),
+            pipeline: pipeline.into(),
+            task: task.into(),
+            trust,
+        })?;
+        Ok(resp.data.unwrap_or_default())
+    }
+
+    /// The project's runs as JSON.
+    pub fn runs(&mut self, workdir: &str) -> Result<serde_json::Value> {
+        let resp = self.call(&Request::Runs {
+            workdir: workdir.into(),
+        })?;
+        Ok(resp.data.unwrap_or_default())
+    }
+
+    /// A user's decision on a run; `reason` matters for `reject`.
+    pub fn run_action(
+        &mut self,
+        workdir: &str,
+        run: &str,
+        verb: crate::RunVerb,
+        reason: &str,
+    ) -> Result<()> {
+        self.call(&Request::RunAction {
+            workdir: workdir.into(),
+            run: run.into(),
+            verb,
+            reason: reason.into(),
+        })?;
+        Ok(())
+    }
+
+    /// Deletes a run with its step assignments.
+    pub fn run_delete(&mut self, workdir: &str, run: &str) -> Result<()> {
+        self.call(&Request::RunDelete {
+            workdir: workdir.into(),
+            run: run.into(),
+        })?;
+        Ok(())
+    }
+
+    /// The step session `name` is done (or `blocked`).
+    pub fn handoff(&mut self, name: &str, blocked: Option<String>) -> Result<()> {
+        self.call(&Request::Handoff {
+            name: name.into(),
+            blocked,
+        })?;
+        Ok(())
+    }
+
     /// Sends signal `sig` to the session's process.
     pub fn signal(&mut self, name: &str, sig: i32) -> Result<()> {
         self.call(&Request::Signal {
