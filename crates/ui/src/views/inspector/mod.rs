@@ -1,0 +1,175 @@
+//! Inspector (B4, docs/ui/mockup/b4.html `#insp`): the selected session's header, then
+//! Artifacts (PR summary and groups, or the reviewer layout), Resources and Events.
+//! Used next to the Sessions table and, by Ctrl I, next to the terminal.
+
+use super::*;
+
+mod artifacts;
+pub(super) mod error;
+mod events;
+pub(super) mod prs;
+pub(super) mod resources;
+
+use crate::data::{ProfileInfo, SessionState, UiArtifact};
+use iced::widget::column;
+use iced::Task;
+use protoagent_core::github::{self, Class, Group, Relation, Status};
+use protoagent_ui_lib::components::*;
+use protoagent_ui_lib::model::PrState;
+use protoagent_ui_lib::theme::*;
+
+use artifacts::{artifacts, kind_rank};
+use events::events;
+use resources::resources;
+
+pub(super) fn inspector(app: &App) -> El<'_> {
+    let body: El = match app.inspected() {
+        Some((p, a)) => session(app, p, a),
+        None => container(state_block(Block::Empty {
+            title: "No session selected".into(),
+            why: "Pick a session to see its pull requests, resources and events.".into(),
+            action: None,
+        }))
+        .padding(SP3)
+        .into(),
+    };
+    container(body)
+        .width(app.layout.insp_w)
+        .height(Length::Fill)
+        .into()
+}
+
+/// A session PR with its classification.
+struct Pr<'a> {
+    st: &'a Status,
+    class: Class,
+}
+
+fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
+    let info = p.info_of(&a.id);
+    let state = p.dot_status(a);
+    let node = &p.key().node;
+    let prs: Vec<Pr> = app
+        .session_prs(node, a)
+        .into_iter()
+        .map(|st| Pr {
+            st,
+            class: app.pr_class(node, a, st),
+        })
+        .collect();
+    // the row's "why" names the session's own open PR
+    let own_pr = app.own_pr(node, a).and_then(adapt::pr_view);
+    let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
+    let open_term = Msg::Session(SessionMsg::OpenTerminal {
+        project: p.key(),
+        session: p.key().session(&a.id),
+    });
+    let head = container(session_row(
+        &v,
+        Var::Header,
+        RowCtx {
+            on: false,
+            num: None,
+            show_num: false,
+            right: Some(ag(&a.agent)),
+            project: &p.info.name,
+            press: Msg::Noop,
+            action: Msg::Noop,
+            terminal: open_term.clone(),
+        },
+    ))
+    .padding([SP2, SP4]);
+
+    let arts: Vec<&UiArtifact> = p.artifacts.iter().filter(|x| x.assign == a.id).collect();
+    // PR artifacts are counted through `prs`; the rest are plain rows
+    let mut others: Vec<&UiArtifact> = arts
+        .iter()
+        .copied()
+        .filter(|x| x.kind != "pr" || !prs.iter().any(|p| p.st.url == x.url))
+        // no proof and GitHub has no such PR: a quote; with proof it is a repo we can't see
+        .filter(|x| x.proven || !app.gh_missing(node, &x.url))
+        .collect();
+    // as in the mockup: links under the PRs, not mixed by age
+    others.sort_by_key(|x| kind_rank(&x.kind));
+    let n_arts = prs.len() + others.len();
+    let ev_count = app
+        .events
+        .iter()
+        .filter(|e| (e.session.as_ref()).is_none_or(|s| *s == p.key().session(&a.id)))
+        .count();
+    let tab_of = |label: &str, n: Option<usize>, k: InspectorTab| {
+        tab(
+            label,
+            n,
+            app.inspector_tab == k,
+            Msg::View(ViewMsg::InspectorTab(k)),
+        )
+    };
+    let tabs = column![
+        row![
+            tab_of("Artifacts", Some(n_arts), InspectorTab::Artifacts),
+            tab_of("Resources", None, InspectorTab::Resources),
+            tab_of("Events", Some(ev_count), InspectorTab::Events),
+        ]
+        .padding([0.0, SP2]),
+        hline()
+    ];
+    let pane: El = match app.inspector_tab {
+        InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
+        InspectorTab::Resources => resources(p, a),
+        InspectorTab::Events => events(app, &p.key().session(&a.id)),
+    };
+    column![head, hline(), tabs, scroll(container(pane).padding(SP3))].into()
+}
+
+fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El<'a> {
+    list_row(
+        t(icon.to_string(), T_BODY, FG_2).into(),
+        fit(title, T_BODY, FG, SANS),
+        sub.map(|s| fit(s, T_META, FG_3, MONO)),
+        space::horizontal().width(0).into(),
+        if url.is_empty() {
+            Msg::Noop
+        } else {
+            Msg::Window(WindowMsg::OpenUrl(url.to_string()))
+        },
+    )
+}
+
+/// Section label with an optional right slot (`.lhead`).
+fn lhead<'a>(l: String, right: Option<El<'a>>) -> El<'a> {
+    let mut r = row![label(l), space::horizontal()].align_y(Alignment::Center);
+    if let Some(x) = right {
+        r = r.push(x);
+    }
+    container(r)
+        .padding(Padding {
+            top: SP3,
+            right: SP1,
+            bottom: SP1,
+            left: SP1,
+        })
+        .into()
+}
+
+/// "Review required" → "review required"; "CI failing" stays.
+pub(super) fn first_lower(s: &str) -> String {
+    if s.starts_with("CI") {
+        return s.to_string();
+    }
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_lowercase().chain(c).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_lower_keeps_ci() {
+        assert_eq!(first_lower("Review required"), "review required");
+        assert_eq!(first_lower("CI failing"), "CI failing");
+        assert_eq!(first_lower(""), "");
+    }
+}

@@ -58,7 +58,7 @@ impl App {
                 self.drag.proj = None;
                 self.drag.proj_drop = None;
                 if self.drag.sess.take().is_some() && self.drag.sess_moved {
-                    data::save_ui_state(&self.ui_state());
+                    persist::save_ui_state(&self.ui_state());
                 }
             }
         }

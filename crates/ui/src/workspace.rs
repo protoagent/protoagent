@@ -2,7 +2,7 @@
 //! Одна сессия открыта не больше чем в одной панели; закрыть панель —
 //! только отсоединиться: агент продолжает работать в демоне.
 
-use crate::data::{SavedNode, SavedTab};
+use crate::persist::{SavedNode, SavedTab};
 use crate::{Conn, ProjectKey, SessionKey};
 use iced::widget::pane_grid::{self, Axis, Configuration, Pane};
 use protoagent_ui_lib::termw::TermShared;

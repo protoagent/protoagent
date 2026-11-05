@@ -322,7 +322,7 @@ pub(crate) fn new_adhoc_session(
     d: &Daemon,
     path: &str,
     agent: &str,
-    opts: data::LaunchOpts,
+    opts: persist::LaunchOpts,
 ) -> anyhow::Result<(String, String)> {
     let spec = protoagent_protocol::NewAssignment {
         name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
@@ -330,7 +330,7 @@ pub(crate) fn new_adhoc_session(
         agent: agent.to_string(),
         adhoc: true,
         args: opts.args(agent),
-        prompt: if data::claude_only(agent) {
+        prompt: if persist::claude_only(agent) {
             opts.prompt
         } else {
             String::new()

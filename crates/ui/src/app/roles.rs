@@ -17,7 +17,7 @@ pub enum RoleMsg {
     Agent(String),
     Worktree(bool),
     Mem(String),
-    Launch(data::LaunchOpts),
+    Launch(persist::LaunchOpts),
     Extra(String),
     Prompt(text_editor::Action),
     /// `start`: Save & start
@@ -90,7 +90,7 @@ impl App {
                         agent: r.agent.clone(),
                         worktree: r.worktree,
                         mem: r.mem_max.clone(),
-                        launch: data::LaunchOpts::from_args(&r.args, &r.agent),
+                        launch: persist::LaunchOpts::from_args(&r.args, &r.agent),
                         ..Default::default()
                     },
                     None => modal::Fields {
@@ -314,7 +314,7 @@ mod tests {
         fields: modal::Fields,
         modal_open: bool,
         screen: Screen,
-        ui: data::UiState,
+        ui: persist::UiState,
     }
 
     fn snap(app: &App) -> Snap {
@@ -335,7 +335,7 @@ mod tests {
     fn input_msgs_touch_only_the_roles_state() {
         type Change = fn(&mut Snap);
         let typed = text_editor::Action::Edit(text_editor::Edit::Insert('x'));
-        let opts = data::LaunchOpts {
+        let opts = persist::LaunchOpts {
             extra_args: "--y".into(),
             ..Default::default()
         };

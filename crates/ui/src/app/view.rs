@@ -10,7 +10,7 @@ pub enum ViewMsg {
     WindowFocused(bool),
     SetAgent(String),
     OpenLaunch,
-    SetLaunch(data::LaunchOpts),
+    SetLaunch(persist::LaunchOpts),
     InspectorTab(InspectorTab),
     /// artifact kind filter in the inspector; None = all
     ArtFilter(Option<String>),

@@ -9,6 +9,7 @@ mod keys_table;
 mod modal;
 mod notify;
 mod palette;
+mod persist;
 #[cfg(any(target_os = "macos", test))]
 mod shell_env;
 mod termworker;
@@ -21,10 +22,11 @@ use app::{
     SessionMsg, TermMsg, ViewMsg, WindowMsg,
 };
 use daemon::Daemon;
-use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
+use data::{HomeData, ProjectState};
 use iced::widget::pane_grid;
 use iced::{keyboard, Element, Subscription, Task};
 pub use ids::{NodeId, ProjectKey, SessionKey};
+use persist::{PrefMsg, SavedScreen, UiState};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment, Store};
 use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
@@ -200,7 +202,7 @@ pub struct App {
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
-    pub prefs: data::Prefs,
+    pub prefs: persist::Prefs,
     /// side panels, their widths, the window width
     pub layout: app::Layout,
     /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
@@ -225,7 +227,7 @@ pub struct App {
     /// Roles tab search, role editor prompt, roles being started
     pub roles: app::RolesUi,
     pub new_agent: String,
-    pub launch: data::LaunchOpts,
+    pub launch: persist::LaunchOpts,
     /// rail tree: manual session order (ids) per project
     pub order: HashMap<ProjectKey, Vec<String>>,
     /// rail tree: manual project order, pinned and collapsed projects
@@ -255,7 +257,7 @@ impl Default for App {
             pending_split: None,
             status_msg: String::new(),
             events: vec![],
-            prefs: data::Prefs::default(),
+            prefs: persist::Prefs::default(),
             layout: app::Layout::default(),
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
@@ -315,7 +317,7 @@ fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
-        let app = App::from_ui(data::load_ui_state());
+        let app = App::from_ui(persist::load_ui_state());
         let (d1, d2) = (Daemon::local(), Daemon::local());
         let mut tasks = vec![
             perform(
@@ -593,7 +595,7 @@ impl App {
         self.sync_visible();
         let ui = self.ui_state();
         if ui != self.saved {
-            data::save_ui_state(&ui);
+            persist::save_ui_state(&ui);
             self.saved = ui;
         }
         task
@@ -642,8 +644,8 @@ impl App {
         // формат до вкладок: одна сессия на экране терминала
         if let SavedScreen::Terminal { path, id } = &ui.screen {
             if tabs.is_empty() && !id.is_empty() {
-                tabs.push(data::SavedTab {
-                    layout: data::SavedNode::Pane {
+                tabs.push(persist::SavedTab {
+                    layout: persist::SavedNode::Pane {
                         path: path.clone(),
                         id: id.clone(),
                     },
@@ -980,7 +982,7 @@ mod tests {
     /// Each `PrefMsg` writes its own `Prefs` field and no other saved App state.
     #[test]
     fn pref_msgs_touch_only_their_field() {
-        type Change = fn(&mut data::Prefs);
+        type Change = fn(&mut persist::Prefs);
         let font = termw::FONT_DEFAULT + 2.0;
         let cases: [(PrefMsg, Change); 6] = [
             (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
