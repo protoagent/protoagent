@@ -111,6 +111,9 @@ mod tests {
         let (used, total) = super::disk_usage(std::path::Path::new("/"));
         assert!(total > 0 && used <= total && super::cores() > 0);
         assert!(super::processes().iter().any(|p| p.pid == me));
+        let started = super::started(me).expect("own start time");
+        assert_eq!(super::started(me), Some(started.clone()));
+        assert_eq!(started.1, p.comm);
         assert!(!super::args(me).expect("own argv").is_empty());
         assert!(super::env(me)
             .expect("own env")

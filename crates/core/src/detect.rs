@@ -391,48 +391,92 @@ pub fn live_sessions() -> std::collections::HashMap<String, String> {
 }
 
 fn scan_live() -> std::collections::HashMap<String, String> {
-    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    // узнаваемое приложение важнее «another terminal» (процесс мог унаследовать
-    // id и отвязаться от дерева — например, окно, запущенное из сессии claude)
-    let mut put = |id: String, host: String| {
-        let weak = out.get(&id).is_none_or(|h| h == "another terminal");
-        if weak {
-            out.insert(id, host);
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<IdCache>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(IdCache::default);
+    let pids = protoagent_sys::pids();
+    let alive: std::collections::HashSet<i32> = pids.iter().copied().collect();
+    cache.retain(|pid, _| alive.contains(pid)); // a reused pid has another start time anyway
+    scan_live_with(pids, |pid| match protoagent_sys::started(pid) {
+        Some(key) => cached_ids(cache, pid, key, session_ids),
+        None => Vec::new(), // gone
+    })
+}
+
+/// pid -> ((start time, comm), session ids it carries). argv and env of a process are fixed until
+/// exec, which keeps pid and start time but changes comm; so a known key skips re-reading them
+/// (two reads per process on Linux, two KERN_PROCARGS2 sysctls on macOS).
+type IdCache = std::collections::HashMap<i32, ((u64, String), Vec<String>)>;
+
+fn cached_ids(
+    cache: &mut IdCache,
+    pid: i32,
+    key: (u64, String),
+    read: impl FnOnce(i32) -> Vec<String>,
+) -> Vec<String> {
+    match cache.get(&pid) {
+        Some((k, ids)) if *k == key => ids.clone(),
+        _ => {
+            let ids = read(pid);
+            cache.insert(pid, (key, ids.clone()));
+            ids
         }
-    };
-    let me = std::process::id() as i32;
-    for pid in protoagent_sys::pids() {
-        if pid == me {
-            continue; // сам читатель (UI/CLI) мог унаследовать id — он не владелец
-        }
-        // аргументы агента
-        if let Some(args) = protoagent_sys::args(pid) {
-            let prog = args
-                .first()
-                .and_then(|a| a.rsplit('/').next())
-                .unwrap_or("")
-                .to_string();
-            if prog == "claude" || prog == "opencode" || prog.ends_with("/claude") {
-                for w in args.windows(2) {
-                    if matches!(
-                        w[0].as_str(),
-                        "--resume" | "-r" | "--session-id" | "--session" | "-s"
-                    ) && !w[1].starts_with('-')
-                        && !w[1].is_empty()
-                    {
-                        put(w[1].clone(), host_of(pid));
-                    }
+    }
+}
+
+/// Session ids a process holds: from an agent's argv, then from `CLAUDE_CODE_SESSION_ID`.
+fn session_ids(pid: i32) -> Vec<String> {
+    let mut ids = Vec::new();
+    // аргументы агента
+    if let Some(args) = protoagent_sys::args(pid) {
+        let prog = args
+            .first()
+            .and_then(|a| a.rsplit('/').next())
+            .unwrap_or("")
+            .to_string();
+        if prog == "claude" || prog == "opencode" || prog.ends_with("/claude") {
+            for w in args.windows(2) {
+                if matches!(
+                    w[0].as_str(),
+                    "--resume" | "-r" | "--session-id" | "--session" | "-s"
+                ) && !w[1].starts_with('-')
+                    && !w[1].is_empty()
+                {
+                    ids.push(w[1].clone());
                 }
             }
         }
-        // дочерние процессы claude: id сессии в окружении
-        let env = protoagent_sys::env(pid).unwrap_or_default();
-        if let Some(id) = env
-            .iter()
-            .find_map(|kv| kv.strip_prefix("CLAUDE_CODE_SESSION_ID="))
-        {
-            if !id.is_empty() {
-                put(id.to_string(), host_of(pid));
+    }
+    // дочерние процессы claude: id сессии в окружении
+    let env = protoagent_sys::env(pid).unwrap_or_default();
+    if let Some(id) = env
+        .iter()
+        .find_map(|kv| kv.strip_prefix("CLAUDE_CODE_SESSION_ID="))
+    {
+        if !id.is_empty() {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+fn scan_live_with(
+    pids: Vec<i32>,
+    mut ids_of: impl FnMut(i32) -> Vec<String>,
+) -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let me = std::process::id() as i32;
+    for pid in pids {
+        if pid == me {
+            continue; // сам читатель (UI/CLI) мог унаследовать id — он не владелец
+        }
+        for id in ids_of(pid) {
+            // узнаваемое приложение важнее «another terminal» (процесс мог унаследовать
+            // id и отвязаться от дерева — например, окно, запущенное из сессии claude)
+            if out.get(&id).is_none_or(|h| h == "another terminal") {
+                // host is not cached: an ancestor can exit and the process gets re-parented
+                out.insert(id, host_of(pid));
             }
         }
     }
@@ -517,5 +561,56 @@ mod tests {
             Some("Terminal")
         );
         assert_eq!(app("/usr/bin/tmux"), None);
+    }
+
+    #[test]
+    fn cached_ids_reread_only_a_new_process() {
+        let mut cache = IdCache::default();
+        let mut reads = 0;
+        let mut get = |cache: &mut IdCache, pid, start, comm: &str| {
+            cached_ids(cache, pid, (start, comm.into()), |p| {
+                reads += 1;
+                vec![format!("s{p}-{start}-{comm}")]
+            })
+        };
+        assert_eq!(get(&mut cache, 7, 100, "claude"), ["s7-100-claude"]);
+        assert_eq!(get(&mut cache, 7, 100, "claude"), ["s7-100-claude"]);
+        // exec in place: same pid and start time, new comm
+        assert_eq!(get(&mut cache, 7, 100, "node"), ["s7-100-node"]);
+        // pid reused by a new process
+        assert_eq!(get(&mut cache, 7, 200, "node"), ["s7-200-node"]);
+        assert_eq!(get(&mut cache, 8, 100, "node"), ["s8-100-node"]);
+        assert_eq!(reads, 4);
+    }
+
+    /// Cached scan vs the uncached one (argv + env of every process, the previous code) on the
+    /// live process table, with timings.
+    /// `cargo test --release -p protoagent-core --lib scan_matches -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing on the live process table"]
+    fn scan_matches_uncached_scan() {
+        type Live = std::collections::HashMap<String, String>;
+        let time = |f: &dyn Fn() -> Live| {
+            let t = std::time::Instant::now();
+            let m = f();
+            (t.elapsed(), m)
+        };
+        let full = || scan_live_with(protoagent_sys::pids(), session_ids);
+        let (cold, _) = time(&scan_live);
+        for _ in 0..5 {
+            let (tf, a) = time(&full);
+            let (tc, b) = time(&scan_live);
+            let (_, c) = time(&full);
+            eprintln!(
+                "pids {} uncached {tf:?} cached {tc:?} (first cached {cold:?}) sessions {}",
+                protoagent_sys::pids().len(),
+                b.len()
+            );
+            // the table may change between scans; the cached result must equal a neighbour
+            assert!(
+                a == b || b == c,
+                "uncached {a:?}\ncached {b:?}\nuncached {c:?}"
+            );
+        }
     }
 }

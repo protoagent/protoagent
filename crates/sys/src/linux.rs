@@ -22,6 +22,16 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
     Some(p)
 }
 
+/// `(start time in clock ticks, comm)` from `/proc/<pid>/stat` alone: pid + start time name a
+/// process, comm changes on exec.
+pub fn started(pid: i32) -> Option<(u64, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (head, rest) = stat.rsplit_once(')')?;
+    // after "(comm)": [19]=starttime
+    let start = rest.split_whitespace().nth(19)?.parse().ok()?;
+    Some((start, head.split_once('(')?.1.to_string()))
+}
+
 /// `/proc/<pid>/stat`; comm may contain spaces and parentheses, so fields count from the last ')'.
 fn parse_stat(pid: i32, stat: &str) -> Option<ProcInfo> {
     // SAFETY: sysconf only reads a system constant; no pointers involved.
