@@ -2,17 +2,28 @@
 
 use crate::*;
 
+/// Window and OS messages, `Msg::Window`.
+#[derive(Debug, Clone)]
+pub enum WindowMsg {
+    CopyText(String, &'static str),
+    OpenUrl(String),
+    ShotNow,
+    ShotTake,
+    Shot(iced::window::Screenshot),
+    RestartUi,
+}
+
 impl App {
-    pub(crate) fn handle_window(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_window(&mut self, msg: WindowMsg) -> Task<Msg> {
         match msg {
-            Msg::CopyText(s, label) => {
+            WindowMsg::CopyText(s, label) => {
                 let ok = arboard::Clipboard::new()
                     .and_then(|mut c| c.set_text(s))
                     .is_ok();
                 self.push_event(if ok { label } else { "clipboard unavailable" }, None);
                 Task::none()
             }
-            Msg::OpenUrl(url) => {
+            WindowMsg::OpenUrl(url) => {
                 if !url.is_empty() {
                     let _ = protoagent_sys::open_url(&url);
                     self.push_event(&format!("open {url}"), None);
@@ -20,20 +31,25 @@ impl App {
                 Task::none()
             }
 
-            Msg::ShotNow => {
+            WindowMsg::ShotNow => {
                 // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
                 // the specs name the local node's paths and ids
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
-                    Ok("palette") => Task::done(Msg::PaletteOpen),
-                    Ok("resources") => Task::done(Msg::InspectorTab(InspectorTab::Resources)),
-                    Ok("events") => Task::done(Msg::InspectorTab(InspectorTab::Events)),
+                    Ok("palette") => Task::done(Msg::Palette(PaletteMsg::Open)),
+                    Ok("resources") => {
+                        Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Resources)))
+                    }
+                    Ok("events") => {
+                        Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Events)))
+                    }
                     Ok("compact") => Task::done(Msg::Pref(PrefMsg::ToggleDensity)),
-                    Ok("settings") => Task::done(Msg::OpenSettings),
-                    Ok("shortcuts") => Task::done(Msg::OpenSettings)
-                        .chain(Task::done(Msg::SettingsGo(SettingsPage::Shortcuts))),
+                    Ok("settings") => Task::done(Msg::Modal(ModalMsg::OpenSettings)),
+                    Ok("shortcuts") => Task::done(Msg::Modal(ModalMsg::OpenSettings)).chain(
+                        Task::done(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts))),
+                    ),
                     Ok("queue") => Task::done(Msg::Queue(QueueMsg::Toggle)),
-                    Ok("keys") => Task::done(Msg::ToggleKeys),
-                    Ok("launch") => Task::done(Msg::OpenLaunch),
+                    Ok("keys") => Task::done(Msg::Modal(ModalMsg::ToggleKeys)),
+                    Ok("launch") => Task::done(Msg::View(ViewMsg::OpenLaunch)),
                     Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
                         SessionKey::local(&d["peek:".len()..]),
                     ))),
@@ -44,8 +60,8 @@ impl App {
                         } else {
                             ProjectTab::History
                         };
-                        Task::done(Msg::OpenProject(ProjectKey::local(path)))
-                            .chain(Task::done(Msg::ProjectTab(tab)))
+                        Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(path))))
+                            .chain(Task::done(Msg::View(ViewMsg::ProjectTab(tab))))
                     }
                     // `prs:<path>#<id>`: the PR screen of a session
                     Ok(d) if d.starts_with("prs:") => {
@@ -74,21 +90,21 @@ impl App {
                         Task::none()
                     }
                     Ok("delete") => match self.inspected() {
-                        Some((p, a)) => Task::done(Msg::ModalDelete {
+                        Some((p, a)) => Task::done(Msg::Modal(ModalMsg::Delete {
                             project: p.key(),
                             session: p.key().session(&a.id),
                             name: a.name.clone(),
-                        }),
+                        })),
                         None => Task::none(),
                     },
                     // `term:<path>#<id>[,<id>…]`: open those sessions' terminals, one tab each
                     Ok(d) if d.starts_with("term:") => {
                         let (path, ids) = d["term:".len()..].split_once('#').unwrap_or(("", ""));
                         Task::batch(ids.split(',').map(|id| {
-                            Task::done(Msg::OpenTerminal {
+                            Task::done(Msg::Session(SessionMsg::OpenTerminal {
                                 project: ProjectKey::local(path),
                                 session: SessionKey::local(id),
-                            })
+                            }))
                         }))
                     }
                     // `project:<path>[#<assignment id>]`: open a project (and select a session)
@@ -97,7 +113,7 @@ impl App {
                             .split_once('#')
                             .unwrap_or((&d["project:".len()..], ""));
                         let project = ProjectKey::local(path);
-                        let open = Task::done(Msg::OpenProject(project.clone()));
+                        let open = Task::done(Msg::Nav(NavMsg::OpenProject(project.clone())));
                         if id.is_empty() {
                             open
                         } else {
@@ -107,7 +123,7 @@ impl App {
                                 async {
                                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await
                                 },
-                                move |_| Msg::SelectSession { project, session },
+                                move |_| Msg::Session(SessionMsg::Select { project, session }),
                             ))
                         }
                     }
@@ -122,10 +138,10 @@ impl App {
                             .unwrap_or(600);
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await
                     },
-                    |_| Msg::ShotTake,
+                    |_| Msg::Window(WindowMsg::ShotTake),
                 ))
             }
-            Msg::RestartUi => {
+            WindowMsg::RestartUi => {
                 data::save_ui_state(&self.ui_state());
                 // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
                 match std::env::current_exe().and_then(|exe| {
@@ -139,16 +155,15 @@ impl App {
                     }
                 }
             }
-            Msg::ShotTake => iced::window::latest()
+            WindowMsg::ShotTake => iced::window::latest()
                 .and_then(iced::window::screenshot)
-                .map(Msg::Shot),
-            Msg::Shot(s) => {
+                .map(|m| Msg::Window(WindowMsg::Shot(m))),
+            WindowMsg::Shot(s) => {
                 if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
                     save_ppm(&path, &s);
                 }
                 iced::exit()
             }
-            _ => Task::none(),
         }
     }
 }

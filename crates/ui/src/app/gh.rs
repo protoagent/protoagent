@@ -204,17 +204,15 @@ impl App {
         )
     }
 
-    pub(crate) fn handle_gh(&mut self, msg: Msg) -> Task<Msg> {
-        let Msg::GhNode(node, r) = msg else {
-            return Task::none();
-        };
+    /// A node's answer to `github`, `Msg::GhNode`.
+    pub(crate) fn handle_gh(&mut self, node: NodeId, r: Result<github::View, String>) -> Task<Msg> {
         let Some(n) = self.nodes.get_mut(&node) else {
             return Task::none();
         };
         let gh = &mut n.gh;
         gh.busy = false;
         // Err: no daemon; the views show that, the last answer stays
-        if let Ok(v) = *r {
+        if let Ok(v) = r {
             gh.cache.extend(v.entries);
             gh.remotes.extend(v.remotes);
             gh.viewer = v.viewer;

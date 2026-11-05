@@ -73,7 +73,13 @@ pub(super) fn rail(app: &App) -> El<'_> {
             t("⚙", T_BODY, FG_2),
             semi("Settings", T_BODY, FG),
             space::horizontal(),
-            btn("×", Kind::Quiet, true, None, Msg::CloseSettings),
+            btn(
+                "×",
+                Kind::Quiet,
+                true,
+                None,
+                Msg::Modal(ModalMsg::CloseSettings)
+            ),
         ]
         .spacing(SP2)
         .align_y(Alignment::Center)
@@ -108,7 +114,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
     let head = row![
         label("Workspace"),
         space::horizontal(),
-        btn("+", Kind::Quiet, true, None, Msg::PickFolder),
+        btn("+", Kind::Quiet, true, None, Msg::Nav(NavMsg::PickFolder)),
     ]
     .align_y(Alignment::Center)
     .padding(Padding {
@@ -180,22 +186,22 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
         glyph(
             if open { "▾" } else { "▸" },
             true,
-            Msg::ToggleProject(key.clone())
+            Msg::Session(SessionMsg::ToggleProject(key.clone()))
         ),
         fit(name, T_BODY, if current { FG } else { FG_2 }, SANS_SEMI),
         badge,
         glyph(
             if pinned { "★" } else { "☆" },
             hover,
-            Msg::PinProject(key.clone())
+            Msg::Session(SessionMsg::PinProject(key.clone()))
         ),
         glyph(
             "+",
             hover,
-            Msg::NewAdhoc {
+            Msg::Session(SessionMsg::NewAdhoc {
                 project: key.clone(),
                 agent: app.new_agent.clone(),
-            }
+            })
         ),
     ]
     .spacing(SP2)

@@ -61,10 +61,10 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     // the row's "why" names the session's own open PR
     let own_pr = app.own_pr(node, a).and_then(adapt::pr_view);
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
-    let open_term = Msg::OpenTerminal {
+    let open_term = Msg::Session(SessionMsg::OpenTerminal {
         project: p.key(),
         session: p.key().session(&a.id),
-    };
+    });
     let head = container(session_row(
         &v,
         Var::Header,
@@ -99,7 +99,12 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .filter(|e| (e.session.as_ref()).is_none_or(|s| *s == p.key().session(&a.id)))
         .count();
     let tab_of = |label: &str, n: Option<usize>, k: InspectorTab| {
-        tab(label, n, app.inspector_tab == k, Msg::InspectorTab(k))
+        tab(
+            label,
+            n,
+            app.inspector_tab == k,
+            Msg::View(ViewMsg::InspectorTab(k)),
+        )
     };
     let tabs = column![
         row![
@@ -164,7 +169,7 @@ fn artifacts<'a>(
             "All",
             Some(prs.len() + others.len()),
             filter.is_none(),
-            Msg::ArtFilter(None)
+            Msg::View(ViewMsg::ArtFilter(None))
         )]
         .spacing(SP1);
         for k in &kinds {
@@ -181,7 +186,7 @@ fn artifacts<'a>(
                 name,
                 Some(n),
                 filter == Some(*k),
-                Msg::ArtFilter(Some(k.to_string())),
+                Msg::View(ViewMsg::ArtFilter(Some(k.to_string()))),
             ));
         }
         col = col.push(chips.wrap());
@@ -255,7 +260,7 @@ fn pr_section<'a>(
                     no_action: true,
                     ..Default::default()
                 },
-                Msg::OpenUrl(x.st.url.clone()),
+                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
                 adapt::pr_action(&v, x.st, session),
             ),
             None => link_row(
@@ -287,12 +292,14 @@ fn fork_msg(
     title: &str,
 ) -> Option<Msg> {
     let forks = profiles.iter().any(|x| x.name == a.agent && x.forks);
-    (forks && !a.agent_session_id.is_empty()).then(|| Msg::AdoptSession {
-        project: project.clone(),
-        agent: a.agent.clone(),
-        conversation: a.agent_session_id.clone(),
-        title: title.to_string(),
-        fork: true,
+    (forks && !a.agent_session_id.is_empty()).then(|| {
+        Msg::Session(SessionMsg::Adopt {
+            project: project.clone(),
+            agent: a.agent.clone(),
+            conversation: a.agent_session_id.clone(),
+            title: title.to_string(),
+            fork: true,
+        })
     })
 }
 
@@ -309,10 +316,10 @@ pub(super) fn error_block<'a>(
     state_block(Block::Error {
         title,
         lines,
-        restart: Msg::RestartAssignment {
+        restart: Msg::Session(SessionMsg::Restart {
             project: project.clone(),
             session: project.session(&a.id),
-        },
+        }),
         terminal,
         fork: fork_msg(project, profiles, a, &name),
     })
@@ -506,7 +513,7 @@ fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, session: &SessionKey) -> Vec<
                     action_off: adapt::action_off(v, st),
                     ..Default::default()
                 },
-                Msg::OpenUrl(st.url.clone()),
+                Msg::Window(WindowMsg::OpenUrl(st.url.clone())),
                 adapt::pr_action(v, st, session),
             )
         })
@@ -547,9 +554,13 @@ fn merged_group<'a>(
         ]
         .spacing(SP2)
         .padding([SP2, SP3]);
-        vec![area(r, false, Msg::InspectorExpand(PrState::Merged))
-            .width(Length::Fill)
-            .into()]
+        vec![area(
+            r,
+            false,
+            Msg::View(ViewMsg::InspectorExpand(PrState::Merged)),
+        )
+        .width(Length::Fill)
+        .into()]
     };
     col = col.push(gh_box(None, list));
     if open {
@@ -581,7 +592,7 @@ fn show_toggle<'a>(k: PrState, open: bool, n: usize) -> El<'a> {
         ))
         .padding([SP1, SP1]),
         false,
-        Msg::InspectorExpand(k),
+        Msg::View(ViewMsg::InspectorExpand(k)),
     )
     .into()
 }
@@ -770,7 +781,7 @@ fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
         .spacing(SP2)
         .padding([SP2, SP3]),
         false,
-        Msg::OpenUrl(x.st.url.clone()),
+        Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
     )
     .width(Length::Fill)
     .into()
@@ -831,7 +842,7 @@ fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El
         if url.is_empty() {
             Msg::Noop
         } else {
-            Msg::OpenUrl(url.to_string())
+            Msg::Window(WindowMsg::OpenUrl(url.to_string()))
         },
     )
 }
@@ -917,7 +928,7 @@ impl App {
                     // an old daemon or a session it no longer holds: no tail
                     .unwrap_or_default()
             },
-            move |lines| Msg::InspectorTail(key, lines),
+            move |lines| Msg::View(ViewMsg::InspectorTail(key, lines)),
         )
     }
 }
@@ -977,10 +988,10 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .as_deref()
         .and_then(protoagent_core::budgets::parse_size)
         .map(|b| b / 1024);
-    let budget = Msg::ModalBudget {
+    let budget = Msg::Modal(ModalMsg::Budget {
         project: p.key(),
         session: p.key().session(&a.id),
-    };
+    });
 
     // ── now: the process with all its children
     let mut col = column![h5("Now · agent + all child processes", true)];
@@ -1005,7 +1016,7 @@ fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
             area(
                 fit(i.tmp_dir.clone(), T_META, FG_2, MONO),
                 false,
-                Msg::OpenUrl(i.tmp_dir.clone()),
+                Msg::Window(WindowMsg::OpenUrl(i.tmp_dir.clone())),
             )
             .width(Length::Fill),
         );

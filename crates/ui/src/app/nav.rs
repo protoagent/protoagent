@@ -2,17 +2,36 @@
 
 use crate::*;
 
+/// Navigation messages, `Msg::Nav`.
+// a message lives for one update: the size of a variant does not matter
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum NavMsg {
+    Home,
+    General,
+    OpenProject(ProjectKey),
+    ProjectLoaded(ProjectState, bool),
+    ProjectError(String),
+    PickFolder,
+    FolderPicked(Result<String, String>),
+    InitProject {
+        project: ProjectKey,
+        name: String,
+        desc: String,
+    },
+}
+
 impl App {
-    pub(crate) fn handle_nav(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_nav(&mut self, msg: NavMsg) -> Task<Msg> {
         match msg {
-            Msg::GoHome => {
+            NavMsg::Home => {
                 self.screen = Screen::Home;
                 Task::none()
             }
-            Msg::OpenGeneral => {
-                Task::done(Msg::OpenProject(ProjectKey::local(data::general_path())))
-            }
-            Msg::OpenProject(project) => {
+            NavMsg::General => Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(
+                data::general_path(),
+            )))),
+            NavMsg::OpenProject(project) => {
                 if !project_exists(&project.path) && project.path != data::general_path() {
                     self.fields = modal::Fields {
                         name: std::path::Path::new(&project.path)
@@ -29,12 +48,12 @@ impl App {
                 perform(
                     move || data::open_project(&d, &project.path),
                     |r| match r {
-                        Ok(s) => Msg::ProjectLoaded(s, true),
-                        Err(e) => Msg::ProjectError(format!("{e:#}")),
+                        Ok(s) => Msg::Nav(NavMsg::ProjectLoaded(s, true)),
+                        Err(e) => Msg::Nav(NavMsg::ProjectError(format!("{e:#}"))),
                     },
                 )
             }
-            Msg::ProjectLoaded(mut state, navigate) => {
+            NavMsg::ProjectLoaded(mut state, navigate) => {
                 let key = state.key();
                 if let Some(ord) = self.order.get(&key) {
                     // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
@@ -50,20 +69,24 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::ProjectError(e) => {
+            NavMsg::ProjectError(e) => {
                 self.push_event(&e, None);
                 Task::none()
             }
-            Msg::PickFolder => Task::perform(pick_folder(), Msg::FolderPicked),
+            NavMsg::PickFolder => {
+                Task::perform(pick_folder(), |r| Msg::Nav(NavMsg::FolderPicked(r)))
+            }
             // a folder of this machine
-            Msg::FolderPicked(Ok(path)) => Task::done(Msg::OpenProject(ProjectKey::local(path))),
-            Msg::FolderPicked(Err(e)) => {
+            NavMsg::FolderPicked(Ok(path)) => {
+                Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(path))))
+            }
+            NavMsg::FolderPicked(Err(e)) => {
                 if e != "cancelled" {
                     self.push_event(&e, None);
                 }
                 Task::none()
             }
-            Msg::InitProject {
+            NavMsg::InitProject {
                 project,
                 name,
                 desc,
@@ -79,13 +102,11 @@ impl App {
                         .map(|_| project)
                     },
                     |r| match r {
-                        Ok(project) => Msg::OpenProject(project),
-                        Err(e) => Msg::ProjectError(format!("{e:#}")),
+                        Ok(project) => Msg::Nav(NavMsg::OpenProject(project)),
+                        Err(e) => Msg::Nav(NavMsg::ProjectError(format!("{e:#}"))),
                     },
                 )
             }
-
-            _ => Task::none(),
         }
     }
 }

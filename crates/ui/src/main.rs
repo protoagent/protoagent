@@ -16,7 +16,10 @@ mod views;
 mod w;
 mod workspace;
 
-use app::{DragMsg, LayoutMsg, PrMsg, RoleMsg};
+use app::{
+    DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
+    SessionMsg, TermMsg, ViewMsg, WindowMsg,
+};
 use daemon::Daemon;
 use data::{HomeData, PrefMsg, ProjectState, SavedScreen, UiState};
 use iced::widget::pane_grid;
@@ -93,12 +96,18 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
             std::thread::spawn(move || loop {
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
                     while let Ok(list) = w.next_update() {
-                        if tx.send(Msg::Sessions(node.clone(), Some(list))).is_err() {
+                        if tx
+                            .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list))))
+                            .is_err()
+                        {
                             return;
                         }
                     }
                 }
-                if tx.send(Msg::Sessions(node.clone(), None)).is_err() {
+                if tx
+                    .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
+                    .is_err()
+                {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -118,10 +127,10 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Tick,
-    /// session list pushed by a node's daemon watch; None — the daemon is unreachable
-    Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
-    HomeLoaded(NodeId, HomeData),
+    /// a message with nothing to do (a task's ignored result, an inert widget)
+    Noop,
+    /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
+    Done(Result<String, String>, Option<SessionKey>),
     /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
     /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
     KeyInput(
@@ -130,171 +139,38 @@ pub enum Msg {
         keyboard::Modifiers,
         Option<keyboard::Key>,
     ),
-    // навигация
-    GoHome,
-    OpenGeneral,
-    OpenProject(ProjectKey),
-    ProjectLoaded(ProjectState, bool),
-    ProjectError(String),
-    PickFolder,
-    FolderPicked(Result<String, String>),
-    InitProject {
-        project: ProjectKey,
-        name: String,
-        desc: String,
-    },
-    // сессии
-    /// выбор строки в таблице — детали в инспекторе
-    SelectSession {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    OpenTerminal {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    NewAdhoc {
-        project: ProjectKey,
-        agent: String,
-    },
-    /// разговор из хранилища агента → задание с этим session id → терминал (resume)
-    AdoptSession {
-        project: ProjectKey,
-        agent: String,
-        /// the agent's own conversation id, not ours
-        conversation: String,
-        title: String,
-        /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
-        fork: bool,
-    },
-    StopAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    RestartAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    DeleteAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    PinAssignment {
-        project: ProjectKey,
-        session: SessionKey,
-        name: String,
-    },
-    BudgetApply {
-        project: ProjectKey,
-        agent: String,
-        high: String,
-        max: String,
-    },
-    /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
-    Done(Result<String, String>, Option<SessionKey>),
-    SetAgent(String),
-    OpenLaunch,
-    RestartUi,
-    /// rail drag-and-drop, handled by `App::handle_drag`
-    Drag(DragMsg),
-    /// rail project header: fold / unfold its sessions
-    ToggleProject(ProjectKey),
-    /// ★: pin a project to the top of the rail and Home (or unpin)
-    PinProject(ProjectKey),
-    /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
-    StepSession(i32),
-    SetLaunch(data::LaunchOpts),
-    CopyText(String, &'static str),
-    /// open (Some) / close the `⋯` menu of a sessions table row
-    RowMenu(Option<SessionKey>),
-    ProjectTab(ProjectTab),
-    OpenUrl(String),
-    /// the PR screen and its actions, handled by `App::handle_prs`
-    Pr(PrMsg),
-    /// a node's answer to `github`; Err = no daemon
+    /// a node's answer to `github`, handled by `App::handle_gh`; Err = no daemon
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
-    /// the queue and peek overlay, handled by `App::handle_queue`
-    Queue(QueueMsg),
-    // демон
-    StartDaemon,
-    RestartDaemon,
-    DaemonReady(Result<String, String>),
-    // вид
+    /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
+    Daemon(DaemonMsg),
+    /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
+    Nav(NavMsg),
+    /// session lifecycle and the rail tree, handled by `App::handle_sessions`
+    Session(SessionMsg),
+    /// inspector, launch options, row menu, focus, modifiers; handled by `App::handle_view`
+    View(ViewMsg),
     /// side panels and their widths, handled by `App::handle_layout`
     Layout(LayoutMsg),
-    ToggleKeys,
-    InspectorTab(InspectorTab),
-    /// artifact kind filter in the inspector; None = all
-    ArtFilter(Option<String>),
-    /// inspector PR group: show all its PRs / only the first three
-    InspectorExpand(protoagent_ui_lib::model::PrState),
-    /// screen tail of an errored session for the inspector: (run key, lines)
-    InspectorTail(String, Vec<(String, bool)>),
-    /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
-    ShowLimits {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    // палитра
-    PaletteOpen,
-    PaletteClose,
-    PaletteQuery(String),
-    PaletteMove(i32),
-    PaletteExec,
-    PaletteRun(usize),
-    // модалки
-    ModalPin {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    ModalDelete {
-        project: ProjectKey,
-        session: SessionKey,
-        name: String,
-    },
-    ModalBudget {
-        project: ProjectKey,
-        session: SessionKey,
-    },
-    /// the Roles tab and the role editor, handled by `App::handle_roles`
-    Role(RoleMsg),
-    ModalName(String),
-    ModalDesc(String),
-    CloseModal,
-    OpenSettings,
-    SettingsGo(SettingsPage),
-    /// back to the screen Settings was opened from
-    CloseSettings,
-    ModifiersChanged(keyboard::Modifiers),
-    WindowFocused(bool),
+    /// rail drag-and-drop, handled by `App::handle_drag`
+    Drag(DragMsg),
+    /// terminal output, widget events and input, handled by `App::handle_term`
+    Term(TermMsg),
+    /// terminal tabs and panes, handled by `App::handle_panes`
+    Pane(PaneMsg),
+    /// the command palette, handled by `App::handle_palette`
+    Palette(PaletteMsg),
+    /// modal dialogs and the settings screen, handled by `App::handle_modal`
+    Modal(ModalMsg),
+    /// clipboard, URLs, screenshots, restarting the UI; handled by `App::handle_window`
+    Window(WindowMsg),
     /// a settings change, handled by `Prefs::update`
     Pref(PrefMsg),
-    // терминал (id сессии — у событий воркера и виджета)
-    /// воркер дописал вывод в TermShared — перерисовка
-    TermOutput(SessionKey),
-    TermTailEnd(SessionKey),
-    TermConn(SessionKey, Conn),
-    Term(SessionKey, TermWidgetMsg),
-    TermKey(Vec<u8>),
-    TermPaste,
-    TermCopy,
-    /// второй шаг отправки из редактора: Enter отдельной записью
-    TermSendRaw(SessionKey, Vec<u8>),
-    // вкладки и панели
-    ShowTerminals,
-    CloseTab(usize),
-    CycleTab(i32),
-    PaneClicked(pane_grid::Pane),
-    PaneResized(pane_grid::ResizeEvent),
-    PaneDragged(pane_grid::DragEvent),
-    FocusAdjacent(pane_grid::Direction),
-    SplitPane(pane_grid::Axis),
-    ClosePane(Option<SessionKey>),
-    // отладка: снимок окна (PROTOAGENT_UI_SHOT)
-    ShotNow,
-    ShotTake,
-    Shot(iced::window::Screenshot),
-    Noop,
+    /// the PR screen and its actions, handled by `App::handle_prs`
+    Pr(PrMsg),
+    /// the Roles tab and the role editor, handled by `App::handle_roles`
+    Role(RoleMsg),
+    /// the queue and peek overlay, handled by `App::handle_queue`
+    Queue(QueueMsg),
 }
 
 // ═══ приложение ═══
@@ -442,10 +318,13 @@ impl App {
         let app = App::from_ui(data::load_ui_state());
         let (d1, d2) = (Daemon::local(), Daemon::local());
         let mut tasks = vec![
-            perform(move || bring_up_daemon(&d1), Msg::DaemonReady),
+            perform(
+                move || bring_up_daemon(&d1),
+                |r| Msg::Daemon(DaemonMsg::Ready(r)),
+            ),
             perform(
                 move || data::load_home(&d2, Vec::new()),
-                |h| Msg::HomeLoaded(NodeId::local(), h),
+                |h| Msg::Daemon(DaemonMsg::HomeLoaded(NodeId::local(), h)),
             ),
         ];
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
@@ -456,7 +335,7 @@ impl App {
             let _ = path;
             tasks.push(Task::perform(
                 async move { tokio::time::sleep(std::time::Duration::from_millis(delay)).await },
-                |_| Msg::ShotNow,
+                |_| Msg::Window(WindowMsg::ShotNow),
             ));
         }
         (app, Task::batch(tasks))
@@ -525,12 +404,12 @@ impl App {
 
     /// Куда «New terminal»: текущий проект или General.
     pub fn new_terminal_msg(&self) -> Msg {
-        Msg::NewAdhoc {
+        Msg::Session(SessionMsg::NewAdhoc {
             project: self
                 .current_project()
                 .unwrap_or_else(|| ProjectKey::local(data::general_path())),
             agent: self.new_agent.clone(),
-        }
+        })
     }
 
     /// Сессия в инспекторе: открытый терминал, иначе выбранная, иначе первая в проекте.
@@ -638,7 +517,7 @@ impl App {
         perform(
             move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
             |r| match r {
-                Ok(s) => Msg::ProjectLoaded(s, false),
+                Ok(s) => Msg::Nav(NavMsg::ProjectLoaded(s, false)),
                 Err(_) => Msg::Noop,
             },
         )
@@ -647,7 +526,8 @@ impl App {
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             // files (assignments, artifacts) are polled; session state is pushed by the daemon
-            iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::Tick),
+            iced::time::every(std::time::Duration::from_secs(2))
+                .map(|_| Msg::Daemon(DaemonMsg::Tick)),
             iced::window::resize_events()
                 .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
@@ -655,11 +535,13 @@ impl App {
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Msg::ModifiersChanged(m))
+                    Some(Msg::View(ViewMsg::ModifiersChanged(m)))
                 }
-                iced::Event::Window(iced::window::Event::Focused) => Some(Msg::WindowFocused(true)),
+                iced::Event::Window(iced::window::Event::Focused) => {
+                    Some(Msg::View(ViewMsg::WindowFocused(true)))
+                }
                 iced::Event::Window(iced::window::Event::Unfocused) => {
-                    Some(Msg::WindowFocused(false))
+                    Some(Msg::View(ViewMsg::WindowFocused(false)))
                 }
                 _ => None,
             }),
@@ -684,7 +566,7 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let tick = matches!(msg, Msg::Tick);
+        let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
         let mut task = self.handle(msg);
         if tick {
             task = Task::batch([
@@ -720,70 +602,6 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
-            Msg::RowMenu(id) => {
-                self.row_menu = id;
-                Task::none()
-            }
-            Msg::InspectorExpand(k) => {
-                match self.insp_open.iter().position(|x| *x == k) {
-                    Some(i) => {
-                        self.insp_open.remove(i);
-                    }
-                    None => self.insp_open.push(k),
-                }
-                Task::none()
-            }
-            Msg::InspectorTail(key, lines) => {
-                if self.insp_tail.0 == key {
-                    self.insp_tail.1 = lines;
-                }
-                Task::none()
-            }
-            Msg::ProjectTab(t) => {
-                self.project_tab = t;
-                Task::none()
-            }
-            msg @ Msg::GhNode(..) => self.handle_gh(msg),
-            Msg::Role(m) => self.handle_roles(m),
-            Msg::Pr(m) => self.handle_prs(m),
-            msg @ (Msg::Tick
-            | Msg::Sessions(..)
-            | Msg::HomeLoaded(..)
-            | Msg::StartDaemon
-            | Msg::RestartDaemon
-            | Msg::DaemonReady(..)) => self.handle_daemon(msg),
-            msg @ (Msg::ModifiersChanged(..)
-            | Msg::WindowFocused(..)
-            | Msg::SetAgent(..)
-            | Msg::OpenLaunch
-            | Msg::SetLaunch(..)
-            | Msg::InspectorTab(..)
-            | Msg::ArtFilter(..)
-            | Msg::ShowLimits { .. }) => self.handle_view(msg),
-            Msg::Queue(m) => self.handle_queue(m),
-            Msg::KeyInput(key, typed, modifiers, latin) => {
-                self.handle_key(key, typed, modifiers, latin)
-            }
-            msg @ (Msg::GoHome
-            | Msg::OpenGeneral
-            | Msg::OpenProject(..)
-            | Msg::ProjectLoaded(..)
-            | Msg::ProjectError(..)
-            | Msg::PickFolder
-            | Msg::FolderPicked(..)
-            | Msg::InitProject { .. }) => self.handle_nav(msg),
-            msg @ (Msg::SelectSession { .. }
-            | Msg::OpenTerminal { .. }
-            | Msg::NewAdhoc { .. }
-            | Msg::AdoptSession { .. }
-            | Msg::StopAssignment { .. }
-            | Msg::RestartAssignment { .. }
-            | Msg::DeleteAssignment { .. }
-            | Msg::PinAssignment { .. }
-            | Msg::BudgetApply { .. }
-            | Msg::ToggleProject(..)
-            | Msg::PinProject(..)
-            | Msg::StepSession(..)) => self.handle_sessions(msg),
             Msg::Done(r, id) => {
                 match r {
                     Ok(m) if m.is_empty() => {}
@@ -792,51 +610,28 @@ impl App {
                 }
                 Task::none()
             }
-            msg @ (Msg::CopyText(..)
-            | Msg::OpenUrl(..)
-            | Msg::ShotNow
-            | Msg::ShotTake
-            | Msg::Shot(..)
-            | Msg::RestartUi) => self.handle_window(msg),
-            msg @ (Msg::PaletteOpen
-            | Msg::PaletteClose
-            | Msg::PaletteQuery(..)
-            | Msg::PaletteMove(..)
-            | Msg::PaletteExec
-            | Msg::PaletteRun(..)) => self.handle_palette(msg),
-            msg @ (Msg::ModalPin { .. }
-            | Msg::ModalDelete { .. }
-            | Msg::ModalBudget { .. }
-            | Msg::ModalName(..)
-            | Msg::ModalDesc(..)
-            | Msg::CloseModal
-            | Msg::OpenSettings
-            | Msg::SettingsGo(..)
-            | Msg::CloseSettings
-            | Msg::ToggleKeys) => self.handle_modal(msg),
+            Msg::KeyInput(key, typed, modifiers, latin) => {
+                self.handle_key(key, typed, modifiers, latin)
+            }
+            Msg::GhNode(node, r) => self.handle_gh(node, *r),
+            Msg::Daemon(m) => self.handle_daemon(m),
+            Msg::Nav(m) => self.handle_nav(m),
+            Msg::Session(m) => self.handle_sessions(m),
+            Msg::View(m) => self.handle_view(m),
+            Msg::Layout(m) => self.handle_layout(m),
+            Msg::Drag(m) => self.handle_drag(m),
+            Msg::Term(m) => self.handle_term(m),
+            Msg::Pane(m) => self.handle_panes(m),
+            Msg::Palette(m) => self.handle_palette(m),
+            Msg::Modal(m) => self.handle_modal(m),
+            Msg::Window(m) => self.handle_window(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);
                 Task::none()
             }
-            Msg::Drag(m) => self.handle_drag(m),
-            Msg::Layout(m) => self.handle_layout(m),
-            msg @ (Msg::TermOutput(..)
-            | Msg::TermTailEnd(..)
-            | Msg::Term(..)
-            | Msg::TermConn(..)
-            | Msg::TermKey(..)
-            | Msg::TermPaste
-            | Msg::TermCopy
-            | Msg::TermSendRaw(..)) => self.handle_term(msg),
-            msg @ (Msg::ShowTerminals
-            | Msg::CloseTab(..)
-            | Msg::CycleTab(..)
-            | Msg::PaneClicked(..)
-            | Msg::PaneResized(..)
-            | Msg::PaneDragged(..)
-            | Msg::FocusAdjacent(..)
-            | Msg::SplitPane(..)
-            | Msg::ClosePane(..)) => self.handle_panes(msg),
+            Msg::Pr(m) => self.handle_prs(m),
+            Msg::Role(m) => self.handle_roles(m),
+            Msg::Queue(m) => self.handle_queue(m),
         }
     }
 
@@ -879,7 +674,9 @@ impl App {
         }
         match ui.screen {
             SavedScreen::Project { path } if project_exists(&path) => {
-                tasks.push(Task::done(Msg::OpenProject(ProjectKey::local(path))));
+                tasks.push(Task::done(Msg::Nav(NavMsg::OpenProject(
+                    ProjectKey::local(path),
+                ))));
             }
             SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
                 self.screen = Screen::Terminal;
@@ -1156,15 +953,15 @@ mod tests {
     #[test]
     fn palette_open_query_nav_close() {
         let mut app = App::default();
-        let _ = app.update(Msg::PaletteOpen);
+        let _ = app.update(Msg::Palette(PaletteMsg::Open));
         assert!(app.palette.open);
-        let _ = app.update(Msg::PaletteQuery("view".into()));
-        let _ = app.update(Msg::PaletteMove(1));
+        let _ = app.update(Msg::Palette(PaletteMsg::Query("view".into())));
+        let _ = app.update(Msg::Palette(PaletteMsg::Move(1)));
         assert_eq!(app.palette.sel, 1);
-        let _ = app.update(Msg::PaletteMove(100));
+        let _ = app.update(Msg::Palette(PaletteMsg::Move(100)));
         let n = palette::filtered(&app.palette_items(), "view").len();
         assert_eq!(app.palette.sel, n - 1, "не выходит за список");
-        let _ = app.update(Msg::PaletteClose);
+        let _ = app.update(Msg::Palette(PaletteMsg::Close));
         assert!(!app.palette.open);
     }
 
@@ -1174,7 +971,7 @@ mod tests {
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleInspector));
         let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
-        let _ = app.update(Msg::InspectorTab(InspectorTab::Events));
+        let _ = app.update(Msg::View(ViewMsg::InspectorTab(InspectorTab::Events)));
         assert!(!app.layout.rail_open && !app.layout.inspector_open);
         assert_eq!(app.prefs.density, theme::Density::Compact);
         assert_eq!(app.inspector_tab, InspectorTab::Events);
@@ -1254,6 +1051,36 @@ mod tests {
         }
     }
 
+    /// Each `PaletteMsg` that does not run an item changes `App::palette` alone, not `ui.json`.
+    #[test]
+    fn palette_msgs_touch_only_the_palette() {
+        use PaletteMsg::*;
+        type Change = fn(&mut palette::Palette);
+        let cases: [(Vec<PaletteMsg>, Change); 4] = [
+            (vec![Open], |p| p.open = true),
+            (vec![Open, Close], |_| {}),
+            (vec![Open, Query("set".into())], |p| {
+                p.open = true;
+                p.query = "set".into();
+            }),
+            (vec![Open, Move(1)], |p| {
+                p.open = true;
+                p.sel = 1;
+            }),
+        ];
+        for (msgs, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = app.palette.clone();
+            change(&mut want);
+            for m in &msgs {
+                let _ = app.update(Msg::Palette(m.clone()));
+            }
+            assert_eq!(app.palette, want, "{msgs:?}");
+            assert_eq!(app.ui_state(), before, "{msgs:?}");
+        }
+    }
+
     /// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it
     /// had before: what `from_ui` reads, `ui_state` writes back unchanged.
     #[test]
@@ -1287,18 +1114,18 @@ mod tests {
             restore: None,
             ..App::default()
         };
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![]), true));
-        let _ = app.update(Msg::OpenSettings);
-        let _ = app.update(Msg::SettingsGo(SettingsPage::Shortcuts));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/p", vec![]), true)));
+        let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
+        let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
         // opening again keeps the section and the screen to return to
-        let _ = app.update(Msg::OpenSettings);
+        let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
         assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
         assert_eq!(
             app.ui_state().screen,
             SavedScreen::Project { path: "/p".into() },
             "ui.json keeps the screen under Settings"
         );
-        let _ = app.update(Msg::CloseSettings);
+        let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
         assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
     }
 
@@ -1308,10 +1135,10 @@ mod tests {
             restore: None,
             ..App::default()
         };
-        let _ = app.update(Msg::ProjectLoaded(state("/a", vec![]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/a", vec![]), true)));
         let _ = app.update(Msg::Role(RoleMsg::Query("test".into())));
         assert_eq!(app.role_query_of(&ProjectKey::local("/a")), "test");
-        let _ = app.update(Msg::ProjectLoaded(state("/b", vec![]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/b", vec![]), true)));
         assert_eq!(app.role_query_of(&ProjectKey::local("/b")), "");
     }
 
@@ -1321,16 +1148,22 @@ mod tests {
             restore: None,
             ..App::default()
         };
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+            state("/p", vec![adhoc("a1")]),
+            true,
+        )));
         assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
         // фоновое обновление не уводит с экрана
-        let _ = app.update(Msg::GoHome);
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), false));
+        let _ = app.update(Msg::Nav(NavMsg::Home));
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+            state("/p", vec![adhoc("a1")]),
+            false,
+        )));
         assert_eq!(app.screen, Screen::Home);
-        let _ = app.update(Msg::OpenTerminal {
+        let _ = app.update(Msg::Session(SessionMsg::OpenTerminal {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
-        });
+        }));
         assert_eq!(app.screen, Screen::Terminal);
         assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
         assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
@@ -1339,41 +1172,46 @@ mod tests {
             1,
             "вкладка сохраняется в ui.json"
         );
-        let _ = app.update(Msg::GoHome);
+        let _ = app.update(Msg::Nav(NavMsg::Home));
         assert!(!app.ws.is_empty(), "терминалы живут во вкладках");
-        let _ = app.update(Msg::ClosePane(None));
+        let _ = app.update(Msg::Pane(PaneMsg::Close(None)));
         assert!(app.ws.is_empty());
     }
 
     #[test]
     fn modals_open_and_close() {
         let mut app = App::default();
-        let _ = app.update(Msg::ProjectLoaded(state("/p", vec![adhoc("a1")]), true));
-        let _ = app.update(Msg::ModalPin {
+        let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+            state("/p", vec![adhoc("a1")]),
+            true,
+        )));
+        let _ = app.update(Msg::Modal(ModalMsg::Pin {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
-        });
+        }));
         assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
         assert_eq!(app.fields.name, "a1", "имя предзаполнено без quick-");
         // пустое имя — модалка остаётся
-        let _ = app.update(Msg::PinAssignment {
+        let _ = app.update(Msg::Session(SessionMsg::Pin {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
             name: "  ".into(),
-        });
+        }));
         assert!(app.modal.is_some());
-        let _ = app.update(Msg::ModalDelete {
+        let _ = app.update(Msg::Modal(ModalMsg::Delete {
             project: ProjectKey::local("/p"),
             session: SessionKey::local("a1"),
             name: "x".into(),
-        });
+        }));
         assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
-        let _ = app.update(Msg::CloseModal);
+        let _ = app.update(Msg::Modal(ModalMsg::Close));
         assert!(app.modal.is_none());
         // папка без .protoagent → модалка инициализации, имя из папки
         let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let _ = app.update(Msg::OpenProject(ProjectKey::local(dir.to_string_lossy())));
+        let _ = app.update(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(
+            dir.to_string_lossy(),
+        ))));
         assert!(matches!(app.modal, Some(modal::Kind::Init { .. })));
         assert!(app.fields.name.starts_with("pa-ui-init-"));
     }
@@ -1383,12 +1221,12 @@ mod tests {
         let mut app = App::default();
         let dir = std::env::temp_dir().join(format!("pa-ui-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = app.update(Msg::BudgetApply {
+        let _ = app.update(Msg::Session(SessionMsg::BudgetApply {
             project: ProjectKey::local(dir.to_string_lossy()),
             agent: "claude".into(),
             high: "1024M".into(),
             max: "1280M".into(),
-        });
+        }));
         let f =
             std::fs::read_to_string(dir.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
         assert!(f.contains("1280M"), "{f}");

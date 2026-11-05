@@ -5,6 +5,19 @@ use super::Gh;
 use crate::*;
 use std::collections::BTreeMap;
 
+/// Daemon messages, `Msg::Daemon`.
+#[derive(Debug, Clone)]
+pub enum DaemonMsg {
+    /// the periodic file poll
+    Tick,
+    /// session list pushed by a node's daemon watch; None — the daemon is unreachable
+    Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
+    HomeLoaded(NodeId, HomeData),
+    Start,
+    Restart,
+    Ready(Result<String, String>),
+}
+
 /// What one node's daemon provides. A node that fails greys out only what it serves: every
 /// field here is that node's last answer. Its daemon is `Daemon::for_node` of its id.
 #[derive(Default)]
@@ -57,15 +70,15 @@ impl App {
             let (id, sessions) = (id.clone(), n.sessions.clone());
             tasks.push(perform(
                 move || termw::prof::timed("load_home", || data::load_home(&d, sessions)),
-                move |h| Msg::HomeLoaded(id, h),
+                move |h| Msg::Daemon(DaemonMsg::HomeLoaded(id, h)),
             ));
         }
         tasks
     }
 
-    pub(crate) fn handle_daemon(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_daemon(&mut self, msg: DaemonMsg) -> Task<Msg> {
         match msg {
-            Msg::Tick => {
+            DaemonMsg::Tick => {
                 let mut tasks = self.load_homes();
                 if let Some(p) = self.current_project() {
                     tasks.push(self.refresh(&p));
@@ -77,7 +90,7 @@ impl App {
                 }
                 Task::batch(tasks)
             }
-            Msg::Sessions(node, list) => {
+            DaemonMsg::Sessions(node, list) => {
                 // a node the window no longer holds: its watch is about to end
                 let Some(n) = self.nodes.get_mut(&node) else {
                     return Task::none();
@@ -94,7 +107,7 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::HomeLoaded(node, h) => {
+            DaemonMsg::HomeLoaded(node, h) => {
                 if let Some(n) = self.nodes.get_mut(&node) {
                     n.ok = h.daemon_ok;
                     n.home = h;
@@ -102,17 +115,17 @@ impl App {
                 Task::none()
             }
             // the UI starts and restarts the daemon of its own machine only
-            Msg::StartDaemon => {
+            DaemonMsg::Start => {
                 let d = Daemon::local();
                 perform(
                     move || {
                         d.connect_or_start()
                             .map(|_| "daemon started · sessions resume on start".to_string())
                     },
-                    |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
+                    |r| Msg::Daemon(DaemonMsg::Ready(r.map_err(|e| format!("{e:#}")))),
                 )
             }
-            Msg::RestartDaemon => {
+            DaemonMsg::Restart => {
                 self.push_event(
                     "restarting daemon… running sessions resume with the same id",
                     None,
@@ -123,10 +136,10 @@ impl App {
                         d.restart()
                             .map(|_| "daemon updated · sessions resumed".to_string())
                     },
-                    |r| Msg::DaemonReady(r.map_err(|e| format!("{e:#}"))),
+                    |r| Msg::Daemon(DaemonMsg::Ready(r.map_err(|e| format!("{e:#}")))),
                 )
             }
-            Msg::DaemonReady(r) => {
+            DaemonMsg::Ready(r) => {
                 let ok = r.is_ok();
                 match r {
                     Ok(m) => self.push_event(&m, None),
@@ -142,8 +155,6 @@ impl App {
                 }
                 Task::batch(tasks)
             }
-
-            _ => Task::none(),
         }
     }
 }
@@ -157,12 +168,12 @@ mod tests {
         let mut app = App::default();
         let other = NodeId::new("box");
         app.nodes.insert(other.clone(), NodeView::default());
-        let _ = app.handle_daemon(Msg::Sessions(NodeId::local(), Some(Vec::new())));
-        let _ = app.handle_daemon(Msg::Sessions(other.clone(), None));
+        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), Some(Vec::new())));
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), None));
         assert!(app.local().ok && !app.node(&other).ok);
         // a node the window does not hold reads as down and is not added
         let gone = NodeId::new("gone");
-        let _ = app.handle_daemon(Msg::Sessions(gone.clone(), Some(Vec::new())));
+        let _ = app.handle_daemon(DaemonMsg::Sessions(gone.clone(), Some(Vec::new())));
         assert!(!app.node(&gone).ok && app.nodes.len() == 2);
     }
 }

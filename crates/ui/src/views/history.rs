@@ -10,12 +10,14 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
         .iter()
         .take(n)
         .map(|(agent, s)| {
-            let adopt = |fork| Msg::AdoptSession {
-                project: p.key(),
-                agent: agent.clone(),
-                conversation: s.id.clone(),
-                title: s.title.clone(),
-                fork,
+            let adopt = |fork| {
+                Msg::Session(SessionMsg::Adopt {
+                    project: p.key(),
+                    agent: agent.clone(),
+                    conversation: s.id.clone(),
+                    title: s.title.clone(),
+                    fork,
+                })
             };
             let forks = p.profiles.iter().any(|x| &x.name == agent && x.forks);
             // a live conversation is never opened as a second copy — Fork only

@@ -28,7 +28,10 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let title = row![
         semi(p.info.name.clone(), T_PAGE, FG),
         iced::widget::mouse_area(id(path_shown, FG_3))
-            .on_press(Msg::CopyText(p.path.clone(), "path copied"))
+            .on_press(Msg::Window(WindowMsg::CopyText(
+                p.path.clone(),
+                "path copied"
+            )))
             .interaction(iced::mouse::Interaction::Pointer),
         space::horizontal(),
         btn(
@@ -36,7 +39,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             Kind::Quiet,
             false,
             None,
-            Msg::OpenUrl(p.path.clone())
+            Msg::Window(WindowMsg::OpenUrl(p.path.clone()))
         ),
     ]
     .spacing(SP3)
@@ -49,19 +52,19 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 "Sessions",
                 Some(p.assignments.len()),
                 cur == ProjectTab::Sessions,
-                Msg::ProjectTab(ProjectTab::Sessions)
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Sessions))
             ),
             tab(
                 "Roles",
                 Some(p.roles.len()),
                 cur == ProjectTab::Roles,
-                Msg::ProjectTab(ProjectTab::Roles)
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Roles))
             ),
             tab(
                 "History",
                 Some(p.history.len()),
                 cur == ProjectTab::History,
-                Msg::ProjectTab(ProjectTab::History)
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
             ),
         ]
         .spacing(SP1),
@@ -167,10 +170,10 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
                     Kind::Quiet,
                     true,
                     None,
-                    Msg::OpenTerminal {
+                    Msg::Session(SessionMsg::OpenTerminal {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 )
                 .into(),
             )
@@ -243,7 +246,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                     Kind::Quiet,
                     true,
                     None,
-                    Msg::ProjectTab(ProjectTab::History)
+                    Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
                 )
                 .into()
             ),
@@ -257,7 +260,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let names: Vec<String> = p.profiles.iter().map(|x| x.name.clone()).collect();
     let selected = Some(app.new_agent.clone()).filter(|a| names.contains(a));
-    let agent = pick_list(names, selected, Msg::SetAgent)
+    let agent = pick_list(names, selected, |m| Msg::View(ViewMsg::SetAgent(m)))
         .placeholder("agent")
         .text_size(T_BODY)
         .padding([theme::SP_S, SP3])
@@ -284,7 +287,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         row![
             t("New session", T_BODY, FG_2),
             agent,
-            icon_btn(GEAR, Msg::OpenLaunch),
+            icon_btn(GEAR, Msg::View(ViewMsg::OpenLaunch)),
             lsum,
             space::horizontal(),
             btn(
@@ -292,10 +295,10 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 Kind::Primary,
                 false,
                 None,
-                Msg::NewAdhoc {
+                Msg::Session(SessionMsg::NewAdhoc {
                     project: p.key(),
                     agent: app.new_agent.clone(),
-                }
+                })
             ),
         ]
         .spacing(SP2)
@@ -392,10 +395,10 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Status>) -> Msg {
     let (project, session) = (p.key(), p.key().session(&a.id));
     match (state, pr) {
-        (SessionState::Error, _) => Msg::RestartAssignment { project, session },
+        (SessionState::Error, _) => Msg::Session(SessionMsg::Restart { project, session }),
         (SessionState::Waiting, _) => Msg::Queue(QueueMsg::Peek(session)),
-        (SessionState::Ready, Some(s)) => Msg::OpenUrl(s.url.clone()),
-        _ => Msg::OpenTerminal { project, session },
+        (SessionState::Ready, Some(s)) => Msg::Window(WindowMsg::OpenUrl(s.url.clone())),
+        _ => Msg::Session(SessionMsg::OpenTerminal { project, session }),
     }
 }
 
@@ -413,15 +416,15 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             show_num: false,
             right: None,
             project: "",
-            press: Msg::SelectSession {
+            press: Msg::Session(SessionMsg::Select {
                 project: p.key(),
                 session: p.key().session(&a.id),
-            },
+            }),
             action: action(state, p, a, gh),
-            terminal: Msg::OpenTerminal {
+            terminal: Msg::Session(SessionMsg::OpenTerminal {
                 project: p.key(),
                 session: p.key().session(&a.id),
-            },
+            }),
         },
     );
     let session = p.key().session(&a.id);
@@ -432,12 +435,12 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             Kind::Quiet,
             false,
             None,
-            Msg::RowMenu((!menu_open).then_some(session)),
+            Msg::View(ViewMsg::RowMenu((!menu_open).then_some(session))),
         )
         .width(H_CTL)
         .padding(0),
         menu_open.then(|| row_menu(p, a, &a.effective_status(&p.daemon_status))),
-        Msg::RowMenu(None),
+        Msg::View(ViewMsg::RowMenu(None)),
     );
     let line = row![container(row_el).width(Length::Fill), more].align_y(Alignment::Center);
     // the selection spans the whole row, `⋯` included
@@ -460,17 +463,17 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
             .width(Length::Fill)
             .into()
     };
-    let restart = Msg::RestartAssignment {
+    let restart = Msg::Session(SessionMsg::Restart {
         project: project.clone(),
         session: session.clone(),
-    };
+    });
     let lifecycle = if status == "running" {
         item(
             "Stop",
-            Msg::StopAssignment {
+            Msg::Session(SessionMsg::Stop {
                 project: project.clone(),
                 session: session.clone(),
-            },
+            }),
         )
     } else if theme::is_failed(status) {
         item("Restart (resume)", restart)
@@ -481,28 +484,28 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
     if a.adhoc {
         c = c.push(item(
             "Pin as role…",
-            Msg::ModalPin {
+            Msg::Modal(ModalMsg::Pin {
                 project: project.clone(),
                 session: session.clone(),
-            },
+            }),
         ));
     }
     c = c
         .push(item(
             "Set limits",
-            Msg::ShowLimits {
+            Msg::View(ViewMsg::ShowLimits {
                 project: project.clone(),
                 session: session.clone(),
-            },
+            }),
         ))
         .push(container(components::hline()).padding([SP1, 0.0]))
         .push(item(
             "Delete…",
-            Msg::ModalDelete {
+            Msg::Modal(ModalMsg::Delete {
                 project,
                 session,
                 name: a.name.clone(),
-            },
+            }),
         ));
     boxed(c, RAISED, LINE, R_L).padding(SP1).into()
 }
@@ -600,7 +603,7 @@ mod tests {
         };
         assert!(matches!(
             action(SessionState::Error, &p, &a, None),
-            Msg::RestartAssignment { .. }
+            Msg::Session(SessionMsg::Restart { .. })
         ));
         assert!(matches!(
             action(SessionState::Waiting, &p, &a, None),
@@ -608,7 +611,7 @@ mod tests {
         ));
         assert!(matches!(
             action(SessionState::Ready, &p, &a, None),
-            Msg::OpenTerminal { .. }
+            Msg::Session(SessionMsg::OpenTerminal { .. })
         ));
     }
 }

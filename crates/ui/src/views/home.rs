@@ -64,15 +64,15 @@ pub(super) fn home(app: &App) -> El<'_> {
                     show_num: false,
                     right: None,
                     project: &c.name,
-                    press: Msg::SelectSession {
+                    press: Msg::Session(SessionMsg::Select {
                         project: project.clone(),
                         session: session.clone(),
-                    },
-                    action: Msg::OpenTerminal {
+                    }),
+                    action: Msg::Session(SessionMsg::OpenTerminal {
                         project: project.clone(),
                         session: session.clone(),
-                    },
-                    terminal: Msg::OpenTerminal { project, session },
+                    }),
+                    terminal: Msg::Session(SessionMsg::OpenTerminal { project, session }),
                 },
             )
         })
@@ -133,7 +133,12 @@ pub(super) fn home(app: &App) -> El<'_> {
                         diff: true,
                         ..Default::default()
                     };
-                    pr_row(&v, o, Msg::OpenUrl(url.clone()), Msg::OpenUrl(url))
+                    pr_row(
+                        &v,
+                        o,
+                        Msg::Window(WindowMsg::OpenUrl(url.clone())),
+                        Msg::Window(WindowMsg::OpenUrl(url)),
+                    )
                 })
                 .collect(),
         )
@@ -158,7 +163,13 @@ pub(super) fn home(app: &App) -> El<'_> {
         semi("Today", T_PAGE, FG),
         t(sub, T_BODY, FG_3),
         space::horizontal(),
-        btn("Add project", Kind::Normal, false, None, Msg::PickFolder),
+        btn(
+            "Add project",
+            Kind::Normal,
+            false,
+            None,
+            Msg::Nav(NavMsg::PickFolder)
+        ),
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
@@ -172,9 +183,9 @@ pub(super) fn home(app: &App) -> El<'_> {
 /// Pin, name and path, a mark with a count per state that has sessions, Open.
 fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     let open = if c.general {
-        Msg::OpenGeneral
+        Msg::Nav(NavMsg::General)
     } else {
-        Msg::OpenProject(c.key())
+        Msg::Nav(NavMsg::OpenProject(c.key()))
     };
     let pinned = app.pinned.contains(&c.key());
     let live = &app.node(&c.key().node).live;
@@ -212,7 +223,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         area(
             t(if pinned { "★" } else { "☆" }, T_BODY, FG_2),
             false,
-            Msg::PinProject(c.key()),
+            Msg::Session(SessionMsg::PinProject(c.key())),
         )
         .into(),
         fit(c.name.clone(), T_BODY, FG, SANS_SEMI),

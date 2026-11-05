@@ -7,7 +7,7 @@ use protoagent_ui_lib::theme::{
     self, FG, FG_2, FG_3, LINE, LINE_2, OVERLAY, R_L, SP2, SP3, SP4, T_BODY, T_META,
 };
 
-use crate::Msg;
+use crate::{Msg, PaletteMsg};
 
 pub const INPUT_ID: &str = "palette-input";
 
@@ -18,7 +18,7 @@ pub struct Item {
     pub msg: Msg,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Palette {
     pub open: bool,
     pub query: String,
@@ -75,7 +75,7 @@ pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
         let entry = area(
             container(r).width(Length::Fill),
             selected,
-            Msg::PaletteRun(i),
+            Msg::Palette(PaletteMsg::Run(i)),
         )
         .padding([SP2, SP4])
         .width(Length::Fill);
@@ -99,8 +99,8 @@ pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
 
     let input = text_input("Type a command or a session name…", &p.query)
         .id(INPUT_ID)
-        .on_input(Msg::PaletteQuery)
-        .on_submit(Msg::PaletteExec)
+        .on_input(|m| Msg::Palette(PaletteMsg::Query(m)))
+        .on_submit(Msg::Palette(PaletteMsg::Exec))
         .size(T_BODY)
         .padding([SP3, SP4])
         .style(|_, _| text_input::Style {
@@ -141,6 +141,6 @@ pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
                 ..Default::default()
             }),
     )
-    .on_press(Msg::PaletteClose)
+    .on_press(Msg::Palette(PaletteMsg::Close))
     .into()
 }

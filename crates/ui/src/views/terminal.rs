@@ -46,9 +46,9 @@ pub(super) fn terminals(app: &App) -> El<'_> {
     .width(Length::Fill)
     .height(Length::Fill)
     .spacing(SP2)
-    .on_click(Msg::PaneClicked)
-    .on_drag(Msg::PaneDragged)
-    .on_resize(10, Msg::PaneResized);
+    .on_click(|m| Msg::Pane(PaneMsg::Clicked(m)))
+    .on_drag(|m| Msg::Pane(PaneMsg::Dragged(m)))
+    .on_resize(10, |m| Msg::Pane(PaneMsg::Resized(m)));
 
     // no tab strip and no margin: the room goes to the terminal; tabs switch on keys
     container(grid)
@@ -102,10 +102,10 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                         project,
                         ..
                     }) if !crate::termworker::key_resumes(status) => {
-                        let restart = Msg::RestartAssignment {
+                        let restart = Msg::Session(SessionMsg::Restart {
                             project: project.clone(),
                             session: key.clone(),
-                        };
+                        });
                         row![note, btn("Restart", Kind::Primary, true, None, restart)]
                             .spacing(SP2)
                             .align_y(Alignment::Center)
@@ -175,7 +175,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             .width(Length::Fill)
             .height(Length::Fill),
         )
-        .map(move |m: TermWidgetMsg| Msg::Term(id.clone(), m));
+        .map(move |m: TermWidgetMsg| Msg::Term(TermMsg::Widget(id.clone(), m)));
         iced::widget::stack![grid, canvas].into()
     });
     // inside the pane's rounded border, as b4.html `.term` pads its text

@@ -9,7 +9,7 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{Msg, PrMsg, ProjectKey, RoleMsg, SessionKey};
+use crate::{ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg, ViewMsg};
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -129,7 +129,7 @@ fn method_name(method: Option<&str>) -> &'static str {
 fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     row![
         iced::widget::space::horizontal(),
-        btn(cancel, B::Normal, false, None, Msg::CloseModal),
+        btn(cancel, B::Normal, false, None, Msg::Modal(ModalMsg::Close)),
         ok,
     ]
     .spacing(SP2)
@@ -206,7 +206,7 @@ pub fn view<'a>(
                 ..Default::default()
             }),
     )
-    .on_press(Msg::CloseModal)
+    .on_press(Msg::Modal(ModalMsg::Close))
     .into()
 }
 
@@ -216,11 +216,11 @@ fn pin_body<'a>(
     dest: &str,
     f: &Fields,
 ) -> Element<'a, Msg> {
-    let submit = Msg::PinAssignment {
+    let submit = Msg::Session(SessionMsg::Pin {
         project: project.clone(),
         session: session.clone(),
         name: f.name.clone(),
-    };
+    });
     column![
         semi("Pin as assignment", T_TITLE, FG),
         para(vec![
@@ -233,7 +233,7 @@ fn pin_body<'a>(
         ]),
         column![
             label("Name (unique within the folder)"),
-            input("refactor-auth", &f.name, Msg::ModalName)
+            input("refactor-auth", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
                 .id(INPUT_ID)
                 .on_submit(submit.clone()),
         ]
@@ -296,10 +296,10 @@ fn delete_body<'a>(project: &ProjectKey, session: &SessionKey, name: &str) -> El
         ]),
         buttons(
             "Cancel",
-            btn("Delete", B::Danger, false, None, Msg::DeleteAssignment {
+            btn("Delete", B::Danger, false, None, Msg::Session(SessionMsg::Delete {
                     project: project.clone(),
                     session: session.clone(),
-                })
+                }))
                 .into()
         ),
     ]
@@ -349,12 +349,12 @@ fn budget_body<'a>(
                 B::Primary,
                 false,
                 None,
-                Msg::BudgetApply {
+                Msg::Session(SessionMsg::BudgetApply {
                     project: project.clone(),
                     agent: agent.to_string(),
                     high: high.to_string(),
                     max: max.to_string(),
-                }
+                })
             )
             .into()
         ),
@@ -364,11 +364,11 @@ fn budget_body<'a>(
 }
 
 fn init_body<'a>(project: &ProjectKey, f: &Fields) -> Element<'a, Msg> {
-    let submit = Msg::InitProject {
+    let submit = Msg::Nav(NavMsg::InitProject {
         project: project.clone(),
         name: f.name.clone(),
         desc: f.desc.clone(),
-    };
+    });
     column![
         semi("Initialize project", T_TITLE, FG),
         para(vec![
@@ -383,12 +383,12 @@ fn init_body<'a>(project: &ProjectKey, f: &Fields) -> Element<'a, Msg> {
         ]),
         column![
             label("Name (prefilled from the folder name)"),
-            input("name", &f.name, Msg::ModalName).id(INPUT_ID),
+            input("name", &f.name, |m| Msg::Modal(ModalMsg::Name(m))).id(INPUT_ID),
         ]
         .spacing(SP1),
         column![
             label("Description (optional)"),
-            input("…", &f.desc, Msg::ModalDesc).on_submit(submit.clone()),
+            input("…", &f.desc, |m| Msg::Modal(ModalMsg::Desc(m))).on_submit(submit.clone()),
         ]
         .spacing(SP1),
         buttons(
@@ -461,7 +461,7 @@ fn role_drawer<'a>(
             row![
                 semi(if edit { "Edit role" } else { "New role" }, T_TITLE, FG),
                 space::horizontal(),
-                btn("Esc", K::Quiet, true, None, Msg::CloseModal)
+                btn("Esc", K::Quiet, true, None, Msg::Modal(ModalMsg::Close))
             ]
             .align_y(Alignment::Center)
             .padding([SP4, SP5]),
@@ -470,7 +470,7 @@ fn role_drawer<'a>(
                 column![
                 field(
                     "Name",
-                    line("e.g. PR reviewer", &f.name, Msg::ModalName)
+                    line("e.g. PR reviewer", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
                         .id(INPUT_ID)
                         .on_submit(Msg::Role(RoleMsg::Save { start: false }))
                         .into()
@@ -648,7 +648,7 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
         column![label(title), body].spacing(SP1).into()
     };
     let chips = |opts: &[(&'static str, &'static str)], cur: &str, set: fn(&mut O, String)| {
-        launch_chips(launch, opts, cur, set, Msg::SetLaunch)
+        launch_chips(launch, opts, cur, set, |m| Msg::View(ViewMsg::SetLaunch(m)))
     };
     let entry = |hint: &'static str, value: &str, set: fn(&mut O, String)| {
         let o = launch.clone();
@@ -656,9 +656,9 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
             .on_input(move |v| {
                 let mut n = o.clone();
                 set(&mut n, v);
-                Msg::SetLaunch(n)
+                Msg::View(ViewMsg::SetLaunch(n))
             })
-            .on_submit(Msg::CloseModal)
+            .on_submit(Msg::Modal(ModalMsg::Close))
             .size(T_BODY)
             .padding([SP1, SP3])
             .style(|_, s| text_input::Style {
@@ -680,7 +680,11 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
 
     let mut c: Column<'a, Msg> = column![].spacing(SP3);
     if crate::data::claude_only(agent) {
-        c = c.push(claude_fields(launch, Msg::SetLaunch, field));
+        c = c.push(claude_fields(
+            launch,
+            |m| Msg::View(ViewMsg::SetLaunch(m)),
+            field,
+        ));
     }
     c = c.push(field(
         "Working tree",
@@ -727,10 +731,10 @@ fn launch_body<'a>(launch: &crate::data::LaunchOpts, agent: &str) -> Element<'a,
                 Btn::Quiet,
                 true,
                 None,
-                Msg::SetLaunch(O::default())
+                Msg::View(ViewMsg::SetLaunch(O::default()))
             ),
             space::horizontal(),
-            btn("Done", Btn::Normal, true, None, Msg::CloseModal)
+            btn("Done", Btn::Normal, true, None, Msg::Modal(ModalMsg::Close))
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),
@@ -769,7 +773,13 @@ fn keys_sheet<'a>(keys: &crate::keys_table::Keymap) -> Element<'a, Msg> {
         row![
             semi("Keyboard", T_TITLE, FG),
             space::horizontal(),
-            btn("Esc", components::Kind::Quiet, true, None, Msg::CloseModal)
+            btn(
+                "Esc",
+                components::Kind::Quiet,
+                true,
+                None,
+                Msg::Modal(ModalMsg::Close)
+            )
         ]
         .align_y(Alignment::Center)
         .padding([SP3, SP4]),

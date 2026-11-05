@@ -2,30 +2,41 @@
 
 use crate::*;
 
+/// Command palette messages, `Msg::Palette`.
+#[derive(Debug, Clone)]
+pub enum PaletteMsg {
+    Open,
+    Close,
+    Query(String),
+    Move(i32),
+    Exec,
+    Run(usize),
+}
+
 impl App {
-    pub(crate) fn handle_palette(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_palette(&mut self, msg: PaletteMsg) -> Task<Msg> {
         match msg {
-            Msg::PaletteOpen => {
+            PaletteMsg::Open => {
                 self.palette.open();
                 iced::widget::operation::focus(palette::INPUT_ID)
             }
-            Msg::PaletteClose => {
+            PaletteMsg::Close => {
                 self.palette.close();
                 Task::none()
             }
-            Msg::PaletteQuery(q) => {
+            PaletteMsg::Query(q) => {
                 self.palette.query = q;
                 self.palette.sel = 0;
                 Task::none()
             }
-            Msg::PaletteMove(d) => {
+            PaletteMsg::Move(d) => {
                 let n = palette::filtered(&self.palette_items(), &self.palette.query).len();
                 let sel = self.palette.sel as i32 + d;
                 self.palette.sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
                 Task::none()
             }
-            Msg::PaletteExec => Task::done(Msg::PaletteRun(self.palette.sel)),
-            Msg::PaletteRun(i) => {
+            PaletteMsg::Exec => Task::done(Msg::Palette(PaletteMsg::Run(self.palette.sel))),
+            PaletteMsg::Run(i) => {
                 let items = self.palette_items();
                 let msg = palette::filtered(&items, &self.palette.query)
                     .get(i)
@@ -33,8 +44,6 @@ impl App {
                 self.palette.close();
                 msg.map(Task::done).unwrap_or_else(Task::none)
             }
-
-            _ => Task::none(),
         }
     }
 
@@ -67,10 +76,10 @@ impl App {
                     items.push(Item {
                         section: "Attention",
                         label: format!("⟳ Restart (resume): {} · {st}", a.name),
-                        msg: Msg::RestartAssignment {
+                        msg: Msg::Session(SessionMsg::Restart {
                             project: p.key(),
                             session: p.key().session(&a.id),
-                        },
+                        }),
                     });
                 }
             }
@@ -82,7 +91,7 @@ impl App {
         items.push(Item {
             section: "Screens",
             label: "Home".into(),
-            msg: Msg::GoHome,
+            msg: Msg::Nav(NavMsg::Home),
         });
         for c in self.nodes.values().flat_map(|n| &n.home.cards) {
             items.push(Item {
@@ -92,7 +101,7 @@ impl App {
                 } else {
                     format!("Project {}", c.name)
                 },
-                msg: Msg::OpenProject(c.key()),
+                msg: Msg::Nav(NavMsg::OpenProject(c.key())),
             });
         }
     }
@@ -114,10 +123,10 @@ impl App {
             items.push(Item {
                 section: "Actions",
                 label: format!("New terminal ({agent}) · {here_name}"),
-                msg: Msg::NewAdhoc {
+                msg: Msg::Session(SessionMsg::NewAdhoc {
                     project: here.clone(),
                     agent,
-                },
+                }),
             });
         }
     }
@@ -127,24 +136,27 @@ impl App {
         items.push(Item {
             section: "Actions",
             label: "Add project (system dialog)".into(),
-            msg: Msg::PickFolder,
+            msg: Msg::Nav(NavMsg::PickFolder),
         });
         if let Some((p, a)) = self.inspected() {
             if !a.agent_session_id.is_empty() {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Copy session id of {}", a.name),
-                    msg: Msg::CopyText(a.agent_session_id.clone(), "session id copied"),
+                    msg: Msg::Window(WindowMsg::CopyText(
+                        a.agent_session_id.clone(),
+                        "session id copied",
+                    )),
                 });
             }
             if a.adhoc {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Pin {} as assignment", a.name),
-                    msg: Msg::ModalPin {
+                    msg: Msg::Modal(ModalMsg::Pin {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 });
             }
         }
@@ -154,33 +166,33 @@ impl App {
                 items.push(Item {
                     section: "Actions",
                     label: format!("Restart session {}", a.name),
-                    msg: Msg::RestartAssignment {
+                    msg: Msg::Session(SessionMsg::Restart {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 });
             }
             items.push(Item {
                 section: "Actions",
                 label: "Split pane right".into(),
-                msg: Msg::SplitPane(pane_grid::Axis::Vertical),
+                msg: Msg::Pane(PaneMsg::Split(pane_grid::Axis::Vertical)),
             });
             items.push(Item {
                 section: "Actions",
                 label: "Split pane down".into(),
-                msg: Msg::SplitPane(pane_grid::Axis::Horizontal),
+                msg: Msg::Pane(PaneMsg::Split(pane_grid::Axis::Horizontal)),
             });
             items.push(Item {
                 section: "Actions",
                 label: "Close pane (agent keeps running)".into(),
-                msg: Msg::ClosePane(None),
+                msg: Msg::Pane(PaneMsg::Close(None)),
             });
         }
         if self.local().stale {
             items.push(Item {
                 section: "Actions",
                 label: "Restart daemon (new build · sessions resume)".into(),
-                msg: Msg::RestartDaemon,
+                msg: Msg::Daemon(DaemonMsg::Restart),
             });
         }
     }
@@ -197,10 +209,10 @@ impl App {
                         if a.adhoc { " · ad-hoc" } else { "" },
                         p.info.name
                     ),
-                    msg: Msg::OpenTerminal {
+                    msg: Msg::Session(SessionMsg::OpenTerminal {
                         project: p.key(),
                         session: p.key().session(&a.id),
-                    },
+                    }),
                 });
             }
         }
@@ -217,13 +229,13 @@ impl App {
                         views::short(&s.title, 60),
                         data::rel_secs(s.updated)
                     ),
-                    msg: Msg::AdoptSession {
+                    msg: Msg::Session(SessionMsg::Adopt {
                         project: p.key(),
                         agent: agent.clone(),
                         conversation: s.id.clone(),
                         title: s.title.clone(),
                         fork: false,
-                    },
+                    }),
                 });
             }
         }
@@ -235,7 +247,7 @@ fn palette_view(items: &mut Vec<palette::Item>) {
     items.push(Item {
         section: "View",
         label: "Settings & keyboard shortcuts".into(),
-        msg: Msg::OpenSettings,
+        msg: Msg::Modal(ModalMsg::OpenSettings),
     });
     items.push(Item {
         section: "View",

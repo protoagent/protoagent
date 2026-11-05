@@ -32,16 +32,20 @@ impl App {
     /// The message for a table action; None — nothing to do (no such session number).
     fn action_msg(&self, h: Hit) -> Option<Msg> {
         match h.action {
-            Action::SessionPrev | Action::SessionPrevGlobal => Some(Msg::StepSession(-1)),
-            Action::SessionNext | Action::SessionNextGlobal => Some(Msg::StepSession(1)),
+            Action::SessionPrev | Action::SessionPrevGlobal => {
+                Some(Msg::Session(SessionMsg::Step(-1)))
+            }
+            Action::SessionNext | Action::SessionNextGlobal => {
+                Some(Msg::Session(SessionMsg::Step(1)))
+            }
             Action::SessionByNumber => {
                 let (project, session) = self.flat_sessions().into_iter().nth(h.n as usize - 1)?;
-                Some(Msg::OpenTerminal { project, session })
+                Some(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             // Enter: the selected session's terminal; nothing selected — nothing to open
             Action::OpenTerminal => {
                 let (project, session) = self.selected.clone()?;
-                Some(Msg::OpenTerminal { project, session })
+                Some(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             Action::NextNeedsMe => Some(Msg::Queue(QueueMsg::Step(1))),
             Action::PrevNeedsMe => Some(Msg::Queue(QueueMsg::Step(-1))),
@@ -67,24 +71,24 @@ impl App {
             Action::SendReply => Some(Msg::Queue(QueueMsg::Submit)),
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
-            Action::Search => Some(Msg::PaletteOpen),
-            Action::KeySheet => Some(Msg::ToggleKeys),
+            Action::Search => Some(Msg::Palette(PaletteMsg::Open)),
+            Action::KeySheet => Some(Msg::Modal(ModalMsg::ToggleKeys)),
             Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
                 self.pr_key(h.action)
             }
-            Action::OpenSettings => Some(Msg::OpenSettings),
+            Action::OpenSettings => Some(Msg::Modal(ModalMsg::OpenSettings)),
             Action::ToggleRail => Some(Msg::Layout(LayoutMsg::ToggleRail)),
-            Action::SplitRight => Some(Msg::SplitPane(Axis::Vertical)),
-            Action::SplitDown => Some(Msg::SplitPane(Axis::Horizontal)),
-            Action::ClosePane => Some(Msg::ClosePane(None)),
-            Action::TabNext => Some(Msg::CycleTab(1)),
-            Action::TabPrev => Some(Msg::CycleTab(-1)),
-            Action::FocusLeft => Some(Msg::FocusAdjacent(Direction::Left)),
-            Action::FocusRight => Some(Msg::FocusAdjacent(Direction::Right)),
-            Action::FocusUp => Some(Msg::FocusAdjacent(Direction::Up)),
-            Action::FocusDown => Some(Msg::FocusAdjacent(Direction::Down)),
-            Action::Copy => Some(Msg::TermCopy),
-            Action::Paste => Some(Msg::TermPaste),
+            Action::SplitRight => Some(Msg::Pane(PaneMsg::Split(Axis::Vertical))),
+            Action::SplitDown => Some(Msg::Pane(PaneMsg::Split(Axis::Horizontal))),
+            Action::ClosePane => Some(Msg::Pane(PaneMsg::Close(None))),
+            Action::TabNext => Some(Msg::Pane(PaneMsg::CycleTab(1))),
+            Action::TabPrev => Some(Msg::Pane(PaneMsg::CycleTab(-1))),
+            Action::FocusLeft => Some(Msg::Pane(PaneMsg::FocusAdjacent(Direction::Left))),
+            Action::FocusRight => Some(Msg::Pane(PaneMsg::FocusAdjacent(Direction::Right))),
+            Action::FocusUp => Some(Msg::Pane(PaneMsg::FocusAdjacent(Direction::Up))),
+            Action::FocusDown => Some(Msg::Pane(PaneMsg::FocusAdjacent(Direction::Down))),
+            Action::Copy => Some(Msg::Term(TermMsg::Copy)),
+            Action::Paste => Some(Msg::Term(TermMsg::Paste)),
         }
     }
 
@@ -133,15 +137,15 @@ impl App {
 
         if self.palette.open {
             return match key {
-                Key::Named(Named::Escape) => Task::done(Msg::PaletteClose),
-                Key::Named(Named::ArrowDown) => Task::done(Msg::PaletteMove(1)),
-                Key::Named(Named::ArrowUp) => Task::done(Msg::PaletteMove(-1)),
+                Key::Named(Named::Escape) => Task::done(Msg::Palette(PaletteMsg::Close)),
+                Key::Named(Named::ArrowDown) => Task::done(Msg::Palette(PaletteMsg::Move(1))),
+                Key::Named(Named::ArrowUp) => Task::done(Msg::Palette(PaletteMsg::Move(-1))),
                 _ if [Some(&key), latin.as_ref()]
                     .into_iter()
                     .flatten()
                     .any(|k| self.keys.is(Action::Search, k, k, m)) =>
                 {
-                    Task::done(Msg::PaletteClose)
+                    Task::done(Msg::Palette(PaletteMsg::Close))
                 }
                 _ => Task::none(),
             };
@@ -158,7 +162,7 @@ impl App {
         if let (Ctx::Screen, Screen::Settings(_), Key::Named(Named::Escape)) =
             (ctx, &self.screen, &key)
         {
-            return Task::done(Msg::CloseSettings);
+            return Task::done(Msg::Modal(ModalMsg::CloseSettings));
         }
         if let (Ctx::Pr, Screen::Prs(path, _)) = (ctx, &self.screen) {
             match key {
@@ -169,7 +173,7 @@ impl App {
                     return Task::done(Msg::Pr(PrMsg::Move(-1)))
                 }
                 Key::Named(Named::Escape) => {
-                    return Task::done(Msg::OpenProject(path.clone()));
+                    return Task::done(Msg::Nav(NavMsg::OpenProject(path.clone())));
                 }
                 _ => {}
             }
@@ -198,7 +202,7 @@ impl App {
                 (typed, m)
             };
             if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
-                return Task::done(Msg::TermKey(bytes));
+                return Task::done(Msg::Term(TermMsg::Key(bytes)));
             }
         }
         Task::none()
@@ -257,45 +261,61 @@ mod tests {
         };
         let ch = |s: &str| Key::Character(s.into());
         let cases = [
-            (ch(","), M::CTRL, Msg::OpenSettings),
+            (ch(","), M::CTRL, Msg::Modal(ModalMsg::OpenSettings)),
             (ch("b"), M::CTRL, Msg::Layout(LayoutMsg::ToggleRail)),
-            (ch("D"), M::CTRL | M::SHIFT, Msg::SplitPane(Axis::Vertical)),
+            (
+                ch("D"),
+                M::CTRL | M::SHIFT,
+                Msg::Pane(PaneMsg::Split(Axis::Vertical)),
+            ),
             (
                 ch("E"),
                 M::CTRL | M::SHIFT,
-                Msg::SplitPane(Axis::Horizontal),
+                Msg::Pane(PaneMsg::Split(Axis::Horizontal)),
             ),
-            (ch("W"), M::CTRL | M::SHIFT, Msg::ClosePane(None)),
-            (Key::Named(Named::Tab), M::CTRL, Msg::CycleTab(1)),
-            (Key::Named(Named::PageDown), M::CTRL, Msg::CycleTab(1)),
-            (Key::Named(Named::PageUp), M::CTRL, Msg::CycleTab(-1)),
+            (ch("W"), M::CTRL | M::SHIFT, Msg::Pane(PaneMsg::Close(None))),
+            (
+                Key::Named(Named::Tab),
+                M::CTRL,
+                Msg::Pane(PaneMsg::CycleTab(1)),
+            ),
+            (
+                Key::Named(Named::PageDown),
+                M::CTRL,
+                Msg::Pane(PaneMsg::CycleTab(1)),
+            ),
+            (
+                Key::Named(Named::PageUp),
+                M::CTRL,
+                Msg::Pane(PaneMsg::CycleTab(-1)),
+            ),
             (
                 Key::Named(Named::Tab),
                 M::CTRL | M::SHIFT,
-                Msg::CycleTab(-1),
+                Msg::Pane(PaneMsg::CycleTab(-1)),
             ),
             (
                 Key::Named(Named::ArrowLeft),
                 M::ALT,
-                Msg::FocusAdjacent(Direction::Left),
+                Msg::Pane(PaneMsg::FocusAdjacent(Direction::Left)),
             ),
             (
                 Key::Named(Named::ArrowDown),
                 M::ALT,
-                Msg::FocusAdjacent(Direction::Down),
+                Msg::Pane(PaneMsg::FocusAdjacent(Direction::Down)),
             ),
             (
                 Key::Named(Named::ArrowDown),
                 M::ALT | M::SHIFT,
-                Msg::StepSession(1),
+                Msg::Session(SessionMsg::Step(1)),
             ),
             (
                 Key::Named(Named::ArrowUp),
                 M::ALT | M::SHIFT,
-                Msg::StepSession(-1),
+                Msg::Session(SessionMsg::Step(-1)),
             ),
-            (ch("C"), M::CTRL | M::SHIFT, Msg::TermCopy),
-            (ch("V"), M::CTRL | M::SHIFT, Msg::TermPaste),
+            (ch("C"), M::CTRL | M::SHIFT, Msg::Term(TermMsg::Copy)),
+            (ch("V"), M::CTRL | M::SHIFT, Msg::Term(TermMsg::Paste)),
         ];
         for (key, m, want) in cases {
             let label = format!("{key:?} {m:?}");
@@ -318,10 +338,10 @@ mod tests {
             enter(&sel),
             Some(format!(
                 "{:?}",
-                Msg::OpenTerminal {
+                Msg::Session(SessionMsg::OpenTerminal {
                     project: ProjectKey::local("/p"),
                     session: SessionKey::local("s1")
-                }
+                })
             ))
         );
         assert_eq!(enter(&app()), None);
@@ -397,7 +417,7 @@ mod tests {
         let press = |app: &mut App| {
             let _ = app.handle_key(q(), q(), keyboard::Modifiers::SHIFT, None);
         };
-        let _ = app.update(Msg::ToggleKeys);
+        let _ = app.update(Msg::Modal(ModalMsg::ToggleKeys));
         assert!(matches!(app.modal, Some(modal::Kind::Keys)));
         press(&mut app);
         assert!(app.modal.is_none());

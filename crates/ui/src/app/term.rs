@@ -2,11 +2,26 @@
 
 use crate::*;
 
+/// Terminal messages, `Msg::Term`; worker and widget events carry the session id.
+#[derive(Debug, Clone)]
+pub enum TermMsg {
+    /// воркер дописал вывод в TermShared — перерисовка
+    Output(SessionKey),
+    TailEnd(SessionKey),
+    Conn(SessionKey, Conn),
+    Widget(SessionKey, TermWidgetMsg),
+    Key(Vec<u8>),
+    Paste,
+    Copy,
+    /// второй шаг отправки из редактора: Enter отдельной записью
+    SendRaw(SessionKey, Vec<u8>),
+}
+
 impl App {
-    pub(crate) fn handle_term(&mut self, msg: Msg) -> Task<Msg> {
+    pub(crate) fn handle_term(&mut self, msg: TermMsg) -> Task<Msg> {
         match msg {
-            Msg::TermOutput(_) => Task::none(),
-            Msg::TermTailEnd(session) => {
+            TermMsg::Output(_) => Task::none(),
+            TermMsg::TailEnd(session) => {
                 let Some(t) = self.ws.terms.get(&session) else {
                     return Task::none();
                 };
@@ -27,8 +42,8 @@ impl App {
                     |_| Msg::Noop,
                 )
             }
-            Msg::Term(session, m) => self.on_term_widget(session, m),
-            Msg::TermConn(session, c) => {
+            TermMsg::Widget(session, m) => self.on_term_widget(session, m),
+            TermMsg::Conn(session, c) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
@@ -40,7 +55,7 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::TermKey(bytes) => {
+            TermMsg::Key(bytes) => {
                 if let Some(t) = self.ws.focused() {
                     // ввод — к живому экрану, а не к прокрученной истории; выделение снимается
                     let mut s = t.shared.lock().unwrap();
@@ -51,7 +66,7 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::TermPaste => {
+            TermMsg::Paste => {
                 if let (Some(t), Ok(text)) = (
                     self.ws.focused(),
                     arboard::Clipboard::new().and_then(|mut c| c.get_text()),
@@ -61,7 +76,7 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::TermCopy => {
+            TermMsg::Copy => {
                 let text = self
                     .ws
                     .focused()
@@ -86,11 +101,10 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::TermSendRaw(session, bytes) => {
+            TermMsg::SendRaw(session, bytes) => {
                 term_cmd(&session, TermCmd::Input(bytes));
                 Task::none()
             }
-            _ => Task::none(),
         }
     }
 
@@ -107,7 +121,7 @@ impl App {
                 term_cmd(&session, TermCmd::Input(bytes));
                 Task::none()
             }
-            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::OpenUrl(url)),
+            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::Window(WindowMsg::OpenUrl(url))),
             TermWidgetMsg::Changed => Task::none(),
         }
     }
