@@ -1,0 +1,152 @@
+//! `ui.json` glue: the window from `UiState` and back.
+
+use crate::*;
+
+impl App {
+    /// The window as `ui.json` left it; the screen and the tabs open once the daemon is up.
+    /// The file holds the local node's paths, as before the keys (`ui_state` writes them back).
+    pub(crate) fn from_ui(ui: UiState) -> Self {
+        let mut nodes = App::default().nodes;
+        if let Some(n) = nodes.get_mut(&NodeId::local()) {
+            n.seen_ready = ui.seen_ready.clone();
+        }
+        let prefs = ui.prefs.clone().sanitized();
+        termw::set_font_size(prefs.term_font);
+        let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
+        for w in &key_warnings {
+            eprintln!("[keys] {w}");
+        }
+        App {
+            layout: app::Layout {
+                rail_open: ui.rail_open,
+                inspector_open: ui.inspector_open,
+                rail_w: ui.rail_w.clamp(160.0, 520.0),
+                insp_w: ui.insp_w.clamp(220.0, 640.0),
+                ..Default::default()
+            },
+            new_agent: ui.new_agent.clone(),
+            launch: ui.launch.clone(),
+            order: (ui.order.iter())
+                .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
+                .collect(),
+            project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
+            pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
+            collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
+            nodes,
+            prefs,
+            keys,
+            key_warnings,
+            restore: Some(ui.clone()),
+            saved: ui,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn ui_state(&self) -> UiState {
+        let screen = match &self.screen {
+            Screen::Settings(_) => &self.settings_back,
+            s => s,
+        };
+        let screen = match screen {
+            Screen::Home | Screen::Settings(_) => SavedScreen::Home,
+            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project {
+                path: p.path.clone(),
+            },
+            Screen::Terminal => SavedScreen::Terminal {
+                path: String::new(),
+                id: String::new(),
+            },
+        };
+        // ui.json keeps its format: the local node's paths. Only that node exists yet; where
+        // another node's rail state goes is decided with the node rail (M6 stage 5).
+        let local = |k: &&ProjectKey| k.node.is_local();
+        let paths = |keys: &mut dyn Iterator<Item = &ProjectKey>| {
+            keys.filter(local)
+                .map(|k| k.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let state = UiState {
+            rail_open: self.layout.rail_open,
+            inspector_open: self.layout.inspector_open,
+            new_agent: self.new_agent.clone(),
+            launch: self.launch.clone(),
+            rail_w: self.layout.rail_w,
+            insp_w: self.layout.insp_w,
+            order: (self.order.iter())
+                .filter(|(k, _)| k.node.is_local())
+                .map(|(k, ids)| (k.path.clone(), ids.clone()))
+                .collect(),
+            project_order: paths(&mut self.project_order.iter()),
+            pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
+            collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
+            seen_ready: self.local().seen_ready.clone(),
+            prefs: self.prefs.clone(),
+            ..self.saved.clone()
+        };
+        // пока не восстановили экран — не затираем сохранённый
+        if self.restore.is_some() {
+            return state;
+        }
+        UiState {
+            screen,
+            tabs: self.ws.save(),
+            active_tab: self.ws.active,
+            ..state
+        }
+    }
+
+    /// Восстановление окна из ui.json: вкладки (каждой сессии — ensure), экран.
+    pub(crate) fn restore_ui(&mut self, ui: UiState) -> Vec<Task<Msg>> {
+        let mut tasks = Vec::new();
+        let mut tabs = ui.tabs.clone();
+        // формат до вкладок: одна сессия на экране терминала
+        if let SavedScreen::Terminal { path, id } = &ui.screen {
+            if tabs.is_empty() && !id.is_empty() {
+                tabs.push(persist::SavedTab {
+                    layout: persist::SavedNode::Pane {
+                        path: path.clone(),
+                        id: id.clone(),
+                    },
+                    focus: id.clone(),
+                });
+            }
+        }
+        let opened = self.ws.restore(&tabs, ui.active_tab, |path, id| {
+            project_exists(path) && Store::open_in(home(), path).and_then(|s| s.get(id)).is_ok()
+        });
+        let mut projects: Vec<ProjectKey> = Vec::new();
+        for (project, session) in opened {
+            let (path, id, d) = (
+                project.path.clone(),
+                session.id.clone(),
+                Daemon::for_node(&session.node),
+            );
+            if !projects.contains(&project) {
+                projects.push(project);
+            }
+            tasks.push(perform(
+                move || app::ensure_listed(&d, &path, &id).map(|_| String::new()),
+                move |r| done(r, Some(session)),
+            ));
+        }
+        for p in &projects {
+            tasks.push(self.refresh(p));
+        }
+        match ui.screen {
+            SavedScreen::Project { path } if project_exists(&path) => {
+                tasks.push(Task::done(Msg::Nav(NavMsg::OpenProject(
+                    ProjectKey::local(path),
+                ))));
+            }
+            SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
+                self.screen = Screen::Terminal;
+                self.selected = self
+                    .ws
+                    .focused()
+                    .map(|t| (t.project.clone(), t.session.clone()));
+            }
+            _ => {}
+        }
+        tasks
+    }
+}

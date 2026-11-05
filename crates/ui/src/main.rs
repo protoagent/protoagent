@@ -86,50 +86,6 @@ pub struct Event {
     pub session: Option<SessionKey>,
 }
 
-/// A node's session list as a stream: reconnects after a pause while its daemon is down.
-fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
-    let daemon = Daemon::for_node(&node);
-    iced::stream::channel(
-        4,
-        |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
-            use iced::futures::SinkExt;
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s)
-            std::thread::spawn(move || loop {
-                if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
-                    // per connection: a restarted daemon counts from 0 again
-                    let mut gen = None;
-                    while let Ok(u) = w.next_full() {
-                        let msg = Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
-                        if tx.send(msg).is_err() {
-                            return;
-                        }
-                        if let Some(g) = u.projects_gen.filter(|g| Some(*g) != gen) {
-                            gen = Some(g);
-                            let msg = Msg::Daemon(DaemonMsg::ProjectsChanged(node.clone(), g));
-                            if tx.send(msg).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-                if tx
-                    .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
-                    .is_err()
-                {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-            });
-            while let Some(msg) = rx.recv().await {
-                if out.send(msg).await.is_err() {
-                    return;
-                }
-            }
-        },
-    )
-}
-
 // ═══ сообщения ═══
 
 // сообщения живут один update — размер варианта не важен
@@ -353,45 +309,6 @@ impl App {
         (app, Task::batch(tasks))
     }
 
-    /// The window as `ui.json` left it; the screen and the tabs open once the daemon is up.
-    /// The file holds the local node's paths, as before the keys (`ui_state` writes them back).
-    fn from_ui(ui: UiState) -> Self {
-        let mut nodes = App::default().nodes;
-        if let Some(n) = nodes.get_mut(&NodeId::local()) {
-            n.seen_ready = ui.seen_ready.clone();
-        }
-        let prefs = ui.prefs.clone().sanitized();
-        termw::set_font_size(prefs.term_font);
-        let (keys, key_warnings) = keys_table::Keymap::from_config(&prefs.keys);
-        for w in &key_warnings {
-            eprintln!("[keys] {w}");
-        }
-        App {
-            layout: app::Layout {
-                rail_open: ui.rail_open,
-                inspector_open: ui.inspector_open,
-                rail_w: ui.rail_w.clamp(160.0, 520.0),
-                insp_w: ui.insp_w.clamp(220.0, 640.0),
-                ..Default::default()
-            },
-            new_agent: ui.new_agent.clone(),
-            launch: ui.launch.clone(),
-            order: (ui.order.iter())
-                .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
-                .collect(),
-            project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
-            pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
-            collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
-            nodes,
-            prefs,
-            keys,
-            key_warnings,
-            restore: Some(ui.clone()),
-            saved: ui,
-            ..Default::default()
-        }
-    }
-
     pub fn push_event(&mut self, text: &str, session: Option<SessionKey>) {
         let time = hms();
         self.status_msg = text.to_string();
@@ -453,59 +370,6 @@ impl App {
             .unwrap_or_else(|| s.id.clone())
     }
 
-    fn ui_state(&self) -> UiState {
-        let screen = match &self.screen {
-            Screen::Settings(_) => &self.settings_back,
-            s => s,
-        };
-        let screen = match screen {
-            Screen::Home | Screen::Settings(_) => SavedScreen::Home,
-            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project {
-                path: p.path.clone(),
-            },
-            Screen::Terminal => SavedScreen::Terminal {
-                path: String::new(),
-                id: String::new(),
-            },
-        };
-        // ui.json keeps its format: the local node's paths. Only that node exists yet; where
-        // another node's rail state goes is decided with the node rail (M6 stage 5).
-        let local = |k: &&ProjectKey| k.node.is_local();
-        let paths = |keys: &mut dyn Iterator<Item = &ProjectKey>| {
-            keys.filter(local)
-                .map(|k| k.path.clone())
-                .collect::<Vec<_>>()
-        };
-        let state = UiState {
-            rail_open: self.layout.rail_open,
-            inspector_open: self.layout.inspector_open,
-            new_agent: self.new_agent.clone(),
-            launch: self.launch.clone(),
-            rail_w: self.layout.rail_w,
-            insp_w: self.layout.insp_w,
-            order: (self.order.iter())
-                .filter(|(k, _)| k.node.is_local())
-                .map(|(k, ids)| (k.path.clone(), ids.clone()))
-                .collect(),
-            project_order: paths(&mut self.project_order.iter()),
-            pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
-            collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
-            seen_ready: self.local().seen_ready.clone(),
-            prefs: self.prefs.clone(),
-            ..self.saved.clone()
-        };
-        // пока не восстановили экран — не затираем сохранённый
-        if self.restore.is_some() {
-            return state;
-        }
-        UiState {
-            screen,
-            tabs: self.ws.save(),
-            active_tab: self.ws.active,
-            ..state
-        }
-    }
-
     /// Projects of every node in rail order (pinned, manual, new).
     pub fn rail_cards(&self) -> Vec<&data::HomeCard> {
         let cards = self.nodes.values().flat_map(|n| &n.home.cards);
@@ -533,49 +397,6 @@ impl App {
                 Err(_) => Msg::Noop,
             },
         )
-    }
-
-    fn subscription(&self) -> Subscription<Msg> {
-        let mut subs = vec![
-            // GitHub, inspector tail and peek poll; projects reload on the daemon's push
-            // (`DaemonMsg::ProjectsChanged`), with a slow safety reload (`App::reload_due`)
-            iced::time::every(std::time::Duration::from_secs(2))
-                .map(|_| Msg::Daemon(DaemonMsg::Tick)),
-            iced::window::resize_events()
-                .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
-            // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
-            iced::event::listen_with(|e, status, _| key_msg(e, status)),
-            // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
-            iced::event::listen_with(|e, _, _| match e {
-                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Msg::View(ViewMsg::ModifiersChanged(m)))
-                }
-                iced::Event::Window(iced::window::Event::Focused) => {
-                    Some(Msg::View(ViewMsg::WindowFocused(true)))
-                }
-                iced::Event::Window(iced::window::Event::Unfocused) => {
-                    Some(Msg::View(ViewMsg::WindowFocused(false)))
-                }
-                _ => None,
-            }),
-        ];
-        if std::env::var_os("PROTOAGENT_UI_DEBUG").is_some() {
-            subs.push(iced::event::listen_raw(|e, status, _| {
-                if let iced::Event::Keyboard(k) = &e {
-                    debug(&format!("raw {k:?} status={status:?}"));
-                }
-                None
-            }));
-        }
-        for id in self.nodes.keys() {
-            subs.push(Subscription::run_with(id.clone(), |n| {
-                daemon_watch(n.clone())
-            }));
-        }
-        for t in self.ws.terms.values() {
-            subs.push(termworker::subscription(t));
-        }
-        Subscription::batch(subs)
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -646,61 +467,6 @@ impl App {
             Msg::Role(m) => self.handle_roles(m),
             Msg::Queue(m) => self.handle_queue(m),
         }
-    }
-
-    /// Восстановление окна из ui.json: вкладки (каждой сессии — ensure), экран.
-    fn restore_ui(&mut self, ui: UiState) -> Vec<Task<Msg>> {
-        let mut tasks = Vec::new();
-        let mut tabs = ui.tabs.clone();
-        // формат до вкладок: одна сессия на экране терминала
-        if let SavedScreen::Terminal { path, id } = &ui.screen {
-            if tabs.is_empty() && !id.is_empty() {
-                tabs.push(persist::SavedTab {
-                    layout: persist::SavedNode::Pane {
-                        path: path.clone(),
-                        id: id.clone(),
-                    },
-                    focus: id.clone(),
-                });
-            }
-        }
-        let opened = self.ws.restore(&tabs, ui.active_tab, |path, id| {
-            project_exists(path) && Store::open_in(home(), path).and_then(|s| s.get(id)).is_ok()
-        });
-        let mut projects: Vec<ProjectKey> = Vec::new();
-        for (project, session) in opened {
-            let (path, id, d) = (
-                project.path.clone(),
-                session.id.clone(),
-                Daemon::for_node(&session.node),
-            );
-            if !projects.contains(&project) {
-                projects.push(project);
-            }
-            tasks.push(perform(
-                move || app::ensure_listed(&d, &path, &id).map(|_| String::new()),
-                move |r| done(r, Some(session)),
-            ));
-        }
-        for p in &projects {
-            tasks.push(self.refresh(p));
-        }
-        match ui.screen {
-            SavedScreen::Project { path } if project_exists(&path) => {
-                tasks.push(Task::done(Msg::Nav(NavMsg::OpenProject(
-                    ProjectKey::local(path),
-                ))));
-            }
-            SavedScreen::Terminal { .. } if !self.ws.is_empty() => {
-                self.screen = Screen::Terminal;
-                self.selected = self
-                    .ws
-                    .focused()
-                    .map(|t| (t.project.clone(), t.session.clone()));
-            }
-            _ => {}
-        }
-        tasks
     }
 
     /// Session transitions → desktop notifications. The baseline is tracked even when they are
