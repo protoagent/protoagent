@@ -1,7 +1,7 @@
 use super::*;
 use crate::data::SessionState;
 use crate::keys_table::Action;
-use crate::DragMsg;
+use crate::{DragMsg, NodeId};
 use components::{area, btn, fit, kbd, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
@@ -14,7 +14,8 @@ use theme::{FG, FG_2, FG_3, HOVER, H_ROW_C, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, 
 /// live state and `seen_ready` judge its own sessions.
 pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(SessionKey, SessionState)> {
     let mut need: Vec<(SessionKey, SessionState, &str)> = Vec::new();
-    for (node, n) in &app.nodes {
+    // an unreachable node's last known question cannot be answered now (fleet decision 3)
+    for (node, n) in app.nodes.iter().filter(|(id, _)| app.fl.fleet.live(id)) {
         let all: Vec<(&str, SessionState, &str)> = cards
             .iter()
             .filter(|c| c.key().node == *node)
@@ -88,27 +89,65 @@ pub(super) fn rail(app: &App) -> El<'_> {
     }
     // numbers run through collapsed projects too: same as `data::flat_sessions`
     let mut n = 0usize;
-    for c in &cards {
-        let key = c.key();
-        let open = !app.collapsed.contains(&key);
-        let sessions = data::ordered(&c.assignments, app.order.get(&key));
-        let mut group =
-            Column::new().push(project_header(app, c, open, current.as_ref() == Some(&key)));
-        for a in sessions {
-            if open {
-                let s = key.session(&a.id);
-                let on = active == Some(&s) || app.drag.sess.as_ref() == Some(&s);
-                group = group.push(rail_row(app, c, a, n, on));
+    // with a fleet: node → project → session, this machine first (FLEET-DESIGN decision 1)
+    let groups: Vec<Option<NodeId>> = match app.has_fleet() {
+        true => app.node_ids().into_iter().map(Some).collect(),
+        false => vec![None],
+    };
+    for node in groups {
+        let mut projects: Vec<El> = Vec::new();
+        for c in cards
+            .iter()
+            .filter(|c| node.as_ref().is_none_or(|id| c.node == *id))
+        {
+            let key = c.key();
+            let open = !app.collapsed.contains(&key);
+            let sessions = data::ordered(&c.assignments, app.order.get(&key));
+            let mut group =
+                Column::new().push(project_header(app, c, open, current.as_ref() == Some(&key)));
+            for a in sessions {
+                if open {
+                    let s = key.session(&a.id);
+                    let on = active == Some(&s) || app.drag.sess.as_ref() == Some(&s);
+                    group = group.push(rail_row(app, c, a, n, on));
+                }
+                n += 1;
             }
-            n += 1;
+            if open && c.assignments.is_empty() {
+                group = group.push(
+                    container(t("no sessions · + to start one", T_META, FG_3))
+                        .padding(Padding::from([SP1, SP3]).left(SP4 + SP4)),
+                );
+            }
+            projects.push(group.into());
         }
-        if open && c.assignments.is_empty() {
-            group = group.push(
-                container(t("no sessions · + to start one", T_META, FG_3))
-                    .padding(Padding::from([SP1, SP3]).left(SP4 + SP4)),
-            );
-        }
-        tree = tree.push(group);
+        let Some(id) = node else {
+            // no fleet: the B4 rail as it was, projects straight in the tree
+            tree = tree.extend(projects);
+            continue;
+        };
+        let lk = super::fleet::look(app, &id);
+        let on = app.screen == Screen::Node(id.clone());
+        let head = components::node_header(
+            &app.node_host(&id),
+            lk.tone,
+            lk.why,
+            !lk.live,
+            on,
+            Msg::Fleet(crate::FleetMsg::Open(id.clone())),
+        );
+        let body = container(Column::with_children(projects).spacing(SP2))
+            .padding(Padding::ZERO.left(SP2));
+        tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
+        tree = tree.push(components::hline());
+    }
+    if app.has_fleet() {
+        let add = container(t("+ Add node", T_META, FG_3))
+            .height(H_ROW_C)
+            .padding(Padding::from([0.0, SP2]).left(SP4))
+            .align_y(Alignment::Center);
+        let add = area(add, false, Msg::Fleet(crate::FleetMsg::AddOpen));
+        tree = tree.push(add.width(Length::Fill));
     }
 
     let head = row![

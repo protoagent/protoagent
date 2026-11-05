@@ -16,6 +16,7 @@ use protoagent_ui_lib::{components, theme};
 use std::sync::Arc;
 
 pub(crate) mod adapt;
+mod fleet;
 mod header;
 mod history;
 mod home;
@@ -27,6 +28,7 @@ mod rail;
 mod settings;
 mod terminal;
 
+pub use fleet::{dialog, toast};
 use header::header;
 use history::history;
 use home::home;
@@ -56,6 +58,7 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Terminal => terminals(app),
         Screen::Prs(project, session) => prs(app, project, session),
         Screen::Settings(page) => settings::settings(app, *page),
+        Screen::Node(id) => fleet::node_screen(app, id),
     };
     let mut main = Row::new().height(Length::Fill);
     if app.layout.rail_open {
@@ -89,8 +92,10 @@ pub fn shell(app: &App) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fill),
     );
-    // Settings takes the whole centre, like a tab of its own
-    if app.layout.inspector_open && !matches!(app.screen, Screen::Settings(_)) {
+    // Settings takes the whole centre, like a tab of its own; the node screen is wide too:
+    // machine facts have no inspector (mockup `.wide`)
+    let wide = matches!(app.screen, Screen::Settings(_) | Screen::Node(_));
+    if app.layout.inspector_open && !wide {
         main = main.push(drag_handle(false));
         main = main.push(inspector(app));
     }

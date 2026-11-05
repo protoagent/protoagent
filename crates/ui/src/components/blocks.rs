@@ -1,7 +1,7 @@
 //! Row (everything that is not a session), StateBlock (empty | loading | error) and Banner.
 
 use super::primitives::{area, boxed, btn, frac, surface, Kind};
-use super::state::state_mark;
+use super::state::{node_mark, state_mark, NodeTone};
 use super::text::{label, semi, t};
 use crate::model::SessionState;
 use crate::theme::{
@@ -158,6 +158,63 @@ pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
                 .into()
         }
     }
+}
+
+/// One line of a [`notice`]: prose, or an identifier block (a command, ssh's own output).
+pub enum Part {
+    Text(String),
+    Cmd(String),
+}
+
+/// StateBlock for the system (a node, a token), not a session: mark + title, prose and
+/// commands, actions. `error`: the user must act (`.sb.error`), else the neutral `.sb`.
+pub fn notice<'a, M: Clone + 'a>(
+    error: bool,
+    mark: Option<NodeTone>,
+    title: String,
+    parts: Vec<Part>,
+    actions: Vec<(String, Kind, M)>,
+) -> Element<'a, M> {
+    let mut head = row![].spacing(SP2).align_y(Alignment::Center);
+    if let Some(m) = mark {
+        head = head.push(node_mark(m));
+    }
+    head = head.push(semi(title, T_BODY, if error { ERR_T } else { FG }));
+    let mut c = column![head].spacing(SP2);
+    for p in parts {
+        c = c.push(match p {
+            Part::Text(s) => Element::from(t(s, T_BODY, FG_2).wrapping(text::Wrapping::Word)),
+            Part::Cmd(s) => boxed(
+                t(s, T_META, if error { FG_2 } else { FG }).font(MONO),
+                CANVAS,
+                if error { CANVAS } else { LINE },
+                R_M,
+            )
+            .padding([SP2, SP3])
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+        });
+    }
+    if !actions.is_empty() {
+        c = c.push(
+            iced::widget::Row::with_children(
+                actions
+                    .into_iter()
+                    .map(|(l, k, m)| btn(&l, k, true, None, m).into()),
+            )
+            .spacing(SP2),
+        );
+    }
+    let (bg, line) = if error {
+        (ERR_B, ERR_B)
+    } else {
+        (Color::TRANSPARENT, LINE_2)
+    };
+    boxed(c, bg, line, R_L)
+        .padding(SP4)
+        .width(Length::Fill)
+        .into()
 }
 
 /// full-width system banner: "Daemon is not running", "Daemon is outdated"

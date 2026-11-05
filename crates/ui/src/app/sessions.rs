@@ -240,6 +240,10 @@ impl App {
                 max,
             } => {
                 self.modal = None;
+                if !project.node.is_local() {
+                    self.push_event(super::roles::REMOTE_FILES, None);
+                    return Task::none();
+                }
                 match profiles::write_project_budget(&project.path, &agent, &high, &max) {
                     Ok(_) => self.push_event(
                         &format!("budget {agent}: memory.high {high} / memory.max {max} — applies on next start"),
@@ -365,7 +369,8 @@ pub(crate) fn adopt_session(
     args: Vec<String>,
     mem_max: String,
 ) -> anyhow::Result<(String, String)> {
-    if !fork {
+    // a node's store is its daemon's: there a second adoption makes a second session
+    if !fork && d.node().is_local() {
         let store = Store::open_in(crate::home(), path)?;
         if let Some(a) = store
             .list()?

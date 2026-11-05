@@ -3,6 +3,7 @@
 //! view-model structs (`SessionView`, `PrView`) and are generic over the message type.
 
 mod blocks;
+mod fleet;
 mod pr;
 mod primitives;
 mod session_row;
@@ -10,6 +11,7 @@ mod state;
 mod text;
 
 pub use blocks::*;
+pub use fleet::*;
 pub use pr::*;
 pub use primitives::*;
 pub use session_row::*;

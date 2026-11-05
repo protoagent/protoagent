@@ -3,6 +3,7 @@
 //! deadlines. Kept apart from the app's state machine in `main.rs`.
 
 use crate::app::ensure_unless_failed;
+use crate::app::FleetMsg;
 use crate::{Daemon, Msg, PaneMsg, SessionKey, TermMsg};
 use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_ui_lib::termw::{self, TermShared};
@@ -21,6 +22,15 @@ static CMD_TX: Mutex<Option<HashMap<SessionKey, crossbeam_channel::Sender<TermCm
     Mutex::new(None);
 
 pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
+    // a node's tunnel is down: typing is dropped, not buffered for a screen that will have
+    // changed by the time it is back (FLEET-DESIGN decision 2; the pane's hold card says so)
+    if matches!(cmd, TermCmd::Input(_)) && !crate::daemon::reachable(&session.node) {
+        debug(&format!(
+            "term_cmd {}: node down, input dropped",
+            session.id
+        ));
+        return;
+    }
     let map = CMD_TX.lock().unwrap();
     let tx = map.as_ref().and_then(|m| m.get(session));
     debug(&format!(
@@ -145,6 +155,10 @@ struct Worker {
     restart_ok: bool,
     /// An attach succeeded once: not found now means deleted.
     attached: bool,
+    /// The connection was lost after an attach: the next one is a restore (fleet toast).
+    lost: bool,
+    /// Restoring after a loss: the cursor it resumes from, and whether a Gap came.
+    restoring: Option<(u64, bool)>,
     opened: std::time::Instant,
 }
 
@@ -167,6 +181,8 @@ fn worker_loop(
         cursor: 0,
         restart_ok: false,
         attached: false,
+        lost: false,
+        restoring: None,
         opened: std::time::Instant::now(),
     };
     let mut phase = Phase::Attach;
@@ -192,7 +208,12 @@ fn worker_loop(
 
 impl Worker {
     fn attach(&mut self) -> Phase {
-        let Ok(mut conn) = self.daemon.connect() else {
+        let c = self.daemon.connect();
+        if let Err(e) = &c {
+            debug(&format!("{}: connect: {e:#}", self.key.id));
+        }
+        let Ok(mut conn) = c else {
+            self.lost = self.attached;
             let _ = self
                 .tx
                 .send(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Lost)));
@@ -204,14 +225,23 @@ impl Worker {
         let t_attach = std::time::Instant::now();
         match conn.attach_at(&self.key.id, self.cursor) {
             Ok(stream) => {
+                // back after a drop: once the tail is in, a toast says the screen is whole
+                self.restoring = std::mem::take(&mut self.lost).then_some((self.cursor, false));
+                debug(&format!(
+                    "{}: attached, restoring {:?}",
+                    self.key.id, self.restoring
+                ));
                 self.attached = true;
                 Phase::Stream(stream, t_attach)
             }
-            Err(e) => attach_failed(
-                protoagent_protocol::is_not_found(&e),
-                self.attached,
-                self.opened.elapsed(),
-            ),
+            Err(e) => {
+                debug(&format!("{}: attach: {e:#}", self.key.id));
+                attach_failed(
+                    protoagent_protocol::is_not_found(&e),
+                    self.attached,
+                    self.opened.elapsed(),
+                )
+            }
         }
     }
 
@@ -261,7 +291,7 @@ impl Worker {
                 last_sent = std::time::Instant::now();
             }
             match r {
-                Ok(Some(AttachEvent::TailEnd { .. })) => {
+                Ok(Some(AttachEvent::TailEnd { offset })) => {
                     if termw::prof::on() {
                         eprintln!(
                             "[restore] {}: tail_end {:.0}ms after start, attach→tail {:.0}ms, {}KB",
@@ -273,8 +303,17 @@ impl Worker {
                     }
                     let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Connected)));
                     let _ = tx.send(Msg::Term(TermMsg::TailEnd(key.clone())));
+                    if let Some((from, gap)) = self.restoring.take() {
+                        // a Gap: the output between the old cursor and now is not replayed
+                        let skipped = if gap { offset.saturating_sub(from) } else { 0 };
+                        debug(&format!("{}: restored, {skipped} bytes skipped", key.id));
+                        let _ = tx.send(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
+                    }
                 }
                 Ok(Some(AttachEvent::Gap { .. })) => {
+                    if let Some((_, gap)) = &mut self.restoring {
+                        *gap = true;
+                    }
                     // дальше полный хвост; сброс тут же — до следующего feed
                     let mut s = shared.lock().unwrap();
                     let (c, r, focused) = (s.cols(), s.rows(), s.focused);
@@ -293,6 +332,8 @@ impl Worker {
                 }
                 Ok(None) => {}
                 Err(_) => {
+                    self.lost = true;
+                    debug(&format!("{}: attach stream lost", key.id));
                     let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Lost)));
                     break Phase::Backoff(RECONNECT);
                 }

@@ -58,16 +58,20 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         .into()
 }
 
-/// The row model of the session, None when no project knows it (yet).
+/// The row model of the session, None when no node lists it (yet).
 fn view_of(app: &App, session: &SessionKey) -> Option<SessionView> {
-    let (p, a) = app.find(session)?;
-    Some(adapt::session_view(
-        a,
-        p.info_of(&a.id),
-        p.dot_status(a),
-        Some(p),
-        None,
-    ))
+    if let Some((p, a)) = app.find(session) {
+        let v = adapt::session_view(a, p.info_of(&a.id), p.dot_status(a), Some(p), None);
+        return Some(v);
+    }
+    // its project not loaded yet (a node's tunnel was down): the rail's copy of the session,
+    // so the header names it instead of showing a bare id
+    let n = app.node(&session.node);
+    let a = (n.home.cards.iter())
+        .flat_map(|c| &c.assignments)
+        .find(|a| a.id == session.id)?;
+    let v = adapt::session_view(a, n.live.info_of(&a.id), n.live.dot_status(a), None, None);
+    Some(v)
 }
 
 /// The header note of an exited session; a failed one is read-only (`key_resumes`).
@@ -91,11 +95,26 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     };
     let head: El = match view_of(app, key) {
         Some(v) => {
-            let right = conn.or_else(|| {
-                (!v.ram.is_empty()).then(|| format!("CPU {} · RAM {}", cpu_label(v.cpu), v.ram))
-            });
+            // a remote session: where it runs instead of resources (they are in the inspector);
+            // an exit note still wins, it says what a key does
+            let exited = matches!(
+                app.ws.terms.get(key).map(|t| &t.conn),
+                Some(Conn::Exited { .. })
+            );
+            let right = match super::fleet::where_text(app, &key.node) {
+                Some(w) if !exited => Some(Err(w)),
+                _ => conn
+                    .or_else(|| {
+                        (!v.ram.is_empty())
+                            .then(|| format!("CPU {} · RAM {}", cpu_label(v.cpu), v.ram))
+                    })
+                    .map(Ok),
+            };
             let right = right.map(|s| -> El {
-                let note = t(s, T_META, FG_3);
+                let note: El = match s {
+                    Err(w) => components::where_pill(w),
+                    Ok(s) => t(s, T_META, FG_3).into(),
+                };
                 match app.ws.terms.get(key) {
                     Some(TermScreen {
                         conn: Conn::Exited { status, .. },
@@ -111,7 +130,7 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                             .align_y(Alignment::Center)
                             .into()
                     }
-                    _ => note.into(),
+                    _ => note,
                 }
             });
             let cx = RowCtx {
@@ -178,6 +197,10 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         .map(move |m: TermWidgetMsg| Msg::Term(TermMsg::Widget(id.clone(), m)));
         iced::widget::stack![grid, canvas].into()
     });
+    // the node's tunnel is down: the output freezes under the pane's own scrim
+    if let Some(h) = super::fleet::hold(app, &t.session.node) {
+        return iced::widget::stack![container(body).padding(SP3), h].into();
+    }
     // inside the pane's rounded border, as b4.html `.term` pads its text
     container(body)
         .padding(SP3)

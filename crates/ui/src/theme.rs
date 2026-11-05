@@ -223,6 +223,9 @@ mod tests {
     ];
     const STATE_OWNERS: &[&str] = &["components/state.rs", "components/blocks.rs"];
     const GH_OWNERS: &[&str] = &["components/pr.rs"];
+    /// `--ok` ● (system healthy): the header, and since M6 the node marks of NodeHeader,
+    /// Step and the node screen (FLEET-DESIGN.md § Компоненты), all through `state::node_mark`.
+    const OK_MARK_OWNERS: &[&str] = &["components/state.rs", "views/header.rs", "views/fleet.rs"];
     const REMOVED: &[&str] = &[
         "FONT_BOLD",
         "SANS_MEDIUM",
@@ -284,6 +287,10 @@ mod tests {
         let mut out = vec![];
         for (n, line) in src.lines().enumerate() {
             let code = line.split("//").next().unwrap_or(line);
+            let ok_mark = code.contains("MarkKind::Ok") || code.contains("NodeTone::Ok");
+            if ok_mark && !OK_MARK_OWNERS.contains(&rel) {
+                out.push(format!("{rel}:{}: OK mark", n + 1));
+            }
             let qualified: Vec<&str> = code
                 .split("theme::")
                 .skip(1)
@@ -316,6 +323,8 @@ mod tests {
         assert!(audit("components/pr.rs", "c(theme::GH_OPEN)").is_empty());
         assert!(audit("components/state.rs", "use theme::RUN_T;").is_empty());
         assert!(audit("views/mod.rs", "Ok(1) // RUN").is_empty());
+        assert_eq!(audit("views/rail.rs", "mark(MarkKind::Ok)").len(), 1);
+        assert!(audit("views/fleet.rs", "node_mark(NodeTone::Ok)").is_empty());
     }
 
     /// Hue means state (SYSTEM.md §1), GitHub colours stay in PR components (§1a), and tokens

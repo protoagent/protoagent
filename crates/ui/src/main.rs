@@ -4,6 +4,7 @@
 mod app;
 mod daemon;
 mod data;
+mod fleet;
 mod ids;
 mod keys_table;
 mod modal;
@@ -18,7 +19,7 @@ mod w;
 mod workspace;
 
 use app::{
-    DaemonMsg, DragMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
+    DaemonMsg, DragMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
     SessionMsg, TermMsg, ViewMsg, WindowMsg,
 };
 use daemon::Daemon;
@@ -50,6 +51,8 @@ pub enum Screen {
     Prs(ProjectKey, SessionKey),
     /// settings with its open section; `App::settings_back` is the screen under it
     Settings(SettingsPage),
+    /// a machine of the fleet: its gauges, facts and sessions
+    Node(NodeId),
 }
 
 /// Sections of the settings screen. A new one: a variant here, then its label and body in
@@ -136,6 +139,8 @@ pub enum Msg {
     Role(RoleMsg),
     /// the queue and peek overlay, handled by `App::handle_queue`
     Queue(QueueMsg),
+    /// nodes, their screen and dialogs, handled by `App::handle_fleet`
+    Fleet(FleetMsg),
 }
 
 // ═══ приложение ═══
@@ -151,9 +156,11 @@ pub enum Overlay {
 
 pub struct App {
     pub screen: Screen,
-    /// what each node's daemon provides (`app/daemon.rs`); one entry, the local node, until
-    /// the fleet (M6 stage 5) adds the nodes of `nodes.json`
+    /// what each node's daemon provides (`app/daemon.rs`): the local node, then the remote
+    /// nodes of `nodes.json` (`App::fleet_tick`)
     pub nodes: BTreeMap<NodeId, app::NodeView>,
+    /// the remote nodes' tunnels and facts, the fleet dialogs and toast (`app/fleet.rs`)
+    pub fl: app::FleetUi,
     /// загруженные проекты по каноническому пути
     pub states: HashMap<ProjectKey, ProjectState>,
     /// PR screen: search, side, cursor
@@ -217,6 +224,7 @@ impl Default for App {
         Self {
             screen: Screen::Home,
             nodes: BTreeMap::from([(NodeId::local(), app::NodeView::default())]),
+            fl: app::FleetUi::default(),
             states: HashMap::new(),
             ws: Workspace::default(),
             pending_split: None,
@@ -283,9 +291,12 @@ fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
-        let app = App::from_ui(persist::load_ui_state());
+        let mut app = App::from_ui(persist::load_ui_state());
         let (d1, d2) = (Daemon::local(), Daemon::local());
+        // the nodes of nodes.json and their tunnels from the start, not from the first tick
+        let fleet = app.fleet_tick();
         let mut tasks = vec![
+            fleet,
             perform(
                 move || bring_up_daemon(&d1),
                 |r| Msg::Daemon(DaemonMsg::Ready(r)),
@@ -327,7 +338,7 @@ impl App {
         match &self.screen {
             Screen::Project(p) | Screen::Prs(p, _) => Some(p.clone()),
             Screen::Terminal => self.ws.focused().map(|t| t.project.clone()),
-            Screen::Home | Screen::Settings(_) => None,
+            Screen::Home | Screen::Settings(_) | Screen::Node(_) => None,
         }
     }
 
@@ -370,10 +381,15 @@ impl App {
             .unwrap_or_else(|| s.id.clone())
     }
 
-    /// Projects of every node in rail order (pinned, manual, new).
+    /// Projects of every node in rail order (pinned, manual, new), grouped by node: this
+    /// machine first, then `nodes.json` order (Ctrl 1–0 run through the nodes as the rail
+    /// shows them).
     pub fn rail_cards(&self) -> Vec<&data::HomeCard> {
         let cards = self.nodes.values().flat_map(|n| &n.home.cards);
-        data::rail_order(cards, &self.project_order, &self.pinned)
+        let mut v = data::rail_order(cards, &self.project_order, &self.pinned);
+        let ids = self.node_ids();
+        v.sort_by_key(|c| ids.iter().position(|n| *n == c.node).unwrap_or(usize::MAX));
+        v
     }
 
     /// Every session in rail tree order.
@@ -406,6 +422,7 @@ impl App {
             task = Task::batch([
                 task,
                 self.gh_poll(),
+                self.fleet_tick(),
                 self.insp_tail_poll(),
                 self.peek_poll(),
             ]);
@@ -466,6 +483,7 @@ impl App {
             Msg::Pr(m) => self.handle_prs(m),
             Msg::Role(m) => self.handle_roles(m),
             Msg::Queue(m) => self.handle_queue(m),
+            Msg::Fleet(m) => self.handle_fleet(m),
         }
     }
 
@@ -512,6 +530,8 @@ impl App {
         let t = std::time::Instant::now();
         let mut layers = vec![views::shell(self)];
         layers.extend(views::overlay(self));
+        layers.extend(views::toast(self));
+        layers.extend(views::dialog(self));
         if self.palette.open {
             layers.push(palette::view(&self.palette, &self.palette_items()));
         }
@@ -659,6 +679,8 @@ fn main() -> iced::Result {
 fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
         size: iced::Size::new(1440.0, 900.0),
+        // a close request ends the tunnels before the exit (`WindowMsg::Close`)
+        exit_on_close_request: false,
         // Wayland app_id = the .desktop file name: the dock shows its name and icon
         #[cfg(target_os = "linux")]
         platform_specific: iced::window::settings::PlatformSpecific {

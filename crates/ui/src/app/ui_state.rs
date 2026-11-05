@@ -48,7 +48,10 @@ impl App {
             s => s,
         };
         let screen = match screen {
-            Screen::Home | Screen::Settings(_) => SavedScreen::Home,
+            Screen::Home | Screen::Settings(_) | Screen::Node(_) => SavedScreen::Home,
+            // shortcut: ui.json holds local paths only, so a node's screens reopen as Home;
+            // give its entries a node field when reopening them matters
+            Screen::Project(p) | Screen::Prs(p, _) if !p.node.is_local() => SavedScreen::Home,
             Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project {
                 path: p.path.clone(),
             },
@@ -57,8 +60,8 @@ impl App {
                 id: String::new(),
             },
         };
-        // ui.json keeps its format: the local node's paths. Only that node exists yet; where
-        // another node's rail state goes is decided with the node rail (M6 stage 5).
+        // ui.json keeps its format: the local node's paths; a remote node's rail order, pins
+        // and folds last for the window only (see the shortcut above)
         let local = |k: &&ProjectKey| k.node.is_local();
         let paths = |keys: &mut dyn Iterator<Item = &ProjectKey>| {
             keys.filter(local)

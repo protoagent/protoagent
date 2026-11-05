@@ -34,7 +34,15 @@ pub(super) fn header(app: &App) -> El<'_> {
     let search = mouse_area(
         boxed(
             row![
-                t("⌕  Search sessions, projects, commands", T_BODY, FG_3),
+                t(
+                    if app.has_fleet() {
+                        "⌕  Search sessions, projects, nodes, commands"
+                    } else {
+                        "⌕  Search sessions, projects, commands"
+                    },
+                    T_BODY,
+                    FG_3
+                ),
                 space::horizontal(),
                 kbd(&app.keys.label(Action::Search))
             ]
@@ -62,13 +70,23 @@ pub(super) fn header(app: &App) -> El<'_> {
             container(search).padding(Padding::ZERO.left(SP4)),
             space::horizontal(),
             attention(app),
-            daemon(app),
+            // with a fleet, one indicator for every machine; this one's trouble keeps its own
+            if app.has_fleet() && app.local().ok && !app.local().stale {
+                super::fleet::nodes_button(app)
+            } else {
+                daemon(app)
+            },
             btn(
                 "+ New session",
                 Kind::Primary,
                 false,
                 None,
-                app.new_terminal_msg()
+                // with nodes, where it runs is a choice (FLEET-DESIGN decision 9)
+                if app.has_fleet() {
+                    Msg::Fleet(crate::FleetMsg::NewOpen)
+                } else {
+                    app.new_terminal_msg()
+                }
             ),
             btn(
                 "↻",

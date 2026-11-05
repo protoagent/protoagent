@@ -67,6 +67,16 @@ impl App {
     }
 
     pub(crate) fn handle_roles(&mut self, msg: RoleMsg) -> Task<Msg> {
+        // roles are files of the project; a node's files are not reachable from here
+        if let RoleMsg::Edit { project, .. }
+        | RoleMsg::Star { project, .. }
+        | RoleMsg::Start { project, .. } = &msg
+        {
+            if !project.node.is_local() {
+                self.push_event(REMOTE_FILES, None);
+                return Task::none();
+            }
+        }
         match msg {
             RoleMsg::Query(q) => {
                 self.roles.query_project = self.current_project();
@@ -249,6 +259,10 @@ impl App {
     }
 }
 
+/// shortcut: role and budget files of a node's project are not edited from this window;
+/// add requests for them to the daemon when someone needs it.
+pub(crate) const REMOTE_FILES: &str = "roles and budgets of a project on a node are edited on that node (ssh there): this window does not write them yet";
+
 /// Starts a session from the role on disk (just saved roles are not in `states` yet).
 fn start_role(d: &Daemon, path: &str, id: &str) -> anyhow::Result<String> {
     let role = roles::load(path)
@@ -275,6 +289,9 @@ pub(crate) fn pin_as_role(
     name: &str,
     a: Option<protoagent_core::store::Assignment>,
 ) -> anyhow::Result<()> {
+    if !d.node().is_local() {
+        anyhow::bail!(REMOTE_FILES);
+    }
     let a = a.ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
     let role = roles::save(
         path,

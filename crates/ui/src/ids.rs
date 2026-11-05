@@ -1,6 +1,6 @@
 //! Typed keys of what the UI addresses. Several nodes (daemons) can share a project path or a
 //! session id, so the window keys its state by node too; bare `String`s also swap silently in
-//! a `(path, id)` pair. Only the local node exists yet (docs/components/refactor.md A2).
+//! a `(path, id)` pair (docs/components/refactor.md A2); remote nodes come from `nodes.json`.
 
 use protoagent_core::client::nodes;
 
@@ -17,10 +17,20 @@ impl NodeId {
         self.0 == nodes::LOCAL
     }
 
-    /// A remote node's id (tests: remote nodes are not read from `nodes.json` yet).
-    #[cfg(test)]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A node by its `nodes.json` id.
     pub fn new(id: &str) -> Self {
         NodeId(id.to_string())
+    }
+}
+
+/// The local node: what a project or card read before the fleet belonged to.
+impl Default for NodeId {
+    fn default() -> Self {
+        Self::local()
     }
 }
 

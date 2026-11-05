@@ -128,6 +128,19 @@ fn no_own_prs<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, prs: &[P
     let has_pr_art = pr_art().next().is_some();
     let gh = app.gh(node);
     state_block(match (&gh.problem, &gh.viewer) {
+        // a node computes PRs with its own token: say whose token is missing
+        (Some(github::Problem::NoToken), _) if !node.is_local() => Block::Empty {
+            title: format!("No GitHub token on {node}"),
+            why: if a.branch.is_empty() {
+                "PR state needs a token on the node: `gh auth login` there.".into()
+            } else {
+                format!(
+                    "Branch {} is pushed; PR state needs a token on the node: `gh auth login` there.",
+                    a.branch
+                )
+            },
+            action: None,
+        },
         (Some(e), _) => Block::Empty {
             title: crate::app::gh_problem_title(e).into(),
             why: e.to_string(),
