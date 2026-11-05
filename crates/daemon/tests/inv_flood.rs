@@ -19,6 +19,7 @@ const BYTES: u64 = if cfg!(debug_assertions) {
 };
 
 #[test]
+#[ignore = "heavy: run with --ignored or scripts/ci-*.sh"]
 fn gigabyte_of_output_keeps_memory_bounded_and_neighbours_responsive() {
     let home = common::temp_home("pa-inv-flood");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));

@@ -116,6 +116,9 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 - Инварианты 4.5.7: `inv_flood.rs` (1ГБ вывода → RSS в бюджете), `inv_slow_client.rs`,
   `inv_kill9.rs` (зомби 0), `inv_daemon_kill9.rs` (рестарт + resume),
   `inv_many_sessions.rs` (100 сессий), `inv_runaway_cpu.rs`.
+  `inv_flood`, `inv_many_sessions` и `inv_slow_client` тяжёлые — `#[ignore]`, в обычный
+  `cargo test --workspace` не входят; их запускают `scripts/ci.sh` / `scripts/ci-linux.sh` или
+  `cargo test -p protoagent-daemon --test inv_flood --test inv_many_sessions --test inv_slow_client -- --ignored`.
 - Soak 30 минут — не автоматизирован.
 
 ## Перф-бюджеты

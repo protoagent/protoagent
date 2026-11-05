@@ -103,7 +103,11 @@ mod tests {
         let (sid, pgid) = unsafe { (libc::getsid(0), libc::getpgid(0)) };
         assert_eq!((p.pid, p.sid, p.pgid, p.zombie), (me, sid, pgid, false));
         assert!(p.ppid > 0 && p.rss_kb > 0 && !p.comm.is_empty(), "{p:?}");
-        assert!(super::pids().contains(&me));
+        // the whole table, not just the newest processes: own parent and init are older
+        let pids = super::pids();
+        // SAFETY: getppid only reads the parent pid.
+        let parent = unsafe { libc::getppid() };
+        assert!(pids.contains(&me) && pids.contains(&parent) && pids.contains(&1));
         let (used, total) = super::disk_usage(std::path::Path::new("/"));
         assert!(total > 0 && used <= total && super::cores() > 0);
         assert!(super::processes().iter().any(|p| p.pid == me));

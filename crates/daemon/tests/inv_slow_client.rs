@@ -64,6 +64,7 @@ fn next(s: &mut UnixStream) -> Frame {
 }
 
 #[test]
+#[ignore = "heavy: run with --ignored or scripts/ci-*.sh"]
 fn slow_subscriber_is_cut_off_and_resumes_with_gap_and_tail() {
     let home = common::temp_home("pa-inv-slow");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));

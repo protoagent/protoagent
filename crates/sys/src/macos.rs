@@ -5,13 +5,15 @@ use crate::ProcInfo;
 use std::ffi::c_void;
 
 pub fn pids() -> Vec<i32> {
-    // SAFETY: a null buffer with size 0 only asks for the size needed.
-    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if bytes <= 0 {
+    // proc_listallpids counts pids, not bytes (unlike proc_listpids): reading the count as bytes
+    // kept only the newest quarter of the table, so older processes (a parent claude, cargo) vanished
+    // SAFETY: a null buffer with size 0 only asks for the number of pids.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
         return Vec::new();
     }
     // the table can grow between the two calls: leave room
-    let mut buf = vec![0i32; bytes as usize / size_of::<i32>() + 64];
+    let mut buf = vec![0i32; count as usize + 64];
     // SAFETY: `buf` is writable for exactly the byte count passed.
     let got = unsafe {
         libc::proc_listallpids(
@@ -22,7 +24,7 @@ pub fn pids() -> Vec<i32> {
     if got <= 0 {
         return Vec::new();
     }
-    buf.truncate(got as usize / size_of::<i32>());
+    buf.truncate(got as usize);
     buf.retain(|p| *p > 0);
     buf
 }
