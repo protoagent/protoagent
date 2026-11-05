@@ -222,14 +222,14 @@ fn pin_body<'a>(
         name: f.name.clone(),
     });
     column![
-        semi("Pin as assignment", T_TITLE, FG),
+        semi("Pin as role", T_TITLE, FG),
         para(vec![
+            ("Save this ad-hoc session as a role in ".into(), FG_2),
+            (dest.to_string(), FG),
             (
-                "Give this ad-hoc session a role. It will be saved as ".into(),
+                ". The session takes its name and keeps its agent session id.".into(),
                 FG_2
             ),
-            (dest.to_string(), FG),
-            (" and keep its agent session id.".into(), FG_2),
         ]),
         column![
             label("Name (unique within the folder)"),
