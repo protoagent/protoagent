@@ -90,7 +90,7 @@ impl App {
     fn reload_due(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
         self.nodes.values().any(|n| n.projects_gen.is_none())
-            || (self.window_focused && self.ticks % SAFETY_TICKS == 0)
+            || (self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS))
     }
 
     /// Reloads the cards of every node and the open projects.
