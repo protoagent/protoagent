@@ -85,7 +85,11 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let mut others: Vec<&UiArtifact> = arts
         .iter()
         .copied()
-        .filter(|x| x.kind != "pr" || !prs.iter().any(|p| p.st.url == x.url))
+        // an `/issues/N` link of a PR is the same card
+        .filter(|x| {
+            let url = x.url.replacen("/issues/", "/pull/", 1);
+            !prs.iter().any(|p| p.st.url == url)
+        })
         // no proof and GitHub has no such PR: a quote; with proof it is a repo we can't see
         .filter(|x| x.proven || !app.gh_missing(node, &x.url))
         .collect();

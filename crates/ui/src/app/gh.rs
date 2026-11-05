@@ -100,19 +100,20 @@ impl App {
         github::classify(s, login, &a.branch, &a.created_at, created)
     }
 
-    /// The PRs of session `a` of `node`: opened from its branch, then its PR artifacts; each
-    /// PR once.
+    /// The PRs of session `a` of `node`: opened from its branch, then its PR artifacts and its
+    /// `/issues/N` links that GitHub resolves to a PR; each PR once.
     pub fn session_prs(&self, node: &NodeId, a: &Assignment) -> Vec<&Status> {
         let gh = self.gh(node);
         let head = gh.head(a).map(|t| t.key());
         let urls = self
             .node_artifacts(node)
-            .filter(|x| x.assign == a.id && x.kind == "pr")
+            .filter(|x| x.assign == a.id && (x.kind == "pr" || x.kind == "issue"))
             .map(|x| x.url.clone());
         let mut out: Vec<&Status> = Vec::new();
         for key in head.into_iter().chain(urls) {
             for st in gh.cache.get(&key).map(|e| &e.prs[..]).unwrap_or_default() {
-                if !out.iter().any(|o| o.url == st.url) {
+                // an issue key also caches a real issue: only a PR's url has /pull/
+                if is_pr_url(&st.url) && !out.iter().any(|o| o.url == st.url) {
                     out.push(st);
                 }
             }
@@ -224,6 +225,10 @@ impl App {
     }
 }
 
+fn is_pr_url(url: &str) -> bool {
+    url.contains("/pull/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +298,44 @@ mod tests {
             app.own_pr(&other, &a).is_none(),
             "PRs of another node's session"
         );
+    }
+
+    #[test]
+    fn an_issue_link_of_a_pr_is_a_session_pr_and_a_real_issue_is_not() {
+        let mut app = App::default();
+        let mut p = ProjectState::default();
+        let mut issue = pr(9, "", State::Open);
+        issue.url = "https://github.com/o/r/issues/9".into();
+        for (key, st) in [
+            ("https://github.com/o/r/issues/5", pr(5, "x", State::Open)),
+            ("https://github.com/o/r/issues/9", issue),
+        ] {
+            p.artifacts.push(UiArtifact {
+                assign: "a".into(),
+                kind: "issue".into(),
+                text: String::new(),
+                url: key.into(),
+                count: 1,
+                created: false,
+                proven: true,
+            });
+            let e = github::Entry {
+                fetched_at: 1,
+                prs: vec![st],
+                error: String::new(),
+            };
+            app.local_node().gh.cache.insert(key.into(), e);
+        }
+        app.states.insert(ProjectKey::local("/p"), p);
+        let a = Assignment {
+            id: "a".into(),
+            ..Default::default()
+        };
+        let got: Vec<u64> = app
+            .session_prs(&NodeId::local(), &a)
+            .iter()
+            .map(|s| s.number)
+            .collect();
+        assert_eq!(got, [5]);
     }
 }
