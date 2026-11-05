@@ -43,7 +43,7 @@ fn mach_to_ms(ticks: u64) -> u64 {
     (ticks as u128 * numer as u128 / denom as u128 / 1_000_000) as u64
 }
 
-pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
     // SAFETY: proc_bsdinfo is plain data, all-zero is a valid value.
     let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let want = size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -60,21 +60,37 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
     if got != want {
         return None; // gone, or not ours to read
     }
+    Some(bsd)
+}
+
+fn bsd_comm(bsd: &libc::proc_bsdinfo) -> String {
+    let name: &[libc::c_char] = if bsd.pbi_name[0] != 0 {
+        &bsd.pbi_name
+    } else {
+        &bsd.pbi_comm
+    };
+    let bytes: Vec<u8> = name
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// `(start time in µs, comm)`: one syscall; pid + start time name a process, comm changes on exec.
+pub fn started(pid: i32) -> Option<(u64, String)> {
+    let bsd = bsd_info(pid)?;
+    Some((
+        bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec,
+        bsd_comm(&bsd),
+    ))
+}
+
+pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    let bsd = bsd_info(pid)?;
     // SAFETY: getsid only reads a process attribute; -1 (EPERM/ESRCH) is handled below.
     let sid = unsafe { libc::getsid(pid) };
-    let comm = {
-        let name: &[libc::c_char] = if bsd.pbi_name[0] != 0 {
-            &bsd.pbi_name
-        } else {
-            &bsd.pbi_comm
-        };
-        let bytes: Vec<u8> = name
-            .iter()
-            .take_while(|c| **c != 0)
-            .map(|c| *c as u8)
-            .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    let comm = bsd_comm(&bsd);
     let mut p = ProcInfo {
         pid,
         ppid: bsd.pbi_ppid as i32,
