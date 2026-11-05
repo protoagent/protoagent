@@ -103,6 +103,13 @@ zenity — ошибка в событиях. macOS: NSOpenPanel через `rfd`
 - Профайлер: `PROTOAGENT_UI_PROF=1`; трассировка ввода: `PROTOAGENT_UI_DEBUG=1`;
   снимок окна: `PROTOAGENT_UI_SHOT` (пишет PPM), состояние перед снимком — `PROTOAGENT_UI_SHOT_DO`
   (список в `app/window.rs`).
+- Регрессия скриншотов: `scripts/ui-shots.sh [--out DIR] [--compare PREV_DIR]` — фикстура
+  (два проекта, сессии фейкового агента `[detect] kind = "none"`) во временном
+  `PROTOAGENT_HOME`, ~15 экранов в PNG (`ui-shots/` по умолчанию, не коммитится); `--compare`
+  печатает, какие экраны и на сколько пикселей отличаются (маска: «daemon · N MB» в верхней
+  панели), код выхода 1 при отличиях. На Linux окно рисуется в приватном
+  `gnome-shell --headless` (нужны `gnome-shell`, `dbus-run-session`), рабочий стол не трогается;
+  на macOS — в текущей сессии. Нужен `python3`.
 
 ## Тесты
 

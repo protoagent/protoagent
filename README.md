@@ -85,6 +85,10 @@ GitHub CI не запускается, проверки — локально. `.
 `cargo test -p protoagent-daemon --test inv_flood --test inv_many_sessions --test inv_slow_client -- --ignored`
 (лучше на ненагруженной машине). `throughput` тоже `#[ignore]`, но это ручной замер, в CI его нет.
 
+Скриншоты UI: `scripts/ui-shots.sh --out /tmp/a`, после правки —
+`scripts/ui-shots.sh --out /tmp/b --compare /tmp/a`: список экранов, где отличаются пиксели
+(подробности — `docs/components/ui.md`).
+
 ## Быстрые факты
 
 - **Данные не мигрируют**: форматы `.protoagent/` в папках проектов и глобального
