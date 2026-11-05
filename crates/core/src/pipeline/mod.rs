@@ -7,6 +7,7 @@
 mod next;
 pub mod run;
 pub mod spec;
+pub mod trust;
 
 pub use next::{next, render_prompt, run_dir, STEP_CONTRACT};
 pub use run::{HistoryItem, Run, RunState, StepRun, StepState};
