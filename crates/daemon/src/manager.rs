@@ -559,6 +559,9 @@ impl Manager {
                                 let _ = extractor.flush();
                                 since_flush = std::time::Instant::now();
                             }
+                            if added {
+                                reg.projects_changed();
+                            }
                         }
                         Err(_) => break,
                     }
@@ -637,6 +640,7 @@ impl Manager {
                         if a.agent_session_id.is_empty() {
                             a.agent_session_id = sid;
                             let _ = store.save(&a);
+                            reg.projects_changed();
                         }
                     }
                 }

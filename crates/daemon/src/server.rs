@@ -260,17 +260,17 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             spec,
             start,
             fork_from,
-        } => wrap_assignment(manager.assignment_new(&workdir, spec, start, fork_from)),
+        } => wrap_assignment(manager, manager.assignment_new(&workdir, spec, start, fork_from)),
         Request::AssignmentOpen { workdir, key } => {
-            wrap_assignment(manager.assignment_open(&workdir, &key))
+            wrap_assignment(manager, manager.assignment_open(&workdir, &key))
         }
         Request::AssignmentUpdate {
             workdir,
             key,
             patch,
-        } => wrap_assignment(manager.assignment_update(&workdir, &key, patch)),
+        } => wrap_assignment(manager, manager.assignment_update(&workdir, &key, patch)),
         Request::AssignmentDelete { workdir, key } => {
-            wrap_assignment(manager.assignment_delete(&workdir, &key))
+            wrap_assignment(manager, manager.assignment_delete(&workdir, &key))
         }
         Request::Machine => json_ok(serde_json::to_value(machine(manager)).unwrap_or_default()),
         Request::Projects => json_ok(
@@ -344,7 +344,12 @@ fn wrap(r: anyhow::Result<SessionInfo>) -> Response {
     }
 }
 
-fn wrap_assignment(r: anyhow::Result<protoagent_core::store::Assignment>) -> Response {
+fn wrap_assignment(
+    manager: &Manager,
+    r: anyhow::Result<protoagent_core::store::Assignment>,
+) -> Response {
+    // a failed request may have written too (worktree added, session started)
+    manager.reg.projects_changed();
     match r {
         Ok(a) => json_ok(serde_json::to_value(a).unwrap_or_default()),
         Err(e) => error_response(&e),
@@ -397,6 +402,7 @@ fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
     loop {
         let update = protoagent_protocol::SessionsUpdate {
             sessions: manager.list(),
+            projects_gen: Some(manager.reg.projects_gen()),
         };
         let bytes = serde_json::to_vec(&update).unwrap_or_default();
         if bytes != last {

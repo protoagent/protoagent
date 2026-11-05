@@ -636,8 +636,12 @@ pub struct WatchStream {
 impl WatchStream {
     /// The next session list; an error means the daemon went away.
     pub fn next_update(&mut self) -> Result<Vec<SessionInfo>> {
-        let update: super::SessionsUpdate = read_json(&mut self.stream)?;
-        Ok(update.sessions)
+        Ok(self.next_full()?.sessions)
+    }
+
+    /// The next frame whole, with the project generation.
+    pub fn next_full(&mut self) -> Result<super::SessionsUpdate> {
+        Ok(read_json(&mut self.stream)?)
     }
 }
 
