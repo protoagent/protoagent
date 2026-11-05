@@ -13,7 +13,9 @@ mod panes;
 mod prs;
 mod roles;
 mod sessions;
+mod subscription;
 mod term;
+mod ui_state;
 mod view;
 mod window;
 
