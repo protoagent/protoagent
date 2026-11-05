@@ -572,10 +572,13 @@ pub enum FrameError {
 /// assert_eq!(payload, b"\x1b[2J");
 /// ```
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<(), FrameError> {
-    let len = payload.len() as u32;
-    if len > MAX_FRAME {
+    // compared before the cast: a 4 GiB payload would wrap to a small `u32`, pass the check
+    // and go out with a wrong length header, breaking the stream for the reader
+    if payload.len() > MAX_FRAME as usize {
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         return Err(FrameError::TooLarge(len));
     }
+    let len = payload.len() as u32; // ≤ MAX_FRAME
     let flags = if binary { FLAG_BINARY } else { 0 };
     // one write per frame: header and payload in separate writes were three syscalls
     let mut frame = Vec::with_capacity(5 + payload.len());

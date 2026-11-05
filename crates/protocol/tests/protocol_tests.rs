@@ -26,6 +26,21 @@ fn frame_too_large_rejected() {
     assert!(write_frame(&mut buf, &big, false).is_err());
 }
 
+/// A payload whose length wraps in `u32` (4 GiB + 5 reads as 5) is rejected too, and nothing
+/// reaches the stream. The zeroed buffer is allocated lazily and never touched.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn frame_whose_length_wraps_u32_is_rejected() {
+    let mut buf = Vec::new();
+    let huge = vec![0u8; u32::MAX as usize + 6];
+    let r = write_frame(&mut buf, &huge, true);
+    assert!(
+        matches!(r, Err(protoagent_protocol::FrameError::TooLarge(u32::MAX))),
+        "{r:?}"
+    );
+    assert!(buf.is_empty());
+}
+
 #[test]
 fn wire_request_flatten_parse() {
     let line = r#"{"id":7,"action":"stop","name":"x"}"#;
