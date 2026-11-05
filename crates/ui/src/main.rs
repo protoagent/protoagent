@@ -97,12 +97,19 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
             // the thread ends on the first send after the window closed (heartbeat ≤ 5 s)
             std::thread::spawn(move || loop {
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
-                    while let Ok(list) = w.next_update() {
-                        if tx
-                            .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list))))
-                            .is_err()
-                        {
+                    // per connection: a restarted daemon counts from 0 again
+                    let mut gen = None;
+                    while let Ok(u) = w.next_full() {
+                        let msg = Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
+                        if tx.send(msg).is_err() {
                             return;
+                        }
+                        if let Some(g) = u.projects_gen.filter(|g| Some(*g) != gen) {
+                            gen = Some(g);
+                            let msg = Msg::Daemon(DaemonMsg::ProjectsChanged(node.clone(), g));
+                            if tx.send(msg).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -213,6 +220,8 @@ pub struct App {
     pub key_warnings: Vec<String>,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
+    /// `DaemonMsg::Tick`s so far: the safety reload runs every `SAFETY_TICKS`-th
+    pub ticks: u32,
     pub inspector_tab: InspectorTab,
     pub art_filter: Option<String>,
     /// inspector PR groups shown in full
@@ -263,6 +272,7 @@ impl Default for App {
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
             window_focused: true,
+            ticks: 0,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
             insp_open: Vec::new(),
@@ -527,7 +537,8 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
-            // files (assignments, artifacts) are polled; session state is pushed by the daemon
+            // GitHub, inspector tail and peek poll; projects reload on the daemon's push
+            // (`DaemonMsg::ProjectsChanged`), with a slow safety reload (`App::reload_due`)
             iced::time::every(std::time::Duration::from_secs(2))
                 .map(|_| Msg::Daemon(DaemonMsg::Tick)),
             iced::window::resize_events()
