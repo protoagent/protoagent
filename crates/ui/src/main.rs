@@ -667,7 +667,7 @@ impl App {
                 projects.push(project);
             }
             tasks.push(perform(
-                move || app::ensure_unless_failed(&d, &path, &id).map(|_| String::new()),
+                move || app::ensure_listed(&d, &path, &id).map(|_| String::new()),
                 move |r| done(r, Some(session)),
             ));
         }
