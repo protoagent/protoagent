@@ -152,7 +152,7 @@ impl App {
             if a.adhoc {
                 items.push(Item {
                     section: "Actions",
-                    label: format!("Pin {} as assignment", a.name),
+                    label: format!("Pin {} as role", a.name),
                     msg: Msg::Modal(ModalMsg::Pin {
                         project: p.key(),
                         session: p.key().session(&a.id),

@@ -38,17 +38,14 @@ impl App {
                     desc: String::new(),
                     ..Default::default()
                 };
-                let dest = if project.path == data::general_path() {
-                    "~/.protoagent/assignments/".to_string()
-                } else {
-                    format!("{}/.protoagent/assignments/", project.path)
-                };
+                // pin_as_role saves to the project's roles.json (General's too)
                 self.modal = Some(modal::Kind::Pin {
-                    dest: format!("{dest}{}.json", session.id),
+                    dest: format!("{}/.protoagent/roles.json", project.path),
                     project,
                     session,
                 });
-                modal_focus()
+                // the suggested name is selected: typing replaces it
+                modal_focus().chain(iced::widget::operation::select_all(modal::INPUT_ID))
             }
             ModalMsg::Delete {
                 project,
