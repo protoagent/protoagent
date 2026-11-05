@@ -71,6 +71,9 @@ pub struct ProjectSnapshot {
     /// the checked-out branch of each session without a recorded one, read by the node's `git`
     #[serde(default)]
     pub branches: HashMap<String, String>,
+    /// the folder is inside a git work tree (a role may then start in its own worktree)
+    #[serde(default)]
+    pub git: bool,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -150,6 +153,7 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         profiles: crate::profiles::load_all(home, Some(&store.workdir)).0,
         roles: crate::roles::load(&abs),
         branches: live_branches(&assignments),
+        git: in_git_tree(Path::new(&abs)),
         path: abs,
         info,
         assignments,
@@ -161,6 +165,11 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
 }
 
 /// The checked-out branch of every session without a recorded one; one `git` per folder.
+/// `.git` (a dir, or a file in a worktree) here or in a parent: what `git rev-parse` finds.
+fn in_git_tree(dir: &Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
 fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
     let mut by_cwd: HashMap<&str, Option<String>> = HashMap::new();
     assignments
@@ -258,4 +267,20 @@ fn collect_extras(store: &Store, assignments: &[Assignment]) -> Extras {
         }
     }
     (artifacts, peaks, cpu_hist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_tree_is_found_from_a_subfolder_and_a_worktree_file() {
+        let root = std::env::temp_dir().join(format!("pa-git-{}", std::process::id()));
+        let sub = root.join("a/b");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        assert!(!in_git_tree(&sub));
+        std::fs::write(root.join("a/.git"), "gitdir: /x").expect("write");
+        assert!(in_git_tree(&sub));
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
 }
