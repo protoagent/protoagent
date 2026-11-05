@@ -1,0 +1,154 @@
+//! Background threads: the subreaper (`spawn_reaper`) and the watchdog (budgets, exits).
+
+use super::*;
+
+impl Manager {
+    /// Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
+    /// Блокирующий: спит, пока кто-то не завершится (опрос будил демон 50 раз/с впустую).
+    pub(super) fn spawn_reaper(&self) {
+        let reg = self.reg.clone();
+        std::thread::Builder::new()
+            .name("reaper".into())
+            .spawn(move || {
+                use nix::sys::wait::{waitpid, WaitStatus};
+                use nix::unistd::Pid;
+                loop {
+                    // Peek without reaping; children of `output()` are left to its own wait.
+                    let exited = match protoagent_sys::peek_exited() {
+                        Ok(Some(pid)) if OWN.lock().unwrap().contains(&pid) => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            None
+                        }
+                        Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
+                            Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
+                            Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),
+                            _ => None,
+                        },
+                        Ok(None) => None,
+                        // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
+                        // 500 мс < таймаута wait_exit_code (1500 мс)
+                        Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                            std::thread::sleep(Duration::from_millis(500));
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    let Some((pid, code)) = exited else { continue };
+                    reg.exits.lock().unwrap().insert(pid.as_raw(), code);
+                    // The session leader is gone but its children may still hold the PTY open
+                    // (those that ignore SIGHUP: MCP and dev servers): the reader never sees
+                    // EOF and the session would stay "running" forever. Same as stop():
+                    // SIGTERM the group, SIGKILL whatever is left a second later.
+                    let leader = reg.sessions.lock().unwrap().values().find_map(|s| {
+                        s.child
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .filter(|c| c.pid == pid.as_raw())
+                    });
+                    if let Some(child) = leader {
+                        child.terminate();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(1));
+                            child.kill();
+                        });
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// Watchdog: пики памяти, prune exits.
+    pub(super) fn spawn_watchdog(&self) {
+        let reg = self.reg.clone();
+        std::thread::Builder::new()
+            .name("watchdog".into())
+            .spawn(move || {
+                for tick in 0u64..=u64::MAX {
+                    let mut tmp_jobs = Vec::new();
+                    let mut sub_jobs = Vec::new();
+                    {
+                        // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
+                        // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
+                        let mut usage = None;
+                        let sessions = reg.sessions.lock().unwrap();
+                        for s in sessions.values() {
+                            if s.status() != Status::Running {
+                                continue;
+                            }
+                            // child отпускаем до info: set_status берёт их в обратном порядке
+                            let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) else {
+                                continue;
+                            };
+                            // своя cgroup точнее sid: setsid-потомки и tmpfs; иначе — по sid
+                            let scope = protoagent_core::stats::own_scope(pid);
+                            let u = scope
+                                .as_deref()
+                                .and_then(protoagent_core::stats::cgroup_usage)
+                                .unwrap_or_else(|| {
+                                    usage
+                                        .get_or_insert_with(
+                                            protoagent_core::stats::usage_by_session,
+                                        )
+                                        .get(&pid)
+                                        .copied()
+                                        .unwrap_or_default()
+                                });
+                            s.rss_kb.store(u.rss_kb, Ordering::Relaxed);
+                            s.pids.store(u.pids, Ordering::Relaxed);
+                            s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);
+                            // max: процесс, умерший без reap, уносит свои тики/байты
+                            let prev = s.cpu_ms.fetch_max(u.cpu_ms, Ordering::Relaxed);
+                            // тик раз в секунду: Δмс/10 = % ядра
+                            s.cpu_pct
+                                .store(u.cpu_ms.saturating_sub(prev) / 10, Ordering::Relaxed);
+                            s.disk_read.fetch_max(u.disk_read, Ordering::Relaxed);
+                            s.disk_write.fetch_max(u.disk_write, Ordering::Relaxed);
+                            let mut info = s.info.lock().unwrap();
+                            info.shmem_kb = u.shmem_kb;
+                            info.scope = scope.map(|p| p.display().to_string()).unwrap_or_default();
+                            // обход дерева дорогой — раз в 10 с и без блокировок
+                            if tick % 10 == 0 && !info.agent_session_id.is_empty() {
+                                let dir = protoagent_core::stats::claude_tmp_dir(
+                                    &info.workdir,
+                                    &info.agent_session_id,
+                                );
+                                tmp_jobs.push((s.clone(), dir));
+                            }
+                            // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
+                            if tick % 2 == 0 && !info.agent_session_id.is_empty() {
+                                let dir = protoagent_core::stats::claude_subagents_dir(
+                                    &info.workdir,
+                                    &info.agent_session_id,
+                                );
+                                sub_jobs.push((s.clone(), dir));
+                            }
+                        }
+                        let mut exits = reg.exits.lock().unwrap();
+                        if exits.len() > 4096 {
+                            exits.clear();
+                        }
+                    }
+                    for (s, dir) in tmp_jobs {
+                        if dir.is_dir() {
+                            let n = protoagent_core::stats::dir_size(&dir);
+                            let mut info = s.info.lock().unwrap();
+                            info.tmp_bytes = n;
+                            info.tmp_dir = dir.display().to_string();
+                        }
+                    }
+                    for (s, dir) in sub_jobs {
+                        let (total, active) =
+                            protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
+                        let mut info = s.info.lock().unwrap();
+                        info.subagents_total = total;
+                        info.subagents_active = active;
+                    }
+                    // fresh stats for watchers (they send only if the list actually changed)
+                    reg.notify();
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
+            .ok();
+    }
+}
