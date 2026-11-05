@@ -14,6 +14,9 @@ use components::{
 use iced::widget::text::{Rich, Span};
 use iced::widget::{button, column, mouse_area, opaque, span, stack, text_input};
 use iced::{Background, Color, Font, Task};
+
+/// The peek reply field, focused when the question has no menu.
+const REPLY_ID: &str = "peek-reply";
 use protoagent_core::menu::menu_options;
 use protoagent_protocol::{ScreenLine, Segment, TermColor};
 use protoagent_ui_lib::model::state_since;
@@ -299,6 +302,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
             let can_send = !app.queue.reply.trim().is_empty();
             let reply = row![
                 text_input("Type a reply", &app.queue.reply)
+                    .id(REPLY_ID)
                     .on_input(|x| Msg::Queue(QueueMsg::Reply(x)))
                     .on_submit(Msg::Queue(QueueMsg::Submit))
                     .size(T_BODY)
@@ -613,6 +617,10 @@ impl App {
                 if peeked.as_ref() == Some(&s) {
                     self.queue.screen = (Some(s), rows);
                     self.queue.sent = false;
+                    // a free-text question: typing goes to the reply; a menu keeps its digit keys
+                    if self.peek_options().is_empty() {
+                        return iced::widget::operation::focus(REPLY_ID);
+                    }
                 }
             }
             QueueMsg::Reply(s) => self.queue.reply = s,
