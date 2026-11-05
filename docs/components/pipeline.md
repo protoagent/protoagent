@@ -620,6 +620,29 @@ handoff — прямым `manager.handoff(..)`):
 
 **Тесты:** на фикстурах T1.
 
+Что считает `aggregate` (только из `run.json`, часов не читает):
+- `states` — число прогонов по состоянию;
+- `steps[id].attempts` / `max_attempts` — `StepRun.attempt + 1` для шагов, вышедших из `pending`;
+- `steps[id].secs` — от `started`/`gate` до следующей записи истории шага
+  (`handoff`, `exited`, `approved`, `rejected`, `failed`, `skipped`);
+- `failures` — `detail` записей `failed`/`rejected`, с подсчётом; `steps[id].failures` — их число на шаг;
+- `pauses` / `paused_secs` — записи `paused` и время до `resumed`/`aborted`
+  (открытая пауза — до `Run.now`).
+
+Пример ретро-шага с защитой `.protoagent/`:
+
+```toml
+[[step]]
+id = "retro"
+agent = "claude"
+prompt = "Прочитай метрики прогонов и предложи улучшения конвейера в {handoff}. Не правь .protoagent/."
+
+[[step]]
+id = "retro-guard"
+# падает, если агент тронул roles.json, pipelines/ или что-то ещё в .protoagent/
+run = "git diff --quiet -- .protoagent/ && test -z \"$(git ls-files --others --exclude-standard -- .protoagent/)\""
+```
+
 ---
 
 ## 10. Риски
