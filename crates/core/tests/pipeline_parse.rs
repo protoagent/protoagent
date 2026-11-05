@@ -1,0 +1,166 @@
+//! T2: `pipeline::parse`, `list` and `resolve_roles`.
+
+use protoagent_core::pipeline::{list, parse, resolve_roles, SpecError, StepKind};
+use protoagent_core::roles::Role;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn roles() -> Vec<Role> {
+    ["planner", "pr-writer"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Role {
+            id: format!("r{i}"),
+            name: (*n).into(),
+            agent: "claude".into(),
+            ..Role::default()
+        })
+        .collect()
+}
+
+fn feature() -> String {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pipeline/feature.toml");
+    std::fs::read_to_string(p).expect("fixture")
+}
+
+#[test]
+fn feature_fixture_parses_with_defaults() {
+    let p = parse(&feature(), &roles()).expect("feature.toml is valid");
+    assert_eq!(p.name, "feature");
+    assert_eq!(p.steps.len(), 7);
+    let m = |n: u64| Some(Duration::from_secs(n * 60));
+    let timeouts: Vec<_> = p.steps.iter().map(|s| s.timeout).collect();
+    assert_eq!(
+        timeouts,
+        [m(120), None, m(120), m(30), m(20), m(120), m(30)]
+    );
+    let attempts: Vec<_> = p.steps.iter().map(|s| s.max_attempts).collect();
+    assert_eq!(
+        attempts,
+        [None, None, None, Some(3), Some(3), None, Some(3)]
+    );
+    assert_eq!(
+        p.steps[0].kind,
+        StepKind::Role {
+            role: "planner".into()
+        }
+    );
+    let snap: Vec<_> = resolve_roles(&p, &roles())
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(snap, ["r0", "r1"]);
+}
+
+#[test]
+fn role_by_id_or_name() {
+    for key in ["planner", "r0"] {
+        let t = format!("name = \"x\"\n[[step]]\nid = \"a\"\nrole = \"{key}\"\n[[step]]\nid = \"b\"\nrole = \"r0\"\n");
+        let p = parse(&t, &roles()).expect(key);
+        assert_eq!(resolve_roles(&p, &roles()).len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn explicit_max_attempts_kept() {
+    let t = "name = \"x\"\n[[step]]\nid = \"a\"\nrun = \"true\"\n[[step]]\nid = \"b\"\nrun = \"true\"\non_fail = \"a\"\nmax_attempts = 7\n";
+    assert_eq!(parse(t, &[]).unwrap().steps[1].max_attempts, Some(7));
+}
+
+#[test]
+fn every_error() {
+    let head = "name = \"x\"\n";
+    let ok = "[[step]]\nid = \"a\"\nrun = \"true\"\n";
+    let s = |id: &str| id.to_string();
+    let cases: Vec<(String, SpecError)> = vec![
+        ("name = ".into(), SpecError::Toml(String::new())),
+        (head.into(), SpecError::NoSteps),
+        (format!("{head}step = []"), SpecError::NoSteps),
+        (
+            format!("{head}[[step]]\nid = \"Bad_Id\"\nrun = \"x\"\n"),
+            SpecError::BadId(s("Bad_Id")),
+        ),
+        (
+            format!("{head}[[step]]\nid = \"\"\nrun = \"x\"\n"),
+            SpecError::BadId(s("")),
+        ),
+        (format!("{head}{ok}{ok}"), SpecError::DuplicateId(s("a"))),
+        (
+            format!("{head}[[step]]\nid = \"a\"\n"),
+            SpecError::NoKind(s("a")),
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\ngate = \"?\"\n"),
+            SpecError::ManyKinds(s("a")),
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\non_fail = \"a\"\n"),
+            SpecError::OnFailForward {
+                step: s("a"),
+                target: s("a"),
+            },
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\non_fail = \"b\"\n[[step]]\nid = \"b\"\nrun = \"x\"\n"),
+            SpecError::OnFailForward {
+                step: s("a"),
+                target: s("b"),
+            },
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrole = \"ghost\"\n"),
+            SpecError::UnknownRole {
+                step: s("a"),
+                role: s("ghost"),
+            },
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\ntimeout = \"0m\"\n"),
+            SpecError::BadTimeout {
+                step: s("a"),
+                value: s("0m"),
+            },
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\ntimeout = \"5d\"\n"),
+            SpecError::BadTimeout {
+                step: s("a"),
+                value: s("5d"),
+            },
+        ),
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\ntimeout = 5\n"),
+            SpecError::BadTimeout {
+                step: s("a"),
+                value: s("5"),
+            },
+        ),
+        // passes the raw checks, fails serde: missing `name`
+        (ok.into(), SpecError::Toml(String::new())),
+    ];
+    for (toml, want) in cases {
+        let got = parse(&toml, &roles()).expect_err(&toml);
+        match (&got, &want) {
+            (SpecError::Toml(_), SpecError::Toml(_)) => {}
+            _ => assert_eq!(got, want, "{toml}"),
+        }
+    }
+}
+
+#[test]
+fn list_sorted_with_errors() {
+    let dir = std::env::temp_dir().join(format!("pa-pipeline-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(list(&dir, &[]).is_empty());
+    let pd = dir.join(".protoagent/pipelines");
+    std::fs::create_dir_all(&pd).unwrap();
+    std::fs::write(pd.join("b.toml"), "name = \"b\"\n").unwrap();
+    std::fs::write(pd.join("a.toml"), feature()).unwrap();
+    std::fs::write(pd.join("notes.txt"), "").unwrap();
+    let got = list(&dir, &roles());
+    std::fs::remove_dir_all(&dir).unwrap();
+    let names: Vec<_> = got.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert!(got[0].1.is_ok());
+    assert_eq!(got[1].1, Err(SpecError::NoSteps));
+}

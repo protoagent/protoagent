@@ -8,7 +8,7 @@ pub mod run;
 pub mod spec;
 
 pub use run::{HistoryItem, Run, RunState, StepRun, StepState};
-pub use spec::{duration_opt, parse, Pipeline, SpecError, Step, StepKind};
+pub use spec::{duration_opt, list, parse, resolve_roles, Pipeline, SpecError, Step, StepKind};
 
 use protoagent_protocol::NewAssignment;
 
