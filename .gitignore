@@ -3,3 +3,4 @@
 *.log
 .protoagent/
 node_modules/
+/ui-shots/
