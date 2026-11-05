@@ -2965,6 +2965,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "libc",
  "protoagent-core",
  "protoagent-protocol",
  "serde_json",

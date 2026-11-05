@@ -68,8 +68,12 @@ stdin/stdout → null, stderr → `~/.protoagent/daemon.err`) → poll до 4с.
 
 ## Тесты
 
-- Своих тестов у CLI нет. Запросы, которые он шлёт, покрыты
-  `crates/daemon/tests/` (`assignments.rs`, `e2e.rs`, `error_codes.rs`) и
-  `crates/core/tests/core_tests.rs` (store, индекс).
-- Запланировано: снапшоты help/ошибок clap; сценарии create→log→stop→restart→delete
-  против реального демона в temp-доме (`PROTOAGENT_HOME`); pty-тест attach.
+- `crates/cli/tests/cli.rs` — реальный бинарь `protoagent` против реального `protoagentd` в
+  temp-доме (свои `PROTOAGENT_HOME` и `HOME` на тест, через `Command::env`): `init`,
+  `new -a <fake> --no-attach` → `ls` / `ls --json` → `rm`, `new` без `init`, `--node` у локальной
+  команды, `node ls` на пустом доме, `sync`. Агент — фейковый профиль (`[detect] kind = "none"`,
+  `sleep`). Демон тест собирает (`cargo build -p protoagent-daemon`, рядом с CLI) и запускает сам;
+  guard `Cleanup` гасит его SIGTERM. `tests/recent.rs` — `init` пишет проект в `recent.json`.
+- Запросы, которые CLI шлёт, покрыты и в `crates/daemon/tests/` (`assignments.rs`, `e2e.rs`,
+  `error_codes.rs`) и `crates/core/tests/core_tests.rs` (store, индекс).
+- Запланировано: снапшоты help/ошибок clap; `log`/`signal`/рестарт демона; pty-тест attach.

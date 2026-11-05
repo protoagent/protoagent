@@ -1,0 +1,275 @@
+//! The real `protoagent` binary against a real `protoagentd` in a temp home.
+//!
+//! Every test has its own `PROTOAGENT_HOME` and `HOME` (passed per command, never set on the
+//! test process), so tests run in parallel and never touch `~/.protoagent`.
+//!
+//! The daemon: the CLI spawns `protoagentd` found next to its own executable
+//! (`target/<profile>/`), but `cargo test -p protoagent-cli` does not build it. So the tests
+//! build it once (a no-op when it is fresh) and start it themselves for the temp home, waiting for the
+//! socket; the CLI then finds a live socket and never spawns its own. [`Cleanup`] stops it
+//! (and whatever `daemon.pid` names, in case the CLI ever respawned one) with SIGTERM.
+
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const FAKE_AGENT: &str = "name = \"fake\"\nlaunch = \"sleep 1000\"\nresume = \"sleep 1000\"\n\n[detect]\nkind = \"none\"\n";
+
+/// `protoagentd` next to the CLI binary, built (or brought up to date) once per test run, so
+/// a stale daemon binary is never tested.
+fn daemon_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let cli = Path::new(env!("CARGO_BIN_EXE_protoagent"));
+        let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        cargo.args([
+            "build",
+            "-q",
+            "-p",
+            "protoagent-daemon",
+            "--bin",
+            "protoagentd",
+        ]);
+        // cargo sets these for the test process; build scripts that watch them (ring:
+        // CARGO_PKG_NAME) would make this build and the next outer one rebuild every time
+        for (k, _) in std::env::vars_os() {
+            let k = k.to_string_lossy();
+            let set_by_cargo_test = [
+                "CARGO_PKG_",
+                "CARGO_MANIFEST_",
+                "CARGO_CRATE_",
+                "CARGO_BIN_",
+            ]
+            .iter()
+            .any(|p| k.starts_with(p))
+                || k == "CARGO_PRIMARY_PACKAGE"
+                || k == "CARGO_TARGET_TMPDIR";
+            if set_by_cargo_test {
+                cargo.env_remove(&*k);
+            }
+        }
+        let profile_dir = cli.parent().expect("binary has a parent dir");
+        if profile_dir.file_name().is_some_and(|n| n == "release") {
+            cargo.arg("--release");
+        }
+        let st = cargo.status().expect("run cargo build");
+        assert!(st.success(), "cargo build protoagentd failed");
+        cli.with_file_name("protoagentd")
+    })
+}
+
+/// A temp home + project dir; stops the daemon on drop, whatever the test did.
+struct Cleanup {
+    root: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Cleanup {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("pa-cli-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("proj")).unwrap();
+        Self { root, daemon: None }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn proj(&self) -> PathBuf {
+        self.root.join("proj")
+    }
+
+    /// The real daemon on this home, as `client::spawn_daemon` starts it.
+    fn start_daemon(&mut self) {
+        let err = std::fs::File::create(self.home().join("daemon.err")).unwrap();
+        let child = Command::new(daemon_bin())
+            .env("PROTOAGENT_HOME", self.home())
+            .env("HOME", &self.root)
+            .env_remove("PROTOAGENT_RESUME_ON_START")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(err)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        self.daemon = Some(child);
+        let sock = self.home().join("daemon.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&sock).is_err() {
+            assert!(Instant::now() < deadline, "daemon did not come up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `protoagent <args>` in `dir` on this home.
+    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_protoagent"))
+            .args(args)
+            .current_dir(dir)
+            .env("PROTOAGENT_HOME", self.home())
+            .env("HOME", &self.root)
+            .env_remove("PROTOAGENT_SESSION")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// `init` + the fake agent profile in the project.
+    fn init_project(&self) {
+        let out = self.run(&self.proj(), &["init", "-n", "demo"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let agents = self.proj().join(".protoagent").join("agents.d");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("fake.toml"), FAKE_AGENT).unwrap();
+    }
+}
+
+fn sigterm(pid: i32) {
+    // SAFETY: kill takes plain integers; a gone pid yields ESRCH, which is fine here.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the pid exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        // a daemon the CLI might have spawned itself is named in daemon.pid
+        let other = std::fs::read_to_string(self.home().join("daemon.pid"))
+            .ok()
+            .and_then(|s| s.lines().next()?.trim().parse::<i32>().ok());
+        let ours = self.daemon.as_ref().map(|c| c.id() as i32);
+        for pid in ours.into_iter().chain(other) {
+            sigterm(pid);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        if let Some(child) = self.daemon.as_mut() {
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(pid) = other.filter(|&p| Some(p) != ours) {
+            while pid_alive(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[test]
+fn init_creates_the_project() {
+    let t = Cleanup::new("init");
+    let out = t.run(&t.proj(), &["init", "-n", "demo"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("initialized protoagent project \"demo\" in "),
+        "{stdout}"
+    );
+    assert!(t.proj().join(".protoagent").is_dir());
+}
+
+#[test]
+fn new_ls_rm_round_trip() {
+    let mut t = Cleanup::new("new");
+    t.init_project();
+    t.start_daemon();
+    let proj = t.proj();
+
+    let out = t.run(&proj, &["new", "-a", "fake", "-n", "job", "--no-attach"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("launched fake session \"job\" ("),
+        "{stdout}"
+    );
+
+    let out = t.run(&proj, &["ls"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let mut lines = stdout.lines();
+    let hdr = lines.next().unwrap();
+    for col in ["NAME", "AGENT", "STATUS", "SESSION ID", "UPDATED"] {
+        assert!(hdr.contains(col), "{hdr}");
+    }
+    let row: Vec<&str> = lines.next().expect("one row").split_whitespace().collect();
+    assert_eq!(&row[..2], ["job", "fake"], "{stdout}");
+    assert!(lines.next().is_none(), "{stdout}");
+
+    let out = t.run(&proj, &["ls", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let list = v.as_array().expect("a JSON array");
+    assert_eq!(list.len(), 1, "{v}");
+    assert_eq!(list[0]["name"], "job");
+    assert_eq!(list[0]["agent"], "fake");
+
+    let out = t.run(&proj, &["rm", "job"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "deleted job\n");
+
+    let out = t.run(&proj, &["ls", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v, serde_json::json!([]));
+}
+
+#[test]
+fn new_outside_a_project_fails() {
+    let t = Cleanup::new("noproj");
+    let proj = t.proj();
+    let out = t.run(&proj, &["new", "-a", "fake", "--no-attach"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.starts_with("error: no .protoagent in "), "{stderr}");
+    assert!(stderr.contains("run `protoagent init` first"), "{stderr}");
+    // the local check fails before any daemon is involved
+    assert!(!t.home().join("daemon.sock").exists());
+}
+
+#[test]
+fn node_flag_on_a_local_command_fails() {
+    let t = Cleanup::new("nodeflag");
+    for args in [&["--node", "x", "init"][..], &["--node", "x", "sync"]] {
+        let out = t.run(&t.proj(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "error: this command does not take --node\n",
+            "{args:?}"
+        );
+    }
+    assert!(!t.proj().join(".protoagent").exists());
+}
+
+#[test]
+fn node_ls_on_an_empty_home() {
+    let t = Cleanup::new("nodels");
+    let out = t.run(&t.proj(), &["node", "ls"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let cols: Vec<&str> = stdout.split_whitespace().collect();
+    assert_eq!(cols, ["ID", "HOST", "SOCKET"], "{stdout}");
+    assert_eq!(stdout.lines().count(), 1);
+}
+
+#[test]
+fn sync_prints_the_index_counts() {
+    let t = Cleanup::new("sync");
+    let out = t.run(&t.proj(), &["sync"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "index: 0 kept, 0 dropped\n");
+}
