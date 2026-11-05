@@ -588,7 +588,7 @@ fn node_menu<'a>(app: &'a App, id: &NodeId) -> El<'a> {
     }
     boxed(c, OVERLAY, LINE_2, R_L)
         .padding(SP1)
-        .width(260)
+        .width(320)
         .into()
 }
 
@@ -1039,7 +1039,8 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
             .id(NEW_INPUT)
             .on_input(|s| Msg::Fleet(FleetMsg::NewFilter(s)))
             .on_submit(f(FleetMsg::Enter)),
-        container(components::scroll(components::boxed_list(list))).max_height(360),
+        // shortcut: no scroll, the list grows with the projects; a scrollable here fills the window
+        components::boxed_list(list),
         row![agent, lsum].spacing(SP2).align_y(Alignment::Center),
     ]
     .spacing(SP3);

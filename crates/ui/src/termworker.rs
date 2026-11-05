@@ -208,7 +208,11 @@ fn worker_loop(
 
 impl Worker {
     fn attach(&mut self) -> Phase {
-        let Ok(mut conn) = self.daemon.connect() else {
+        let c = self.daemon.connect();
+        if let Err(e) = &c {
+            debug(&format!("{}: connect: {e:#}", self.key.id));
+        }
+        let Ok(mut conn) = c else {
             self.lost = self.attached;
             let _ = self
                 .tx
@@ -223,14 +227,21 @@ impl Worker {
             Ok(stream) => {
                 // back after a drop: once the tail is in, a toast says the screen is whole
                 self.restoring = std::mem::take(&mut self.lost).then_some((self.cursor, false));
+                debug(&format!(
+                    "{}: attached, restoring {:?}",
+                    self.key.id, self.restoring
+                ));
                 self.attached = true;
                 Phase::Stream(stream, t_attach)
             }
-            Err(e) => attach_failed(
-                protoagent_protocol::is_not_found(&e),
-                self.attached,
-                self.opened.elapsed(),
-            ),
+            Err(e) => {
+                debug(&format!("{}: attach: {e:#}", self.key.id));
+                attach_failed(
+                    protoagent_protocol::is_not_found(&e),
+                    self.attached,
+                    self.opened.elapsed(),
+                )
+            }
         }
     }
 
@@ -322,6 +333,7 @@ impl Worker {
                 Ok(None) => {}
                 Err(_) => {
                     self.lost = true;
+                    debug(&format!("{}: attach stream lost", key.id));
                     let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Lost)));
                     break Phase::Backoff(RECONNECT);
                 }
