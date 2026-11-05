@@ -1,0 +1,733 @@
+//! Table tests of the pure run automaton `pipeline::next` (T3): events in, states and actions
+//! out, no IO. `drive` plays the engine's part: it writes `Starting`/`Running` as it would when
+//! executing `CreateStep` / `OpenStep`.
+
+use protoagent_core::pipeline::{
+    next, render_prompt, Action, Event, Pipeline, Run, RunState, Step, StepKind, StepRun, StepState,
+};
+use protoagent_core::roles::Role;
+use std::time::Duration;
+
+const T0: &str = "2026-11-05T10:00:00Z";
+
+fn step(id: &str, kind: StepKind) -> Step {
+    Step {
+        id: id.into(),
+        kind,
+        timeout: None,
+        on_fail: None,
+        max_attempts: None,
+    }
+}
+
+fn agent(id: &str) -> Step {
+    step(
+        id,
+        StepKind::Agent {
+            agent: "claude".into(),
+            args: vec!["--model".into(), "opus".into()],
+            prompt: "Task {task}; prev {handoff}; fb {feedback}".into(),
+            mem_max: String::new(),
+        },
+    )
+}
+
+fn cmd(id: &str, run: &str) -> Step {
+    step(id, StepKind::Run { run: run.into() })
+}
+
+fn gate(id: &str) -> Step {
+    step(
+        id,
+        StepKind::Gate {
+            gate: "Approve?".into(),
+        },
+    )
+}
+
+fn on_fail(mut s: Step, target: &str, max: u32) -> Step {
+    s.on_fail = Some(target.into());
+    s.max_attempts = Some(max);
+    s
+}
+
+fn new_run(steps: Vec<Step>) -> Run {
+    let n = steps.len();
+    Run {
+        v: 1,
+        id: "r1".into(),
+        pipeline: Pipeline {
+            name: "p".into(),
+            description: String::new(),
+            worktree: false,
+            max_minutes: 240,
+            steps,
+        },
+        roles: vec![],
+        workdir: "/w".into(),
+        worktree: String::new(),
+        branch: String::new(),
+        state: RunState::Running,
+        cursor: 0,
+        steps: vec![
+            StepRun {
+                attempt: 0,
+                state: StepState::Pending,
+            };
+            n
+        ],
+        history: vec![],
+        created_at: T0.into(),
+        now: String::new(),
+    }
+}
+
+fn a(i: usize) -> String {
+    format!("a{i}")
+}
+
+/// `next` plus the engine's bookkeeping for `CreateStep` (new assignment `a<step>`) and
+/// `OpenStep`, both ending in `Running` since the run's clock.
+fn drive(run: &Run, ev: Event) -> (Run, Vec<Action>) {
+    let (mut r, acts) = next(run, &ev);
+    let since = if r.now.is_empty() {
+        r.created_at.clone()
+    } else {
+        r.now.clone()
+    };
+    for act in &acts {
+        let (step, assignment) = match act {
+            Action::CreateStep { step, .. } => (*step, a(*step)),
+            Action::OpenStep { step, assignment } => (*step, assignment.clone()),
+            _ => continue,
+        };
+        r.steps[step].state = StepState::Running {
+            assignment,
+            since: since.clone(),
+        };
+    }
+    (r, acts)
+}
+
+fn exited(i: usize, code: i32) -> Event {
+    Event::Session {
+        assignment: a(i),
+        alive: false,
+        idle: false,
+        waiting: false,
+        exit_code: Some(code),
+    }
+}
+
+fn handoff(i: usize) -> Event {
+    Event::Handoff { assignment: a(i) }
+}
+
+fn events(r: &Run) -> Vec<String> {
+    r.history
+        .iter()
+        .map(|h| {
+            if h.step.is_empty() {
+                h.event.clone()
+            } else {
+                format!("{}#{}:{}", h.step, h.attempt, h.event)
+            }
+        })
+        .collect()
+}
+
+fn kinds(acts: &[Action]) -> Vec<&'static str> {
+    acts.iter()
+        .map(|a| match a {
+            Action::CreateWorktree => "worktree",
+            Action::CreateStep { .. } => "create",
+            Action::OpenStep { .. } => "open",
+            Action::Input { .. } => "input",
+            Action::Stop { .. } => "stop",
+            Action::WriteFeedback { .. } => "feedback",
+            Action::Notify(_) => "notify",
+        })
+        .collect()
+}
+
+fn running(i: usize) -> StepState {
+    StepState::Running {
+        assignment: a(i),
+        since: T0.into(),
+    }
+}
+
+/// Every (run, event) pair the tests below feed: each one applied twice must equal once.
+fn replay_check(pairs: &[(Run, Event)]) {
+    for (run, ev) in pairs {
+        let (once, _) = next(run, ev);
+        let (twice, _) = next(&once, ev);
+        assert_eq!(once, twice, "event {ev:?} is not idempotent");
+    }
+}
+
+#[test]
+fn linear_agent_gate_run_to_done() {
+    let r = new_run(vec![agent("plan"), gate("ok"), cmd("test", "cargo test")]);
+    let mut seen = vec![];
+
+    // start: the engine kicks a fresh run with Recover
+    seen.push((r.clone(), Event::Recover));
+    let (r, acts) = drive(&r, Event::Recover);
+    let Action::CreateStep { step: 0, spec } = &acts[0] else {
+        panic!("{acts:?}")
+    };
+    assert_eq!(spec.agent, "claude");
+    assert_eq!(spec.name, "p: plan");
+    assert!(!spec.worktree);
+    assert_eq!(
+        spec.args,
+        ["--model", "opus", "--add-dir", "/w/.protoagent/runs/r1"]
+    );
+    assert!(spec
+        .prompt
+        .starts_with("Task /w/.protoagent/runs/r1/task.md; prev ; fb \n\n"));
+    assert!(spec
+        .prompt
+        .contains("/w/.protoagent/runs/r1/handoff-plan.md` and run `protoagent handoff`"));
+
+    // agent hands off → gate
+    seen.push((r.clone(), Event::Now("2026-11-05T10:10:00Z".into())));
+    let (r, _) = drive(&r, Event::Now("2026-11-05T10:10:00Z".into()));
+    seen.push((r.clone(), handoff(0)));
+    let (r, acts) = drive(&r, handoff(0));
+    assert_eq!(acts, [Action::Notify("p: Approve?".into())]);
+    assert_eq!(
+        r.steps[0].state,
+        StepState::Done {
+            assignment: Some(a(0)),
+            ended_at: "2026-11-05T10:10:00Z".into()
+        }
+    );
+    assert_eq!(r.cursor, 1);
+    assert_eq!(
+        r.steps[1].state,
+        StepState::Gate {
+            since: "2026-11-05T10:10:00Z".into()
+        }
+    );
+
+    // approve → run step as an `sh` assignment
+    seen.push((r.clone(), Event::Approve));
+    let (r, acts) = drive(&r, Event::Approve);
+    let Action::CreateStep { step: 2, spec } = &acts[0] else {
+        panic!("{acts:?}")
+    };
+    assert_eq!(
+        (spec.agent.as_str(), spec.prompt.as_str()),
+        ("sh", "cargo test")
+    );
+    assert!(spec.args.is_empty());
+
+    // a live session changes nothing
+    let alive = Event::Session {
+        assignment: a(2),
+        alive: true,
+        idle: true,
+        waiting: false,
+        exit_code: None,
+    };
+    assert_eq!(next(&r, &alive), (r.clone(), vec![]));
+
+    seen.push((r.clone(), exited(2, 0)));
+    let (r, acts) = drive(&r, exited(2, 0));
+    assert_eq!(r.state, RunState::Done);
+    assert_eq!(kinds(&acts), ["notify"]);
+    assert_eq!(
+        events(&r),
+        [
+            "plan#0:started",
+            "plan#0:handoff",
+            "ok#0:gate",
+            "ok#0:approved",
+            "test#0:started",
+            "test#0:exited",
+            "done"
+        ]
+    );
+
+    // terminal: nothing moves any more
+    for ev in [Event::Recover, Event::Retry, Event::Abort, handoff(0)] {
+        assert_eq!(next(&r, &ev), (r.clone(), vec![]));
+    }
+    replay_check(&seen);
+}
+
+#[test]
+fn run_step_fails_twice_then_passes() {
+    let r = new_run(vec![agent("code"), on_fail(cmd("test", "t"), "code", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (mut r, _) = drive(&r, handoff(0));
+    let mut seen = vec![];
+    for attempt in 1..=2u32 {
+        seen.push((r.clone(), exited(1, 1)));
+        let (r2, acts) = drive(&r, exited(1, 1));
+        assert_eq!(
+            acts[..2],
+            [
+                Action::WriteFeedback {
+                    step: 0,
+                    attempt,
+                    from: "test".into(),
+                    reason: "exit code 1".into()
+                },
+                Action::OpenStep {
+                    step: 0,
+                    assignment: a(0)
+                },
+            ]
+        );
+        let Action::Input { assignment, text } = &acts[2] else {
+            panic!("{acts:?}")
+        };
+        assert_eq!(assignment, &a(0));
+        assert!(text.contains(&format!(
+            "/w/.protoagent/runs/r1/feedback-code-{attempt}.md"
+        )));
+        assert_eq!(r2.cursor, 0);
+        assert_eq!(r2.steps[0].attempt, attempt);
+        assert_eq!(r2.steps[1].state, StepState::Pending);
+        assert_eq!(r2.state, RunState::Running);
+        seen.push((r2.clone(), handoff(0)));
+        let (r3, acts) = drive(&r2, handoff(0));
+        assert_eq!(kinds(&acts), ["create"]);
+        r = r3;
+    }
+    let (r, _) = drive(&r, exited(1, 0));
+    assert_eq!(r.state, RunState::Done);
+    assert_eq!(r.steps[0].attempt, 2);
+    assert!(events(&r).contains(&"code#2:returned".to_string()));
+    replay_check(&seen);
+}
+
+#[test]
+fn max_attempts_exhausted_pauses_then_retry_restarts() {
+    let r = new_run(vec![agent("code"), on_fail(cmd("test", "t"), "code", 1)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = drive(&r, exited(1, 1)); // the one allowed return
+    let (r, _) = drive(&r, handoff(0));
+    let (r, acts) = drive(&r, exited(1, 2));
+    assert_eq!(r.state, RunState::Paused);
+    assert_eq!(
+        acts,
+        [Action::Notify("p: step `test` failed: exit code 2".into())]
+    );
+    assert_eq!(
+        r.steps[1].state,
+        StepState::Failed {
+            assignment: Some(a(1)),
+            reason: "exit code 2".into()
+        }
+    );
+    // paused: Resume does not get past a failure; stray events are ignored
+    assert_eq!(next(&r, &Event::Resume), (r.clone(), vec![]));
+    assert_eq!(next(&r, &Event::Approve), (r.clone(), vec![]));
+
+    let (r2, acts) = next(&r, &Event::Retry);
+    assert_eq!(r2.state, RunState::Running);
+    assert_eq!(r2.steps[1].state, StepState::Starting { assignment: a(1) });
+    assert_eq!(
+        acts,
+        [Action::OpenStep {
+            step: 1,
+            assignment: a(1)
+        }]
+    );
+    replay_check(&[(r, Event::Retry)]);
+}
+
+#[test]
+fn blocked_without_on_fail_pauses_and_skip_advances() {
+    let r = new_run(vec![agent("plan"), cmd("lint", "l")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let blocked = Event::Blocked {
+        assignment: a(0),
+        reason: "no access".into(),
+    };
+    // a Blocked from someone else's assignment is a no-op
+    let stray = Event::Blocked {
+        assignment: "other".into(),
+        reason: "x".into(),
+    };
+    assert_eq!(next(&r, &stray), (r.clone(), vec![]));
+
+    let (p, acts) = drive(&r, blocked.clone());
+    assert_eq!(p.state, RunState::Paused);
+    assert_eq!(kinds(&acts), ["notify"]);
+    assert_eq!(events(&p)[1..], ["plan#0:failed", "paused"]);
+
+    let (s, acts) = drive(&p, Event::Skip);
+    assert_eq!(s.state, RunState::Running);
+    assert_eq!(
+        s.steps[0].state,
+        StepState::Done {
+            assignment: Some(a(0)),
+            ended_at: T0.into()
+        }
+    );
+    assert_eq!(kinds(&acts), ["create"]);
+    assert_eq!(s.cursor, 1);
+    replay_check(&[(r, blocked), (p, Event::Skip)]);
+}
+
+#[test]
+fn action_failure_before_assignment_pauses() {
+    let r = new_run(vec![cmd("lint", "l")]);
+    let (r, _) = next(&r, &Event::Recover); // CreateStep issued, step still Pending
+    let ev = Event::Blocked {
+        assignment: String::new(),
+        reason: "spawn failed".into(),
+    };
+    let (p, _) = next(&r, &ev);
+    assert_eq!(p.state, RunState::Paused);
+    assert_eq!(
+        p.steps[0].state,
+        StepState::Failed {
+            assignment: None,
+            reason: "spawn failed".into()
+        }
+    );
+    // Retry without an assignment creates a fresh one
+    let (r2, acts) = next(&p, &Event::Retry);
+    assert_eq!(kinds(&acts), ["create"]);
+    assert_eq!(r2.state, RunState::Running);
+}
+
+#[test]
+fn agent_exit_without_handoff_fails() {
+    let r = new_run(vec![agent("plan")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (p, _) = drive(&r, exited(0, 0));
+    assert_eq!(p.state, RunState::Paused);
+    assert!(
+        matches!(&p.steps[0].state, StepState::Failed { reason, .. } if reason == "session exited without handoff")
+    );
+}
+
+#[test]
+fn waiting_session_leaves_run_alone() {
+    let r = new_run(vec![agent("plan")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let ev = Event::Session {
+        assignment: a(0),
+        alive: true,
+        idle: false,
+        waiting: true,
+        exit_code: None,
+    };
+    assert_eq!(next(&r, &ev), (r.clone(), vec![]));
+}
+
+#[test]
+fn step_timeout_stops_and_fails() {
+    let mut s = cmd("test", "t");
+    s.timeout = Some(Duration::from_secs(20 * 60));
+    let r = new_run(vec![agent("code"), on_fail(s, "code", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0)); // test Running since T0
+
+    let before = Event::Now("2026-11-05T10:19:59Z".into());
+    let (r1, acts) = next(&r, &before);
+    assert!(acts.is_empty());
+    assert_eq!(r1.steps[1].state, running(1));
+
+    let after = Event::Now("2026-11-05T10:20:00Z".into());
+    let (r2, acts) = next(&r1, &after);
+    assert_eq!(kinds(&acts), ["stop", "feedback", "open", "input"]);
+    assert_eq!(acts[0], Action::Stop { assignment: a(1) });
+    assert!(
+        matches!(&acts[1], Action::WriteFeedback { reason, .. } if reason == "timeout after 20 min")
+    );
+    assert_eq!(r2.cursor, 0);
+    replay_check(&[(r1, after)]);
+}
+
+#[test]
+fn default_timeouts_by_kind() {
+    // run: 30 min
+    let r = new_run(vec![cmd("t", "t")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (p, acts) = next(&r, &Event::Now("2026-11-05T10:30:00Z".into()));
+    assert_eq!(kinds(&acts), ["stop", "notify"]);
+    assert_eq!(p.state, RunState::Paused);
+    // agent: 120 min
+    let r = new_run(vec![agent("a")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (_, acts) = next(&r, &Event::Now("2026-11-05T11:59:59Z".into()));
+    assert!(acts.is_empty());
+    let (_, acts) = next(&r, &Event::Now("2026-11-05T12:00:00+00:00".into()));
+    assert_eq!(kinds(&acts), ["stop", "notify"]);
+}
+
+#[test]
+fn run_deadline_fails_run() {
+    let mut r = new_run(vec![agent("a")]);
+    r.pipeline.max_minutes = 60;
+    let (r, _) = drive(&r, Event::Recover);
+    let ev = Event::Now("2026-11-05T11:00:00Z".into());
+    let (f, acts) = next(&r, &ev);
+    assert_eq!(f.state, RunState::Failed);
+    assert_eq!(kinds(&acts), ["stop", "notify"]);
+    assert_eq!(events(&f).last().map(String::as_str), Some("failed"));
+    replay_check(&[(r, ev)]);
+}
+
+#[test]
+fn gate_reject_returns_or_pauses() {
+    // with on_fail: back to the agent
+    let r = new_run(vec![agent("plan"), on_fail(gate("ok"), "plan", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let rej = Event::Reject {
+        reason: "too vague".into(),
+    };
+    let (b, acts) = drive(&r, rej.clone());
+    assert_eq!(kinds(&acts), ["feedback", "open", "input"]);
+    assert_eq!(b.cursor, 0);
+    assert_eq!(b.steps[0].attempt, 1);
+    assert_eq!(b.steps[1].state, StepState::Pending);
+    assert_eq!(
+        events(&b)[2..],
+        [
+            "ok#0:gate",
+            "ok#0:rejected",
+            "ok#0:failed",
+            "plan#1:returned",
+            "plan#1:started"
+        ]
+    );
+    // the agent's prompt on a fresh start would name the feedback file
+    assert!(render_prompt(&b, 0).contains("fb /w/.protoagent/runs/r1/feedback-plan-1.md"));
+
+    // without on_fail: pause
+    let r2 = new_run(vec![agent("plan"), gate("ok")]);
+    let (r2, _) = drive(&r2, Event::Recover);
+    let (r2, _) = drive(&r2, handoff(0));
+    let (p, _) = drive(&r2, rej.clone());
+    assert_eq!(p.state, RunState::Paused);
+    assert_eq!(
+        p.steps[1].state,
+        StepState::Failed {
+            assignment: None,
+            reason: "too vague".into()
+        }
+    );
+    // Retry reopens the gate
+    let (g, acts) = drive(&p, Event::Retry);
+    assert!(matches!(g.steps[1].state, StepState::Gate { .. }));
+    assert_eq!(kinds(&acts), ["notify"]);
+    replay_check(&[(r, rej.clone()), (r2, rej), (p, Event::Retry)]);
+}
+
+#[test]
+fn pause_resume_abort() {
+    let r = new_run(vec![agent("plan"), cmd("lint", "l")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (p, acts) = next(&r, &Event::Pause);
+    assert!(acts.is_empty());
+    assert_eq!(p.state, RunState::Paused);
+    // paused: a timeout does not fire, a handoff is kept but does not advance
+    assert_eq!(
+        next(&p, &Event::Now("2026-11-06T10:00:00Z".into())).1,
+        vec![]
+    );
+    let (h, acts) = next(&p, &handoff(0));
+    assert!(acts.is_empty());
+    assert_eq!(h.cursor, 0);
+    assert!(matches!(h.steps[0].state, StepState::Done { .. }));
+    // Resume advances
+    let (res, acts) = next(&h, &Event::Resume);
+    assert_eq!(res.state, RunState::Running);
+    assert_eq!(kinds(&acts), ["create"]);
+    assert_eq!(res.cursor, 1);
+    // Resume of a pause with the step still running: nothing to do but continue
+    let (res2, acts) = next(&p, &Event::Resume);
+    assert!(acts.is_empty());
+    assert_eq!(res2.steps[0].state, running(0));
+
+    // Abort stops the live session
+    let (ab, acts) = next(&r, &Event::Abort);
+    assert_eq!(ab.state, RunState::Aborted);
+    assert_eq!(acts, [Action::Stop { assignment: a(0) }]);
+    assert_eq!(next(&ab, &Event::Resume), (ab.clone(), vec![]));
+    replay_check(&[
+        (r.clone(), Event::Pause),
+        (p.clone(), handoff(0)),
+        (h, Event::Resume),
+        (p, Event::Resume),
+        (r, Event::Abort),
+    ]);
+}
+
+#[test]
+fn recover_in_every_step_state() {
+    let base = new_run(vec![agent("plan"), gate("ok")]);
+    let with = |i: usize, s: StepState| {
+        let mut r = base.clone();
+        r.cursor = i;
+        r.steps[i].state = s;
+        r
+    };
+    let cases: Vec<(Run, Vec<&str>)> = vec![
+        (with(0, StepState::Pending), vec!["create"]),
+        (
+            with(0, StepState::Starting { assignment: a(0) }),
+            vec!["open"],
+        ),
+        (with(0, running(0)), vec![]),
+        (
+            with(1, StepState::Gate { since: T0.into() }),
+            vec!["notify"],
+        ),
+        (
+            with(
+                0,
+                StepState::Done {
+                    assignment: Some(a(0)),
+                    ended_at: T0.into(),
+                },
+            ),
+            vec!["notify"], // advanced into the gate
+        ),
+        (
+            with(
+                0,
+                StepState::Failed {
+                    assignment: Some(a(0)),
+                    reason: "x".into(),
+                },
+            ),
+            vec![],
+        ),
+    ];
+    for (r, want) in &cases {
+        let (_, acts) = next(r, &Event::Recover);
+        assert_eq!(&kinds(&acts), want, "{:?}", r.steps[r.cursor].state);
+    }
+    // Starting → OpenStep with the stored id
+    assert_eq!(
+        next(&cases[1].0, &Event::Recover).1,
+        [Action::OpenStep {
+            step: 0,
+            assignment: a(0)
+        }]
+    );
+    replay_check(
+        &cases
+            .into_iter()
+            .map(|(r, _)| (r, Event::Recover))
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn stale_events_are_noops() {
+    let r = new_run(vec![agent("plan"), agent("code")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    // replayed handoff of the finished step, its session exit, approve without a gate
+    for ev in [
+        handoff(0),
+        exited(0, 0),
+        Event::Approve,
+        Event::Retry,
+        Event::Skip,
+        Event::Resume,
+    ] {
+        assert_eq!(next(&r, &ev), (r.clone(), vec![]), "{ev:?}");
+    }
+    // Recover while the step runs re-issues nothing
+    let (s, _) = next(&r, &Event::Recover);
+    assert_eq!(s, r);
+}
+
+#[test]
+fn worktree_is_created_before_the_first_step() {
+    let mut r = new_run(vec![cmd("a", "x"), cmd("b", "y")]);
+    r.pipeline.worktree = true;
+    let (r1, acts) = drive(&r, Event::Recover);
+    assert_eq!(kinds(&acts), ["worktree", "create"]);
+    let mut r1 = r1;
+    r1.worktree = "/w/wt".into(); // the engine fills it
+    let (_, acts) = drive(&r1, exited(0, 0));
+    assert_eq!(kinds(&acts), ["create"]);
+}
+
+#[test]
+fn role_step_uses_the_snapshot_role() {
+    let mut r = new_run(vec![
+        cmd("prep", "x"),
+        step(
+            "plan",
+            StepKind::Role {
+                role: "Planner".into(),
+            },
+        ),
+    ]);
+    r.roles = vec![Role {
+        id: "planner".into(),
+        name: "Planner".into(),
+        agent: "claude".into(),
+        prompt: "Plan {task} from {handoff} in {run_dir}".into(),
+        args: vec!["--permission-mode".into(), "plan".into()],
+        worktree: true,
+        mem_max: "4G".into(),
+        star: false,
+        last_run_at: String::new(),
+    }];
+    let (r, _) = drive(&r, Event::Recover);
+    let (_, acts) = drive(&r, exited(0, 0));
+    let Action::CreateStep { step: 1, spec } = &acts[0] else {
+        panic!("{acts:?}")
+    };
+    assert_eq!(spec.role, "planner");
+    assert_eq!(spec.mem_max, "4G");
+    assert!(!spec.worktree);
+    assert_eq!(
+        spec.args,
+        [
+            "--permission-mode",
+            "plan",
+            "--add-dir",
+            "/w/.protoagent/runs/r1"
+        ]
+    );
+    let d = "/w/.protoagent/runs/r1";
+    assert!(spec.prompt.starts_with(&format!(
+        "Plan {d}/task.md from {d}/handoff-prep.md in {d}\n\n"
+    )));
+
+    // an unknown role (hand-edited run.json) pauses instead of panicking
+    let mut bad = new_run(vec![step(
+        "x",
+        StepKind::Role {
+            role: "nope".into(),
+        },
+    )]);
+    bad.roles.clear();
+    let (p, _) = next(&bad, &Event::Recover);
+    assert_eq!(p.state, RunState::Paused);
+}
+
+#[test]
+fn history_is_capped() {
+    let mut r = new_run(vec![agent("a")]);
+    for n in 0..600 {
+        r.history.push(protoagent_core::pipeline::HistoryItem {
+            at: T0.into(),
+            step: String::new(),
+            attempt: 0,
+            event: format!("e{n}"),
+            detail: String::new(),
+        });
+    }
+    let (r, _) = next(&r, &Event::Pause);
+    assert_eq!(r.history.len(), 500);
+    assert_eq!(r.history.last().map(|h| h.event.as_str()), Some("paused"));
+}
