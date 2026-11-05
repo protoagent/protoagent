@@ -41,6 +41,10 @@ pub struct Assignment {
     /// id of the role this session was started from (`roles.json`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
+    /// id of the pipeline run this assignment is a step of; the run owns its worktree and
+    /// its resume after a daemon restart
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run: String,
 }
 
 impl Assignment {

@@ -153,6 +153,9 @@ impl Manager {
                 eprintln!("[daemon] resume {name}: assignment file gone, skipped");
                 continue;
             };
+            if !a.run.is_empty() {
+                continue; // a pipeline step: the engine brings it back
+            }
             let sid = Some(info.agent_session_id)
                 .filter(|x| !x.is_empty())
                 .unwrap_or(a.agent_session_id);

@@ -105,11 +105,26 @@ kind = "sqlite"
 db = "~/.local/share/opencode/opencode.db"
 "#;
 
+/// A pipeline `run` step: the command travels as `prompt` through `Assignment::cmd_suffix`.
+pub const SH_TOML: &str = r#"
+name = "sh"
+description = "Shell command (pipeline run step)"
+launch = "sh -c"
+resume = ""
+
+[detect]
+kind = "none"
+"#;
+
+/// Profiles that exist without any `agents.d` file.
+pub const BUILTIN: [&str; 3] = ["claude", "opencode", "sh"];
+
 impl Profile {
     pub fn builtin(name: &str) -> Option<Profile> {
         let toml = match name {
             "claude" => CLAUDE_TOML,
             "opencode" => OPENCODE_TOML,
+            "sh" => SH_TOML,
             _ => return None,
         };
         let mut p: Profile = toml::from_str(toml).expect("builtin profile parse");
@@ -249,7 +264,7 @@ pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Ve
     let mut profiles: Vec<Profile> = Vec::new();
     let mut warnings = Vec::new();
 
-    for name in ["claude", "opencode"] {
+    for name in BUILTIN {
         if let Some(p) = Profile::builtin(name) {
             profiles.push(p);
         }
