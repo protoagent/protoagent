@@ -144,14 +144,15 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             action: Some(("+ New role", new())),
         })
     } else {
-        column(list.into_iter().map(|r| role_row(p, r)))
+        column(list.into_iter().map(|r| role_row(app, p, r)))
             .spacing(theme::SP_XS)
             .into()
     };
     column![bar, body].spacing(SP3).into()
 }
 
-fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<'a> {
+fn role_row<'a>(app: &'a App, p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<'a> {
+    let failed = app.roles.failed.get(&r.id);
     let (project, role) = (p.key(), r.id.clone());
     let edit = Msg::Role(RoleMsg::Edit {
         project: project.clone(),
@@ -180,11 +181,21 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
             )
         }
         None => (
-            t(role_last_run(&r.last_run_at), T_META, FG_3).into(),
+            match failed {
+                Some(_) => row![
+                    components::state_mark(SessionState::Error),
+                    t("start failed", T_META, FG_2)
+                ]
+                .spacing(theme::SP_S)
+                .align_y(Alignment::Center)
+                .into(),
+                None if app.roles.starting.contains(&r.id) => t("starting…", T_META, FG_3).into(),
+                None => t(role_last_run(&r.last_run_at), T_META, FG_3).into(),
+            },
             btn(
                 "▶",
                 Kind::Quiet,
-                true,
+                !app.roles.starting.contains(&r.id),
                 None,
                 Msg::Role(RoleMsg::Start {
                     project: project.clone(),
@@ -206,7 +217,13 @@ fn role_row<'a>(p: &'a ProjectState, r: &'a protoagent_core::roles::Role) -> El<
             .align_y(Alignment::Center)
             .into(),
         components::fit(r.name.clone(), T_BODY, FG, theme::SANS),
-        Some(components::fit(r.prompt.clone(), T_META, FG_3, theme::SANS)),
+        // the start error replaces the prompt line until the next start
+        Some(components::fit(
+            failed.unwrap_or(&r.prompt).clone(),
+            T_META,
+            FG_3,
+            theme::SANS,
+        )),
         row![
             container(state).width(120),
             go,

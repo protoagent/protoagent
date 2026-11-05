@@ -45,6 +45,8 @@ pub struct ProjectState {
     pub roles: Vec<protoagent_core::roles::Role>,
     /// current branch of the sessions whose assignment records none, by assignment id
     pub branches: HashMap<String, String>,
+    /// the project is inside a git work tree (new roles default to a worktree)
+    pub git: bool,
 }
 
 impl ProjectState {
@@ -248,6 +250,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         review: Default::default(),
         roles: snap.roles,
         branches: snap.branches,
+        git: snap.git,
     })
 }
 

@@ -52,6 +52,8 @@ pub struct RolesUi {
     pub query_project: Option<ProjectKey>,
     /// roles whose session is being created
     pub starting: BTreeSet<String>,
+    /// the last start error of a role, shown on its row until the next start
+    pub failed: std::collections::BTreeMap<String, String>,
 }
 
 impl App {
@@ -95,7 +97,8 @@ impl App {
                     },
                     None => modal::Fields {
                         agent: self.new_agent.clone(),
-                        worktree: true,
+                        // a worktree needs a git repo: on elsewhere, the start fails
+                        worktree: self.states.get(&project).is_some_and(|p| p.git),
                         launch: self.launch.clone(),
                         ..Default::default()
                     },
@@ -203,6 +206,7 @@ impl App {
                 if let Some(session) = live {
                     return Task::done(Msg::Session(SessionMsg::OpenTerminal { project, session }));
                 }
+                self.roles.failed.remove(&role);
                 if !self.roles.starting.insert(role.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile
                 }
@@ -234,7 +238,10 @@ impl App {
                         self.push_event("role started", Some(session.clone()));
                         self.selected = Some((project, session));
                     }
-                    Err(e) => self.push_event(&format!("role: {e}"), None),
+                    Err(e) => {
+                        self.push_event(&format!("role: {e}"), None);
+                        self.roles.failed.insert(role, e);
+                    }
                 }
                 refresh
             }
@@ -367,5 +374,28 @@ mod tests {
             let _ = app.update(Msg::Role(msg.clone()));
             assert_eq!(snap(&app), want, "{msg:?}");
         }
+    }
+
+    /// A failed start is kept on the role until the next start of it.
+    #[test]
+    fn a_start_error_stays_on_the_role_until_it_starts_again() {
+        let mut app = App::default();
+        let project = ProjectKey::local("/p");
+        app.roles.starting.insert("r".into());
+        let _ = app.update(Msg::Role(RoleMsg::Started {
+            project: project.clone(),
+            role: "r".into(),
+            result: Err("not a git repository".into()),
+        }));
+        assert!(app.roles.starting.is_empty());
+        assert_eq!(
+            app.roles.failed.get("r").map(String::as_str),
+            Some("not a git repository")
+        );
+        let _ = app.update(Msg::Role(RoleMsg::Start {
+            project,
+            role: "r".into(),
+        }));
+        assert!(app.roles.failed.is_empty());
     }
 }
