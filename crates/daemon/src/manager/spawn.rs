@@ -1,0 +1,331 @@
+//! Session start: profile command line, PTY spawn and session id discovery.
+
+use super::*;
+
+impl Manager {
+    pub(super) fn spawn_session(
+        &self,
+        name: &str,
+        profile: &Profile,
+        workdir: &str,
+        session_id: &str,
+        env: BTreeMap<String, String>,
+        fork_from: Option<&str>,
+    ) -> anyhow::Result<SessionInfo> {
+        if let Ok(s) = self.reg.get(name) {
+            if s.status() == Status::Running {
+                anyhow::bail!("session \"{name}\" already running");
+            }
+        }
+
+        let assignment = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
+            .ok()
+            .and_then(|d| serde_json::from_slice::<Assignment>(&d).ok());
+        // `workdir` keys the assignment file; the agent (and its conversation store) lives in cwd
+        let cwd = assignment
+            .as_ref()
+            .map_or(workdir.to_string(), |a| a.cwd().to_string());
+        let (session_id, cmdline) =
+            build_command(profile, session_id, fork_from, assignment.as_ref(), |sid| {
+                protoagent_core::detect::session_exists(profile, &cwd, sid)
+            })?;
+
+        let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in &profile.env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+        for (k, v) in env {
+            merged_env.insert(k, v);
+        }
+        // agent hooks (`protoagent notify`) report for this session, to this daemon: its home
+        // need not be the one the env names (a test's Manager)
+        merged_env.insert("PROTOAGENT_SESSION".into(), name.to_string());
+        merged_env.insert(
+            "PROTOAGENT_HOME".into(),
+            self.reg.home.to_string_lossy().into_owned(),
+        );
+
+        // id неизвестен и профиль его не назначает (opencode) — снимок до запуска
+        let discover_from = session_id
+            .is_empty()
+            .then(|| protoagent_core::detect::snapshot(profile, &cwd))
+            .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
+        let child = PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?;
+
+        let info = SessionInfo {
+            id: protoagent_core::store::new_id(),
+            name: name.to_string(),
+            cmd: cmdline.clone(),
+            workdir: workdir.to_string(),
+            status: Status::Running,
+            idle: crate::registry::reports_turns(&cmdline),
+            exit_code: 0,
+            pid: child.pid,
+            started_at: protoagent_protocol::now_rfc3339(),
+            finished_at: String::new(),
+            profile: Some(profile.name.clone()),
+            assignment_id: Some(name.to_string()),
+            agent_session_id: session_id.clone(),
+            mem_limit: session_budgets(profile, assignment.as_ref())
+                .memory_max
+                .filter(|m| protoagent_core::budgets::parse_size(m).is_some())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let session = Arc::new(Session::new(
+            name,
+            &profile.name,
+            &cmdline,
+            merged_env,
+            info,
+            Some(child),
+            &self.reg.logs_dir,
+        ));
+
+        if let Some(child) = session.child.lock().unwrap().as_ref() {
+            self.spawn_reader(&session, child, profile)?;
+        }
+
+        self.reg
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), Arc::clone(&session));
+        self.persist();
+        if let Some(marker) = discover_from {
+            self.spawn_discovery(&session, profile.clone(), marker, cwd);
+        }
+        Ok(session.snapshot())
+    }
+
+    /// Discovery session id в фоне (для всех клиентов и для resume-on-start).
+    /// Агент может завести сессию только после первого запроса — ждём до 10 мин.
+    /// Найденный id → в сессию (sessions.json) и в файл задания.
+    pub(super) fn spawn_discovery(
+        &self,
+        session: &Arc<Session>,
+        profile: Profile,
+        marker: protoagent_core::detect::Marker,
+        cwd: String,
+    ) {
+        let session = Arc::clone(session);
+        let reg = self.reg.clone();
+        let mgr_assign_lock = Arc::clone(&self.assign_lock);
+        std::thread::Builder::new()
+            .name(format!("discover-{}", session.name))
+            .spawn(move || {
+                let workdir = session.workdir.to_string_lossy().to_string();
+                let deadline = std::time::Instant::now() + Duration::from_secs(600);
+                let store = protoagent_core::store::Store::open_in(&reg.home, &workdir).ok();
+                let mut marker = marker;
+                // новый файл может оказаться разговором параллельного запуска —
+                // такой id пропускаем и ищем дальше
+                let sid = loop {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    let Ok(sid) = protoagent_core::detect::discover(&profile, &cwd, &marker, left)
+                    else {
+                        return;
+                    };
+                    let taken = reg.sid_taken(&sid, &session.name)
+                        || store.as_ref().is_some_and(|st| {
+                            st.list().unwrap_or_default().iter().any(|o| {
+                                o.agent_session_id == sid
+                                    && o.id != session.name
+                                    && o.name != session.name
+                            })
+                        });
+                    if !taken {
+                        break sid;
+                    }
+                    marker.known.push(sid);
+                };
+                // сессию за это время могли пересоздать (ensure) — пишем в актуальную
+                if let Ok(cur) = reg.get(&session.name) {
+                    cur.info.lock().unwrap().agent_session_id = sid.clone();
+                }
+                reg.persist();
+                if let Some(store) = store {
+                    let _guard = mgr_assign_lock.lock().unwrap();
+                    if let Ok(mut a) = store.get(&session.name) {
+                        if a.agent_session_id.is_empty() {
+                            a.agent_session_id = sid;
+                            let _ = store.save(&a);
+                            reg.projects_changed();
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+}
+
+/// The command line of a session start and the agent session id it runs under (empty: not
+/// known yet, discovery finds it). Pure: `session_exists` answers whether the agent has saved
+/// that session, so no PTY or agent files are needed to test it.
+fn build_command(
+    profile: &Profile,
+    session_id: &str,
+    fork_from: Option<&str>,
+    assignment: Option<&Assignment>,
+    session_exists: impl Fn(&str) -> bool,
+) -> anyhow::Result<(String, String)> {
+    let (session_id, mut cmdline, fresh) = match fork_from {
+        // форк: новый id даст агент, его найдёт discovery
+        Some(from) => (
+            String::new(),
+            profile.fork_cmd(from).ok_or_else(|| {
+                anyhow::anyhow!("profile \"{}\" cannot fork sessions", profile.name)
+            })?,
+            false,
+        ),
+        None => {
+            let sid = match session_id {
+                "" => profile.preassigned_id().unwrap_or_default(),
+                sid => sid.to_string(),
+            };
+            // resume только если агент успел сохранить сессию: назначенный заранее
+            // id без единого сообщения ещё не существует → обычный launch с тем же id
+            let resume = !sid.is_empty() && session_exists(&sid);
+            let cmd = if resume {
+                profile.resume_cmd(&sid)
+            } else {
+                profile.launch_cmd(&sid)
+            };
+            (sid, cmd, !resume)
+        }
+    };
+    // настройки запуска из задания (модель, effort, prompt) — до обёртки бюджетов
+    if let Some(a) = assignment {
+        cmdline += &a.cmd_suffix(fresh);
+    }
+    // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
+    cmdline =
+        protoagent_core::budgets::wrap_command(&cmdline, &session_budgets(profile, assignment));
+    Ok((session_id, cmdline))
+}
+
+/// The profile's budgets with the session's own memory limit, if it has one. The profile's
+/// `memory_high` goes with it: it could exceed the new limit.
+fn session_budgets(
+    profile: &Profile,
+    assignment: Option<&Assignment>,
+) -> protoagent_core::profiles::Budgets {
+    let mut budgets = profile.budgets.clone();
+    if let Some(a) = assignment.filter(|a| !a.mem_max.is_empty()) {
+        budgets.memory_max = Some(a.mem_max.clone());
+        budgets.memory_high = None;
+    }
+    budgets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::budgets::wrap_command;
+    use protoagent_core::profiles::claude_hooks;
+
+    fn claude() -> Profile {
+        Profile::builtin("claude").expect("builtin claude profile")
+    }
+
+    fn assignment() -> Assignment {
+        Assignment {
+            args: vec!["--model".into(), "opus".into()],
+            prompt: "do it".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The expected command line, wrapped the way this machine's budget mode wraps it.
+    fn wrapped(p: &Profile, cmd: &str) -> String {
+        wrap_command(cmd, &p.budgets)
+    }
+
+    #[test]
+    fn the_session_memory_limit_replaces_the_profile_one() {
+        let mut p = claude();
+        p.budgets.memory_max = Some("8G".into());
+        p.budgets.memory_high = Some("6G".into());
+        let mut a = assignment();
+        let kept = session_budgets(&p, Some(&a));
+        assert_eq!(kept.memory_max.as_deref(), Some("8G"));
+        assert_eq!(kept.memory_high.as_deref(), Some("6G"));
+        a.mem_max = "2G".into();
+        let own = session_budgets(&p, Some(&a));
+        assert_eq!(own.memory_max.as_deref(), Some("2G"));
+        assert_eq!(own.memory_high, None);
+    }
+
+    #[test]
+    fn resumes_an_existing_session() {
+        let p = claude();
+        let (sid, cmd) = build_command(&p, "abc", None, None, |s| s == "abc").unwrap();
+        assert_eq!(sid, "abc");
+        assert_eq!(
+            cmd,
+            wrapped(&p, &format!("claude --resume 'abc' {}", claude_hooks()))
+        );
+    }
+
+    #[test]
+    fn launches_with_the_given_id_when_not_saved_yet() {
+        let p = claude();
+        let (sid, cmd) = build_command(&p, "abc", None, None, |_| false).unwrap();
+        assert_eq!(sid, "abc");
+        assert_eq!(
+            cmd,
+            wrapped(&p, &format!("claude --session-id 'abc' {}", claude_hooks()))
+        );
+    }
+
+    #[test]
+    fn launches_with_an_assigned_id() {
+        let p = claude();
+        let (sid, cmd) = build_command(&p, "", None, None, |_| false).unwrap();
+        assert!(!sid.is_empty(), "the profile assigns the id");
+        assert_eq!(
+            cmd,
+            wrapped(
+                &p,
+                &format!("claude --session-id '{sid}' {}", claude_hooks())
+            )
+        );
+    }
+
+    #[test]
+    fn prompt_only_on_a_fresh_start() {
+        let p = claude();
+        let a = assignment();
+        let (_, fresh) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
+        assert_eq!(
+            fresh,
+            wrapped(
+                &p,
+                &format!(
+                    "claude --session-id 'abc' {} '--model' 'opus' 'do it'",
+                    claude_hooks()
+                )
+            )
+        );
+        let (_, resumed) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
+        assert_eq!(
+            resumed,
+            wrapped(
+                &p,
+                &format!("claude --resume 'abc' {} '--model' 'opus'", claude_hooks())
+            )
+        );
+        let (sid, forked) = build_command(&p, "", Some("src"), Some(&a), |_| true).unwrap();
+        assert_eq!(sid, "");
+        assert_eq!(
+            forked,
+            wrapped(
+                &p,
+                &format!(
+                    "claude --resume 'src' --fork-session {} '--model' 'opus'",
+                    claude_hooks()
+                )
+            )
+        );
+    }
+}
