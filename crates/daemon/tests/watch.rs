@@ -64,3 +64,64 @@ fn watch_pushes_session_changes() {
     manager.delete("w").unwrap();
     wait("deleted", &|l| status(l).is_none());
 }
+
+/// Every assignment write moves `projects_gen` on the watch within a second, so the window
+/// reloads a project when it changed instead of polling.
+#[test]
+fn watch_pushes_project_generation() {
+    use protoagent_core::client::daemon::{delete_assignment, new_assignment, update_assignment};
+    let home = common::temp_home("pa-watch-gen");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let workdir = home.join("work");
+    let agents = workdir.join(".protoagent").join("agents.d");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("idle.toml"),
+        "name = \"idle\"\nlaunch = \"sleep 100\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let wd = workdir.to_string_lossy().to_string();
+
+    let (tx, rx) = crossbeam_channel::unbounded::<Option<u64>>();
+    let mut watch = Connection::connect_to(&sock).unwrap().watch().unwrap();
+    std::thread::spawn(move || {
+        while let Ok(u) = watch.next_full() {
+            if tx.send(u.projects_gen).is_err() {
+                return;
+            }
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut gen = first.expect("a new daemon sends projects_gen");
+    let mut moved = |what: &str| loop {
+        let g = rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|_| panic!("gen did not move within 1 s: {what}"))
+            .unwrap();
+        if g != gen {
+            gen = g;
+            return;
+        }
+    };
+
+    let mut conn = Connection::connect_to(&sock).unwrap();
+    let spec = protoagent_protocol::NewAssignment {
+        name: "job".into(),
+        agent: "idle".into(),
+        ..Default::default()
+    };
+    let a = new_assignment(&mut conn, &wd, spec, false, None).unwrap();
+    moved("new");
+    let patch = protoagent_protocol::AssignmentPatch {
+        name: Some("job2".into()),
+        ..Default::default()
+    };
+    update_assignment(&mut conn, &wd, &a.id, patch).unwrap();
+    moved("update");
+    delete_assignment(&mut conn, &wd, &a.id).unwrap();
+    moved("delete");
+    let _ = std::fs::remove_dir_all(&home);
+}

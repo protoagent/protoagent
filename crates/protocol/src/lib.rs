@@ -492,6 +492,10 @@ pub struct GithubHead {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsUpdate {
     pub sessions: Vec<SessionInfo>,
+    /// Generation of project data (assignment files, artifacts, session set); moves on every
+    /// change the daemon makes. `None` from a daemon that predates it: the client polls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_gen: Option<u64>,
 }
 
 /// `Response::code`: the named session does not exist (deleted from the CLI or another window).

@@ -8,8 +8,11 @@ use std::collections::BTreeMap;
 /// Daemon messages, `Msg::Daemon`.
 #[derive(Debug, Clone)]
 pub enum DaemonMsg {
-    /// the periodic file poll
+    /// the 2 s timer; reloads projects only from a daemon that does not push changes, and
+    /// every `SAFETY_TICKS` ticks in a focused window (agent transcripts, branches)
     Tick,
+    /// a node's daemon changed project data (`SessionsUpdate::projects_gen`)
+    ProjectsChanged(NodeId, u64),
     /// session list pushed by a node's daemon watch; None — the daemon is unreachable
     Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
     HomeLoaded(NodeId, HomeData),
@@ -39,7 +42,13 @@ pub struct NodeView {
     pub notify_seen: HashMap<String, notify::Seen>,
     /// GitHub as the node sees it, with its own token (`app/gh.rs`)
     pub gh: Gh,
+    /// the last project generation the watch pushed; None — the daemon is down or too old to
+    /// push it, so its projects are polled every tick
+    pub projects_gen: Option<u64>,
 }
+
+/// Ticks (2 s each) between safety reloads of a daemon that pushes changes: 30 s.
+pub const SAFETY_TICKS: u32 = 15;
 
 impl App {
     /// The node a key names. Only the local node exists yet; a key of a node the window does
@@ -76,26 +85,53 @@ impl App {
         tasks
     }
 
+    /// The tick reloads projects: some node does not push changes, or the safety reload of a
+    /// focused window is due.
+    fn reload_due(&mut self) -> bool {
+        self.ticks = self.ticks.wrapping_add(1);
+        self.nodes.values().any(|n| n.projects_gen.is_none())
+            || (self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS))
+    }
+
+    /// Reloads the cards of every node and the open projects.
+    fn reload(&mut self) -> Task<Msg> {
+        let mut tasks = self.load_homes();
+        if let Some(p) = self.current_project() {
+            tasks.push(self.refresh(&p));
+        }
+        if let Some((p, _)) = &self.selected {
+            if Some(p) != self.current_project().as_ref() {
+                tasks.push(self.refresh(p));
+            }
+        }
+        Task::batch(tasks)
+    }
+
     pub(crate) fn handle_daemon(&mut self, msg: DaemonMsg) -> Task<Msg> {
         match msg {
             DaemonMsg::Tick => {
-                let mut tasks = self.load_homes();
-                if let Some(p) = self.current_project() {
-                    tasks.push(self.refresh(&p));
+                if self.reload_due() {
+                    self.reload()
+                } else {
+                    Task::none()
                 }
-                if let Some((p, _)) = &self.selected {
-                    if Some(p) != self.current_project().as_ref() {
-                        tasks.push(self.refresh(p));
-                    }
-                }
-                Task::batch(tasks)
             }
+            DaemonMsg::ProjectsChanged(node, gen) => match self.nodes.get_mut(&node) {
+                Some(n) if n.projects_gen != Some(gen) => {
+                    n.projects_gen = Some(gen);
+                    self.reload()
+                }
+                _ => Task::none(),
+            },
             DaemonMsg::Sessions(node, list) => {
                 // a node the window no longer holds: its watch is about to end
                 let Some(n) = self.nodes.get_mut(&node) else {
                     return Task::none();
                 };
                 n.ok = list.is_some();
+                if list.is_none() {
+                    n.projects_gen = None; // back to polling until the watch is back
+                }
                 n.sessions = list.unwrap_or_default();
                 self.notify_transitions(&node);
                 let Some(n) = self.nodes.get_mut(&node) else {
@@ -175,5 +211,23 @@ mod tests {
         let gone = NodeId::new("gone");
         let _ = app.handle_daemon(DaemonMsg::Sessions(gone.clone(), Some(Vec::new())));
         assert!(!app.node(&gone).ok && app.nodes.len() == 2);
+    }
+
+    #[test]
+    fn projects_reload_on_push_and_slowly_otherwise() {
+        let mut app = App::default();
+        // an old daemon (no generation): every tick reloads, as before
+        assert!(app.reload_due() && app.reload_due());
+        let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(NodeId::local(), 7));
+        assert_eq!(app.local().projects_gen, Some(7));
+        // a pushing daemon: only the safety reload, every SAFETY_TICKS ticks, focused only
+        app.ticks = 0;
+        let due = (0..SAFETY_TICKS * 2).filter(|_| app.reload_due()).count();
+        assert_eq!(due, 2);
+        app.window_focused = false;
+        assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
+        // the watch dropped: polling again
+        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), None));
+        assert!(app.reload_due());
     }
 }

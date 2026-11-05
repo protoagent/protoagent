@@ -299,6 +299,8 @@ pub struct Registry {
     persist_lock: Arc<Mutex<()>>,
     /// generation of the session list; watchers wait on it (`notify`, `wait_change`)
     changes: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    /// generation of project data clients cache (`SessionsUpdate::projects_gen`)
+    projects_gen: Arc<AtomicU64>,
 }
 
 impl Registry {
@@ -311,6 +313,7 @@ impl Registry {
             shutdown: Arc::new(AtomicBool::new(false)),
             persist_lock: Arc::new(Mutex::new(())),
             changes: Arc::default(),
+            projects_gen: Arc::default(),
         }
     }
 
@@ -319,6 +322,16 @@ impl Registry {
         let (gen, cv) = &*self.changes;
         *gen.lock().unwrap() += 1;
         cv.notify_all();
+    }
+
+    /// Project data changed (an assignment file, artifacts, the session set): watchers reload.
+    pub fn projects_changed(&self) {
+        self.projects_gen.fetch_add(1, Ordering::SeqCst);
+        self.notify();
+    }
+
+    pub fn projects_gen(&self) -> u64 {
+        self.projects_gen.load(Ordering::SeqCst)
     }
 
     /// Waits until the generation moves past `seen` or `timeout` passes; returns the current one.
@@ -338,7 +351,7 @@ impl Registry {
 
     pub fn persist_now(&self) {
         // every change to the registry ends in a persist: watchers learn about it here
-        self.notify();
+        self.projects_changed();
         let _guard = self.persist_lock.lock().unwrap();
         let mut infos: Vec<SessionInfo> = {
             let reg = self.sessions.lock().unwrap();
