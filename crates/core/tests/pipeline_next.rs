@@ -73,12 +73,16 @@ fn new_run(steps: Vec<Step>) -> Run {
             StepRun {
                 attempt: 0,
                 state: StepState::Pending,
+                pending_input: None,
+                prev_assignment: None,
             };
             n
         ],
         history: vec![],
         created_at: T0.into(),
         now: String::new(),
+        held_secs: 0,
+        held_since: String::new(),
     }
 }
 
@@ -178,7 +182,7 @@ fn linear_agent_gate_run_to_done() {
         panic!("{acts:?}")
     };
     assert_eq!(spec.agent, "claude");
-    assert_eq!(spec.name, "p: plan");
+    assert_eq!(spec.name, "p·r1: plan");
     assert!(!spec.worktree);
     assert_eq!(
         spec.args,
@@ -282,10 +286,8 @@ fn run_step_fails_twice_then_passes() {
                 },
             ]
         );
-        let Action::Input { assignment, text } = &acts[2] else {
-            panic!("{acts:?}")
-        };
-        assert_eq!(assignment, &a(0));
+        assert_eq!(acts.len(), 2, "Input waits for an idle session: {acts:?}");
+        let text = r2.steps[0].pending_input.as_deref().unwrap_or_default();
         assert!(text.contains(&format!(
             "/w/.protoagent/runs/r1/feedback-code-{attempt}.md"
         )));
@@ -295,7 +297,7 @@ fn run_step_fails_twice_then_passes() {
         assert_eq!(r2.state, RunState::Running);
         seen.push((r2.clone(), handoff(0)));
         let (r3, acts) = drive(&r2, handoff(0));
-        assert_eq!(kinds(&acts), ["create"]);
+        assert_eq!(kinds(&acts), ["open"]);
         r = r3;
     }
     let (r, _) = drive(&r, exited(1, 0));
@@ -439,7 +441,7 @@ fn step_timeout_stops_and_fails() {
 
     let after = Event::Now("2026-11-05T10:20:00Z".into());
     let (r2, acts) = next(&r1, &after);
-    assert_eq!(kinds(&acts), ["stop", "feedback", "open", "input"]);
+    assert_eq!(kinds(&acts), ["stop", "feedback", "open"]);
     assert_eq!(acts[0], Action::Stop { assignment: a(1) });
     assert!(
         matches!(&acts[1], Action::WriteFeedback { reason, .. } if reason == "timeout after 20 min")
@@ -488,7 +490,7 @@ fn gate_reject_returns_or_pauses() {
         reason: "too vague".into(),
     };
     let (b, acts) = drive(&r, rej.clone());
-    assert_eq!(kinds(&acts), ["feedback", "open", "input"]);
+    assert_eq!(kinds(&acts), ["feedback", "open"]);
     assert_eq!(b.cursor, 0);
     assert_eq!(b.steps[0].attempt, 1);
     assert_eq!(b.steps[1].state, StepState::Pending);
@@ -730,4 +732,178 @@ fn history_is_capped() {
     let (r, _) = next(&r, &Event::Pause);
     assert_eq!(r.history.len(), 500);
     assert_eq!(r.history.last().map(|h| h.event.as_str()), Some("paused"));
+}
+
+fn at(min: i64) -> Event {
+    Event::Now(format!(
+        "2026-11-05T{:02}:{:02}:00Z",
+        10 + min / 60,
+        min % 60
+    ))
+}
+
+fn idle(i: usize) -> Event {
+    Event::Session {
+        assignment: a(i),
+        alive: true,
+        idle: true,
+        waiting: false,
+        exit_code: None,
+    }
+}
+
+#[test]
+fn pause_does_not_burn_deadlines() {
+    let mut r = new_run(vec![agent("a")]);
+    r.pipeline.max_minutes = 600;
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = next(&r, &at(10));
+    let (r, _) = next(&r, &Event::Pause);
+    let (r, _) = next(&r, &at(310));
+    let (r, _) = next(&r, &Event::Resume);
+    assert_eq!(r.held_secs, 300 * 60);
+    assert!(r.held_since.is_empty());
+    assert_eq!(
+        r.steps[0].state,
+        StepState::Running {
+            assignment: a(0),
+            since: "2026-11-05T15:00:00Z".into()
+        }
+    );
+    let (r, acts) = next(&r, &at(311));
+    assert_eq!(r.state, RunState::Running, "{acts:?}");
+    assert!(acts.is_empty());
+    // the step's own 120 min still count, from its shifted since
+    let (r, acts) = next(&r, &at(300 + 120));
+    assert_eq!(kinds(&acts), ["stop", "notify"]);
+    assert_eq!(r.state, RunState::Paused);
+}
+
+#[test]
+fn open_gate_does_not_burn_the_run_deadline() {
+    let mut r = new_run(vec![cmd("a", "x"), gate("ok"), agent("b")]);
+    r.pipeline.max_minutes = 60;
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, exited(0, 0));
+    assert_eq!(r.held_since, T0);
+    let (r, acts) = next(&r, &at(300));
+    assert_eq!(r.state, RunState::Running, "{acts:?}");
+    let (r, acts) = drive(&r, Event::Approve);
+    assert_eq!(kinds(&acts), ["create"]);
+    assert_eq!(r.held_secs, 300 * 60);
+    let (r, acts) = next(&r, &at(330));
+    assert_eq!(r.state, RunState::Running, "{acts:?}");
+    let (r, _) = next(&r, &at(360));
+    assert_eq!(r.state, RunState::Failed);
+}
+
+#[test]
+fn feedback_input_waits_for_an_idle_session() {
+    let r = new_run(vec![agent("code"), on_fail(cmd("test", "t"), "code", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, acts) = drive(&r, exited(1, 1));
+    assert!(!kinds(&acts).contains(&"input"));
+    let session = |idle, waiting| Event::Session {
+        assignment: a(0),
+        alive: true,
+        idle,
+        waiting,
+        exit_code: None,
+    };
+    for ev in [session(false, false), session(true, true)] {
+        assert_eq!(next(&r, &ev), (r.clone(), vec![]), "{ev:?}");
+    }
+    let (r2, acts) = next(&r, &idle(0));
+    assert_eq!(kinds(&acts), ["input"]);
+    assert_eq!(r2.steps[0].pending_input, None);
+    assert_eq!(next(&r2, &idle(0)), (r2.clone(), vec![]));
+}
+
+#[test]
+fn loops_reuse_one_assignment_per_step() {
+    let r = new_run(vec![
+        agent("code"),
+        cmd("lint", "l"),
+        on_fail(cmd("test", "t"), "code", 5),
+    ]);
+    let (mut r, acts) = drive(&r, Event::Recover);
+    let mut created = kinds(&acts).iter().filter(|k| **k == "create").count();
+    for _ in 0..3 {
+        for ev in [handoff(0), exited(1, 0), exited(2, 1)] {
+            let (r2, acts) = drive(&r, ev);
+            created += kinds(&acts).iter().filter(|k| **k == "create").count();
+            r = r2;
+        }
+    }
+    assert_eq!(created, 3);
+    assert_eq!(r.steps[0].attempt, 3);
+}
+
+#[test]
+fn step_name_carries_the_run() {
+    let mut r = new_run(vec![cmd("lint", "l")]);
+    r.id = "abcdef".into();
+    let (_, acts) = next(&r, &Event::Recover);
+    let Action::CreateStep { spec, .. } = &acts[0] else {
+        panic!("{acts:?}")
+    };
+    assert_eq!(spec.name, "p·abcd: lint");
+}
+
+/// Every event of the table, in each live state: applying it twice leaves the run as once.
+#[test]
+fn every_event_is_idempotent() {
+    let base = new_run(vec![
+        agent("code"),
+        gate("ok"),
+        on_fail(cmd("test", "t"), "code", 3),
+    ]);
+    let (r0, _) = drive(&base, Event::Recover);
+    let (r0, _) = next(&r0, &at(5));
+    let (gate_r, _) = drive(&r0, handoff(0));
+    let (test_r, _) = drive(&gate_r, Event::Approve);
+    // test fails → back to code with feedback pending
+    let (fed, _) = drive(&test_r, exited(2, 1));
+    let (paused, _) = next(&r0, &Event::Pause);
+    let (paused_gate, _) = next(&gate_r, &Event::Pause);
+    // attempts used up → the failed step pauses the run
+    let mut spent = test_r.clone();
+    spent.steps[0].attempt = 3;
+    let (failed, _) = drive(&spent, exited(2, 1));
+    assert_eq!(failed.state, RunState::Paused);
+    let states = [r0, gate_r, test_r, fed, paused, paused_gate, failed];
+    let mut evs = vec![
+        Event::Approve,
+        Event::Reject {
+            reason: "no".into(),
+        },
+        Event::Retry,
+        Event::Skip,
+        Event::Pause,
+        Event::Resume,
+        Event::Abort,
+        Event::Recover,
+        at(30),
+        at(600),
+    ];
+    for i in 0..3 {
+        evs.extend([
+            handoff(i),
+            idle(i),
+            exited(i, 0),
+            exited(i, 1),
+            Event::Blocked {
+                assignment: a(i),
+                reason: "x".into(),
+            },
+        ]);
+    }
+    for r in &states {
+        for ev in &evs {
+            let (once, _) = next(r, ev);
+            let (twice, _) = next(&once, ev);
+            assert_eq!(once, twice, "{ev:?} at {:?}", r.steps[r.cursor].state);
+        }
+    }
 }

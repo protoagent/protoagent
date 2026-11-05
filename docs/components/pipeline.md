@@ -191,7 +191,9 @@ watcher thread: reg.wait_change → Changed ────┼───────
   у хука CLI есть 1 с (`cli/src/main.rs`). Очередь полна → ответ-ошибка. Handoff при этом не
   теряется: файл лежит на диске, и движок сверяет его при следующем `Stop` или `Changed`.
 - **Таймеры:** `recv_timeout(до ближайшего дедлайна)`; дедлайны считаются из `run.json`
-  (`since + timeout`, `created_at + max_minutes`).
+  (`since + timeout`, `created_at + max_minutes + held_secs`). Пауза и открытый gate «держат»
+  часы прогона (`held_since`): при `Resume` / `Approve` / `Reject` / `Retry` / `Skip` время
+  удержания прибавляется к `held_secs` и сдвигает `since` текущего шага.
 - **Выходы сессий:** watcher-поток ждёт `reg.wait_change` и отправляет `Event::Changed`. Движок
   сверяет `status` и `exit_code` сессий своих прогонов. Поллинга нет.
 - **Двухфазный старт шага:**
@@ -286,6 +288,9 @@ pub struct Run {
     pub steps: Vec<StepRun>,          // same length as pipeline.steps
     pub history: Vec<HistoryItem>,    // capped at 500
     pub created_at: String,
+    #[serde(default)] pub now: String,          // the last Event::Now; next reads no clock
+    #[serde(default)] pub held_secs: i64,       // time held (paused / at a gate) so far
+    #[serde(default)] pub held_since: String,   // start of the current hold; empty: none
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +303,10 @@ pub struct StepRun {
     pub attempt: u32,
     #[serde(flatten)]
     pub state: StepState,
+    /// feedback for the session; sent as Input on the first idle && !waiting Session, then cleared
+    #[serde(default)] pub pending_input: Option<String>,
+    /// assignment of an earlier pass; a return resets the step to Pending, start reopens it
+    #[serde(default)] pub prev_assignment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -474,8 +483,11 @@ JSON.
 - Идемпотентность: `Handoff` / `Session` для задания, которое не является текущим `Running`
   шагом, — no-op без действий. Поэтому повтор события после краха безопасен.
 - Возврат: `on_fail` → `WriteFeedback` + шаг назад. Шаги между целью и текущим сбрасываются в
-  `Pending`. Цель — agent с живой сессией → `Input` («check failed, read {feedback}»), иначе
-  `OpenStep` (resume).
+  `Pending`, их прежнее задание запоминается в `prev_assignment`, и повторный старт открывает его
+  (`OpenStep`), а не создаёт новое. Цель — agent с живой сессией → текст «check failed, read
+  {feedback}» кладётся в `pending_input`; `next` отдаёт его `Input` на первом
+  `Session { alive, idle, !waiting }` этого шага. Своей очереди у движка нет, крах её не теряет.
+- Имя задания шага: `"{pipeline}·{run_id[..4]}: {step}"`.
 - Время приходит только через `Event::Now`; `next` часы не читает.
 
 **Тесты** (таблица «события → ожидаемые состояния и действия», без IO):
