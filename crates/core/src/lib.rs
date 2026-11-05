@@ -21,6 +21,7 @@ pub mod extract;
 pub mod github;
 pub mod menu;
 pub mod paths;
+pub mod pipeline;
 pub mod profiles;
 pub mod project;
 pub mod roles;
