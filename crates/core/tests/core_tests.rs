@@ -806,3 +806,11 @@ fn subagent_counts_total_and_recently_written() {
         (0, 0)
     );
 }
+
+#[test]
+fn sh_is_not_pickable() {
+    use protoagent_core::profiles::{pickable, Profile};
+    let p = |n: &str| Profile::builtin(n).expect("builtin");
+    assert!(!pickable(&p("sh")));
+    assert!(pickable(&p("claude")) && pickable(&p("opencode")));
+}

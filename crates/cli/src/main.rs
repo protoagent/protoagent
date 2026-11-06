@@ -507,6 +507,11 @@ fn new(
         // the daemon has its own cwd: send an absolute path
         abs_path(&workdir)?
     };
+    if protoagent_core::profiles::Profile::builtin(&agent)
+        .is_some_and(|p| !protoagent_core::profiles::pickable(&p))
+    {
+        bail!("`{agent}` runs pipeline steps only; pick another agent");
+    }
     let short = new_short();
     let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
     let spec = protoagent_protocol::NewAssignment {

@@ -119,6 +119,11 @@ kind = "none"
 /// Profiles that exist without any `agents.d` file.
 pub const BUILTIN: [&str; 3] = ["claude", "opencode", "sh"];
 
+/// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
+pub fn pickable(p: &Profile) -> bool {
+    p.name != "sh"
+}
+
 impl Profile {
     pub fn builtin(name: &str) -> Option<Profile> {
         let toml = match name {

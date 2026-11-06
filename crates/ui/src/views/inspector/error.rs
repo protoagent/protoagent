@@ -144,6 +144,7 @@ mod tests {
             mem_max: None,
             detects: true,
             forks: true,
+            pickable: true,
         }];
         let mut a = Assignment {
             agent: "claude".into(),

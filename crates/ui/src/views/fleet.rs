@@ -1005,7 +1005,12 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
     let names: Vec<String> = app
         .states
         .values()
-        .flat_map(|p| p.profiles.iter().map(|x| x.name.clone()))
+        .flat_map(|p| {
+            p.profiles
+                .iter()
+                .filter(|x| x.pickable)
+                .map(|x| x.name.clone())
+        })
         .chain([app.new_agent.clone()])
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()

@@ -79,6 +79,9 @@ fn edit<T>(workdir: &str, f: impl FnOnce(&mut Vec<Role>) -> T) -> Result<T> {
 /// Saves the fields of the editor: `r.id` empty adds a role. Star and the last run are not in
 /// the editor and stay. Returns the role's id.
 pub fn save(workdir: &str, mut r: Role) -> Result<String> {
+    if crate::profiles::Profile::builtin(&r.agent).is_some_and(|p| !crate::profiles::pickable(&p)) {
+        anyhow::bail!("a role cannot use the `{}` agent", r.agent);
+    }
     edit(workdir, |list| {
         if r.id.is_empty() {
             r.id = crate::store::new_id();
