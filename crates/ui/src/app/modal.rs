@@ -14,6 +14,10 @@ pub enum ModalMsg {
         session: SessionKey,
         name: String,
     },
+    Rename {
+        project: ProjectKey,
+        session: SessionKey,
+    },
     Budget {
         project: ProjectKey,
         session: SessionKey,
@@ -45,6 +49,20 @@ impl App {
                     session,
                 });
                 // the suggested name is selected: typing replaces it
+                modal_focus().chain(iced::widget::operation::select_all(modal::INPUT_ID))
+            }
+            ModalMsg::Rename { project, session } => {
+                self.row_menu = None;
+                // the shown title, so editing starts from what the user sees
+                let name = (self.states.get(&project))
+                    .and_then(|p| Some((p, p.assignments.iter().find(|a| a.id == session.id)?)))
+                    .map(|(p, a)| crate::views::session_label(p, a).0)
+                    .unwrap_or_else(|| self.name_of(&session));
+                self.fields = modal::Fields {
+                    name,
+                    ..Default::default()
+                };
+                self.modal = Some(modal::Kind::Rename { project, session });
                 modal_focus().chain(iced::widget::operation::select_all(modal::INPUT_ID))
             }
             ModalMsg::Delete {

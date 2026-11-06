@@ -29,6 +29,10 @@ pub enum Kind {
         session: SessionKey,
         name: String,
     },
+    Rename {
+        project: ProjectKey,
+        session: SessionKey,
+    },
     Budget {
         project: ProjectKey,
         session: SessionKey,
@@ -171,6 +175,7 @@ pub fn view<'a>(
             session,
             dest,
         } => pin_body(project, session, dest, f),
+        Kind::Rename { project, session } => rename_body(project, session, f),
         Kind::Merge {
             node,
             url,
@@ -267,6 +272,30 @@ fn pin_body<'a>(
         ]
         .spacing(SP1),
         buttons("Cancel", btn("Pin", B::Primary, false, None, submit).into()),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn rename_body<'a>(project: &ProjectKey, session: &SessionKey, f: &Fields) -> Element<'a, Msg> {
+    let submit = Msg::Session(SessionMsg::Rename {
+        project: project.clone(),
+        session: session.clone(),
+        title: f.name.clone(),
+    });
+    column![
+        semi("Rename session", T_TITLE, FG),
+        column![
+            label("Title (empty: the conversation's own title)"),
+            input("", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
+                .id(INPUT_ID)
+                .on_submit(submit.clone()),
+        ]
+        .spacing(SP1),
+        buttons(
+            "Cancel",
+            btn("Rename", B::Primary, false, None, submit).into()
+        ),
     ]
     .spacing(SP3)
     .into()

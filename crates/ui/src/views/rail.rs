@@ -315,11 +315,25 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             session: session.clone(),
         }))
         .on_exit(Msg::Drag(DragMsg::SessExit(session.clone())))
-        .on_release(Msg::Drag(DragMsg::SessRelease { project, session }));
+        .on_release(Msg::Drag(DragMsg::SessRelease {
+            project,
+            session: session.clone(),
+        }));
     if app.drag.sess.is_some() {
         drag = drag.interaction(iced::mouse::Interaction::Grabbing);
     }
-    Stack::with_children([row, drag.into()]).into()
+    let at = (session.clone(), crate::app::MenuAt::Rail);
+    drag = drag.on_right_press(Msg::View(ViewMsg::RowMenu(Some(at.clone()))));
+    // the menu needs the loaded project; the rail's copy of a remote one has no state yet
+    let menu = (app.row_menu.as_ref() == Some(&at))
+        .then(|| app.find(&session))
+        .flatten()
+        .map(|(p, a)| super::project::row_menu(p, a, &a.effective_status(&p.daemon_status)));
+    crate::w::popover(
+        Stack::with_children([row, drag.into()]),
+        menu,
+        Msg::View(ViewMsg::RowMenu(None)),
+    )
 }
 
 #[cfg(test)]

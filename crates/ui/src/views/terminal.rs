@@ -153,6 +153,26 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         .align_y(Alignment::Center)
         .into(),
     };
+    let at = Some((key.clone(), crate::app::MenuAt::Head));
+    let open = app.row_menu == at;
+    let menu = open
+        .then(|| app.find(key))
+        .flatten()
+        .map(|(p, a)| super::project::row_menu(p, a, &a.effective_status(&p.daemon_status)));
+    let more = crate::w::popover(
+        btn(
+            "⋯",
+            Kind::Quiet,
+            false,
+            None,
+            Msg::View(ViewMsg::RowMenu(if open { None } else { at })),
+        )
+        .width(protoagent_ui_lib::theme::H_CTL)
+        .padding(0),
+        menu,
+        Msg::View(ViewMsg::RowMenu(None)),
+    );
+    let head = row![container(head).width(Length::Fill), more].align_y(Alignment::Center);
     container(head)
         .width(Length::Fill)
         .height(HEAD_H)

@@ -575,6 +575,9 @@ pub struct AssignmentPatch {
     /// pin: the role this session now belongs to
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Rename: the shown title; empty goes back to the conversation's title
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// A session branch in [`Request::Github`]: the PRs opened from `branch` of the checkout `cwd`.
