@@ -19,6 +19,8 @@ pub struct ProfileInfo {
     pub detects: bool,
     /// умеет продолжить чужой разговор копией (шаблон `fork`)
     pub forks: bool,
+    /// offered in agent pickers (`profiles::pickable`)
+    pub pickable: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -247,6 +249,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
             detects: p.detect.kind != protoagent_core::profiles::DetectKind::None
                 || p.launch.contains("{session_id}"),
             forks: !p.fork.is_empty(),
+            pickable: protoagent_core::profiles::pickable(&p),
             mem_max: p
                 .budgets
                 .memory_max

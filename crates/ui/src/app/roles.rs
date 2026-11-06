@@ -94,7 +94,13 @@ impl App {
                 let agents: Vec<String> = self
                     .states
                     .get(&project)
-                    .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
+                    .map(|p| {
+                        p.profiles
+                            .iter()
+                            .filter(|x| x.pickable)
+                            .map(|x| x.name.clone())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 self.fields = match r {
                     Some(r) => modal::Fields {

@@ -61,6 +61,7 @@ impl Manager {
             if !spec.role.is_empty() && step.is_none() {
                 let live = store.list()?.into_iter().find(|a| {
                     a.role == spec.role
+                        && a.run.is_empty()
                         && self.reg.get(&a.id).is_ok_and(|s| {
                             matches!(s.status(), Status::Running | Status::Restarting)
                         })

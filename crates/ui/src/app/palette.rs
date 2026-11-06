@@ -146,7 +146,13 @@ impl App {
         let agents: Vec<String> = self
             .states
             .get(here)
-            .map(|p| p.profiles.iter().map(|x| x.name.clone()).collect())
+            .map(|p| {
+                p.profiles
+                    .iter()
+                    .filter(|x| x.pickable)
+                    .map(|x| x.name.clone())
+                    .collect()
+            })
             .unwrap_or_else(|| vec!["claude".into(), "opencode".into()]);
         for agent in agents {
             items.push(Item {

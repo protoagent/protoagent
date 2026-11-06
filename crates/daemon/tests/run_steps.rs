@@ -76,6 +76,17 @@ fn run_step_assignments() {
     assert_eq!(status(&a1.id).status, Status::Running);
     assert_eq!(status(&a2.id).status, Status::Running);
 
+    // a role's own session is not one of its live run steps (#191)
+    let own = NewAssignment {
+        name: "own".into(),
+        agent: "probe".into(),
+        role: "r1".into(),
+        ..Default::default()
+    };
+    let own = manager.assignment_new(wd, own, true, None).unwrap();
+    assert!(own.run.is_empty() && own.id != a2.id, "{own:?}");
+    manager.assignment_delete(wd, &own.id).unwrap();
+
     // deleting a step keeps the run's (clean, removable) worktree
     manager.assignment_delete(wd, &a1.id).unwrap();
     assert!(store.get(&a1.id).is_err());

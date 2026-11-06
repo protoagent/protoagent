@@ -276,7 +276,12 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
 /// `.newbar`: agent, launch settings and their summary, Start.
 fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    let names: Vec<String> = p.profiles.iter().map(|x| x.name.clone()).collect();
+    let names: Vec<String> = p
+        .profiles
+        .iter()
+        .filter(|x| x.pickable)
+        .map(|x| x.name.clone())
+        .collect();
     let selected = Some(app.new_agent.clone()).filter(|a| names.contains(a));
     let agent = pick_list(names, selected, |m| Msg::View(ViewMsg::SetAgent(m)))
         .placeholder("agent")
