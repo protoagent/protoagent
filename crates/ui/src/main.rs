@@ -53,6 +53,8 @@ pub enum Screen {
     Settings(SettingsPage),
     /// a machine of the fleet: its gauges, facts and sessions
     Node(NodeId),
+    /// a pipeline run of a project, by run id
+    Run(ProjectKey, String),
 }
 
 /// Sections of the settings screen. A new one: a variant here, then its label and body in
@@ -336,7 +338,7 @@ impl App {
     /// Проект текущего экрана (для терминала — его проект).
     pub fn current_project(&self) -> Option<ProjectKey> {
         match &self.screen {
-            Screen::Project(p) | Screen::Prs(p, _) => Some(p.clone()),
+            Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) => Some(p.clone()),
             Screen::Terminal => self.ws.focused().map(|t| t.project.clone()),
             Screen::Home | Screen::Settings(_) | Screen::Node(_) => None,
         }

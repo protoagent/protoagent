@@ -51,8 +51,10 @@ impl App {
             Screen::Home | Screen::Settings(_) | Screen::Node(_) => SavedScreen::Home,
             // shortcut: ui.json holds local paths only, so a node's screens reopen as Home;
             // give its entries a node field when reopening them matters
-            Screen::Project(p) | Screen::Prs(p, _) if !p.node.is_local() => SavedScreen::Home,
-            Screen::Project(p) | Screen::Prs(p, _) => SavedScreen::Project {
+            Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) if !p.node.is_local() => {
+                SavedScreen::Home
+            }
+            Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) => SavedScreen::Project {
                 path: p.path.clone(),
             },
             Screen::Terminal => SavedScreen::Terminal {

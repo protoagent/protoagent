@@ -65,7 +65,8 @@ impl App {
                 }
                 state.set_sessions(&self.node(&key.node).sessions);
                 self.states.insert(key.clone(), state);
-                if navigate {
+                // a run of this project opened while it loaded stays open
+                if navigate && !matches!(&self.screen, Screen::Run(k, _) if *k == key) {
                     self.screen = Screen::Project(key);
                     self.selected = None;
                 }
