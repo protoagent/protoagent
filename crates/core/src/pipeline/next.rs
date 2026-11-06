@@ -6,6 +6,7 @@
 
 use super::{Action, Event, HistoryItem, Run, RunState, StepKind, StepState};
 use crate::roles::{claude_only, Role};
+use crate::time::secs;
 use protoagent_protocol::NewAssignment;
 
 /// Appended to the prompt of an agent step; `{run_dir}` and `{step}` are filled in.
@@ -553,35 +554,7 @@ impl Step {
     }
 }
 
-/// RFC 3339 (`2026-10-23T17:06:41+02:00`, `...Z`) → unix seconds.
-// shortcut: a copy of ui::data::parse_rfc3339; move it to core when a second core caller needs it
-fn secs(s: &str) -> Option<i64> {
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    let rest = s
-        .get(19..)?
-        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    let off = match rest.as_bytes().first() {
-        Some(b'+') | Some(b'-') if rest.len() >= 6 => {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            sign * (rest.get(1..3)?.parse::<i64>().ok()? * 3600
-                + rest.get(4..6)?.parse::<i64>().ok()? * 60)
-        }
-        _ => 0,
-    };
-    // days_from_civil (Howard Hinnant)
-    let y2 = if mo <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + mi * 60 + se - off)
-}
-
-/// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ`; the inverse of [`secs`].
+/// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ`; the inverse of [`crate::time::secs`].
 fn rfc3339(t: i64) -> String {
     // civil_from_days (Howard Hinnant)
     let (days, sod) = (t.div_euclid(86_400), t.rem_euclid(86_400));
@@ -607,22 +580,22 @@ mod tests {
             "2024-02-29T23:59:59Z",
             "1999-12-31T00:00:01Z",
         ] {
-            assert_eq!(super::secs(s).map(super::rfc3339).as_deref(), Some(s));
+            assert_eq!(crate::time::secs(s).map(super::rfc3339).as_deref(), Some(s));
         }
     }
 
     #[test]
     fn secs_offsets() {
         assert_eq!(
-            super::secs("2026-11-05T10:00:00Z"),
-            super::secs("2026-11-05T12:00:00+02:00")
+            crate::time::secs("2026-11-05T10:00:00Z"),
+            crate::time::secs("2026-11-05T12:00:00+02:00")
         );
         assert_eq!(
-            super::secs("2026-11-05T10:30:00Z")
-                .zip(super::secs("2026-11-05T10:00:00Z"))
+            crate::time::secs("2026-11-05T10:30:00Z")
+                .zip(crate::time::secs("2026-11-05T10:00:00Z"))
                 .map(|(a, b)| a - b),
             Some(1800)
         );
-        assert_eq!(super::secs("garbage"), None);
+        assert_eq!(crate::time::secs("garbage"), None);
     }
 }

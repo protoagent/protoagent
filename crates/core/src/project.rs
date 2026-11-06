@@ -74,6 +74,12 @@ pub struct ProjectSnapshot {
     /// the folder is inside a git work tree (a role may then start in its own worktree)
     #[serde(default)]
     pub git: bool,
+    /// pipeline runs of the project, newest first
+    #[serde(default)]
+    pub runs: Vec<crate::pipeline::Run>,
+    /// `.protoagent/pipelines/*.toml` by file stem; `Err` holds why the file was rejected
+    #[serde(default)]
+    pub pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)>,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -149,9 +155,15 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .iter()
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
+    let roles = crate::roles::load(&abs);
     Ok(ProjectSnapshot {
         profiles: crate::profiles::load_all(home, Some(&store.workdir)).0,
-        roles: crate::roles::load(&abs),
+        runs: crate::pipeline::run::list(Path::new(&abs)),
+        pipelines: crate::pipeline::list(Path::new(&abs), &roles)
+            .into_iter()
+            .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
+            .collect(),
+        roles,
         branches: live_branches(&assignments),
         git: in_git_tree(Path::new(&abs)),
         path: abs,
