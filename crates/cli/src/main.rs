@@ -603,19 +603,24 @@ fn ls(conn: &mut Connection, wd: &str, json: bool) -> Result<()> {
     );
     for a in &assignments {
         let status = a.effective_status(&infos);
-        let sid = if a.agent_session_id.len() > 16 {
-            format!("{}…", &a.agent_session_id[..16])
-        } else if a.agent_session_id.is_empty() {
-            "-".into()
-        } else {
-            a.agent_session_id.clone()
-        };
+        let sid = short_sid(&a.agent_session_id);
         println!(
             "{:<16} {:<9} {:<10} {:<18} {}",
             a.name, a.agent, status, sid, a.updated_at
         );
     }
     Ok(())
+}
+
+/// The `ls` column: 16 chars and `…`; by chars, since `set-id` takes any string.
+fn short_sid(sid: &str) -> String {
+    if sid.is_empty() {
+        return "-".into();
+    }
+    match sid.char_indices().nth(16) {
+        Some((cut, _)) => format!("{}…", &sid[..cut]),
+        None => sid.into(),
+    }
 }
 
 fn rm(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
@@ -882,5 +887,14 @@ mod tests {
         ] {
             assert!(!takes_node(args), "{args:?}");
         }
+    }
+
+    #[test]
+    fn short_sid_cuts_by_chars() {
+        assert_eq!(short_sid(""), "-");
+        assert_eq!(short_sid("0123456789abcdef"), "0123456789abcdef");
+        assert_eq!(short_sid("0123456789abcdefX"), "0123456789abcdef…");
+        // byte 16 falls inside a two-byte char: this used to panic
+        assert_eq!(short_sid("aжжжжжжжжжжжжжжжжж"), "aжжжжжжжжжжжжжжж…");
     }
 }
