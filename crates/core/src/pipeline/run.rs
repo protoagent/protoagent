@@ -130,3 +130,21 @@ pub struct HistoryItem {
     #[serde(default)]
     pub detail: String,
 }
+
+/// `<workdir>/.protoagent/runs/*/run.json`, newest first; a damaged file is skipped and logged.
+pub fn list(workdir: &std::path::Path) -> Vec<Run> {
+    let Ok(rd) = std::fs::read_dir(workdir.join(".protoagent/runs")) else {
+        return Vec::new();
+    };
+    let mut v: Vec<Run> = rd
+        .filter_map(|e| {
+            let path = e.ok()?.path().join("run.json");
+            let text = std::fs::read_to_string(&path).ok()?;
+            serde_json::from_str(&text)
+                .map_err(|e| eprintln!("[pipeline] {} skipped: {e}", path.display()))
+                .ok()
+        })
+        .collect();
+    v.sort_by_key(|r| std::cmp::Reverse(crate::time::secs(&r.created_at)));
+    v
+}

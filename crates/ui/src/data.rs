@@ -4,6 +4,7 @@
 use crate::{NodeId, ProjectKey};
 use protoagent_core::project::ProjectSummary;
 use protoagent_core::store::{Assignment, ProjectInfo};
+use protoagent_core::time::secs;
 use protoagent_protocol::SessionInfo;
 pub use protoagent_ui_lib::model::{session_state, SessionState};
 use std::collections::{BTreeSet, HashMap};
@@ -314,36 +315,6 @@ fn agent_history(
 
 // ——— время ———
 
-/// RFC3339 (`2026-10-23T17:06:41+02:00`) → unix-секунды.
-pub fn parse_rfc3339(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 19 {
-        return None;
-    }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    // смещение: Z | ±HH:MM (дробные секунды пропускаем)
-    let rest = &s[19..];
-    let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    let off = match rest.as_bytes().first() {
-        Some(b'+') | Some(b'-') if rest.len() >= 6 => {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            sign * (rest[1..3].parse::<i64>().ok()? * 3600 + rest[4..6].parse::<i64>().ok()? * 60)
-        }
-        _ => 0,
-    };
-    // days_from_civil (Howard Hinnant)
-    let y2 = if mo <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + mi * 60 + se - off)
-}
-
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -353,7 +324,7 @@ pub fn now_secs() -> i64 {
 
 /// «now» / «5 min ago» / «2 h ago» / «yesterday» / «3 days ago».
 pub fn rel_time(rfc: &str) -> String {
-    match parse_rfc3339(rfc) {
+    match secs(rfc) {
         Some(t) => rel_secs(t),
         None => "—".into(),
     }
@@ -361,7 +332,7 @@ pub fn rel_time(rfc: &str) -> String {
 
 /// Compact age for narrow columns and rows: "now", "5m", "3h", "2d".
 pub fn ago(rfc: &str) -> String {
-    let Some(t) = parse_rfc3339(rfc) else {
+    let Some(t) = secs(rfc) else {
         return "—".into();
     };
     match (now_secs() - t).max(0) {
@@ -537,20 +508,5 @@ mod tests {
             .map(|(_, a)| a.id.as_str())
             .collect();
         assert_eq!(got, ["a1", "a2", "b3", "b1", "b2"]);
-    }
-
-    #[test]
-    fn rfc3339_offsets() {
-        assert_eq!(parse_rfc3339("1970-01-01T00:00:00+00:00"), Some(0));
-        assert_eq!(parse_rfc3339("1970-01-01T02:00:00+02:00"), Some(0));
-        assert_eq!(
-            parse_rfc3339("2026-10-23T17:06:41Z"),
-            parse_rfc3339("2026-10-23T19:06:41+02:00")
-        );
-        assert_eq!(
-            parse_rfc3339("2000-03-01T00:00:00+00:00"),
-            Some(951_868_800)
-        );
-        assert_eq!(parse_rfc3339("bad"), None);
     }
 }
