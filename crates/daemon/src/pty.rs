@@ -39,6 +39,10 @@ impl PtyChild {
         for k in protoagent_protocol::foreign_session_vars() {
             cmd.env_remove(k);
         }
+        // the agent's terminal is protoagent's widget (xterm, true colour), not whatever the
+        // daemon was started from; a Finder launch has no TERM at all and agents drop colour
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -100,5 +104,36 @@ impl PtyChild {
 
     pub fn kill(&self) {
         (self.force_kill)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(env: &[(&str, &str)]) -> String {
+        let env = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let child = PtyChild::spawn("printf '%s|%s' \"$TERM\" \"$COLORTERM\"", "/", &env, 80, 24)
+            .expect("spawn sh in a pty");
+        let mut r = child.take_reader().expect("pty reader");
+        let mut out = String::new();
+        let mut buf = [0u8; 256];
+        // the master read fails (EIO) once the child has exited
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        out
+    }
+
+    #[test]
+    fn agents_get_a_colour_terminal() {
+        assert!(output(&[]).contains("xterm-256color|truecolor"));
+        assert!(output(&[("TERM", "dumb"), ("COLORTERM", "")]).contains("dumb|"));
     }
 }
