@@ -215,7 +215,7 @@ pub struct App {
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
     pub drag: app::RailDrag,
     /// assignment whose `⋯` row menu is open
-    pub row_menu: Option<SessionKey>,
+    pub row_menu: Option<(SessionKey, app::MenuAt)>,
     pub project_tab: ProjectTab,
     /// the screen under Settings: closing returns to it, ui.json saves it
     pub settings_back: Screen,

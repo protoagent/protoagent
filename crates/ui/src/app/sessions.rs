@@ -45,6 +45,12 @@ pub enum SessionMsg {
         session: SessionKey,
         name: String,
     },
+    /// set the shown title; empty goes back to the conversation's title
+    Rename {
+        project: ProjectKey,
+        session: SessionKey,
+        title: String,
+    },
     BudgetApply {
         project: ProjectKey,
         agent: String,
@@ -228,6 +234,33 @@ impl App {
                     move || {
                         super::roles::pin_as_role(&d, &path, &i2, &n, a)?;
                         Ok(format!("pinned as \"{n}\": role saved, session id kept"))
+                    },
+                    move |r| done(r, Some(session)),
+                )
+                .chain(refresh)
+            }
+            SessionMsg::Rename {
+                project,
+                session,
+                title,
+            } => {
+                self.modal = None;
+                let refresh = self.refresh(&project);
+                let d = Daemon::for_node(&session.node);
+                let (path, id) = (project.path, session.id.clone());
+                perform(
+                    move || {
+                        let patch = protoagent_protocol::AssignmentPatch {
+                            title: Some(title.trim().to_string()),
+                            ..Default::default()
+                        };
+                        protoagent_core::client::daemon::update_assignment(
+                            &mut d.connect_or_start()?,
+                            &path,
+                            &id,
+                            patch,
+                        )?;
+                        Ok("renamed".to_string())
                     },
                     move |r| done(r, Some(session)),
                 )

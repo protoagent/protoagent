@@ -3,6 +3,14 @@
 
 use crate::*;
 
+/// Where a session menu is open: one session is in the rail, a table and a pane at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAt {
+    Row,
+    Rail,
+    Head,
+}
+
 /// View state messages, `Msg::View`.
 #[derive(Debug, Clone)]
 pub enum ViewMsg {
@@ -23,8 +31,9 @@ pub enum ViewMsg {
         project: ProjectKey,
         session: SessionKey,
     },
-    /// open (Some) / close the `⋯` menu of a sessions table row
-    RowMenu(Option<SessionKey>),
+    /// open (Some) / close a session's menu: `⋯` of a table row or the pane header,
+    /// right click in the rail
+    RowMenu(Option<(SessionKey, MenuAt)>),
     ProjectTab(ProjectTab),
     /// open the screen of a pipeline run: (project, run id)
     OpenRun(ProjectKey, String),

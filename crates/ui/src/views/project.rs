@@ -637,14 +637,15 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
         },
     );
     let session = p.key().session(&a.id);
-    let menu_open = app.row_menu.as_ref() == Some(&session);
+    let at = Some((session.clone(), crate::app::MenuAt::Row));
+    let menu_open = app.row_menu == at;
     let more = crate::w::popover(
         btn(
             "⋯",
             Kind::Quiet,
             false,
             None,
-            Msg::View(ViewMsg::RowMenu((!menu_open).then_some(session))),
+            Msg::View(ViewMsg::RowMenu(if menu_open { None } else { at })),
         )
         .width(H_CTL)
         .padding(0),
@@ -665,7 +666,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
 }
 
 /// The `⋯` popover: lifecycle, pin, limits, delete.
-fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
+pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
     let item = |l: &str, m: Msg| -> El<'a> {
         btn(l, Kind::Quiet, true, None, m)
@@ -689,7 +690,18 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
     } else {
         item("Start", restart)
     };
-    let mut c = column![lifecycle].width(180).spacing(1);
+    let mut c = column![
+        lifecycle,
+        item(
+            "Rename…",
+            Msg::Modal(ModalMsg::Rename {
+                project: project.clone(),
+                session: session.clone(),
+            }),
+        )
+    ]
+    .width(180)
+    .spacing(1);
     if a.adhoc {
         c = c.push(item(
             "Pin as role…",
@@ -720,10 +732,10 @@ fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
 }
 
 /// Подпись сессии: заголовок разговора (или имя) и, у роли, её имя второй строкой.
-pub(super) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option<String>) {
-    let title = p
-        .titles
-        .get(&a.agent_session_id)
+pub(crate) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option<String>) {
+    let title = Some(&a.title)
+        .filter(|t| !t.is_empty())
+        .or_else(|| p.titles.get(&a.agent_session_id))
         .filter(|t| !t.is_empty())
         .cloned()
         .unwrap_or_else(|| a.name.clone());

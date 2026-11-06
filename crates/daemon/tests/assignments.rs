@@ -108,6 +108,16 @@ fn assignments_are_written_by_the_daemon() {
         saved.agent_session_id
     );
 
+    // rename: the title is trimmed, saved, and an empty one clears it
+    let title = |t: &str| AssignmentPatch {
+        title: Some(t.into()),
+        ..Default::default()
+    };
+    update_assignment(&mut conn, &wd, "lead", title(" Auth fix ")).unwrap();
+    assert_eq!(store.get(&a.id).unwrap().title, "Auth fix");
+    update_assignment(&mut conn, &wd, "lead", title("")).unwrap();
+    assert!(store.get(&a.id).unwrap().title.is_empty());
+
     // parallel writers: each unique name is decided under the lock, none lost or doubled
     let threads: Vec<_> = (0..8)
         .map(|_| {

@@ -45,6 +45,9 @@ pub struct Assignment {
     /// its resume after a daemon restart
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run: String,
+    /// title set by the user (Rename); shown instead of the conversation's title
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 impl Assignment {

@@ -168,6 +168,9 @@ impl Manager {
         if let Some(role) = patch.role {
             a.role = role;
         }
+        if let Some(title) = patch.title {
+            a.title = title.trim().to_string();
+        }
         store.save(&a)?;
         Ok(a)
     }

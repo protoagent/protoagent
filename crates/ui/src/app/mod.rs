@@ -36,5 +36,5 @@ pub(crate) use roles::{RoleMsg, RolesUi};
 pub(crate) use runs::{RunMsg, RunsUi};
 pub(crate) use sessions::{ensure_listed, ensure_unless_failed, step, SessionMsg};
 pub(crate) use term::TermMsg;
-pub(crate) use view::ViewMsg;
+pub(crate) use view::{MenuAt, ViewMsg};
 pub(crate) use window::WindowMsg;
