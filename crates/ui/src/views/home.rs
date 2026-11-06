@@ -35,7 +35,7 @@ pub(super) fn home(app: &App) -> El<'_> {
                     let r = p.runs.iter().find(|r| r.id == id)?;
                     projects.insert(project.path.clone());
                     let open = Msg::View(ViewMsg::OpenRun(project, id));
-                    return Some(super::project::run_row(p, r, open));
+                    return Some(super::project::run_line(p, r, open));
                 }
             };
             let &(c, a) = (all.iter()).find(|(c, a)| a.id == s.id && c.key().node == s.node)?;

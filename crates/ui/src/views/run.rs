@@ -1,6 +1,6 @@
 //! The run screen and the project's Pipelines tab (docs/ui/mockup/pipeline.html).
 
-use super::project::{open_run, run_row, run_state, run_title};
+use super::project::{run_row, run_state, run_title};
 use super::*;
 use crate::app::RunMsg;
 use crate::data::SessionState;
@@ -516,7 +516,7 @@ fn pipeline<'a>(
         .runs
         .iter()
         .filter(|r| r.pipeline.name == name)
-        .map(|r| run_row(p, r, open_run(p, r)))
+        .map(|r| run_row(p, r))
         .collect();
     let runs: El = if runs.is_empty() {
         t("No runs yet: type a task and press Run.", T_BODY, FG_3).into()

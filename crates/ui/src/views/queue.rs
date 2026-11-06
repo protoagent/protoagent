@@ -128,7 +128,7 @@ fn queue_panel(app: &App) -> El<'_> {
                     let p = app.states.get(project)?;
                     let r = p.runs.iter().find(|r| r.id == *id)?;
                     let peek = Msg::Queue(QueueMsg::PeekRun(project.clone(), id.clone()));
-                    return Some(super::project::run_row(p, r, peek));
+                    return Some(super::project::run_line(p, r, peek));
                 }
             };
             let (c, a) = app.session_ref(i)?;
@@ -399,7 +399,7 @@ fn run_panel<'a>(app: &'a App, project: &ProjectKey, id: &str) -> Option<El<'a>>
     };
     let open = Msg::View(ViewMsg::OpenRun(project.clone(), id.to_string()));
     let head = row![
-        container(super::project::run_row(p, r, open)).width(Length::Fill),
+        container(super::project::run_line(p, r, open)).width(Length::Fill),
         t(pos, T_META, FG_2)
     ]
     .spacing(SP3)
