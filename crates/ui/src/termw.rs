@@ -76,9 +76,9 @@ fn cell_h_at(font: f32) -> f32 {
     17.5 * font / 13.0
 }
 
-/// отступ сетки внутри виджета (прототип #term-body: 12px 16px)
-pub const PAD_X: f32 = 6.0;
-pub const PAD_Y: f32 = 4.0;
+/// grid inset inside the widget: none, the text runs to the pane edge
+pub const PAD_X: f32 = 0.0;
+pub const PAD_Y: f32 = 0.0;
 /// строк истории в памяти виджета (полная история — в логе демона)
 pub const SCROLLBACK: usize = 10_000;
 
