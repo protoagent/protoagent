@@ -1,4 +1,4 @@
-use protoagent_protocol::{read_frame, write_frame, Request, WireRequest, MAX_FRAME};
+use protoagent_protocol::{read_frame, write_frame, Request, SessionInfo, WireRequest, MAX_FRAME};
 
 #[test]
 fn frame_roundtrip_small() {
@@ -239,4 +239,23 @@ fn github_requests_wire_shape() {
     );
     let v = serde_json::to_value(Request::GithubPr { url: "u".into() }).unwrap();
     assert_eq!(v, serde_json::json!({"action": "github_pr", "url": "u"}));
+}
+
+#[test]
+fn session_cwd_falls_back_to_workdir() {
+    // sessions.json written before `cwd` existed
+    let old: SessionInfo = serde_json::from_str(
+        r#"{"id":"i","name":"n","cmd":"c","workdir":"/p","status":"running"}"#,
+    )
+    .expect("old session reads");
+    assert_eq!(old.cwd(), "/p");
+    let wt = SessionInfo {
+        cwd: "/p/.wt/x".into(),
+        ..old
+    };
+    assert_eq!(wt.cwd(), "/p/.wt/x");
+    assert!(serde_json::to_string(&SessionInfo::default())
+        .expect("json")
+        .find("cwd")
+        .is_none());
 }

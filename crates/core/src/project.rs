@@ -196,18 +196,26 @@ fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;
-/// None = no transcript.
-fn transcript_artifacts(a: &Assignment) -> Option<Vec<crate::extract::Artifact>> {
-    use crate::{extract::Artifact, paths};
-    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
-    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+/// Claude keeps the conversation under the agent's cwd: the worktree, not the workdir.
+fn transcript_path(a: &Assignment) -> Option<std::path::PathBuf> {
+    use crate::paths;
     if a.agent_session_id.is_empty() {
         return None;
     }
-    let path = paths::claude_projects_dir()
-        .join(paths::claude_encode_path(&a.workdir))
-        .join(format!("{}.jsonl", a.agent_session_id));
+    Some(
+        paths::claude_projects_dir()
+            .join(paths::claude_encode_path(a.cwd()))
+            .join(format!("{}.jsonl", a.agent_session_id)),
+    )
+}
+
+/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;
+/// None = no transcript.
+fn transcript_artifacts(a: &Assignment) -> Option<Vec<crate::extract::Artifact>> {
+    use crate::extract::Artifact;
+    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    let path = transcript_path(a)?;
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
@@ -294,5 +302,21 @@ mod tests {
         std::fs::write(root.join("a/.git"), "gitdir: /x").expect("write");
         assert!(in_git_tree(&sub));
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn transcript_is_looked_up_under_the_worktree() {
+        let mut a = Assignment {
+            workdir: "/p".into(),
+            worktree: "/p/.wt/x".into(),
+            agent_session_id: "sid".into(),
+            ..Default::default()
+        };
+        let path = transcript_path(&a).expect("path");
+        assert!(path.ends_with("-p--wt-x/sid.jsonl"), "{path:?}");
+        a.worktree.clear();
+        assert!(transcript_path(&a).expect("path").ends_with("-p/sid.jsonl"));
+        a.agent_session_id.clear();
+        assert!(transcript_path(&a).is_none());
     }
 }
