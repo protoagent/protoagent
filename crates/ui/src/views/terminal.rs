@@ -199,14 +199,10 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     });
     // the node's tunnel is down: the output freezes under the pane's own scrim
     if let Some(h) = super::fleet::hold(app, &t.session.node) {
-        return iced::widget::stack![container(body).padding(SP3), h].into();
+        return iced::widget::stack![body, h].into();
     }
-    // inside the pane's rounded border, as b4.html `.term` pads its text
-    container(body)
-        .padding(SP3)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    // the grid runs to the pane's edge: no padding around the text
+    body.into()
 }
 
 #[cfg(test)]
