@@ -211,6 +211,21 @@ mod tests {
             "danger button: irreversible merge or delete",
         ),
         (
+            "components/pipeline.rs",
+            "RUN",
+            "PipelineGraph: the running bar of the current node, as in the terminal pane",
+        ),
+        (
+            "components/pipeline.rs",
+            "WAIT",
+            "PipelineGraph: the frame of the node that needs me (pipeline.html .node.cur.wait)",
+        ),
+        (
+            "components/pipeline.rs",
+            "ERR",
+            "PipelineGraph: the frame of the node that needs me (pipeline.html .node.cur.err)",
+        ),
+        (
             "termw.rs",
             "RUN",
             "terminal text selection and link underline",

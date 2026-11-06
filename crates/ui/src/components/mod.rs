@@ -4,6 +4,7 @@
 
 mod blocks;
 mod fleet;
+mod pipeline;
 mod pr;
 mod primitives;
 mod session_row;
@@ -12,6 +13,7 @@ mod text;
 
 pub use blocks::*;
 pub use fleet::*;
+pub use pipeline::*;
 pub use pr::*;
 pub use primitives::*;
 pub use session_row::*;

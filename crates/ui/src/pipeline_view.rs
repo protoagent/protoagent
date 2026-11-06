@@ -144,7 +144,9 @@ pub fn nodes(run: &Run, now: i64) -> Vec<NodeView> {
                     .filter_map(|s| s.max_attempts)
                     .max()
                     .unwrap_or(0);
-                n.attempt = Some((sr.attempt + 1, max));
+                // the last return still reads `3/3` (the mockup), not `4/3`
+                let pass = sr.attempt + 1;
+                n.attempt = Some((if max > 0 { pass.min(max) } else { pass }, max));
             }
             n
         })
@@ -340,6 +342,12 @@ mod tests {
         );
         r.steps[2].attempt = 1;
         assert_eq!(nodes(&r, 0)[2].attempt, Some((2, 3)));
+        r.steps[2].attempt = 3;
+        assert_eq!(
+            nodes(&r, 0)[2].attempt,
+            Some((3, 3)),
+            "returns spent: 3/3, not 4/3"
+        );
     }
 
     #[test]
