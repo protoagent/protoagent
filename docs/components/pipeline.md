@@ -137,8 +137,10 @@ on_fail = "code"
 > and run `protoagent handoff`. If you cannot complete it, run
 > `protoagent handoff --blocked "<reason>"`.
 
-К args agent-шага добавляется `--add-dir <run_dir>`: агент работает в worktree, а `run_dir`
-лежит вне его, и без этого флага `acceptEdits` спросит права на запись handoff.
+К args agent-шага добавляются `--add-dir <run_dir>` и `--allowedTools 'Bash(protoagent handoff:*)'`:
+агент работает в worktree, а `run_dir` лежит вне его, и без первого флага `acceptEdits` спросит
+права на запись handoff, а без второго Claude спросит разрешения на `protoagent handoff` (§12).
+Оба флага variadic, поэтому `cmd_suffix` ставит промпт **перед** args.
 
 Окружение run-шага: `PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`,
 `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`. Скрипт может написать `$PROTOAGENT_RUN_DIR/handoff-<step>.md`:
@@ -680,4 +682,20 @@ run = "git diff --quiet -- .protoagent/ && test -z \"$(git ls-files --others --e
 
 ## 12. Результаты T0
 
-_Пусто до T0._
+Проверено 2026-11-06 на Claude Code 2.1.310 (macOS), `--model haiku`. Пункты 1–3 и 6 проверены
+через `claude -p`: там вопрос о правах становится отказом. Пункты 4–5 проверены в интерактивной
+сессии в PTY, ввод шёл как у `Action::Input` (текст, затем отдельно `\r`), события снимались
+хуками `Stop` / `Notification` / `UserPromptSubmit`. У каждой проверки прав был контрольный прогон.
+
+| # | Проверка | Результат |
+|---|---|---|
+| 1 | `--add-dir <run_dir>` + `acceptEdits`, запись `handoff-x.md` вне worktree | **Да**, без вопроса. Контроль без `--add-dir`: запись отклонена. |
+| 2 | `protoagent handoff` при `--allowedTools 'Bash(protoagent handoff:*)'` | **Да**, без вопроса. Контроль без allowlist: «This command requires approval». Allowlist добавлен в args agent-шага (§3.2). |
+| 3 | Промпт 7,8 КБ (`'`, `"`, `$`, `` ` ``, `\`, `;`, `&&`, переводы строк) через `sh -c` в кавычках `shell_quote` | **Да**: argv совпадает побайтово (`cmp`), Claude видит маркеры в начале и в конце. |
+| 4 | `Input` + `\r` в `idle`-сессию / в `waiting` (диалог прав) | `idle`: уходит сообщение (`UserPromptSubmit`, затем `Stop`). `waiting`: текст теряется, а `\r` **выбирает подсвеченный «1. Yes» и одобряет команду**. Ограничение `idle && !waiting` обязательно. |
+| 5 | `Stop` после прерывания по Esc | **Не приходит** (12 с после Esc только `UserPromptSubmit`). Сессия остаётся не `idle` до следующего хода, и `pending_input` ждёт. Это безопасная сторона: Esc нажимает человек у терминала, его следующий ход закончится `Stop`. |
+| 6 | `--add-dir` перед позиционным промптом | **Ошибка подтвердилась**: `claude -p --add-dir /r 'prompt'` → «Input must be provided…», промпт ушёл в каталоги. С промптом перед args всё работает. Исправлено в `Assignment::cmd_suffix`: промпт идёт перед args во всех сессиях. До исправления каждый agent-шаг конвейера стартовал без промпта. |
+
+Попутно: диалог доверия к новой папке по умолчанию стоит на «No, exit», и `\r` закрывает Claude.
+Если Claude спросит о доверии к worktree прогона, агент-шаг встанет на этом диалоге (не проверялось:
+наследует ли worktree доверие репозитория).

@@ -14,6 +14,9 @@ pub const STEP_CONTRACT: &str = "When the step is complete, write a summary for 
 to `{run_dir}/handoff-{step}.md` and run `protoagent handoff`. If you cannot complete it, run \
 `protoagent handoff --blocked \"<reason>\"`.";
 
+/// Lets an agent step run `protoagent handoff` without a permission prompt.
+pub const HANDOFF_ALLOW: &str = "Bash(protoagent handoff:*)";
+
 const HISTORY_CAP: usize = 500;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 const AGENT_TIMEOUT_SECS: i64 = 120 * 60;
@@ -435,8 +438,14 @@ impl Step {
         spec.worktree = false;
         if spec.agent != "sh" && claude_only(&spec.agent) {
             spec.prompt = render_prompt(&self.r, i);
-            // run_dir lies outside the worktree; without this acceptEdits asks for the handoff
-            spec.args.extend(["--add-dir".into(), run_dir(&self.r)]);
+            // run_dir lies outside the worktree; without --add-dir acceptEdits asks for the
+            // handoff file, without the allowlist Claude asks before `protoagent handoff`
+            spec.args.extend([
+                "--add-dir".into(),
+                run_dir(&self.r),
+                "--allowedTools".into(),
+                HANDOFF_ALLOW.into(),
+            ]);
         }
         Some(spec)
     }

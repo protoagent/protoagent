@@ -302,7 +302,7 @@ mod tests {
             wrapped(
                 &p,
                 &format!(
-                    "claude --session-id 'abc' {} '--model' 'opus' 'do it'",
+                    "claude --session-id 'abc' {} 'do it' '--model' 'opus'",
                     claude_hooks()
                 )
             )

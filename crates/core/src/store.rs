@@ -57,17 +57,16 @@ impl Assignment {
         }
     }
 
-    /// Хвост команды агента в кавычках для `sh -c`; `fresh` — запуск с нуля (не resume/fork).
+    /// The quoted tail of the agent command for `sh -c`; `fresh` is a start from scratch (not
+    /// resume/fork). The prompt goes before the args: a variadic option such as Claude's
+    /// `--add-dir <dirs...>` would take a prompt after it as one more value.
     pub fn cmd_suffix(&self, fresh: bool) -> String {
-        let mut out: String = self
-            .args
-            .iter()
+        let prompt = Some(&self.prompt).filter(|p| fresh && !p.trim().is_empty());
+        prompt
+            .into_iter()
+            .chain(&self.args)
             .map(|a| format!(" {}", crate::budgets::shell_quote(a)))
-            .collect();
-        if fresh && !self.prompt.trim().is_empty() {
-            out += &format!(" {}", crate::budgets::shell_quote(&self.prompt));
-        }
-        out
+            .collect()
     }
 }
 
