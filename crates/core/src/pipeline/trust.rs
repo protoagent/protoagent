@@ -48,7 +48,7 @@ fn step_refs(toml: &str) -> Vec<String> {
         return Vec::new();
     };
     let steps = v
-        .get("steps")
+        .get("step")
         .and_then(|s| s.as_array())
         .into_iter()
         .flatten();
@@ -103,7 +103,7 @@ mod tests {
         std::fs::create_dir_all(wd.join(".protoagent/steps")).expect("mkdir");
         std::fs::write(
             wd.join(".protoagent/pipelines/p.toml"),
-            "name = \"p\"\n[[steps]]\nid = \"t\"\nrun = \"sh .protoagent/steps/test.sh && make\"\n",
+            "name = \"p\"\n[[step]]\nid = \"t\"\nrun = \"sh .protoagent/steps/test.sh && make\"\n",
         )
         .expect("write");
         std::fs::write(wd.join(".protoagent/steps/test.sh"), "cargo test\n").expect("write");

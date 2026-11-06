@@ -70,7 +70,11 @@ pub fn run() -> anyhow::Result<()> {
     {
         // после bind: клиенты уже могут подключаться, ensure сериализован
         let manager = Arc::clone(&manager);
-        std::thread::spawn(move || manager.resume_on_start(&was_running));
+        // the engine starts after resume: it reopens only what resume leaves to it (§4)
+        std::thread::spawn(move || {
+            manager.resume_on_start(&was_running);
+            manager.start_engine();
+        });
     }
     eprintln!(
         "protoagentd {} listening on {}",
@@ -396,8 +400,8 @@ fn wrap_ok(r: anyhow::Result<()>) -> Response {
 fn error_response(e: &anyhow::Error) -> Response {
     let code = if e.is::<crate::registry::SessionNotFound>() {
         Some(protoagent_protocol::ERR_NOT_FOUND.to_string())
-    } else if e.is::<crate::pipelines::NotImplemented>() {
-        Some(protoagent_protocol::ERR_NOT_IMPLEMENTED.to_string())
+    } else if e.is::<crate::pipelines::Untrusted>() {
+        Some(protoagent_protocol::ERR_UNTRUSTED.to_string())
     } else {
         None
     };
