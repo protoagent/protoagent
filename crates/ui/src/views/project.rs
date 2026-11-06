@@ -10,6 +10,8 @@ use components::{
 use iced::widget::{column, text_input};
 use iced::Color;
 use protoagent_core::github::Status;
+use protoagent_core::pipeline::{Run, RunState, StepState};
+use protoagent_ui_lib::pipeline_view as pv;
 use theme::{
     CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, RAISED, R_L, R_M, R_PILL, SP1, SP2, SP3,
     SP4, SP5, T_BODY, T_META, T_PAGE,
@@ -405,13 +407,242 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     .padding([SP1, SP3]);
     let sel = app.inspected().map(|(_, a)| a.id.as_str());
     let mut tbl = column![th].spacing(theme::SP_XS);
-    for a in &p.assignments {
-        tbl = tbl.push(table_row(app, p, a, sel == Some(a.id.as_str())));
+    let row_of = |a: &'a Assignment| table_row(app, p, a, sel == Some(a.id.as_str()));
+    for item in items(&p.runs, &p.assignments) {
+        tbl = tbl.push(match item {
+            Item::Session(a) => row_of(a),
+            Item::Run(r, step) => {
+                let mut c = column![run_row(p, r)].spacing(theme::SP_XS);
+                if let Some(a) = step {
+                    c = c.push(container(row_of(a)).padding(Padding {
+                        left: SP5,
+                        ..Padding::ZERO
+                    }));
+                }
+                c.into()
+            }
+        });
     }
     boxed(tbl, CANVAS, LINE, R_L)
         .padding(SP1)
         .width(Length::Fill)
         .into()
+}
+
+/// A line of the sessions table: a pipeline run with the session of the step it is on, or a
+/// session of its own.
+enum Item<'a> {
+    Run(&'a Run, Option<&'a Assignment>),
+    Session(&'a Assignment),
+}
+
+/// Groups step sessions under their run: one run row where its first session stands, the live
+/// step's session nested; finished steps' sessions are on the run screen. Live runs with no
+/// session (at a gate) lead. A session of an unknown run stays a session.
+fn items<'a>(runs: &'a [Run], assignments: &'a [Assignment]) -> Vec<Item<'a>> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for a in assignments {
+        let Some(r) = runs.iter().find(|r| !a.run.is_empty() && r.id == a.run) else {
+            out.push(Item::Session(a));
+            continue;
+        };
+        if seen.contains(&r.id.as_str()) {
+            continue;
+        }
+        seen.push(&r.id);
+        let step =
+            live_step(r).and_then(|id| assignments.iter().find(|a| a.id == id && a.run == r.id));
+        out.push(Item::Run(r, step));
+    }
+    let lead = runs
+        .iter()
+        .filter(|r| matches!(r.state, RunState::Running | RunState::Paused))
+        .filter(|r| !seen.contains(&r.id.as_str()))
+        .map(|r| Item::Run(r, None));
+    lead.chain(out).collect()
+}
+
+/// The assignment of the step the run is on, while it has one.
+fn live_step(r: &Run) -> Option<&str> {
+    match &r.steps.get(r.cursor)?.state {
+        StepState::Starting { assignment }
+        | StepState::Running { assignment, .. }
+        | StepState::Failed {
+            assignment: Some(assignment),
+            ..
+        } => Some(assignment),
+        _ => None,
+    }
+}
+
+/// The run's state in the session state words (`pipeline_view::RunView::state`).
+fn run_state(state: &str) -> SessionState {
+    match state {
+        "running" => SessionState::Running,
+        "waiting" => SessionState::Waiting,
+        "paused" | "failed" => SessionState::Error,
+        _ => SessionState::Done,
+    }
+}
+
+/// The run's title: the snapshot has no task text, so its branch, else its id.
+fn run_title(r: &Run) -> &str {
+    if r.branch.is_empty() {
+        &r.id
+    } else {
+        &r.branch
+    }
+}
+
+/// `.rg` of the mockup: state, title, `pipeline · time`, the step strip, age. Opens the run.
+fn run_row<'a>(p: &ProjectState, r: &'a Run) -> El<'a> {
+    let now = data::now_secs();
+    let v = pv::run_view(r, now);
+    let line2 = row![
+        id(r.pipeline.name.clone(), FG_2),
+        t(format!("pipeline · {}", v.time), T_META, FG_2)
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let main = row![
+        components::state_mark(run_state(v.state)),
+        column![
+            components::fit(run_title(r), T_BODY, FG, theme::SANS_SEMI),
+            line2
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        strip(r, now),
+        container(t(data::ago(&r.created_at), T_META, FG_3)).width(116.0 + H_CTL),
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center)
+    .padding([SP2, SP3]);
+    components::area(
+        container(main)
+            .height(theme::H_ROW)
+            .align_y(Alignment::Center),
+        false,
+        Msg::View(ViewMsg::OpenRun(p.key(), r.id.clone())),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+/// Steps of the strip: (mark, current, label); a pending step has no mark, the current one
+/// carries its attempt once it was returned into.
+fn strip_steps(r: &Run, now: i64) -> Vec<(Option<SessionState>, bool, String)> {
+    pv::nodes(r, now)
+        .into_iter()
+        .map(|n| match n.look {
+            pv::Look::Pending => (None, false, n.id),
+            pv::Look::Done => (Some(SessionState::Done), false, n.id),
+            pv::Look::Current(st) => {
+                let label = match n.attempt {
+                    Some((a, 0)) => format!("{} {a}", n.id),
+                    Some((a, max)) => format!("{} {a}/{max}", n.id),
+                    None => n.id,
+                };
+                (Some(st), true, label)
+            }
+        })
+        .collect()
+}
+
+/// `.mini`: step ids in order, the current one raised with its mark and attempt.
+fn strip<'a>(r: &Run, now: i64) -> El<'a> {
+    let mut s = Row::new().align_y(Alignment::Center);
+    for (i, (mark, cur, label)) in strip_steps(r, now).into_iter().enumerate() {
+        if i > 0 {
+            s = s.push(
+                container(space::horizontal().width(SP3))
+                    .height(1)
+                    .style(|_| components::surface(LINE_2, LINE_2, 0.0)),
+            );
+        }
+        let color = match (cur, mark) {
+            (true, _) => FG,
+            (false, Some(_)) => FG_2,
+            (false, None) => FG_3,
+        };
+        let mut step = Row::new().spacing(theme::SP_S).align_y(Alignment::Center);
+        if let Some(m) = mark {
+            step = step.push(components::state_mark(m));
+        }
+        step = step.push(if cur {
+            semi(label, T_META, color)
+        } else {
+            t(label, T_META, color)
+        });
+        s = s.push(
+            container(step)
+                .height(theme::H_CTL_S)
+                .padding([0.0, SP2])
+                .align_y(Alignment::Center)
+                .style(move |_| {
+                    if cur {
+                        components::surface(RAISED, RAISED, R_M)
+                    } else {
+                        container::Style::default()
+                    }
+                }),
+        );
+    }
+    s.into()
+}
+
+/// Screen of one run until the full run screen lands (#194): its header and steps.
+pub(super) fn run_screen<'a>(p: &'a ProjectState, run: &str) -> El<'a> {
+    let back = Msg::Nav(NavMsg::OpenProject(p.key()));
+    let Some(r) = p.runs.iter().find(|r| r.id == run) else {
+        return state_block(Block::Empty {
+            title: "Run not found".into(),
+            why: "It was deleted, or the project has not loaded it yet.".into(),
+            action: Some(("Back to project", back)),
+        });
+    };
+    let now = data::now_secs();
+    let v = pv::run_view(r, now);
+    let head = row![
+        components::state_mark(run_state(v.state)),
+        semi(run_title(r).to_string(), T_PAGE, FG),
+        t(v.state, T_META, FG_2),
+        t(v.time, T_META, FG_2),
+        id(v.id, FG_3),
+        space::horizontal(),
+        btn("Back to project", Kind::Quiet, false, None, back),
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+    let steps = pv::nodes(r, now).into_iter().map(|n| -> El<'a> {
+        let mark: El = match n.look {
+            pv::Look::Pending => space::horizontal().width(SP2).into(),
+            pv::Look::Done => components::state_mark(SessionState::Done),
+            pv::Look::Current(s) => components::state_mark(s),
+        };
+        row![
+            mark,
+            container(id(n.id, FG)).width(120),
+            container(t(n.line2, T_META, FG_2)).width(120),
+            components::fit(n.line3, T_META, FG_3, theme::SANS),
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center)
+        .padding([SP2, SP3])
+        .into()
+    });
+    components::scroll(
+        column![
+            head,
+            boxed(column(steps).spacing(theme::SP_XS), CANVAS, LINE, R_L)
+                .padding(SP1)
+                .width(Length::Fill)
+        ]
+        .spacing(SP4)
+        .padding(SP5)
+        .width(Length::Fill),
+    )
 }
 
 /// What the state button does: Answer opens the peek, Restart resumes, Review opens the session's PR (its terminal when it has none).
@@ -582,6 +813,77 @@ mod tests {
         );
         o.perm = persist::Perm::AcceptEdits;
         assert!(launch_tags(&o, "claude").contains(&("accept edits".into(), false)));
+    }
+
+    fn run_fixture(name: &str) -> Run {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/pipeline/"
+        );
+        let text = std::fs::read_to_string(format!("{dir}{name}")).expect("fixture");
+        serde_json::from_str(&text).expect("run fixture")
+    }
+
+    fn step(id: &str, run: &str) -> Assignment {
+        Assignment {
+            id: id.into(),
+            run: run.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn runs_group_their_sessions() {
+        let mut a = run_fixture("run-running.json");
+        a.id = "ra".into();
+        let mut b = run_fixture("run-paused.json");
+        b.id = "rb".into();
+        let mut gate = run_fixture("run-step-gate.json");
+        gate.id = "rg".into();
+        gate.state = RunState::Running;
+        let runs = [gate, a, b];
+        let list = [
+            step("s1", ""),
+            step("a-lint", "ra"),
+            step("a-test", "ra"),
+            step("s2", ""),
+            step("x", "rb"),
+            step("lost", "gone"),
+        ];
+        let got: Vec<String> = items(&runs, &list)
+            .iter()
+            .map(|i| match i {
+                Item::Session(a) => a.id.clone(),
+                Item::Run(r, s) => format!("{}>{}", r.id, s.map_or("", |a| a.id.as_str())),
+            })
+            .collect();
+        // the gate run has no session: it leads; `ra` stands where its first step was, with
+        // the live step nested; a session of an unknown run stays
+        assert_eq!(got, ["rg>", "s1", "ra>a-test", "s2", "rb>", "lost"]);
+        assert!(items(&[], &list[..1]).len() == 1);
+    }
+
+    #[test]
+    fn strip_from_fixture() {
+        let mut r = run_fixture("run-running.json");
+        let s = strip_steps(&r, 0);
+        let labels: Vec<&str> = s.iter().map(|x| x.2.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["plan", "approve-plan", "code", "lint", "test", "pr", "ci"]
+        );
+        assert_eq!(s[0].0, Some(SessionState::Done));
+        assert_eq!(s[4], (Some(SessionState::Running), true, "test".into()));
+        assert_eq!(s[5], (None, false, "pr".into()));
+        r.steps[4].attempt = 1;
+        assert_eq!(strip_steps(&r, 0)[4].2, "test 2");
+        r.steps[4].attempt = 0;
+        r.cursor = 2;
+        r.steps[2].state = r.steps[4].state.clone();
+        r.steps[2].attempt = 1;
+        assert_eq!(strip_steps(&r, 0)[2].2, "code 2/3");
+        assert_eq!(run_state(pv::run_view(&r, 0).state), SessionState::Running);
+        assert_eq!(run_title(&r), "pa/add-json-flag");
     }
 
     #[test]

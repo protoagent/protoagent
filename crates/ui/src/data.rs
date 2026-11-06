@@ -52,6 +52,8 @@ pub struct ProjectState {
     pub branches: HashMap<String, String>,
     /// the project is inside a git work tree (new roles default to a worktree)
     pub git: bool,
+    /// pipeline runs, newest first
+    pub runs: Vec<protoagent_core::pipeline::Run>,
 }
 
 impl ProjectState {
@@ -275,6 +277,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         roles: snap.roles,
         branches: snap.branches,
         git: snap.git,
+        runs: snap.runs,
     })
 }
 

@@ -26,6 +26,8 @@ pub enum ViewMsg {
     /// open (Some) / close the `⋯` menu of a sessions table row
     RowMenu(Option<SessionKey>),
     ProjectTab(ProjectTab),
+    /// open the screen of a pipeline run: (project, run id)
+    OpenRun(ProjectKey, String),
 }
 
 impl App {
@@ -89,6 +91,10 @@ impl App {
             }
             ViewMsg::ProjectTab(t) => {
                 self.project_tab = t;
+                Task::none()
+            }
+            ViewMsg::OpenRun(project, run) => {
+                self.screen = Screen::Run(project, run);
                 Task::none()
             }
         }

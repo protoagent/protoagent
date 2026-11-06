@@ -106,6 +106,13 @@ impl App {
                             session: SessionKey::local(id),
                         }))
                     }
+                    // `run:<path>#<run id>`: the screen a run row opens
+                    Ok(d) if d.starts_with("run:") => {
+                        let (path, id) = d["run:".len()..].split_once('#').unwrap_or(("", ""));
+                        Task::done(Msg::Nav(NavMsg::OpenProject(shot_key(path)))).chain(Task::done(
+                            Msg::View(ViewMsg::OpenRun(shot_key(path), id.into())),
+                        ))
+                    }
                     // `role:<path>[#<role id>]`: the role editor, a new role without an id
                     Ok(d) if d.starts_with("role:") => {
                         let spec = &d["role:".len()..];

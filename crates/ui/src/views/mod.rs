@@ -59,6 +59,10 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Prs(project, session) => prs(app, project, session),
         Screen::Settings(page) => settings::settings(app, *page),
         Screen::Node(id) => fleet::node_screen(app, id),
+        Screen::Run(path, run) => match app.states.get(path) {
+            Some(p) => project::run_screen(p, run),
+            None => loading(),
+        },
     };
     let mut main = Row::new().height(Length::Fill);
     if app.layout.rail_open {
