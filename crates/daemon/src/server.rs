@@ -257,7 +257,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             Err(e) => error_response(&e),
         },
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
-        Request::Restart { name, profile } => wrap_ok(manager.restart(&name, profile)),
+        Request::Restart { name, profile } => {
+            let r = manager.restart(&name, profile);
+            eprintln!("[daemon] restart {name}: {}", outcome(&r));
+            wrap_ok(r)
+        }
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
         Request::AssignmentNew {
             workdir,
@@ -269,7 +273,10 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             manager.assignment_new(&workdir, spec, start, fork_from),
         ),
         Request::AssignmentOpen { workdir, key } => {
-            wrap_assignment(manager, manager.assignment_open(&workdir, &key))
+            let r = manager.assignment_open(&workdir, &key);
+            // a UI Restart arrives here; without this line a lost click is invisible
+            eprintln!("[daemon] open {key} in {workdir}: {}", outcome(&r));
+            wrap_assignment(manager, r)
         }
         Request::AssignmentUpdate {
             workdir,
@@ -383,6 +390,14 @@ fn wrap_json(r: anyhow::Result<serde_json::Value>) -> Response {
     match r {
         Ok(v) => json_ok(v),
         Err(e) => error_response(&e),
+    }
+}
+
+/// `ok` or the error chain, for the daemon log.
+fn outcome<T>(r: &anyhow::Result<T>) -> String {
+    match r {
+        Ok(_) => "ok".into(),
+        Err(e) => format!("error: {e:#}"),
     }
 }
 
