@@ -184,11 +184,21 @@ impl Step {
             Event::Session {
                 assignment,
                 alive,
+                idle,
+                waiting,
                 exit_code,
-                ..
             } => {
-                // alive (idle or waiting for the human): nothing to decide
-                if *alive || !self.is_running(assignment) {
+                if !self.is_running(assignment) {
+                    return;
+                }
+                if *alive {
+                    // feedback goes in only now, so it cannot land in a permission dialog
+                    if running && *idle && !*waiting {
+                        if let Some(text) = self.r.steps[i].pending_input.take() {
+                            let assignment = assignment.clone();
+                            self.acts.push(Action::Input { assignment, text });
+                        }
+                    }
                     return;
                 }
                 let is_run = matches!(self.r.pipeline.steps[i].kind, StepKind::Run { .. });
@@ -201,11 +211,13 @@ impl Step {
             }
             Event::Approve => {
                 if running && matches!(self.cur(), StepState::Gate { .. }) {
+                    self.release();
                     self.finish(None, "approved");
                 }
             }
             Event::Reject { reason } => {
                 if running && matches!(self.cur(), StepState::Gate { .. }) {
+                    self.release();
                     self.log(Some(i), "rejected", reason);
                     self.fail(reason);
                 }
@@ -213,6 +225,7 @@ impl Step {
             Event::Retry => {
                 if self.r.state == Paused && matches!(self.cur(), StepState::Failed { .. }) {
                     self.r.state = Running;
+                    self.release();
                     self.log(Some(i), "retry", "");
                     self.restart(i);
                 }
@@ -232,6 +245,7 @@ impl Step {
                         ended_at: self.now(),
                     };
                     self.r.state = Running;
+                    self.release();
                     self.log(Some(i), "skipped", "");
                     self.advance();
                 }
@@ -239,6 +253,7 @@ impl Step {
             Event::Pause => {
                 if running {
                     self.r.state = Paused;
+                    self.hold();
                     self.log(None, "paused", "");
                 }
             }
@@ -246,6 +261,10 @@ impl Step {
                 // a failed step waits for Retry or Skip
                 if self.r.state == Paused && !matches!(self.cur(), StepState::Failed { .. }) {
                     self.r.state = Running;
+                    // an open gate stays held until Approve / Reject
+                    if !matches!(self.cur(), StepState::Gate { .. }) {
+                        self.release();
+                    }
                     self.log(None, "resumed", "");
                     self.recover();
                 }
@@ -314,9 +333,13 @@ impl Step {
         self.r.cursor = i;
         if matches!(self.r.pipeline.steps[i].kind, StepKind::Gate { .. }) {
             self.r.steps[i].state = StepState::Gate { since: self.now() };
+            self.hold();
             self.log(Some(i), "gate", "");
             self.notify_gate(i);
             return;
+        }
+        if let Some(assignment) = self.r.steps[i].prev_assignment.take() {
+            return self.reopen(i, assignment);
         }
         self.r.steps[i].state = StepState::Pending;
         match self.spec(i) {
@@ -341,18 +364,43 @@ impl Step {
             _ => None,
         };
         match assignment {
-            Some(assignment) => {
-                self.r.cursor = i;
-                self.r.steps[i].state = StepState::Starting {
-                    assignment: assignment.clone(),
-                };
-                self.log(Some(i), "started", "");
-                self.acts.push(Action::OpenStep {
-                    step: i,
-                    assignment,
-                });
-            }
+            Some(assignment) => self.reopen(i, assignment),
             None => self.start(i),
+        }
+    }
+
+    /// Make `assignment` the session of step `i` again.
+    fn reopen(&mut self, i: usize, assignment: String) {
+        self.r.cursor = i;
+        self.r.steps[i].state = StepState::Starting {
+            assignment: assignment.clone(),
+        };
+        self.log(Some(i), "started", "");
+        self.acts.push(Action::OpenStep {
+            step: i,
+            assignment,
+        });
+    }
+
+    /// Start holding the run's clock (pause, gate); a hold already under way keeps its start.
+    fn hold(&mut self) {
+        if self.r.held_since.is_empty() {
+            self.r.held_since = self.now();
+        }
+    }
+
+    /// End the hold: its length extends the run deadline and shifts the running step's `since`.
+    fn release(&mut self) {
+        let since = std::mem::take(&mut self.r.held_since);
+        let (Some(from), Some(to)) = (secs(&since), secs(&self.now())) else {
+            return;
+        };
+        let d = (to - from).max(0);
+        self.r.held_secs += d;
+        if let StepState::Running { since, .. } = &mut self.r.steps[self.r.cursor].state {
+            if let Some(s) = secs(since) {
+                *since = rfc3339(s + d);
+            }
         }
     }
 
@@ -379,7 +427,8 @@ impl Step {
             },
             StepKind::Gate { .. } => return None,
         };
-        spec.name = format!("{}: {}", self.r.pipeline.name, step.id);
+        let run: String = self.r.id.chars().take(4).collect();
+        spec.name = format!("{}·{run}: {}", self.r.pipeline.name, step.id);
         spec.unique_name = true;
         // the engine places the step in the run's worktree
         spec.worktree = false;
@@ -420,6 +469,7 @@ impl Step {
             }
         }
         self.r.state = RunState::Paused;
+        self.hold();
         self.log(None, "paused", reason);
         let id = self.id(i);
         self.notify(format!("step `{id}` failed: {reason}"));
@@ -438,6 +488,17 @@ impl Step {
             reason: reason.into(),
         });
         for s in &mut self.r.steps[t + 1..=i] {
+            if let StepState::Done {
+                assignment: Some(a),
+                ..
+            }
+            | StepState::Failed {
+                assignment: Some(a),
+                ..
+            } = &s.state
+            {
+                s.prev_assignment = Some(a.clone());
+            }
             s.state = StepState::Pending;
         }
         self.log(Some(t), "returned", &from);
@@ -446,17 +507,16 @@ impl Step {
             self.r.pipeline.steps[t].kind,
             StepKind::Role { .. } | StepKind::Agent { .. }
         );
-        if let (true, StepState::Starting { assignment }) = (is_agent, self.cur()) {
-            // a resumed session got its prompt long ago; tell it what failed. The engine sends
-            // this only when the session is idle and not waiting.
+        if let (true, StepState::Starting { .. }) = (is_agent, self.cur()) {
+            // a resumed session got its prompt long ago; tell it what failed. Stored, not sent:
+            // it goes in as `Input` on the first idle, not waiting `Session` (survives a crash).
             let text = format!(
                 "Step `{from}` failed: {reason}. Read {}/feedback-{}-{attempt}.md, fix it, then \
                  run `protoagent handoff`.",
                 run_dir(&self.r),
                 self.id(t)
             );
-            let assignment = assignment.clone();
-            self.acts.push(Action::Input { assignment, text });
+            self.r.steps[t].pending_input = Some(text);
         }
     }
 
@@ -465,7 +525,10 @@ impl Step {
             return;
         };
         if let Some(created) = secs(&self.r.created_at) {
-            if now >= created + i64::from(self.r.pipeline.max_minutes) * 60 {
+            // an open gate holds the clock too
+            let holding = secs(&self.r.held_since).map_or(0, |h| (now - h).max(0));
+            let held = self.r.held_secs + holding;
+            if now >= created + i64::from(self.r.pipeline.max_minutes) * 60 + held {
                 self.stop_live();
                 self.r.state = RunState::Failed;
                 let reason = format!("run exceeded {} min", self.r.pipeline.max_minutes);
@@ -518,8 +581,36 @@ fn secs(s: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + mi * 60 + se - off)
 }
 
+/// Unix seconds → `YYYY-MM-DDTHH:MM:SSZ`; the inverse of [`secs`].
+fn rfc3339(t: i64) -> String {
+    // civil_from_days (Howard Hinnant)
+    let (days, sod) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, mi, s) = (sod / 3600, sod % 3600 / 60, sod % 60);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rfc3339_round_trips() {
+        for s in [
+            "2026-11-05T10:00:00Z",
+            "2024-02-29T23:59:59Z",
+            "1999-12-31T00:00:01Z",
+        ] {
+            assert_eq!(super::secs(s).map(super::rfc3339).as_deref(), Some(s));
+        }
+    }
+
     #[test]
     fn secs_offsets() {
         assert_eq!(

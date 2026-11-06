@@ -50,6 +50,12 @@ pub struct Run {
     /// (empty: `created_at`). `next` reads no clock, so this is its only notion of time.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub now: String,
+    /// seconds the run spent held (paused, or at a gate) so far; they extend `max_minutes`
+    #[serde(default)]
+    pub held_secs: i64,
+    /// RFC 3339 start of the current hold; empty while not held
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held_since: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +76,14 @@ pub struct StepRun {
     pub attempt: u32,
     #[serde(flatten)]
     pub state: StepState,
+    /// feedback for the step's session; `next` sends it as `Input` once the session is idle
+    /// and not waiting, then clears it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_input: Option<String>,
+    /// the assignment of an earlier pass, kept when a return resets the step to `Pending`;
+    /// starting the step again reopens it instead of creating a new one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_assignment: Option<String>,
 }
 
 /// Times are RFC 3339.
