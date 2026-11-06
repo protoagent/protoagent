@@ -6,7 +6,7 @@ use crate::{Msg, PrMsg, SessionKey, WindowMsg};
 use protoagent_core::github::{Checks, Review, State, Status};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
-use protoagent_ui_lib::components::{Ci, PrView, SessionView};
+use protoagent_ui_lib::components::{Ci, IssueState, IssueView, PrView, SessionView};
 use protoagent_ui_lib::model::{state_since, PrState};
 use std::sync::OnceLock;
 
@@ -79,6 +79,26 @@ pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>)
 
 /// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
 /// `PrState::from_group`).
+/// The row of an issue; None for a PR (an `/issues/N` link can resolve to one).
+pub fn issue_view(s: &Status) -> Option<IssueView> {
+    if !s.is_issue() {
+        return None;
+    }
+    let state = match (s.state, s.state_reason.as_str()) {
+        (State::Closed, "NOT_PLANNED" | "DUPLICATE") => IssueState::NotPlanned,
+        (State::Closed | State::Merged, _) => IssueState::Done,
+        (State::Open | State::Draft, _) => IssueState::Open,
+    };
+    Some(IssueView {
+        number: s.number as u32,
+        title: s.title.clone(),
+        state,
+        author: s.author.clone(),
+        age: data::ago(&s.updated_at),
+        comments: s.comments as u32,
+    })
+}
+
 pub fn pr_view(s: &Status) -> Option<PrView> {
     let review = match s.state {
         State::Closed => return None,
@@ -191,6 +211,7 @@ mod tests {
             ],
             last_commit: String::new(),
             mergeable: String::new(),
+            state_reason: String::new(),
         }
     }
 
@@ -243,6 +264,19 @@ mod tests {
         let i = info();
         assert_eq!(why(SessionState::Running, Some(&i), None), "");
         assert_eq!(why(SessionState::Done, Some(&i), None), "");
+    }
+
+    #[test]
+    fn issue_view_maps_state_reason() {
+        let mut s = status();
+        assert!(issue_view(&s).is_none(), "a PR is not an issue");
+        s.head_ref.clear();
+        assert_eq!(issue_view(&s).expect("issue").state, IssueState::Open);
+        s.state = State::Closed;
+        s.state_reason = "COMPLETED".into();
+        assert_eq!(issue_view(&s).expect("issue").state, IssueState::Done);
+        s.state_reason = "NOT_PLANNED".into();
+        assert_eq!(issue_view(&s).expect("issue").state, IssueState::NotPlanned);
     }
 
     #[test]

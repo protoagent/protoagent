@@ -4,8 +4,8 @@ use super::primitives::{area, avatar, boxed, btn, hline, surface, Kind};
 use super::text::{fit, t};
 use crate::model::PrState;
 use crate::theme::{
-    CANVAS, FG, FG_2, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, LINE, LINE_2, NEG,
-    POS, RAISED, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META,
+    CANVAS, FG, FG_2, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, LINE, LINE_2,
+    MONO, NEG, POS, RAISED, R_M, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META,
 };
 use iced::widget::{column, container, row, space, svg};
 use iced::{Alignment, Background, Color, Element, Length, Padding};
@@ -23,6 +23,9 @@ pub fn oct_path(name: &str) -> &'static str {
         "x" => "M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z",
         "diff" => "M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z",
         "comment" => "M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z",
+        "issue-opened" => "M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z",
+        "issue-closed" => "M11.28 6.78a.75.75 0 0 0-1.06-1.06L7.25 8.69 5.78 7.22a.75.75 0 0 0-1.06 1.06l2 2a.75.75 0 0 0 1.06 0l3.5-3.5Z M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0Zm-1.5 0a6.5 6.5 0 1 0-13 0 6.5 6.5 0 0 0 13 0Z",
+        "skip" => "M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm9.78-2.22-5.5 5.5a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l5.5-5.5a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042Z",
         _ => "",
     }
 }
@@ -183,6 +186,62 @@ fn comments<'a, M: 'a>(n: u32) -> Element<'a, M> {
         .spacing(SP1)
         .align_y(Alignment::Center)
         .into()
+}
+
+// ── IssueRow ──
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueState {
+    Open,
+    /// closed as completed
+    Done,
+    /// closed as not planned or duplicate
+    NotPlanned,
+}
+
+/// What an issue row shows.
+#[derive(Debug, Clone)]
+pub struct IssueView {
+    pub number: u32,
+    pub title: String,
+    pub state: IssueState,
+    pub author: String,
+    /// `data::ago` of the last update
+    pub age: String,
+    pub comments: u32,
+}
+
+/// "#197 · @mike · 2d ago"; parts that are unknown are left out.
+pub fn issue_meta(v: &IssueView) -> String {
+    let mut parts = vec![format!("#{}", v.number)];
+    if !v.author.is_empty() {
+        parts.push(format!("@{}", v.author));
+    }
+    let when = ago_phrase(&v.age);
+    if !when.is_empty() {
+        parts.push(when);
+    }
+    parts.join(" · ")
+}
+
+/// An issue as a list row, with GitHub's state icon and comment count.
+pub fn issue_row<'a, M: Clone + 'a>(v: &IssueView, press: M) -> Element<'a, M> {
+    let icon = match v.state {
+        IssueState::Open => oi("issue-opened", GH_OPEN, 16.0),
+        IssueState::Done => oi("issue-closed", GH_MERGED, 16.0),
+        IssueState::NotPlanned => oi("skip", GH_DRAFT, 16.0),
+    };
+    let right = match v.comments {
+        0 => space::horizontal().width(0).into(),
+        n => comments(n),
+    };
+    super::blocks::list_row(
+        icon,
+        fit(v.title.clone(), T_BODY, FG, SANS),
+        Some(fit(issue_meta(v), T_META, FG_3, MONO)),
+        right,
+        press,
+    )
 }
 
 /// `press`: click on the row; `action`: the state's action button (`PrState::action`).
@@ -397,6 +456,21 @@ pub fn verdict<'a, M: 'a>(v: Verdict, text: String) -> Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_meta_skips_unknown_parts() {
+        let mut v = IssueView {
+            number: 197,
+            title: String::new(),
+            state: IssueState::Open,
+            author: "mike".into(),
+            age: "2d".into(),
+            comments: 0,
+        };
+        assert_eq!(issue_meta(&v), "#197 · @mike · 2d ago");
+        (v.author, v.age) = (String::new(), "—".into());
+        assert_eq!(issue_meta(&v), "#197");
+    }
 
     fn view(review: PrState, ci: Ci, age: &str) -> PrView {
         PrView {

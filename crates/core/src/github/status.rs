@@ -58,6 +58,22 @@ pub struct Status {
     /// PR only: MERGEABLE | CONFLICTING | UNKNOWN; empty in caches older than this field
     #[serde(default)]
     pub mergeable: String,
+    /// issue only: why it was closed (COMPLETED | NOT_PLANNED | DUPLICATE); empty while open,
+    /// for a PR, and in caches older than this field
+    #[serde(default)]
+    pub state_reason: String,
+}
+
+impl Status {
+    /// A PR always has a head branch, an issue never does.
+    pub fn is_issue(&self) -> bool {
+        self.head_ref.is_empty()
+    }
+
+    /// A closed issue cached before `state_reason` existed: refetch it once.
+    pub fn needs_reason(&self) -> bool {
+        self.is_issue() && self.state == State::Closed && self.state_reason.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +107,7 @@ struct Node {
     review_requests: Option<Nodes<Request>>,
     commits: Option<Nodes<CommitNode>>,
     mergeable: Option<String>,
+    state_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +202,12 @@ fn from_node(raw: Node) -> Option<Status> {
         Some(_) => Some(Checks::Pending),
         None => None,
     };
+    // GitHub sends null for issues closed before reasons existed and shows them as completed;
+    // a non-empty reason also keeps `interval` from refetching them forever
+    let state_reason = match (raw.head_ref_name.is_none(), state) {
+        (true, State::Closed) => raw.state_reason.unwrap_or_else(|| "COMPLETED".into()),
+        _ => raw.state_reason.unwrap_or_default(),
+    };
     let latest: Vec<String> = items(raw.latest_reviews).filter_map(|r| r.state).collect();
     let count = |st: &str| latest.iter().filter(|s| *s == st).count() as u32;
     Some(Status {
@@ -216,6 +239,7 @@ fn from_node(raw: Node) -> Option<Status> {
             .collect(),
         last_commit: last.and_then(|c| c.committed_date).unwrap_or_default(),
         mergeable: raw.mergeable.unwrap_or_default(),
+        state_reason,
     })
 }
 
@@ -430,6 +454,23 @@ pub(super) mod tests {
 
     pub(in crate::github) fn pr(json: &str) -> Status {
         parse(json).expect("valid")
+    }
+
+    #[test]
+    fn issue_state_reason() {
+        let open = pr(r#"{"state":"OPEN","stateReason":null,"comments":{"totalCount":3}}"#);
+        assert!(open.is_issue() && open.state_reason.is_empty());
+        assert_eq!(open.comments, 3);
+        let np = pr(r#"{"state":"CLOSED","stateReason":"NOT_PLANNED"}"#);
+        assert_eq!(np.state_reason, "NOT_PLANNED");
+        let legacy = pr(r#"{"state":"CLOSED","stateReason":null}"#);
+        assert_eq!(
+            legacy.state_reason, "COMPLETED",
+            "GitHub shows these as completed"
+        );
+        assert!(!legacy.needs_reason());
+        let closed_pr = pr(r#"{"state":"CLOSED","headRefName":"b"}"#);
+        assert!(!closed_pr.is_issue() && !closed_pr.needs_reason());
     }
 
     #[test]
