@@ -1,0 +1,553 @@
+//! The run screen and the project's Pipelines tab (docs/ui/mockup/pipeline.html).
+
+use super::project::{run_row, run_state, run_title};
+use super::*;
+use crate::app::RunMsg;
+use crate::data::SessionState;
+use components::{boxed, btn, id, label, semi, state_block, t, Block, Kind};
+use iced::widget::{column, text_input};
+use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
+use protoagent_protocol::RunVerb;
+use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
+use theme::{
+    CANVAS, FG, FG_2, FG_3, LINE, LINE_2, RAISED, R_L, R_M, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY,
+    T_META, T_PAGE, T_TITLE,
+};
+
+/// Width of the history column beside the panel (`.now` of the mockup).
+const SIDE_W: f32 = 360.0;
+
+fn act(p: &ProjectState, r: &Run, verb: RunVerb) -> Msg {
+    Msg::Run(RunMsg::Action {
+        project: p.key(),
+        run: r.id.clone(),
+        verb,
+        reason: String::new(),
+    })
+}
+
+fn terminal(p: &ProjectState, session: &str) -> Msg {
+    Msg::Session(SessionMsg::OpenTerminal {
+        project: p.key(),
+        session: p.key().session(session),
+    })
+}
+
+/// Mono lines on the terminal background: a step session's last lines.
+fn term<'a>(lines: &[(String, bool)]) -> El<'a> {
+    let c = column(
+        lines
+            .iter()
+            .map(|(s, bold)| t(s.clone(), T_META, if *bold { FG } else { FG_2 }).font(theme::MONO))
+            .map(El::from),
+    );
+    boxed(c, theme::TERM_BG, theme::TERM_BG, R_L)
+        .padding(SP3)
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+}
+
+pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El<'a> {
+    let back = Msg::Nav(NavMsg::OpenProject(p.key()));
+    let Some(r) = p.runs.iter().find(|r| r.id == run) else {
+        return state_block(Block::Empty {
+            title: "Run not found".into(),
+            why: "It was deleted, or the project has not loaded it yet.".into(),
+            action: Some(("Back to project", back)),
+        });
+    };
+    let now = data::now_secs();
+    let v = pv::run_view(r, now);
+    let crumb = row![
+        components::area(
+            t("Pipelines", T_META, FG_3),
+            false,
+            Msg::Run(RunMsg::Back {
+                project: p.key(),
+                pipeline: r.pipeline.name.clone(),
+            })
+        ),
+        t("/", T_META, FG_3),
+        id(r.pipeline.name.clone(), FG_3),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let st = run_state(v.state);
+    let mut meta = row![
+        row![
+            components::state_mark(st),
+            components::state_word_as(st, v.state)
+        ]
+        .spacing(SP_S)
+        .align_y(Alignment::Center),
+        t(v.time, T_META, FG_2),
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+    if !v.branch.is_empty() {
+        meta = meta.push(id(v.branch, FG_2));
+    }
+    meta = meta.push(id(format!("run {}", v.id), FG_3));
+    // run-level actions only in the header: none once the run is over
+    let mut acts = Row::new().spacing(SP2);
+    if r.state == RunState::Running {
+        acts = acts.push(btn(
+            "Pause",
+            Kind::Quiet,
+            false,
+            None,
+            act(p, r, RunVerb::Pause),
+        ));
+    }
+    if matches!(r.state, RunState::Running | RunState::Paused) {
+        acts = acts.push(btn(
+            "Abort",
+            Kind::Quiet,
+            false,
+            None,
+            act(p, r, RunVerb::Abort),
+        ));
+    }
+    let head = row![
+        column![semi(run_title(p, r).to_string(), T_PAGE, FG), meta]
+            .spacing(SP1)
+            .width(Length::Fill),
+        acts,
+    ]
+    .spacing(SP3);
+
+    let nodes = pv::nodes(r, now);
+    let graph = components::pipeline_graph(&nodes, &pv::arcs(r), app.runs.sel, |i| {
+        // a second click on the picked node goes back to the run's own step
+        Msg::Run(RunMsg::Pick((app.runs.sel != Some(i)).then_some(i)))
+    });
+    let now_row = row![
+        container(panel(app, p, r, &nodes)).width(Length::Fill),
+        container(history(r)).width(SIDE_W),
+    ]
+    .spacing(SP5);
+    components::scroll(
+        column![crumb, head, components::scroll_x(graph), now_row]
+            .spacing(SP4)
+            .padding(SP5)
+            .width(Length::Fill),
+    )
+}
+
+/// `.ph3`: mark, title, state word, the facts after it.
+fn ph3<'a>(
+    mark: Option<SessionState>,
+    title: String,
+    word: Option<SessionState>,
+    rest: String,
+) -> El<'a> {
+    let mut r = Row::new().spacing(SP2).align_y(Alignment::Center);
+    if let Some(m) = mark {
+        r = r.push(components::state_mark(m));
+    }
+    r = r.push(semi(title, T_TITLE, FG));
+    if let Some(w) = word {
+        r = r.push(components::state_word(w));
+    }
+    r.push(t(rest, T_META, FG_3)).into()
+}
+
+/// What the step the panel is about needs: one primary action (pipeline_view::primary).
+fn panel<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run, nodes: &[pv::NodeView]) -> El<'a> {
+    let (i, kind) = pv::panel(r, app.runs.sel);
+    let Some(n) = nodes.get(i) else {
+        return column![].into();
+    };
+    let session = pv::step_session(r, i);
+    let tail: &[(String, bool)] = match session {
+        Some(s) if app.runs.tail.0 == s => &app.runs.tail.1,
+        _ => &[],
+    };
+    let attempt = match n.attempt {
+        Some((a, max)) if max > 0 => format!(" · attempt {a} of {max}"),
+        Some((a, _)) => format!(" · attempt {a}"),
+        None => String::new(),
+    };
+    let mut c = Column::new().spacing(SP3);
+    match kind {
+        Panel::Running | Panel::Step => {
+            let (mark, word) = match n.look {
+                pv::Look::Current(s) => (Some(s), Some(s)),
+                pv::Look::Done => (Some(SessionState::Done), None),
+                pv::Look::Pending => (None, None),
+            };
+            c = c.push(ph3(
+                mark,
+                n.id.clone(),
+                word,
+                format!("{}{attempt}", n.line2),
+            ));
+            c = c.push(t(n.line3.clone(), T_BODY, FG_2));
+            let mut acts = Row::new().spacing(SP2);
+            if let Some(s) = session {
+                acts = acts.push(btn(
+                    "Open terminal",
+                    Kind::Primary,
+                    false,
+                    Some("Enter"),
+                    terminal(p, s),
+                ));
+            }
+            if app.runs.sel.is_some() {
+                acts = acts.push(btn(
+                    "Back to the current step",
+                    Kind::Quiet,
+                    false,
+                    None,
+                    Msg::Run(RunMsg::Pick(None)),
+                ));
+            }
+            c = c.push(acts);
+            if !tail.is_empty() {
+                c = c.push(term(tail));
+            }
+        }
+        Panel::Gate => {
+            c = c.push(ph3(
+                Some(SessionState::Waiting),
+                n.line3.clone(),
+                Some(SessionState::Waiting),
+                n.line2.trim_start_matches("since ").to_string(),
+            ));
+            let mut acts = row![
+                btn(
+                    "Approve",
+                    Kind::Primary,
+                    false,
+                    Some("Enter"),
+                    act(p, r, RunVerb::Approve)
+                ),
+                btn(
+                    "Reject…",
+                    Kind::Normal,
+                    false,
+                    None,
+                    Msg::Run(RunMsg::RejectOpen {
+                        project: p.key(),
+                        run: r.id.clone(),
+                    })
+                ),
+            ]
+            .spacing(SP2);
+            let file = pv::gate_handoff(r, i);
+            // the step whose handoff the gate asks about
+            let from = file
+                .as_deref()
+                .and_then(|f| f.strip_prefix("handoff-")?.strip_suffix(".md"));
+            let from_i = from.and_then(|f| r.pipeline.steps.iter().position(|s| s.id == f));
+            if let (Some(f), Some(s)) = (from, from_i.and_then(|j| pv::step_session(r, j))) {
+                acts = acts.push(btn(
+                    &format!("Open {f} terminal"),
+                    Kind::Quiet,
+                    false,
+                    None,
+                    terminal(p, s),
+                ));
+            }
+            c = c.push(acts);
+            if let Some(file) = file.clone() {
+                let text = p.run_files.get(&r.id).map_or("", |f| f.handoff.as_str());
+                let body: El = if text.is_empty() {
+                    t(
+                        if p.key().node.is_local() {
+                            "The step wrote no handoff."
+                        } else {
+                            "The handoff is on the node; open the step's terminal to read it."
+                        },
+                        T_BODY,
+                        FG_3,
+                    )
+                    .into()
+                } else {
+                    t(text.to_string(), T_META, FG_2)
+                        .font(theme::MONO)
+                        .wrapping(iced::widget::text::Wrapping::Word)
+                        .into()
+                };
+                let fname = row![
+                    id(file, FG_3),
+                    space::horizontal(),
+                    t(format!("from {}", from.unwrap_or_default()), T_META, FG_3)
+                ]
+                .align_y(Alignment::Center);
+                c = c.push(
+                    boxed(column![fname, body].spacing(SP2), RAISED, RAISED, R_L)
+                        .padding([SP3, SP4])
+                        .width(Length::Fill),
+                );
+            }
+        }
+        Panel::Failed => {
+            let mut actions = vec![
+                ("Retry", act(p, r, RunVerb::Retry)),
+                ("Skip", act(p, r, RunVerb::Skip)),
+            ];
+            if let Some(s) = session {
+                actions.push(("Open terminal", terminal(p, s)));
+            }
+            c = c.push(state_block(Block::Failed {
+                title: format!("{} failed — run paused", n.id),
+                why: format!(
+                    "{}{attempt}. Retry runs {} once more; Skip goes on to the next step.",
+                    n.line2, n.id
+                ),
+                lines: tail.to_vec(),
+                actions,
+            }));
+        }
+        Panel::Paused => {
+            c = c.push(ph3(
+                Some(SessionState::Error),
+                "Run paused".into(),
+                None,
+                format!("at {}", n.id),
+            ));
+            c = c.push(t(
+                "Nothing runs until you resume; the time limit does not count while paused.",
+                T_BODY,
+                FG_2,
+            ));
+            c = c.push(btn(
+                "Resume",
+                Kind::Primary,
+                false,
+                Some("Enter"),
+                act(p, r, RunVerb::Resume),
+            ));
+        }
+        Panel::Over => {
+            let v = pv::run_view(r, data::now_secs());
+            let (mark, title) = match r.state {
+                RunState::Done => (SessionState::Done, "Run finished"),
+                RunState::Aborted => (SessionState::Done, "Run aborted"),
+                _ => (SessionState::Error, "Run failed"),
+            };
+            c = c.push(ph3(Some(mark), title.into(), None, v.time));
+            if let Some(why) = r
+                .history
+                .iter()
+                .rev()
+                .find(|h| h.step.is_empty() && !h.detail.is_empty())
+            {
+                c = c.push(t(why.detail.clone(), T_BODY, FG_2));
+            }
+            c = c.push(btn(
+                "Delete run…",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Run(RunMsg::DeleteOpen {
+                    project: p.key(),
+                    run: r.id.clone(),
+                }),
+            ));
+        }
+    }
+    c.into()
+}
+
+/// `.hist`: what happened, oldest first: time, step (`run` for the run itself), event.
+fn history<'a>(r: &Run) -> El<'a> {
+    let rows = r.history.iter().map(|h| -> El<'a> {
+        let what = if h.detail.is_empty() {
+            h.event.clone()
+        } else {
+            format!("{} · {}", h.event, h.detail)
+        };
+        let step: El = if h.step.is_empty() {
+            t("run", T_META, FG_2).into()
+        } else {
+            id(h.step.clone(), FG_2).into()
+        };
+        row![
+            container(t(data::clock(&h.at), T_META, FG_3)).width(44),
+            container(step).width(104),
+            components::fit(what, T_META, FG, theme::SANS),
+        ]
+        .spacing(SP2)
+        .padding([SP1, 0.0])
+        .into()
+    });
+    column![label("History"), column(rows)].spacing(SP2).into()
+}
+
+// ═══ Pipelines tab ═══
+
+fn toml_path(p: &ProjectState, name: &str) -> String {
+    format!("{}/.protoagent/pipelines/{name}.toml", p.path)
+}
+
+/// The project's Pipelines tab: a chip per pipeline, the picked one's graph, runs and commands.
+pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    if p.pipelines.is_empty() {
+        return state_block(Block::Empty {
+            title: "No pipelines yet".into(),
+            why: "A pipeline is a TOML file in .protoagent/pipelines/: agent steps, commands and gates that run one after another.".into(),
+            action: None,
+        });
+    }
+    let sel = app
+        .runs
+        .pipeline
+        .as_deref()
+        .filter(|s| p.pipelines.iter().any(|(n, _)| n == s))
+        .unwrap_or(&p.pipelines[0].0);
+    let chips = Row::with_children(p.pipelines.iter().map(|(name, spec)| {
+        let n = spec
+            .is_ok()
+            .then(|| p.runs.iter().filter(|r| r.pipeline.name == *name).count());
+        components::chip(name, n, name == sel, Msg::Run(RunMsg::Select(name.clone())))
+    }))
+    .spacing(SP1);
+    let edit = btn(
+        "Edit TOML",
+        Kind::Normal,
+        false,
+        None,
+        Msg::Window(WindowMsg::OpenUrl(toml_path(p, sel))),
+    );
+    let body: El = match p.pipelines.iter().find(|(n, _)| n == sel).map(|(_, s)| s) {
+        Some(Ok(spec)) => pipeline(app, p, sel, spec, edit.into()),
+        Some(Err(e)) => state_block(Block::Failed {
+            title: format!("{sel}.toml is not a valid pipeline"),
+            why: "Fix the file; the list reads it again on the next refresh.".into(),
+            lines: e.lines().map(|l| (l.to_string(), false)).collect(),
+            actions: vec![(
+                "Edit TOML",
+                Msg::Window(WindowMsg::OpenUrl(toml_path(p, sel))),
+            )],
+        }),
+        None => column![].into(),
+    };
+    column![chips, body].spacing(SP4).into()
+}
+
+fn pipeline<'a>(
+    app: &'a App,
+    p: &'a ProjectState,
+    name: &str,
+    spec: &Pipeline,
+    edit: El<'a>,
+) -> El<'a> {
+    let chain = spec
+        .steps
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect::<Vec<_>>()
+        .join(" → ");
+    let start = Msg::Run(RunMsg::Start {
+        project: p.key(),
+        pipeline: name.to_string(),
+        trust: false,
+    });
+    let ready = !app.runs.task.trim().is_empty() && !app.runs.starting;
+    let task = text_input("Task for the next run", &app.runs.task)
+        .on_input(|x| Msg::Run(RunMsg::Task(x)))
+        .on_submit_maybe(ready.then(|| start.clone()))
+        .size(T_BODY)
+        .padding([SP1, SP3])
+        .width(320)
+        .style(|_, s| text_input::Style {
+            background: CANVAS.into(),
+            border: components::edge(
+                if matches!(s, text_input::Status::Focused { .. }) {
+                    FG_3
+                } else {
+                    LINE_2
+                },
+                R_M,
+            ),
+            icon: FG_3,
+            placeholder: FG_3,
+            value: FG,
+            selection: LINE_2,
+        });
+    let run = btn(
+        if app.runs.starting {
+            "Starting…"
+        } else {
+            "Run"
+        },
+        Kind::Primary,
+        false,
+        None,
+        start.clone(),
+    )
+    .on_press_maybe(ready.then_some(start));
+    let head = row![
+        column![
+            semi(name.to_string(), T_PAGE, FG),
+            row![
+                t(chain, T_META, FG_2),
+                id(format!(".protoagent/pipelines/{name}.toml"), FG_3)
+            ]
+            .spacing(SP3)
+        ]
+        .spacing(SP1)
+        .width(Length::Fill),
+        edit,
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+    let bar = row![task, run].spacing(SP2).align_y(Alignment::Center);
+    let graph = components::pipeline_graph(
+        &pv::preview_nodes(spec, &p.roles),
+        &pv::preview_arcs(spec),
+        None,
+        |_| Msg::Noop,
+    );
+    let runs: Vec<El> = p
+        .runs
+        .iter()
+        .filter(|r| r.pipeline.name == name)
+        .map(|r| run_row(p, r))
+        .collect();
+    let runs: El = if runs.is_empty() {
+        t("No runs yet: type a task and press Run.", T_BODY, FG_3).into()
+    } else {
+        boxed(column(runs).spacing(theme::SP_XS), CANVAS, LINE, R_L)
+            .padding(SP1)
+            .width(Length::Fill)
+            .into()
+    };
+    let cmds = spec.steps.iter().filter_map(|s| match &s.kind {
+        StepKind::Run { run } => Some(
+            row![
+                container(id(s.id.clone(), FG_2)).width(104),
+                components::fit(run.clone(), T_META, FG, theme::MONO),
+            ]
+            .spacing(SP2)
+            .padding([SP1, 0.0])
+            .into(),
+        ),
+        _ => None,
+    });
+    let cmds: Vec<El> = cmds.collect();
+    let side: El = if cmds.is_empty() {
+        column![
+            label("Run steps"),
+            t("No commands: agents and gates only.", T_META, FG_3)
+        ]
+        .spacing(SP2)
+        .into()
+    } else {
+        column![label("Run steps"), column(cmds)]
+            .spacing(SP2)
+            .into()
+    };
+    column![
+        head,
+        bar,
+        components::scroll_x(graph),
+        column![label("Runs"), runs].spacing(SP2),
+        side
+    ]
+    .spacing(SP4)
+    .into()
+}

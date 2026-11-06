@@ -76,7 +76,12 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         .align_y(Alignment::Center)
         .height(18);
     if let Some((a, max)) = n.attempt {
-        head = head.push(t(format!("{a}/{max}"), T_META, FG_2));
+        let s = if max > 0 {
+            format!("{a}/{max}")
+        } else {
+            a.to_string()
+        };
+        head = head.push(t(s, T_META, FG_2));
     }
     let status: Element<'a, M> = match n.look {
         Look::Pending => t(n.line2.clone(), T_META, FG_3).into(),

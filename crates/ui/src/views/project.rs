@@ -64,6 +64,12 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::Roles))
             ),
             tab(
+                "Pipelines",
+                Some(p.pipelines.len()),
+                cur == ProjectTab::Pipelines,
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Pipelines))
+            ),
+            tab(
                 "History",
                 Some(p.history.len()),
                 cur == ProjectTab::History,
@@ -77,6 +83,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let body: El = match cur {
         ProjectTab::Sessions => sessions(app, p),
         ProjectTab::Roles => roles(app, p),
+        ProjectTab::Pipelines => super::run::pipelines(app, p),
         ProjectTab::History if p.history.is_empty() => state_block(Block::Empty {
             title: "No agent sessions here".into(),
             why: "Conversations from the claude / opencode stores for this folder show up here."
@@ -477,7 +484,7 @@ fn live_step(r: &Run) -> Option<&str> {
 }
 
 /// The run's state in the session state words (`pipeline_view::RunView::state`).
-fn run_state(state: &str) -> SessionState {
+pub(super) fn run_state(state: &str) -> SessionState {
     match state {
         "running" => SessionState::Running,
         "waiting" => SessionState::Waiting,
@@ -486,17 +493,18 @@ fn run_state(state: &str) -> SessionState {
     }
 }
 
-/// The run's title: the snapshot has no task text, so its branch, else its id.
-fn run_title(r: &Run) -> &str {
-    if r.branch.is_empty() {
-        &r.id
-    } else {
-        &r.branch
+/// The run's title: its task's first line, else its branch, else its id (the task is a
+/// file of the run dir, not read from a node).
+pub(super) fn run_title<'a>(p: &'a ProjectState, r: &'a Run) -> &'a str {
+    match p.run_files.get(&r.id).map(|f| f.task.as_str()) {
+        Some(task) if !task.is_empty() => task,
+        _ if r.branch.is_empty() => &r.id,
+        _ => &r.branch,
     }
 }
 
 /// `.rg` of the mockup: state, title, `pipeline · time`, the step strip, age. Opens the run.
-fn run_row<'a>(p: &ProjectState, r: &'a Run) -> El<'a> {
+pub(super) fn run_row<'a>(p: &'a ProjectState, r: &'a Run) -> El<'a> {
     let now = data::now_secs();
     let v = pv::run_view(r, now);
     let line2 = row![
@@ -508,7 +516,7 @@ fn run_row<'a>(p: &ProjectState, r: &'a Run) -> El<'a> {
     let main = row![
         components::state_mark(run_state(v.state)),
         column![
-            components::fit(run_title(r), T_BODY, FG, theme::SANS_SEMI),
+            components::fit(run_title(p, r), T_BODY, FG, theme::SANS_SEMI),
             line2
         ]
         .spacing(2)
@@ -590,59 +598,6 @@ fn strip<'a>(r: &Run, now: i64) -> El<'a> {
         );
     }
     s.into()
-}
-
-/// Screen of one run until the full run screen lands (#194): its header and steps.
-pub(super) fn run_screen<'a>(p: &'a ProjectState, run: &str) -> El<'a> {
-    let back = Msg::Nav(NavMsg::OpenProject(p.key()));
-    let Some(r) = p.runs.iter().find(|r| r.id == run) else {
-        return state_block(Block::Empty {
-            title: "Run not found".into(),
-            why: "It was deleted, or the project has not loaded it yet.".into(),
-            action: Some(("Back to project", back)),
-        });
-    };
-    let now = data::now_secs();
-    let v = pv::run_view(r, now);
-    let head = row![
-        components::state_mark(run_state(v.state)),
-        semi(run_title(r).to_string(), T_PAGE, FG),
-        t(v.state, T_META, FG_2),
-        t(v.time, T_META, FG_2),
-        id(v.id, FG_3),
-        space::horizontal(),
-        btn("Back to project", Kind::Quiet, false, None, back),
-    ]
-    .spacing(SP3)
-    .align_y(Alignment::Center);
-    let steps = pv::nodes(r, now).into_iter().map(|n| -> El<'a> {
-        let mark: El = match n.look {
-            pv::Look::Pending => space::horizontal().width(SP2).into(),
-            pv::Look::Done => components::state_mark(SessionState::Done),
-            pv::Look::Current(s) => components::state_mark(s),
-        };
-        row![
-            mark,
-            container(id(n.id, FG)).width(120),
-            container(t(n.line2, T_META, FG_2)).width(120),
-            components::fit(n.line3, T_META, FG_3, theme::SANS),
-        ]
-        .spacing(SP3)
-        .align_y(Alignment::Center)
-        .padding([SP2, SP3])
-        .into()
-    });
-    components::scroll(
-        column![
-            head,
-            boxed(column(steps).spacing(theme::SP_XS), CANVAS, LINE, R_L)
-                .padding(SP1)
-                .width(Length::Fill)
-        ]
-        .spacing(SP4)
-        .padding(SP5)
-        .width(Length::Fill),
-    )
 }
 
 /// What the state button does: Answer opens the peek, Restart resumes, Review opens the session's PR (its terminal when it has none).
@@ -883,7 +838,16 @@ mod tests {
         r.steps[2].attempt = 1;
         assert_eq!(strip_steps(&r, 0)[2].2, "code 2/3");
         assert_eq!(run_state(pv::run_view(&r, 0).state), SessionState::Running);
-        assert_eq!(run_title(&r), "pa/add-json-flag");
+        let mut p = ProjectState::default();
+        assert_eq!(run_title(&p, &r), "pa/add-json-flag");
+        p.run_files.insert(
+            r.id.clone(),
+            data::RunFiles {
+                task: "Add --json".into(),
+                handoff: String::new(),
+            },
+        );
+        assert_eq!(run_title(&p, &r), "Add --json", "the task leads");
     }
 
     #[test]

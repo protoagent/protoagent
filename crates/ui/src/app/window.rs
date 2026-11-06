@@ -88,6 +88,27 @@ impl App {
                             .chain(Task::done(Msg::Fleet(FleetMsg::AddTest)))
                     }
                     Ok("new") => Task::done(Msg::Fleet(FleetMsg::NewOpen)),
+                    // `trust:<path>#<pipeline>`: Run on the Pipelines tab, the daemon asks to trust
+                    Ok(d) if d.starts_with("trust:") => {
+                        let (path, name) = d["trust:".len()..].split_once('#').unwrap_or(("", ""));
+                        Task::done(Msg::Run(RunMsg::Task("fixture task".into()))).chain(Task::done(
+                            Msg::Run(RunMsg::Start {
+                                project: shot_key(path),
+                                pipeline: name.into(),
+                                trust: false,
+                            }),
+                        ))
+                    }
+                    // `pipelines:<path>[#<pipeline>]`: the Pipelines tab on that pipeline
+                    Ok(d) if d.starts_with("pipelines:") => {
+                        let spec = &d["pipelines:".len()..];
+                        let (path, name) = spec.split_once('#').unwrap_or((spec, ""));
+                        Task::done(Msg::Nav(NavMsg::OpenProject(shot_key(path))))
+                            .chain(Task::done(Msg::View(ViewMsg::ProjectTab(
+                                ProjectTab::Pipelines,
+                            ))))
+                            .chain(Task::done(Msg::Run(RunMsg::Select(name.into()))))
+                    }
                     Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
                         let (tab, path) = d.split_once(':').unwrap_or((d, ""));
                         let tab = if tab == "roles" {

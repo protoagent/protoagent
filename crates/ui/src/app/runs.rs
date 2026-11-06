@@ -1,0 +1,281 @@
+//! Pipeline runs: the run screen's actions and the Pipelines tab. Daemon calls run in `perform`.
+
+use crate::*;
+use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
+
+/// Run screen and Pipelines tab messages, `Msg::Run`.
+#[derive(Debug, Clone)]
+pub enum RunMsg {
+    /// a graph node was clicked: the panel shows that step; None: the run's own step
+    Pick(Option<usize>),
+    /// approve / reject / retry / skip / pause / resume / abort; `reason` is for reject
+    Action {
+        project: ProjectKey,
+        run: String,
+        verb: RunVerb,
+        reason: String,
+    },
+    /// Reject…: asks for the reason
+    RejectOpen {
+        project: ProjectKey,
+        run: String,
+    },
+    /// Delete run…: asks first
+    DeleteOpen {
+        project: ProjectKey,
+        run: String,
+    },
+    Delete {
+        project: ProjectKey,
+        run: String,
+    },
+    /// the run screen's crumb: the project's Pipelines tab on this pipeline
+    Back {
+        project: ProjectKey,
+        pipeline: String,
+    },
+    /// Pipelines tab: the pipeline shown
+    Select(String),
+    /// Pipelines tab: the task of the next run
+    Task(String),
+    /// `trust`: the human confirmed the commands of the trust modal
+    Start {
+        project: ProjectKey,
+        pipeline: String,
+        trust: bool,
+    },
+    /// the run started (its id), or why not; `Err((true, text))` is an untrusted pipeline
+    Started {
+        project: ProjectKey,
+        pipeline: String,
+        result: Result<String, (bool, String)>,
+    },
+    /// the last lines of a step session: (session id, lines)
+    Tail(String, Vec<(String, bool)>),
+}
+
+/// Run screen and Pipelines tab state of the window.
+#[derive(Default)]
+pub struct RunsUi {
+    /// the step the user picked on the run screen
+    pub sel: Option<usize>,
+    /// the pipeline shown on the Pipelines tab
+    pub pipeline: Option<String>,
+    pub task: String,
+    /// a `RunStart` is on its way
+    pub starting: bool,
+    /// the last lines of the step session the run screen shows: (session id, lines)
+    pub tail: (String, Vec<(String, bool)>),
+}
+
+/// Lines of a step session's tail on the run screen.
+const TAIL: u16 = 8;
+
+impl App {
+    pub(crate) fn handle_runs(&mut self, msg: RunMsg) -> Task<Msg> {
+        match msg {
+            RunMsg::Pick(i) => {
+                self.runs.sel = i;
+                self.run_tail_poll()
+            }
+            RunMsg::Action {
+                project,
+                run,
+                verb,
+                reason,
+            } => {
+                self.modal = None;
+                let refresh = self.refresh(&project);
+                let d = Daemon::for_node(&project.node);
+                let what = format!("{verb:?} run {run}").to_lowercase();
+                perform(
+                    move || {
+                        d.connect()?
+                            .run_action(&project.path, &run, verb, &reason)
+                            .map(|_| what)
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
+            }
+            RunMsg::RejectOpen { project, run } => {
+                self.fields = modal::Fields::default();
+                self.modal = Some(modal::Kind::Reject { project, run });
+                iced::widget::operation::focus(modal::INPUT_ID)
+            }
+            RunMsg::DeleteOpen { project, run } => {
+                self.modal = Some(modal::Kind::RunDelete { project, run });
+                Task::none()
+            }
+            RunMsg::Delete { project, run } => {
+                self.modal = None;
+                if matches!(&self.screen, Screen::Run(p, r) if *p == project && *r == run) {
+                    self.screen = Screen::Project(project.clone());
+                }
+                let refresh = self.refresh(&project);
+                let d = Daemon::for_node(&project.node);
+                perform(
+                    move || {
+                        d.connect()?
+                            .run_delete(&project.path, &run)
+                            .map(|_| format!("deleted run {run} with its step sessions"))
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
+            }
+            RunMsg::Back { project, pipeline } => {
+                self.project_tab = ProjectTab::Pipelines;
+                self.runs.pipeline = Some(pipeline);
+                Task::done(Msg::Nav(NavMsg::OpenProject(project)))
+            }
+            RunMsg::Select(p) => {
+                self.runs.pipeline = Some(p);
+                Task::none()
+            }
+            RunMsg::Task(t) => {
+                self.runs.task = t;
+                Task::none()
+            }
+            RunMsg::Start {
+                project,
+                pipeline,
+                trust,
+            } => {
+                self.modal = None;
+                self.runs.starting = true;
+                let (d, task) = (Daemon::for_node(&project.node), self.runs.task.clone());
+                let (path, name) = (project.path.clone(), pipeline.clone());
+                perform(
+                    move || {
+                        let r = d
+                            .connect()
+                            .and_then(|mut c| c.run_start(&path, &name, &task, trust));
+                        match r {
+                            Ok(v) => Ok(v["id"].as_str().unwrap_or_default().to_string()),
+                            Err(e) => Err((
+                                e.downcast_ref::<DaemonError>()
+                                    .is_some_and(|d| d.code.as_deref() == Some(ERR_UNTRUSTED)),
+                                format!("{e:#}"),
+                            )),
+                        }
+                    },
+                    move |result| {
+                        Msg::Run(RunMsg::Started {
+                            project,
+                            pipeline,
+                            result,
+                        })
+                    },
+                )
+            }
+            RunMsg::Started {
+                project,
+                pipeline,
+                result,
+            } => {
+                self.runs.starting = false;
+                match result {
+                    Ok(id) => {
+                        self.runs.task.clear();
+                        self.push_event(&format!("started a {pipeline} run"), None);
+                        let refresh = self.refresh(&project);
+                        Task::done(Msg::View(ViewMsg::OpenRun(project, id))).chain(refresh)
+                    }
+                    Err((true, commands)) => {
+                        self.modal = Some(modal::Kind::Trust {
+                            project,
+                            pipeline,
+                            commands,
+                        });
+                        Task::none()
+                    }
+                    Err((false, e)) => {
+                        self.push_event(&format!("error: {e}"), None);
+                        Task::none()
+                    }
+                }
+            }
+            RunMsg::Tail(id, lines) => {
+                if self.runs.tail.0 == id {
+                    self.runs.tail.1 = lines;
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// The run on the screen with the step its panel shows.
+    pub(crate) fn run_on_screen(&self) -> Option<(&ProjectState, &protoagent_core::pipeline::Run)> {
+        let Screen::Run(key, id) = &self.screen else {
+            return None;
+        };
+        let p = self.states.get(key)?;
+        Some((p, p.runs.iter().find(|r| r.id == *id)?))
+    }
+
+    /// Enter on the run screen: the panel's primary action.
+    pub(crate) fn run_primary(&self) -> Option<Msg> {
+        use protoagent_ui_lib::pipeline_view::{panel, primary, step_session, Primary};
+        let (p, r) = self.run_on_screen()?;
+        let (i, pan) = panel(r, self.runs.sel);
+        let act = |verb| {
+            Some(Msg::Run(RunMsg::Action {
+                project: p.key(),
+                run: r.id.clone(),
+                verb,
+                reason: String::new(),
+            }))
+        };
+        match primary(r, pan, i) {
+            Primary::OpenTerminal => Some(Msg::Session(SessionMsg::OpenTerminal {
+                project: p.key(),
+                session: p.key().session(step_session(r, i)?),
+            })),
+            Primary::Approve => act(RunVerb::Approve),
+            Primary::Retry => act(RunVerb::Retry),
+            Primary::Resume => act(RunVerb::Resume),
+            Primary::None => None,
+        }
+    }
+
+    /// Called on every tick: the last lines of the session of the step the run screen shows.
+    pub(crate) fn run_tail_poll(&mut self) -> Task<Msg> {
+        use protoagent_ui_lib::pipeline_view::step_session;
+        let Some((p, r)) = self.run_on_screen() else {
+            return Task::none();
+        };
+        let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, self.runs.sel);
+        let id = step_session(r, i).map(str::to_string);
+        // a session that is not alive has a fixed screen: read it once
+        let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {
+            matches!(
+                s.status,
+                protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
+            )
+        });
+        let d = Daemon::for_node(&p.key().node);
+        let Some(id) = id else {
+            self.runs.tail = Default::default();
+            return Task::none();
+        };
+        if self.runs.tail.0 == id && !self.runs.tail.1.is_empty() && !alive {
+            return Task::none();
+        }
+        if self.runs.tail.0 != id {
+            self.runs.tail = (id.clone(), Vec::new());
+        }
+        perform(
+            move || {
+                let lines = d
+                    .connect()
+                    .and_then(|mut c| c.screen(&id, TAIL))
+                    .map(views::tail_lines)
+                    // an old daemon or a session it no longer holds: no tail
+                    .unwrap_or_default();
+                (id, lines)
+            },
+            |(id, lines)| Msg::Run(RunMsg::Tail(id, lines)),
+        )
+    }
+}

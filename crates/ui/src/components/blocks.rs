@@ -80,6 +80,13 @@ pub enum Block<'a, M> {
         /// None: the agent cannot fork this session, no button
         fork: Option<M>,
     },
+    /// an error with its own buttons (a paused pipeline run); the first one is primary
+    Failed {
+        title: String,
+        why: String,
+        lines: Vec<(String, bool)>,
+        actions: Vec<(&'a str, M)>,
+    },
 }
 
 pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
@@ -128,36 +135,64 @@ pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
             terminal,
             fork,
         } => {
-            let lines = column(
-                lines
-                    .into_iter()
-                    .map(|(s, bold)| t(s, T_META, if bold { FG } else { FG_2 }).font(MONO).into()),
-            );
-            let mut buttons = row![
-                btn("Restart", Kind::Primary, true, None, restart),
-                btn("Open terminal", Kind::Normal, true, None, terminal),
-            ]
-            .spacing(SP2);
-            if let Some(f) = fork {
-                buttons = buttons.push(btn("Fork", Kind::Quiet, true, None, f));
-            }
-            let c = column![
-                row![state_mark(SessionState::Error), semi(title, T_BODY, ERR_T)]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center),
-                boxed(lines, CANVAS, CANVAS, R_M)
-                    .padding([SP2, SP3])
-                    .width(Length::Fill)
-                    .clip(true),
-                buttons
-            ]
-            .spacing(SP2);
-            boxed(c, ERR_B, ERR_B, R_L)
-                .padding(SP4)
-                .width(Length::Fill)
-                .into()
+            let mut actions = vec![("Restart", restart), ("Open terminal", terminal)];
+            actions.extend(fork.map(|f| ("Fork", f)));
+            error_box(title, None, lines, actions)
         }
+        Block::Failed {
+            title,
+            why,
+            lines,
+            actions,
+        } => error_box(title, Some(why), lines, actions),
     }
+}
+
+/// The error StateBlock: title, why, the output tail, buttons (Primary, Normal, then Quiet).
+fn error_box<'a, M: Clone + 'a>(
+    title: String,
+    why: Option<String>,
+    lines: Vec<(String, bool)>,
+    actions: Vec<(&'a str, M)>,
+) -> Element<'a, M> {
+    // a failure with its reason but no output tail (the session is gone): no empty box
+    let tail = !lines.is_empty() || why.is_none();
+    let lines = column(
+        lines
+            .into_iter()
+            .map(|(s, bold)| t(s, T_META, if bold { FG } else { FG_2 }).font(MONO).into()),
+    );
+    let n = actions.len();
+    let buttons = row(actions.into_iter().enumerate().map(|(i, (l, m))| {
+        let kind = match i {
+            0 => Kind::Primary,
+            _ if i + 1 < n || n == 2 => Kind::Normal,
+            _ => Kind::Quiet,
+        };
+        btn(l, kind, true, None, m).into()
+    }))
+    .spacing(SP2);
+    let mut c = column![
+        row![state_mark(SessionState::Error), semi(title, T_BODY, ERR_T)]
+            .spacing(SP2)
+            .align_y(Alignment::Center)
+    ]
+    .spacing(SP2);
+    if let Some(w) = why {
+        c = c.push(t(w, T_BODY, FG_2).wrapping(text::Wrapping::Word));
+    }
+    if tail {
+        c = c.push(
+            boxed(lines, CANVAS, CANVAS, R_M)
+                .padding([SP2, SP3])
+                .width(Length::Fill)
+                .clip(true),
+        );
+    }
+    boxed(c.push(buttons), ERR_B, ERR_B, R_L)
+        .padding(SP4)
+        .width(Length::Fill)
+        .into()
 }
 
 /// One line of a [`notice`]: prose, or an identifier block (a command, ssh's own output).

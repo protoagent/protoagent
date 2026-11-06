@@ -312,6 +312,15 @@ pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, msg: M) -> Element<'a,
 
 /// thin neutral scrollbar (iced's default one takes the theme accent, a hue the system forbids)
 pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    scroll_in(content, false)
+}
+
+/// [`scroll`] sideways: content wider than the page (a long pipeline graph)
+pub fn scroll_x<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    scroll_in(content, true)
+}
+
+fn scroll_in<'a, M: 'a>(content: impl Into<Element<'a, M>>, x: bool) -> Element<'a, M> {
     use iced::widget::scrollable::{self, Direction, Rail, Scrollbar, Scroller};
     let rail = |c: Color| Rail {
         background: None,
@@ -325,9 +334,16 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
         },
     };
     iced::widget::scrollable(content)
-        .direction(Direction::Vertical(
-            Scrollbar::new().width(6).scroller_width(6).margin(2),
-        ))
+        .direction({
+            let bar = Scrollbar::new().width(6).scroller_width(6).margin(2);
+            // sideways the bar gets its own band under the content instead of covering it
+            let bar = if x { bar.spacing(SP2) } else { bar };
+            if x {
+                Direction::Horizontal(bar)
+            } else {
+                Direction::Vertical(bar)
+            }
+        })
         .style(move |_, st| {
             let hot = !matches!(st, scrollable::Status::Active { .. });
             let r = rail(if hot { DECOR } else { LINE_2 });
@@ -344,7 +360,7 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
                 },
             }
         })
-        .height(Length::Fill)
+        .height(if x { Length::Shrink } else { Length::Fill })
         .into()
 }
 

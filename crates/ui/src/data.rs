@@ -54,6 +54,45 @@ pub struct ProjectState {
     pub git: bool,
     /// pipeline runs, newest first
     pub runs: Vec<protoagent_core::pipeline::Run>,
+    /// `.protoagent/pipelines/*.toml` by file stem; `Err` is why the file was rejected
+    pub pipelines: Vec<(String, Result<protoagent_core::pipeline::Pipeline, String>)>,
+    /// files of the runs' dirs, by run id; read on this machine only
+    pub run_files: HashMap<String, RunFiles>,
+}
+
+/// What the run screen shows from a run's dir.
+#[derive(Default, Clone, Debug)]
+pub struct RunFiles {
+    /// the first line of `task.md`
+    pub task: String,
+    /// at a gate: the first 40 lines of the handoff it asks about
+    pub handoff: String,
+}
+
+/// The run dir files of `runs` (`run_dir` is a path on this machine).
+fn run_files(runs: &[protoagent_core::pipeline::Run]) -> HashMap<String, RunFiles> {
+    use protoagent_core::pipeline::{run_dir, StepState};
+    let read = |r, name: &str| std::fs::read_to_string(format!("{}/{name}", run_dir(r)));
+    runs.iter()
+        .map(|r| {
+            let task = read(r, "task.md").unwrap_or_default();
+            let at_gate = matches!(
+                r.steps.get(r.cursor).map(|s| &s.state),
+                Some(StepState::Gate { .. })
+            );
+            let handoff = at_gate
+                .then(|| protoagent_ui_lib::pipeline_view::gate_handoff(r, r.cursor))
+                .flatten()
+                .and_then(|f| read(r, &f).ok())
+                .map(|s| s.lines().take(40).collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default();
+            let files = RunFiles {
+                task: task.lines().next().unwrap_or_default().trim().to_string(),
+                handoff,
+            };
+            (r.id.clone(), files)
+        })
+        .collect()
 }
 
 impl ProjectState {
@@ -277,7 +316,13 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         roles: snap.roles,
         branches: snap.branches,
         git: snap.git,
+        run_files: if d.node().is_local() {
+            run_files(&snap.runs)
+        } else {
+            Default::default()
+        },
         runs: snap.runs,
+        pipelines: snap.pipelines,
     })
 }
 
@@ -326,6 +371,23 @@ pub fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Local time of unix seconds `t`: the offset comes from libc (`localtime_r`).
+pub fn local_tm(t: i64) -> libc::tm {
+    // SAFETY: libc::tm is plain integers (and a nullable pointer), all-zero is a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers come from live locals; localtime_r is the thread-safe variant.
+    unsafe { libc::localtime_r(&(t as libc::time_t), &mut tm) };
+    tm
+}
+
+/// `10:42` local; empty for an unreadable time.
+pub fn clock(rfc: &str) -> String {
+    secs(rfc).map_or_else(String::new, |t| {
+        let tm = local_tm(t);
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    })
 }
 
 /// «now» / «5 min ago» / «2 h ago» / «yesterday» / «3 days ago».

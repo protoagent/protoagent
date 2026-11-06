@@ -20,7 +20,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
-    SessionMsg, TermMsg, ViewMsg, WindowMsg,
+    RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg,
 };
 use daemon::Daemon;
 use data::{HomeData, ProjectState};
@@ -80,6 +80,7 @@ pub enum ProjectTab {
     #[default]
     Sessions,
     Roles,
+    Pipelines,
     History,
 }
 
@@ -139,6 +140,8 @@ pub enum Msg {
     Pr(PrMsg),
     /// the Roles tab and the role editor, handled by `App::handle_roles`
     Role(RoleMsg),
+    /// the run screen and the Pipelines tab, handled by `App::handle_runs`
+    Run(RunMsg),
     /// the queue and peek overlay, handled by `App::handle_queue`
     Queue(QueueMsg),
     /// nodes, their screen and dialogs, handled by `App::handle_fleet`
@@ -200,6 +203,8 @@ pub struct App {
     pub fields: modal::Fields,
     /// Roles tab search, role editor prompt, roles being started
     pub roles: app::RolesUi,
+    /// the run screen's picked step and tail, the Pipelines tab's pipeline and task
+    pub runs: app::RunsUi,
     pub new_agent: String,
     pub launch: persist::LaunchOpts,
     /// rail tree: manual session order (ids) per project
@@ -249,6 +254,7 @@ impl Default for App {
             modal: None,
             fields: modal::Fields::default(),
             roles: app::RolesUi::default(),
+            runs: app::RunsUi::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
             order: HashMap::new(),
@@ -267,12 +273,7 @@ impl Default for App {
 }
 
 fn hms() -> String {
-    // локальное время: смещение берём у libc (localtime_r)
-    let now = data::now_secs();
-    // SAFETY: libc::tm is plain integers (and a nullable pointer), all-zero is a valid value.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live locals; localtime_r is the thread-safe variant.
-    unsafe { libc::localtime_r(&(now as libc::time_t), &mut tm) };
+    let tm = data::local_tm(data::now_secs());
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
@@ -426,6 +427,7 @@ impl App {
                 self.gh_poll(),
                 self.fleet_tick(),
                 self.insp_tail_poll(),
+                self.run_tail_poll(),
                 self.peek_poll(),
             ]);
         }
@@ -484,6 +486,7 @@ impl App {
             }
             Msg::Pr(m) => self.handle_prs(m),
             Msg::Role(m) => self.handle_roles(m),
+            Msg::Run(m) => self.handle_runs(m),
             Msg::Queue(m) => self.handle_queue(m),
             Msg::Fleet(m) => self.handle_fleet(m),
         }
