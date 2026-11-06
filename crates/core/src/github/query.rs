@@ -23,7 +23,7 @@ const PR_FRAGMENT: &str = "fragment Pr on PullRequest {
 ";
 
 const ISSUE_FRAGMENT: &str = "fragment Issue on Issue {
-  number url title state updatedAt
+  number url title state stateReason updatedAt
   author { login }
   comments { totalCount }
 }
@@ -205,7 +205,7 @@ fn interval(e: &Entry) -> Option<u64> {
     }
     // merged / closed is final
     // shortcut: §5 also wants a daily re-check while the inspector shows it; add with the card
-    let done = |s: &Status| matches!(s.state, State::Merged | State::Closed);
+    let done = |s: &Status| matches!(s.state, State::Merged | State::Closed) && !s.needs_reason();
     if !e.prs.is_empty() && e.prs.iter().all(done) {
         return None;
     }
@@ -353,7 +353,7 @@ mod tests {
             prs: state
                 .map(|s| Status {
                     state: s,
-                    ..pr(r#"{"state":"OPEN"}"#)
+                    ..pr(r#"{"state":"OPEN","headRefName":"b"}"#)
                 })
                 .into_iter()
                 .collect(),
@@ -386,6 +386,43 @@ mod tests {
             plan(&cache, &keys, 9999, true, true).is_empty(),
             "rate-limit pause"
         );
+    }
+
+    #[test]
+    fn a_closed_issue_without_a_reason_is_refetched_once() {
+        let entry = |json: &str| Entry {
+            fetched_at: 0,
+            prs: vec![pr(json)],
+            error: String::new(),
+        };
+        // cached before `stateReason` was fetched
+        let mut old = entry(r#"{"state":"CLOSED"}"#);
+        old.prs[0].state_reason.clear();
+        let cache: Cache = [
+            ("old", old),
+            (
+                "new",
+                entry(r#"{"state":"CLOSED","stateReason":"NOT_PLANNED"}"#),
+            ),
+            ("null", entry(r#"{"state":"CLOSED","stateReason":null}"#)),
+            ("pr", entry(r#"{"state":"CLOSED","headRefName":"b"}"#)),
+        ]
+        .into_iter()
+        .map(|(k, e)| (k.to_string(), e))
+        .collect();
+        let keys = ["old", "new", "null", "pr"].map(String::from);
+        assert_eq!(plan(&cache, &keys, 9999, true, false), ["old"]);
+    }
+
+    #[test]
+    fn a_cache_without_state_reason_still_loads() {
+        let old = r#"{"https://github.com/o/r/issues/1":{"fetched_at":5,"prs":[{
+            "state":"Closed","checks":null,"review":null,"title":"t","approvals":0,"changes":0,
+            "number":1,"url":"u","head_ref":"","author":"a","additions":0,"deletions":0,
+            "updated_at":"","comments":2,"review_requests":[],"reviews":[],"last_commit":""}]}}"#;
+        let c: Cache = serde_json::from_str(old).expect("old cache format loads");
+        let s = &c["https://github.com/o/r/issues/1"].prs[0];
+        assert_eq!((s.comments, s.state_reason.as_str()), (2, ""));
     }
 
     #[test]

@@ -162,7 +162,11 @@ fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact) -> El<'a> 
         .find(|(k, ..)| *k == x.kind)
         .map_or("◇", |(_, i, _)| *i);
     if let Some(r) = github::short_ref(&x.url) {
-        let sub = match app.gh_status(node, &x.url) {
+        let st = app.gh_status(node, &x.url);
+        if let Some(v) = st.flatten().and_then(adapt::issue_view) {
+            return issue_row(&v, Msg::Window(WindowMsg::OpenUrl(x.url.clone())));
+        }
+        let sub = match st {
             Some(Some(st)) => st.title.clone(),
             Some(None) if app.gh_missing(node, &x.url) => {
                 format!("no access for @{}", app.gh(node).login())
