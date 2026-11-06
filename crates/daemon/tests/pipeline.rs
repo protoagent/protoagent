@@ -270,3 +270,306 @@ run = "echo b >> log"
     let runs_json = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
     assert!(!runs_json.contains(&id), "{runs_json}");
 }
+
+// ---- T10 (#178): end to end, timeouts, worktree, queue, kill -9 at every stage ----
+
+/// plan (fake agent) → gate → code (fake agent that writes FIXED on any input line) →
+/// test (fails until FIXED exists, loops back to code).
+const E2E: &str = r#"
+name = "e2e"
+
+[[step]]
+id = "plan"
+agent = "fake"
+
+[[step]]
+id = "review"
+gate = "Go?"
+
+[[step]]
+id = "code"
+agent = "coder"
+
+[[step]]
+id = "test"
+run = "test -f FIXED"
+on_fail = "code"
+"#;
+
+fn e2e_setup(prefix: &str) -> Setup {
+    let s = setup(prefix, "e2e", E2E);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/coder.toml"),
+        "name = \"coder\"\nlaunch = \"while read l; do touch FIXED; done\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    s
+}
+
+fn run_json(s: &Setup, id: &str) -> PathBuf {
+    s.proj.join(".protoagent/runs").join(id).join("run.json")
+}
+
+/// `kill -9` the daemon, check run.json is whole (never half-written), start a new daemon.
+fn crash(s: &Setup, d: &mut Daemon, id: &str) {
+    d.kill9();
+    let raw = std::fs::read(run_json(s, id)).unwrap();
+    serde_json::from_slice::<protoagent_core::pipeline::Run>(&raw)
+        .unwrap_or_else(|e| panic!("run.json after kill -9: {e}"));
+    *d = start(s);
+}
+
+/// Step assignments of run `id` named `name` (as `spec()` names them), as
+/// `(assignments, running sessions)`.
+fn sessions_named(s: &Setup, id: &str, name: &str) -> (usize, usize) {
+    let store = protoagent_core::store::Store::open_in(&s.home, &s.wd).unwrap();
+    let mine: Vec<_> = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.run == id && a.name == name)
+        .collect();
+    let list = conn(s).list().unwrap();
+    let running = mine
+        .iter()
+        .filter(|a| {
+            list.iter()
+                .any(|x| x.name == a.id && x.status == protoagent_protocol::Status::Running)
+        })
+        .count();
+    (mine.len(), running)
+}
+
+fn started(r: &Value, step: &str) -> usize {
+    r["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["step"] == step && h["event"] == "started")
+        .count()
+}
+
+/// Drives the E2E pipeline to `done`, crashing the daemon at each stage named in `kill_at`:
+/// `plan` (agent step running), `gate`, `handoff` (right after the code handoff, before the
+/// test step), `input` (feedback pending for the code step).
+fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
+    let kill = |d: &mut Daemon, stage: &str, id: &str| {
+        if kill_at.contains(&stage) {
+            crash(s, d, id);
+        }
+    };
+    let r = conn(s).run_start(&s.wd, "e2e", "task", true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+
+    wait_run(s, &id, "plan running", |r| step_state(r, 0) == "running");
+    kill(d, "plan", &id);
+    let r = wait_run(s, &id, "plan running", |r| step_state(r, 0) == "running");
+    let plan = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    wait_for("plan session up", T, || session_running(s, &plan));
+    conn(s).handoff(&plan, None).unwrap();
+
+    wait_run(s, &id, "gate", |r| step_state(r, 1) == "gate");
+    kill(d, "gate", &id);
+    conn(s)
+        .run_action(&s.wd, &id, RunVerb::Approve, "")
+        .unwrap();
+
+    let r = wait_run(s, &id, "code running", |r| step_state(r, 2) == "running");
+    let code = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    wait_for("code session up", T, || session_running(s, &code));
+    conn(s).handoff(&code, None).unwrap();
+    kill(d, "handoff", &id);
+
+    // test fails (no FIXED) → feedback → back to code with the text pending
+    wait_run(s, &id, "back to code", |r| {
+        r["steps"][2]["attempt"] == 1 && step_state(r, 2) == "running"
+    });
+    kill(d, "input", &id);
+    wait_run(s, &id, "code running", |r| step_state(r, 2) == "running");
+    // what a Claude Stop hook reports: the session is idle, so the engine types the feedback
+    wait_for("feedback typed into code", T, || {
+        let _ = conn(s).call(&protoagent_protocol::Request::Notify {
+            name: code.clone(),
+            kind: protoagent_protocol::NotifyKind::Stop,
+            message: String::new(),
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        s.proj.join("FIXED").exists()
+    });
+    assert!(s
+        .proj
+        .join(format!(".protoagent/runs/{id}/feedback-code-1.md"))
+        .exists());
+    conn(s).handoff(&code, None).unwrap();
+
+    let r = wait_run(s, &id, "done", |r| r["state"] == "done");
+    assert_eq!(started(&r, "plan"), 1, "{r}");
+    assert_eq!(started(&r, "code"), 2, "{r}");
+    assert_eq!(started(&r, "test"), 2, "{r}");
+    for step in ["plan", "code", "test"] {
+        let (total, running) = sessions_named(s, &id, &format!("e2e·{}: {step}", &id[..4]));
+        assert_eq!(total, 1, "one session for step {step}");
+        assert!(running <= 1, "{step}: {running} running");
+    }
+    let runs = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
+    assert!(!runs.contains(&id), "{runs}");
+}
+
+/// T10: the whole scenario with no crash.
+#[test]
+fn pipeline_e2e() {
+    let s = e2e_setup("pa-pipe-e2e");
+    let mut d = start(&s);
+    e2e_flow(&s, &mut d, &[]);
+}
+
+/// T10: `kill -9` of the daemon with an agent step running, at a gate, between a handoff and
+/// the next step, and with feedback pending: the run still ends `done`, each step has one
+/// session and starts no more often than without crashes.
+#[test]
+#[ignore]
+fn inv_pipeline_kill9_every_stage() {
+    let s = e2e_setup("pa-pipe-k9all");
+    let mut d = start(&s);
+    e2e_flow(&s, &mut d, &["plan", "gate", "handoff", "input"]);
+}
+
+/// `kill -9` while a step is `Starting` (assignment made, session not opened yet): the
+/// restarted daemon opens that same assignment, no second one.
+#[test]
+#[ignore]
+fn inv_pipeline_kill9_starting() {
+    let s = setup("pa-pipe-k9st", "flow", FLOW);
+    let mut d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "flow", "t", true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "plan running", |r| step_state(r, 0) == "running");
+    let plan = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    d.kill9();
+    // what disk holds if the daemon died between writing Starting and opening the session
+    let path = run_json(&s, &id);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["steps"][0]["state"] = "starting".into();
+    v["steps"][0].as_object_mut().unwrap().remove("since");
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let _d = start(&s);
+    let r = wait_run(&s, &id, "plan running again", |r| {
+        step_state(r, 0) == "running"
+    });
+    assert_eq!(r["steps"][0]["assignment"], plan.as_str());
+    wait_for("plan session up", T, || session_running(&s, &plan));
+    let prefix = format!("flow·{}: plan", &id[..4]);
+    assert_eq!(sessions_named(&s, &id, &prefix), (1, 1));
+    assert_eq!(started(&r, "plan"), 1, "{r}");
+}
+
+/// `kill -9` at varied moments of a run of quick steps: run.json is always whole, the run
+/// ends `done`, and no step gets a second session.
+#[test]
+#[ignore]
+fn inv_pipeline_kill9_between_writes() {
+    let mut toml = String::from("name = \"quick\"\n");
+    for i in 0..12 {
+        toml += &format!("\n[[step]]\nid = \"s{i}\"\nrun = \"echo {i} >> log\"\n");
+    }
+    let s = setup("pa-pipe-k9w", "quick", &toml);
+    let mut d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "quick", "t", true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let mut delay = 37u64;
+    for _ in 0..8 {
+        if run(&s, &id)["state"] == "done" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        delay = (delay * 7 + 13) % 300;
+        crash(&s, &mut d, &id);
+    }
+    let r = wait_run(&s, &id, "done", |r| r["state"] == "done");
+    for i in 0..12 {
+        let prefix = format!("quick·{}: s{i}", &id[..4]);
+        assert_eq!(
+            sessions_named(&s, &id, &prefix).0,
+            1,
+            "sessions of s{i}: {r}"
+        );
+    }
+    let log = std::fs::read_to_string(s.proj.join("log")).unwrap();
+    assert!(log.ends_with("11\n"), "{log}");
+}
+
+/// A step over its `timeout` is stopped and fails; the run pauses.
+#[test]
+fn step_timeout() {
+    let toml = "name = \"slow\"\n\n[[step]]\nid = \"a\"\nrun = \"sleep 100\"\ntimeout = \"2s\"\n";
+    let s = setup("pa-pipe-tmo", "slow", toml);
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "slow", "t", true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "paused", |r| r["state"] == "paused");
+    assert_eq!(step_state(&r, 0), "failed");
+    let reason = r["steps"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("timeout"), "{reason}");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    wait_for("step stopped", T, || !session_running(&s, &a));
+}
+
+/// `pipeline.worktree = true`: one worktree and branch per run; steps work inside it.
+#[test]
+fn pipeline_worktree() {
+    let toml = "name = \"wt\"\nworktree = true\n\n[[step]]\nid = \"a\"\nrun = \"touch a.out\"\n\n[[step]]\nid = \"b\"\nrun = \"test -f a.out && touch b.out\"\n";
+    let s = setup("pa-pipe-wt", "wt", toml);
+    let git_args: [&[&str]; 2] = [
+        &["init", "-q", "-b", "main"],
+        &["commit", "-q", "--allow-empty", "-m", "i"],
+    ];
+    for args in git_args {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(&s.proj)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "wt", "t", true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "done", |r| r["state"] == "done");
+    let wt = PathBuf::from(r["worktree"].as_str().unwrap());
+    assert!(!r["branch"].as_str().unwrap().is_empty(), "{r}");
+    assert!(wt.join("b.out").exists(), "{r}");
+    assert!(
+        !s.proj.join("a.out").exists(),
+        "steps ran outside the worktree"
+    );
+}
+
+/// A flood of requests: each gets an answer (ok or "busy"), the daemon keeps working and the
+/// run still finishes.
+#[test]
+#[ignore]
+fn inv_pipeline_queue_flood() {
+    let toml = "name = \"q\"\n\n[[step]]\nid = \"a\"\nrun = \"sleep 3\"\n";
+    let s = setup("pa-pipe-q", "q", toml);
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "q", "t", true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let busy = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            sc.spawn(|| {
+                let mut c = conn(&s);
+                for _ in 0..300 {
+                    if let Err(e) = c.run_action(&s.wd, &id, RunVerb::Resume, "") {
+                        assert!(format!("{e:#}").contains("busy"), "{e:#}");
+                        busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    eprintln!("busy answers: {}", busy.into_inner());
+    wait_run(&s, &id, "done", |r| r["state"] == "done");
+}

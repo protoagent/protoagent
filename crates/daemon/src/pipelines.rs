@@ -3,7 +3,7 @@
 //! One engine thread owns every `run.json` it knows: it feeds events to the pure
 //! [`pipeline::next`], writes the result atomically and executes the actions. Connection
 //! threads only check a request and queue an event (`try_send`), so a `handoff` hook never
-//! waits on a transition. Time (`Event::Now`) and session state (`Event::Session`) are fed on
+//! waits on a transition's actions (it waits only for the new `run.json`). Time (`Event::Now`) and session state (`Event::Session`) are fed on
 //! every wake-up: a message, a registry change (watcher thread) or a 1 s tick.
 
 use crate::manager::Manager;
@@ -26,6 +26,9 @@ pub struct Untrusted(pub String);
 
 pub(crate) enum Msg {
     Event(PathBuf, Event),
+    /// an event acknowledged once it is on disk: a handoff the agent was told is done must
+    /// survive a `kill -9` right after
+    Durable(PathBuf, Event, SyncSender<()>),
     /// stop and delete a run; the answer goes back on the channel
     Delete(PathBuf, SyncSender<anyhow::Result<()>>),
     /// the registry changed
@@ -196,7 +199,8 @@ impl Manager {
             .map_err(|_| anyhow::anyhow!("run delete timed out"))?
     }
 
-    /// `protoagent handoff` of step session `name`: queued, answered at once (§4).
+    /// `protoagent handoff` of step session `name`: answered once the engine has written it (§4),
+    /// before the next step starts: an acknowledged handoff survives `kill -9`.
     pub fn handoff(&self, name: &str, blocked: Option<String>) -> anyhow::Result<()> {
         let s = self.reg.get(name)?;
         let a = Store::open_in(&self.reg.home, &s.workdir.to_string_lossy())?.get(name)?;
@@ -212,7 +216,10 @@ impl Manager {
             Some(reason) => Event::Blocked { assignment, reason },
             None => Event::Handoff { assignment },
         };
-        self.engine.send(Msg::Event(path, ev))
+        let (tx, rx) = sync_channel(1);
+        self.engine.send(Msg::Durable(path, ev, tx))?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))
     }
 
     /// Starts the engine and its watcher; call once, after `resume_on_start`.
@@ -283,6 +290,11 @@ impl Engine {
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Msg::Event(path, ev)) => self.feed(&path, ev),
+                Ok(Msg::Durable(path, ev, ack)) => {
+                    self.feed_ack(&path, ev, Some(&ack));
+                    // an event for a run that is over changes nothing: still answered
+                    let _ = ack.try_send(());
+                }
                 Ok(Msg::Delete(path, reply)) => {
                     let _ = reply.send(self.delete(&path));
                 }
@@ -371,6 +383,11 @@ impl Engine {
     }
 
     fn feed(&mut self, path: &Path, ev: Event) {
+        self.feed_ack(path, ev, None);
+    }
+
+    /// `feed`; `ack` is answered right after the new state is written, before the actions run.
+    fn feed_ack(&mut self, path: &Path, ev: Event, ack: Option<&SyncSender<()>>) {
         if !self.load(path) {
             return;
         }
@@ -379,6 +396,9 @@ impl Engine {
         };
         let (new, acts) = next(run, &ev);
         self.save(path, new);
+        if let Some(ack) = ack {
+            let _ = ack.try_send(());
+        }
         for act in acts {
             if let Err((assignment, e)) = self.exec(path, act) {
                 eprintln!("[engine] {}: {e:#}", path.display());
