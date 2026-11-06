@@ -59,7 +59,6 @@ fn detect_file_glob_new_file() {
             kind: protoagent_core::profiles::DetectKind::FileGlob,
             db: String::new(),
             dir: format!("{}/projects/{{dir_dash}}", cfg_dir.to_string_lossy()),
-            pattern: "*.jsonl".into(),
         },
         ..Default::default()
     };
@@ -212,7 +211,6 @@ resume = "claude --resume {session_id}"
 [detect]
 kind = "file-glob"
 dir = "{claude_dir}/{dir_dash}"
-pattern = "*.jsonl"
 "#,
     )
     .unwrap();
@@ -375,7 +373,6 @@ fn list_claude_sessions_titles_and_skips_empty() {
         detect: protoagent_core::profiles::DetectCfg {
             kind: protoagent_core::profiles::DetectKind::FileGlob,
             dir: dir.to_string_lossy().into(),
-            pattern: "*.jsonl".into(),
             ..Default::default()
         },
         ..Default::default()
@@ -834,4 +831,46 @@ fn project_gitignore_keeps_local_state_out() {
     std::fs::write(&p, "mine\n").unwrap();
     protoagent_core::store::Store::open_in(&proj, &proj.to_string_lossy()).unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine\n");
+}
+
+/// The sqlite detect reads the profile's own `db`, not the global opencode path (#216).
+#[test]
+fn sqlite_detect_reads_profile_db() {
+    let home = temp_home("sqlite-db");
+    let db = home.join("custom.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (id TEXT, title TEXT, directory TEXT, parent_id TEXT, \
+         time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+         INSERT INTO session VALUES ('ses_1', 'hello', '/w', NULL, 5, 7000, NULL);",
+    )
+    .unwrap();
+    let profile = Profile {
+        name: "oc".into(),
+        launch: "true".into(),
+        detect: protoagent_core::profiles::DetectCfg {
+            kind: DetectKind::Sqlite,
+            db: db.to_string_lossy().into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(protoagent_core::detect::session_exists(
+        &profile, "/w", "ses_1"
+    ));
+    assert!(!protoagent_core::detect::session_exists(
+        &profile, "/w", "ses_2"
+    ));
+    assert_eq!(protoagent_core::detect::snapshot(&profile, "/w").time, 5);
+    let list = protoagent_core::detect::list_sessions(&profile, "/w");
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].id.as_str(), list[0].updated), ("ses_1", 7));
+
+    // the built-in profile keeps following XDG_DATA_HOME through the placeholder
+    let oc = Profile::builtin("opencode").unwrap();
+    assert_eq!(
+        oc.detect.db,
+        protoagent_core::paths::opencode_db_path().to_string_lossy()
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }

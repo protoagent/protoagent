@@ -51,7 +51,7 @@ struct Profile {
   name: String, description: String,
   launch: String, resume: String, fork: String, // шаблоны: {session_id}, {workdir}
   env: BTreeMap<String,String>, shell: Option<String>,
-  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|None}, db, dir, pattern
+  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|None}, db, dir
   budgets: Budgets,                        // memory_max/memory_high: Option<String> ("none" = учёт без лимита), pids_max
   extract: ExtractCfg,                     // enabled, доп. регэкспы {regex,label}
 }
@@ -62,7 +62,7 @@ Merge-семантика: домашний слой заменяет профи�
 профиля — только `Overlay`: budgets (поля заменяются) и extract (паттерны — union);
 новый профиль добавить может. Ошибки слоёв (невалидный TOML, неизвестный `detect.kind`)
 не валят демона — файл исключается + warning.
-Валидация: обязательны name, launch и секция `[detect]`; file-glob требует dir+pattern,
+Валидация: обязательны name, launch и секция `[detect]`; file-glob требует dir,
 sqlite — db. Наследования нет.
 `{session_id}` подставляется только в кавычках (`shell_quote`). `launch` с
 `{session_id}` (claude `--session-id`) = id назначает клиент (`preassigned_id`, UUID v4),

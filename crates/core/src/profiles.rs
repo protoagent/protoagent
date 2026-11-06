@@ -45,10 +45,9 @@ pub struct DetectCfg {
     pub kind: DetectKind,
     #[serde(default)]
     pub db: String,
+    /// file-glob: directory of Claude's `<session id>.jsonl` files. An old `pattern` key is ignored.
     #[serde(default)]
     pub dir: String,
-    #[serde(default)]
-    pub pattern: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -91,7 +90,6 @@ fork = "claude --resume {session_id} --fork-session {hooks}"
 [detect]
 kind = "file-glob"
 dir = "{claude_dir}/{dir_dash}"
-pattern = "*.jsonl"
 "#;
 
 pub const OPENCODE_TOML: &str = r#"
@@ -102,7 +100,7 @@ resume = "opencode --session {session_id}"
 
 [detect]
 kind = "sqlite"
-db = "~/.local/share/opencode/opencode.db"
+db = "{opencode_db}"
 "#;
 
 /// A pipeline `run` step: the command travels as `prompt` through `Assignment::cmd_suffix`.
@@ -141,7 +139,10 @@ impl Profile {
         for v in [&mut self.launch, &mut self.resume] {
             *v = expand_tilde(v);
         }
-        self.detect.db = expand_tilde(&self.detect.db);
+        self.detect.db = expand_tilde(&self.detect.db).replace(
+            "{opencode_db}",
+            &crate::paths::opencode_db_path().to_string_lossy(),
+        );
         self.detect.dir = expand_tilde(&self.detect.dir);
         self.detect.dir = self
             .detect
@@ -161,11 +162,8 @@ impl Profile {
         }
         match self.detect.kind {
             DetectKind::FileGlob => {
-                if self.detect.dir.is_empty() || self.detect.pattern.is_empty() {
-                    bail!(
-                        "profile {}: file-glob detect requires dir+pattern",
-                        self.name
-                    );
+                if self.detect.dir.is_empty() {
+                    bail!("profile {}: file-glob detect requires dir", self.name);
                 }
             }
             DetectKind::Sqlite => {
