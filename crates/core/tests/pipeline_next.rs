@@ -186,7 +186,14 @@ fn linear_agent_gate_run_to_done() {
     assert!(!spec.worktree);
     assert_eq!(
         spec.args,
-        ["--model", "opus", "--add-dir", "/w/.protoagent/runs/r1"]
+        [
+            "--model",
+            "opus",
+            "--add-dir",
+            "/w/.protoagent/runs/r1",
+            "--allowedTools",
+            "Bash(protoagent handoff:*)"
+        ]
     );
     assert!(spec
         .prompt
@@ -697,7 +704,9 @@ fn role_step_uses_the_snapshot_role() {
             "--permission-mode",
             "plan",
             "--add-dir",
-            "/w/.protoagent/runs/r1"
+            "/w/.protoagent/runs/r1",
+            "--allowedTools",
+            "Bash(protoagent handoff:*)"
         ]
     );
     let d = "/w/.protoagent/runs/r1";

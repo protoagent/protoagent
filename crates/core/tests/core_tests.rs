@@ -434,8 +434,15 @@ fn cmd_suffix_quotes_and_prompt_only_fresh() {
         prompt: "it's".into(),
         ..Default::default()
     };
-    assert_eq!(a.cmd_suffix(true), " '--model' 'opus' 'it'\\''s'");
+    assert_eq!(a.cmd_suffix(true), " 'it'\\''s' '--model' 'opus'");
     assert_eq!(a.cmd_suffix(false), " '--model' 'opus'");
+    // a variadic option last must not swallow the prompt (`claude --add-dir <dirs...>`)
+    let a = Assignment {
+        args: vec!["--add-dir".into(), "/r".into()],
+        prompt: "go".into(),
+        ..Default::default()
+    };
+    assert_eq!(a.cmd_suffix(true), " 'go' '--add-dir' '/r'");
 }
 
 #[test]
