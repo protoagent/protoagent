@@ -425,12 +425,14 @@ impl shader::Primitive for GridPrimitive {
         // same content, size and scale: frame buffers are already right
         if pane.key != Some(key) || pane.atlas_epoch != epoch {
             let rects = geo.rects(&self.frame.rects);
-            let (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
-            // the atlas overflowed and was cleared mid-frame: uvs above may point at reused space
-            if p.atlas.epoch != epoch && p.atlas.cleared_this_frame {
-                let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
-                pane.key = None;
-                return self.prepare(p, device, queue, bounds, viewport);
+            let (mut glyphs, mut count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
+            // the atlas overflowed and was cleared mid-frame: uvs above may point at reused
+            // space. One more pass on the cleared atlas; if the pane alone does not fit, the
+            // glyphs past the end are dropped instead of clearing again (#212)
+            if p.atlas.epoch != epoch {
+                p.atlas.no_clear = true;
+                (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
+                p.atlas.no_clear = false;
             }
             let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
             pane.rects.write(device, queue, &rects, RECT);
@@ -604,7 +606,8 @@ struct Atlas {
     scaler: swash::scale::ScaleContext,
     /// bumps on every clear; panes rebuild uvs
     epoch: u64,
-    cleared_this_frame: bool,
+    /// a full atlas drops new glyphs instead of clearing: the retry pass of `prepare`
+    no_clear: bool,
 }
 
 impl Atlas {
@@ -616,7 +619,6 @@ impl Atlas {
             self.baseline = baseline(scale);
             self.clear();
         }
-        self.cleared_this_frame = false;
     }
 
     fn clear(&mut self) {
@@ -624,7 +626,6 @@ impl Atlas {
         self.boxes.clear();
         (self.shelf_x, self.shelf_y, self.shelf_h) = (0, 0, 0);
         self.epoch += 1;
-        self.cleared_this_frame = true;
     }
 
     fn get(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
@@ -779,7 +780,7 @@ impl Atlas {
     }
 
     /// Next free spot on the current shelf; a new shelf when the row is full; clear when the
-    /// texture is full.
+    /// texture is full, unless `no_clear`.
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         let (w1, h1) = (w + 1, h + 1); // 1px gutter between glyphs
         if w1 > ATLAS || h1 > ATLAS {
@@ -790,6 +791,9 @@ impl Atlas {
             (self.shelf_x, self.shelf_h) = (0, 0);
         }
         if self.shelf_y + h1 > ATLAS {
+            if self.no_clear {
+                return None;
+            }
             self.clear();
         }
         let at = (self.shelf_x, self.shelf_y);
@@ -1033,7 +1037,7 @@ impl shader::Pipeline for Pipeline {
                 baseline: 0.0,
                 scaler: swash::scale::ScaleContext::new(),
                 epoch: 0,
-                cleared_this_frame: false,
+                no_clear: false,
             },
             panes: HashMap::new(),
             linear: format.is_srgb(),
@@ -1275,6 +1279,63 @@ mod tests {
         let c = cursor(&s);
         assert_eq!(c.rects.len(), 4);
         assert!(c.glyph.is_none());
+    }
+
+    /// One pane whose unique glyphs exceed the atlas: `prepare` cleared it and recursed
+    /// with the guard reset, until the stack overflowed (#212). Skipped without a wgpu adapter.
+    #[test]
+    fn atlas_overflow_in_one_pane_terminates() {
+        use shader::{Pipeline as _, Primitive as _};
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = iced::futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) else {
+            eprintln!("no wgpu adapter, skipped");
+            return;
+        };
+        let (device, queue) = iced::futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("device");
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        // CJK at 2x is ~30 px square: ~1500 fit the atlas, the screen has 2500 distinct ones
+        let (cols, rows) = (100, 50);
+        let text: String = (0..rows)
+            .map(|r| {
+                let line: String = (0..cols / 2)
+                    .filter_map(|c| char::from_u32(0x4E00 + (r * cols / 2 + c) as u32))
+                    .collect();
+                line + "\r\n"
+            })
+            .collect();
+        let shared = Arc::new(Mutex::new(TermShared::new(cols, rows)));
+        shared.lock().unwrap().feed(text.as_bytes());
+        let grid = Grid { shared };
+        let size = Size::new(
+            cols as f32 * cell_w() + 2.0 * PAD_X,
+            rows as f32 * cell_h() + 2.0 * PAD_Y,
+        );
+        let bounds = Rectangle::new(iced::Point::ORIGIN, size);
+        let viewport = Viewport::with_physical_size(
+            Size::new((size.width * 2.0) as u32, (size.height * 2.0) as u32),
+            2.0,
+        );
+        let prim = <Grid as shader::Program<()>>::draw(
+            &grid,
+            &GridState::default(),
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        for _ in 0..2 {
+            prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+        }
+        // one clear for the first scale, one for the overflow
+        assert!(
+            pipeline.atlas.epoch >= 2,
+            "the screen must overflow the atlas"
+        );
+        let pane = pipeline.panes.values().next().expect("pane");
+        assert!(pane.glyph_count > 0);
     }
 
     /// Parser-under-load benchmark; numbers live in terminal-render.md §9.
