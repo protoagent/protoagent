@@ -9,7 +9,10 @@ use protoagent_ui_lib::theme::{
     T_BODY, T_META, T_TITLE,
 };
 
-use crate::{ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, SessionKey, SessionMsg, ViewMsg};
+use crate::{
+    ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, RunMsg, SessionKey, SessionMsg, ViewMsg,
+};
+use protoagent_protocol::RunVerb;
 
 pub const INPUT_ID: &str = "modal-input";
 
@@ -58,6 +61,23 @@ pub enum Kind {
         number: u32,
         title: String,
         detail: protoagent_core::github::PrDetail,
+    },
+    /// `RunStart` answered `ERR_UNTRUSTED`: the commands to confirm before running
+    Trust {
+        project: ProjectKey,
+        pipeline: String,
+        /// the daemon's text: a line, then one command per line
+        commands: String,
+    },
+    /// Reject… at a gate: the reason goes to the step it returns to
+    Reject {
+        project: ProjectKey,
+        run: String,
+    },
+    /// Delete run…
+    RunDelete {
+        project: ProjectKey,
+        run: String,
     },
 }
 
@@ -173,6 +193,13 @@ pub fn view<'a>(
             ..
         } => budget_body(project, agent, *peak_mb, limit.as_deref(), high, max),
         Kind::Keys => keys_sheet(keys),
+        Kind::Trust {
+            project,
+            pipeline,
+            commands,
+        } => trust_body(project, pipeline, commands),
+        Kind::Reject { project, run } => reject_body(project, run, f),
+        Kind::RunDelete { project, run } => run_delete_body(project, run),
         Kind::Init { project } => init_body(project, f),
     };
 
@@ -184,6 +211,7 @@ pub fn view<'a>(
         .width(match kind {
             Kind::Launch { .. } => 380,
             Kind::Keys => 640,
+            Kind::Trust { .. } => 560,
             _ => 440,
         });
     let keys = matches!(kind, Kind::Keys);
@@ -301,6 +329,105 @@ fn delete_body<'a>(project: &ProjectKey, session: &SessionKey, name: &str) -> El
                     session: session.clone(),
                 }))
                 .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn trust_body<'a>(project: &ProjectKey, pipeline: &str, commands: &str) -> Element<'a, Msg> {
+    // the daemon's first line says why; the rest are the commands, one per line
+    let (why, list) = commands.split_once('\n').unwrap_or((commands, ""));
+    let list = column(
+        list.lines()
+            .map(|l| t(l.trim().to_string(), T_META, FG).font(theme::MONO).into()),
+    )
+    .spacing(SP_XS);
+    column![
+        semi(format!("Trust the {pipeline} pipeline?"), T_TITLE, FG),
+        para(vec![(why.to_string(), FG_2)]),
+        boxed(scrollable(list).height(Length::Shrink), CANVAS, LINE, R_M)
+            .padding([SP2, SP3])
+            .width(Length::Fill)
+            .max_height(240),
+        para(vec![(
+            "They run in this project's folder with your rights. You are asked again when the file or a step script changes."
+                .into(),
+            FG_2
+        )]),
+        buttons(
+            "Cancel",
+            btn(
+                "Trust and run",
+                B::Primary,
+                false,
+                None,
+                Msg::Run(RunMsg::Start {
+                    project: project.clone(),
+                    pipeline: pipeline.to_string(),
+                    trust: true,
+                })
+            )
+            .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn reject_body<'a>(project: &ProjectKey, run: &str, f: &Fields) -> Element<'a, Msg> {
+    let submit = Msg::Run(RunMsg::Action {
+        project: project.clone(),
+        run: run.to_string(),
+        verb: RunVerb::Reject,
+        reason: f.name.clone(),
+    });
+    column![
+        semi("Reject", T_TITLE, FG),
+        para(vec![(
+            "The run goes back to the step before the gate with this reason as feedback.".into(),
+            FG_2
+        )]),
+        column![
+            label("Reason"),
+            input("what to change", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
+                .id(INPUT_ID)
+                .on_submit(submit.clone()),
+        ]
+        .spacing(SP1),
+        buttons(
+            "Cancel",
+            btn("Reject", B::Primary, false, None, submit).into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn run_delete_body<'a>(project: &ProjectKey, run: &str) -> Element<'a, Msg> {
+    column![
+        semi("Delete run?", T_TITLE, FG),
+        para(vec![
+            (format!("Run {run}"), FG),
+            (
+                " will be removed with its step sessions, handoffs and history. Its worktree is removed too unless it holds unsaved work."
+                    .into(),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn(
+                "Delete",
+                B::Danger,
+                false,
+                None,
+                Msg::Run(RunMsg::Delete {
+                    project: project.clone(),
+                    run: run.to_string(),
+                })
+            )
+            .into()
         ),
     ]
     .spacing(SP3)

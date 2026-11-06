@@ -59,9 +59,7 @@ fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str) -> bool {
 }
 
 /// Screen rows → the error block's lines (text, bold), blank rows around them dropped.
-pub(in crate::views) fn tail_lines(
-    rows: Vec<protoagent_protocol::ScreenLine>,
-) -> Vec<(String, bool)> {
+pub(crate) fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(String, bool)> {
     let lines: Vec<(String, bool)> = rows
         .into_iter()
         .map(|segs| {

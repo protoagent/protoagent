@@ -68,6 +68,11 @@ pub fn state_mark<'a, M: 'a>(s: SessionState) -> Element<'a, M> {
 }
 
 pub fn state_word<'a>(s: SessionState) -> Text<'a> {
+    state_word_as(s, s.label())
+}
+
+/// StateWord in the hue of `s` with another word: a run is `paused`, `failed`, `aborted`
+pub fn state_word_as<'a>(s: SessionState, word: &str) -> Text<'a> {
     let c = match s {
         SessionState::Running => RUN_T,
         SessionState::Waiting => WAIT_T,
@@ -75,7 +80,7 @@ pub fn state_word<'a>(s: SessionState) -> Text<'a> {
         SessionState::Error => ERR_T,
         SessionState::Done => FG_3,
     };
-    semi(s.label(), T_META, c)
+    semi(word.to_string(), T_META, c)
 }
 
 /// How a node state reads (docs/ui/FLEET-DESIGN.md §3): healthy, passing or expected

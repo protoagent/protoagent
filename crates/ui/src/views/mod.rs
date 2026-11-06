@@ -25,6 +25,7 @@ mod project;
 mod prs;
 mod queue;
 mod rail;
+mod run;
 mod settings;
 mod terminal;
 
@@ -32,6 +33,7 @@ pub use fleet::{dialog, toast};
 use header::header;
 use history::history;
 use home::home;
+pub(crate) use inspector::error::tail_lines;
 use inspector::inspector;
 use inspector::resources::mb;
 use project::{project, session_label};
@@ -60,7 +62,7 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Settings(page) => settings::settings(app, *page),
         Screen::Node(id) => fleet::node_screen(app, id),
         Screen::Run(path, run) => match app.states.get(path) {
-            Some(p) => project::run_screen(p, run),
+            Some(p) => run::run_screen(app, p, run),
             None => loading(),
         },
     };
