@@ -1618,3 +1618,108 @@ pub fn term_text<'a>(src: &str, size: f32, line_h: f32) -> El<'a> {
 }
 
 const GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.8M8 12.7v1.8M14.5 8h-1.8M3.3 8H1.5M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3M12.6 12.6l-1.3-1.3M4.7 4.7L3.4 3.4"/></svg>"##;
+
+/// One mockup view of pipeline.html built on the core run fixture: `(step, state json)` patches,
+/// the attempt of `code` and the `returned` items.
+fn graph_run(
+    patch: &[(usize, serde_json::Value)],
+    code_attempt: u32,
+    returns: usize,
+) -> protoagent_core::pipeline::Run {
+    let src = include_str!("../../../core/tests/fixtures/pipeline/run-running.json");
+    let mut r: protoagent_core::pipeline::Run = serde_json::from_str(src).expect("run fixture");
+    for (i, v) in patch {
+        r.steps[*i].state = serde_json::from_value(v.clone()).expect("step state");
+    }
+    r.steps[2].attempt = code_attempt;
+    for _ in 0..returns {
+        r.history.push(protoagent_core::pipeline::HistoryItem {
+            at: "2026-11-05T10:33:00Z".into(),
+            step: "code".into(),
+            attempt: 1,
+            event: "returned".into(),
+            detail: "test".into(),
+        });
+    }
+    r
+}
+
+impl App {
+    /// PipelineGraph in the four run views of pipeline.html and a pipeline preview
+    pub fn pipeline(&self) -> El<'_> {
+        use protoagent_ui_lib::pipeline_view::{arcs, nodes, preview_arcs, preview_nodes};
+        use serde_json::json;
+        let done = |end: &str| json!({"state": "done", "assignment": "a", "ended_at": end});
+        let pend = || json!({"state": "pending"});
+        let now = 1_762_339_560; // 2026-11-05T10:46:00Z
+        let views = [
+            (
+                "loop",
+                graph_run(
+                    &[
+                        (
+                            2,
+                            json!({"state": "running", "assignment": "a", "since": "2026-11-05T10:42:00Z"}),
+                        ),
+                        (3, pend()),
+                        (4, pend()),
+                    ],
+                    1,
+                    1,
+                ),
+            ),
+            (
+                "gate",
+                graph_run(
+                    &[
+                        (1, json!({"state": "gate", "since": "2026-11-05T10:40:00Z"})),
+                        (2, pend()),
+                        (3, pend()),
+                        (4, pend()),
+                    ],
+                    0,
+                    0,
+                ),
+            ),
+            (
+                "err",
+                graph_run(
+                    &[(
+                        4,
+                        json!({"state": "failed", "assignment": null, "reason": "exit 1"}),
+                    )],
+                    3,
+                    3,
+                ),
+            ),
+            (
+                "done",
+                graph_run(
+                    &[
+                        (4, done("2026-11-05T10:44:40Z")),
+                        (5, done("2026-11-05T10:50:00Z")),
+                        (6, done("2026-11-05T10:56:00Z")),
+                    ],
+                    1,
+                    1,
+                ),
+            ),
+        ];
+        let mut col = column![].spacing(SP5).padding(SP5);
+        for (name, r) in &views {
+            col = col.push(label(name.to_string()));
+            col = col.push(pipeline_graph(&nodes(r, now), &arcs(r), None, |_| {
+                Msg::Noop
+            }));
+        }
+        let p = &views[0].1.pipeline;
+        col = col.push(label("preview, step 3 picked"));
+        col = col.push(pipeline_graph(
+            &preview_nodes(p, &views[0].1.roles),
+            &preview_arcs(p),
+            Some(2),
+            |_| Msg::Noop,
+        ));
+        col.into()
+    }
+}

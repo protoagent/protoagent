@@ -22,6 +22,7 @@ pub enum Screen {
     Project,
     Prs,
     Terminal,
+    Pipeline,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ov {
@@ -315,6 +316,7 @@ impl App {
             Screen::Project => self.project(),
             Screen::Prs => self.prs(),
             Screen::Terminal => self.terminal(),
+            Screen::Pipeline => self.pipeline(),
         };
         let mut main_col = column![];
         if self.sys == Sys::Offline {
@@ -383,6 +385,11 @@ impl App {
                             "Terminal",
                             s == Screen::Terminal,
                             Msg::Screen(Screen::Terminal)
+                        ),
+                        b(
+                            "Pipeline",
+                            s == Screen::Pipeline,
+                            Msg::Screen(Screen::Pipeline)
                         ),
                     ]
                 ),
@@ -475,6 +482,7 @@ fn shot_plan() -> Vec<Shot> {
             a.prmode = 47;
         }),
         ("terminal", |a| a.screen = Screen::Terminal),
+        ("pipeline", |a| a.screen = Screen::Pipeline),
         ("terminal-inspector", |a| {
             a.screen = Screen::Terminal;
             a.insp_term = true;
