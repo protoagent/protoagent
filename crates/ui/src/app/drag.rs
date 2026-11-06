@@ -79,7 +79,7 @@ impl App {
                             ids.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
                         });
                     }
-                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск при отпускании
+                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск на ближайшем Tick
                     self.order.insert(project, ids);
                     self.drag.sess_moved = true;
                 }
@@ -91,12 +91,11 @@ impl App {
                     return Task::none();
                 };
                 if self.drag.sess_moved {
-                    persist::save_ui_state(&self.ui_state());
-                    return Task::none();
+                    return Task::none(); // the order is in memory; the next Tick writes it
                 }
                 if from == session {
                     return self
-                        .update(Msg::Session(SessionMsg::OpenTerminal { project, session }));
+                        .handle(Msg::Session(SessionMsg::OpenTerminal { project, session }));
                 }
                 Task::none()
             }
@@ -124,7 +123,7 @@ impl App {
                     return Task::none();
                 };
                 if from == target {
-                    return self.update(Msg::Nav(NavMsg::OpenProject(target)));
+                    return self.handle(Msg::Nav(NavMsg::OpenProject(target)));
                 }
                 let mut keys: Vec<ProjectKey> = self.rail_cards().iter().map(|c| c.key()).collect();
                 keys.retain(|p| *p != from);

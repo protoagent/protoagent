@@ -54,12 +54,10 @@ impl App {
             LayoutMsg::PanelDrag(side) => {
                 l.panel_drag = side;
                 // the shell's mouse release: a project drag released outside any header is
-                // cancelled, a moved session is saved
+                // cancelled, a session drag ends (its order is saved on the next Tick)
                 self.drag.proj = None;
                 self.drag.proj_drop = None;
-                if self.drag.sess.take().is_some() && self.drag.sess_moved {
-                    persist::save_ui_state(&self.ui_state());
-                }
+                self.drag.sess = None;
             }
         }
         Task::none()

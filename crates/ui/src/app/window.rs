@@ -206,7 +206,7 @@ impl App {
                 ))
             }
             WindowMsg::RestartUi => {
-                persist::save_ui_state(&self.ui_state());
+                self.save_ui();
                 // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
                 match std::env::current_exe().and_then(|exe| {
                     use std::os::unix::process::CommandExt;
@@ -229,10 +229,12 @@ impl App {
                 if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
                     save_ppm(&path, &s);
                 }
+                self.save_ui();
                 crate::daemon::drop_tunnels();
                 iced::exit()
             }
             WindowMsg::Close => {
+                self.save_ui();
                 crate::daemon::drop_tunnels();
                 iced::exit()
             }

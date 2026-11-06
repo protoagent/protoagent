@@ -455,12 +455,20 @@ impl App {
         }
         self.sync_overlay();
         self.sync_visible();
+        // ui.json is fsynced: at most once a Tick, not on every drag event or keystroke
+        if tick {
+            self.save_ui();
+        }
+        task
+    }
+
+    /// Writes ui.json if the UI state changed since the last write (Tick and exit).
+    fn save_ui(&mut self) {
         let ui = self.ui_state();
         if ui != self.saved {
             persist::save_ui_state(&ui);
             self.saved = ui;
         }
-        task
     }
 
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
@@ -725,6 +733,19 @@ mod tests {
             adhoc: true,
             ..Default::default()
         }
+    }
+
+    /// ui.json is written on Tick, not on every message (a drag or a keystroke each fsynced).
+    #[test]
+    fn ui_state_is_saved_on_tick_only() {
+        let mut app = App::default();
+        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        let before = app.saved.clone();
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        assert_ne!(app.ui_state(), before, "the change is in memory");
+        assert_eq!(app.saved, before, "not written yet");
+        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        assert_eq!(app.saved, app.ui_state(), "the next Tick writes it");
     }
 
     #[test]
