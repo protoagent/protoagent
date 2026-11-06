@@ -318,6 +318,22 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::GithubCiLog { url, lines } => gh_answer(with_github(manager, |c| {
             github::ci_log(c, &url, lines as usize)
         })),
+        Request::Pipelines { workdir } => wrap_json(manager.pipelines(&workdir)),
+        Request::RunStart {
+            workdir,
+            pipeline,
+            task,
+            trust,
+        } => wrap_json(manager.run_start(&workdir, &pipeline, &task, trust)),
+        Request::Runs { workdir } => wrap_json(manager.runs(&workdir)),
+        Request::RunAction {
+            workdir,
+            run,
+            verb,
+            reason,
+        } => wrap_ok(manager.run_action(&workdir, &run, verb, &reason)),
+        Request::RunDelete { workdir, run } => wrap_ok(manager.run_delete(&workdir, &run)),
+        Request::Handoff { name, blocked } => wrap_ok(manager.handoff(&name, blocked)),
         _ => err(0, "misplaced action on control connection"),
     }
 }
@@ -359,6 +375,13 @@ fn wrap_assignment(
     }
 }
 
+fn wrap_json(r: anyhow::Result<serde_json::Value>) -> Response {
+    match r {
+        Ok(v) => json_ok(v),
+        Err(e) => error_response(&e),
+    }
+}
+
 fn wrap_ok(r: anyhow::Result<()>) -> Response {
     match r {
         Ok(()) => Response {
@@ -371,9 +394,13 @@ fn wrap_ok(r: anyhow::Result<()>) -> Response {
 
 /// An error answer with its machine-readable code, if the error has one.
 fn error_response(e: &anyhow::Error) -> Response {
-    let code = e
-        .downcast_ref::<crate::registry::SessionNotFound>()
-        .map(|_| protoagent_protocol::ERR_NOT_FOUND.to_string());
+    let code = if e.is::<crate::registry::SessionNotFound>() {
+        Some(protoagent_protocol::ERR_NOT_FOUND.to_string())
+    } else if e.is::<crate::pipelines::NotImplemented>() {
+        Some(protoagent_protocol::ERR_NOT_IMPLEMENTED.to_string())
+    } else {
+        None
+    };
     Response {
         code,
         ..err(0, &e.to_string())

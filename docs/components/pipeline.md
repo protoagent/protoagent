@@ -356,7 +356,7 @@ pub fn next(run: &Run, ev: &Event) -> (Run, Vec<Action>);
 | `Pipelines { workdir }` | список конвейеров проекта с ошибками разбора |
 | `RunStart { workdir, pipeline, task }` | `Run` |
 | `Runs { workdir }` | `Vec<Run>` |
-| `RunAction { workdir, run, action }` | `ok`; action: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort` |
+| `RunAction { workdir, run, verb, reason }` | `ok`; verb: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort`; `reason` для `reject` (поле не `action`: это тег запроса) |
 | `RunDelete { workdir, run }` | `ok`: стоп и удаление заданий шагов, worktree по правилам `remove_worktree`, папка |
 | `Handoff { name, blocked: Option<String> }` | `ok` сразу (§4) |
 

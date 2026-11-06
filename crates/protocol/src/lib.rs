@@ -335,6 +335,90 @@ pub enum Request {
         name: String,
         lines: u16,
     },
+    /// Pipelines of the project with their parse errors (`core::pipeline` list). An old
+    /// daemon rejects it, as it does every pipeline request below.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::Pipelines { workdir: "/p".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "pipelines", "workdir": "/p"}));
+    /// ```
+    Pipelines {
+        workdir: String,
+    },
+    /// Starts a run of `pipeline` on `task`; answers with the `core::pipeline::Run`.
+    /// `trust` confirms the pipeline's commands (absent = false).
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false };
+    /// let v = serde_json::to_value(&r).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "run_start", "workdir": "/p", "pipeline": "fix", "task": "t", "trust": false}));
+    /// let old = serde_json::json!({"action": "run_start", "workdir": "/p", "pipeline": "fix", "task": "t"});
+    /// assert_eq!(serde_json::to_value(serde_json::from_value::<Request>(old).unwrap()).unwrap(), v);
+    /// ```
+    RunStart {
+        workdir: String,
+        pipeline: String,
+        task: String,
+        #[serde(default)]
+        trust: bool,
+    },
+    /// The project's runs (`Vec<core::pipeline::Run>`).
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::Runs { workdir: "/p".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "runs", "workdir": "/p"}));
+    /// ```
+    Runs {
+        workdir: String,
+    },
+    /// A user's decision on run `run`. The field is `verb` because `action` is the request
+    /// tag; `reason` goes with `reject` (left out when empty).
+    ///
+    /// ```
+    /// # use protoagent_protocol::{Request, RunVerb};
+    /// let r = Request::RunAction { workdir: "/p".into(), run: "r1".into(), verb: RunVerb::Reject, reason: "no tests".into() };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "run_action", "workdir": "/p", "run": "r1", "verb": "reject", "reason": "no tests"})
+    /// );
+    /// ```
+    RunAction {
+        workdir: String,
+        run: String,
+        verb: RunVerb,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
+    /// Stops and deletes the run's step assignments, its worktree (by the `remove_worktree`
+    /// rules) and its folder.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::RunDelete { workdir: "/p".into(), run: "r1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "run_delete", "workdir": "/p", "run": "r1"}));
+    /// ```
+    RunDelete {
+        workdir: String,
+        run: String,
+    },
+    /// `protoagent handoff` from the step session `name`: the step is done, or `blocked` with
+    /// a reason. The daemon only queues it and answers at once.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: None }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1"}));
+    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: Some("no access".into()) }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1", "blocked": "no access"}));
+    /// ```
+    Handoff {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked: Option<String>,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail
@@ -380,6 +464,19 @@ pub struct Segment {
 pub enum TermColor {
     Index(u8),
     Rgb([u8; 3]),
+}
+
+/// A user's decision in [`Request::RunAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunVerb {
+    Approve,
+    Reject,
+    Retry,
+    Skip,
+    Pause,
+    Resume,
+    Abort,
 }
 
 /// What a [`Request::Notify`] reports.
@@ -500,6 +597,9 @@ pub struct SessionsUpdate {
 
 /// `Response::code`: the named session does not exist (deleted from the CLI or another window).
 pub const ERR_NOT_FOUND: &str = "not_found";
+/// `Response::code`: the daemon knows the request but does not do it yet (pipelines before
+/// the engine).
+pub const ERR_NOT_IMPLEMENTED: &str = "not_implemented";
 /// `Response::code`: the caller may not do this. Reserved for the remote ACL; not sent yet.
 pub const ERR_DENIED: &str = "denied";
 
