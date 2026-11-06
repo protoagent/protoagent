@@ -18,21 +18,33 @@ pub struct Item {
     pub msg: Msg,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Palette {
     pub open: bool,
     pub query: String,
     pub sel: usize,
+    /// The filtered items as shown, taken on open and on each query: `sel` and `Run(i)` index
+    /// this list, so a tick that changes the items cannot shift a click onto another command.
+    pub shown: Vec<Item>,
 }
 
 impl Palette {
-    pub fn open(&mut self) {
+    pub fn open(&mut self, items: &[Item]) {
         self.open = true;
         self.query.clear();
+        self.refresh(items);
+    }
+    pub fn query(&mut self, q: String, items: &[Item]) {
+        self.query = q;
+        self.refresh(items);
+    }
+    fn refresh(&mut self, items: &[Item]) {
+        self.shown = filtered(items, &self.query).into_iter().cloned().collect();
         self.sel = 0;
     }
     pub fn close(&mut self) {
         self.open = false;
+        self.shown.clear();
     }
 }
 
@@ -49,8 +61,8 @@ pub fn filtered<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
         .collect()
 }
 
-pub fn view<'a>(p: &Palette, items: &[Item]) -> Element<'a, Msg> {
-    let visible = filtered(items, &p.query);
+pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
+    let visible = &p.shown;
     let sel = p.sel.min(visible.len().saturating_sub(1));
 
     let mut list = Column::new();

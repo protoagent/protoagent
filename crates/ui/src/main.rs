@@ -547,7 +547,7 @@ impl App {
         layers.extend(views::toast(self));
         layers.extend(views::dialog(self));
         if self.palette.open {
-            layers.push(palette::view(&self.palette, &self.palette_items()));
+            layers.push(palette::view(&self.palette));
         }
         if let Some(kind) = &self.modal {
             layers.push(modal::view(
@@ -774,7 +774,7 @@ mod tests {
         let _ = app.update(Msg::Palette(PaletteMsg::Move(1)));
         assert_eq!(app.palette.sel, 1);
         let _ = app.update(Msg::Palette(PaletteMsg::Move(100)));
-        let n = palette::filtered(&app.palette_items(), "view").len();
+        let n = app.palette.shown.len();
         assert_eq!(app.palette.sel, n - 1, "не выходит за список");
         let _ = app.update(Msg::Palette(PaletteMsg::Close));
         assert!(!app.palette.open);
@@ -891,7 +891,8 @@ mod tests {
             for m in &msgs {
                 let _ = app.update(Msg::Palette(m.clone()));
             }
-            assert_eq!(app.palette, want, "{msgs:?}");
+            let key = |p: &palette::Palette| (p.open, p.query.clone(), p.sel);
+            assert_eq!(key(&app.palette), key(&want), "{msgs:?}");
             assert_eq!(app.ui_state(), before, "{msgs:?}");
         }
     }

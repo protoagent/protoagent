@@ -17,7 +17,7 @@ impl App {
     pub(crate) fn handle_palette(&mut self, msg: PaletteMsg) -> Task<Msg> {
         match msg {
             PaletteMsg::Open => {
-                self.palette.open();
+                self.palette.open(&self.palette_items());
                 iced::widget::operation::focus(palette::INPUT_ID)
             }
             PaletteMsg::Close => {
@@ -25,22 +25,18 @@ impl App {
                 Task::none()
             }
             PaletteMsg::Query(q) => {
-                self.palette.query = q;
-                self.palette.sel = 0;
+                self.palette.query(q, &self.palette_items());
                 Task::none()
             }
             PaletteMsg::Move(d) => {
-                let n = palette::filtered(&self.palette_items(), &self.palette.query).len();
+                let n = self.palette.shown.len();
                 let sel = self.palette.sel as i32 + d;
                 self.palette.sel = sel.clamp(0, n.saturating_sub(1) as i32) as usize;
                 Task::none()
             }
             PaletteMsg::Exec => Task::done(Msg::Palette(PaletteMsg::Run(self.palette.sel))),
             PaletteMsg::Run(i) => {
-                let items = self.palette_items();
-                let msg = palette::filtered(&items, &self.palette.query)
-                    .get(i)
-                    .map(|it| it.msg.clone());
+                let msg = self.palette.shown.get(i).map(|it| it.msg.clone());
                 self.palette.close();
                 msg.map(Task::done).unwrap_or_else(Task::none)
             }
@@ -312,5 +308,25 @@ mod tests {
         assert!(!has(&app, "Close pane"));
         app.screen = Screen::Terminal;
         assert!(has(&app, "Close pane") && has(&app, "Split pane down"));
+    }
+
+    /// Items that appear while the palette is open (here the pane commands, ahead of View) do
+    /// not move what an index points at: `Run(i)` runs the row that was on screen (#215).
+    #[test]
+    fn run_indexes_the_shown_list() {
+        let mut app = App::default();
+        let _ = app.update(Msg::Palette(PaletteMsg::Open));
+        let i = app.palette.shown.len() - 1;
+        let label = app.palette.shown[i].label.clone();
+        app.screen = Screen::Terminal;
+        let rebuilt = palette::filtered(&app.palette_items(), "")
+            .get(i)
+            .map(|it| it.label.clone());
+        assert_ne!(
+            rebuilt.as_ref(),
+            Some(&label),
+            "the items must have shifted"
+        );
+        assert_eq!(app.palette.shown[i].label, label);
     }
 }
