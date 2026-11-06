@@ -12,7 +12,7 @@ fn temp_home(tag: &str) -> PathBuf {
 
 #[test]
 fn builtin_profiles_valid() {
-    for name in ["claude", "opencode"] {
+    for name in protoagent_core::profiles::BUILTIN {
         let p = Profile::builtin(name).unwrap();
         p.validate().unwrap();
     }
@@ -436,6 +436,16 @@ fn cmd_suffix_quotes_and_prompt_only_fresh() {
     };
     assert_eq!(a.cmd_suffix(true), " '--model' 'opus' 'it'\\''s'");
     assert_eq!(a.cmd_suffix(false), " '--model' 'opus'");
+}
+
+#[test]
+fn assignment_without_run_reads() {
+    let a: Assignment = serde_json::from_str(
+        r#"{"id":"x","name":"n","agent":"claude","workdir":"/p","created_at":"t","updated_at":"t"}"#,
+    )
+    .unwrap();
+    assert!(a.run.is_empty());
+    assert!(!serde_json::to_string(&a).unwrap().contains("\"run\""));
 }
 
 #[test]

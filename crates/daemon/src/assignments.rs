@@ -17,6 +17,40 @@ impl Manager {
         start: bool,
         fork_from: Option<String>,
     ) -> anyhow::Result<Assignment> {
+        let a = self.assignment_create(workdir, spec, None)?;
+        match (start, fork_from) {
+            // the fork gets its own id later — discovery writes it into the assignment
+            (_, Some(from)) => {
+                self.fork(&a.id, &a.agent, &a.workdir, &from, BTreeMap::new())?;
+                Ok(a)
+            }
+            (true, None) => self.assignment_open(workdir, &a.id),
+            (false, None) => Ok(a),
+        }
+    }
+
+    /// A pipeline step: an assignment of run `run_id` in the run's `worktree`/`branch`.
+    /// Unlike `assignment_new` it ignores the one-live-session-per-role rule, creates no
+    /// worktree of its own and does not start; the engine opens it.
+    pub fn assignment_new_step(
+        &self,
+        workdir: &str,
+        spec: NewAssignment,
+        run_id: &str,
+        worktree: &str,
+        branch: &str,
+    ) -> anyhow::Result<Assignment> {
+        anyhow::ensure!(!run_id.is_empty(), "step assignment without a run id");
+        self.assignment_create(workdir, spec, Some((run_id, worktree, branch)))
+    }
+
+    /// Writes a new assignment file; `step` is (run id, worktree, branch) of a pipeline run.
+    fn assignment_create(
+        &self,
+        workdir: &str,
+        spec: NewAssignment,
+        step: Option<(&str, &str, &str)>,
+    ) -> anyhow::Result<Assignment> {
         self.resolve_profile(workdir, &spec.agent)?; // unknown agent fails before anything is written
         let store = Store::open_in(&self.reg.home, workdir)?;
         let a = {
@@ -24,7 +58,7 @@ impl Manager {
             let name = spec.name.trim();
             anyhow::ensure!(!name.is_empty(), "assignment name is empty");
             // one live session per role, whatever a client's stale list says
-            if !spec.role.is_empty() {
+            if !spec.role.is_empty() && step.is_none() {
                 let live = store.list()?.into_iter().find(|a| {
                     a.role == spec.role
                         && self.reg.get(&a.id).is_ok_and(|s| {
@@ -50,14 +84,18 @@ impl Manager {
             }
             let id = new_id();
             // under the lock: the slug comes from the unique name; nothing is saved on failure
-            let (worktree, branch) = if spec.worktree {
-                add_worktree(&store.workdir, &unique, &id)?
-            } else {
-                Default::default()
+            let (run, worktree, branch) = match step {
+                Some((run, wt, br)) => (run.to_string(), wt.to_string(), br.to_string()),
+                None if spec.worktree => {
+                    let (wt, br) = add_worktree(&store.workdir, &unique, &id)?;
+                    (String::new(), wt, br)
+                }
+                None => Default::default(),
             };
             let now = now_rfc3339();
             let a = Assignment {
                 id,
+                run,
                 worktree,
                 branch,
                 name: unique,
@@ -77,15 +115,7 @@ impl Manager {
             store.save(&a)?;
             a
         };
-        match (start, fork_from) {
-            // the fork gets its own id later — discovery writes it into the assignment
-            (_, Some(from)) => {
-                self.fork(&a.id, &a.agent, &a.workdir, &from, BTreeMap::new())?;
-                Ok(a)
-            }
-            (true, None) => self.assignment_open(workdir, &a.id),
-            (false, None) => Ok(a),
-        }
+        Ok(a)
     }
 
     pub fn assignment_open(&self, workdir: &str, key: &str) -> anyhow::Result<Assignment> {
@@ -145,7 +175,8 @@ impl Manager {
         let store = Store::open_in(&self.reg.home, workdir)?;
         let a = store.get(key)?;
         self.delete(&a.id)?; // the agent is stopped before its worktree is touched
-        let kept = (!a.worktree.is_empty())
+                             // a run's worktree belongs to the run, not to its step
+        let kept = (!a.worktree.is_empty() && a.run.is_empty())
             .then(|| remove_worktree(&a).err())
             .flatten();
         let _guard = self.assign_lock.lock().unwrap();
@@ -155,7 +186,8 @@ impl Manager {
                 "[daemon] assignment {}: worktree {} kept: {why:#}",
                 a.id, a.worktree
             ),
-            None => gone.worktree.clear(),
+            None if a.run.is_empty() => gone.worktree.clear(),
+            None => {}
         }
         Ok(gone)
     }
@@ -175,7 +207,11 @@ fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 /// `git worktree add -b pa/<slug>` from HEAD at `<repo>/../<repo>-wt/<slug>`: next to the repo,
 /// so the user sees it and it is on the same disk, yet outside the main checkout's tree.
 /// Returns (the agent's cwd inside the worktree, branch).
-fn add_worktree(workdir: &Path, name: &str, id: &str) -> anyhow::Result<(String, String)> {
+pub(crate) fn add_worktree(
+    workdir: &Path,
+    name: &str,
+    id: &str,
+) -> anyhow::Result<(String, String)> {
     let top = git(workdir, &["rev-parse", "--show-toplevel"]).map_err(|e| {
         anyhow::anyhow!(
             "worktree: {} is not in a git repository ({e:#})",
