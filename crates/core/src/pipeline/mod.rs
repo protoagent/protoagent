@@ -4,6 +4,7 @@
 //! This module is the shared contract (§5 of the plan): the spec ([`spec`]), the on-disk run
 //! state ([`run`]), the engine's [`Event`]s and [`Action`]s, and the pure transition [`next`].
 
+pub mod metrics;
 mod next;
 pub mod run;
 pub mod spec;
