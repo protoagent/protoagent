@@ -503,6 +503,40 @@ pub(super) fn run_title<'a>(p: &'a ProjectState, r: &'a Run) -> &'a str {
     }
 }
 
+/// A run in a narrow list among sessions (the queue, its card, Today), like a session's
+/// `Var::Queue` row: state, title, `pipeline · step · time`, project. A click sends `press`.
+pub(super) fn run_line<'a>(p: &'a ProjectState, r: &'a Run, press: Msg) -> El<'a> {
+    let v = pv::run_view(r, data::now_secs());
+    let step = r.pipeline.steps.get(r.cursor).map_or("", |s| s.id.as_str());
+    let main = column![
+        components::fit(run_title(p, r), T_BODY, FG, theme::SANS),
+        components::fit(
+            format!("{} · {step} · {}", r.pipeline.name, v.time),
+            T_META,
+            FG_2,
+            theme::SANS
+        ),
+    ]
+    .spacing(2);
+    let line = row![
+        components::state_mark(run_state(v.state)),
+        container(main).width(Length::Fill),
+        id(p.info.name.clone(), FG_3)
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center)
+    .padding([SP2, SP3]);
+    components::area(
+        container(line)
+            .height(theme::H_ROW)
+            .align_y(Alignment::Center),
+        false,
+        press,
+    )
+    .width(Length::Fill)
+    .into()
+}
+
 /// `.rg` of the mockup: state, title, `pipeline · time`, the step strip, age. Opens the run.
 pub(super) fn run_row<'a>(p: &'a ProjectState, r: &'a Run) -> El<'a> {
     let now = data::now_secs();

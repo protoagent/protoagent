@@ -157,6 +157,15 @@ pub enum Overlay {
     Closed,
     Queue,
     Peek(SessionKey),
+    /// a pipeline run's card: its gate or pause, answered without leaving the screen
+    Run(ProjectKey, String),
+}
+
+/// An item of the attention set (`views::rail::needs_me`): a session, or a run of a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedKey {
+    Session(SessionKey),
+    Run(ProjectKey, String),
 }
 
 pub struct App {

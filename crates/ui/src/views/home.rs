@@ -24,28 +24,22 @@ pub(super) fn home(app: &App) -> El<'_> {
         .iter()
         .flat_map(|c| c.assignments.iter().map(move |a| (*c, a)))
         .collect();
-    let need: Vec<_> = super::rail::needs_me(app, &cards)
+    let mut projects = std::collections::BTreeSet::new();
+    let rows: Vec<El> = super::rail::needs_me(app, &cards)
         .into_iter()
-        .filter_map(|(s, st)| {
+        .filter_map(|(k, st)| {
+            let s = match k {
+                NeedKey::Session(s) => s,
+                NeedKey::Run(project, id) => {
+                    let p = app.states.get(&project)?;
+                    let r = p.runs.iter().find(|r| r.id == id)?;
+                    projects.insert(project.path.clone());
+                    let open = Msg::View(ViewMsg::OpenRun(project, id));
+                    return Some(super::project::run_line(p, r, open));
+                }
+            };
             let &(c, a) = (all.iter()).find(|(c, a)| a.id == s.id && c.key().node == s.node)?;
-            Some((c, a, st))
-        })
-        .collect();
-    let projects: std::collections::BTreeSet<&str> =
-        need.iter().map(|x| x.0.path.as_str()).collect();
-    let sub = if need.is_empty() {
-        "Nothing needs you".to_string()
-    } else {
-        format!(
-            "{} need you across {} project{}",
-            need.len(),
-            projects.len(),
-            if projects.len() == 1 { "" } else { "s" }
-        )
-    };
-    let rows: Vec<El> = need
-        .iter()
-        .map(|&(c, a, st)| {
+            projects.insert(c.path.clone());
             let (project, session) = (c.key(), c.key().session(&a.id));
             let pr = app.own_pr(&project.node, a).and_then(pr_view);
             let v = session_view(
@@ -55,7 +49,7 @@ pub(super) fn home(app: &App) -> El<'_> {
                 app.states.get(&project),
                 pr.as_ref(),
             );
-            session_row(
+            Some(session_row(
                 &v,
                 Var::Queue,
                 RowCtx {
@@ -74,9 +68,19 @@ pub(super) fn home(app: &App) -> El<'_> {
                     }),
                     terminal: Msg::Session(SessionMsg::OpenTerminal { project, session }),
                 },
-            )
+            ))
         })
         .collect();
+    let need = rows.len();
+    let sub = if need == 0 {
+        "Nothing needs you".to_string()
+    } else {
+        format!(
+            "{need} need you across {} project{}",
+            projects.len(),
+            if projects.len() == 1 { "" } else { "s" }
+        )
+    };
     let need_list = if rows.is_empty() {
         state_block(Block::Empty {
             title: if all.is_empty() {
@@ -145,7 +149,7 @@ pub(super) fn home(app: &App) -> El<'_> {
     };
 
     let left = column![
-        lhead(format!("Needs you · {}", need.len())),
+        lhead(format!("Needs you · {need}")),
         need_list,
         lhead("Pull requests for you".into()),
         prs
