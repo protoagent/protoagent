@@ -23,6 +23,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 | Статистика | `<dir>/.protoagent/assignments/<id>.stats.json` | `runs: [{started, finished, exit_code, peak_mem_kb, out_bytes, cpu_ms, reason}]`, cap 50 |
 | Индекс | `~/.protoagent/index.json` | типизированный `Index{version, updated_at, assignments}`; flock на `index.lock` + tmp/rename |
 | Проект | `<dir>/.protoagent/project.json` | `{name, description}` |
+| Git | `<dir>/.protoagent/.gitignore` | пишется один раз (`store::ensure_gitignore`): `assignments/`, `runs/`, `worktrees/` — локальные; `project.json`, `roles.json`, `pipelines/`, `steps/`, `agents.d/` — в git |
 | Recents | `~/.protoagent/recent.json` | cap 20, dedup по path |
 | General | `$HOME` (задания — `~/.protoagent/assignments`); при нестандартном `PROTOAGENT_HOME` — `<home>/general` | та же схема |
 | Ноды (M6) | `~/.protoagent/nodes.json` | `{version, nodes: [{id, host, port, fingerprint}]}` (`client/nodes.rs`): адреса и pinned SHA-256, без секретов; flock на `nodes.lock`; пин не заменяется на месте. Пока никем не вызывается, см. `fleet.md` |
