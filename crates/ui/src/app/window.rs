@@ -61,6 +61,11 @@ impl App {
                         Task::done(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts))),
                     ),
                     Ok("queue") => Task::done(Msg::Queue(QueueMsg::Toggle)),
+                    // `queue:<path>`: the queue once that project is loaded (its runs count)
+                    Ok(d) if d.starts_with("queue:") => Task::done(Msg::Nav(NavMsg::OpenProject(
+                        shot_key(&d["queue:".len()..]),
+                    )))
+                    .chain(Task::done(Msg::Queue(QueueMsg::Toggle))),
                     Ok("keys") => Task::done(Msg::Modal(ModalMsg::ToggleKeys)),
                     Ok("launch") => Task::done(Msg::View(ViewMsg::OpenLaunch)),
                     Ok(d) if d.starts_with("peek:") => Task::done(Msg::Queue(QueueMsg::Peek(
