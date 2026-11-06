@@ -59,30 +59,3 @@ fn missing_session_is_reported_by_code() {
         .unwrap_err();
     assert!(!is_not_found(&e), "not running is a different error: {e:#}");
 }
-
-/// Until the engine (T6) every pipeline request answers `not_implemented`, by code.
-#[test]
-fn pipeline_requests_are_not_implemented_yet() {
-    use protoagent_protocol::{DaemonError, RunVerb, ERR_NOT_IMPLEMENTED};
-    let home = common::temp_home("pa-err-pipe");
-    let sock = home.join("daemon.sock");
-    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
-    common::listen(&manager, &sock);
-    let mut c = Connection::connect_to(&sock).unwrap();
-    let wd = home.to_string_lossy().to_string();
-    let errs = [
-        c.pipelines(&wd).err(),
-        c.run_start(&wd, "p", "t", false).err(),
-        c.runs(&wd).err(),
-        c.run_action(&wd, "r", RunVerb::Approve, "").err(),
-        c.run_delete(&wd, "r").err(),
-        c.handoff("s", Some("why".into())).err(),
-    ];
-    for e in errs {
-        let e = e.expect("not implemented yet");
-        let d = e.downcast_ref::<DaemonError>().expect("a daemon answer");
-        assert_eq!(d.code.as_deref(), Some(ERR_NOT_IMPLEMENTED), "{e:#}");
-        assert_eq!(d.message, "pipelines are not implemented in this daemon");
-        assert!(!is_not_found(&e));
-    }
-}

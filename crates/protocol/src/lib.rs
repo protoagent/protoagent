@@ -600,6 +600,9 @@ pub const ERR_NOT_FOUND: &str = "not_found";
 /// `Response::code`: the daemon knows the request but does not do it yet (pipelines before
 /// the engine).
 pub const ERR_NOT_IMPLEMENTED: &str = "not_implemented";
+/// `Response::code`: `RunStart` of a pipeline whose TOML or step scripts differ from the copy
+/// the human confirmed; the message lists the commands. Send again with `trust: true`.
+pub const ERR_UNTRUSTED: &str = "untrusted";
 /// `Response::code`: the caller may not do this. Reserved for the remote ACL; not sent yet.
 pub const ERR_DENIED: &str = "denied";
 

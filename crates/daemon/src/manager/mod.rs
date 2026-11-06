@@ -52,6 +52,8 @@ pub struct Manager {
     pub(crate) assign_lock: Arc<Mutex<()>>,
     /// GitHub poller: this node's token, cache and intervals (`Request::Github`)
     pub github: Mutex<protoagent_core::github::Poller>,
+    /// queue of the pipeline engine thread (`pipelines.rs`)
+    pub(crate) engine: crate::pipelines::Queue,
 }
 
 impl Manager {
@@ -65,6 +67,7 @@ impl Manager {
             spawn_lock: Mutex::new(()),
             assign_lock: Arc::default(),
             github: Mutex::default(),
+            engine: Default::default(),
         }
     }
 

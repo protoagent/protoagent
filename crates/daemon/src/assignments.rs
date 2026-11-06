@@ -261,7 +261,7 @@ pub(crate) fn add_worktree(
 /// Removes the worktree only if nothing in it can be lost: plain `git worktree remove` refuses
 /// modified or untracked files, and a branch with commits on no other branch or remote keeps
 /// it too. The branch itself always stays.
-fn remove_worktree(a: &Assignment) -> anyhow::Result<()> {
+pub(crate) fn remove_worktree(a: &Assignment) -> anyhow::Result<()> {
     let top = git(Path::new(&a.worktree), &["rev-parse", "--show-toplevel"])?;
     let repo = Path::new(&a.workdir);
     let exclude = format!("--exclude={}", a.branch);
