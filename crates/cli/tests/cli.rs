@@ -275,15 +275,16 @@ fn sync_prints_the_index_counts() {
 }
 
 #[test]
-fn run_against_this_daemon_says_not_implemented() {
+fn run_of_a_missing_pipeline_names_its_file() {
     let mut t = Cleanup::new("run");
     t.init_project();
     t.start_daemon();
     let out = t.run(&t.proj(), &["run", "x", "y"]);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        text(&out.stderr),
-        "error: pipelines are not implemented in this daemon\n"
+    let err = text(&out.stderr);
+    assert!(
+        err.starts_with("error: ") && err.contains(".protoagent/pipelines/x.toml"),
+        "{err}"
     );
 }
 
@@ -316,9 +317,9 @@ fn handoff_always_exits_zero() {
     t.start_daemon();
     // not a protoagent session: nothing is sent, so no daemon answer is printed
     assert_eq!(handoff(&t, None).1, "");
-    // a session: the request reaches the daemon (it answers "not implemented" before T6)
+    // a session: the request reaches the daemon, which does not know it
     assert_eq!(
         handoff(&t, Some("s1")).1,
-        "protoagent handoff: pipelines are not implemented in this daemon\n"
+        "protoagent handoff: session \"s1\" not found\n"
     );
 }
