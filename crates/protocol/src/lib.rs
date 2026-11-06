@@ -85,6 +85,9 @@ pub struct SessionInfo {
     pub name: String,
     pub cmd: String,
     pub workdir: String,
+    /// Where the agent runs when it differs from `workdir` (a worktree); see [`Self::cwd`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
     pub status: Status,
     #[serde(default)]
     pub exit_code: i32,
@@ -152,6 +155,17 @@ pub struct SessionInfo {
     pub subagents_total: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_active: u64,
+}
+
+impl SessionInfo {
+    /// The agent's cwd, which keys its conversation store: the worktree if any, else `workdir`.
+    pub fn cwd(&self) -> &str {
+        if self.cwd.is_empty() {
+            &self.workdir
+        } else {
+            &self.cwd
+        }
+    }
 }
 
 fn is_zero(v: &u64) -> bool {

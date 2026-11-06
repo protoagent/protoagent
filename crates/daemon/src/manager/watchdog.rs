@@ -110,7 +110,7 @@ impl Manager {
                             // обход дерева дорогой — раз в 10 с и без блокировок
                             if tick % 10 == 0 && !info.agent_session_id.is_empty() {
                                 let dir = protoagent_core::stats::claude_tmp_dir(
-                                    &info.workdir,
+                                    info.cwd(),
                                     &info.agent_session_id,
                                 );
                                 tmp_jobs.push((s.clone(), dir));
@@ -118,7 +118,7 @@ impl Manager {
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
                                 let dir = protoagent_core::stats::claude_subagents_dir(
-                                    &info.workdir,
+                                    info.cwd(),
                                     &info.agent_session_id,
                                 );
                                 sub_jobs.push((s.clone(), dir));

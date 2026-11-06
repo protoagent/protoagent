@@ -123,8 +123,8 @@ pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
 }
 
 /// Временная папка сессии Claude Code: `$TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>`.
-pub fn claude_tmp_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
-    let slug: String = workdir
+pub fn claude_tmp_dir(cwd: &str, session_id: &str) -> std::path::PathBuf {
+    let slug: String = cwd
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
@@ -137,10 +137,10 @@ pub fn claude_tmp_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
 }
 
 /// Subagent transcripts of a Claude Code session:
-/// `<claude projects>/<encoded workdir>/<session id>/subagents`.
-pub fn claude_subagents_dir(workdir: &str, session_id: &str) -> std::path::PathBuf {
+/// `<claude projects>/<encoded cwd>/<session id>/subagents`.
+pub fn claude_subagents_dir(cwd: &str, session_id: &str) -> std::path::PathBuf {
     crate::paths::claude_projects_dir()
-        .join(crate::paths::claude_encode_path(workdir))
+        .join(crate::paths::claude_encode_path(cwd))
         .join(session_id)
         .join("subagents")
 }

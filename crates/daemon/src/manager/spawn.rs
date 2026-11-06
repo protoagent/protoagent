@@ -57,6 +57,11 @@ impl Manager {
             name: name.to_string(),
             cmd: cmdline.clone(),
             workdir: workdir.to_string(),
+            cwd: if cwd == workdir {
+                String::new()
+            } else {
+                cwd.clone()
+            },
             status: Status::Running,
             idle: crate::registry::reports_turns(&cmdline),
             exit_code: 0,
