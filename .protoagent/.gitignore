@@ -1,0 +1,6 @@
+# machine-local state; everything else in .protoagent/ is shared
+/assignments/
+/runs/
+/worktrees/
+*.bad
+*.tmp.*

@@ -814,3 +814,17 @@ fn sh_is_not_pickable() {
     assert!(!pickable(&p("sh")));
     assert!(pickable(&p("claude")) && pickable(&p("opencode")));
 }
+
+#[test]
+fn project_gitignore_keeps_local_state_out() {
+    let proj = temp_home("gitignore");
+    let p = proj.join(".protoagent/.gitignore");
+    protoagent_core::store::project_init(&proj.to_string_lossy(), "", "").unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(text.contains("/assignments/") && text.contains("/runs/"));
+    assert!(!text.contains("roles.json") && !text.contains("pipelines"));
+    // the user's edits survive the next open
+    std::fs::write(&p, "mine\n").unwrap();
+    protoagent_core::store::Store::open_in(&proj, &proj.to_string_lossy()).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine\n");
+}

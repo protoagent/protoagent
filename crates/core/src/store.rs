@@ -227,6 +227,7 @@ impl Store {
         let abs = std::fs::canonicalize(workdir).unwrap_or_else(|_| PathBuf::from(workdir));
         let dir = abs.join(ASSIGNMENTS_DIR);
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        ensure_gitignore(&abs)?;
         Ok(Self {
             workdir: abs,
             dir,
@@ -411,11 +412,31 @@ pub fn project_init(workdir: &str, name: &str, description: &str) -> Result<Proj
         description: description.into(),
     };
     std::fs::create_dir_all(abs.join(".protoagent").join("assignments"))?;
+    ensure_gitignore(&abs)?;
     crate::paths::atomic_write(
         &project_info_path(&abs.to_string_lossy()),
         serde_json::to_vec_pretty(&info)?.as_slice(),
     )?;
     Ok(info)
+}
+
+/// `.protoagent/` is shared through git (project.json, roles.json, pipelines/, steps/, agents.d/);
+/// its own `.gitignore` keeps the machine-local state out. Written once: the user may edit it.
+const GITIGNORE: &str = "\
+# machine-local state; everything else in .protoagent/ is shared
+/assignments/
+/runs/
+/worktrees/
+*.bad
+*.tmp.*
+";
+
+fn ensure_gitignore(workdir: &Path) -> Result<()> {
+    let p = workdir.join(".protoagent").join(".gitignore");
+    if !p.exists() {
+        crate::paths::atomic_write(&p, GITIGNORE.as_bytes())?;
+    }
+    Ok(())
 }
 
 pub fn validate_workdir(path: &str) -> Result<PathBuf> {
