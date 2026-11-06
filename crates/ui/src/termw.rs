@@ -153,16 +153,20 @@ pub struct TermShared {
 }
 
 impl TermShared {
-    pub fn new(cols: usize, rows: usize) -> Self {
-        let dim = Dim { cols, rows };
+    fn fresh_term(dim: &Dim) -> Term<NoListener> {
         let config = TermConfig {
             scrolling_history: SCROLLBACK,
             // off by default in alacritty: `CSI > flags u` would be ignored, keys stay legacy
             kitty_keyboard: true,
             ..TermConfig::default()
         };
+        Term::new(config, dim, NoListener)
+    }
+
+    pub fn new(cols: usize, rows: usize) -> Self {
+        let dim = Dim { cols, rows };
         Self {
-            term: Term::new(config, &dim, NoListener),
+            term: Self::fresh_term(&dim),
             parser: Processor::new(),
             dim,
             pending_pty: None,
@@ -175,6 +179,15 @@ impl TermShared {
 
     fn touch(&mut self) {
         self.gen = self.gen.wrapping_add(1);
+    }
+
+    /// Drops the content (a Gap: the full tail follows) but keeps the pane: focus, visibility,
+    /// a resize not yet sent, and a `gen` that moves on so no cached frame matches.
+    pub fn reset(&mut self) {
+        self.term = Self::fresh_term(&self.dim);
+        self.parser = Processor::new();
+        self.hover_link = None;
+        self.touch();
     }
 
     /// Подгонка сетки под область виджета (вызывает view через `responsive`).
@@ -884,6 +897,23 @@ mod tests {
         let gen = shared.lock().unwrap().gen;
         feed_chunks(&shared, &vec![b'x'; 2 * FEED_CHUNK + 1]);
         assert_eq!(shared.lock().unwrap().gen, gen.wrapping_add(3));
+    }
+
+    #[test]
+    fn reset_keeps_pane_state() {
+        let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+        let mut s = TermShared::new(10, 3);
+        s.feed(b"X");
+        (s.focused, s.visible, s.pending_pty) = (false, false, Some((12, 4)));
+        let gen = s.gen;
+        s.reset();
+        assert_eq!(cell(&s), ' ');
+        assert_ne!(s.gen, gen);
+        assert_eq!(
+            (s.focused, s.visible, s.pending_pty),
+            (false, false, Some((12, 4)))
+        );
+        assert_eq!((s.cols(), s.rows()), (10, 3));
     }
 
     #[test]

@@ -315,10 +315,7 @@ impl Worker {
                         *gap = true;
                     }
                     // дальше полный хвост; сброс тут же — до следующего feed
-                    let mut s = shared.lock().unwrap();
-                    let (c, r, focused) = (s.cols(), s.rows(), s.focused);
-                    *s = TermShared::new(c, r);
-                    s.focused = focused;
+                    shared.lock().unwrap().reset();
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
                     let _ = tx.send(Msg::Term(TermMsg::Conn(
