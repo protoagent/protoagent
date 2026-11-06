@@ -214,6 +214,23 @@ impl App {
         Some((p, p.runs.iter().find(|r| r.id == *id)?))
     }
 
+    /// The run whose step panel is up: the queue's run card over the screen, else the run
+    /// screen; with the step picked there.
+    fn run_shown(
+        &self,
+    ) -> Option<(
+        &ProjectState,
+        &protoagent_core::pipeline::Run,
+        Option<usize>,
+    )> {
+        if let Overlay::Run(key, id) = &self.queue.overlay {
+            let p = self.states.get(key)?;
+            return Some((p, p.runs.iter().find(|r| r.id == *id)?, None));
+        }
+        let (p, r) = self.run_on_screen()?;
+        Some((p, r, self.runs.sel))
+    }
+
     /// Enter on the run screen: the panel's primary action.
     pub(crate) fn run_primary(&self) -> Option<Msg> {
         use protoagent_ui_lib::pipeline_view::{panel, primary, step_session, Primary};
@@ -239,13 +256,13 @@ impl App {
         }
     }
 
-    /// Called on every tick: the last lines of the session of the step the run screen shows.
+    /// Called on every tick: the last lines of the session of the step the run panel shows.
     pub(crate) fn run_tail_poll(&mut self) -> Task<Msg> {
         use protoagent_ui_lib::pipeline_view::step_session;
-        let Some((p, r)) = self.run_on_screen() else {
+        let Some((p, r, sel)) = self.run_shown() else {
             return Task::none();
         };
-        let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, self.runs.sel);
+        let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, sel);
         let id = step_session(r, i).map(str::to_string);
         // a session that is not alive has a fixed screen: read it once
         let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {

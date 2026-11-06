@@ -2,6 +2,7 @@
 //! and the attention set `needs_me`. Pure code, no iced types.
 
 use protoagent_core::github::Group;
+use protoagent_core::pipeline::{Run, RunState, StepState};
 use protoagent_protocol::{SessionInfo, Status};
 use std::collections::BTreeMap;
 
@@ -60,13 +61,34 @@ pub fn state_since(info: Option<&SessionInfo>) -> &str {
     }
 }
 
-/// SYSTEM.md §5: waiting ∪ error ∪ (ready and not seen at this ready time); waiting > error >
-/// ready, longest waiting first within a state (unknown times last). `sessions` holds
-/// (id, state, `state_since`); `seen` maps id → the ready time last seen.
+/// An item of `needs_me`: a session, or a pipeline run (a gate has no session to ride on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need<'a> {
+    Session(&'a str),
+    Run(&'a str),
+}
+
+/// A run's attention state and since when: at a gate it waits, paused it is an error.
+pub fn run_need(run: &Run) -> Option<(SessionState, &str)> {
+    match (run.state, run.steps.get(run.cursor).map(|s| &s.state)) {
+        (RunState::Running, Some(StepState::Gate { since })) => {
+            Some((SessionState::Waiting, since))
+        }
+        (RunState::Paused, _) => Some((SessionState::Error, &run.held_since)),
+        _ => None,
+    }
+}
+
+/// SYSTEM.md §5: waiting ∪ error ∪ (ready and not seen at this ready time), plus runs at a
+/// gate (waiting) or paused (error); waiting > error > ready, longest waiting first within a
+/// state (unknown times last). `sessions` holds (id, state, `state_since`); `seen` maps id →
+/// the ready time last seen. A run whose current step's session is in the set already stays
+/// that session's item. Returns (item, state, since).
 pub fn needs_me<'a>(
     sessions: &[(&'a str, SessionState, &'a str)],
+    runs: &'a [Run],
     seen: &BTreeMap<String, String>,
-) -> Vec<&'a str> {
+) -> Vec<(Need<'a>, SessionState, &'a str)> {
     let mut v: Vec<_> = sessions
         .iter()
         .filter(|(id, st, since)| match st {
@@ -74,9 +96,17 @@ pub fn needs_me<'a>(
             SessionState::Ready => seen.get(*id).map(String::as_str) != Some(*since),
             SessionState::Running | SessionState::Done => false,
         })
+        .map(|&(id, st, since)| (Need::Session(id), st, since))
         .collect();
+    for r in runs {
+        let step = crate::pipeline_view::step_session(r, r.cursor);
+        let dup = v.iter().any(|(n, ..)| Some(*n) == step.map(Need::Session));
+        if let Some((st, since)) = run_need(r).filter(|_| !dup) {
+            v.push((Need::Run(&r.id), st, since));
+        }
+    }
     v.sort_by_key(|(_, st, since)| (*st, since.is_empty(), *since));
-    v.into_iter().map(|(id, ..)| *id).collect()
+    v
 }
 
 /// PR state as a row shows it: CI failing outranks the review verdict.
@@ -212,13 +242,26 @@ mod tests {
         assert_eq!(state_since(Some(&i)), "t3");
     }
 
+    /// Session ids of a `needs_me` without runs.
+    fn ids<'a>(
+        s: &[(&'a str, SessionState, &'a str)],
+        seen: &BTreeMap<String, String>,
+    ) -> Vec<&'a str> {
+        needs_me(s, &[], seen)
+            .into_iter()
+            .map(|(n, ..)| match n {
+                Need::Session(id) | Need::Run(id) => id,
+            })
+            .collect()
+    }
+
     /// A `seen_ready` entry of the same time must not hide a question.
     #[test]
     fn seen_ready_does_not_hide_a_question() {
         let w = "2026-10-27T10:00:00Z";
         let seen = BTreeMap::from([("a".to_string(), w.to_string())]);
-        assert_eq!(needs_me(&[("a", Waiting, w)], &seen), ["a"]);
-        assert!(needs_me(&[("a", Ready, w)], &seen).is_empty());
+        assert_eq!(ids(&[("a", Waiting, w)], &seen), ["a"]);
+        assert!(ids(&[("a", Ready, w)], &seen).is_empty());
     }
 
     #[test]
@@ -233,7 +276,7 @@ mod tests {
             ("w-old", Waiting, "t2"),
         ];
         assert_eq!(
-            needs_me(&s, &BTreeMap::new()),
+            ids(&s, &BTreeMap::new()),
             ["w-old", "w-new", "w-unknown", "err", "ready"]
         );
     }
@@ -242,10 +285,50 @@ mod tests {
     fn seen_hides_ready_until_a_newer_one() {
         let mut seen = BTreeMap::new();
         seen.insert("r".to_string(), "t1".to_string());
-        assert!(needs_me(&[("r", Ready, "t1")], &seen).is_empty());
-        assert_eq!(needs_me(&[("r", Ready, "t2")], &seen), ["r"]);
+        assert!(ids(&[("r", Ready, "t1")], &seen).is_empty());
+        assert_eq!(ids(&[("r", Ready, "t2")], &seen), ["r"]);
         // seen never hides a waiting session
-        assert_eq!(needs_me(&[("r", Waiting, "t1")], &seen), ["r"]);
+        assert_eq!(ids(&[("r", Waiting, "t1")], &seen), ["r"]);
+    }
+
+    fn fixture(name: &str) -> Run {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/pipeline/"
+        );
+        let text = std::fs::read_to_string(format!("{p}{name}")).expect("fixture");
+        serde_json::from_str(&text).expect("run fixture")
+    }
+
+    /// A gate waits, a paused run is an error, a running one needs nothing; a step session
+    /// that is itself in the set keeps the item, the run adds none.
+    #[test]
+    fn needs_me_takes_runs() {
+        let mut gate = fixture("run-step-gate.json");
+        gate.id = "gate".into();
+        let mut paused = fixture("run-paused.json");
+        paused.id = "paused".into();
+        let mut running = fixture("run-running.json");
+        running.id = "running".into();
+        let runs = [running, paused, gate];
+        let seen = BTreeMap::new();
+        let got: Vec<_> = needs_me(&[("s", Error, "t0")], &runs, &seen)
+            .into_iter()
+            .map(|(n, st, _)| (n, st))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Need::Run("gate"), Waiting),
+                (Need::Session("s"), Error),
+                (Need::Run("paused"), Error),
+            ]
+        );
+        // the paused run's step session waits on a permission prompt: one item, the session
+        let got = needs_me(&[("a-test", Waiting, "t1")], &runs, &seen);
+        assert!(got.iter().all(|(n, ..)| *n != Need::Run("paused")));
+        assert!(got.iter().any(|(n, ..)| *n == Need::Session("a-test")));
+        assert_eq!(got.len(), 2, "the session and the gate");
     }
 
     #[test]

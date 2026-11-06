@@ -5,42 +5,45 @@ use crate::{DragMsg, NodeId};
 use components::{area, btn, fit, kbd, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
-use protoagent_ui_lib::model::{needs_me as attention, state_since};
+use protoagent_ui_lib::model::{needs_me as attention, state_since, Need};
 use theme::{FG, FG_2, FG_3, HOVER, H_ROW_C, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META};
 
 // ═══ rail: one tree, project → its sessions (docs/ui/mockup/b4.html) ═══
 
-/// SYSTEM.md §5 attention set of the sessions in `cards`, most urgent first. Each node's
-/// live state and `seen_ready` judge its own sessions.
-pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(SessionKey, SessionState)> {
-    let mut need: Vec<(SessionKey, SessionState, &str)> = Vec::new();
+/// SYSTEM.md §5 attention set of the sessions in `cards` and the runs of their loaded
+/// projects, most urgent first. Each node's live state and `seen_ready` judge its own sessions.
+pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(NeedKey, SessionState)> {
+    let mut need: Vec<(NeedKey, SessionState, &str)> = Vec::new();
     // an unreachable node's last known question cannot be answered now (fleet decision 3)
     for (node, n) in app.nodes.iter().filter(|(id, _)| app.fl.fleet.live(id)) {
-        let all: Vec<(&str, SessionState, &str)> = cards
-            .iter()
-            .filter(|c| c.key().node == *node)
-            .flat_map(|c| &c.assignments)
-            .map(|a| {
-                (
-                    a.id.as_str(),
-                    n.live.dot_status(a),
-                    state_since(n.live.info_of(&a.id)),
-                )
-            })
-            .collect();
-        for id in attention(&all, &n.seen_ready) {
-            if let Some(&(_, st, since)) = all.iter().find(|x| x.0 == id) {
-                let s = SessionKey {
-                    node: node.clone(),
-                    id: id.to_string(),
+        for c in cards.iter().filter(|c| c.key().node == *node) {
+            let all: Vec<(&str, SessionState, &str)> = c
+                .assignments
+                .iter()
+                .map(|a| {
+                    (
+                        a.id.as_str(),
+                        n.live.dot_status(a),
+                        state_since(n.live.info_of(&a.id)),
+                    )
+                })
+                .collect();
+            let project = c.key();
+            // shortcut: runs come with a loaded project (`ProjectState::runs`), so a gate of a
+            // project never opened in this window is not counted; a fleet-wide runs list fixes it
+            let runs = app.states.get(&project).map_or(&[][..], |p| &p.runs);
+            for (item, st, since) in attention(&all, runs, &n.seen_ready) {
+                let k = match item {
+                    Need::Session(id) => NeedKey::Session(project.session(id)),
+                    Need::Run(id) => NeedKey::Run(project.clone(), id.to_string()),
                 };
-                need.push((s, st, since));
+                need.push((k, st, since));
             }
         }
     }
-    // the nodes' lists, each in `attention` order, merged by the same key (the sort is stable)
+    // the projects' lists, each in `attention` order, merged by the same key (the sort is stable)
     need.sort_by_key(|(_, st, since)| (*st, since.is_empty(), *since));
-    need.into_iter().map(|(s, st, _)| (s, st)).collect()
+    need.into_iter().map(|(k, st, _)| (k, st)).collect()
 }
 
 /// Sessions per state of a `needs_me` list, in attention order, empty states left out.

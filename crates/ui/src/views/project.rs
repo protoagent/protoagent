@@ -419,7 +419,7 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         tbl = tbl.push(match item {
             Item::Session(a) => row_of(a),
             Item::Run(r, step) => {
-                let mut c = column![run_row(p, r)].spacing(theme::SP_XS);
+                let mut c = column![run_row(p, r, open_run(p, r))].spacing(theme::SP_XS);
                 if let Some(a) = step {
                     c = c.push(container(row_of(a)).padding(Padding {
                         left: SP5,
@@ -495,6 +495,10 @@ pub(super) fn run_state(state: &str) -> SessionState {
 
 /// The run's title: its task's first line, else its branch, else its id (the task is a
 /// file of the run dir, not read from a node).
+pub(super) fn open_run(p: &ProjectState, r: &Run) -> Msg {
+    Msg::View(ViewMsg::OpenRun(p.key(), r.id.clone()))
+}
+
 pub(super) fn run_title<'a>(p: &'a ProjectState, r: &'a Run) -> &'a str {
     match p.run_files.get(&r.id).map(|f| f.task.as_str()) {
         Some(task) if !task.is_empty() => task,
@@ -503,8 +507,9 @@ pub(super) fn run_title<'a>(p: &'a ProjectState, r: &'a Run) -> &'a str {
     }
 }
 
-/// `.rg` of the mockup: state, title, `pipeline · time`, the step strip, age. Opens the run.
-pub(super) fn run_row<'a>(p: &'a ProjectState, r: &'a Run) -> El<'a> {
+/// `.rg` of the mockup: state, title, `pipeline · time`, the step strip, age. A click sends
+/// `press` (opens the run, or its card in the queue).
+pub(super) fn run_row<'a>(p: &'a ProjectState, r: &'a Run, press: Msg) -> El<'a> {
     let now = data::now_secs();
     let v = pv::run_view(r, now);
     let line2 = row![
@@ -532,7 +537,7 @@ pub(super) fn run_row<'a>(p: &'a ProjectState, r: &'a Run) -> El<'a> {
             .height(theme::H_ROW)
             .align_y(Alignment::Center),
         false,
-        Msg::View(ViewMsg::OpenRun(p.key(), r.id.clone())),
+        press,
     )
     .width(Length::Fill)
     .into()

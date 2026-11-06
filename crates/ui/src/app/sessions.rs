@@ -308,11 +308,11 @@ fn open_new(project: &ProjectKey, r: anyhow::Result<(String, String)>) -> Msg {
 }
 
 /// The item `d` steps from `cur` in `list`, wrapping; no current item: the first (or last).
-pub(crate) fn step<'a>(
-    list: &'a [(ProjectKey, SessionKey)],
-    cur: Option<&SessionKey>,
+pub(crate) fn step<'a, K: PartialEq>(
+    list: &'a [(ProjectKey, K)],
+    cur: Option<&K>,
     d: i32,
-) -> Option<&'a (ProjectKey, SessionKey)> {
+) -> Option<&'a (ProjectKey, K)> {
     let n = list.len() as i32;
     let i = match cur.and_then(|c| list.iter().position(|(_, s)| s == c)) {
         Some(i) => (i as i32 + d).rem_euclid(n.max(1)),
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(id(step(&l, at("a").as_ref(), -1)).as_deref(), Some("c"));
         assert_eq!(id(step(&l, None, -1)).as_deref(), Some("c"));
         assert_eq!(id(step(&l, at("gone").as_ref(), 1)).as_deref(), Some("a"));
-        assert!(step(&[], None, 1).is_none());
+        assert!(step::<SessionKey>(&[], None, 1).is_none());
     }
 
     #[test]

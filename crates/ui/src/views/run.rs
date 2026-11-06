@@ -1,6 +1,6 @@
 //! The run screen and the project's Pipelines tab (docs/ui/mockup/pipeline.html).
 
-use super::project::{run_row, run_state, run_title};
+use super::project::{open_run, run_row, run_state, run_title};
 use super::*;
 use crate::app::RunMsg;
 use crate::data::SessionState;
@@ -123,7 +123,7 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
         Msg::Run(RunMsg::Pick((app.runs.sel != Some(i)).then_some(i)))
     });
     let now_row = row![
-        container(panel(app, p, r, &nodes)).width(Length::Fill),
+        container(panel(app, p, r, &nodes, app.runs.sel, false)).width(Length::Fill),
         container(history(r)).width(SIDE_W),
     ]
     .spacing(SP5);
@@ -154,8 +154,18 @@ fn ph3<'a>(
 }
 
 /// What the step the panel is about needs: one primary action (pipeline_view::primary).
-fn panel<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run, nodes: &[pv::NodeView]) -> El<'a> {
-    let (i, kind) = pv::panel(r, app.runs.sel);
+/// `sel`: the step the user picked; None — the run's own step. `card`: the queue's card, where
+/// Enter opens the run, so no button wears it.
+pub(super) fn panel<'a>(
+    app: &'a App,
+    p: &'a ProjectState,
+    r: &'a Run,
+    nodes: &[pv::NodeView],
+    sel: Option<usize>,
+    card: bool,
+) -> El<'a> {
+    let (i, kind) = pv::panel(r, sel);
+    let enter = (!card).then_some("Enter");
     let Some(n) = nodes.get(i) else {
         return column![].into();
     };
@@ -190,11 +200,11 @@ fn panel<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run, nodes: &[pv::NodeVie
                     "Open terminal",
                     Kind::Primary,
                     false,
-                    Some("Enter"),
+                    enter,
                     terminal(p, s),
                 ));
             }
-            if app.runs.sel.is_some() {
+            if sel.is_some() {
                 acts = acts.push(btn(
                     "Back to the current step",
                     Kind::Quiet,
@@ -220,7 +230,7 @@ fn panel<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run, nodes: &[pv::NodeVie
                     "Approve",
                     Kind::Primary,
                     false,
-                    Some("Enter"),
+                    enter,
                     act(p, r, RunVerb::Approve)
                 ),
                 btn(
@@ -317,7 +327,7 @@ fn panel<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run, nodes: &[pv::NodeVie
                 "Resume",
                 Kind::Primary,
                 false,
-                Some("Enter"),
+                enter,
                 act(p, r, RunVerb::Resume),
             ));
         }
@@ -506,7 +516,7 @@ fn pipeline<'a>(
         .runs
         .iter()
         .filter(|r| r.pipeline.name == name)
-        .map(|r| run_row(p, r))
+        .map(|r| run_row(p, r, open_run(p, r)))
         .collect();
     let runs: El = if runs.is_empty() {
         t("No runs yet: type a task and press Run.", T_BODY, FG_3).into()

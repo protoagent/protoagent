@@ -94,10 +94,6 @@ fn hints<'a>(keys: &keys_table::Keymap, actions: &[Action]) -> El<'a> {
 
 fn queue_panel(app: &App) -> El<'_> {
     let all = app.needs_list();
-    let state = |s: &SessionKey| {
-        let live = &app.node(&s.node).live;
-        app.session_ref(s).map(|(_, a)| live.dot_status(a))
-    };
     let mut chips = row![chip(
         "All",
         Some(all.len()),
@@ -110,7 +106,7 @@ fn queue_panel(app: &App) -> El<'_> {
         SessionState::Error,
         SessionState::Ready,
     ] {
-        let n = all.iter().filter(|(_, i)| state(i) == Some(k)).count();
+        let n = all.iter().filter(|(.., st)| *st == k).count();
         if n > 0 {
             let l = k.label();
             let l = l[..1].to_uppercase() + &l[1..];
@@ -124,8 +120,17 @@ fn queue_panel(app: &App) -> El<'_> {
     }
     let rows: Vec<El> = all
         .iter()
-        .filter(|(_, i)| app.queue.filter.is_none() || state(i) == app.queue.filter)
-        .filter_map(|(project, i)| {
+        .filter(|(.., st)| app.queue.filter.is_none_or(|f| f == *st))
+        .filter_map(|(project, k, _)| {
+            let i = match k {
+                NeedKey::Session(i) => i,
+                NeedKey::Run(_, id) => {
+                    let p = app.states.get(project)?;
+                    let r = p.runs.iter().find(|r| r.id == *id)?;
+                    let peek = Msg::Queue(QueueMsg::PeekRun(project.clone(), id.clone()));
+                    return Some(super::project::run_row(p, r, peek));
+                }
+            };
             let (c, a) = app.session_ref(i)?;
             let v = view_of(app, c, a);
             Some(session_row(
@@ -240,7 +245,8 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
         session: session.clone(),
     });
     let all = app.needs_list();
-    let pos = match all.iter().position(|(_, s)| *s == session) {
+    let me = NeedKey::Session(session.clone());
+    let pos = match all.iter().position(|(_, k, _)| *k == me) {
         Some(i) => format!("{} of {} · {}", i + 1, all.len(), state.label()),
         None => state.label().to_string(),
     };
@@ -380,6 +386,47 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
     .into()
 }
 
+/// A run's card: where it stands, what its step needs (the run screen's panel); Enter opens
+/// the run.
+fn run_panel<'a>(app: &'a App, project: &ProjectKey, id: &str) -> Option<El<'a>> {
+    let p = app.states.get(project)?;
+    let r = p.runs.iter().find(|r| r.id == id)?;
+    let all = app.needs_list();
+    let me = NeedKey::Run(project.clone(), id.to_string());
+    let pos = match all.iter().position(|(_, k, _)| *k == me) {
+        Some(i) => format!("{} of {}", i + 1, all.len()),
+        None => String::new(),
+    };
+    let open = Msg::View(ViewMsg::OpenRun(project.clone(), id.to_string()));
+    let head = row![
+        container(super::project::run_row(p, r, open)).width(Length::Fill),
+        t(pos, T_META, FG_2)
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+    let nodes = protoagent_ui_lib::pipeline_view::nodes(r, data::now_secs());
+    let enter = row![
+        kbd(&app.keys.label(Action::SendReply)),
+        t("open the run", T_META, FG_3)
+    ]
+    .spacing(theme::SP_S)
+    .align_y(Alignment::Center);
+    Some(
+        column![
+            container(head).padding([0.0, SP4]),
+            hline(),
+            container(super::run::panel(app, p, r, &nodes, None, true)).padding([SP3, SP4]),
+            hline(),
+            row![
+                container(enter).padding(Padding::ZERO.left(SP3)),
+                hints(&app.keys, &[Action::NextNeedsMe, Action::Close])
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .into(),
+    )
+}
+
 /// The open overlay as a layer over the shell.
 pub fn overlay(app: &App) -> Option<El<'_>> {
     let (panel, top, width, right): (El, f32, f32, Option<f32>) = match &app.queue.overlay {
@@ -390,6 +437,8 @@ pub fn overlay(app: &App) -> Option<El<'_>> {
             let (c, a) = app.session_ref(id)?;
             (peek_panel(app, c, a), 88.0, 800.0, None)
         }
+        // a run deleted between updates: `sync_overlay` closes the card
+        Overlay::Run(project, id) => (run_panel(app, project, id)?, 88.0, 800.0, None),
     };
     let panel = container(panel).width(width).style(|_| container::Style {
         background: Some(Background::Color(OVERLAY)),
@@ -433,6 +482,8 @@ pub enum QueueMsg {
     Filter(Option<SessionState>),
     /// peek a session
     Peek(SessionKey),
+    /// a run's card: project, run id
+    PeekRun(ProjectKey, String),
     /// next (+1) / previous (-1) of `needs_me`, in peek
     Step(i32),
     Screen(SessionKey, Vec<ScreenLine>),
@@ -467,11 +518,17 @@ impl App {
         })
     }
 
-    /// The attention set, most urgent first.
-    pub(crate) fn needs_list(&self) -> Vec<(ProjectKey, SessionKey)> {
+    /// The attention set, most urgent first: (project, item, its state).
+    pub(crate) fn needs_list(&self) -> Vec<(ProjectKey, NeedKey, SessionState)> {
         needs_me(self, &self.rail_cards())
             .into_iter()
-            .filter_map(|(s, _)| Some((self.session_ref(&s)?.0.key(), s)))
+            .filter_map(|(k, st)| {
+                let p = match &k {
+                    NeedKey::Session(s) => self.session_ref(s)?.0.key(),
+                    NeedKey::Run(p, _) => p.clone(),
+                };
+                Some((p, k, st))
+            })
             .collect()
     }
 
@@ -506,15 +563,19 @@ impl App {
     /// After every update: a peeked session that is gone closes the peek (the keys must not
     /// stay in `Ctx::Peek`), a filter whose chip is gone falls back to All.
     pub(crate) fn sync_overlay(&mut self) {
-        if matches!(&self.queue.overlay, Overlay::Peek(id) if self.session_ref(id).is_none()) {
+        let gone = match &self.queue.overlay {
+            Overlay::Peek(id) => self.session_ref(id).is_none(),
+            Overlay::Run(p, id) => self
+                .states
+                .get(p)
+                .is_none_or(|p| !p.runs.iter().any(|r| r.id == *id)),
+            Overlay::Queue | Overlay::Closed => false,
+        };
+        if gone {
             self.set_overlay(Overlay::Closed);
         }
         if let Some(k) = self.queue.filter {
-            let state = |s: &SessionKey| {
-                let live = &self.node(&s.node).live;
-                self.session_ref(s).map(|(_, a)| live.dot_status(a))
-            };
-            if !self.needs_list().iter().any(|(_, i)| state(i) == Some(k)) {
+            if !self.needs_list().iter().any(|(.., st)| *st == k) {
                 self.queue.filter = None;
             }
         }
@@ -607,11 +668,26 @@ impl App {
                 self.set_overlay(Overlay::Peek(s.clone()));
                 return Self::fetch_screen(s);
             }
+            QueueMsg::PeekRun(project, id) => {
+                self.set_overlay(Overlay::Run(project, id));
+                return self.run_tail_poll();
+            }
             QueueMsg::Step(d) => {
-                let list = self.needs_list();
-                if let Some((_, s)) = crate::app::step(&list, peeked.as_ref(), d).cloned() {
-                    return self.handle_queue(QueueMsg::Peek(s));
-                }
+                let cur = match &self.queue.overlay {
+                    Overlay::Peek(s) => Some(NeedKey::Session(s.clone())),
+                    Overlay::Run(p, id) => Some(NeedKey::Run(p.clone(), id.clone())),
+                    Overlay::Queue | Overlay::Closed => None,
+                };
+                let list: Vec<_> = self
+                    .needs_list()
+                    .into_iter()
+                    .map(|(p, k, _)| (p, k))
+                    .collect();
+                return match crate::app::step(&list, cur.as_ref(), d).cloned() {
+                    Some((_, NeedKey::Session(s))) => self.handle_queue(QueueMsg::Peek(s)),
+                    Some((_, NeedKey::Run(p, id))) => self.handle_queue(QueueMsg::PeekRun(p, id)),
+                    None => Task::none(),
+                };
             }
             QueueMsg::Screen(s, rows) => {
                 if peeked.as_ref() == Some(&s) {
@@ -639,6 +715,11 @@ impl App {
                 }
             }
             QueueMsg::Submit => {
+                if let Overlay::Run(p, id) = &self.queue.overlay {
+                    let open = Msg::View(ViewMsg::OpenRun(p.clone(), id.clone()));
+                    self.set_overlay(Overlay::Closed);
+                    return Task::done(open);
+                }
                 let Some(s) = peeked else {
                     return Task::none();
                 };
@@ -799,6 +880,39 @@ mod tests {
         app.sync_overlay();
         assert_eq!(app.queue.overlay, Overlay::Peek(SessionKey::local("a")));
         app.local_node().home.cards.clear();
+        app.sync_overlay();
+        assert_eq!(app.queue.overlay, Overlay::Closed);
+    }
+
+    /// A run at a gate: in the set before a ready session, Ctrl ⇧ J reaches its card, Enter
+    /// leaves the card for the run screen; a deleted run closes its card.
+    #[test]
+    fn a_gate_run_is_a_card_of_the_queue() {
+        let mut app = app(&["a"]);
+        let p = ProjectKey::local("/p");
+        let mut run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-step-gate.json"
+        ))
+        .expect("fixture");
+        run.id = "r1".into();
+        let mut state = ProjectState {
+            path: "/p".into(),
+            ..Default::default()
+        };
+        state.runs.push(run);
+        app.states.insert(p.clone(), state);
+        let card = Overlay::Run(p.clone(), "r1".into());
+        assert_eq!(app.needs_list()[0].2, SessionState::Waiting);
+        let _ = app.handle_queue(QueueMsg::Step(1));
+        assert_eq!(app.queue.overlay, card);
+        let _ = app.handle_queue(QueueMsg::Step(1));
+        assert_eq!(app.queue.overlay, Overlay::Peek(SessionKey::local("a")));
+        let _ = app.handle_queue(QueueMsg::Step(-1));
+        assert_eq!(app.queue.overlay, card);
+        let _ = app.handle_queue(QueueMsg::Submit);
+        assert_eq!(app.queue.overlay, Overlay::Closed);
+        let _ = app.handle_queue(QueueMsg::PeekRun(p.clone(), "r1".into()));
+        app.states.get_mut(&p).expect("loaded").runs.clear();
         app.sync_overlay();
         assert_eq!(app.queue.overlay, Overlay::Closed);
     }

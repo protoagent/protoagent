@@ -109,7 +109,7 @@ impl App {
     /// An overlay takes the keys from a terminal under it.
     fn key_ctx(&self) -> Ctx {
         match &self.queue.overlay {
-            Overlay::Peek(_) => Ctx::Peek,
+            Overlay::Peek(_) | Overlay::Run(..) => Ctx::Peek,
             Overlay::Queue => Ctx::Queue,
             Overlay::Closed => match self.screen {
                 Screen::Terminal => Ctx::Terminal,
