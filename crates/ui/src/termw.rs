@@ -448,6 +448,8 @@ pub struct WidgetState {
     /// кнопка, зажатая в режиме мыши TUI (для drag-отчётов)
     reporting: Option<u8>,
     last_click: Option<(Instant, usize, usize, u8)>,
+    /// the selection's end at the last move: moves within one cell change nothing
+    sel_end: Option<(GPoint, Side)>,
     mods: keyboard::Modifiers,
 }
 
@@ -458,6 +460,7 @@ impl Default for WidgetState {
             selecting: false,
             reporting: None,
             last_click: None,
+            sel_end: None,
             mods: keyboard::Modifiers::empty(),
         }
     }
@@ -496,8 +499,8 @@ impl TerminalWidget {
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
             st.mods = m;
             let mut s = self.shared.lock().unwrap();
+            // the underline is the overlay's, drawn on every draw: no new grid frame
             if !m.contains(self.mouse_mods) && s.hover_link.take().is_some() {
-                s.touch();
                 return (Status::Ignored, msg(TermWidgetMsg::Changed));
             }
             return (Status::Ignored, None);
@@ -554,6 +557,7 @@ impl TerminalWidget {
                 let point = grid_point(&s, col, row);
                 s.term.selection = Some(Selection::new(ty, point, side));
                 st.selecting = true;
+                st.sel_end = Some((point, side));
                 s.touch();
                 (Status::Captured, msg(TermWidgetMsg::Focus))
             }
@@ -564,6 +568,10 @@ impl TerminalWidget {
                 let (col, row, side) = cell_at(p, &s);
                 if st.selecting {
                     let point = grid_point(&s, col, row);
+                    if st.sel_end == Some((point, side)) {
+                        return (Status::Captured, None);
+                    }
+                    st.sel_end = Some((point, side));
                     if let Some(sel) = s.term.selection.as_mut() {
                         sel.update(point, side);
                     }
@@ -584,7 +592,6 @@ impl TerminalWidget {
                 };
                 if link != s.hover_link {
                     s.hover_link = link;
-                    s.touch();
                     return (Status::Ignored, msg(TermWidgetMsg::Changed));
                 }
                 (Status::Ignored, None)
@@ -884,6 +891,72 @@ mod tests {
         let gen = shared.lock().unwrap().gen;
         feed_chunks(&shared, &vec![b'x'; 2 * FEED_CHUNK + 1]);
         assert_eq!(shared.lock().unwrap().gen, gen.wrapping_add(3));
+    }
+
+    /// Moves within one cell and link-hover changes do not rebuild the grid frame (`gen`).
+    #[test]
+    fn hover_and_same_cell_moves_keep_gen() {
+        let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+        shared.lock().unwrap().feed(b"see https://example.com/x ok");
+        let w = TerminalWidget {
+            shared: shared.clone(),
+            ctrl_scroll: 3,
+            mouse_mods: keyboard::Modifiers::CTRL,
+        };
+        let mut st = WidgetState::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+        let at = |col: f32| Cursor::Available(Point::new(col * cell_w(), cell_h() * 0.5));
+        let gen = || shared.lock().unwrap().gen;
+        let send = |st: &mut WidgetState, ev: Event, col: f32| {
+            w.handle::<TermWidgetMsg>(st, ev, bounds, at(col)).1
+        };
+        let moved = || {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::ORIGIN,
+            })
+        };
+
+        // selection: a move inside the cell changes nothing, the next cell does
+        send(
+            &mut st,
+            Event::Mouse(mouse::Event::ButtonPressed(Button::Left)),
+            1.1,
+        );
+        let g = gen();
+        assert!(send(&mut st, moved(), 1.2).is_none());
+        assert_eq!(gen(), g, "same cell, same side");
+        assert!(matches!(
+            send(&mut st, moved(), 2.1),
+            Some(TermWidgetMsg::Changed)
+        ));
+        assert_ne!(gen(), g, "the selection grew");
+        send(
+            &mut st,
+            Event::Mouse(mouse::Event::ButtonReleased(Button::Left)),
+            2.1,
+        );
+
+        // Ctrl over a link: highlighted and cleared with a redraw, but no new frame
+        send(
+            &mut st,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+            0.0,
+        );
+        let g = gen();
+        assert!(matches!(
+            send(&mut st, moved(), 6.0),
+            Some(TermWidgetMsg::Changed)
+        ));
+        assert!(shared.lock().unwrap().hover_link.is_some());
+        let up = Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::empty(),
+        ));
+        assert!(matches!(
+            send(&mut st, up, 6.0),
+            Some(TermWidgetMsg::Changed)
+        ));
+        assert!(shared.lock().unwrap().hover_link.is_none());
+        assert_eq!(gen(), g, "hover lives in the overlay");
     }
 
     #[test]
