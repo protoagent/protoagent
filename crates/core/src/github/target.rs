@@ -109,17 +109,27 @@ pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
 }
 
 /// Current branch of the checkout at `dir`; None when detached or not a git checkout.
+/// Reads `HEAD` itself (a snapshot asks for every session's folder): `.git` here or in a
+/// parent, as git finds it; a `.git` file (worktree, submodule) points at the real dir.
 pub fn branch_of(dir: &std::path::Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["symbolic-ref", "--short", "-q", "HEAD"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then_some(())?;
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    if !dir.is_dir() {
+        return None;
+    }
+    let dot = dir
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|g| g.exists())?;
+    let git_dir = if dot.is_file() {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let target = text.strip_prefix("gitdir:")?.trim();
+        // a relative gitdir is relative to the folder holding the `.git` file
+        dot.parent()?.join(target)
+    } else {
+        dot
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let r = head.strip_prefix("ref:")?.trim();
+    Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
 }
 
 #[cfg(test)]
@@ -177,6 +187,34 @@ mod tests {
         assert_eq!(branch_of(&dir.join("nope")), None);
         git(&["init", "-q", "-b", "feat/z"]);
         assert_eq!(branch_of(&dir).as_deref(), Some("feat/z"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        assert_eq!(branch_of(&dir.join("sub")).as_deref(), Some("feat/z"));
+        // a worktree: `.git` is a file pointing into the main checkout
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let wt = dir.join("wt");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/w",
+            wt.to_str().unwrap(),
+        ]);
+        assert_eq!(branch_of(&wt).as_deref(), Some("feat/w"));
+        git(&["checkout", "-q", "--detach"]);
+        assert_eq!(branch_of(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
