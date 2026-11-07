@@ -873,15 +873,20 @@ fn blend(under: Color, over: Color) -> Color {
 
 /// Largest slice parsed under one lock, so a frame never waits for a whole replay.
 pub const FEED_CHUNK: usize = 128 * 1024;
-/// Pause between chunks. `yield_now` is not enough: the UI thread sleeps on the mutex, and
+/// Pause between chunks (not after the last). `yield_now` is not enough: the UI thread sleeps on the mutex, and
 /// `std::sync::Mutex` lets the worker relock long before that thread wakes up.
 pub const FEED_YIELD: Duration = Duration::from_micros(1);
 
 /// Parses output chunk by chunk, leaving the lock free between chunks for the UI thread.
 pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
-    for chunk in data.chunks(FEED_CHUNK) {
+    let mut chunks = data.chunks(FEED_CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
         shared.lock().unwrap().feed(chunk);
-        std::thread::sleep(FEED_YIELD);
+        // only between chunks: after the last one there is nothing to make way for, and an
+        // echo (one chunk) would pay the sleep before the UI wakes
+        if chunks.peek().is_some() {
+            std::thread::sleep(FEED_YIELD);
+        }
     }
 }
 
