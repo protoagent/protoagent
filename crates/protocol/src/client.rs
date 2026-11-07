@@ -287,13 +287,17 @@ impl Connection {
         self.recv(id)
     }
 
+    /// Decodes the `data` of an `ok` reply; a missing or mismatched payload is an error,
+    /// not an empty value (a client and daemon of different builds).
+    fn data<T: serde::de::DeserializeOwned>(resp: Response) -> Result<T> {
+        let d = resp.data.context("daemon reply has no data")?;
+        serde_json::from_value(d).context("decode daemon reply")
+    }
+
     /// All sessions with their live metrics.
     pub fn list(&mut self) -> Result<Vec<SessionInfo>> {
         let resp = self.call(&Request::List)?;
-        Ok(resp
-            .data
-            .map(|d| serde_json::from_value(d).unwrap_or_default())
-            .unwrap_or_default())
+        Self::data(resp)
     }
 
     /// Creates and starts a session from `profile`.
@@ -304,10 +308,7 @@ impl Connection {
             workdir: workdir.into(),
             env: Default::default(),
         })?;
-        Ok(resp
-            .data
-            .map(|d| serde_json::from_value(d).unwrap_or_default())
-            .unwrap_or_default())
+        Self::data(resp)
     }
 
     /// Returns the session `name`, creating it if missing; `session_id` resumes that agent
@@ -327,10 +328,7 @@ impl Connection {
             env: Default::default(),
             fork_from: None,
         })?;
-        Ok(resp
-            .data
-            .map(|d| serde_json::from_value(d).unwrap_or_default())
-            .unwrap_or_default())
+        Self::data(resp)
     }
 
     /// Новая сессия — форк разговора `from` (он может быть открыт где-то ещё).
@@ -349,10 +347,7 @@ impl Connection {
             env: Default::default(),
             fork_from: Some(from.into()),
         })?;
-        Ok(resp
-            .data
-            .map(|d| serde_json::from_value(d).unwrap_or_default())
-            .unwrap_or_default())
+        Self::data(resp)
     }
 
     /// Deletes the session and its logs.
@@ -758,5 +753,41 @@ mod tests {
         let mut conn = Connection { stream, next: 0 };
         let e = conn.screen("s", 5).unwrap_err();
         assert!(e.to_string().contains("unknown variant"));
+    }
+
+    /// A fake daemon that answers the next request with `ok` and `data`.
+    fn answer(data: Option<serde_json::Value>) -> Connection {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let (_, req) = read_frame(&mut daemon).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&req).unwrap();
+            let resp = super::super::Response {
+                id: req["id"].as_u64().unwrap(),
+                ok: true,
+                data,
+                ..Default::default()
+            };
+            write_json(&mut daemon, &resp)
+        });
+        Connection { stream, next: 0 }
+    }
+
+    #[test]
+    fn session_reply_decode_error_is_an_error() {
+        let bad = answer(Some(serde_json::json!({"name": 7}))).create("s", "claude", "/w");
+        assert!(bad.is_err(), "{bad:?}");
+        assert!(answer(None).ensure("s", "claude", "/w", None).is_err());
+        let info = SessionInfo {
+            name: "s".into(),
+            ..Default::default()
+        };
+        let good = answer(Some(serde_json::to_value(&info).unwrap()))
+            .fork("s", "claude", "/w", "x")
+            .unwrap();
+        assert_eq!(good.name, "s");
+        assert!(answer(Some(serde_json::json!([])))
+            .list()
+            .unwrap()
+            .is_empty());
     }
 }
