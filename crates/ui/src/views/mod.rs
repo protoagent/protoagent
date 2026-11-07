@@ -1,4 +1,4 @@
-//! Экраны и каркас по прототипу docs/ui/prototype.html:
+//! Screens and the shell (docs/ui/mockup/b4.html, docs/ui/SYSTEM.md):
 //! header / [rail | center | inspector].
 
 use crate::data::{self, HomeCard, ProjectState};

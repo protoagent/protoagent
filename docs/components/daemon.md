@@ -1,15 +1,17 @@
 # Компонент: `daemon` — супервизор сессий
 
 Milestone: M1 (ядро) / M2 (stats) / 4.5 (изоляция) / M5 (health в UI)
-Зависимости: portable-pty, nix (signal, process, fs; prctl, waitpid, killpg),
+Зависимости: portable-pty, nix (signal, process, fs: waitpid, killpg), libc,
 signal-hook, crossbeam-channel, alacritty_terminal (экран сессии), thiserror,
-serde_json, anyhow; core (profiles, budgets, stats, detect, extract, store), protocol
+serde_json, anyhow; core (profiles, budgets, stats, detect, extract, store, pipeline), protocol,
+sys (процессы, subreaper, `peek_exited`)
 
 ## Назначение
 
 Единственный владелец PTY-процессов агентов и единственный писатель файлов
 заданий; читает проекты и задания для клиентов (`projects` / `project`). Хранит реестр сессий, реализует жизненный цикл, изоляцию (4.5),
-стриминг вывода подписчикам, watch-поток списка сессий, health-API.
+стриминг вывода подписчикам, watch-поток списка сессий, health-API, состояние «ждёт
+пользователя» по хукам агента (`notify`) и движок pipelines (`pipelines.rs`, см. pipeline.md).
 
 **Важно:** async-рантайма нет — только `std::thread`. Агенты спавнятся через
 portable-pty (`sh -c <cmd>`, setsid → pgid = pid), выход собирает один
@@ -30,7 +32,7 @@ struct Session {                    // registry.rs; name = assignment id
 }
 struct Registry {                   // Clone, Arc внутри
   sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
-  exits: Arc<Mutex<HashMap<i32, i32>>>,  // pid → код, пишет reaper
+  exits: Arc<(Mutex<HashMap<i32, i32>>, Condvar)>,  // pid → код, пишет reaper
   changes: Arc<(Mutex<u64>, Condvar)>,   // поколение списка для Watch
   persist_lock, shutdown,
 }
@@ -44,12 +46,14 @@ struct Registry {                   // Clone, Arc внутри
 
 | Поток | Что делает | Бюджет |
 |---|---|---|
-| `out-<name>` (на сессию) | read(pty) → log + screen + hub (под локом лога) → extractor | буфер 8КБ; `Vec` на чанк, клон на подписчика |
+| `out-<name>` (на сессию) | read(pty) → log + screen + hub (под локом лога) → extractor | буфер 8КБ; один `Arc<[u8]>` на чтение, общий для подписчиков |
 | `discover-<name>` (на сессию без id) | discovery agent session id → sessions.json + файл задания | до 10 мин |
 | `reaper` (один) | блокирующий `waitpid(-1)`; ECHILD → сон 500мс | код → `exits`; лидер вышел → SIGTERM группе, через 1с SIGKILL; ЗОМБИ=0 |
-| `watchdog` (один) | RSS/pids/CPU/диск/shmem по своей cgroup сессии или по sid через /proc; tmp-папка агента раз в 10с; prune `exits`; notify watchers | 1 сек тик |
+| `watchdog` (один) | RSS/pids/CPU/диск/shmem по своей cgroup сессии или по sid (`sys::processes`); tmp-папка агента раз в 10с; prune `exits`; notify watchers | 1 сек тик |
 | `conn` (на коннект) | handshake → запросы / attach / watch | — |
 | `in-<name>` (на attach) | ввод и resize клиента → PTY | — |
+| `engine` (один) | единственный писатель `run.json`: события (handoff, действия, состояние сессий) → `pipeline::next` → действия; pipeline.md | будится сообщением, изменением реестра или тиком 1с |
+| `pipeline-watch` (один) | изменения реестра → `engine` | — |
 | сигналы, resume-on-start | SIGTERM/SIGINT → shutdown; подъём сессий после старта | — |
 
 Ротация лога — в `append` при переполнении сегмента, отдельного тика нет.
@@ -76,7 +80,8 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 ## Старт и остановка демона
 
 - `ensure_home` (приватный дом) → `flock daemon.lock` (второй демон не стартует)
-  → живой сокет = отказ, мёртвый удаляется → `prctl(PR_SET_CHILD_SUBREAPER)`.
+  → живой сокет = отказ, мёртвый удаляется → `sys::become_subreaper()` (Linux:
+  `PR_SET_CHILD_SUBREAPER`; на macOS subreaper нет — см. macos.md).
 - `sessions.json`: всё `running` → `stopped`, экран восстанавливается из хвоста
   лога (512КБ); после bind — resume-on-start в отдельном потоке.
 - SIGTERM/SIGINT: снимок с `running` пишется, дальнейший persist отключён,
@@ -99,20 +104,32 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 - Политика resume: по умолчанию auto; `PROTOAGENT_RESUME_ON_START=manual`
   отключает. Задание удалено → сессия не поднимается.
 
+## Ожидание пользователя
+
+«Ждёт» ставят BEL и OSC 9 в выводе агента и хуки (`protoagent notify`, у профиля claude —
+`Notification`, `Stop`, `UserPromptSubmit`) → запрос `notify`; снимают ввод пользователя и
+`notify --kind clear`. Состояние — `SessionInfo.waiting_since` / `waiting_msg` / `idle` /
+`idle_since`. Сессии демон кладёт `PROTOAGENT_SESSION=<name>` в окружение: по нему `notify` и
+`handoff` находят свою сессию. Экран сессии без attach — запрос `screen` (последние строки
+стилизованным текстом, размер сетки не меняется).
+
 ## Health API
 
 `health()` → `pid`, `budget_mode`, `sessions`, `zombies` (лидеры сессий в
 состоянии Z), `daemon_rss_kb`. Метрики на сессию (`rss_kb`, `peak_kb`, `pids`,
 `cpu_ms`, `cpu_pct`, `disk_*`, `shmem_kb`, `scope`, `tmp_*`, `out_bytes`) —
-в `SessionInfo` ответа `list` / `watch`. Показывается в UI; M6-stats — позже.
+в `SessionInfo` ответа `list` / `watch`. Нагрузка всей машины — запрос `machine`. Показывается в UI.
 
 ## Тесты
 
 - Unit (в src): log (хвост, cursor через ротации), screen (snapshot), registry,
   manager (`build_command`).
 - `crates/daemon/tests/`: `e2e.rs` (жизненный цикл, echo, resume, attach по
-  cursor), `assignments.rs`, `projects.rs`, `watch.rs`, `error_codes.rs`, `attach_modes.rs`,
-  `attach_lag.rs`, `daemon_lock.rs`, `damaged_state.rs`, `throughput.rs` (ignored).
+  cursor), `assignments.rs`, `assignment_worktree.rs`, `projects.rs`, `roles.rs`, `watch.rs`,
+  `error_codes.rs`, `attach_modes.rs`, `attach_lag.rs`, `daemon_lock.rs`, `damaged_state.rs`,
+  `reaper_own_children.rs`, `waiting.rs` (notify), `screen.rs`, `machine.rs`, `github.rs`,
+  `github_no_token.rs`, `node_tunnel.rs`, `pipeline.rs` и `run_steps.rs` (pipelines),
+  `throughput.rs` (ignored).
 - Инварианты 4.5.7: `inv_flood.rs` (1ГБ вывода → RSS в бюджете), `inv_slow_client.rs`,
   `inv_kill9.rs` (зомби 0), `inv_daemon_kill9.rs` (рестарт + resume),
   `inv_many_sessions.rs` (100 сессий), `inv_runaway_cpu.rs`.

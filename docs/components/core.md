@@ -11,22 +11,25 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 детекторы session id, экстракция артефактов, учёт ресурсов, бюджеты, клиентские
 хелперы демона.
 
-Модули узла (рядом с демоном): `paths`, `store`, `project` (что демон отдаёт клиентам по `projects` / `project`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`.
+Модули узла (рядом с демоном): `paths`, `store`, `project` (что демон отдаёт клиентам по `projects` / `project`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (контракт pipelines: спецификация, `run.json`, чистый автомат `next`, trust, метрики — pipeline.md), `time`.
 Клиентские (`client::`, говорят с демоном по сокету): `daemon`, `nodes`, `tunnel`. Модули узла не зависят от `client::` (см. `lib.rs`).
 
 ## Хранилища
 
 | Сущность | Путь | Формат (заморожен v1) |
 |---|---|---|
-| Assignment | `<dir>/.protoagent/assignments/<id>.json` | `Assignment` (`store.rs`): id, name, agent, agent_session_id, workdir, status `created\|running`, adhoc, args, prompt, таймстампы |
+| Assignment | `<dir>/.protoagent/assignments/<id>.json` | `Assignment` (`store.rs`): id, name, agent, agent_session_id, workdir, status `created\|running`, adhoc, args, prompt, worktree, branch, mem_max, role, run (шаг какого run), title, таймстампы |
 | Артефакты | `<dir>/.protoagent/assignments/<id>.extracted.json` | `{kind,text,url,first_seen,last_seen,count,hyper}`, cap 500 по last_seen |
 | Статистика | `<dir>/.protoagent/assignments/<id>.stats.json` | `runs: [{started, finished, exit_code, peak_mem_kb, out_bytes, cpu_ms, reason}]`, cap 50 |
 | Индекс | `~/.protoagent/index.json` | типизированный `Index{version, updated_at, assignments}`; flock на `index.lock` + tmp/rename |
 | Проект | `<dir>/.protoagent/project.json` | `{name, description}` |
+| Роли | `<dir>/.protoagent/roles.json` | `roles.rs` |
+| Pipelines | `<dir>/.protoagent/pipelines/*.toml` | спецификация, pipeline.md |
+| Runs | `<dir>/.protoagent/runs/<run>/run.json` (+ `handoff-<step>.md` шагов) | `"v": 1`, пишет только движок демона; pipeline.md |
 | Git | `<dir>/.protoagent/.gitignore` | пишется один раз (`store::ensure_gitignore`): `assignments/`, `runs/`, `worktrees/` — локальные; `project.json`, `roles.json`, `pipelines/`, `steps/`, `agents.d/` — в git |
 | Recents | `~/.protoagent/recent.json` | cap 20, dedup по path |
 | General | `$HOME` (задания — `~/.protoagent/assignments`); при нестандартном `PROTOAGENT_HOME` — `<home>/general` | та же схема |
-| Ноды (M6) | `~/.protoagent/nodes.json` | `{version, nodes: [{id, host, port, fingerprint}]}` (`client/nodes.rs`): адреса и pinned SHA-256, без секретов; flock на `nodes.lock`; пин не заменяется на месте. Пока никем не вызывается, см. `fleet.md` |
+| Ноды (M6) | `~/.protoagent/nodes.json` | `{version: 2, nodes: [{id, host, socket}]}` (`client/nodes.rs`): ssh-хост и абсолютный путь сокета демона ноды, без секретов; flock на `nodes.lock`. Пишут `protoagent node add/rm/rename` и UI, читает туннель; см. `fleet.md` |
 
 Дом — `PROTOAGENT_HOME` или `~/.protoagent`, права 0700 (`paths::ensure_home`: там логи
 и сокет).
@@ -41,7 +44,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 ## Профили агентов (TOML, слои)
 
 ```
-builtin (в бинаре: claude, opencode)
+builtin (в бинаре: claude, opencode, shell, sh)
   ← ~/.protoagent/agents.d/*.toml
   ← <dir>/.protoagent/agents.d/*.toml
 ```
@@ -56,6 +59,10 @@ struct Profile {
   extract: ExtractCfg,                     // enabled, доп. регэкспы {regex,label}
 }
 ```
+
+`shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
+открывает новый шелл). `sh` — только шаги-команды pipeline (`sh -c`), его не выбрать для сессии или
+роли (`profiles::pickable`).
 
 Merge-семантика: домашний слой заменяет профиль с тем же именем целиком (или добавляет
 новый). Проектный слой (чужой репозиторий) не может подменить команды известного
@@ -83,7 +90,8 @@ Enc-правило claude: `path.replace('/', "-")`.
 
 Ещё в модуле: `session_exists` (есть ли что resume-ить — иначе launch), `list_sessions`
 (история разговоров агента в папке, заголовки claude с кэшем по mtime),
-`live_sessions` (скан `/proc`: какие разговоры открыты и в каком приложении, кэш 2с).
+`live_sessions` (обход процессов через `protoagent_sys`: какие разговоры открыты и в каком
+приложении, кэш 2с).
 
 ## Экстракция артефактов (`extract.rs`)
 
@@ -107,7 +115,7 @@ re-parses a transcript only when its mtime changes.
 
 ## Ресурсы и бюджеты (`stats.rs`, `budgets.rs`)
 
-- `usage_by_session`: один проход по `/proc`, суммы RSS/pids/cpu/disk по sid (агент —
+- `usage_by_session`: один проход `sys::processes()`, суммы RSS/pids/cpu/disk по sid (агент —
   лидер своей сессии). `own_scope` + `cgroup_usage`: если у сессии свой `run-*.scope` —
   учёт по cgroup (ловит ушедших через setsid и tmpfs).
 - Режим бюджетов (`detect_mode`, один раз): `Cgroup` (memory+pids и `systemd-run`) →
@@ -119,7 +127,8 @@ re-parses a transcript only when its mtime changes.
 Живёт в демоне (`Manager::ensure`, `assignment_open`); core даёт клиентам `client/daemon.rs`:
 `connect_fresh` (поднять демона; старую сборку перезапустить, только если ничего не
 running → `DaemonBuild::{Current,Updated,Stale}`), `new_assignment`, `open_assignment`,
-`update_assignment`, `delete_assignment`.
+`update_assignment`, `delete_assignment`; обёртки чтения `projects`, `project`, `assignments`,
+`machine`, `github*`.
 
 `ensure(assignment)`:
 1. профиль = resolve(agent) по слоям папки
@@ -134,7 +143,10 @@ running → `DaemonBuild::{Current,Updated,Stale}`), `new_assignment`, `open_ass
 - Интеграция (`tests/core_tests.rs`): слои профилей и запрет подмены проектом, detect
   kinds, file-glob discovery, CRUD + индекс + reconcile, экстракция (классификация,
   OSC 8 на границе кусков, длинная кириллица), заголовки claude, live_sessions,
-  usage/cgroup; `damaged_state.rs` — битый индекс уходит в `.bad`; `home_perms.rs` — 0700.
+  usage/cgroup; `damaged_state.rs` — битый индекс уходит в `.bad`; `home_perms.rs` — 0700;
+  `nodes.rs` — `nodes.json`, имена и rename; `pipeline_*.rs` — разбор, фикстуры, автомат, метрики.
+- `core_tests::live_sessions_sees_parent_claude` выполняется только внутри Claude Code (ищет
+  родительский `claude` в таблице процессов) и изредка падает в полном прогоне; отдельно проходит.
 
 ## Перф (цели, не замерялись)
 

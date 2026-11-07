@@ -39,6 +39,7 @@ assignment_open   {workdir, key}
 assignment_update {workdir, key, patch: AssignmentPatch}
 assignment_delete {workdir, key}
 projects                             // General + недавние проекты с заданиями
+assignments {workdir}                // задания одного проекта как записаны (то, что нужно CLI)
 project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли, ветки сессий; open → в recents
 github {urls?, heads?: [{cwd, branch}], focused?}  // статус PR/issue, считает нода своим токеном
 github_pr {url}                      // mergeability, метод, упавший Actions job — свежо
@@ -50,6 +51,8 @@ run_start {workdir, pipeline, task, trust?}
 run_action {workdir, run, verb, reason?}  // verb: approve|reject|retry|skip|pause|resume|abort
 run_delete {workdir, run}
 handoff {name, blocked?}             // `protoagent handoff` from a step session
+notify {name, kind, message?}        // хук агента: kind wait|stop|clear (daemon.md, «Ожидание пользователя»)
+screen {name, lines}                 // последние строки экрана сессии: [ScreenLine], сегменты {text, fg?, bold?…}
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода
 ```
@@ -61,10 +64,13 @@ attach  {name, after_off}            // коннект → поток вывод
 `core::project::ProjectSummary` / `ProjectSnapshot` (клиенты не читают файлы проектов сами);
 для `github` — `core::github::View` (`viewer {login, source}`, `problem` — `{"kind":"no_token"}` /
 `bad_token` / `unreachable` + `detail`, `rate`, `entries` по ключу цели, `remotes`), для
-`github_pr` — `PrDetail`, для `github_ci_log` — `CiLog {job, tail}`; для `machine` — `Machine {cpu_pct, cores, mem_used, mem_total, disk_used, disk_total, disk_path, load1, uptime_s, agents}` (байты; `cpu_pct` 0..100 по всей машине, среднее с прошлого `machine`, на первом — за ~1 с; `disk_path` — PROTOAGENT_HOME ноды; `agents` — запущенные сессии; чего ОС не даёт — 0); ошибка GitHub — текстом в
+`github_pr` — `PrDetail`, для `github_ci_log` — `CiLog {job, tail}`; для `assignments` —
+`Vec<core::store::Assignment>`; для `pipelines` — pipelines с ошибками разбора, для `runs` —
+`Vec<core::pipeline::Run>`, для `run_start` — `Run` (форматы — pipeline.md); для `machine` — `Machine {cpu_pct, cores, mem_used, mem_total, disk_used, disk_total, disk_path, load1, uptime_s, agents}` (байты; `cpu_pct` 0..100 по всей машине, среднее с прошлого `machine`, на первом — за ~1 с; `disk_path` — PROTOAGENT_HOME ноды; `agents` — запущенные сессии; чего ОС не даёт — 0); ошибка GitHub — текстом в
 `error`. Токен по протоколу не ходит ни в одну сторону. `code` — машиночитаемый вид ошибки,
-клиенты не парсят текст: сейчас один код `ERR_NOT_FOUND = "not_found"`
-(сессии нет); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
+клиенты не парсят текст: `ERR_NOT_FOUND = "not_found"` (сессии нет) и `ERR_UNTRUSTED =
+"untrusted"` (`run_start` pipeline, чьи команды человек не подтвердил: текст перечисляет команды,
+повтор — с `trust: true`); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
 запрос → ответ с `id: 0`.
 
 ### Watch-коннект
@@ -117,12 +123,11 @@ SSH. Версия ноды проверяется до туннеля: `protoage
 // цель, а не факт:
 enum Event { Stats{..}, Artifact{..}, TopicEvent{topic, payload} }
 Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
-// коды ошибок сверх not_found: already_exists, not_running, budget_exceeded, daemon_busy
+// коды ошибок сверх not_found/untrusted: already_exists, not_running, budget_exceeded, daemon_busy
 // denied: константа ERR_DENIED есть, демон её пока не шлёт
 ```
 
 - flags bit1: zstd-сжатие payload; батчинг ≤16КБ/≤30мс; heartbeat на attach.
-- `Bytes = bytes::Bytes` для zero-copy fanout (сейчас `Vec<u8>`, клон на подписчика).
 
 ## Фрейминг v2
 
@@ -140,4 +145,5 @@ flags bit0: payload — сырые байты (вывод/ввод PTY), ина�
   маркеры чужой сессии в env; doctests в `lib.rs`.
 - `crates/daemon/tests/`: `e2e.rs` (attach через настоящий сокет — tail_end{offset},
   status, реконнект по cursor без повторов), `error_codes.rs` (`not_found`),
-  `watch.rs`, `projects.rs` (чтение `projects` / `project`), `machine.rs` (`machine`), `github.rs` (ветки и GitHub нодой, фейковые GitHub и git), `github_no_token.rs` (`no_token`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).
+  `watch.rs`, `projects.rs` (чтение `projects` / `project`), `waiting.rs` (`notify`), `screen.rs`,
+`pipeline.rs` и `run_steps.rs` (pipeline-запросы, `untrusted`), `node_tunnel.rs` (тот же wire через туннель), `machine.rs` (`machine`), `github.rs` (ветки и GitHub нодой, фейковые GitHub и git), `github_no_token.rs` (`no_token`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).

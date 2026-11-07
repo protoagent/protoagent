@@ -1,4 +1,5 @@
-//! protoagent UI (iced): дашборд + встроенный терминал. Вид — docs/ui/prototype.html.
+//! protoagent UI (iced): dashboard + embedded terminal.
+//! Look: docs/ui/mockup/b4.html, rules: docs/ui/SYSTEM.md.
 //! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
 mod app;

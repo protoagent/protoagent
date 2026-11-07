@@ -1,25 +1,29 @@
 # protoagent
 
 Нативное приложение для управления сессиями агентной разработки — менеджер заданий
-(assignment) для CLI-агентов **opencode** и **Claude Code**. Ориентир по качеству и
-ощущению — Warp.
+(assignment) для CLI-агентов **opencode** и **Claude Code** и конвейеры шагов (агент →
+проверка → решение человека). Ориентир по качеству и ощущению — Warp.
 
 ```
 protoagent/
 ├── docs/
-│   ├── PLAN.md           ← видение, спецификация, архитектура, milestones (v1.5)
-│   ├── CORE.md           ← статус ядра: бюджеты, артефакты, cursor, тесты
-│   ├── ui/               ← SPEC.md (ТЗ экранов) и prototype.html (эталон вида)
+│   ├── PLAN.md           ← видение, спецификация, архитектура, milestones (v1.6)
+│   ├── FACTORY.md        ← план фабрики: тикет → проверенный PR → автомёрж (v0.3)
+│   ├── ui/               ← SPEC.md (ТЗ экранов), SYSTEM.md (дизайн-система), mockup/b4.html (эталон вида)
 │   └── components/       ← устройство компонентов (факт) и планы
 │       ├── protocol.md  ├── daemon.md  ├── core.md
 │       ├── cli.md       ├── ui.md      ├── terminal.md
 │       ├── terminal-render.md  ← GPU-рендер терминала (сделан)
 │       ├── fleet.md     ← M6: удалённые ноды
-│       ├── refactor.md  ← план рефакторинга перед M6 этап 5
-│       └── github.md    ← план: статусы PR/issue через GraphQL
+│       ├── macos.md     ← M7: порт на macOS
+│       ├── keys.md      ← настраиваемые клавиши
+│       ├── github.md    ← статусы PR/issue через GraphQL (фазы 1–2 сделаны)
+│       ├── pipeline.md  ← M8: конвейеры (движок влит)
+│       ├── verification.md   ← план: отпечаток дерева, requires, вердикт
+│       └── orchestration.md  ← план: супервизор, внимание, обратная связь
 ├── scripts/ci.sh         ← CI: fmt/clippy/build/test
 ├── scripts/ci-linux.sh   ← те же шаги на Linux в Docker (с мака)
-└── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui)
+└── crates/               ← реализация (workspace: protocol, daemon, core, cli, ui, sys)
 ```
 
 Решение 2026-10-23: разработка полностью на **Rust**; Go-эталон удалён из
@@ -30,14 +34,16 @@ protoagent/
 
 | Компонент | Состояние |
 |---|---|
-| Спецификация и план | ✅ `docs/` (PLAN v1.5, компоненты) |
-| Ядро Rust (M1–M2) | ✅ демон+протокол+core+CLI, см. `docs/CORE.md` |
-| Дашборд iced (M3) | ✅ по прототипу `docs/ui/prototype.html`: рельс, Home/General, таблица сессий, инспектор, палитра Ctrl+P, модалки; открывается там, где был |
+| Спецификация и план | ✅ `docs/` (PLAN v1.6, компоненты) |
+| Ядро Rust (M1–M2) | ✅ демон+протокол+core+CLI, см. `docs/components/{core,daemon,protocol}.md` |
+| Дашборд iced (M3) | ✅ по эталону `docs/ui/mockup/b4.html` и правилам `docs/ui/SYSTEM.md`: рельс, Home/General, таблица сессий, инспектор, палитра Ctrl+P, модалки; открывается там, где был |
 | Встроенный терминал (M4) | ✅ alacritty_terminal + GPU-рендер (`shader`-виджет, атлас глифов): JetBrains Mono (вшит), 256/truecolor, bold/inverse, запасной шрифт для ⏺ ✻ ✔, рамки и блоки рисуются по ячейке, синхронизированный вывод (DEC 2026), реконнект по cursor, paste |
 | Восстановление сессий | ✅ resume-on-start в демоне, авто-обновление устаревшего демона, discovery id в демоне |
 | Полировка и упаковка (M5) | ✅ `.desktop`, иконка, `scripts/install.sh`, здоровье демона в шапке, тесты-инварианты 4.5.7 |
-| Fleet (M6) | ✅ этапы 1–4 (ноды по SSH-туннелю, `protoagent node`, `--node`) и бэкенд статистики машины; UI нод (этап 5) — после `docs/components/refactor.md` |
+| Fleet (M6) | ✅ ноды по SSH-туннелю, `protoagent node add/rm/rename/ls/info`, `--node`; рельс нод, экран ноды и гейджи машины в UI |
 | Порт на macOS (M7) | ✅ в коде, `.app` и `scripts/install-macos.sh`; ручная приёмка на маке не пройдена |
+| Конвейеры (M8) | ✅ движок в демоне (`crates/core/src/pipeline/`, `crates/daemon/src/pipelines.rs`): шаги agent/run/gate, `protoagent pipelines/run/runs/handoff`, экран прогона и needs-me в UI; см. `docs/components/pipeline.md` |
+| Фабрика | 📝 план: конвейеры `issue` + `pr-merge` (автомёрж — цель v1), `docs/FACTORY.md` |
 | Go-реализация | 🗄 удалена из дерева, сохранена в git-истории (f8b7913) |
 
 ## Установка

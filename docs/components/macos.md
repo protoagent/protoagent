@@ -1,6 +1,7 @@
 # Компонент: порт на macOS
 
-Milestone: M7
+Milestone: M7 · Статус: порт сделан (этапы 0–5: PR #66, #67, #75 и следующие); открыт этап 6 —
+мягкий лимит памяти; ручная приёмка UI на маке — за пользователем.
 Зависимости: libc (Apple-функции `proc_*`, `sysctl`, `waitid` — всё есть в libc 0.2.191),
 rfd (диалог папки)
 
@@ -11,37 +12,9 @@ rfd (диалог папки)
 Контракты изоляции (PLAN 4.5), которые macOS выполнить не может, деградируют явно и
 задокументированно, а не молча.
 
-## Что сейчас Linux-only
+## Что на macOS иначе
 
-Три вида проблем: **не компилируется** (блокирует сборку), **молча ломается**
-(компилируется, но читает `/proc`, получает ошибку и ведёт себя неверно) и
-**деградирует** (на macOS функции нет, `None`/0 — это правильный ответ).
-
-### Не компилируется
-
-| Где | Что | Почему |
-|---|---|---|
-| `daemon/src/server.rs:46` | `nix::sys::prctl::set_child_subreaper` | модуль `prctl` в nix только `target_os = "linux"` |
-| `daemon/src/manager.rs:73` | `nix::sys::wait::waitid` в reaper | в nix 0.29 `waitid` нет для Apple (в libc есть: `libc::waitid`, `P_ALL`, `WNOWAIT`) |
-| `ui/src/main.rs:1004` | `PlatformSpecific { application_id }` | поле есть только в Linux-варианте `PlatformSpecific` iced |
-| `daemon/tests/inv_kill9.rs:41` | `libc::prctl` | только Linux |
-
-### Молча ломается
-
-| Где | Что | Что будет на macOS |
-|---|---|---|
-| `protocol/src/client.rs:49` `daemon_pid()` | зомби-проверка через `/proc/pid/stat`, `?` на ошибке | **всегда `None`**: CLI/UI считают демон мёртвым, `restart_daemon` не может его остановить, `spawn_daemon` запускает второй (упрётся в flock) |
-| `protocol/src/client.rs:58` `daemon_stale()` | `/proc/pid/exe` → `(deleted)` | всегда `false` — после пересборки старый демон не перезапускается |
-| `core/src/detect.rs:404` | `/proc/*/cmdline`, `environ`, `stat` | чужие сессии и `host_of` пропадают без ошибки |
-| `core/src/stats.rs` | RSS/CPU/диск по sid из `/proc` | у всех сессий 0 CPU/памяти, watchdog не видит пиков |
-| `core/src/stats.rs:217` `peak_rss_kb` | `VmHWM` из `/proc/pid/status` | `None` |
-| `daemon/src/registry.rs:344,356` `health()` | зомби и RSS демона (`statm`, страница 4096 захардкожена) | зомби 0, RSS демона 0 |
-| `ui/src/app/window.rs:17` | `xdg-open` | ссылки не открываются |
-| `ui/src/main.rs:943` | `zenity` | выбора папки нет |
-| `ui/src/notify.rs:64` | `notify-send` | уведомлений нет |
-| `ui/src/main.rs:977` | `ICED_PRESENT_MODE=mailbox` | Metal в wgpu не умеет Mailbox — проверить на маке, ожидаемо нужен `vsync` |
-
-### Деградирует корректно (менять не нужно)
+### Деградирует корректно
 
 - `core/src/budgets.rs` — режим определяется в рантайме: нет `/sys/fs/cgroup`,
   `systemd-run`, `prlimit` → `BudgetMode::None`. Кода под macOS не нужно.
@@ -63,8 +36,10 @@ Unix-сокет (`~/.protoagent/daemon.sock` и тестовые `$TMPDIR/pa-*/d
 
 ### Крейт `crates/sys` (`protoagent-sys`)
 
-Единственное место с `#[cfg(target_os)]`: `src/linux.rs`, `src/macos.rs`, `src/lib.rs`
-реэкспортирует нужный. Отдельный крейт, а не модуль `core`: он нужен и `protocol`,
+Весь OS-зависимый код процессов и системных вызовов: `src/linux.rs`, `src/macos.rs`, `src/lib.rs`
+реэкспортирует нужный. `#[cfg(target_os)]` вне `sys` — только UI (`application_id` Wayland и
+`shell_env` в `main.rs`, `rfd` и диалог папки, `fleet::open_shell` через `osascript`) и один тест
+`core_tests.rs`. Отдельный крейт, а не модуль `core`: он нужен и `protocol`,
 который ниже `core` в графе (`protocol` ← `core` ← `daemon`/`cli`/`ui`). Трейта нет — в
 каждой сборке ровно одна реализация, свободные функции с одинаковой сигнатурой.
 Новых зависимостей нет: всё есть в `libc`.
@@ -78,18 +53,27 @@ pub struct ProcInfo {
     pub pid: i32, pub ppid: i32, pub sid: i32, pub zombie: bool, pub comm: String,
     pub rss_kb: u64, pub cpu_ms: u64, pub disk_read: u64, pub disk_write: u64,
 }
+// общие (lib.rs)
 pub fn processes() -> Vec<ProcInfo>                // один проход: stats, detect, health
+pub fn session_members(sid: i32) -> Vec<i32>       // sid-sweep при stop и выходе лидера
+pub fn peek_exited() -> std::io::Result<Option<i32>> // waitid(P_ALL, WEXITED|WNOWAIT), без reap
+pub fn uid() -> u32;  pub fn cores() -> u32;  pub fn disk_usage(path) -> (u64, u64)
+// по ОС (linux.rs / macos.rs)
+pub fn pids() -> Vec<i32>
 pub fn proc_info(pid: i32) -> Option<ProcInfo>
-pub fn args_env(pid: i32) -> Option<(Vec<String>, Vec<(String, String)>)>
-pub fn peak_rss_kb(pid: i32) -> Option<u64>
+pub fn started(pid: i32) -> Option<(u64, String)>  // время старта и comm: ключ кэша detect
+pub fn live_sid(pid: i32) -> Option<i32>
+pub fn args(pid: i32) -> Option<Vec<String>>
+pub fn env(pid: i32) -> Option<Vec<String>>
+pub fn exe_path(pid: i32) -> Option<PathBuf>       // host_of по `.app` в пути
 pub fn become_subreaper() -> std::io::Result<bool> // macOS: Ok(false)
-/// waitid(P_ALL, WEXITED|WNOWAIT): pid завершившегося ребёнка без reap.
-pub fn peek_exited() -> std::io::Result<Option<i32>>
 pub fn open_url(url: &str) -> std::io::Result<()>  // xdg-open / open
-pub fn notify(title: &str, body: &str)             // notify-send / osascript
+pub fn notify(summary: &str)                       // notify-send / osascript
+pub fn cpu_ticks() -> Option<(u64, u64)>; pub fn memory() -> (u64, u64);
+pub fn load1() -> f32; pub fn uptime_s() -> u64    // запрос `machine`
 ```
 
-Чего в `sys` нет (в отличие от первой версии доки):
+Чего в `sys` нет:
 - **бюджеты** (`budget_mode`, `wrap_command`) — остаются в `core::budgets`, они уже
   деградируют в рантайме;
 - **cgroup-учёт** (`scope_usage`) — остаётся в `core::stats` (`own_scope` /
@@ -139,53 +123,36 @@ macOS-реализация:
 - **Reaper.** Без subreaper `waitid(P_ALL)` видит только прямых детей (`sh -c`-лидеров) —
   этого и достаточно: выход лидера — сигнал завершения сессии. Логика с `OWN` и
   `WNOWAIT` не меняется, меняется только вызов (`sys::peek_exited`).
-- **Бюджеты (4.5.2).** Ядерных лимитов памяти и pids нет → режим `none` (уже сейчас,
-  рантайм-детект), учёт по sid остаётся. Отдельный шаг (по решению): мягкий лимит в
-  watchdog — `rss > memory_max` → SIGTERM, через секунду SIGKILL группе, статус
-  `oom-killed`. Пригодится и Linux без systemd.
+- **Бюджеты (4.5.2).** Ядерных лимитов памяти и pids нет → режим `none` (рантайм-детект),
+  учёт по sid остаётся. Открыт этап 6: мягкий лимит в watchdog — `rss > memory_max` →
+  SIGTERM, через секунду SIGKILL группе, статус `oom-killed`. Пригодится и Linux без systemd.
 - **health.** Зомби и RSS демона — через `sys::proc_info`.
 
 ### UI
 
-- **Хоткеи.** Хоткеи приложения → `m.command()` (Cmd на macOS, Ctrl на Linux); ввод в
-  терминал остаётся на `control()` (Ctrl-C должен дойти до агента). Места:
-  `app/keys.rs:181,215`, `main.rs:620` (`CtrlHeld` — подсветка номеров),
-  `termw.rs:355,454,481,535,577` (Ctrl-клик по ссылке и Ctrl-скролл → Cmd на macOS).
-  В терминале Cmd-C/Cmd-V — копировать/вставить, Cmd-* в агента не уходит
-  (`termw/input.rs:24,53` сейчас кодирует `logo()` в kitty-модификатор — на macOS
-  отрезать).
-- **Option.** На macOS Option+буква даёт символ (`Option-B` → `∫`), а агенту нужен
-  Meta (`ESC b`, перемотка по словам). Нужна настройка «Option as Meta» (по умолчанию
-  вкл., как в iTerm2/Ghostty); проверить, что iced отдаёт `Key` без композиции.
-- **Меню и выход.** winit на macOS создаёт стандартное меню с Quit (Cmd-Q) и вызывает
-  `terminate:` — проверить, что `save_ui_state` успевает (иначе ловить
-  `window::close_requests` / сохранять по изменению). Cmd-W, Cmd-H, Cmd-M — системные.
-- **Выбор папки:** `zenity` → `rfd` (NSOpenPanel на macOS, xdg-portal на Linux) —
-  заодно снимает внешнюю зависимость от zenity. Диалог асинхронный (`AsyncFileDialog`),
-  на macOS обязан идти с главного потока — проверить с iced.
-- **Ссылки:** `xdg-open` → `sys::open_url`.
-- **Уведомления:** `notify-send` → `sys::notify` (`osascript -e 'display notification …'`,
-  без зависимостей; экранировать кавычки).
-- **`application_id`** — `#[cfg(target_os = "linux")]` в одном месте `main.rs`.
-- **Present mode:** на macOS не выставлять `mailbox` по умолчанию.
-- **Окружение из Finder.** Приложение из Finder/Dock получает окружение launchd:
-  урезанный PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), нет `LANG`, нет ключей из
-  `.zshrc` (`ANTHROPIC_API_KEY`, nvm, Homebrew). `$SHELL -lc` недостаточно: zsh читает
-  `.zshrc` только в интерактивном режиме, а PATH на маке обычно там. При старте UI один
-  раз `$SHELL -lic 'env -0'` (таймаут 3 с, вывод — после маркера, чтобы отрезать мусор
-  из rc), импортировать PATH, LANG/LC_*, остальные переменные, которых нет в своём
-  окружении, — до первого `spawn_daemon` (демон наследует окружение). Если демон уже
-  поднят из терминала — у него полное окружение, импорт ничего не ломает.
-- **`host_of`:** Terminal (`Terminal`), iTerm2 (`iTerm2`), Ghostty (`ghostty`),
-  Warp (`stable`/`Warp`), VS Code (`Code Helper`, `Electron`), Cursor, Zed (`zed`).
-  На macOS `comm` обрезан до 16 байт — сравнивать по `proc_pidpath` (путь внутри
-  `.app`).
+- **Хоткеи** — пресет `macos` настраиваемых клавиш (keys.md): клавиши приложения на Cmd, Ctrl
+  целиком уходит агенту, Cmd-C/V и Cmd-клик по ссылке; `logo()` в агента не кодируется.
+- **Option as Meta** — настройка в Settings, по умолчанию вкл. (`Prefs::option_as_meta`; выкл. —
+  Option набирает символ без ESC).
+- **Выход.** UI пишет `ui.json` после каждого изменения состояния, Cmd-Q ничего не теряет.
+- **Выбор папки** — NSOpenPanel через `rfd` (`AsyncFileDialog`), только на macOS; на Linux —
+  `zenity`.
+- **Ссылки и уведомления** — `sys::open_url` (`open`), `sys::notify` (`osascript`).
+- **`application_id`** — только под `cfg(target_os = "linux")`.
+- **Present mode** — `no_vsync` по умолчанию (`ICED_PRESENT_MODE`), на Metal это Immediate;
+  tearing проверить глазами.
+- **Окружение из Finder.** Приложение из Finder/Dock получает окружение launchd: урезанный
+  PATH, нет `LANG` и ключей из `.zshrc`. При старте UI один раз `$SHELL -lic 'env -0'`
+  (`ui/src/shell_env.rs`: таймаут, вывод после маркера) импортирует PATH, LANG/LC_* и
+  недостающие переменные — до первого `spawn_daemon` (демон наследует окружение).
+- **`host_of`:** Terminal, iTerm2, Ghostty, Warp, VS Code, Cursor, Zed — по `.app` в пути бинаря
+  предка (`sys::exe_path`), а не по `comm` (обрезан до 16 байт).
 - Ретина (scale 2.0) и Metal — чек-лист из `terminal-render.md`.
 
 ### Файловая система
 
-- `/tmp` → `/private/tmp`, `/var` → `/private/var`: `canonicalize` (`store.rs:216,382,404`,
-  `cli/main.rs:195`, `ui/data.rs:136`) даёт `/private/…`, а `temp_dir()` — без.
+- `/tmp` → `/private/tmp`, `/var` → `/private/var`: `canonicalize` даёт `/private/…`, а
+  `temp_dir()` — без.
   Сравнения путей и ключи проектов должны идти по канонической форме с обеих сторон;
   тесты, сравнивающие `temp_dir()` с результатом `canonicalize`, — канонизировать дом
   (как уже сделано в `assignment_worktree.rs:32`).
@@ -211,69 +178,10 @@ protoagent-ui`, `NSHighResolutionCapable`, `LSMinimumSystemVersion`),
 
 ### Тесты
 
-Интеграционные тесты, завязанные на Linux:
-
-| Файл | Что | Решение |
-|---|---|---|
-| `daemon/tests/inv_kill9.rs` | `libc::prctl`, `/proc` | `#![cfg(target_os = "linux")]` (subreaper-инвариант Linux-only) |
-| `daemon/tests/inv_daemon_kill9.rs:17` | `read_dir("/proc").unwrap()` | через `sys::processes()` |
-| `daemon/tests/inv_many_sessions.rs`, `inv_flood.rs`, `inv_slow_client.rs` | `VmRSS` из `/proc/self/status` | `sys::proc_info(std::process::id())` |
-| `daemon/tests/inv_runaway_cpu.rs` | `/proc` | через `sys` |
-| `daemon/tests/e2e.rs:182` | `/proc/pid/stat` | через `sys` |
-| `core/tests/core_tests.rs:468` | `/proc/self/cgroup` `.unwrap()` | `#[cfg(target_os = "linux")]` на тест |
-| `core/src/budgets.rs` тесты | ожидают systemd-run/prlimit | ветка `None` уже есть — проверить |
-
-Новые: парсер `KERN_PROCARGS2` (на фикстуре), `processes()` видит себя с верным sid и
-ненулевым CPU (обе ОС), `daemon_pid()` находит живой процесс и отвергает зомби,
-stale по `dev:inode`.
-
-## Этапы (каждый — отдельный PR)
-
-0. [x] **Разведка на маке.** *(сделано пользователем на маке)* rustup, `cargo check --workspace`; записать полный список
-       ошибок компиляции (ожидаются 4 из таблицы). Проверить вопросы «проверить» из
-       доки: `os.tmpdir()` у Claude, путь opencode, Mailbox на Metal, inode после
-       `cargo build`.
-1. [x] **Крейт `sys`, перенос Linux-кода.** *(сделано: PR #66)* Чистый рефакторинг, поведение Linux не
-       меняется: `processes/proc_info/args_env/peak_rss_kb` (из `stats.rs`,
-       `detect.rs`, `registry.rs`, `client.rs`), `become_subreaper`, `peek_exited`
-       (на Linux — тот же nix), `open_url`, `notify`. `statm`×4096 → `_SC_PAGESIZE`.
-       Тесты читают процессы через `sys`. CI зелёный, `rg '/proc' crates --glob
-       '!crates/sys/**'` пусто, кроме cgroup-кода в `stats.rs`.
-2. [x] **Stale по `dev:inode`** *(сделано: PR #67)* + зомби-проверка `daemon_pid()` через `sys`.
-       Совместимость со старым `daemon.pid`.
-3. [x] **`sys::macos`; демон + CLI.** *(сделано: PR #75 + sid-sweep; ручной прогон на Apple Silicon 2026-10-28 — new, ls, log, `daemon --restart` с resume, `kill -9` агента: failed, сирот и зомби нет; интерактивный attach не проверялся)* Реализация на `proc_*`/`sysctl`/`waitid`,
-       `cfg` для `application_id` и `inv_kill9`. sid-sweep при stop и при выходе
-       лидера. CI: job `macos-latest` (fmt, clippy `-D warnings`, test) — сначала
-       только `-p protoagent-sys -p protoagent-core -p protoagent-protocol
-       -p protoagent-daemon -p protoagent-cli`, UI добавить на этапе 4.
-       Руками: `protoagent new`, attach/detach, `daemon --restart` с resume,
-       `kill -9` агента.
-4. [x] **UI.** *(сделано в коде; живые нажатия на маке — за пользователем)*
-       - хоткеи, Cmd-C/V в терминале, Cmd-клик по ссылке — пресет `macos` настраиваемых
-         клавиш (`components/keys.md`, этапы 1–3);
-       - выбор папки — NSOpenPanel через `rfd`, только на macOS; на Linux пока `zenity`, пока
-         его нельзя проверить там;
-       - Option as Meta — настройка в Settings, по умолчанию вкл. (выкл.: Option набирает
-         символ без ESC);
-       - окружение login-shell при запуске не из терминала (`ui/src/shell_env.rs`), проверено
-         запуском с окружением как у launchd;
-       - `host_of` — по `.app` в пути бинаря предка (`sys::exe_path`);
-       - `sys::open_url`, `sys::notify` — с этапа 1; UI в CI на macOS — с этапа 3;
-       - Cmd-Q: UI пишет `ui.json` после каждого изменения состояния, выход меню ничего не
-         теряет;
-       - ретина: снимки окна в 2× резкие. Present mode (`no_vsync` → Immediate на Metal) и
-         tearing — проверить глазами.
-5. [x] **`.app` bundle** *(сделано)*: `scripts/install-macos.sh` — бандл в `~/Applications`,
-       `packaging/Info.plist`, `.icns` из `packaging/protoagent.svg` встроенными `sips` и
-       `iconutil` (поля по сетке иконок macOS), ad-hoc `codesign`, CLI симлинком в
-       `~/.local/bin` (соседей бинари ищут по реальному пути: `client::sibling_bin`), раздел в
-       README. Проверено: запуск через `open` (как из Finder) — демон из бандла с полным `PATH`,
-       `claude` находится.
-6. [ ] (опционально) мягкий лимит памяти в watchdog; обновить PLAN 4.5.2/4.5.4.
-
-Порядок 1 → 2 можно делать на Linux без мака; с этапа 3 нужен мак или хотя бы
-CI-раннер `macos-latest`. `cargo check --target aarch64-apple-darwin` на Linux не
-работает: `libsqlite3-sys` (bundled) собирает C и требует Apple SDK.
+Тесты читают процессы через `sys`; `inv_kill9.rs` на macOS проверяет то же без subreaper
+(сироты уходят к launchd), cgroup-тест `core_tests.rs` — только Linux. Юнит-тесты `sys::macos`
+идут только на маке. `cargo check --target aarch64-apple-darwin` на Linux не работает:
+`libsqlite3-sys` (bundled) собирает C и требует Apple SDK.
 
 ## Приёмка
 
@@ -292,4 +200,3 @@ CI-раннер `macos-latest`. `cargo check --target aarch64-apple-darwin` на
 - Нужна ли подпись Developer ID и нотаризация, или хватает ad-hoc для локальной
   сборки? Предложение: ad-hoc, пока нет раздачи бинарей.
 - Мягкий лимит памяти (этап 6) — делать или на macOS достаточно учёта?
-- ~~«Option as Meta» — настройка или всегда вкл.?~~ Настройка в Settings, по умолчанию вкл.
