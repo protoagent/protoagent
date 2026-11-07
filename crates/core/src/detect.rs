@@ -227,10 +227,7 @@ pub struct AgentSession {
 pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let mut out = match profile.detect.kind {
         DetectKind::FileGlob => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+            let now = crate::time::unix_now() as i64;
             jsonl_files(&claude_dir_for(profile, workdir))
                 .into_iter()
                 .filter_map(|(path, mtime_ns)| {

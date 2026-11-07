@@ -220,7 +220,7 @@ pub fn assignments(home: &Path, path: &str) -> Result<Vec<Assignment>> {
 /// The checked-out branch of every session without a recorded one; one `git` per folder.
 /// `.git` (a dir, or a file in a worktree) here or in a parent: what `git rev-parse` finds.
 fn in_git_tree(dir: &Path) -> bool {
-    dir.ancestors().any(|d| d.join(".git").exists())
+    crate::github::git_dot(dir).is_some()
 }
 
 fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
@@ -293,7 +293,7 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
     let mut artifacts = Vec::new();
     let mut peaks = HashMap::new();
     let mut cpu_hist = HashMap::new();
-    let base = store.workdir.join(".protoagent").join("assignments");
+    let base = store.workdir.join(crate::store::ASSIGNMENTS_DIR);
     for a in assignments {
         let mut arts = crate::extract::Extractor::load_artifacts(
             base.join(format!("{}.extracted.json", a.id)),

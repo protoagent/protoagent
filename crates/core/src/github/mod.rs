@@ -25,4 +25,4 @@ pub use status::{
     classify, parse, summarize, Checks, Class, Group, Relation, Review, ReviewBy, State, Status,
     Summary,
 };
-pub use target::{branch_of, parse_remote, repo_of, short_ref, Target};
+pub use target::{branch_of, git_dot, parse_remote, repo_of, short_ref, Target};

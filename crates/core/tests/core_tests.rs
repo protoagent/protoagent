@@ -794,7 +794,7 @@ fn transcript_reads_subagents_and_keeps_files() {
         false,
     );
     std::fs::write(&p, edit.join("\n")).unwrap();
-    let dir = p.with_extension("").join("subagents");
+    let dir = protoagent_core::paths::claude_subagents_dir(&p);
     std::fs::create_dir_all(&dir).unwrap();
     let mut sub = bash("b", "gh pr create", "https://github.com/acme/app/pull/1").to_vec();
     sub.push(say("done: https://acme.dev/report"));
