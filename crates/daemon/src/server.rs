@@ -605,10 +605,19 @@ fn spawn_input(
 fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i32)> {
     while let Ok(ev) = rx.recv() {
         let first = match ev {
-            HubEvent::Output(data) => data.to_vec(),
+            HubEvent::Output(data) => data,
             HubEvent::Status(s, code) => return Some((s, code)),
         };
-        let (out, status) = batch(first, || rx.try_recv().ok());
+        // nothing else queued: the shared buffer goes out as is, no copy per subscriber
+        let (out, status) = match rx.try_recv().ok() {
+            None => (std::borrow::Cow::Borrowed(&*first), None),
+            Some(next) => {
+                let mut next = Some(next);
+                let queued = || next.take().or_else(|| rx.try_recv().ok());
+                let (out, status) = batch(first.to_vec(), queued);
+                (std::borrow::Cow::Owned(out), status)
+            }
+        };
         if write_frame(w, &out, true).is_err() {
             return None;
         }
