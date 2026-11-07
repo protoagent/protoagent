@@ -42,6 +42,9 @@ pub struct Session {
     /// the session's terminal as the agent drew it; fed with the log, under its lock, so a
     /// snapshot and the log offset always agree
     pub screen: Mutex<crate::screen::Screen>,
+    /// a stopped session loaded at start: its screen is built from the log tail on first use
+    /// (`screen_locked`), not for every session before the socket is bound
+    pub screen_pending: AtomicBool,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
@@ -99,9 +102,24 @@ impl Session {
             disk_read: AtomicU64::default(),
             disk_write: AtomicU64::default(),
             scope: Mutex::new(None),
+            screen_pending: AtomicBool::new(false),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
         }
+    }
+
+    /// The screen, built from the log tail first if it is still pending. `log` is the session's
+    /// log, locked by the caller: the screen is fed under it, so the snapshot and the log
+    /// offset agree (lock order: log, then screen).
+    pub fn screen_locked(
+        &self,
+        log: &RotatingLog,
+    ) -> std::sync::MutexGuard<'_, crate::screen::Screen> {
+        let mut screen = self.screen.lock().unwrap();
+        if self.screen_pending.swap(false, Ordering::AcqRel) {
+            screen.feed(&log.tail(SCREEN_TAIL));
+        }
+        screen
     }
 
     /// Resizes the PTY and the daemon's copy of the screen together.
@@ -262,6 +280,9 @@ impl Session {
     }
 }
 
+/// Log bytes a stopped session's screen is rebuilt from.
+pub const SCREEN_TAIL: usize = 512 * 1024;
+
 /// Клонируемый реестр: Arc-внутри.
 ///
 /// # Lock order
@@ -277,8 +298,8 @@ impl Session {
 ///   of `child` before taking `info` for that reason.
 /// - `Session::log` → `Session::screen` and `Session::log` → `Hub` subscribers: the PTY reader
 ///   appends, feeds the screen and broadcasts under the log lock; attach reads the tail or
-///   the screen snapshot and subscribes under it. `load_persisted` holds `sessions` around
-///   `log` → `screen`.
+///   the screen snapshot and subscribes under it. A stopped session's screen is built from
+///   the log tail on first use, under the log lock too (`Session::screen_locked`).
 /// - `Manager::assign_lock` is a leaf: it guards assignment files only, and its holders
 ///   (`assignments.rs`, discovery) take no other lock under it and call `ensure` / `delete`
 ///   (`spawn_lock`) only before taking it or after letting it go.
@@ -453,6 +474,32 @@ fn skip_passive_mouse(data: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_screen_is_built_from_the_log_once() {
+        let dir = std::env::temp_dir().join(format!("pa-screen-pending-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "s".into(),
+            workdir: dir.display().to_string(),
+            ..Default::default()
+        };
+        let s = Session::new("s", "claude", "claude", info, None, &dir);
+        s.log.lock().unwrap().append(b"hello from the log\r\n");
+        s.screen_pending.store(true, Ordering::Relaxed);
+        let text = |s: &Session| {
+            let log = s.log.lock().unwrap();
+            let rows = s.screen_locked(&log).styled_tail(5);
+            rows.iter()
+                .map(|l| l.iter().map(|g| g.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(&s).contains("hello from the log"));
+        assert!(!s.screen_pending.load(Ordering::Relaxed));
+        assert_eq!(text(&s).matches("hello").count(), 1, "the tail is fed once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn new_session_files_follow_the_assignment() {

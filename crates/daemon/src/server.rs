@@ -245,12 +245,10 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         } => wrap_ok(manager.notify(&name, kind, &message)),
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
-        Request::Screen { name, lines } => answer(
-            manager
-                .reg
-                .get(&name)
-                .map(|s| s.screen.lock().unwrap().styled_tail(lines as usize)),
-        ),
+        Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
+            let log = s.log.lock().unwrap();
+            s.screen_locked(&log).styled_tail(lines as usize)
+        })),
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => {
             let r = manager.restart(&name, profile);
@@ -483,7 +481,7 @@ fn attach_stream(
         let replay = replay_from(after_off, total);
         let tail = match replay {
             Replay::Missed(n) => log.tail(n as usize),
-            Replay::Snapshot | Replay::Gap => session.screen.lock().unwrap().snapshot(),
+            Replay::Snapshot | Replay::Gap => session.screen_locked(&log).snapshot(),
         };
         (tail, replay, total, session.hub.subscribe())
     };
