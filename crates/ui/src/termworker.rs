@@ -6,6 +6,7 @@ use crate::app::ensure_unless_failed;
 use crate::app::FleetMsg;
 use crate::{Daemon, Msg, PaneMsg, SessionKey, TermMsg};
 use protoagent_protocol::client::{AttachEvent, AttachStream};
+use protoagent_protocol::SessionInfo;
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,8 +19,29 @@ pub enum TermCmd {
 }
 
 /// Каналы команд в воркеры открытых терминалов: сессия → отправитель.
-static CMD_TX: Mutex<Option<HashMap<SessionKey, crossbeam_channel::Sender<TermCmd>>>> =
-    Mutex::new(None);
+/// The value carries the worker's id: a pane reopened on the same session puts its own sender
+/// here before the old worker has exited, and that one must not remove it.
+type CmdMap = HashMap<SessionKey, (u64, crossbeam_channel::Sender<TermCmd>)>;
+static CMD_TX: Mutex<Option<CmdMap>> = Mutex::new(None);
+
+/// Drops the command channel of worker `id` of `session`, if it is still the registered one.
+fn unregister(map: &mut Option<CmdMap>, session: &SessionKey, id: u64) {
+    if let Some(m) = map.as_mut() {
+        if m.get(session).is_some_and(|(w, _)| *w == id) {
+            m.remove(session);
+        }
+    }
+}
+
+/// Sessions running in `new` that were not running in `old`: an exited pane of theirs reattaches.
+pub fn newly_running(old: &[SessionInfo], new: &[SessionInfo]) -> Vec<String> {
+    use protoagent_protocol::Status::Running;
+    let was = |name: &str| old.iter().any(|i| i.name == name && i.status == Running);
+    (new.iter())
+        .filter(|i| i.status == Running && !was(&i.name))
+        .map(|i| i.name.clone())
+        .collect()
+}
 
 pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
     // a node's tunnel is down: typing is dropped, not buffered for a screen that will have
@@ -29,7 +51,7 @@ pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
         return;
     }
     let map = CMD_TX.lock().unwrap();
-    let tx = map.as_ref().and_then(|m| m.get(session));
+    let tx = map.as_ref().and_then(|m| m.get(session)).map(|(_, tx)| tx);
     debug(|| {
         format!(
             "term_cmd {}: worker={} {}",
@@ -263,6 +285,7 @@ impl Worker {
         let mut fed = 0usize;
         let mut dirty = false;
         let mut last_sent = std::time::Instant::now() - FRAME;
+        let mut out = Vec::new();
         let next = loop {
             loop {
                 match self.cmd_rx.try_recv() {
@@ -280,7 +303,7 @@ impl Worker {
                 let _ = stream.send_resize(c, r);
             }
             // весь накопленный вывод — одним сообщением: один redraw вместо N
-            let mut out = Vec::new();
+            out.clear();
             let r = stream.pump_with(|data| out.extend_from_slice(data));
             // разбор здесь, а не в UI-потоке: реплей лога (мегабайты) не морозит окно;
             // кусками — отрисовка не ждёт lock весь реплей
@@ -288,14 +311,6 @@ impl Worker {
                 fed += out.len();
                 termw::feed_chunks(shared, &out);
                 dirty = true;
-            }
-            if dirty && last_sent.elapsed() >= FRAME {
-                // скрытая панель: содержимое уже в TermShared, нарисуется при показе
-                if shared.lock().unwrap().visible {
-                    let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
-                }
-                dirty = false;
-                last_sent = std::time::Instant::now();
             }
             match r {
                 Ok(Some(AttachEvent::TailEnd { offset })) => {
@@ -345,16 +360,25 @@ impl Worker {
             if tx.is_closed() {
                 return Phase::Done;
             }
-            // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
-            let frame_left = dirty.then(|| FRAME.saturating_sub(last_sent.elapsed()));
-            // a synchronized update without its ESU is shown at the deadline
-            let deadline = {
+            // one lock per wake for what the frame and the sleep need
+            let (visible, deadline) = {
                 let mut s = shared.lock().unwrap();
+                // a synchronized update without its ESU is shown at the deadline
                 if s.expire_sync() {
                     dirty = true;
                 }
-                s.sync_deadline()
+                (s.visible, s.sync_deadline())
             };
+            if dirty && last_sent.elapsed() >= FRAME {
+                // скрытая панель: содержимое уже в TermShared, нарисуется при показе
+                if visible {
+                    let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
+                }
+                dirty = false;
+                last_sent = std::time::Instant::now();
+            }
+            // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
+            let frame_left = dirty.then(|| FRAME.saturating_sub(last_sent.elapsed()));
             let until_sync =
                 deadline.map(|t| t.saturating_duration_since(std::time::Instant::now()));
             stream.wait_ready(&self.cmd_rx, stream_wait(frame_left, until_sync));
@@ -370,7 +394,14 @@ impl Worker {
     /// running again.
     fn exited(&mut self, status: &str) -> Phase {
         loop {
-            match self.cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            // the app wakes this on the node's session push (`newly_running`); the timeout is
+            // only the fallback for a node whose watch is down
+            match self.cmd_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(TermCmd::Wake) => {
+                    if self.running() {
+                        return Phase::Attach;
+                    }
+                }
                 Ok(cmd) if !resumes_after_exit(&cmd, status) => {}
                 Ok(_) => {
                     self.restart_ok = true;
@@ -426,12 +457,17 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
                 use iced::futures::SinkExt;
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
                 let (ctx, crx) = crossbeam_channel::unbounded();
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 CMD_TX
                     .lock()
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
-                    .insert(key.clone(), ctx);
-                std::thread::spawn(move || worker_loop(daemon, key, path, shared, crx, tx));
+                    .insert(key.clone(), (id, ctx));
+                std::thread::spawn(move || {
+                    worker_loop(daemon, key.clone(), path, shared, crx, tx);
+                    unregister(&mut CMD_TX.lock().unwrap(), &key, id);
+                });
                 while let Some(msg) = rx.recv().await {
                     if out.send(msg).await.is_err() {
                         return;
@@ -453,6 +489,38 @@ mod tests {
             "Input(1048576 B)"
         );
         assert_eq!(cmd_label(&TermCmd::Wake), "Wake");
+    }
+
+    #[test]
+    fn newly_running_takes_only_transitions_to_running() {
+        use protoagent_protocol::Status::{Running, Stopped};
+        let s = |name: &str, status| SessionInfo {
+            name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let old = [s("a", Stopped), s("b", Running)];
+        let new = [
+            s("a", Running),
+            s("b", Running),
+            s("c", Running),
+            s("d", Stopped),
+        ];
+        assert_eq!(newly_running(&old, &new), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_worker_removes_only_its_own_channel() {
+        let key = SessionKey::local("s");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut map = Some(CmdMap::from([(key.clone(), (2, tx))]));
+        unregister(&mut map, &key, 1);
+        assert!(
+            map.as_ref().is_some_and(|m| m.contains_key(&key)),
+            "a reopened pane's"
+        );
+        unregister(&mut map, &key, 2);
+        assert!(map.as_ref().is_some_and(|m| m.is_empty()));
     }
     use std::time::Duration;
 

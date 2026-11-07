@@ -133,6 +133,15 @@ impl App {
                 }
                 // a node away keeps its last known sessions (FLEET-DESIGN decision 4); the
                 // local daemon down has none
+                if let Some(l) = &list {
+                    for id in crate::termworker::newly_running(&n.sessions, l) {
+                        let key = SessionKey {
+                            node: node.clone(),
+                            id,
+                        };
+                        crate::term_cmd(&key, crate::TermCmd::Wake);
+                    }
+                }
                 match list {
                     Some(l) => n.sessions = l,
                     None if node.is_local() => n.sessions.clear(),
