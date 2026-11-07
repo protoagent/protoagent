@@ -205,6 +205,8 @@ pub struct App {
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
     /// screen tail of the inspected errored session: (run key, lines)
     pub insp_tail: (String, Vec<(String, bool)>),
+    /// reads of `insp_tail`'s key so far (an empty answer is retried a few times)
+    pub insp_tail_tries: u8,
     /// the queue / peek overlay, its filter and the peek's reply and screen
     pub queue: views::QueueUi,
     pub palette: palette::Palette,
@@ -258,6 +260,7 @@ impl Default for App {
             insp_open: Vec::new(),
             prs: app::PrsUi::default(),
             insp_tail: Default::default(),
+            insp_tail_tries: 0,
             queue: views::QueueUi::default(),
             palette: palette::Palette::default(),
             modal: None,
