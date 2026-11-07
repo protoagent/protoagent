@@ -139,7 +139,7 @@ impl App {
                             node: node.clone(),
                             id,
                         };
-                        crate::term_cmd(&key, crate::TermCmd::Wake);
+                        crate::term_cmd(&key, crate::TermCmd::Recheck);
                     }
                 }
                 match list {
