@@ -138,14 +138,17 @@ pub fn connect() -> Result<Client, Problem> {
 
 /// POSTs one GraphQL query; the response body on HTTP 200.
 pub(super) fn post(token: &str, query: &str) -> Result<String, Problem> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .user_agent("protoagent")
-        .build()
-        .into();
+    // one agent for the process: its pool keeps the TLS connection across polls and chunks
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .user_agent("protoagent")
+            .build()
+            .into()
+    });
     let body = serde_json::json!({ "query": query }).to_string();
-    let mut resp = agent
+    let mut resp = AGENT
         .post(format!("{}/graphql", api()))
         .header("Authorization", format!("bearer {token}"))
         .content_type("application/json")
