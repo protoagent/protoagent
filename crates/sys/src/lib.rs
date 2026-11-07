@@ -36,10 +36,10 @@ pub fn processes() -> Vec<ProcInfo> {
 /// Pids of every process in session `sid`: descendants that moved to their own process group
 /// (job control in a shell) are still members, so a group kill alone misses them.
 pub fn session_members(sid: i32) -> Vec<i32> {
-    processes()
+    // sid and state only: a full `proc_info` per process read io / rusage nobody used here
+    pids()
         .into_iter()
-        .filter(|p| p.sid == sid && !p.zombie)
-        .map(|p| p.pid)
+        .filter(|&pid| live_sid(pid) == Some(sid))
         .collect()
 }
 
@@ -95,6 +95,26 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_members_match_the_full_walk() {
+        let me = std::process::id() as i32;
+        // SAFETY: getsid(0) reads this process's session id; no pointers involved.
+        let sid = unsafe { libc::getsid(0) };
+        let fast = super::session_members(sid);
+        assert!(fast.contains(&me), "{fast:?}");
+        let full: Vec<i32> = super::processes()
+            .into_iter()
+            .filter(|p| p.sid == sid && !p.zombie)
+            .map(|p| p.pid)
+            .collect();
+        // a member can start or exit between the two walks; ours is in both
+        assert!(full.contains(&me));
+        assert!(
+            fast.iter().filter(|p| !full.contains(p)).count() <= 2,
+            "{fast:?} vs {full:?}"
+        );
+    }
+
     #[test]
     fn sees_itself() {
         let me = std::process::id() as i32;

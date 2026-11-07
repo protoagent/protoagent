@@ -32,12 +32,39 @@ pub fn started(pid: i32) -> Option<(u64, String)> {
     Some((start, head.split_once('(')?.1.to_string()))
 }
 
+/// The session id of a live process (`None` for a zombie or a process that cannot be read):
+/// one read of `/proc/<pid>/stat`.
+pub fn live_sid(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (sid, zombie) = stat_sid(&stat)?;
+    (!zombie).then_some(sid)
+}
+
+/// (session, zombie) from a `/proc/<pid>/stat` line; fields count from the last ')'.
+fn stat_sid(stat: &str) -> Option<(i32, bool)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut f = rest.split_whitespace();
+    let state = f.next()?;
+    // after the state: ppid, pgrp, session
+    let sid = f.nth(2)?.parse().ok()?;
+    Some((sid, state == "Z"))
+}
+
+/// (ms per clock tick, KB per page): system constants, read once.
+fn units() -> (u64, u64) {
+    static UNITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *UNITS.get_or_init(|| {
+        // SAFETY: sysconf only reads a system constant; no pointers involved.
+        let tick_ms = 1000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
+        // SAFETY: as above.
+        let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
+        (tick_ms, page_kb)
+    })
+}
+
 /// `/proc/<pid>/stat`; comm may contain spaces and parentheses, so fields count from the last ')'.
 fn parse_stat(pid: i32, stat: &str) -> Option<ProcInfo> {
-    // SAFETY: sysconf only reads a system constant; no pointers involved.
-    let tick_ms = 1000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
-    // SAFETY: as above.
-    let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
+    let (tick_ms, page_kb) = units();
     let (head, rest) = stat.rsplit_once(')')?;
     let comm = head.split_once('(')?.1;
     // after "(comm)": [0]=state [1]=ppid [2]=pgrp [3]=session [11..=14]=utime,stime,cutime,cstime [21]=rss
@@ -166,6 +193,15 @@ pub fn uptime_s() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stat_sid_reads_state_and_session_after_the_comm() {
+        // comm with a space and a ')': fields count from the last one
+        let line = "42 (a b) c) S 1 7 9 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0";
+        assert_eq!(super::stat_sid(line), Some((9, false)));
+        assert_eq!(super::stat_sid("43 (sh) Z 1 7 11 0"), Some((11, true)));
+        assert_eq!(super::stat_sid("44 sh S 1"), None);
+    }
+
     #[test]
     fn machine_proc_files() {
         let stat = "cpu  100 5 50 800 20 3 2 10 7 0\ncpu0 1 2 3 4 5 6 7 8 0 0\nintr 1\n";
