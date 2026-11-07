@@ -704,12 +704,20 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<
     }
     let len = payload.len() as u32; // ≤ MAX_FRAME
     let flags = if binary { FLAG_BINARY } else { 0 };
-    // one write per frame: header and payload in separate writes were three syscalls
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.push(flags);
-    frame.extend_from_slice(payload);
-    w.write_all(&frame)?;
+    // one writev per frame: header and payload in separate writes were three syscalls, and
+    // gluing them copied every payload (up to 256 KB of batched output) into a new buffer
+    let [l0, l1, l2, l3] = len.to_le_bytes();
+    let hdr = [l0, l1, l2, l3, flags];
+    let mut bufs = [std::io::IoSlice::new(&hdr), std::io::IoSlice::new(payload)];
+    let mut bufs = &mut bufs[..];
+    while !bufs.is_empty() {
+        match w.write_vectored(bufs) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+            Ok(n) => std::io::IoSlice::advance_slices(&mut bufs, n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     w.flush()?;
     Ok(())
 }
@@ -838,4 +846,43 @@ fn format_epoch(secs: u64) -> String {
     let mth = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mth <= 2 { y + 1 } else { y };
     format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}+00:00")
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// Takes at most 3 bytes per call: every partial write must be continued.
+    struct Trickle(Vec<u8>);
+
+    impl Write for Trickle {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(3);
+            self.0.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            let first = bufs
+                .iter()
+                .find(|b| !b.is_empty())
+                .map_or(&[][..], |b| &b[..]);
+            self.write(first)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_frame_survives_partial_writes() {
+        let payload: Vec<u8> = (0..=255).collect();
+        let mut whole = Vec::new();
+        write_frame(&mut whole, &payload, true).unwrap();
+        let mut t = Trickle(Vec::new());
+        write_frame(&mut t, &payload, true).unwrap();
+        assert_eq!(t.0, whole);
+        let (binary, back) = read_frame(&mut std::io::Cursor::new(t.0)).unwrap();
+        assert!(binary);
+        assert_eq!(back, payload);
+    }
 }

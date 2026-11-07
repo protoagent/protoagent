@@ -9,7 +9,8 @@ use std::sync::Mutex;
 /// Событие подписчику (attach-клиенту).
 #[derive(Debug, Clone)]
 pub enum HubEvent {
-    Output(Vec<u8>),
+    /// one buffer per PTY read, shared by every subscriber
+    Output(Arc<[u8]>),
     Status(String, i32),
 }
 
@@ -30,6 +31,17 @@ struct Sub {
     tx: Sender<HubEvent>,
     /// output bytes sent but not yet received
     pending: Arc<AtomicUsize>,
+}
+
+impl Sub {
+    /// Queues `ev` (`bytes` of output); false drops the subscriber.
+    fn offer(&self, ev: &HubEvent, bytes: usize) -> bool {
+        // client too far behind — detach, it re-reads from the tail
+        if self.pending.fetch_add(bytes, Ordering::Relaxed) + bytes > LAG_LIMIT {
+            return false;
+        }
+        self.tx.send(ev.clone()).is_ok()
+    }
 }
 
 /// Receiving end of a subscription; keeps the pending byte count of its subscriber.
@@ -86,13 +98,21 @@ impl Hub {
             HubEvent::Output(d) => d.len(),
             HubEvent::Status(..) => 0,
         };
-        self.subs.lock().unwrap().retain(|_, sub| {
-            // client too far behind — detach, it re-reads from the tail
-            if sub.pending.fetch_add(bytes, Ordering::Relaxed) + bytes > LAG_LIMIT {
-                return false;
-            }
-            sub.tx.send(ev.clone()).is_ok()
-        });
+        self.subs
+            .lock()
+            .unwrap()
+            .retain(|_, sub| sub.offer(ev, bytes));
+    }
+
+    /// A PTY read to every subscriber: no copy when nobody is attached, one shared buffer
+    /// otherwise (this runs under the session's log lock on every read).
+    pub fn broadcast_output(&self, data: &[u8]) {
+        let mut subs = self.subs.lock().unwrap();
+        if subs.is_empty() {
+            return;
+        }
+        let ev = HubEvent::Output(Arc::from(data));
+        subs.retain(|_, sub| sub.offer(&ev, data.len()));
     }
 
     pub fn send_status(&self, status: &str, exit_code: i32) {
@@ -104,4 +124,33 @@ impl Hub {
 #[allow(dead_code)]
 pub fn gap_marker() -> String {
     format!("{{\"type\":\"gap\"}} — {}", now_rfc3339())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_one_shared_buffer_and_nothing_without_subscribers() {
+        let hub = Hub::new();
+        hub.broadcast_output(b"nobody");
+        let (_, a) = hub.subscribe();
+        let (_, b) = hub.subscribe();
+        assert!(
+            a.try_recv().is_err(),
+            "output before the subscription is not queued"
+        );
+        hub.broadcast_output(b"hi");
+        let (Ok(HubEvent::Output(x)), Ok(HubEvent::Output(y))) = (a.try_recv(), b.try_recv())
+        else {
+            panic!("both subscribers get the output");
+        };
+        assert_eq!(&*x, b"hi");
+        assert!(Arc::ptr_eq(&x, &y), "one buffer, not a copy per subscriber");
+        assert_eq!(
+            a.pending.load(Ordering::Relaxed),
+            0,
+            "received bytes leave the count"
+        );
+    }
 }

@@ -628,7 +628,7 @@ fn spawn_input(
 fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i32)> {
     while let Ok(ev) = rx.recv() {
         let first = match ev {
-            HubEvent::Output(data) => data,
+            HubEvent::Output(data) => data.to_vec(),
             HubEvent::Status(s, code) => return Some((s, code)),
         };
         let (out, status) = batch(first, || rx.try_recv().ok());
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn batch_glues_queued_output() {
-        let out = |d: &[u8]| HubEvent::Output(d.to_vec());
+        let out = |d: &[u8]| HubEvent::Output(d.into());
         // an empty queue ends the batch
         let (b, st) = batch(b"a".to_vec(), queue(vec![out(b"b"), out(b"c")]));
         assert_eq!((b, st), (b"abc".to_vec(), None));
@@ -744,7 +744,7 @@ mod tests {
         ]);
         let (b, st) = batch(b"a".to_vec(), &mut q);
         assert_eq!((b, st), (b"ab".to_vec(), Some(("exited".into(), 3))));
-        assert!(matches!(q(), Some(HubEvent::Output(d)) if d == b"x"));
+        assert!(matches!(q(), Some(HubEvent::Output(d)) if &*d == b"x"));
         // BATCH reached: the rest waits for the next frame (the last read may overshoot)
         let mut q = queue(vec![out(&[0; 10]), out(b"next")]);
         let (b, st) = batch(vec![0; BATCH - 1], &mut q);

@@ -50,13 +50,13 @@ impl Manager {
                                 log.append(&buf[..n]);
                                 let mut screen = session.screen.lock().unwrap();
                                 screen.feed(&buf[..n]);
-                                session.hub.broadcast(&HubEvent::Output(buf[..n].to_vec()));
+                                session.hub.broadcast_output(&buf[..n]);
                                 screen.take_bell()
                             };
                             let note = osc.feed(&buf[..n]);
                             // between turns a bell only says the turn ended, the hook knows more
                             if (bell || note.is_some())
-                                && !session.snapshot().idle
+                                && !session.info.lock().unwrap().idle
                                 && session.set_waiting(Some(note.as_deref().unwrap_or("")))
                             {
                                 eprintln!(
