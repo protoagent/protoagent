@@ -107,7 +107,7 @@ impl ProjectState {
             path: self.path.clone(),
         }
     }
-    /// One of the five session states for the status dot and the state word.
+    /// Sets the artifacts and indexes them by assignment (`artifacts_of`).
     pub fn set_artifacts(&mut self, artifacts: Vec<UiArtifact>) {
         self.artifacts_by_assign.clear();
         for (i, x) in artifacts.iter().enumerate() {
@@ -133,6 +133,7 @@ impl ProjectState {
         indexed.chain(scanned)
     }
 
+    /// One of the five session states for the status dot and the state word.
     pub fn dot_status(&self, a: &Assignment) -> SessionState {
         session_state(self.info_of(&a.id), self.review.contains(&a.id))
     }

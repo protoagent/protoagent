@@ -29,9 +29,9 @@ impl Manager {
         std::thread::Builder::new()
             .name(format!("out-{}", session.name))
             .spawn(move || {
-                // гиперссылки старой истории: TUI перерисует их, только когда до них
-                // домотают, — один раз собираем из сохранённого лога сессии. Once per
-                // session, not per start: later output reaches the extractor live
+                // links of the old history: a TUI redraws them only when scrolled to, so they
+                // are collected from the session's saved log. Once per session, not per
+                // start: later output reaches the extractor live
                 if !extractor.history_scanned() {
                     if !extractor.artifacts().iter().any(|a| a.hyper) {
                         let old = session.log.lock().unwrap().tail(16 << 20);

@@ -134,8 +134,8 @@ pub fn poll(d: &Daemon) -> anyhow::Result<(u64, Option<Machine>)> {
     Ok((ms, protoagent_core::client::daemon::machine(&mut c).ok()))
 }
 
-/// This machine's host name for the rail's node header.
-/// This machine's name, read once: the rail shows it every frame.
+/// This machine's host name for the rail's node header, read once: the rail shows it every
+/// frame.
 pub fn hostname() -> String {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(read_hostname).clone()

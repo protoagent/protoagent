@@ -99,7 +99,7 @@ pub struct FleetUi {
 
 pub const ADD_INPUT: &str = "add-node-host";
 pub const NEW_INPUT: &str = "new-session-filter";
-/// a toast stays this many ticks (2 s each)
+/// a toast stays this many ticks (2 s each, 10 s in the background)
 const TOAST_TICKS: u8 = 3;
 
 impl App {

@@ -103,7 +103,7 @@ impl RotatingLog {
 
     /// Хвост истории: последние `limit` байт по всем сегментам (в порядке записи).
     pub fn tail(&self, limit: usize) -> Vec<u8> {
-        // от активного (новейшего) к старым, пока не наберём limit: (segment, bytes to take)
+        // from the active (newest) segment back until `limit`: (segment, bytes to take)
         let mut takes = Vec::new();
         let mut total = 0usize;
         for g in 0..=self.keep as u64 {

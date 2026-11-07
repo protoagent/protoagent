@@ -20,7 +20,7 @@ pub enum TermCmd {
     Recheck,
 }
 
-/// Каналы команд в воркеры открытых терминалов: сессия → отправитель.
+/// Command channels into the workers of the open terminals: session → sender.
 /// The value carries the worker's id: a pane reopened on the same session puts its own sender
 /// here before the old worker has exited, and that one must not remove it.
 type CmdMap = HashMap<SessionKey, (u64, crossbeam_channel::Sender<TermCmd>)>;
@@ -70,7 +70,7 @@ pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
     }
 }
 
-/// PROTOAGENT_UI_DEBUG=1 — трассировка ввода в stderr. The flag is read once, and `msg` is
+/// PROTOAGENT_UI_DEBUG=1: input traces to stderr. The flag is read once, and `msg` is
 /// built only when it is on: callers format on every key and every paste.
 pub fn debug(msg: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

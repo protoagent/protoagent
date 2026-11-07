@@ -342,7 +342,7 @@ pub fn load_ui_state() -> UiState {
 }
 
 pub fn save_ui_state(s: &UiState) {
-    // Unit tests drive `App::update`, which saves after every message; without a
+    // Unit tests drive `App::update`, which saves on Tick and on exit; without a
     // PROTOAGENT_HOME that is the user's real ~/.protoagent/ui.json (tabs, order, settings).
     if cfg!(test) {
         return;

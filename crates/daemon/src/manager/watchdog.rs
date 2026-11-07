@@ -28,7 +28,7 @@ impl Manager {
                         },
                         Ok(None) => None,
                         // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
-                        // 500 мс < таймаута wait_exit_code (1500 мс)
+                        // 500 ms < the reader's 1500 ms wait for the code (`Registry::wait_exit`)
                         Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                             std::thread::sleep(Duration::from_millis(500));
                             None
