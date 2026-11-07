@@ -893,3 +893,36 @@ fn sqlite_detect_reads_profile_db() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn transcript_read_in_pieces_matches_a_full_read() {
+    let mut l = bash("a", "gh pr create", "https://github.com/acme/app/pull/1").to_vec();
+    l.push(say("see https://acme.dev/a"));
+    l.push(paste("thanks"));
+    l.extend(bash("b", "gh pr view 1 --repo acme/app", "ok"));
+    l.push(say("done: https://acme.dev/b"));
+    let data = l.join("\n");
+    let p = temp_home("transcript-pieces").join("s.jsonl");
+    let key = |a: protoagent_core::extract::Artifact| (a.url, a.count, a.created, a.last_seen);
+    let mut t = protoagent_core::extract::Transcript::default();
+    // cuts land mid-line, on a newline, between a call and its result, and at the end
+    for cut in [
+        0,
+        40,
+        data.find('\n').unwrap() + 1,
+        data.len() / 2,
+        data.len(),
+    ] {
+        std::fs::write(&p, &data[..cut]).unwrap();
+        let full: Vec<_> = protoagent_core::extract::transcript_artifacts(&p)
+            .into_iter()
+            .map(key)
+            .collect();
+        let got: Vec<_> = t.update(&p).into_iter().map(key).collect();
+        assert_eq!(got, full, "cut at {cut}");
+    }
+    assert_eq!(t.update(&p).len(), 3, "pr, two links");
+    // a rewrite (shorter file) starts over
+    std::fs::write(&p, paste("hi")).unwrap();
+    assert!(t.update(&p).is_empty());
+}

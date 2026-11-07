@@ -209,24 +209,29 @@ fn transcript_path(a: &Assignment) -> Option<std::path::PathBuf> {
     )
 }
 
-/// Artifacts from the Claude transcript of `a`, re-parsed only when the file changes;
-/// None = no transcript.
+/// Artifacts from the Claude transcript of `a` (and its subagents'), re-read only when one
+/// of the files changes and then only past what was read before; None = no transcript.
 fn transcript_artifacts(a: &Assignment) -> Option<Vec<crate::extract::Artifact>> {
-    use crate::extract::Artifact;
-    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<Artifact>)>;
+    use crate::extract::{Artifact, Transcript};
+    type Mtimes = Vec<Option<std::time::SystemTime>>;
+    type Cache = HashMap<std::path::PathBuf, (Mtimes, Transcript, Vec<Artifact>)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let path = transcript_path(a)?;
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+    let mtimes: Mtimes = crate::extract::transcript_files(&path)
+        .iter()
+        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect();
+    mtimes[0]?; // the main transcript comes first and is always there
     let mut cache = CACHE.lock().unwrap();
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some((t, arts)) = cache.get(&path) {
-        if *t == mtime {
-            return Some(arts.clone());
-        }
+    let (seen, t, arts) = cache
+        .get_or_insert_with(HashMap::new)
+        .entry(path.clone())
+        .or_default();
+    if *seen != mtimes {
+        *arts = t.update(&path);
+        *seen = mtimes;
     }
-    let arts = crate::extract::transcript_artifacts(&path);
-    cache.insert(path, (mtime, arts.clone()));
-    Some(arts)
+    Some(arts.clone())
 }
 
 type Extras = (
