@@ -86,6 +86,18 @@ pub fn started(pid: i32) -> Option<(u64, String)> {
     ))
 }
 
+/// The session id of a live process (`None` for a zombie or a process that cannot be read):
+/// `proc_pidinfo` for the state and `getsid`, without the rusage `proc_info` reads.
+pub fn live_sid(pid: i32) -> Option<i32> {
+    let bsd = bsd_info(pid)?;
+    if bsd.pbi_status == libc::SZOMB {
+        return None;
+    }
+    // SAFETY: getsid only reads a process attribute; -1 (EPERM/ESRCH) is handled below.
+    let sid = unsafe { libc::getsid(pid) };
+    (sid > 0).then_some(sid)
+}
+
 pub fn proc_info(pid: i32) -> Option<ProcInfo> {
     let bsd = bsd_info(pid)?;
     // SAFETY: getsid only reads a process attribute; -1 (EPERM/ESRCH) is handled below.
