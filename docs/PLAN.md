@@ -1,11 +1,15 @@
 # protoagent — план проекта
 
-Версия документа: 1.5 (2026-11-04)
-Статус v1.5: M0–M5 выполнены, DoD (§8) достигнут. M6 (fleet): этапы 1–4 и бэкенд этапа 6
-сделаны, впереди этап 5 (UI нод) после рефакторинга `components/refactor.md`. M7 (macOS):
-сделано в коде, ручная приёмка на маке не пройдена.
-Отработавшие документы (REPORT, AUDIT, AUDIT-CODE, REFACTOR, ui/TASK) удалены —
-они в истории git.
+Версия документа: 1.6 (2026-11-07)
+Статус v1.6: M0–M6 выполнены, DoD (§8) достигнут. M7 (macOS): сделано в коде, ручная приёмка
+UI на маке не пройдена. M8 (конвейеры) влит 2026-11-05…06 (трекер #180). Дальше — фабрика
+(M9, план: `FACTORY.md` v0.3, этапы A → B).
+Изменения v1.6: §1 — Linux и macOS, конвейеры, фабрика входит в видение; 3.11 (конвейеры);
+§3 и §4 сверены с кодом (session id claude, поля задания, снимок экрана, CLI, раскладка
+крейтов, фрейминг, без tokio в демоне); M6 закрыт; M8, M9; бэклог и риски.
+Отработавшие документы (REPORT, AUDIT, AUDIT-CODE, REFACTOR, ui/TASK, CORE,
+components/refactor.md, ui/prototype.html, ui/AUDIT.md с `ui/audit/` — открытые находки в
+issues #337–#341) удалены — они в истории git.
 Решение v1.3: добавлены 3.9 (дашборд уровня Warp+), 3.10 (fleet: сервер и
 удалённые ноды), 4.7 (протокол v2: remote-ready); milestone M6; протокол
 проектируется remote-ready с M1 (framing, cursors, auth-поле).
@@ -19,7 +23,7 @@ v1.1: добавлен раздел 4.5 «Изоляция сбоев и рес�
 
 ## 1. Видение
 
-Нативное Linux-приложение уровня Warp для агентной разработки:
+Нативное приложение для Linux и macOS уровня Warp для агентной разработки:
 
 - Окно-дашборд: недавние проекты, карточки проектов, таблица заданий.
 - Кнопка «Открыть проект» → **системный** диалог выбора папки.
@@ -31,6 +35,10 @@ v1.1: добавлен раздел 4.5 «Изоляция сбоев и рес�
   альтернативно — во внешнем окне терминала ОС.
 - Вышел из сессии → вернулся → видишь живое состояние и полную историю вывода.
 - Сессии переживают закрытие приложения: их держит фоновый демон.
+- Конвейеры: шаги «агент / команда / решение человека» идут сами, человек вмешивается там,
+  где нужен; каждый шаг — живая сессия (3.11, `components/pipeline.md`).
+- Фабрика кода: тикет → проверенный PR → автомёрж, без человека там, где проверки решают
+  сами (решение 2026-11-07; план — `FACTORY.md` v0.3).
 
 Чего НЕ делаем: web-интерфейс внутри нативного окна, Electron/Tauri, HTML-рендер.
 
@@ -65,9 +73,9 @@ v1.1: добавлен раздел 4.5 «Изоляция сбоев и рес�
 | Фича | Поведение |
 |---|---|
 | Хранение | `<dir>/.protoagent/assignments/<id>.json`, id = 8 hex |
-| Поля | id, name, agent (claude\|opencode), agent_session_id, workdir, status, created_at, updated_at, last_opened_at |
+| Поля | id, name, agent (claude\|opencode), agent_session_id, workdir, status, created_at, updated_at, last_opened_at; опциональные: adhoc, args, prompt, worktree, branch, mem_max, role, run, title (`core/src/store.rs`) |
 | Имена | уникальны в пределах папки |
-| Создание | snapshot хранилища агента → запуск → poll нового session id (≤30с) → запись |
+| Создание | claude: id назначает демон заранее (`--session-id <uuid>`); остальные: snapshot хранилища агента → запуск → discovery в демоне (до 10 мин) → запись |
 | Resume | если агент умер: перезапуск с `claude --resume <id>` / `opencode --session <id>` |
 | Ручная привязка | `set-id`, `id` (вывод для скриптов) |
 | Стоп / удаление | стоп = SIGTERM группе процессов; удаление = JSON + лог + сессия демона |
@@ -90,7 +98,7 @@ v1.1: добавлен раздел 4.5 «Изоляция сбоев и рес�
 
 | Агент | Snapshot до запуска | Детект нового |
 |---|---|---|
-| claude | новейший `*.jsonl` в `~/.claude/projects/<путь с / → ->/` | новый файл `.jsonl` |
+| claude | — | не нужен: id назначается заранее (`claude --session-id <uuid>`, демон) |
 | opencode | `MAX(time_created)` из `~/.local/share/opencode/opencode.db` (sqlite, read-only) | строка `session` с `time_created` > snapshot |
 
 Переопределения путей: `CLAUDE_CONFIG_DIR`, `XDG_DATA_HOME`.
@@ -99,10 +107,9 @@ v1.1: добавлен раздел 4.5 «Изоляция сбоев и рес�
 
 - Сессия демона: имя = assignment id. Состояния: running / stopped / failed / restarting.
 - PTY (setsid), SIGTERM группе → 5с → SIGKILL → 3с.
-- Логи: полный файл `logs/<id>.log`; tail отдаётся чанками по 32КБ (лимит 512КБ)
-  + событие `tail_end`.
-- Все операции доступны по протоколу (list/create/stop/restart/delete/attach/
-  input/resize/ensure) — CI и скрипты работают без UI.
+- Логи: `logs/<id>.log` + ротация (64 МБ × 3 сегмента). При attach клиент получает снимок
+  экрана сессии (режимы, история, ячейки; `daemon/src/screen.rs`), затем `tail_end` и live.
+- Все операции доступны по протоколу (`components/protocol.md`) — CI и скрипты работают без UI.
 
 ### 3.4a. Профили агентов (гибкая настройка процессов)
 
@@ -163,7 +170,7 @@ PTY → ring/log/fanout (как есть, ANSI сохраняется)
   `{kind, text, url, first_seen, last_seen, count}`, дедуп по нормализованному
   url/тексту, cap 500 записей (LRU по last_seen).
 - Дашборд: колонка/панель «Артефакты» у задания — чипы `[PR #123] [issue #45]
-  [link]`, клик → `xdg-open` (запуск со стороны демона). Обновление — обычным
+  [link]`, клик → `sys::open_url` из UI (`xdg-open` / `open`). Обновление — обычным
   poll-циклом `state`.
 - Экстракция выключается глобально/на проект (приватность: всё локально,
   никакой отправки наружу).
@@ -171,7 +178,7 @@ PTY → ring/log/fanout (как есть, ANSI сохраняется)
 ### 3.5. Встроенный терминал (UI)
 
 - Движок: `alacritty_terminal` (парсер VT + grid), рендер через iced.
-- Подключение: гарантия running → хвост лога чанками → `tail_end` →
+- Подключение: гарантия running → снимок экрана от демона → `tail_end` →
   `term.reset()` + SIGWINCH-пинг-понг (rows-1 → rows) → TUI перерисовывается
   под текущий размер.
 - Ввод → PTY; ресайз окна → PTY-размер; фокус в терминал после connect.
@@ -186,21 +193,13 @@ PTY → ring/log/fanout (как есть, ANSI сохраняется)
   «press Enter to close».
 - Нет эмулятора → понятная ошибка.
 
-### 3.7. CLI (паритет с Go-версией)
+### 3.7. CLI
 
-```
-protoagent init [-n name] [-d description]
-protoagent new  -a claude|opencode -n name [-d dir] [--no-attach]
-protoagent open <name|id> [--no-attach]
-protoagent attach <name|id> [--workdir dir]
-protoagent ls [--all]        # все папки — из глобального индекса
-protoagent rm <name|id>
-protoagent set-id <name|id> <session-id>
-protoagent id   <name|id>
-protoagent sync              # сверка индекса с файлами в папках
-protoagent daemon            # запуск демона (обычно автоподнимается)
-protoagent gui               # нативный UI (Rust, с M3)
-```
+Полный список команд и флагов — `components/cli.md` (источник — `crates/cli/src/main.rs`).
+Кроме команд Go-версии (`init/new/open/attach/ls/rm/set-id/id/sync/daemon`): `log`, `signal`,
+`notify` (хуки агента), `pipelines`, `run`, `runs`, `handoff` (конвейеры, 3.11),
+`node add/rm/rename/ls/info` (fleet, 3.10), `daemon --restart`, общий флаг `--node`.
+Окно — отдельный бинарь `protoagent-ui`, команды `gui` нет.
 
 ### 3.8. Безопасность и устойчивость
 
@@ -211,7 +210,7 @@ protoagent gui               # нативный UI (Rust, с M3)
 - Демон переживает падение клиентов; клиенты — падение демона
   (автоподъём, повторное подключение).
 - Ключевые инварианты покрыты интеграционными тестами с фейковыми агентами
-  (см. `../go/internal/…`, тесты переносятся по смыслу).
+  (`crates/daemon/tests/`, `crates/cli/tests/`).
 
 ---
 
@@ -258,48 +257,60 @@ protoagent gui               # нативный UI (Rust, с M3)
 - ACL на ноду: whitelist профилей/проектов, разрешённых удалённым клиентам
 - аудит-лог действий удалённых клиентов на ноде
 
+### 3.11. Конвейеры (pipelines)
+
+Конвейер — TOML проекта `.protoagent/pipelines/<name>.toml`: шаги `agent` (роль или агент),
+`run` (команда через `sh -c`), `gate` (решение человека); `on_fail` на более ранний шаг,
+`max_attempts`, `timeout`, `max_minutes` прогона. Каждый шаг `agent`/`run` — обычное задание и
+сессия: видно в терминале, работают бюджеты, reaper, resume.
+
+- Автомат переходов — чистый `core::pipeline::next`; `run.json` прогона
+  (`.protoagent/runs/<run>/run.json`) пишет один поток движка в демоне
+  (`daemon/src/pipelines.rs`); прогон переживает `kill -9` демона.
+- Команды конвейера запускаются только после подтверждения доверия к TOML
+  (`core::pipeline::trust`).
+- CLI: `pipelines`, `run <pipeline> "<задача>"`, `run approve|reject|retry|skip|pause|resume|abort|rm`,
+  `runs`, `handoff` (из шага). UI: вкладка Pipelines, экран прогона, прогоны в needs-me.
+
+Устройство и задачи — `components/pipeline.md`. Планы поверх движка:
+`components/verification.md` (отпечаток дерева, `requires`, вердикт),
+`components/orchestration.md` (супервизор, внимание человека, A5 = `ctl.sock` сессии +
+песочница ОС, §6.1), `FACTORY.md` (фабрика: конвейеры `issue` + `pr-merge`).
+
 ## 4. Целевая архитектура (Rust)
 
 ```
-rust/
-└── Cargo workspace
-    ├── crates/
-    │   ├── protocol   # типы wire-протокола (serde), версия v1 + аддоны
-    │   ├── daemon     # tokio + portable-pty: сессии, PTY, JSON-lines сервер
-    │   ├── core       # assignment store, index, project, agent integration
-    │   ├── cli        # clap: команды из 3.7
-    │   └── ui         # iced: дашборд + встроенный терминал (alacritty_terminal)
-    └── assets/fonts/  # JetBrains Mono Nerd Font (бандл)
+protoagent/ (Cargo workspace в корне репозитория)
+└── crates/
+    ├── protocol   # типы wire-протокола (serde), фрейминг, синхронный клиент
+    ├── daemon     # std::thread + portable-pty: сессии, PTY, сервер, движок конвейеров
+    ├── core       # assignment store, index, project, профили, детект, экстракция, pipeline, github
+    ├── cli        # clap: команды из 3.7
+    ├── sys        # весь OS-зависимый код: /proc и proc_*, subreaper, open_url, notify
+    └── ui         # iced: дашборд + встроенный терминал (alacritty_terminal);
+                   # шрифты — crates/ui/assets/fonts
 ```
 
 ### Зависимости (ключевые)
 
 | Задача | Крейт |
 |---|---|
-| Async runtime, unix sockets | tokio |
+| Async runtime | нет в демоне: только `std::thread` (`components/daemon.md`); tokio — только в UI |
 | PTY | portable-pty |
-| VT-парсер/терминальная логика | alacritty_terminal |
+| VT-парсер/терминальная логика | alacritty_terminal (UI и снимок экрана в демоне) |
 | UI | iced (wgpu) |
-| Текст/шрифты | cosmic-text (через iced), бандл JetBrains Mono |
-| Системный диалог папки | rfd (xdg-portal) + zenity fallback |
+| Текст/шрифты | свой GPU-рендер терминала (`components/terminal-render.md`), бандл JetBrains Mono |
+| Системный диалог папки | macOS: rfd (NSOpenPanel); Linux: zenity |
 | SQLite (opencode db, read-only) | rusqlite (bundled) |
 | JSON, enum-ошибки | serde, thiserror/anyhow |
 | Профили агентов (TOML) | toml + serde, слои merge |
-| Экстракция: ANSI-strip | anstyle-parse / vte passive (пассивный парсер, без рендера) |
-| cgroups v2, prctl(subreaper), rlimit | cgroups-rs / syscalls через nix |
+| Экстракция: ANSI-strip | свой state machine (`core::extract::strip_ansi`) + regex |
+| Бюджеты, subreaper | `systemd-run --user --scope` / `prlimit` (`core/src/budgets.rs`); syscalls — nix/libc через `sys` |
 
-### Wire-протокол (совместим с Go v1)
+### Wire-протокол
 
-JSON lines по unix-сокету `~/.protoagent/daemon.sock`:
-
-```jsonc
-// запрос
-{"id":1,"action":"list|create|stop|restart|delete|attach|input|resize|ensure","params":{...}}
-// ответ
-{"id":1,"ok":true,"data":{...}} | {"id":1,"ok":false,"error":"..."}
-// события (внутри attach-соединения)
-{"type":"output","data":"<base64>"} {"type":"tail_end"} {"type":"status","status":"stopped","code":0} {"type":"ping"}
-```
+Фрейм `[u32 LE len][u8 flags][payload]` по unix-сокету в доме демона; запросы — `enum Request`
+в `crates/protocol/src/lib.rs`. Формат, действия и attach — `components/protocol.md`.
 
 Аддоны против Go v1: `ensure` (create-or-restart **без потери лога**; в Go
 рестарт остановленной сессии делался delete+create и стирал историю вывода —
@@ -370,7 +381,8 @@ UI-процесс (окно; один процесс на окно)   ← dispos
 memory.high 1G / memory.max 1.2G?» — применение в один клик (пишет бюджет
 в профиль проекта).
 
-- Демон читает `memory.events.oom_kill` → статус сессии `oom-killed` →
+- *(Не реализовано: статусы сейчас running / stopped / failed / restarting.)*
+  Демон читает `memory.events.oom_kill` → статус сессии `oom-killed` →
   UI предлагает «Перезапустить» → **resume** возвращает агента (session id жив
   в хранилище агента). При system-wide memory pressure OOM сработает и без
   `memory.max` — только пострадает вся система, а не одна сессия; поэтому
@@ -396,9 +408,9 @@ Runaway-детект: устойчивый поток >N МБ/с дольше T 
 
 ### 4.5.4. Ноль зомби — контракт супервизора
 
-- Демон — прямой родитель каждого агента; на каждый спавн — reaper-задача с
-  гарантированным `wait()` (tokio: `kill_on_drop(true)` + явный wait; никаких
-  «spawn и забыл»).
+- Демон — прямой родитель каждого агента; один reaper-поток (subreaper + `waitpid(-1)`,
+  `daemon/src/manager/watchdog.rs`) собирает и агентов, и их внуков; никаких
+  «spawn и забыл».
 - `prctl(PR_SET_CHILD_SUBREAPER)` на демоне: внуки агента (шеллы, сборки,
   dev-серверы) репарентятся **к демону**, а не к init → демон их считает,
   реапит и чистит `killpg` при завершении сессии.
@@ -412,7 +424,7 @@ Runaway-детект: устойчивый поток >N МБ/с дольше T 
   демон по `sessions.json` восстанавливает картину и **политикой**
   `resume-on-start` перезапускает агентов через resume-команды.
 - Краш UI: сессии не замечают; повторное открытие = attach к живой сессии.
-- Краш агента: статус failed/oom-killed + одна кнопка Restart (resume).
+- Краш агента: статус failed (oom-killed — не реализован, 4.5.2) + одна кнопка Restart (resume).
 - Теряется только ввод «в полёте» — логическое состояние разговора всегда в
   хранилище агента (claude/opencode сами персистят сессии).
 
@@ -510,7 +522,7 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       инициализация проекта, экран проекта (таблица, статусы live-poll),
       формы создания/подтверждений.
 - [x] Спавн внешнего терминала.
-- [x] Панель «Артефакты»: чипы PR/issue/ссылки, клик → xdg-open (из UI, не демона).
+- [x] Панель «Артефакты»: чипы PR/issue/ссылки, клик → `sys::open_url` (из UI, не демона).
 - [x] Бейдж бюджета в таблице: «peak N MB 💡» → модалка-предложение лимита по пику
       → Apply пишет `agents.d/budget-<agent>.toml` проекта (действует со следующего
       запуска). Отображение текущего лимита в бейдже — нет.
@@ -528,8 +540,8 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       сохраняет состояние; «поехало» не воспроизводится — ручной прогон 2026-10-26.
       Нашёл баг: после переоткрытия UI opencode не реагировал на колесо и клики —
       режимы терминала (alt screen, мышь, bracketed paste) он включает один раз при
-      старте, а UI проигрывает только хвост лога 512 КБ. Демон теперь отслеживает режимы
-      (`crates/daemon/src/modes.rs`) и шлёт их перед полным хвостом; тест `attach_modes.rs`.
+      старте, а UI проигрывает только хвост лога 512 КБ. Демон теперь держит экран сессии
+      (`crates/daemon/src/screen.rs`) и при attach шлёт его снимок с режимами; тест `attach_modes.rs`.
 
 ### M5 — Полировка и упаковка (1–2 дня) ✅ выполнено (2026-10-26)
 - [x] Шрифт JetBrains Mono в бинаре (`crates/ui/assets/fonts`), тёмная тема.
@@ -548,19 +560,19 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       `crates/daemon/tests/inv_runaway_cpu.rs` — busy loop на каждый CPU, echo-сосед отвечает
       за ~2–4 мс (проверяется отзывчивость, не cgroup `cpu.weight` — в CI его нет).
 
-### M6 — Fleet: удалённые ноды по SSH
+### M6 — Fleet: удалённые ноды по SSH ✅ выполнено
 Решение 2026-10-31: транспорт — SSH-туннель к unix-сокету демона ноды; git и GitHub удалённых
 проектов считает нода своими ключами. Подробности, этапы и приёмка — `components/fleet.md`,
-«План M6». План рефакторинга перед этапом 5 — [`components/refactor.md`](components/refactor.md).
+«План M6». Рефакторинг перед этапом 5 сделан (документ удалён, история в git).
 - [x] Этап 1: `core::nodes` (`nodes.json`), план.
 - [x] Этап 2: чтение заданий, проектов, профилей через протокол (#112).
 - [x] Этап 3: git и GitHub через протокол, токеном ноды (#113).
 - [x] Этап 4: туннель — `protoagent node add/rm/ls`, ssh на ноду, `Connection` по пути, `--node`
-      (#114, доводка #116).
-- [ ] Этап 5: UI — рельс нод, агрегированный дашборд, деградация одной карточки. Перед ним —
-      рефакторинг A1–A3 (`components/refactor.md`).
-- [ ] Этап 6: статистика машины — бэкенд сделан (`machine`, `protoagent node info`, #115);
-      гейджи в UI — вместе с этапом 5.
+      (#114, доводка #116); позже — имя ноды и `node rename` (#325).
+- [x] Этап 5: UI — рельс нод, экран ноды, деградация одной карточки (#185,
+      `crates/ui/src/views/fleet.rs`); рефакторинг A1–A3 перед ним сделан.
+- [x] Этап 6: статистика машины — бэкенд (`machine`, `protoagent node info`, #115) и гейджи
+      на экране ноды (#185).
 - [x] ~~Cursor-attach~~ уже есть (`after_off`).
 - Backlog: TLS + pairing для нод без SSH, ACL/аудит, zstd, мультиплекс-подписки.
 
@@ -568,7 +580,8 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
 План и этапы — `components/macos.md`.
 - [x] Крейт `sys`: весь OS-зависимый код (`/proc`, cgroup, subreaper) в одном месте.
 - [x] Stale-детект демона по `dev:inode` бинаря вместо `/proc/pid/exe`.
-- [x] `sys::macos` (`proc_*`, `KERN_PROCARGS2`), CI на `macos-latest`.
+- [x] `sys::macos` (`proc_*`, `KERN_PROCARGS2`), job `macos-latest` в `.github/workflows/ci.yml`
+      (GitHub CI выключен; проверки — `scripts/ci.sh` на маке).
 - [x] UI: Cmd-хоткеи, нативный выбор папки, `open`, PATH из login shell.
 - [x] `.app` bundle и скрипт установки.
 - [ ] Приёмка: `cargo test` зелёный на Linux и macOS; на macOS без subreaper и
@@ -577,13 +590,31 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
       нажатия, окно из Finder, present mode). GitHub CI не работает — Linux-шаги CI
       локально: `scripts/ci-linux.sh` (Docker).
 
+### M8 — Конвейеры ✅ влито (2026-11-05…06, трекер #180)
+План и устройство — `components/pipeline.md`, спецификация — 3.11.
+- [x] TOML `.protoagent/pipelines/<name>.toml`: шаги `agent` / `run` / `gate`, `on_fail`,
+      `max_attempts`, `timeout`, `max_minutes`; доверие к командам TOML.
+- [x] Движок: чистый автомат `core::pipeline::next`, поток движка в демоне
+      (`daemon/src/pipelines.rs`), `run.json` прогона + `runs.json` в доме демона; `handoff` из шага.
+- [x] CLI `pipelines` / `run` / `runs` / `handoff`; UI: вкладка Pipelines, граф, экран прогона,
+      прогоны в needs-me.
+- [x] Приёмка: e2e и `kill -9` демона посреди прогона (`crates/daemon/tests/pipeline.rs`,
+      `run_steps.rs`).
+
+### M9 — Фабрика (план)
+План — `FACTORY.md` v0.3. Этап A — довести конвейеры: дыры G1–G19, A5 = `ctl.sock` сессии +
+песочница ОС (`components/orchestration.md` §6.1), примитивы верификации P1–P3 (отпечаток дерева,
+`requires`, вердикт — `components/verification.md`). Этап B — фабрика: конвейеры `issue`
+(тикет → PR) и `pr-merge` (проверка и мёрж; автомёрж — цель v1), учёт денег. Супервизор и
+внимание человека — `components/orchestration.md`.
+
 ### Backlog (после M5)
 - Web-дашборд на том же протоколе (TCP + токен), мобильный просмотр.
 - Node↔node relay (агрегатор фолта за NAT), p2p (libp2p/tailnet-onion).
-- Уведомления (телефон/десктоп): задания завершились/упали/просят внимания.
-- Очередь заданий с промптами, шаблоны заданий.
-- Git worktree на задание.
-- Мультиагентные сценарии (несколько агентов на одно задание).
+- Уведомления: десктоп сделан (`sys::notify`, хук `protoagent notify`); телефон — нет.
+- Очередь заданий с промптами, шаблоны заданий — частично: роли (3.2a), `run --task-file` (3.11).
+- ~~Git worktree на задание~~ — сделано (`protoagent new --worktree`, поле `worktree`).
+- ~~Мультиагентные сценарии~~ — конвейеры (M8).
 - Summary-артефакты: просить самого агента резюмировать «что сделано» в конце
   сессии (structured output) → в дашборд.
 - Умная классификация ссылок по доменам (Linear/Jira/Sentry), фильтры и поиск
@@ -601,7 +632,8 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
 |---|---|
 | Кривые крейты-беты | пиновать версии, минимум зависимостей в daemon/protocol |
 | Потеря данных индекса | индекс rebuildable, flock+rename, источник правды в папках |
-| Fleet = инфраструктура RCE | TLS-only, одноразовый токен, mTLS, ACL профилей/проектов, аудит-лог; по умолчанию localhost |
+| Fleet = инфраструктура RCE | SSH-туннель к unix-сокету ноды, доверие = `authorized_keys`, сокет в доме 0700; TLS, pairing, ACL, аудит-лог — backlog для нод без SSH |
+| Агент одобряет сам себя / выдаёт себя за шаг (FACTORY G10) | A5: `ctl.sock` на сессию с набором запросов по роли + песочница ОС (`components/orchestration.md` §6.1) — план |
 | WAN-стриминг вывода | cursor-attach + zstd + батчинг; деградация частоты апдейтов вместо разрыва |
 
 ## 8. Определение готовности (Definition of Done) ✅ достигнуто (2026-10-26)

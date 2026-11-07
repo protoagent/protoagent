@@ -9,7 +9,7 @@
 
 ## 1. Зачем
 
-### Как сейчас (`termw.rs`)
+### Как было до плана (canvas, `termw.rs`)
 
 - Сетка — `iced::widget::canvas` (`views.rs:1211`), `canvas::Program` для `TerminalWidget`.
 - `build_lines` собирает строки в `Run` (одинаковый стиль подряд), `row_hash` — хэш строки,
@@ -131,10 +131,9 @@ TermShared (Arc<Mutex>) ── gen ──┐
 ```
 crates/ui/src/termw.rs          — TermShared, ввод, мышь, ссылки, prof (как есть)
 crates/ui/src/termw/frame.rs    — Snapshot/Run: grid → styled runs, colors (pure logic; build_frame in gpu.rs)
-crates/ui/src/termw/gpu.rs      — Program/Primitive, Pipeline, PaneBuffers
-crates/ui/src/termw/atlas.rs    — GlyphAtlas: растр, упаковка, uv
+crates/ui/src/termw/gpu.rs      — Program/Primitive, Pipeline, PaneBuffers, build_frame, Atlas
+                                  (растр, упаковка, uv), шейдер (`const SHADER`, WGSL)
 crates/ui/src/termw/boxdraw.rs  — процедурные box-drawing / блоки (фаза 4)
-crates/ui/src/termw/term.wgsl   — шейдеры
 ```
 
 `build_frame` не знает про wgpu, `gpu.rs` не знает про alacritty — это и есть граница
@@ -227,9 +226,8 @@ Claude Code рисует рамки `╭─╮│╰╯`, `⎿`, блоки `█
 ### Фаза 7. Уборка — 0.5 дня
 - [x] удалить canvas-путь (`draw_row`, `draw_text`, canvas-курсор, кэши строк) и флаг
       `PROTOAGENT_TERM_RENDER` — сделано сразу после фазы 6, без двухнедельной выдержки,
-      по решению пользователя; `build_lines` остался — его использует `gpu::build_frame`
+      по решению пользователя; строки для кадра теперь строит `frame.rs` (`Snapshot` → `Run`)
 - [x] обновить `terminal.md`, `README.md` (статус M4), `PLAN.md`
-      (`CORE.md` рендер не упоминает)
 
 **Итого:** ядро (фазы −1…4, 6–7) — 9–15 дней; фаза 5 — по запросу.
 
@@ -280,7 +278,7 @@ Claude Code рисует рамки `╭─╮│╰╯`, `⎿`, блоки `█
 
 ## 8. Граница движка (для будущего libghostty-vt)
 
-Сетку `alacritty_terminal` для кадра читает только `Snapshot::capture` в `termw.rs` (плюс
+Сетку `alacritty_terminal` для кадра читает только `Snapshot::capture` в `termw/frame.rs` (плюс
 `cursor()` в `gpu.rs`). `build_frame` работает со снимком ячеек: символ, fg, bg, флаги, выделение.
 Переход на libghostty-vt = новая реализация снимка; атлас, шейдеры и остальной `gpu.rs` не меняются.
 Цвета в снимке пока типа alacritty (`VtColor`, `Flags`): эти типы придётся заменить вместе с ним.

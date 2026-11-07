@@ -1,6 +1,6 @@
 //! Typed keys of what the UI addresses. Several nodes (daemons) can share a project path or a
 //! session id, so the window keys its state by node too; bare `String`s also swap silently in
-//! a `(path, id)` pair (docs/components/refactor.md A2); remote nodes come from `nodes.json`.
+//! a `(path, id)` pair; remote nodes come from `nodes.json`.
 
 use protoagent_core::client::nodes;
 

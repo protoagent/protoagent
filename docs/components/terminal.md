@@ -5,7 +5,8 @@ Milestone: M4. Самый сложный компонент — здесь жи�
 canvas-оверлей), swash (растр глифов в атлас), arboard; ввод — xterm-последовательности
 
 Код: `crates/ui/src/termw.rs` (`TermShared`, виджет, мышь/выделение/ссылки),
-`termw/gpu.rs` (рендер), `termw/boxdraw.rs` (рамки/блоки), `termw/input.rs` (клавиши),
+`termw/frame.rs` (снимок видимых ячеек и стилизованные строки для кадра), `termw/gpu.rs`
+(рендер, атлас, шейдер), `termw/boxdraw.rs` (рамки/блоки), `termw/input.rs` (клавиши),
 `termworker.rs` (поток панели).
 
 ## Назначение
@@ -17,7 +18,7 @@ canvas-оверлей), swash (растр глифов в атлас), arboard; 
 ## Архитектура: три потока данных
 
 ```
-daemon attach-стрим ──► воркер панели (поток): pump → TermShared.feed (кусками 64КБ)
+daemon attach-стрим ──► воркер панели (поток): pump → TermShared.feed (кусками по 128КБ)
                         │  alacritty Processor → Term — мутация grid вне UI-потока
                         ▼
                  коалесцирование: Msg::TermOutput не чаще 8мс; скрытая панель — без сообщения

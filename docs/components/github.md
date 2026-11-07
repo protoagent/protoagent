@@ -1,42 +1,23 @@
 # План: интеграция с GitHub — расширенные артефакты PR/issue
 
-Версия: 1.3 (2026-10-30) · Статус: фазы 1–2 сделаны (GraphQL, цепочка токенов без device flow, кэш), остальное — план
+Версия: 1.4 (2026-11-07) · Статус: фазы 2–3 сделаны (GraphQL, кэш, чипы, карточка и экран PR); из фазы 1 — цепочка токенов без device flow, раздела Integrations в настройках нет; фазы 4–5 — план
 Основание: обсуждение 2026-10-25 (метаданные в рельсе, diff→PR), код артефактов `crates/core/src/extract.rs`.
 
 ---
 
-## 0. v0 — implemented (gh CLI, no token chain)
+## 0. Как сделано
 
-**Superseded (2026-10-28):** `github.rs` now talks to GraphQL directly (`ureq` + `rustls`):
-token chain env → `gh auth token` → `git credential fill`, one batched query per refresh
-(an alias per PR/issue artifact and per session branch, ≤ 50 per request), cache
-`~/.protoagent/cache/github.json`, refresh planner `github::plan` (§5). The UI poller is
-`crates/ui/src/app/gh.rs` and covers every session, not just the inspected one.
-The v0 notes below are history.
-
-**Artifacts of a Claude session (2026-10-31):** the transcript and its subagents' transcripts
-are the only source of PRs, issues and links (`extract::transcript_artifacts`). A PR or issue
-counts with evidence: a successful `gh pr|issue <verb>`, `gh api repos/o/r/pulls/N`, an MCP
-`*pull_request*` call, the URL `gh pr create` printed, or GitHub's `remote:` answer to a push.
-URLs in tool output and prose are quotes. Links are those in the final answer of a turn. Such
-an artifact stays when GitHub says "not found": the token has no access. What older versions
-cached in `extracted.json` is ignored once a transcript exists.
-
-The smallest useful slice, shipped before phases 1–5:
-
-- `crates/core/src/github.rs`: `fetch(kind, url)` runs
-  `gh pr view <url> --json state,isDraft,statusCheckRollup,reviewDecision` /
-  `gh issue view <url> --json state`; `parse(json)` → `Status { state, checks, review }`.
-  Auth is whatever `gh` already has. Any failure (gh missing, not logged in, no access)
-  → no status; only the first failure is logged to stderr.
-- Caller: the UI (`App::gh_poll`, `crates/ui/src/main.rs`), off the UI thread via
-  `perform` (`spawn_blocking`). Only `pr`/`issue` artifacts of the session shown in the
-  inspector's Artifacts tab are fetched; in-memory cache `App.gh` by url, TTL 60 s
-  (also the retry interval after a failure). No disk cache, no batching.
-- Render: a pill before the link in the inspector — open green, draft dim, merged
-  magenta, closed red; CI dot (green/red/yellow); review `✓` approved / `✗` changes.
-- Phases below (GraphQL batching, token chain, disk cache, table chips, card) remain
-  the plan; v0's `Status` grows into `PrInfo`/`IssueInfo`.
+- Код — `crates/core/src/github/` (`auth` — цепочка токенов, `query` — пакетный GraphQL, кэш и
+  планировщик `plan`, `status` — разбор PR/issue, `poller` — `Poller`, `actions` — Merge и лог CI,
+  `target` — URL → цель). Опрашивает **демон ноды** своим токеном (fleet.md, Р7); UI шлёт ему
+  запрос `github` раз в Tick (`ui/src/app/gh.rs`), сам в GitHub не ходит и токена не видит.
+- **Артефакты Claude-сессии (2026-10-31):** единственный источник PR, issue и ссылок — транскрипт
+  сессии и её субагентов (`extract::transcript_artifacts`). PR или issue засчитывается по
+  доказательству: успешный `gh pr|issue <verb>`, `gh api repos/o/r/pulls/N`, MCP-вызов
+  `*pull_request*`, URL, напечатанный `gh pr create`, или ответ GitHub `remote:` на push. URL в
+  выводе инструментов и в тексте — цитаты. Ссылки — те, что в финальном ответе хода. Такой
+  артефакт остаётся, даже если GitHub отвечает «not found» (у токена нет доступа). Старый кэш
+  `extracted.json` игнорируется, если транскрипт есть.
 
 ---
 
@@ -65,8 +46,8 @@ The smallest useful slice, shipped before phases 1–5:
 | Источник данных | **GitHub GraphQL API** напрямую (`https://api.github.com/graphql`) | один запрос с алиасами забирает все PR сразу; без внешних бинарей |
 | MCP GitHub | **не используем** | MCP — протокол вызова инструментов LLM-агентом; protoagent — обычный клиент, лишний процесс и JSON-RPC без выгоды |
 | SSH-ключ для API | **невозможно** | API GitHub принимает только токены (PAT, OAuth, GitHub App); SSH-ключи — только для git-транспорта и подписи коммитов. Идею «взять то, что уже есть на компьютере» реализует цепочка токенов (§3) |
-| Где код | `crates/core/src/github.rs` | им пользуются UI и позже CLI (`protoagent ls` со статусами) |
-| Кто вызывает | демон ноды (`github::poll`, запросы `github*`, fleet.md этап 3); UI спрашивает демон | токен ноды остаётся на ноде, токен клиента по протоколу не ходит (fleet.md Р7). Демон без этих запросов — UI опрашивает сам (до M6 этапа 4) |
+| Где код | `crates/core/src/github/` | им пользуется демон; позже CLI (`protoagent ls` со статусами) |
+| Кто вызывает | демон ноды (`github::Poller`, запросы `github*`, fleet.md этап 3); UI спрашивает демон | токен ноды остаётся на ноде, токен клиента по протоколу не ходит (fleet.md Р7). Своего опроса у UI нет |
 | Хранение результатов | отдельный глобальный кэш по URL, **не** в `extracted.json` | формат `extracted.json` заморожен (v1); один PR встречается в нескольких сессиях; данные производные |
 | HTTP-клиент | `ureq` + `rustls` (блокирующий, маленький) | async не нужен — вызов уже в фоновом потоке; rustls всё равно появится в fleet (M6) |
 
@@ -84,8 +65,8 @@ The smallest useful slice, shipped before phases 1–5:
 | 3 | Git credentials | `git credential fill` с `protocol=https host=github.com` | git работает по HTTPS: токен в macOS Keychain / Git Credential Manager / libsecret |
 | 4 | Свой вход | **OAuth Device Flow** → токен в системный keychain | ничего из выше не нашлось; кнопка «Sign in with GitHub» в настройках |
 
-- Цепочка проверяется при старте UI и по кнопке «Re-check»; найденный токен
-  валидируется запросом `viewer { login }` (§4). Невалидный → следующий источник.
+- Цепочку проверяет демон ноды при первом опросе (кнопки «Re-check» пока нет); найденный
+  токен валидируется запросом `viewer { login }` (§4). Невалидный → следующий источник.
 - Источник запоминается и показывается в настройках («via gh CLI», «via git
   credentials», «via GITHUB_TOKEN», «signed in»).
 - **Хранение своего токена (п.4):** только системный keychain — macOS Keychain,
@@ -180,15 +161,15 @@ fragment Issue on Issue {
 
 | Что | Когда обновлять |
 |---|---|
-| PR/issue видимого проекта или выбранной сессии, открытые | раз в 60 с (на тике `refresh_state`, если прошло ≥ 60 с) |
-| Смерженные / закрытые | финальное состояние — не опрашиваем; раз в сутки, если открыт инспектор |
+| PR/issue из запроса `github`, открытые | раз в 60 с (`query::plan`) |
+| Смерженные / закрытые | финальное состояние — не опрашиваем (суточная перепроверка из плана не сделана) |
 | Остальные (не на экране) | не опрашиваем; при показе — из кэша, затем обновление |
 | Окно не в фокусе | интервал ×5 |
 | Ошибка / нет доступа | повтор через 10 мин |
 
-- Ручное «⟳» на карточке — внеочередное обновление.
-- Очистка: записи, на которые не ссылается ни один артефакт и не открывавшиеся
-  30 дней, удаляются при записи файла.
+- Ручное «⟳» на карточке — план; сейчас вне очереди обновляется только PR после Merge
+  (`poller::invalidate`).
+- Очистка: записи, не обновлявшиеся 30 дней, удаляются при записи файла (`save_cache`).
 - Лимит API: 5000 очков/ч; пакетный запрос ≈ 1 очко. `rateLimit.remaining` < 100 →
   пауза до `resetAt`, в настройках — предупреждение.
 
@@ -196,27 +177,18 @@ fragment Issue on Issue {
 
 ## 6. Модель данных
 
-```rust
-// core/src/github.rs
-pub enum Meta { Pr(PrInfo), Issue(IssueInfo) }
+- `status::Status` — один PR или issue: `state` (Open | Draft | Merged | Closed), `checks`
+  (Pass | Fail | Pending), `review` (Approved | ChangesRequested | Required), title, number, url,
+  head_ref, author, `+/−`, approvals/changes, `review_requests`, `reviews`, `mergeable`, комментарии,
+  время последнего коммита.
+- `query::Entry { fetched_at, prs: Vec<Status>, error }` — результат по ключу цели (`Target::key`):
+  один PR/issue по URL или PR, открытые из ветки сессии; `Cache` — их словарь
+  (`cache/github.json`).
+- `poller::View { viewer, problem, rate, entries, remotes }` — ответ демона на `github`.
+- `actions::PrDetail` (`github_pr`) и `actions::CiLog` (`github_ci_log`).
 
-pub struct PrInfo {
-    pub title: String, pub number: u32, pub repo: String,
-    pub state: PrState,            // Open | Draft | Merged | Closed
-    pub review: ReviewState,       // Approved | ChangesRequested | Required | None
-    pub reviews: Vec<(String, String)>,   // (login, APPROVED | CHANGES_REQUESTED | COMMENTED)
-    pub requested: Vec<String>,
-    pub checks: Option<Checks>,    // Success | Failure | Pending
-    pub conflicts: bool,
-    pub head: String, pub author: String,
-    pub additions: u32, pub deletions: u32,
-}
-pub struct IssueInfo { pub title: String, pub open: bool, pub labels: Vec<String>, pub assignees: Vec<String> }
-```
-
-UI соединяет `Artifact.url` с кэшем: `ProjectState.meta: HashMap<String, Meta>`.
-Рендер — `match` по `Meta`; новый вид (CI-ран, Linear, Sentry) = новый вариант enum
-и своя карточка, без общей абстракции заранее.
+UI соединяет URL артефакта и ветку сессии с `entries`. Новый вид (CI-ран, Linear, Sentry) — свой
+тип и своя карточка, без общей абстракции заранее.
 
 ---
 
@@ -311,8 +283,9 @@ Sign in with GitHub
 
 ## 9. Безопасность
 
-- Токен: только в памяти процесса UI и в системном keychain (свой). Не пишется в
-  `~/.protoagent`, логи, события, `ui.json`; не передаётся демону и нодам fleet.
+- Токен: только в памяти процесса демона ноды (и, после фазы 4, в системном keychain). Не
+  пишется в `~/.protoagent`, логи, события, `ui.json`; по протоколу не ходит ни в одну сторону —
+  UI и другие ноды его не видят.
 - Запросы только на `api.github.com` (и `github.com/login/*` для device flow), TLS.
   Исключение — лог job: REST отвечает 302 на подписанный URL хранилища логов Actions,
   по нему идём **без** заголовка `Authorization`.
@@ -332,7 +305,7 @@ Sign in with GitHub
     Токен `gh auth token` обычно уже со scope `repo`.
 - Минимальные права для чтения: см. открытый вопрос OAuth App vs GitHub App (§3);
   GitHub App для Merge нужен Contents: write.
-- Токены `gh`/git не сохраняются и не копируются — только читаются при старте.
+- Токены `gh`/git не сохраняются и не копируются — только читаются.
 
 ---
 
@@ -340,9 +313,9 @@ Sign in with GitHub
 
 | Фаза | Что | Оценка |
 |---|---|---|
-| 1 | `core/github.rs`: цепочка токенов (env → `gh` → `git credential`), `viewer`, парсинг URL; раздел Integrations в настройках (статус, пользователь, источник, Re-check) | 1–1.5 дня |
-| 2 | Пакетный GraphQL, кэш `cache/github.json`, политика обновления, `ProjectState.meta` | 1.5–2 дня |
-| 3 | UI: цвет и иконки чипов в таблице, карточка PR/issue в инспекторе, деградация | 1.5–2 дня |
+| 1 ✅ кроме Integrations | `core/github/`: цепочка токенов (env → `gh` → `git credential`), `viewer`, парсинг URL; раздел Integrations в настройках (статус, пользователь, источник, Re-check) | 1–1.5 дня |
+| 2 ✅ | Пакетный GraphQL, кэш `cache/github.json`, политика обновления (в демоне) | 1.5–2 дня |
+| 3 ✅ | UI: цвет и иконки чипов в таблице, карточка PR/issue в инспекторе, экран PR (Merge, Send log), деградация | 1.5–2 дня |
 | 4 | Device flow + keychain, Sign in / Sign out, регистрация приложения на GitHub | 1–1.5 дня |
 | 5 | CLI: `protoagent ls` / `protoagent artifacts` со статусами PR | 0.5 дня |
 
