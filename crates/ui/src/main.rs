@@ -317,7 +317,7 @@ impl App {
                 |r| Msg::Daemon(DaemonMsg::Ready(r)),
             ),
             perform(
-                move || data::load_home(&d2, Vec::new()),
+                move || data::load_home(&d2, &[]),
                 |h| Msg::Daemon(DaemonMsg::HomeLoaded(NodeId::local(), h)),
             ),
         ];

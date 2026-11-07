@@ -31,7 +31,8 @@ pub struct ProjectState {
     pub path: String,
     pub info: ProjectInfo,
     pub assignments: Vec<Assignment>,
-    pub daemon_status: Vec<SessionInfo>,
+    /// the node's last pushed list, shared by its projects (`set_sessions`)
+    pub daemon_status: std::sync::Arc<Vec<SessionInfo>>,
     /// write it with `set_artifacts`, which keeps `artifacts_by_assign` in step
     pub artifacts: Vec<UiArtifact>,
     /// indices into `artifacts` by assignment id: rows ask for their session's PRs every frame
@@ -221,7 +222,7 @@ pub fn general_path() -> String {
 
 /// General + recent projects with status counters, read by the daemon.
 /// `daemon` — the last session list pushed by the daemon watch.
-pub fn load_home(d: &crate::Daemon, daemon: Vec<SessionInfo>) -> HomeData {
+pub fn load_home(d: &crate::Daemon, daemon: &[SessionInfo]) -> HomeData {
     let mut conn = d.connect();
     let health = match conn.as_mut() {
         Ok(c) => c.call(&protoagent_protocol::Request::Health),
@@ -242,7 +243,7 @@ pub fn load_home(d: &crate::Daemon, daemon: Vec<SessionInfo>) -> HomeData {
     HomeData {
         cards: projects
             .into_iter()
-            .map(|p| card(d.node(), p, &daemon))
+            .map(|p| card(d.node(), p, daemon))
             .collect(),
         daemon_ok,
         health,
@@ -291,12 +292,12 @@ pub fn open_project(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectStat
 
 impl ProjectState {
     /// Session statuses pushed by the daemon; peaks only grow.
-    pub fn set_sessions(&mut self, sessions: &[SessionInfo]) {
-        for i in sessions {
+    pub fn set_sessions(&mut self, sessions: &std::sync::Arc<Vec<SessionInfo>>) {
+        for i in sessions.iter() {
             let p = self.peaks.entry(i.name.clone()).or_default();
             *p = (*p).max(i.peak_kb);
         }
-        self.daemon_status = sessions.to_vec();
+        self.daemon_status = std::sync::Arc::clone(sessions);
     }
 }
 
@@ -335,7 +336,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         path: snap.path,
         info: snap.info,
         assignments: snap.assignments,
-        daemon_status: Vec::new(), // filled from the daemon watch (`set_sessions`)
+        daemon_status: Default::default(), // filled from the daemon watch (`set_sessions`)
         peaks: snap.peaks,
         cpu_hist: snap.cpu_hist,
         data_bytes: snap.data_bytes,
@@ -531,6 +532,25 @@ mod tests {
     }
 
     #[test]
+    fn set_sessions_shares_one_list_and_keeps_peaks() {
+        let list = std::sync::Arc::new(vec![SessionInfo {
+            name: "a".into(),
+            peak_kb: 7,
+            ..Default::default()
+        }]);
+        let (mut p, mut q) = (ProjectState::default(), ProjectState::default());
+        p.peaks.insert("a".into(), 9);
+        p.set_sessions(&list);
+        q.set_sessions(&list);
+        assert!(
+            std::sync::Arc::ptr_eq(&p.daemon_status, &list),
+            "no copy per project"
+        );
+        assert!(std::sync::Arc::ptr_eq(&q.daemon_status, &list));
+        assert_eq!((p.peaks["a"], q.peaks["a"]), (9, 7), "peaks only grow");
+    }
+
+    #[test]
     fn ago_is_compact() {
         assert_eq!(ago(&protoagent_protocol::now_rfc3339()), "now");
         assert_eq!(ago("not a time"), "—");
@@ -567,7 +587,8 @@ mod tests {
                 status: protoagent_protocol::Status::Running,
                 waiting_since: "2026-10-27T10:00:00Z".into(),
                 ..Default::default()
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         assert_eq!(p.dot_status(&a), SessionState::Waiting);
@@ -580,8 +601,9 @@ mod tests {
             SessionState::Waiting,
             "a question beats a PR"
         );
-        p.daemon_status[0].idle = true;
-        p.daemon_status[0].waiting_since.clear();
+        let s = &mut std::sync::Arc::make_mut(&mut p.daemon_status)[0];
+        s.idle = true;
+        s.waiting_since.clear();
         assert_eq!(
             p.dot_status(&a),
             SessionState::Ready,

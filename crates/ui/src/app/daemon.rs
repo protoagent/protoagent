@@ -28,7 +28,7 @@ pub struct NodeView {
     /// project cards and the daemon's health
     pub home: HomeData,
     /// the last session list from the node's watch
-    pub sessions: Vec<protoagent_protocol::SessionInfo>,
+    pub sessions: std::sync::Arc<Vec<protoagent_protocol::SessionInfo>>,
     /// the node's sessions for `dot_status` of any of its projects' sessions (the rail shows
     /// them all)
     pub live: ProjectState,
@@ -77,7 +77,7 @@ impl App {
             let d = Daemon::for_node(id);
             let (id, sessions) = (id.clone(), n.sessions.clone());
             tasks.push(perform(
-                move || termw::prof::timed("load_home", || data::load_home(&d, sessions)),
+                move || termw::prof::timed("load_home", || data::load_home(&d, &sessions)),
                 move |h| Msg::Daemon(DaemonMsg::HomeLoaded(id, h)),
             ));
         }
@@ -143,8 +143,8 @@ impl App {
                     }
                 }
                 match list {
-                    Some(l) => n.sessions = l,
-                    None if node.is_local() => n.sessions.clear(),
+                    Some(l) => n.sessions = std::sync::Arc::new(l),
+                    None if node.is_local() => n.sessions = Default::default(),
                     None => return Task::none(),
                 }
                 self.notify_transitions(&node);

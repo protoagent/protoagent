@@ -883,7 +883,8 @@ mod tests {
             name: "s1".into(),
             status: protoagent_protocol::Status::Running,
             ..Default::default()
-        }];
+        }]
+        .into();
         assert_eq!(p.live_of("r1").map(|a| a.id.as_str()), Some("s1"));
         assert!(p.live_of("other").is_none());
     }
