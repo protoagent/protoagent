@@ -70,22 +70,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         .size(T_BODY)
         .padding([SP1, SP3])
         .width(260)
-        .style(|_, s| text_input::Style {
-            background: CANVAS.into(),
-            border: iced::Border {
-                color: if matches!(s, text_input::Status::Focused { .. }) {
-                    FG_3
-                } else {
-                    LINE_2
-                },
-                width: 1.0,
-                radius: R_M.into(),
-            },
-            icon: FG_3,
-            placeholder: FG_3,
-            value: FG,
-            selection: LINE_2,
-        });
+        .style(|_, s| components::input_style(s));
     column![
         row![
             btn(

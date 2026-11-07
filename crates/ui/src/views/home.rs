@@ -149,9 +149,9 @@ pub(super) fn home(app: &App) -> El<'_> {
     };
 
     let left = column![
-        lhead(format!("Needs you · {need}")),
+        lhead(format!("Needs you · {need}"), None),
         need_list,
-        lhead("Pull requests for you".into()),
+        lhead("Pull requests for you", None),
         prs
     ]
     .spacing(SP2)
@@ -159,7 +159,7 @@ pub(super) fn home(app: &App) -> El<'_> {
 
     // ── projects ──
     let proj_rows: Vec<El> = cards.iter().map(|c| project_row(app, c)).collect();
-    let right = column![lhead("Projects".into()), boxed_list(proj_rows)]
+    let right = column![lhead("Projects", None), boxed_list(proj_rows)]
         .spacing(SP2)
         .width(360);
 
@@ -238,18 +238,6 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
             .into(),
         open,
     )
-}
-
-/// `.lhead`: a section label over a list.
-fn lhead<'a>(l: String) -> El<'a> {
-    container(label(l))
-        .padding(Padding {
-            top: SP3,
-            right: SP1,
-            bottom: SP1,
-            left: SP1,
-        })
-        .into()
 }
 
 /// PRs for you: authored by you or asking your review, open and waiting on an action;

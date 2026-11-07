@@ -98,7 +98,7 @@ pub(super) fn pr_area<'a>(
         let open = app.insp_open.contains(&k);
         col = col
             .push(lhead(
-                k.label().into(),
+                k.label(),
                 Some(t(g.len().to_string(), T_META, FG_3).into()),
             ))
             .push(gh_box(
@@ -412,7 +412,7 @@ pub(super) fn reviewer<'a>(
             .padding(SP3)
             .width(Length::Fill),
         lhead(
-            "Reviewed".into(),
+            "Reviewed",
             Some(t(rv.len().to_string(), T_META, FG_3).into())
         ),
         gh_box(None, rows),

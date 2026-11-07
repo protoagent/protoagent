@@ -140,22 +140,6 @@ fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El
     )
 }
 
-/// Section label with an optional right slot (`.lhead`).
-fn lhead<'a>(l: String, right: Option<El<'a>>) -> El<'a> {
-    let mut r = row![label(l), space::horizontal()].align_y(Alignment::Center);
-    if let Some(x) = right {
-        r = r.push(x);
-    }
-    container(r)
-        .padding(Padding {
-            top: SP3,
-            right: SP1,
-            bottom: SP1,
-            left: SP1,
-        })
-        .into()
-}
-
 /// "Review required" → "review required"; "CI failing" stays.
 pub(super) fn first_lower(s: &str) -> String {
     if s.starts_with("CI") {

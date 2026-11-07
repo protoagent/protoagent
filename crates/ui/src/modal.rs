@@ -109,21 +109,7 @@ fn input<'a>(
         .on_input(on)
         .size(T_BODY)
         .padding([SP_S, SP3])
-        .style(|_, status| text_input::Style {
-            background: CANVAS.into(),
-            border: components::edge(
-                if matches!(status, text_input::Status::Focused { .. }) {
-                    FG_3
-                } else {
-                    LINE_2
-                },
-                R_M,
-            ),
-            icon: FG_3,
-            placeholder: FG_3,
-            value: FG,
-            selection: LINE_2,
-        })
+        .style(|_, s| components::input_style(s))
 }
 
 fn label<'a>(s: &str) -> Element<'a, Msg> {
@@ -580,14 +566,7 @@ fn role_drawer<'a>(
             .on_input(on)
             .size(T_BODY)
             .padding([SP_S, SP3])
-            .style(move |_, s| text_input::Style {
-                background: CANVAS.into(),
-                border: border(matches!(s, text_input::Status::Focused { .. })),
-                icon: FG_3,
-                placeholder: FG_3,
-                value: FG,
-                selection: LINE_2,
-            })
+            .style(|_, s| components::input_style(s))
     };
     let mut pick = row![].spacing(SP1);
     for a in agents {
@@ -818,19 +797,8 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
             .size(T_BODY)
             .padding([SP1, SP3])
             .style(|_, s| text_input::Style {
-                background: CANVAS.into(),
-                border: components::edge(
-                    if matches!(s, text_input::Status::Focused { .. }) {
-                        FG_3
-                    } else {
-                        LINE_2
-                    },
-                    R_M,
-                ),
-                icon: FG_3,
-                placeholder: FG_3,
-                value: FG,
                 selection: theme::DECOR,
+                ..components::input_style(s)
             })
     };
 

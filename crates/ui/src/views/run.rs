@@ -10,8 +10,8 @@ use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
 use protoagent_protocol::RunVerb;
 use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
 use theme::{
-    CANVAS, FG, FG_2, FG_3, LINE, LINE_2, RAISED, R_L, R_M, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY,
-    T_META, T_PAGE, T_TITLE,
+    CANVAS, FG, FG_2, FG_3, LINE, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META,
+    T_PAGE, T_TITLE,
 };
 
 /// Width of the history column beside the panel (`.now` of the mockup).
@@ -463,21 +463,7 @@ fn pipeline<'a>(
         .size(T_BODY)
         .padding([SP1, SP3])
         .width(320)
-        .style(|_, s| text_input::Style {
-            background: CANVAS.into(),
-            border: components::edge(
-                if matches!(s, text_input::Status::Focused { .. }) {
-                    FG_3
-                } else {
-                    LINE_2
-                },
-                R_M,
-            ),
-            icon: FG_3,
-            placeholder: FG_3,
-            value: FG,
-            selection: LINE_2,
-        });
+        .style(|_, s| components::input_style(s));
     let run = btn(
         if app.runs.starting {
             "Starting…"

@@ -1,14 +1,57 @@
 //! Surfaces, lines and controls every B4 component is built from.
 
-use super::text::{semi, t};
+use super::text::{label, semi, t};
 use crate::theme::{
     CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, LINE, LINE_2, MONO,
     MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
 };
-use iced::widget::{button, container, row, space, svg, Button, Container, Text};
+use iced::widget::{
+    button, container, pick_list, row, space, svg, text_input, Button, Container, Text,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 // ── surfaces ──
+
+/// `.lhead`: a section label over a list, with an optional action on the right.
+pub fn lhead<'a, M: 'a>(l: impl Into<String>, right: Option<Element<'a, M>>) -> Element<'a, M> {
+    let mut r = row![label(l), space::horizontal()].align_y(Alignment::Center);
+    if let Some(x) = right {
+        r = r.push(x);
+    }
+    container(r)
+        .padding(Padding {
+            top: SP3,
+            right: SP1,
+            bottom: SP1,
+            left: SP1,
+        })
+        .into()
+}
+
+/// A text field on the canvas whose line darkens on focus.
+pub fn input_style(s: text_input::Status) -> text_input::Style {
+    let focused = matches!(s, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: CANVAS.into(),
+        border: edge(if focused { FG_3 } else { LINE_2 }, R_M),
+        icon: FG_3,
+        placeholder: FG_3,
+        value: FG,
+        selection: LINE_2,
+    }
+}
+
+/// The agent picker of a new-session bar; its line lights up while open.
+pub fn picker_style(s: pick_list::Status) -> pick_list::Style {
+    let open = matches!(s, pick_list::Status::Opened { .. });
+    pick_list::Style {
+        text_color: FG,
+        placeholder_color: FG_3,
+        handle_color: FG_3,
+        background: CANVAS.into(),
+        border: edge(if open { DECOR } else { LINE_2 }, R_M),
+    }
+}
 
 pub fn edge(color: Color, radius: f32) -> Border {
     Border {
