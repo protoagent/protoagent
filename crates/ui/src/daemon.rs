@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(e.as_deref(), Some("node box is not in nodes.json"));
         assert!(d.connect_or_start().is_err() && d.restart().is_err() && !d.stale());
         assert!(
-            !crate::data::load_home(&d, Vec::new()).stale,
+            !crate::data::load_home(&d, &[]).stale,
             "stale is read off the UI thread"
         );
         // and typing into its panes is dropped, the local node's is not

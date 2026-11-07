@@ -352,7 +352,7 @@ mod tests {
             id: "s".into(),
             ..Default::default()
         });
-        p.daemon_status.push(SessionInfo {
+        std::sync::Arc::make_mut(&mut p.daemon_status).push(SessionInfo {
             name: "s".into(),
             status: protoagent_protocol::Status::Running,
             waiting_since: "2026-10-27T10:00:00Z".into(),

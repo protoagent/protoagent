@@ -817,7 +817,8 @@ mod tests {
                     idle: true,
                     ..Default::default()
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             review: ready.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         };
@@ -843,8 +844,9 @@ mod tests {
     /// Session "a" waits on a two-option menu, peeked.
     fn waiting() -> App {
         let mut app = app(&["a"]);
-        app.local_node().live.daemon_status[0].idle = false;
-        app.local_node().live.daemon_status[0].waiting_since = "2026-10-27T10:00:00Z".into();
+        std::sync::Arc::make_mut(&mut app.local_node().live.daemon_status)[0].idle = false;
+        std::sync::Arc::make_mut(&mut app.local_node().live.daemon_status)[0].waiting_since =
+            "2026-10-27T10:00:00Z".into();
         app.local_node().live.review.clear();
         let _ = app.handle_queue(QueueMsg::Peek(SessionKey::local("a")));
         let rows = vec![line("Proceed?"), line("❯ 1. Yes"), line("  2. No")];
@@ -893,7 +895,9 @@ mod tests {
         let _ = app.handle_queue(QueueMsg::Screen(SessionKey::local("a"), screen));
         assert!(!app.queue.sent, "a fresh screen brings the options back");
 
-        app.local_node().live.daemon_status[0].waiting_since.clear();
+        std::sync::Arc::make_mut(&mut app.local_node().live.daemon_status)[0]
+            .waiting_since
+            .clear();
         let _ = app.handle_queue(QueueMsg::Send("1".into()));
         assert!(!app.queue.sent, "not waiting: nothing sent");
     }
