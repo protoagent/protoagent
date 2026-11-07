@@ -319,7 +319,7 @@ impl App {
                     self.selected = Some((project, session));
                     return Task::none();
                 }
-                self.update(Msg::Session(SessionMsg::Select { project, session }))
+                self.handle(Msg::Session(SessionMsg::Select { project, session }))
             }
         }
     }
