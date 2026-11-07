@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// A new artifact is written at once; re-seen ones only bump `count` / `last_seen` (TUIs
+/// redraw the same links all the time), so those wait for this or the session's end.
+const COUNTERS_FLUSH: Duration = Duration::from_secs(60);
+
 impl Manager {
     /// Reader: PTY → лог/hub/экстракция; EOF → финализация.
     pub(super) fn spawn_reader(
@@ -70,7 +74,7 @@ impl Manager {
                                 reg.notify();
                             }
                             let added = extractor.feed(&buf[..n]);
-                            if added || since_flush.elapsed() > Duration::from_secs(5) {
+                            if added || since_flush.elapsed() > COUNTERS_FLUSH {
                                 let _ = extractor.flush();
                                 since_flush = std::time::Instant::now();
                             }
