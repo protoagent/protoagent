@@ -115,22 +115,7 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .size(T_BODY)
         .padding([SP1, SP3])
         .width(260)
-        .style(|_, s| text_input::Style {
-            background: CANVAS.into(),
-            border: iced::Border {
-                color: if matches!(s, text_input::Status::Focused { .. }) {
-                    FG_3
-                } else {
-                    LINE_2
-                },
-                width: 1.0,
-                radius: R_M.into(),
-            },
-            icon: FG_3,
-            placeholder: FG_3,
-            value: FG,
-            selection: LINE_2,
-        });
+        .style(|_, s| components::input_style(s));
     let bar = row![
         search,
         t("running first, then ★", T_META, FG_3),
@@ -266,16 +251,18 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     });
     if !p.history.is_empty() {
         c = c.push(column![
-            lhead(
+            components::lhead(
                 "Recent",
-                btn(
-                    "All history",
-                    Kind::Quiet,
-                    true,
-                    None,
-                    Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
+                Some(
+                    btn(
+                        "All history",
+                        Kind::Quiet,
+                        true,
+                        None,
+                        Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
+                    )
+                    .into()
                 )
-                .into()
             ),
             column(history(p, 4)).spacing(theme::SP_XS),
         ]);
@@ -297,20 +284,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .text_size(T_BODY)
         .padding([theme::SP_S, SP3])
         .width(132)
-        .style(|_, status| pick_list::Style {
-            text_color: FG,
-            placeholder_color: FG_3,
-            handle_color: FG_3,
-            background: CANVAS.into(),
-            border: components::edge(
-                if matches!(status, pick_list::Status::Opened { .. }) {
-                    DECOR
-                } else {
-                    LINE_2
-                },
-                R_M,
-            ),
-        });
+        .style(|_, s| components::picker_style(s));
     let mut lsum = Row::new().spacing(SP1);
     for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
         lsum = lsum.push(pill(l, risk));
@@ -387,18 +361,6 @@ pub(super) fn pill<'a>(l: String, risk: bool) -> El<'a> {
     )
     .padding([theme::SP_XS, SP2])
     .into()
-}
-
-/// `.lhead`: a section label with an action on the right
-pub(super) fn lhead<'a>(l: &str, right: El<'a>) -> El<'a> {
-    container(row![label(l.to_string()), space::horizontal(), right].align_y(Alignment::Center))
-        .padding(Padding {
-            top: SP3,
-            right: SP1,
-            bottom: SP1,
-            left: SP1,
-        })
-        .into()
 }
 
 fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {

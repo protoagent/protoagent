@@ -1,7 +1,7 @@
 //! Fleet views (docs/ui/FLEET-DESIGN.md, mockup docs/ui/mockup/fleet.html): the node screen,
 //! the add-node / remove / new-session dialogs, the pane hold card and the toast.
 
-use super::project::{launch_tags, lhead, pill};
+use super::project::{launch_tags, pill};
 use super::*;
 use crate::app::{AddNode, Dialog, FleetMsg, ADD_INPUT, NEW_INPUT};
 use crate::{NodeId, QueueMsg};
@@ -13,8 +13,8 @@ use iced::widget::{column, mouse_area, opaque, pick_list, text_input};
 use protoagent_core::client::nodes::{NodeState, Step};
 use protoagent_protocol::Machine;
 use theme::{
-    CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M,
-    SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
+    CANVAS, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M, SP1,
+    SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
 };
 
 /// How a node's state reads everywhere: tone, the word, the rail's "why".
@@ -448,9 +448,9 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
         .filter(|c| c.node == *id)
         .map(|c| tilde_remote(&c.path, id))
         .collect();
-    page = page.push(lhead(
-        &format!("Sessions on {host}"),
-        id_text(paths.join(" · ")).into(),
+    page = page.push(components::lhead(
+        format!("Sessions on {host}"),
+        Some(id_text(paths.join(" · ")).into()),
     ));
     if sessions.is_empty() {
         page = page.push(components::state_block(components::Block::Empty {
@@ -657,21 +657,7 @@ fn input<'a>(ph: &str, v: &str, mono: bool) -> text_input::TextInput<'a, Msg> {
     let mut i = text_input(ph, v)
         .size(T_BODY)
         .padding([SP_S, SP3])
-        .style(|_, s| text_input::Style {
-            background: CANVAS.into(),
-            border: components::edge(
-                if matches!(s, text_input::Status::Focused { .. }) {
-                    FG_3
-                } else {
-                    LINE_2
-                },
-                R_M,
-            ),
-            icon: FG_3,
-            placeholder: FG_3,
-            value: FG,
-            selection: LINE_2,
-        });
+        .style(|_, s| components::input_style(s));
     if mono {
         i = i.font(MONO);
     }
@@ -1021,20 +1007,7 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
     .text_size(T_BODY)
     .padding([SP_S, SP3])
     .width(132)
-    .style(|_, status| pick_list::Style {
-        text_color: FG,
-        placeholder_color: FG_3,
-        handle_color: FG_3,
-        background: CANVAS.into(),
-        border: components::edge(
-            if matches!(status, pick_list::Status::Opened { .. }) {
-                DECOR
-            } else {
-                LINE_2
-            },
-            R_M,
-        ),
-    });
+    .style(|_, s| components::picker_style(s));
     let mut lsum = Row::new().spacing(SP1);
     for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
         lsum = lsum.push(pill(l, risk));
