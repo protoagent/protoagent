@@ -521,15 +521,10 @@ impl Connection {
     ///
     /// The connection becomes a dedicated attach stream: no more requests can be sent on it.
     pub fn attach_at(&mut self, name: &str, after_off: u64) -> Result<AttachStream> {
-        self.next += 1;
-        let id = self.next;
-        let req = serde_json::to_value(Request::Attach {
+        self.send(&Request::Attach {
             name: name.into(),
             after_off,
         })?;
-        let mut v = req;
-        v["id"] = serde_json::json!(id);
-        write_frame(&mut self.stream, serde_json::to_vec(&v)?.as_slice(), false)?;
 
         let (tx, rx) = crossbeam_channel::unbounded::<AttachFrame>();
         loop {
@@ -583,29 +578,11 @@ impl Connection {
 
 /// Событие attach-коннекта (JSON-фрейм с тегом `type`); None — не событие.
 fn parse_event(payload: &[u8]) -> Option<AttachEvent> {
-    match serde_json::from_slice::<super::AttachEvent>(payload).ok()? {
-        super::AttachEvent::TailEnd { offset } => Some(AttachEvent::TailEnd { offset }),
-        super::AttachEvent::Status { status, exit_code } => {
-            Some(AttachEvent::Status { status, exit_code })
-        }
-        super::AttachEvent::Gap { dropped } => Some(AttachEvent::Gap { dropped }),
-    }
+    serde_json::from_slice(payload).ok()
 }
 
-/// A JSON event on an attach stream (client-side mirror of [`crate::AttachEvent`]).
-pub enum AttachEvent {
-    TailEnd {
-        offset: u64,
-    },
-    Status {
-        status: String,
-        exit_code: i32,
-    },
-    /// Cursor протух — следом придёт полный хвост; экран надо сбросить.
-    Gap {
-        dropped: u64,
-    },
-}
+/// A JSON event on an attach stream; the same type the daemon sends.
+pub use crate::AttachEvent;
 
 /// One frame queued by the attach reader thread.
 pub enum AttachFrame {
@@ -626,29 +603,32 @@ pub struct AttachStream {
 impl AttachStream {
     /// Неблокирующий опрос. Вывод → sink; события → Ok(Some).
     pub fn pump<W: Write>(&mut self, sink: &mut W) -> Result<Option<AttachEvent>> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(AttachFrame::Output(data)) => {
-                    self.cursor += data.len() as u64;
-                    sink.write_all(&data)?;
-                    sink.flush().ok();
-                }
-                Ok(AttachFrame::Event(ev)) => return Ok(Some(self.track(ev))),
-                Err(crossbeam_channel::TryRecvError::Empty) => return Ok(None),
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    bail!("connection closed")
-                }
-            }
-        }
+        self.drain(|data| {
+            sink.write_all(data)?;
+            sink.flush().ok();
+            Ok(())
+        })
     }
 
     /// Неблокирующий опрос с выводом через колбэк (для UI-воркеров).
     pub fn pump_with(&mut self, mut on_output: impl FnMut(&[u8])) -> Result<Option<AttachEvent>> {
+        self.drain(|data| {
+            on_output(data);
+            Ok(())
+        })
+    }
+
+    /// Queued output to `on_output` until an event (returned) or an empty queue; a failed
+    /// `on_output` stops at once and leaves the rest queued.
+    fn drain(
+        &mut self,
+        mut on_output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Option<AttachEvent>> {
         loop {
             match self.rx.try_recv() {
                 Ok(AttachFrame::Output(data)) => {
                     self.cursor += data.len() as u64;
-                    on_output(&data)
+                    on_output(&data)?;
                 }
                 Ok(AttachFrame::Event(ev)) => return Ok(Some(self.track(ev))),
                 Err(crossbeam_channel::TryRecvError::Empty) => return Ok(None),
