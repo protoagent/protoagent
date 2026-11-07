@@ -185,6 +185,8 @@ pub struct HomeData {
     pub health: Option<protoagent_protocol::Health>,
     /// The daemon answers but cannot list projects (an old build): why the list is empty
     pub projects_error: Option<String>,
+    /// the local daemon runs an older binary than the installed one (`Daemon::stale`)
+    pub stale: bool,
 }
 
 impl HomeCard {
@@ -245,6 +247,7 @@ pub fn load_home(d: &crate::Daemon, daemon: Vec<SessionInfo>) -> HomeData {
         daemon_ok,
         health,
         projects_error,
+        stale: d.stale(),
     }
 }
 

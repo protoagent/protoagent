@@ -33,10 +33,21 @@ impl Remote {
     }
 }
 
+/// Whether a file with stat key `now` differs from the one last read (`seen`); records `now`.
+fn file_changed<K: PartialEq>(seen: &mut Option<K>, now: K) -> bool {
+    if seen.as_ref() == Some(&now) {
+        return false;
+    }
+    *seen = Some(now);
+    true
+}
+
 /// The remote nodes, in `nodes.json` order.
 #[derive(Default)]
 pub struct Fleet {
     pub nodes: Vec<Remote>,
+    /// (mtime, len) of `nodes.json` at the last read; None = not read yet
+    nodes_key: Option<Option<(std::time::SystemTime, u64)>>,
     /// this machine's gauges, read while its node screen is open
     pub local_machine: Option<Machine>,
 }
@@ -54,8 +65,14 @@ impl Fleet {
     /// Returns (added, removed, state changes as (id, before, now)).
     pub fn sync(&mut self) -> Sync {
         let mut out = Sync::default();
+        // nodes.json changes only on `node add/rm`: a stat per Tick, a read when it changed
+        let path = protoagent_core::paths::nodes_file(crate::home());
+        let key = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let fresh = file_changed(&mut self.nodes_key, key).then(|| nodes::list(crate::home()));
         // an unreadable file keeps what runs: a typo there must not drop every tunnel
-        if let Ok(list) = nodes::list(crate::home()) {
+        if let Some(Ok(list)) = fresh {
             self.nodes.retain(|v| {
                 let keep = list.contains(&v.node);
                 if !keep {
@@ -249,6 +266,19 @@ pub fn id_for(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_changed_reads_once_per_new_key() {
+        let mut seen = None;
+        assert!(file_changed(&mut seen, Some((1, 10))), "first call reads");
+        assert!(
+            !file_changed(&mut seen, Some((1, 10))),
+            "same stat: no read"
+        );
+        assert!(file_changed(&mut seen, Some((2, 10))), "new mtime");
+        assert!(file_changed(&mut seen, None), "file removed");
+        assert!(!file_changed(&mut seen, None));
+    }
 
     #[test]
     fn ssh_config_suggestions() {

@@ -75,7 +75,6 @@ impl App {
         let mut tasks = Vec::new();
         for (id, n) in &mut self.nodes {
             let d = Daemon::for_node(id);
-            n.stale = d.stale();
             let (id, sessions) = (id.clone(), n.sessions.clone());
             tasks.push(perform(
                 move || termw::prof::timed("load_home", || data::load_home(&d, sessions)),
@@ -152,6 +151,7 @@ impl App {
             DaemonMsg::HomeLoaded(node, h) => {
                 if let Some(n) = self.nodes.get_mut(&node) {
                     n.ok = h.daemon_ok;
+                    n.stale = h.stale;
                     // a node away keeps its last known projects in the rail, dimmed
                     if h.daemon_ok || node.is_local() {
                         n.home = h;
