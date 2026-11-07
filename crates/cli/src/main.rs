@@ -132,6 +132,8 @@ enum NodeCmd {
     },
     /// forget a node; tunnels to it close
     Rm { id: String },
+    /// give a node a new id; nothing on the node changes
+    Rename { id: String, new_id: String },
     /// known nodes
     Ls,
     /// connect to a known node and print its state
@@ -360,6 +362,10 @@ fn node_cmd(home: &Path, cmd: NodeCmd) -> Result<()> {
                 bail!("no node {id:?}");
             }
             println!("removed node {id}");
+        }
+        NodeCmd::Rename { id, new_id } => {
+            nodes::rename(home, &id, &new_id)?;
+            println!("renamed node {id} to {new_id}");
         }
         NodeCmd::Ls => {
             println!("{:<16} {:<32} SOCKET", "ID", "HOST");

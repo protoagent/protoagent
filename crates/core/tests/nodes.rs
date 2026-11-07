@@ -27,6 +27,18 @@ fn nodes_file_lifecycle() {
     assert!(nodes::add(&home, node("b", "u@10.0.0.1")).is_err());
     assert_eq!(nodes::list(&home).unwrap(), [node("a", "u@10.0.0.1")]);
 
+    // rename keeps the host and refuses a taken or bad id
+    nodes::add(&home, node("b", "u@10.0.0.2")).unwrap();
+    assert!(nodes::rename(&home, "a", "b").is_err());
+    assert!(nodes::rename(&home, "a", "a b").is_err());
+    assert!(nodes::rename(&home, "x", "y").is_err());
+    nodes::rename(&home, "b", "home-server").unwrap();
+    assert_eq!(
+        nodes::list(&home).unwrap(),
+        [node("a", "u@10.0.0.1"), node("home-server", "u@10.0.0.2")]
+    );
+    assert!(nodes::remove(&home, "home-server").unwrap());
+
     // a tampered entry fails closed and stays for inspection
     let good = std::fs::read_to_string(&file).unwrap();
     let bad = good.replace("u@10.0.0.1", "-oProxyCommand=x");

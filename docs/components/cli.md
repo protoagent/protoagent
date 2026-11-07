@@ -29,6 +29,7 @@ protoagent sync                                  # сверка глобальн
 protoagent daemon [--restart]                    # protoagentd в foreground / перезапуск с resume
 protoagent node add <id> <ssh-host>              # проверка по шагам (ssh, protoagent, версия, сокет) и запись в nodes.json
 protoagent node rm <id>                          # туннели к ноде во всех процессах закрываются за ~1с
+protoagent node rename <id> <new-id>             # новое имя ноды; туннель переоткрывается под ним, на ноде ничего не меняется
 protoagent node ls
 protoagent node info <id>                        # те же шаги для известной ноды
 protoagent node-info                             # JSON {socket, proto, version}; зовёт `node add` по ssh
