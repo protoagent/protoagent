@@ -352,7 +352,7 @@ impl Geo {
     ) -> (Vec<u8>, u32) {
         let mut out = Vec::with_capacity(glyphs.size_hint().0 * GLYPH as usize);
         let mut count = 0;
-        let n = ATLAS as f32;
+        let n = atlas.size as f32;
         for g in glyphs {
             let cell = [
                 self.sx(g.x),
@@ -434,11 +434,19 @@ impl shader::Primitive for GridPrimitive {
         // same content, size and scale: frame buffers are already right
         if pane.key != Some(key) || pane.atlas_epoch != epoch {
             let rects = geo.rects(&self.frame.rects);
+            let mut start = epoch;
             let (mut glyphs, mut count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
-            // the atlas overflowed and was cleared mid-frame: uvs above may point at reused
-            // space. One more pass on the cleared atlas; if the pane alone does not fit, the
-            // glyphs past the end are dropped instead of clearing again (#212)
-            if p.atlas.epoch != epoch {
+            // the atlas overflowed and was cleared mid-frame: a bigger one holds this pane and
+            // the others, so they stop evicting each other every frame (#306)
+            while p.atlas.epoch != start && p.atlas.size < p.atlas.max {
+                p.atlas.grow(device);
+                start = p.atlas.epoch;
+                (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
+            }
+            // overflowed at the largest size: uvs above may point at reused space. One more
+            // pass on the cleared atlas; if the pane alone does not fit, the glyphs past the
+            // end are dropped instead of clearing again (#212)
+            if p.atlas.epoch != start {
                 p.atlas.no_clear = true;
                 (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
                 p.atlas.no_clear = false;
@@ -469,7 +477,7 @@ impl shader::Primitive for GridPrimitive {
             use super::prof::{ATLAS_FILL, ATLAS_GLYPHS, BUF_BYTES, R};
             let a = &p.atlas;
             ATLAS_GLYPHS.store((a.entries.len() + a.boxes.len()) as u64, R);
-            ATLAS_FILL.store(((a.shelf_y + a.shelf_h) as u64 * 1000) / ATLAS as u64, R);
+            ATLAS_FILL.store(((a.shelf_y + a.shelf_h) as u64 * 1000) / a.size as u64, R);
             let bytes = p.panes.values().map(PaneBufs::bytes).sum::<u64>();
             BUF_BYTES.store(bytes, R);
         }
@@ -591,9 +599,12 @@ impl PaneBufs {
 
 // ——— glyph atlas ———
 
-/// 1024² RGBA = 4 MB: four busy panes used ~400 glyphs, 2% of a 2048² atlas (16 MB);
-/// overflow clears and refills, so a rare glyph-heavy screen still fits.
+/// Starting side: 1024² RGBA = 4 MB; four busy panes used ~400 glyphs. A frame that
+/// overflows it doubles the texture (up to `ATLAS_MAX`) instead of clearing it every frame
+/// (#306); it never shrinks.
 const ATLAS: u32 = 1024;
+/// 4096² RGBA = 64 MB, or the device's limit if lower.
+const ATLAS_MAX: u32 = 4096;
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -612,6 +623,13 @@ struct Entry {
 struct Atlas {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    /// what `grow` rebuilds the bind group with
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// side of the square texture, px
+    size: u32,
+    /// `ATLAS_MAX` within the device's limit
+    max: u32,
     entries: HashMap<(char, Style), Option<Entry>>,
     /// `entries` for ASCII by style: most cells skip the SipHash lookup. None = not rasterized
     ascii: Box<[[Option<Option<Entry>>; 128]; 3]>,
@@ -642,6 +660,14 @@ impl Atlas {
             self.baseline = baseline(scale);
             self.clear();
         }
+    }
+
+    /// A texture twice the side, empty: every pane rebuilds its uvs (`epoch`).
+    fn grow(&mut self, device: &wgpu::Device) {
+        self.size = (self.size * 2).min(self.max);
+        (self.texture, self.bind_group) =
+            atlas_texture(device, &self.layout, &self.sampler, self.size);
+        self.clear();
     }
 
     fn clear(&mut self) {
@@ -822,14 +848,14 @@ impl Atlas {
     /// texture is full, unless `no_clear`.
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         let (w1, h1) = (w + 1, h + 1); // 1px gutter between glyphs
-        if w1 > ATLAS || h1 > ATLAS {
+        if w1 > self.size || h1 > self.size {
             return None;
         }
-        if self.shelf_x + w1 > ATLAS {
+        if self.shelf_x + w1 > self.size {
             self.shelf_y += self.shelf_h;
             (self.shelf_x, self.shelf_h) = (0, 0);
         }
-        if self.shelf_y + h1 > ATLAS {
+        if self.shelf_y + h1 > self.size {
             if self.no_clear {
                 self.refused = true;
                 return None;
@@ -971,25 +997,51 @@ fn pipeline(
     })
 }
 
+/// The atlas texture of side `size` and the bind group the glyph pipeline samples it with.
+fn atlas_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    size: u32,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("term atlas"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("term atlas"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, bind_group)
+}
+
 impl shader::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("term"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("term atlas"),
-            size: wgpu::Extent3d {
-                width: ATLAS,
-                height: ATLAS,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("term atlas"),
@@ -1019,22 +1071,7 @@ impl shader::Pipeline for Pipeline {
                 },
             ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("term atlas"),
-            layout: &bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let (texture, bind_group) = atlas_texture(device, &bind_layout, &sampler, ATLAS);
         let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("term rects"),
             bind_group_layouts: &[],
@@ -1067,6 +1104,10 @@ impl shader::Pipeline for Pipeline {
             atlas: Atlas {
                 texture,
                 bind_group,
+                layout: bind_layout,
+                sampler,
+                size: ATLAS,
+                max: ATLAS_MAX.min(device.limits().max_texture_dimension_2d),
                 entries: HashMap::new(),
                 ascii: Box::new([[None; 128]; 3]),
                 boxes: HashMap::new(),
@@ -1407,7 +1448,7 @@ mod tests {
         let atlas = &mut pipeline.atlas;
         atlas.set_scale(1.0);
         // full, and the retry pass may not clear it
-        atlas.shelf_y = ATLAS;
+        atlas.shelf_y = atlas.size;
         atlas.no_clear = true;
         assert!(atlas.get(&queue, 'a', Style::Regular).is_none());
         assert!(atlas.get_box(&queue, '─', 8, 16, 1).is_none());
@@ -1434,6 +1475,8 @@ mod tests {
         )
         .expect("device");
         let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        // the #212 path: no room to grow
+        pipeline.atlas.max = ATLAS;
         // CJK at 2x is ~30 px square: ~1500 fit the atlas, the screen has 2500 distinct ones
         let (cols, rows) = (100, 50);
         let text: String = (0..rows)
@@ -1446,7 +1489,9 @@ mod tests {
             .collect();
         let shared = Arc::new(Mutex::new(TermShared::new(cols, rows)));
         shared.lock().unwrap().feed(text.as_bytes());
-        let grid = Grid { shared };
+        let grid = Grid {
+            shared: Arc::clone(&shared),
+        };
         let size = Size::new(
             cols as f32 * cell_w() + 2.0 * PAD_X,
             rows as f32 * cell_h() + 2.0 * PAD_Y,
@@ -1472,6 +1517,22 @@ mod tests {
         );
         let pane = pipeline.panes.values().next().expect("pane");
         assert!(pane.glyph_count > 0);
+
+        // with room to grow the same screen fits a bigger atlas, and new output no longer
+        // clears it on every rebuild (#306, #331)
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+        assert!(pipeline.atlas.size > ATLAS, "grew");
+        let epoch = pipeline.atlas.epoch;
+        shared.lock().unwrap().feed(b"x");
+        let prim = <Grid as shader::Program<()>>::draw(
+            &grid,
+            &GridState::default(),
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+        assert_eq!(pipeline.atlas.epoch, epoch, "a rebuild keeps the atlas");
     }
 
     /// Parser-under-load benchmark; numbers live in terminal-render.md §9.
