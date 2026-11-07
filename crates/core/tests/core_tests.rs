@@ -70,6 +70,12 @@ fn detect_file_glob_new_file() {
     std::fs::write(d.join("zzz-other.jsonl"), b"{}\n").unwrap();
 
     let marker = protoagent_core::detect::snapshot(&profile, &proj.to_string_lossy());
+    let other = d.join("zzz-other.jsonl").to_string_lossy().to_string();
+    assert_eq!(
+        (marker.path.as_str(), marker.known.as_slice()),
+        (other.as_str(), &[other.clone()][..])
+    );
+    assert!(marker.time > 0);
 
     // агент создаёт jsonl, а чужая сессия в это время дописывает свой
     std::thread::sleep(std::time::Duration::from_millis(20));

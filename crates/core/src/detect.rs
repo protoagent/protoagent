@@ -19,22 +19,6 @@ fn claude_dir(workdir: &str) -> PathBuf {
     paths::claude_projects_dir().join(paths::claude_encode_path(workdir))
 }
 
-fn latest_jsonl(dir: &PathBuf) -> Option<(String, i64)> {
-    let mut best: Option<(String, i64)> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let mt = e.metadata().ok()?.modified().ok()?;
-        let t = mt.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i64;
-        if best.as_ref().map(|(_, bt)| t > *bt).unwrap_or(true) {
-            best = Some((p.to_string_lossy().to_string(), t));
-        }
-    }
-    best
-}
-
 /// (*.jsonl путь, mtime нс) в каталоге.
 fn jsonl_files(dir: &PathBuf) -> Vec<(String, i64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -77,8 +61,13 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     match profile.detect.kind {
         DetectKind::FileGlob => {
             let dir = claude_dir_for(profile, workdir);
-            let known = jsonl_files(&dir).into_iter().map(|(p, _)| p).collect();
-            let (path, time) = latest_jsonl(&dir).unwrap_or_default();
+            let files = jsonl_files(&dir);
+            let (path, time) = files
+                .iter()
+                .max_by_key(|(_, t)| *t)
+                .cloned()
+                .unwrap_or_default();
+            let known = files.into_iter().map(|(p, _)| p).collect();
             Marker {
                 kind: "file".into(),
                 path,
