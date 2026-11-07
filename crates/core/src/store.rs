@@ -238,7 +238,7 @@ impl Store {
     }
 
     fn path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{id}.json"))
+        assignment_file(&self.workdir, id)
     }
 
     /// Only the daemon writes assignments (clients go through `core::client::daemon`); tests may too.
@@ -378,6 +378,18 @@ pub struct ProjectInfo {
     pub name: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// The file of assignment `id` of the project at `workdir`.
+pub fn assignment_file(workdir: &Path, id: &str) -> PathBuf {
+    workdir.join(ASSIGNMENTS_DIR).join(format!("{id}.json"))
+}
+
+/// Assignment `id` read as is, creating nothing (`Store::open_in` makes the folders);
+/// None when the file is missing or unreadable.
+pub fn read_assignment(workdir: &Path, id: &str) -> Option<Assignment> {
+    let data = std::fs::read(assignment_file(workdir, id)).ok()?;
+    serde_json::from_slice(&data).ok()
 }
 
 pub fn project_info_path(workdir: &str) -> PathBuf {

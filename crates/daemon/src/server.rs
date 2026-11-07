@@ -4,7 +4,7 @@ use crate::registry::Status;
 use protoagent_core::github;
 use protoagent_protocol::{
     read_frame, read_json, write_frame, write_json, AttachEvent, Hello, HelloAck, Request,
-    Response, SessionInfo, WireRequest, PROTO_VERSION,
+    Response, WireRequest, PROTO_VERSION,
 };
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
@@ -217,16 +217,14 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
 
 fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
     match req {
-        Request::List => json_ok(serde_json::to_value(manager.list()).unwrap_or_default()),
-        Request::Health => json_ok(
-            serde_json::to_value(manager.reg.health(manager.daemon_pid)).unwrap_or_default(),
-        ),
+        Request::List => json_ok(manager.list()),
+        Request::Health => json_ok(manager.reg.health(manager.daemon_pid)),
         Request::Create {
             name,
             profile,
             workdir,
             env,
-        } => wrap(manager.create(&name, &profile, &workdir, None, env)),
+        } => answer(manager.create(&name, &profile, &workdir, None, env)),
         Request::Ensure {
             name,
             profile,
@@ -234,7 +232,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             session_id,
             env,
             fork_from,
-        } => wrap(match fork_from {
+        } => answer(match fork_from {
             Some(from) => manager.fork(&name, &profile, &workdir, &from, env),
             None => manager.ensure(&name, &profile, &workdir, session_id, env),
         }),
@@ -246,17 +244,13 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             message,
         } => wrap_ok(manager.notify(&name, kind, &message)),
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
-        Request::Artifacts { name } => match manager.artifacts(&name) {
-            Ok(v) => json_ok(v),
-            Err(e) => error_response(&e),
-        },
-        Request::Screen { name, lines } => match manager.reg.get(&name) {
-            Ok(s) => json_ok(
-                serde_json::to_value(s.screen.lock().unwrap().styled_tail(lines as usize))
-                    .unwrap_or_default(),
-            ),
-            Err(e) => error_response(&e),
-        },
+        Request::Artifacts { name } => answer(manager.artifacts(&name)),
+        Request::Screen { name, lines } => answer(
+            manager
+                .reg
+                .get(&name)
+                .map(|s| s.screen.lock().unwrap().styled_tail(lines as usize)),
+        ),
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => {
             let r = manager.restart(&name, profile);
@@ -287,37 +281,28 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::AssignmentDelete { workdir, key } => {
             wrap_assignment(manager, manager.assignment_delete(&workdir, &key))
         }
-        Request::Machine => json_ok(serde_json::to_value(machine(manager)).unwrap_or_default()),
-        Request::Projects => json_ok(
-            serde_json::to_value(protoagent_core::project::summaries(&manager.reg.home))
-                .unwrap_or_default(),
-        ),
-        Request::Project { workdir, open } => {
-            match protoagent_core::project::snapshot(&manager.reg.home, &workdir, open) {
-                Ok(s) => json_ok(serde_json::to_value(s).unwrap_or_default()),
-                Err(e) => error_response(&e),
-            }
-        }
-        Request::Assignments { workdir } => {
-            match protoagent_core::project::assignments(&manager.reg.home, &workdir) {
-                Ok(a) => json_ok(serde_json::to_value(a).unwrap_or_default()),
-                Err(e) => error_response(&e),
-            }
-        }
+        Request::Machine => json_ok(machine(manager)),
+        Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
+        Request::Project { workdir, open } => answer(protoagent_core::project::snapshot(
+            &manager.reg.home,
+            &workdir,
+            open,
+        )),
+        Request::Assignments { workdir } => answer(protoagent_core::project::assignments(
+            &manager.reg.home,
+            &workdir,
+        )),
         Request::Github {
             urls,
             heads,
             focused,
-        } => json_ok(
-            serde_json::to_value(github::poll(
-                &manager.github,
-                &manager.reg.home,
-                &urls,
-                &heads,
-                focused,
-            ))
-            .unwrap_or_default(),
-        ),
+        } => json_ok(github::poll(
+            &manager.github,
+            &manager.reg.home,
+            &urls,
+            &heads,
+            focused,
+        )),
         Request::GithubPr { url } => {
             gh_answer(with_github(manager, |c| github::pr_detail(c, &url)))
         }
@@ -336,14 +321,14 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::GithubCiLog { url, lines } => gh_answer(with_github(manager, |c| {
             github::ci_log(c, &url, lines as usize)
         })),
-        Request::Pipelines { workdir } => wrap_json(manager.pipelines(&workdir)),
+        Request::Pipelines { workdir } => answer(manager.pipelines(&workdir)),
         Request::RunStart {
             workdir,
             pipeline,
             task,
             trust,
-        } => wrap_json(manager.run_start(&workdir, &pipeline, &task, trust)),
-        Request::Runs { workdir } => wrap_json(manager.runs(&workdir)),
+        } => answer(manager.run_start(&workdir, &pipeline, &task, trust)),
+        Request::Runs { workdir } => answer(manager.runs(&workdir)),
         Request::RunAction {
             workdir,
             run,
@@ -369,14 +354,15 @@ fn with_github<T>(
 /// A GitHub action's result; the error is GitHub's (or the node's token problem) as text.
 fn gh_answer<T: serde::Serialize>(r: Result<T, String>) -> Response {
     match r {
-        Ok(v) => json_ok(serde_json::to_value(v).unwrap_or_default()),
+        Ok(v) => json_ok(v),
         Err(e) => err(0, &e),
     }
 }
 
-fn wrap(r: anyhow::Result<SessionInfo>) -> Response {
+/// A request's value as the answer's data, or its error with the error's code.
+fn answer<T: serde::Serialize>(r: anyhow::Result<T>) -> Response {
     match r {
-        Ok(info) => json_ok(serde_json::to_value(info).unwrap_or_default()),
+        Ok(v) => json_ok(v),
         Err(e) => error_response(&e),
     }
 }
@@ -387,17 +373,7 @@ fn wrap_assignment(
 ) -> Response {
     // a failed request may have written too (worktree added, session started)
     manager.reg.projects_changed();
-    match r {
-        Ok(a) => json_ok(serde_json::to_value(a).unwrap_or_default()),
-        Err(e) => error_response(&e),
-    }
-}
-
-fn wrap_json(r: anyhow::Result<serde_json::Value>) -> Response {
-    match r {
-        Ok(v) => json_ok(v),
-        Err(e) => error_response(&e),
-    }
+    answer(r)
 }
 
 /// `ok` or the error chain, for the daemon log.
@@ -441,10 +417,10 @@ fn err(id: u64, msg: &str) -> Response {
     }
 }
 
-fn json_ok(data: serde_json::Value) -> Response {
+fn json_ok(data: impl serde::Serialize) -> Response {
     Response {
         ok: true,
-        data: Some(data),
+        data: Some(serde_json::to_value(data).unwrap_or_default()),
         ..Default::default()
     }
 }

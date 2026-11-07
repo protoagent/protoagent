@@ -77,7 +77,7 @@ impl Session {
         logs_dir: &std::path::Path,
     ) -> Self {
         let workdir = PathBuf::from(&info.workdir);
-        let data = workdir.join(".protoagent").join("assignments");
+        let data = workdir.join(protoagent_core::store::ASSIGNMENTS_DIR);
         Self {
             name: name.to_string(),
             profile_name: profile_name.to_string(),
