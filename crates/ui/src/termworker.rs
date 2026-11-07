@@ -25,19 +25,19 @@ pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
     // a node's tunnel is down: typing is dropped, not buffered for a screen that will have
     // changed by the time it is back (FLEET-DESIGN decision 2; the pane's hold card says so)
     if matches!(cmd, TermCmd::Input(_)) && !crate::daemon::reachable(&session.node) {
-        debug(&format!(
-            "term_cmd {}: node down, input dropped",
-            session.id
-        ));
+        debug(|| format!("term_cmd {}: node down, input dropped", session.id));
         return;
     }
     let map = CMD_TX.lock().unwrap();
     let tx = map.as_ref().and_then(|m| m.get(session));
-    debug(&format!(
-        "term_cmd {}: worker={} {cmd:?}",
-        session.id,
-        tx.is_some()
-    ));
+    debug(|| {
+        format!(
+            "term_cmd {}: worker={} {}",
+            session.id,
+            tx.is_some(),
+            cmd_label(&cmd)
+        )
+    });
     if let Some(tx) = tx {
         if matches!(cmd, TermCmd::Input(_)) {
             termw::prof::key();
@@ -46,10 +46,20 @@ pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
     }
 }
 
-/// PROTOAGENT_UI_DEBUG=1 — трассировка ввода в stderr.
-pub fn debug(msg: &str) {
-    if std::env::var_os("PROTOAGENT_UI_DEBUG").is_some() {
-        eprintln!("[ui] {msg}");
+/// PROTOAGENT_UI_DEBUG=1 — трассировка ввода в stderr. The flag is read once, and `msg` is
+/// built only when it is on: callers format on every key and every paste.
+pub fn debug(msg: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("PROTOAGENT_UI_DEBUG").is_some()) {
+        eprintln!("[ui] {}", msg());
+    }
+}
+
+/// A command for the trace: an input's size, not a Debug dump of its bytes.
+fn cmd_label(cmd: &TermCmd) -> String {
+    match cmd {
+        TermCmd::Input(b) => format!("Input({} B)", b.len()),
+        c => format!("{c:?}"),
     }
 }
 
@@ -210,7 +220,7 @@ impl Worker {
     fn attach(&mut self) -> Phase {
         let c = self.daemon.connect();
         if let Err(e) = &c {
-            debug(&format!("{}: connect: {e:#}", self.key.id));
+            debug(|| format!("{}: connect: {e:#}", self.key.id));
         }
         let Ok(mut conn) = c else {
             self.lost = self.attached;
@@ -227,15 +237,12 @@ impl Worker {
             Ok(stream) => {
                 // back after a drop: once the tail is in, a toast says the screen is whole
                 self.restoring = std::mem::take(&mut self.lost).then_some((self.cursor, false));
-                debug(&format!(
-                    "{}: attached, restoring {:?}",
-                    self.key.id, self.restoring
-                ));
+                debug(|| format!("{}: attached, restoring {:?}", self.key.id, self.restoring));
                 self.attached = true;
                 Phase::Stream(stream, t_attach)
             }
             Err(e) => {
-                debug(&format!("{}: attach: {e:#}", self.key.id));
+                debug(|| format!("{}: attach: {e:#}", self.key.id));
                 attach_failed(
                     protoagent_protocol::is_not_found(&e),
                     self.attached,
@@ -306,7 +313,7 @@ impl Worker {
                     if let Some((from, gap)) = self.restoring.take() {
                         // a Gap: the output between the old cursor and now is not replayed
                         let skipped = if gap { offset.saturating_sub(from) } else { 0 };
-                        debug(&format!("{}: restored, {skipped} bytes skipped", key.id));
+                        debug(|| format!("{}: restored, {skipped} bytes skipped", key.id));
                         let _ = tx.send(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
                     }
                 }
@@ -330,7 +337,7 @@ impl Worker {
                 Ok(None) => {}
                 Err(_) => {
                     self.lost = true;
-                    debug(&format!("{}: attach stream lost", key.id));
+                    debug(|| format!("{}: attach stream lost", key.id));
                     let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Lost)));
                     break Phase::Backoff(RECONNECT);
                 }
@@ -438,6 +445,15 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_label_shows_an_input_size_not_its_bytes() {
+        assert_eq!(
+            cmd_label(&TermCmd::Input(vec![b'x'; 1 << 20])),
+            "Input(1048576 B)"
+        );
+        assert_eq!(cmd_label(&TermCmd::Wake), "Wake");
+    }
     use std::time::Duration;
 
     #[test]
