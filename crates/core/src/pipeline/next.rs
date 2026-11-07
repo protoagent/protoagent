@@ -4,8 +4,9 @@
 //! `next` never writes `Starting` / `Running`: the engine does, as it executes `CreateStep`
 //! (assignment id → `Starting`) and `OpenStep` (→ `Running { since: <its clock> }`).
 
+use super::spec::{find_role, AGENT_TIMEOUT, DEFAULT_MAX_ATTEMPTS, RUN_TIMEOUT};
 use super::{Action, Event, HistoryItem, Run, RunState, StepKind, StepState};
-use crate::roles::{claude_only, Role};
+use crate::roles::claude_only;
 use crate::time::secs;
 use protoagent_protocol::NewAssignment;
 
@@ -18,24 +19,17 @@ to `{run_dir}/handoff-{step}.md` and run `protoagent handoff`. If you cannot com
 pub const HANDOFF_ALLOW: &str = "Bash(protoagent handoff:*)";
 
 const HISTORY_CAP: usize = 500;
-const DEFAULT_MAX_ATTEMPTS: u32 = 3;
-const AGENT_TIMEOUT_SECS: i64 = 120 * 60;
-const RUN_TIMEOUT_SECS: i64 = 30 * 60;
 
 /// `<workdir>/.protoagent/runs/<run_id>`
 pub fn run_dir(run: &Run) -> String {
     format!("{}/.protoagent/runs/{}", run.workdir, run.id)
 }
 
-fn find_role<'a>(run: &'a Run, key: &str) -> Option<&'a Role> {
-    run.roles.iter().find(|r| r.id == key || r.name == key)
-}
-
 /// The prompt of agent step `step` (§3.2): its template with paths substituted, plus
 /// [`STEP_CONTRACT`]. Empty for run and gate steps.
 pub fn render_prompt(run: &Run, step: usize) -> String {
     let template = match &run.pipeline.steps[step].kind {
-        StepKind::Role { role } => find_role(run, role).map_or("", |r| r.prompt.as_str()),
+        StepKind::Role { role } => find_role(&run.roles, role).map_or("", |r| r.prompt.as_str()),
         StepKind::Agent { prompt, .. } => prompt.as_str(),
         StepKind::Run { .. } | StepKind::Gate { .. } => return String::new(),
     };
@@ -412,7 +406,7 @@ impl Step {
     fn spec(&self, i: usize) -> Option<NewAssignment> {
         let step = &self.r.pipeline.steps[i];
         let mut spec = match &step.kind {
-            StepKind::Role { role } => find_role(&self.r, role)?.assignment(),
+            StepKind::Role { role } => find_role(&self.r.roles, role)?.assignment(),
             StepKind::Agent {
                 agent,
                 args,
@@ -553,8 +547,8 @@ impl Step {
         let step = &self.r.pipeline.steps[self.r.cursor];
         let limit = match (step.timeout, &step.kind) {
             (Some(d), _) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-            (None, StepKind::Run { .. }) => RUN_TIMEOUT_SECS,
-            (None, _) => AGENT_TIMEOUT_SECS,
+            (None, StepKind::Run { .. }) => RUN_TIMEOUT.as_secs() as i64,
+            (None, _) => AGENT_TIMEOUT.as_secs() as i64,
         };
         if secs(&since).is_some_and(|s| now >= s.saturating_add(limit)) {
             self.acts.push(Action::Stop { assignment });

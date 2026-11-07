@@ -80,6 +80,17 @@ pub fn claude_subagents_dir(transcript: &Path) -> PathBuf {
     transcript.with_extension("").join("subagents")
 }
 
+/// An exclusive flock on `path` (created if missing); released when the file drops.
+pub(crate) fn lock_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 pub fn opencode_db_path() -> PathBuf {
     if let Ok(v) = std::env::var("XDG_DATA_HOME") {
         if !v.is_empty() {

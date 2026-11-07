@@ -124,8 +124,7 @@ pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
 
 /// Временная папка сессии Claude Code: `$TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>`.
 pub fn claude_tmp_dir(cwd: &str, session_id: &str) -> std::path::PathBuf {
-    // SAFETY: getuid cannot fail and touches no memory.
-    let uid = unsafe { libc::getuid() };
+    let uid = protoagent_sys::uid();
     std::env::temp_dir()
         .join(format!("claude-{uid}"))
         .join(crate::paths::claude_encode_path(cwd))

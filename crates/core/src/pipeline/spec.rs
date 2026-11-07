@@ -101,7 +101,15 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn find_role<'a>(roles: &'a [Role], key: &str) -> Option<&'a Role> {
+/// Attempts of a step with `on_fail` and no `max_attempts`.
+pub(crate) const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+/// `timeout` of an agent (or role) step without one.
+pub(crate) const AGENT_TIMEOUT: Duration = Duration::from_secs(120 * 60);
+/// `timeout` of a run step without one.
+pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// A role by id or name.
+pub(crate) fn find_role<'a>(roles: &'a [Role], key: &str) -> Option<&'a Role> {
     roles.iter().find(|r| r.id == key || r.name == key)
 }
 
@@ -176,14 +184,12 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
     let mut p: Pipeline = toml::Value::Table(table).try_into().map_err(toml_err)?;
     for s in &mut p.steps {
         if s.on_fail.is_some() && s.max_attempts.is_none() {
-            s.max_attempts = Some(3);
+            s.max_attempts = Some(DEFAULT_MAX_ATTEMPTS);
         }
         if s.timeout.is_none() {
             s.timeout = match s.kind {
-                StepKind::Role { .. } | StepKind::Agent { .. } => {
-                    Some(Duration::from_secs(120 * 60))
-                }
-                StepKind::Run { .. } => Some(Duration::from_secs(30 * 60)),
+                StepKind::Role { .. } | StepKind::Agent { .. } => Some(AGENT_TIMEOUT),
+                StepKind::Run { .. } => Some(RUN_TIMEOUT),
                 StepKind::Gate { .. } => None,
             };
         }

@@ -65,12 +65,6 @@ const REMOTE_TTL: u64 = 300;
 /// Clients name the checkouts: past this many, the ones not asked now are forgotten.
 const REMOTES_MAX: usize = 256;
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Answers from the cache after refreshing what `plan` says is due: PR / issue `urls` and the
 /// PRs opened from each (checkout dir, branch) of `heads`. Blocks for the network; the lock is
 /// not held meanwhile, and only one refresh runs at a time. `home` holds the disk cache.
@@ -81,7 +75,7 @@ pub fn poll(
     heads: &[protoagent_protocol::GithubHead],
     focused: bool,
 ) -> View {
-    let now = unix_now();
+    let now = crate::time::unix_now();
     let heads: Vec<_> = heads.iter().filter(|h| !h.branch.is_empty()).collect();
     // `git remote` runs outside the lock: other polls and the PR actions do not wait on it
     let due: BTreeSet<&str> = {

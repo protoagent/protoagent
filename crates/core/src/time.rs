@@ -1,5 +1,12 @@
 //! Time stamps: the daemon and the clients write RFC 3339 and compare unix seconds.
 
+/// Seconds since the Unix epoch (0 if the clock is before it).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// RFC 3339 (`2026-10-23T17:06:41+02:00`, `...Z`) → unix seconds.
 pub fn secs(s: &str) -> Option<i64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();

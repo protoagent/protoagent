@@ -58,6 +58,12 @@ pub fn peek_exited() -> std::io::Result<Option<i32>> {
     Ok((pid > 0).then_some(pid))
 }
 
+/// The real user id of this process.
+pub fn uid() -> u32 {
+    // SAFETY: getuid cannot fail and touches no memory.
+    unsafe { libc::getuid() }
+}
+
 /// Online CPU cores (not the process's affinity mask).
 pub fn cores() -> u32 {
     // SAFETY: sysconf only reads a system constant; no pointers involved.

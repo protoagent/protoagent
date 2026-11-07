@@ -10,9 +10,11 @@ protoagent-sys = { path = "../sys" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-libc = { workspace = true }
 regex = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+libc = { workspace = true }

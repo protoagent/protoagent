@@ -44,6 +44,25 @@ const ISSUE_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/is
 const MAX_ARTIFACTS: usize = 500;
 /// Ссылки из текста (до OSC 8) — мусор: склеенные слова, примеры из вывода.
 /// Остаются только гиперссылки терминала.
+/// The artifacts file tidied, with the kind of old files' links refined; true when that
+/// changed anything (the file is worth rewriting).
+fn read_artifacts(path: &std::path::Path) -> (Vec<Artifact>, bool) {
+    let (mut arts, mut dirty) = tidy(
+        std::fs::read(path)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default(),
+    );
+    // файлы старых версий: PR/issue записаны как link — уточняем вид
+    for a in arts.iter_mut().filter(|a| a.kind == "link") {
+        if link_kind(&a.text) != "link" {
+            a.kind = link_kind(&a.text).to_string();
+            dirty = true;
+        }
+    }
+    (arts, dirty)
+}
+
 fn tidy(arts: Vec<Artifact>) -> (Vec<Artifact>, bool) {
     let n = arts.len();
     let out: Vec<Artifact> = arts
@@ -173,19 +192,7 @@ impl Extractor {
             .into_iter()
             .map(|(r, k)| Ok((k, regex::Regex::new(&r)?)))
             .collect::<Result<Vec<_>>>()?;
-        let (mut artifacts, mut dirty) = tidy(
-            std::fs::read(&path)
-                .ok()
-                .and_then(|d| serde_json::from_slice(&d).ok())
-                .unwrap_or_default(),
-        );
-        // файлы старых версий: PR/issue записаны как link — уточняем вид
-        for a in artifacts.iter_mut().filter(|a| a.kind == "link") {
-            if link_kind(&a.text) != "link" {
-                a.kind = link_kind(&a.text).to_string();
-                dirty = true;
-            }
-        }
+        let (artifacts, dirty) = read_artifacts(&path);
         Ok(Self {
             set,
             kinds,
@@ -313,16 +320,7 @@ impl Extractor {
     /// Чтение артефактов из файла (для UI/протокола).
     /// Файлы старых версий: PR/issue записаны как link — вид уточняется на чтении.
     pub fn load_artifacts(path: PathBuf) -> Vec<Artifact> {
-        let (mut arts, _) = tidy(
-            std::fs::read(&path)
-                .ok()
-                .and_then(|d| serde_json::from_slice(&d).ok())
-                .unwrap_or_default(),
-        );
-        for a in arts.iter_mut().filter(|a| a.kind == "link") {
-            a.kind = link_kind(&a.text).to_string();
-        }
-        arts
+        read_artifacts(&path).0
     }
 
     /// Без экстракции (экстракция выключена в профиле).
