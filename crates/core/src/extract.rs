@@ -623,7 +623,7 @@ fn result_text(b: &serde_json::Value) -> String {
 }
 
 /// What the transcripts of one session tell.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scan {
     out: Vec<Artifact>,
     /// `owner/repo` by directory: `git remote` once per checkout
@@ -777,10 +777,21 @@ impl Scan {
         let Ok(data) = std::fs::read_to_string(path) else {
             return;
         };
-        // tool calls waiting for their result: id → (block, the line's cwd)
-        let mut calls: std::collections::HashMap<String, (serde_json::Value, String)> =
-            std::collections::HashMap::new();
-        let mut last_text: Option<(String, String)> = None;
+        let mut st = FileScan::default();
+        self.lines(&data, &mut st, answers);
+        self.end(st, answers);
+    }
+
+    /// The file ended: its last text is the answer of the turn.
+    fn end(&mut self, st: FileScan, answers: bool) {
+        if let Some((text, at)) = st.last_text.filter(|_| answers) {
+            self.answer(&text, &at);
+        }
+    }
+
+    /// Lines of one file, in order; `st` carries over to the lines appended after them.
+    fn lines(&mut self, data: &str, st: &mut FileScan, answers: bool) {
+        let FileScan { calls, last_text } = st;
         for line in data.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -790,18 +801,20 @@ impl Scan {
                 continue;
             }
             let ts = v["timestamp"].as_str().unwrap_or_default();
+            let single;
             let blocks = match &v["message"]["content"] {
                 serde_json::Value::String(s) => {
-                    vec![serde_json::json!({"type": "text", "text": s})]
+                    single = [serde_json::json!({"type": "text", "text": s})];
+                    &single[..]
                 }
-                serde_json::Value::Array(a) => a.clone(),
+                serde_json::Value::Array(a) => &a[..],
                 _ => continue,
             };
-            for b in &blocks {
+            for b in blocks {
                 match b["type"].as_str() {
                     Some("text") if role == "assistant" => {
                         let text = b["text"].as_str().unwrap_or_default();
-                        last_text = Some((text.to_string(), ts.to_string()));
+                        *last_text = Some((text.to_string(), ts.to_string()));
                     }
                     // a person spoke: the agent's turn is over
                     Some("text") => {
@@ -810,7 +823,7 @@ impl Scan {
                         }
                     }
                     Some("tool_use") => {
-                        last_text = None;
+                        *last_text = None;
                         let name = b["name"].as_str().unwrap_or_default();
                         let input = &b["input"];
                         if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
@@ -842,10 +855,74 @@ impl Scan {
                 }
             }
         }
-        if let Some((text, at)) = last_text.filter(|_| answers) {
-            self.answer(&text, &at);
-        }
     }
+}
+
+/// Where a file's scan stopped: what its next lines still need.
+#[derive(Clone, Default)]
+struct FileScan {
+    /// tool calls waiting for their result: id → (block, the line's cwd)
+    calls: std::collections::HashMap<String, (serde_json::Value, String)>,
+    /// the agent's last text so far, ts: the answer if no tool call follows
+    last_text: Option<(String, String)>,
+}
+
+/// A session's transcript scanned up to `offset`: a live one grows by a line per message
+/// and tens of MB are not re-read for each.
+#[derive(Clone, Default)]
+pub struct Transcript {
+    scan: Scan,
+    file: FileScan,
+    /// bytes of the main file consumed, up to its last complete line
+    offset: u64,
+}
+
+impl Transcript {
+    /// `transcript_artifacts`, reading only what was appended to `path` since the last call.
+    /// shortcut: subagent transcripts are re-read whole each call; they hang off the main
+    /// file's state (`last_repo`). Make them incremental if they grow as large.
+    pub fn update(&mut self, path: &std::path::Path) -> Vec<Artifact> {
+        use std::io::{Read, Seek};
+        let mut tail = Vec::new();
+        let read = std::fs::File::open(path).and_then(|mut f| {
+            if f.metadata()?.len() < self.offset {
+                *self = Self::default(); // rewritten, not appended to
+            }
+            f.seek(std::io::SeekFrom::Start(self.offset))?;
+            f.read_to_end(&mut tail)
+        });
+        if read.is_err() {
+            *self = Self::default();
+            tail.clear();
+        }
+        // a line still being written waits for its newline before it joins the checkpoint
+        let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        self.scan.lines(
+            &String::from_utf8_lossy(&tail[..done]),
+            &mut self.file,
+            true,
+        );
+        self.offset += done as u64;
+        let mut view = self.scan.clone();
+        let mut st = self.file.clone();
+        view.lines(&String::from_utf8_lossy(&tail[done..]), &mut st, true);
+        view.end(st, true);
+        for p in transcript_files(path).iter().skip(1) {
+            view.file(p, false);
+        }
+        view.out
+    }
+}
+
+/// `<session>.jsonl` first, then its subagents' transcripts in name order.
+pub fn transcript_files(path: &std::path::Path) -> Vec<PathBuf> {
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(path.with_extension("").join("subagents"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    subs.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
+    subs.sort();
+    subs.insert(0, path.to_path_buf());
+    subs
 }
 
 /// PRs, issues, links and edited files of a Claude Code session (`<session>.jsonl` and its
@@ -854,15 +931,5 @@ impl Scan {
 /// push. URLs in tool output and prose are quotes (fixtures, docs, other sessions). Links
 /// are those in the agent's final answer of a turn: what it handed to the user.
 pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
-    let mut scan = Scan::default();
-    scan.file(path, true);
-    let mut subs: Vec<PathBuf> = std::fs::read_dir(path.with_extension("").join("subagents"))
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    subs.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
-    subs.sort();
-    for p in subs {
-        scan.file(&p, false);
-    }
-    scan.out
+    Transcript::default().update(path)
 }
