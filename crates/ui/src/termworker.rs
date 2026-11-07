@@ -73,10 +73,15 @@ pub fn term_cmd(session: &SessionKey, cmd: TermCmd) {
 /// PROTOAGENT_UI_DEBUG=1: input traces to stderr. The flag is read once, and `msg` is
 /// built only when it is on: callers format on every key and every paste.
 pub fn debug(msg: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("PROTOAGENT_UI_DEBUG").is_some()) {
+    if debug_on() {
         eprintln!("[ui] {}", msg());
     }
+}
+
+/// PROTOAGENT_UI_DEBUG is set (read once).
+pub fn debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PROTOAGENT_UI_DEBUG").is_some())
 }
 
 /// A command for the trace: an input's size, not a Debug dump of its bytes.

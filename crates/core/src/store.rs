@@ -421,7 +421,7 @@ pub fn project_init(workdir: &str, name: &str, description: &str) -> Result<Proj
         name,
         description: description.into(),
     };
-    std::fs::create_dir_all(abs.join(".protoagent").join("assignments"))?;
+    std::fs::create_dir_all(abs.join(ASSIGNMENTS_DIR))?;
     ensure_gitignore(&abs)?;
     crate::paths::atomic_write(
         &project_info_path(&abs.to_string_lossy()),

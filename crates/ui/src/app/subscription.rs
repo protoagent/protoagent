@@ -76,7 +76,7 @@ impl App {
                 _ => None,
             }),
         ];
-        if std::env::var_os("PROTOAGENT_UI_DEBUG").is_some() {
+        if crate::termworker::debug_on() {
             subs.push(iced::event::listen_raw(|e, status, _| {
                 if let iced::Event::Keyboard(k) = &e {
                     debug(|| format!("raw {k:?} status={status:?}"));

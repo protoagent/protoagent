@@ -108,6 +108,12 @@ pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
     parse_remote(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// The `.git` (a folder, or a file in a worktree) of the checkout holding `dir`: here or in
+/// a parent, as git finds it.
+pub fn git_dot(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    dir.ancestors().map(|d| d.join(".git")).find(|g| g.exists())
+}
+
 /// Current branch of the checkout at `dir`; None when detached or not a git checkout.
 /// Reads `HEAD` itself (a snapshot asks for every session's folder): `.git` here or in a
 /// parent, as git finds it; a `.git` file (worktree, submodule) points at the real dir.
@@ -115,10 +121,7 @@ pub fn branch_of(dir: &std::path::Path) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
-    let dot = dir
-        .ancestors()
-        .map(|d| d.join(".git"))
-        .find(|g| g.exists())?;
+    let dot = git_dot(dir)?;
     let git_dir = if dot.is_file() {
         let text = std::fs::read_to_string(&dot).ok()?;
         let target = text.strip_prefix("gitdir:")?.trim();

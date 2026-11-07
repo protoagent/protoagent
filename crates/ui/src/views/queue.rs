@@ -22,8 +22,8 @@ use protoagent_protocol::{ScreenLine, Segment, TermColor};
 use protoagent_ui_lib::model::state_since;
 use protoagent_ui_lib::termw::indexed_color;
 use theme::{
-    CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M, SANS,
-    SCRIM, SP1, SP2, SP3, SP4, TERM_BG, TERM_FG, T_BODY, T_META,
+    DECOR, FG, FG_2, FG_3, H_CTL, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M, SANS, SCRIM,
+    SP1, SP2, SP3, SP4, TERM_BG, TERM_FG, T_BODY, T_META,
 };
 
 /// Screen rows fetched: enough for a long menu; `TERM_ROWS` of them are drawn.
@@ -314,13 +314,10 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
                     .size(T_BODY)
                     .padding([theme::SP_S, SP3])
                     .font(SANS)
+                    // the standard field without its focus line, with the DECOR selection
                     .style(|_, _| text_input::Style {
-                        background: Background::Color(CANVAS),
-                        border: edge(LINE_2, R_M),
-                        icon: FG_3,
-                        placeholder: FG_3,
-                        value: FG,
                         selection: DECOR,
+                        ..components::input_style(text_input::Status::Active)
                     }),
                 btn(
                     "Send",
