@@ -18,6 +18,12 @@ pub enum SessionMsg {
         project: ProjectKey,
         agent: String,
     },
+    /// a session just made in `project`: placed in the rail after `after`, then opened
+    Created {
+        project: ProjectKey,
+        session: SessionKey,
+        after: Option<String>,
+    },
     /// разговор из хранилища агента → задание с этим session id → терминал (resume)
     Adopt {
         project: ProjectKey,
@@ -66,6 +72,22 @@ pub enum SessionMsg {
 }
 
 impl App {
+    /// Id of the session the rail highlights, if it belongs to `project`.
+    fn current_in(&self, project: &ProjectKey) -> Option<String> {
+        let s = match self.screen {
+            Screen::Terminal => self.ws.focused_key(),
+            _ => self.selected.as_ref().map(|(_, s)| s),
+        }?;
+        let card = self
+            .node(&project.node)
+            .home
+            .cards
+            .iter()
+            .find(|c| c.key() == *project)?;
+        (s.node == project.node && card.assignments.iter().any(|a| a.id == s.id))
+            .then(|| s.id.clone())
+    }
+
     pub(crate) fn handle_sessions(&mut self, msg: SessionMsg) -> Task<Msg> {
         match msg {
             SessionMsg::Select { project, session } => {
@@ -108,6 +130,7 @@ impl App {
                 title,
                 fork,
             } => {
+                let after = self.current_in(&project);
                 let verb = if fork { "fork" } else { "resume" };
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
                 let args = self.launch.args(&agent);
@@ -126,17 +149,39 @@ impl App {
                             mem_max,
                         )
                     },
-                    move |r| open_new(&project, r),
+                    move |r| open_new(&project, after, r),
                 )
             }
             SessionMsg::NewAdhoc { project, agent } => {
+                let after = self.current_in(&project);
                 self.push_event(&format!("starting {agent}…"), None);
                 let (opts, d) = (self.launch.clone(), Daemon::for_node(&project.node));
                 let path = project.path.clone();
                 perform(
                     move || new_adhoc_session(&d, &path, &agent, opts),
-                    move |r| open_new(&project, r),
+                    move |r| open_new(&project, after, r),
                 )
+            }
+            SessionMsg::Created {
+                project,
+                session,
+                after,
+            } => {
+                let ids: Vec<String> = self
+                    .node(&project.node)
+                    .home
+                    .cards
+                    .iter()
+                    .find(|c| c.key() == project)
+                    .map(|c| data::ordered(&c.assignments, self.order.get(&project)))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| a.id.clone())
+                    .collect();
+                let ids = place_after(ids, &session.id, after.as_deref());
+                self.order.insert(project.clone(), ids);
+                persist::save_ui_state(&self.ui_state());
+                self.update(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             SessionMsg::Stop { project, session } => {
                 let name = self.name_of(&session);
@@ -327,17 +372,32 @@ impl App {
 
 /// A session just created or adopted on `project`'s node: open its terminal. The daemon
 /// answers (id, workdir); the terminal's project is that workdir, as before the keys.
-fn open_new(project: &ProjectKey, r: anyhow::Result<(String, String)>) -> Msg {
+fn open_new(
+    project: &ProjectKey,
+    after: Option<String>,
+    r: anyhow::Result<(String, String)>,
+) -> Msg {
     match r {
-        Ok((id, path)) => Msg::Session(SessionMsg::OpenTerminal {
+        Ok((id, path)) => Msg::Session(SessionMsg::Created {
             session: project.session(id),
             project: ProjectKey {
                 node: project.node.clone(),
                 path,
             },
+            after,
         }),
         Err(e) => Msg::Done(Err(format!("{e:#}")), None),
     }
+}
+
+/// `ids` with `new` right after `after`; at the end when `after` is not in `ids`.
+fn place_after(mut ids: Vec<String>, new: &str, after: Option<&str>) -> Vec<String> {
+    ids.retain(|x| x != new);
+    let at = after
+        .and_then(|a| ids.iter().position(|x| x == a))
+        .map_or(ids.len(), |i| i + 1);
+    ids.insert(at, new.to_string());
+    ids
 }
 
 /// The item `d` steps from `cur` in `list`, wrapping; no current item: the first (or last).
@@ -491,6 +551,30 @@ fn has_failed(sessions: &[protoagent_protocol::SessionInfo], name: &str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_session_goes_after_the_current_one() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let abc = ids(&["a", "b", "c"]);
+        assert_eq!(
+            place_after(abc.clone(), "n", Some("b")),
+            ids(&["a", "b", "n", "c"])
+        );
+        assert_eq!(
+            place_after(abc.clone(), "n", None),
+            ids(&["a", "b", "c", "n"])
+        );
+        // the current one is in another project: the end
+        assert_eq!(
+            place_after(abc.clone(), "n", Some("x")),
+            ids(&["a", "b", "c", "n"])
+        );
+        // a refreshed card already lists the new one: no duplicate
+        assert_eq!(
+            place_after(ids(&["a", "n", "b"]), "n", Some("b")),
+            ids(&["a", "b", "n"])
+        );
+    }
 
     #[test]
     fn only_a_failed_session_skips_ensure() {
