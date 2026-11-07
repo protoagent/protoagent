@@ -655,6 +655,12 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
         .is_some_and(|d| d.code.as_deref() == Some(ERR_NOT_FOUND))
 }
 
+/// The daemon could not parse the request: an older build that does not know this action.
+pub fn is_unknown_request(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.is_none() && d.message.contains("unknown variant"))
+}
+
 /// События на attach-соединении (JSON-фреймы).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
