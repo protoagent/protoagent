@@ -31,8 +31,8 @@ pub struct Extractor {
     set: RegexSet,
     kinds: Vec<(String, regex::Regex)>, // (kind, тот же паттерн, что в set)
     buf: String,
-    /// незавершённая OSC-последовательность с конца прошлого куска вывода
-    osc: Vec<u8>,
+    /// OSC sequences of the output: hyperlinks here, notifications for `feed_notify`
+    osc: OscNotify,
     artifacts: Vec<Artifact>,
     path: PathBuf,
     dirty: bool,
@@ -121,20 +121,11 @@ fn osc_bodies(data: &[u8]) -> (Vec<&[u8]>, Vec<u8>) {
     (out, tail)
 }
 
-/// URL гиперссылок OSC 8 (`ESC ] 8 ; params ; URL BEL|ST`) в `data`.
-/// Возвращает найденные URL и хвост с незавершённой последовательностью.
-fn osc8_links(data: &[u8]) -> (Vec<String>, Vec<u8>) {
-    let (bodies, tail) = osc_bodies(data);
-    let links = bodies
-        .iter()
-        .filter_map(|b| b.strip_prefix(b"8;"))
-        .filter_map(|b| {
-            let seq = String::from_utf8_lossy(b);
-            let (_, url) = seq.split_once(';')?;
-            (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
-        })
-        .collect();
-    (links, tail)
+/// The URL of an OSC 8 hyperlink body (`8 ; params ; URL`).
+fn osc8_url(body: &[u8]) -> Option<String> {
+    let seq = String::from_utf8_lossy(body.strip_prefix(b"8;")?);
+    let (_, url) = seq.split_once(';')?;
+    (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
 }
 
 /// Desktop notifications agents send as OSC 9 (iTerm2), 99 (kitty) or 777 (urxvt). alacritty
@@ -147,12 +138,28 @@ pub struct OscNotify {
 impl OscNotify {
     /// Feeds a chunk of output; returns the text of the last notification in it (may be "").
     pub fn feed(&mut self, data: &[u8]) -> Option<String> {
-        let mut raw = std::mem::take(&mut self.tail);
-        raw.extend_from_slice(data);
-        let (bodies, tail) = osc_bodies(&raw);
-        let found = bodies.iter().rev().find_map(|b| notification(b));
-        self.tail = tail;
+        let mut found = None;
+        self.scan(data, |b| {
+            if let Some(n) = notification(b) {
+                found = Some(n);
+            }
+        });
         found
+    }
+
+    /// Calls `each` with the body of every OSC sequence completed by `data`.
+    fn scan(&mut self, data: &[u8], each: impl FnMut(&[u8])) {
+        let joined;
+        // the chunk is copied only to finish a sequence the previous one cut
+        let raw = if self.tail.is_empty() {
+            data
+        } else {
+            joined = [std::mem::take(&mut self.tail).as_slice(), data].concat();
+            &joined[..]
+        };
+        let (bodies, tail) = osc_bodies(raw);
+        bodies.into_iter().for_each(each);
+        self.tail = tail;
     }
 }
 
@@ -197,7 +204,7 @@ impl Extractor {
             set,
             kinds,
             buf: String::new(),
-            osc: Vec::new(),
+            osc: OscNotify::default(),
             artifacts,
             path,
             dirty,
@@ -208,13 +215,23 @@ impl Extractor {
     /// true — появился новый артефакт (его стоит сразу сбросить на диск:
     /// агент мог напечатать ссылку и замолчать).
     pub fn feed(&mut self, data: &[u8]) -> bool {
+        self.feed_notify(data).0
+    }
+
+    /// `feed`, plus the text of the last desktop notification in `data` (`OscNotify`):
+    /// one OSC pass serves both.
+    pub fn feed_notify(&mut self, data: &[u8]) -> (bool, Option<String>) {
+        let (mut links, mut note) = (Vec::new(), None);
+        self.osc.scan(data, |b| {
+            if let Some(u) = osc8_url(b) {
+                links.push(u);
+            } else if let Some(n) = notification(b) {
+                note = Some(n);
+            }
+        });
         if self.set.is_empty() {
-            return false;
+            return (false, note);
         }
-        let mut raw = std::mem::take(&mut self.osc);
-        raw.extend_from_slice(data);
-        let (links, tail) = osc8_links(&raw);
-        self.osc = tail;
         let mut added = false;
         if !links.is_empty() {
             let found = links
@@ -226,16 +243,20 @@ impl Extractor {
                 .collect();
             added |= self.record(found, true);
         }
-        let text = strip_ansi(data);
-        self.buf.push_str(&text);
-        while let Some(pos) = self.buf.find(['\n', '\r']) {
-            let line: String = self.buf.drain(..=pos).collect();
-            added |= self.scan_line(line.trim_end());
+        // lines are sliced out of the buffer, not copied; it is taken for `scan_line(&mut self)`
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.push_str(&strip_ansi(data));
+        let mut start = 0;
+        while let Some(off) = buf[start..].find(['\n', '\r']) {
+            added |= self.scan_line(buf[start..start + off].trim_end());
+            start += off + 1;
         }
-        if self.buf.chars().count() > MAX_LINE {
-            self.buf.clear(); // слишком длинная строка без \n — сброс
+        buf.drain(..start);
+        if buf.len() > MAX_LINE {
+            buf.clear(); // слишком длинная строка без \n — сброс
         }
-        added
+        self.buf = buf;
+        (added, note)
     }
 
     fn scan_line(&mut self, line: &str) -> bool {
@@ -329,7 +350,7 @@ impl Extractor {
             set: RegexSet::empty(),
             kinds: Vec::new(),
             buf: String::new(),
-            osc: Vec::new(),
+            osc: OscNotify::default(),
             artifacts: Vec::new(),
             path,
             dirty: false,
@@ -415,7 +436,7 @@ pub fn strip_ansi(data: &[u8]) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// `https://github.com/o/r/pull/7[/files|#x|?y]` → (kind, the URL without the tail). A URL
