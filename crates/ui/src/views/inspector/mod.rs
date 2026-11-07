@@ -80,7 +80,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     ))
     .padding([SP2, SP4]);
 
-    let arts: Vec<&UiArtifact> = p.artifacts.iter().filter(|x| x.assign == a.id).collect();
+    let arts: Vec<&UiArtifact> = p.artifacts_of(&a.id).collect();
     // PR artifacts are counted through `prs`; the rest are plain rows
     let mut others: Vec<&UiArtifact> = arts
         .iter()

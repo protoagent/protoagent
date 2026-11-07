@@ -32,7 +32,10 @@ pub struct ProjectState {
     pub info: ProjectInfo,
     pub assignments: Vec<Assignment>,
     pub daemon_status: Vec<SessionInfo>,
+    /// write it with `set_artifacts`, which keeps `artifacts_by_assign` in step
     pub artifacts: Vec<UiArtifact>,
+    /// indices into `artifacts` by assignment id: rows ask for their session's PRs every frame
+    pub artifacts_by_assign: HashMap<String, Vec<usize>>,
     /// пик памяти по заданию (КБ): максимум из stats.json и живого значения демона
     pub peaks: HashMap<String, u64>,
     /// CPU (мс) завершённых запусков задания из stats.json
@@ -104,6 +107,31 @@ impl ProjectState {
         }
     }
     /// One of the five session states for the status dot and the state word.
+    pub fn set_artifacts(&mut self, artifacts: Vec<UiArtifact>) {
+        self.artifacts_by_assign.clear();
+        for (i, x) in artifacts.iter().enumerate() {
+            self.artifacts_by_assign
+                .entry(x.assign.clone())
+                .or_default()
+                .push(i);
+        }
+        self.artifacts = artifacts;
+    }
+
+    /// The artifacts of assignment `id`, without scanning the others.
+    pub fn artifacts_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a UiArtifact> {
+        // no index: `artifacts` was set directly; a scan is slow but still right
+        let scan = self.artifacts_by_assign.is_empty() && !self.artifacts.is_empty();
+        let indexed = (!scan)
+            .then(|| self.artifacts_by_assign.get(id))
+            .flatten()
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.artifacts[i]);
+        let scanned = (self.artifacts.iter()).filter(move |x| scan && x.assign == id);
+        indexed.chain(scanned)
+    }
+
     pub fn dot_status(&self, a: &Assignment) -> SessionState {
         session_state(self.info_of(&a.id), self.review.contains(&a.id))
     }
@@ -299,13 +327,12 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
             name: p.name,
         })
         .collect();
-    Ok(ProjectState {
+    let mut state = ProjectState {
         node: d.node().clone(),
         path: snap.path,
         info: snap.info,
         assignments: snap.assignments,
         daemon_status: Vec::new(), // filled from the daemon watch (`set_sessions`)
-        artifacts: snap.artifacts,
         peaks: snap.peaks,
         cpu_hist: snap.cpu_hist,
         data_bytes: snap.data_bytes,
@@ -323,7 +350,10 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         },
         runs: snap.runs,
         pipelines: snap.pipelines,
-    })
+        ..Default::default()
+    };
+    state.set_artifacts(snap.artifacts);
+    Ok(state)
 }
 
 /// Разговоры агентов в этой папке, которых нет среди заданий (свежие первыми).
@@ -469,6 +499,33 @@ pub fn flat_sessions<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifacts_of_uses_the_index_and_falls_back_to_a_scan() {
+        let art = |assign: &str, url: &str| UiArtifact {
+            assign: assign.into(),
+            url: url.into(),
+            ..Default::default()
+        };
+        let urls = |p: &ProjectState, id| {
+            p.artifacts_of(id)
+                .map(|x| x.url.clone())
+                .collect::<Vec<_>>()
+        };
+        let list = vec![art("a", "1"), art("b", "2"), art("a", "3")];
+        let mut p = ProjectState::default();
+        p.set_artifacts(list.clone());
+        assert_eq!(urls(&p, "a"), ["1", "3"]);
+        assert_eq!(urls(&p, "b"), ["2"]);
+        assert!(urls(&p, "c").is_empty());
+        // set directly, without the index: same answer
+        let direct = ProjectState {
+            artifacts: list,
+            ..Default::default()
+        };
+        assert_eq!(urls(&direct, "a"), ["1", "3"]);
+        assert!(urls(&ProjectState::default(), "a").is_empty());
+    }
 
     #[test]
     fn ago_is_compact() {

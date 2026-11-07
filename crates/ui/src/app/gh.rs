@@ -84,18 +84,22 @@ impl App {
             .is_some_and(github::Entry::missing)
     }
 
-    /// Artifacts of the projects of `node` opened in this window.
-    fn node_artifacts<'a>(&'a self, node: &'a NodeId) -> impl Iterator<Item = &'a UiArtifact> {
+    /// Artifacts of session `id` in the projects of `node` opened in this window.
+    fn node_artifacts<'a>(
+        &'a self,
+        node: &'a NodeId,
+        id: &'a str,
+    ) -> impl Iterator<Item = &'a UiArtifact> {
         (self.states.iter())
             .filter(move |(k, _)| k.node == *node)
-            .flat_map(|(_, p)| &p.artifacts)
+            .flat_map(move |(_, p)| p.artifacts_of(id))
     }
 
     /// `github::classify` with what the artifacts of session `a` (of `node`) know about `s`.
     pub fn pr_class(&self, node: &NodeId, a: &Assignment, s: &Status) -> github::Class {
         let created = self
-            .node_artifacts(node)
-            .any(|x| x.assign == a.id && x.created && x.url == s.url);
+            .node_artifacts(node, &a.id)
+            .any(|x| x.created && x.url == s.url);
         let login = self.gh(node).login();
         github::classify(s, login, &a.branch, &a.created_at, created)
     }
@@ -106,8 +110,8 @@ impl App {
         let gh = self.gh(node);
         let head = gh.head(a).map(|t| t.key());
         let urls = self
-            .node_artifacts(node)
-            .filter(|x| x.assign == a.id && (x.kind == "pr" || x.kind == "issue"))
+            .node_artifacts(node, &a.id)
+            .filter(|x| x.kind == "pr" || x.kind == "issue")
             .map(|x| x.url.clone());
         let mut out: Vec<&Status> = Vec::new();
         for key in head.into_iter().chain(urls) {
@@ -182,8 +186,9 @@ impl App {
             .collect();
         // shortcut: artifacts only of projects opened in this window (`states`); loading
         // every project's artifacts belongs to the Today screen (stage 10)
-        let urls: Vec<String> = self
-            .node_artifacts(node)
+        let urls: Vec<String> = (self.states.iter())
+            .filter(|(k, _)| k.node == *node)
+            .flat_map(|(_, p)| &p.artifacts)
             .filter(|x| x.kind == "pr" || x.kind == "issue")
             .map(|x| x.url.clone())
             .collect();

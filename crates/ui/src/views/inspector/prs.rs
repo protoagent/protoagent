@@ -118,11 +118,7 @@ pub(super) fn pr_area<'a>(
 /// No authored PR to show: an error, loading, or an empty state.
 fn no_own_prs<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, prs: &[Pr<'a>]) -> El<'a> {
     // a PR artifact not fetched yet, or GitHub not connected yet
-    let pr_art = || {
-        p.artifacts
-            .iter()
-            .filter(|x| x.assign == a.id && x.kind == "pr")
-    };
+    let pr_art = || p.artifacts_of(&a.id).filter(|x| x.kind == "pr");
     let node = &p.key().node;
     let pending = pr_art().any(|x| app.gh_status(node, &x.url).is_none());
     let has_pr_art = pr_art().next().is_some();
