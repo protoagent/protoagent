@@ -54,6 +54,8 @@ pub fn session_view(
         ram: info
             .filter(|i| i.rss_kb > 0)
             .map_or_else(String::new, |i| mb(i.rss_kb)),
+        role: !a.role.is_empty(),
+        looping: info.is_some_and(|i| i.loop_active),
     }
 }
 

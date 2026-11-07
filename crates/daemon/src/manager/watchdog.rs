@@ -69,6 +69,7 @@ impl Manager {
                 for tick in 0u64..=u64::MAX {
                     let mut tmp_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
+                    let mut loop_jobs = Vec::new();
                     {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
                         // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
@@ -120,6 +121,11 @@ impl Manager {
                                     &info.agent_session_id,
                                 );
                                 tmp_jobs.push((Arc::clone(s), dir));
+                                let t = protoagent_core::stats::claude_transcript(
+                                    info.cwd(),
+                                    &info.agent_session_id,
+                                );
+                                loop_jobs.push((Arc::clone(s), t));
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
@@ -142,6 +148,16 @@ impl Manager {
                             info.tmp_bytes = n;
                             info.tmp_dir = dir.display().to_string();
                         }
+                    }
+                    for (s, t) in loop_jobs {
+                        let idle = std::fs::metadata(&t)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|m| m.elapsed().ok())
+                            .unwrap_or_default();
+                        let on = std::fs::read_to_string(&t)
+                            .is_ok_and(|x| protoagent_core::stats::loop_active(&x, idle));
+                        s.info.lock().unwrap().loop_active = on;
                     }
                     for (s, dir) in sub_jobs {
                         let (total, active) =

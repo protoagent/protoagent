@@ -155,6 +155,9 @@ pub struct SessionInfo {
     pub subagents_total: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_active: u64,
+    /// a Claude Code `/loop` (cron or self-paced wakeup) is scheduled in this session
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loop_active: bool,
 }
 
 impl SessionInfo {
@@ -166,6 +169,10 @@ impl SessionInfo {
             &self.cwd
         }
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(v: &u64) -> bool {

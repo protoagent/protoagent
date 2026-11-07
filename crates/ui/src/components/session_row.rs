@@ -39,6 +39,10 @@ pub struct SessionView {
     /// CPU, % of the whole machine
     pub cpu: f32,
     pub ram: String,
+    /// started from a role (`roles.json`)
+    pub role: bool,
+    /// a `/loop` is scheduled in it
+    pub looping: bool,
 }
 
 /// Row context: selection, Ctrl number, right slot and the messages.
@@ -114,6 +118,7 @@ pub fn session_row<'a, M: Clone + 'a>(
             let r = row![
                 m,
                 fit(s.name.clone(), T_BODY, FG, SANS),
+                badges(s),
                 t(age.to_string(), T_META, FG_2),
                 num
             ]
@@ -235,6 +240,18 @@ fn sel_bar<'a, M: 'a>(content: Element<'a, M>, on: bool) -> Element<'a, M> {
     ]
     .height(Length::Shrink)
     .into()
+}
+
+/// Role and loop marks after the name; nothing when neither applies.
+fn badges<'a, M: 'a>(s: &SessionView) -> Element<'a, M> {
+    let mut r = row![].spacing(SP1).align_y(Alignment::Center);
+    if s.role {
+        r = r.push(super::oi("person", FG_3, 12.0));
+    }
+    if s.looping {
+        r = r.push(super::oi("sync", FG_2, 12.0));
+    }
+    r.into()
 }
 
 #[cfg(test)]

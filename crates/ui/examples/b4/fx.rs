@@ -81,6 +81,8 @@ impl Session {
             sub: self.sub,
             cpu: self.cpu as f32 / CORES as f32,
             ram: self.ram.into(),
+            role: false,
+            looping: false,
         }
     }
 }
