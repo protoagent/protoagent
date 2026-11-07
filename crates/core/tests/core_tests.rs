@@ -759,6 +759,14 @@ fn transcript_proves_prs_by_what_the_session_did() {
         r#"{"number":7,"html_url":"https://github.com/acme/app/pull/7"}"#,
         false,
     ));
+    // a read-side PR tool: the PR comes from its arguments (owner, repo, pull_number)
+    l.extend(tool(
+        "k",
+        "mcp__github__get_pull_request",
+        serde_json::json!({"owner":"acme","repo":"app","pull_number":8,"body":"x"}),
+        "{}",
+        false,
+    ));
     let got: Vec<(String, bool)> = urls(&l).into_iter().map(|(_, u, c)| (u, c)).collect();
     assert_eq!(
         got,
@@ -770,6 +778,7 @@ fn transcript_proves_prs_by_what_the_session_did() {
             (pr(5), false),
             (pr(6), false),
             (pr(7), true),
+            (pr(8), false),
         ]
     );
 }
