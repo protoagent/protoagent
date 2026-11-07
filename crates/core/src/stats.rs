@@ -158,13 +158,6 @@ pub fn subagent_counts(dir: &std::path::Path, active_within: std::time::Duration
     (total, active)
 }
 
-/// Transcript of a Claude Code session: `<claude projects>/<encoded cwd>/<session id>.jsonl`.
-pub fn claude_transcript(cwd: &str, session_id: &str) -> std::path::PathBuf {
-    crate::paths::claude_projects_dir()
-        .join(crate::paths::claude_encode_path(cwd))
-        .join(format!("{session_id}.jsonl"))
-}
-
 /// Whether the session has a live `/loop`: a recurring `CronCreate` not deleted, or a pending
 /// `ScheduleWakeup` (last one not `stop`, its wake time plus 10 min not yet past `mtime`→now).
 /// shortcut: counts creates − deletes instead of matching cron ids; match ids if one

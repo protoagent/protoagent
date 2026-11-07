@@ -76,14 +76,17 @@ impl Manager {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        let session = Arc::new(Session::new(
-            name,
-            &profile.name,
-            &cmdline,
-            info,
-            Some(child),
-            &self.reg.logs_dir,
-        ));
+        let session = Arc::new(Session {
+            detect_dir: profile.detect.dir.clone(),
+            ..Session::new(
+                name,
+                &profile.name,
+                &cmdline,
+                info,
+                Some(child),
+                &self.reg.logs_dir,
+            )
+        });
 
         if let Some(child) = session.child.lock().unwrap().as_ref() {
             self.spawn_reader(&session, child, profile)?;

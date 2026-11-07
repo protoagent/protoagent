@@ -99,14 +99,21 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
 }
 
 fn claude_dir_for(profile: &Profile, workdir: &str) -> PathBuf {
-    if profile.detect.dir.is_empty() {
-        return paths::claude_project_dir(workdir);
+    claude_dir(&profile.detect.dir, workdir)
+}
+
+/// Claude's conversation folder for `cwd` under a profile's `detect.dir` template
+/// (`{dir_dash}` = the encoded cwd); an empty template is Claude's default folder.
+pub fn claude_dir(template: &str, cwd: &str) -> PathBuf {
+    if template.is_empty() {
+        return paths::claude_project_dir(cwd);
     }
-    let d = profile
-        .detect
-        .dir
-        .replace("{dir_dash}", &paths::claude_encode_path(workdir));
-    PathBuf::from(d)
+    PathBuf::from(template.replace("{dir_dash}", &paths::claude_encode_path(cwd)))
+}
+
+/// The transcript of conversation `session_id` in `cwd` under a `detect.dir` template.
+pub fn claude_transcript(template: &str, cwd: &str, session_id: &str) -> PathBuf {
+    claude_dir(template, cwd).join(format!("{session_id}.jsonl"))
 }
 
 /// Поиск нового session id после запуска.Poll с таймаутом.
