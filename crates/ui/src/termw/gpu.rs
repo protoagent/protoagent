@@ -629,6 +629,8 @@ struct Atlas {
     epoch: u64,
     /// a full atlas drops new glyphs instead of clearing: the retry pass of `prepare`
     no_clear: bool,
+    /// the last `alloc` was refused by `no_clear`: that glyph is not cached as missing
+    refused: bool,
 }
 
 impl Atlas {
@@ -660,9 +662,13 @@ impl Atlas {
             return *e;
         }
         let t = std::time::Instant::now();
+        self.refused = false;
         let e = self.rasterize(queue, c, style);
         super::prof::add(&super::prof::RASTER_NS, t);
         super::prof::RASTERS.fetch_add(1, super::prof::R);
+        if self.refused {
+            return e; // no room now, not "no glyph": tried again once the atlas has space
+        }
         self.entries.insert((c, style), e);
         if let Some((s, i)) = ascii {
             self.ascii[s][i] = Some(e);
@@ -676,6 +682,7 @@ impl Atlas {
         if let Some(e) = self.boxes.get(&(c, w, h)) {
             return *e;
         }
+        self.refused = false;
         let e = super::boxdraw::render(c, w, h, t).and_then(|mask| {
             let rgba: Vec<u8> = mask.iter().flat_map(|&a| [255, 255, 255, a]).collect();
             let (u, v) = self.alloc(w, h)?;
@@ -690,7 +697,9 @@ impl Atlas {
                 color: false,
             })
         });
-        self.boxes.insert((c, w, h), e);
+        if !self.refused {
+            self.boxes.insert((c, w, h), e);
+        }
         e
     }
 
@@ -822,6 +831,7 @@ impl Atlas {
         }
         if self.shelf_y + h1 > ATLAS {
             if self.no_clear {
+                self.refused = true;
                 return None;
             }
             self.clear();
@@ -1069,6 +1079,7 @@ impl shader::Pipeline for Pipeline {
                 scaler: swash::scale::ScaleContext::new(),
                 epoch: 0,
                 no_clear: false,
+                refused: false,
             },
             panes: HashMap::new(),
             linear: format.is_srgb(),
@@ -1374,6 +1385,38 @@ mod tests {
             99,
             "the cursor moved"
         );
+    }
+
+    /// A glyph refused by the `no_clear` retry pass is not cached as missing: it shows once
+    /// the atlas has room again (#305). Skipped without a wgpu adapter.
+    #[test]
+    fn a_glyph_refused_for_space_is_not_cached_as_missing() {
+        use shader::Pipeline as _;
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = iced::futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) else {
+            eprintln!("no wgpu adapter, skipped");
+            return;
+        };
+        let (device, queue) = iced::futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("device");
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let atlas = &mut pipeline.atlas;
+        atlas.set_scale(1.0);
+        // full, and the retry pass may not clear it
+        atlas.shelf_y = ATLAS;
+        atlas.no_clear = true;
+        assert!(atlas.get(&queue, 'a', Style::Regular).is_none());
+        assert!(atlas.get_box(&queue, '─', 8, 16, 1).is_none());
+        assert!(atlas.ascii[Style::Regular as usize]['a' as usize].is_none());
+        assert!(!atlas.entries.contains_key(&('a', Style::Regular)));
+        assert!(!atlas.boxes.contains_key(&('─', 8, 16)));
+        // the next normal frame clears the full atlas and gets the glyph
+        atlas.no_clear = false;
+        assert!(atlas.get(&queue, 'a', Style::Regular).is_some());
     }
 
     #[test]
