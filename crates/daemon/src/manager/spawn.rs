@@ -18,9 +18,8 @@ impl Manager {
             }
         }
 
-        let assignment = std::fs::read(self.session_dir(workdir).join(format!("{name}.json")))
-            .ok()
-            .and_then(|d| serde_json::from_slice::<Assignment>(&d).ok());
+        let assignment =
+            protoagent_core::store::read_assignment(std::path::Path::new(workdir), name);
         // `workdir` keys the assignment file; the agent (and its conversation store) lives in cwd
         let cwd = assignment
             .as_ref()

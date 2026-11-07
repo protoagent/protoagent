@@ -152,12 +152,8 @@ impl Manager {
             let info = s.snapshot();
             // задание — источник правды: удалено → не поднимаем; id берём оттуда,
             // если демон его не знал (sessions.json от старых версий)
-            let file = PathBuf::from(&info.workdir)
-                .join(".protoagent/assignments")
-                .join(format!("{name}.json"));
-            let Some(a) = std::fs::read(&file).ok().and_then(|d| {
-                serde_json::from_slice::<protoagent_core::store::Assignment>(&d).ok()
-            }) else {
+            let workdir = std::path::Path::new(&info.workdir);
+            let Some(a) = protoagent_core::store::read_assignment(workdir, name) else {
                 eprintln!("[daemon] resume {name}: assignment file gone, skipped");
                 continue;
             };
@@ -203,12 +199,6 @@ impl Manager {
         let bytes: Arc<[u8]> = serde_json::to_vec(&update).unwrap_or_default().into();
         *cache = Some((gen, Arc::clone(&bytes)));
         bytes
-    }
-
-    fn session_dir(&self, workdir: &str) -> PathBuf {
-        PathBuf::from(workdir)
-            .join(".protoagent")
-            .join("assignments")
     }
 
     pub fn create(
