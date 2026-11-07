@@ -204,8 +204,10 @@ pub fn job_log(client: &Client, pr_url: &str, job: u64) -> Result<String, String
 /// The last `lines` lines as safe terminal input. A log is untrusted: without ESC and other
 /// control characters it can neither end the bracketed paste nor drive the terminal.
 pub fn log_tail(log: &str, lines: usize) -> String {
-    let ansi = regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid regex");
-    let clean = ansi.replace_all(log, "");
+    static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid regex")
+    });
+    let clean = ANSI.replace_all(log, "");
     let all: Vec<&str> = clean.lines().collect();
     all[all.len().saturating_sub(lines)..]
         .join("\n")
