@@ -8,7 +8,8 @@ pub struct PtyChild {
     pub pid: i32,
     terminate: Box<dyn Fn() + Send + Sync>,
     force_kill: Box<dyn Fn() + Send + Sync>,
-    pub done: Arc<std::sync::atomic::AtomicBool>,
+    /// the reader saw EOF and the session is finalized (`set_done`, `wait_done`)
+    done: (Mutex<bool>, std::sync::Condvar),
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
 }
@@ -71,10 +72,26 @@ impl PtyChild {
             pid,
             terminate,
             force_kill,
-            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            done: Default::default(),
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
         }))
+    }
+
+    pub fn set_done(&self) {
+        *self.done.0.lock().unwrap() = true;
+        self.done.1.notify_all();
+    }
+
+    /// Waits up to `timeout` for `set_done`; true once it happened.
+    pub fn wait_done(&self, timeout: std::time::Duration) -> bool {
+        let done = self.done.0.lock().unwrap();
+        *self
+            .done
+            .1
+            .wait_timeout_while(done, timeout, |d| !*d)
+            .unwrap()
+            .0
     }
 
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {

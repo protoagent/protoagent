@@ -66,6 +66,7 @@ pub fn run() -> anyhow::Result<()> {
     }
     let was_running = manager.load_persisted();
     manager.start_background_tasks();
+    prime_cpu();
     let listener = UnixListener::bind(&sock)?;
     {
         // после bind: клиенты уже могут подключаться, ensure сериализован
@@ -446,25 +447,21 @@ fn json_ok(data: serde_json::Value) -> Response {
 /// resent (stats tick every second), except as a heartbeat after a quiet spell — the failed
 /// write is how a client that went away ends this thread.
 fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
-    let mut seen = 0;
-    let mut last = Vec::new();
+    let mut seen = manager.reg.generation();
+    let mut last: Option<Arc<[u8]>> = None;
     loop {
-        let update = protoagent_protocol::SessionsUpdate {
-            sessions: manager.list(),
-            projects_gen: Some(manager.reg.projects_gen()),
-        };
-        let bytes = serde_json::to_vec(&update).unwrap_or_default();
-        if bytes != last {
+        let bytes = manager.watch_update(seen);
+        if last.as_ref() != Some(&bytes) {
             if write_frame(w, &bytes, false).is_err() {
                 return;
             }
-            last = bytes;
+            last = Some(bytes);
         }
         let now = manager
             .reg
             .wait_change(seen, std::time::Duration::from_secs(5));
         if now == seen {
-            last.clear(); // quiet for 5 s: resend as a heartbeat
+            last = None; // quiet for 5 s: resend as a heartbeat
         }
         seen = now;
     }
@@ -671,19 +668,19 @@ struct ResizeMsg {
     rows: u16,
 }
 
-/// CPU ticks `(busy, total)` of the previous `machine` call: cpu_pct averages since then.
+/// CPU ticks `(busy, total)` of the previous `machine` call (or of the daemon start, see
+/// `prime_cpu`): cpu_pct averages since then.
 static LAST_CPU: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
 
+/// Gives the first `machine` call something to average over without sleeping.
+pub fn prime_cpu() {
+    *LAST_CPU.lock().unwrap() = protoagent_sys::cpu_ticks();
+}
+
 fn machine(manager: &Manager) -> protoagent_protocol::Machine {
-    let mut now = protoagent_sys::cpu_ticks();
-    let mut prev = LAST_CPU.lock().unwrap().take();
-    if prev.is_none() {
-        // the first call has nothing to average over: measure for a second
-        prev = now;
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        now = protoagent_sys::cpu_ticks();
-    }
-    *LAST_CPU.lock().unwrap() = now;
+    let now = protoagent_sys::cpu_ticks();
+    // one swap under the lock: concurrent calls each get a distinct interval
+    let prev = std::mem::replace(&mut *LAST_CPU.lock().unwrap(), now);
     let cpu_pct = match (prev, now) {
         (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
             (b1.saturating_sub(b0) as f32 * 100.0 / (t1 - t0) as f32).clamp(0.0, 100.0)

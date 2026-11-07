@@ -13,7 +13,7 @@ fn machine_stats_are_sane() {
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     common::listen(&manager, &sock);
     let mut conn = Connection::connect_to(&sock).unwrap();
-    // the first call measures CPU over ~1 s, the second averages since the first
+    // unprimed (no `run`): the first call reports 0, the second averages since the first
     for _ in 0..2 {
         let m = protoagent_core::client::daemon::machine(&mut conn).unwrap();
         assert!((0.0..=100.0).contains(&m.cpu_pct), "{m:?}");
