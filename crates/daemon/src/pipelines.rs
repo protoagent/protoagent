@@ -415,20 +415,21 @@ impl Engine {
 
     /// Writes `run` when anything but `now` changed: a tick does not touch the disk.
     fn save(&mut self, path: &Path, run: Run) {
-        let changed = self.active.get(path).is_none_or(|old| {
-            let mut old = old.clone();
+        // the replaced run is ours now: compare it in place instead of cloning
+        let old = self.active.insert(path.to_path_buf(), run);
+        let run = &self.active[path];
+        let changed = old.is_none_or(|mut old| {
             old.now.clone_from(&run.now);
-            old != run
+            old != *run
         });
         if changed {
-            let res = serde_json::to_vec_pretty(&run)
+            let res = serde_json::to_vec_pretty(run)
                 .map_err(anyhow::Error::from)
                 .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
             if let Err(e) = res {
                 eprintln!("[engine] write {}: {e:#}", path.display());
             }
         }
-        self.active.insert(path.to_path_buf(), run);
     }
 
     fn save_index(&self) {
