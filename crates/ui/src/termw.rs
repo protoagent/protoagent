@@ -8,10 +8,10 @@
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::Processor;
 use iced::event::Status;
 use iced::mouse::{self, Button, Cursor};
 use iced::widget::canvas::{self, Event};
@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod boxdraw;
+mod frame;
 pub mod gpu;
 pub mod input;
 
@@ -84,10 +85,6 @@ pub const SCROLLBACK: usize = 10_000;
 
 const BG: Color = crate::theme::TERM_BG;
 const FG: Color = crate::theme::TERM_FG;
-const SELECTION: Color = Color {
-    a: 0.32,
-    ..crate::theme::RUN
-};
 
 #[derive(Default)]
 pub struct NoListener;
@@ -214,7 +211,7 @@ impl TermShared {
     pub fn expire_sync(&mut self) -> bool {
         if self.sync_deadline().is_some_and(|t| t <= Instant::now()) {
             self.parser.stop_sync(&mut self.term);
-            self.gen = self.gen.wrapping_add(1);
+            self.touch();
             return true;
         }
         false
@@ -225,7 +222,7 @@ impl TermShared {
         self.parser.advance(&mut self.term, data);
         prof::add(&prof::FEED_NS, t);
         prof::FEED_BYTES.fetch_add(data.len() as u64, prof::R);
-        self.gen = self.gen.wrapping_add(1);
+        self.touch();
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -732,105 +729,6 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
     }
 }
 
-/// Viewport cell as parsed: colors resolve outside the lock.
-#[derive(Clone, Copy)]
-struct SnapCell {
-    point: GPoint,
-    c: char,
-    fg: VtColor,
-    bg: VtColor,
-    flags: Flags,
-}
-
-/// Copy of the visible grid: taken under the `TermShared` lock, the frame is built from it
-/// without the lock. The cell buffer is reused between frames.
-#[derive(Default)]
-struct Snapshot {
-    cells: Vec<SnapCell>,
-    selection: Option<SelectionRange>,
-    display_offset: i32,
-}
-
-impl Snapshot {
-    fn capture(&mut self, s: &TermShared, rows: usize) {
-        let rc = s.term.renderable_content();
-        self.display_offset = rc.display_offset as i32;
-        self.selection = rc.selection;
-        self.cells.clear();
-        for indexed in rc.display_iter {
-            let point = indexed.point;
-            let vrow = point.line.0 + self.display_offset;
-            if vrow < 0 || vrow as usize >= rows {
-                continue;
-            }
-            let cell = indexed.cell;
-            self.cells.push(SnapCell {
-                point,
-                c: cell.c,
-                fg: cell.fg,
-                bg: cell.bg,
-                flags: cell.flags,
-            });
-        }
-    }
-}
-
-/// Adjacent cells of one style.
-#[derive(Clone, Copy)]
-struct Run {
-    col: usize,
-    len: usize,
-    fg: Color,
-    bg: Color,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-}
-
-impl Run {
-    /// One-cell run and the character to draw.
-    fn of(cell: &SnapCell, selection: Option<SelectionRange>) -> (Self, char) {
-        let (mut fg, mut bg) = (
-            color_of(&cell.fg, true, cell.flags.contains(Flags::DIM)),
-            color_of(&cell.bg, false, false),
-        );
-        if cell.flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if selection.is_some_and(|r| r.contains(cell.point)) {
-            bg = blend(bg, SELECTION);
-        }
-        let c = if cell.flags.contains(Flags::HIDDEN) {
-            ' '
-        } else {
-            cell.c
-        };
-        let run = Self {
-            col: cell.point.column.0,
-            len: 1,
-            fg,
-            bg,
-            bold: cell.flags.contains(Flags::BOLD),
-            italic: cell.flags.contains(Flags::ITALIC),
-            underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
-            strike: cell.flags.contains(Flags::STRIKEOUT),
-        };
-        (run, c)
-    }
-
-    /// `next` (one cell) continues this run.
-    fn joins(&self, next: &Self) -> bool {
-        self.fg == next.fg
-            && self.bg == next.bg
-            && self.bold == next.bold
-            && self.italic == next.italic
-            && self.underline == next.underline
-            && self.strike == next.strike
-            && self.col + self.len == next.col
-    }
-}
-
 fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
     let display_offset = s.term.grid().display_offset() as i32;
     // ссылка под курсором (Ctrl): подчёркивание
@@ -858,16 +756,6 @@ fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
             Size::new(4.0, h),
             crate::theme::FG_3,
         );
-    }
-}
-
-fn blend(under: Color, over: Color) -> Color {
-    let a = over.a;
-    Color {
-        r: under.r * (1.0 - a) + over.r * a,
-        g: under.g * (1.0 - a) + over.g * a,
-        b: under.b * (1.0 - a) + over.b * a,
-        a: 1.0,
     }
 }
 
@@ -1094,19 +982,6 @@ mod tests {
     }
 }
 
-fn color_of(c: &VtColor, is_fg: bool, dim: bool) -> Color {
-    let base = match c {
-        VtColor::Named(n) => named_color(*n, is_fg),
-        VtColor::Spec(rgb) => Color::from_rgb8(rgb.r, rgb.g, rgb.b),
-        VtColor::Indexed(i) => indexed_color(*i),
-    };
-    if dim {
-        Color::from_rgba(base.r * 0.6, base.g * 0.6, base.b * 0.6, base.a)
-    } else {
-        base
-    }
-}
-
 pub fn indexed_color(i: u8) -> Color {
     match i {
         0..=15 => crate::theme::ANSI[i as usize],
@@ -1121,49 +996,6 @@ pub fn indexed_color(i: u8) -> Color {
             let v = 8 + (i - 232) * 10;
             Color::from_rgb8(v, v, v)
         }
-    }
-}
-
-fn named_color(n: NamedColor, is_fg: bool) -> Color {
-    use crate::theme::ANSI;
-    use NamedColor::*;
-    let dim = |c: Color| Color::from_rgba(c.r * 0.66, c.g * 0.66, c.b * 0.66, c.a);
-    match n {
-        Foreground | BrightForeground => FG,
-        DimForeground => dim(FG),
-        Background => {
-            if is_fg {
-                FG
-            } else {
-                BG
-            }
-        }
-        Cursor => FG,
-        // 0–7 обычные, 8–15 яркие — та же таблица, что и для индексов
-        Black => ANSI[0],
-        Red => ANSI[1],
-        Green => ANSI[2],
-        Yellow => ANSI[3],
-        Blue => ANSI[4],
-        Magenta => ANSI[5],
-        Cyan => ANSI[6],
-        White => ANSI[7],
-        BrightBlack => ANSI[8],
-        BrightRed => ANSI[9],
-        BrightGreen => ANSI[10],
-        BrightYellow => ANSI[11],
-        BrightBlue => ANSI[12],
-        BrightMagenta => ANSI[13],
-        BrightCyan => ANSI[14],
-        BrightWhite => ANSI[15],
-        DimBlack => dim(ANSI[0]),
-        DimRed => dim(ANSI[1]),
-        DimGreen => dim(ANSI[2]),
-        DimYellow => dim(ANSI[3]),
-        DimBlue => dim(ANSI[4]),
-        DimMagenta => dim(ANSI[5]),
-        DimCyan => dim(ANSI[6]),
-        DimWhite => dim(ANSI[7]),
     }
 }
 
@@ -1316,7 +1148,7 @@ pub mod prof {
         } else {
             let n = w.key_lat_us.len() as u64;
             let avg = w.key_lat_us.iter().sum::<u64>() / n;
-            let max = *w.key_lat_us.iter().max().unwrap();
+            let max = *w.key_lat_us.iter().max().expect("non-empty: checked above");
             format!(
                 " | key→frame n={n} avg={:.1}ms max={:.1}ms",
                 avg as f64 / 1e3,
