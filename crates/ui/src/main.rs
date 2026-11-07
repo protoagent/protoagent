@@ -431,6 +431,11 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        // up to once a frame per printing pane, only to redraw: it changes no App state, so the
+        // tail below (review sync, sync_overlay, terminal locks, ui.json) would recompute the same
+        if let Msg::Term(TermMsg::Output(_)) = msg {
+            return Task::none();
+        }
         let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
         let mut task = self.handle(msg);
         if tick {
@@ -749,6 +754,21 @@ mod tests {
         assert_eq!(app.saved, before, "not written yet");
         let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
         assert_eq!(app.saved, app.ui_state(), "the next Tick writes it");
+    }
+
+    /// A terminal's Output skips the update tail; the next message still runs it.
+    #[test]
+    fn term_output_skips_the_update_tail() {
+        let mut app = App::default();
+        let n = app.local_node();
+        n.gh.review = ["a".to_string()].into();
+        let _ = app.update(Msg::Term(TermMsg::Output(SessionKey::local("a"))));
+        assert!(app.local_node().live.review.is_empty(), "no tail on Output");
+        let _ = app.update(Msg::Noop);
+        assert!(
+            app.local_node().live.review.contains("a"),
+            "the next message syncs"
+        );
     }
 
     #[test]
