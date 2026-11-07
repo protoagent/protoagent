@@ -251,24 +251,32 @@ fn transcript_path(a: &Assignment) -> Option<std::path::PathBuf> {
 /// Artifacts from the Claude transcript of `a` (and its subagents'), re-read only when one
 /// of the files changes and then only past what was read before; None = no transcript.
 fn transcript_artifacts(a: &Assignment) -> Option<Vec<crate::extract::Artifact>> {
+    cached_artifacts(&transcript_path(a)?)
+}
+
+/// `transcript_artifacts` of the transcript at `path`, cached per path.
+fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
-    type Mtimes = Vec<Option<std::time::SystemTime>>;
-    type Cache = HashMap<std::path::PathBuf, (Mtimes, Transcript, Vec<Artifact>)>;
+    // (mtime, size) per file: an append in the same mtime tick still changes the size
+    type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
+    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
-    let path = transcript_path(a)?;
-    let mtimes: Mtimes = crate::extract::transcript_files(&path)
+    let stamps: Stamps = crate::extract::transcript_files(path)
         .iter()
-        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        })
         .collect();
-    mtimes[0]?; // the main transcript comes first and is always there
+    stamps[0]?; // the main transcript comes first and is always there
     let mut cache = CACHE.lock().unwrap();
     let (seen, t, arts) = cache
         .get_or_insert_with(HashMap::new)
-        .entry(path.clone())
+        .entry(path.to_path_buf())
         .or_default();
-    if *seen != mtimes {
-        *arts = t.update(&path);
-        *seen = mtimes;
+    if *seen != stamps {
+        *arts = t.update(path);
+        *seen = stamps;
     }
     Some(arts.clone())
 }
@@ -336,6 +344,64 @@ fn collect_extras(store: &Store, assignments: &[Assignment]) -> Extras {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One Claude transcript line that edits `file` (a `file` artifact).
+    fn edit(file: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"assistant","timestamp":"t","message":{"content":[
+                {"type":"tool_use","id":file,"name":"Edit","input":{"file_path":file}}]}})
+        )
+    }
+
+    fn files(path: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = cached_artifacts(path)
+            .expect("transcript")
+            .into_iter()
+            .map(|a| a.text)
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The cache sees a subagent's transcript, an append within the same mtime, and a
+    /// replaced (renamed over) main file that is no shorter (#307).
+    #[test]
+    fn transcript_cache_notices_subagents_same_mtime_appends_and_rewrites() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("pa-tcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("s.jsonl");
+        let subs = crate::paths::claude_subagents_dir(&path);
+        std::fs::create_dir_all(&subs).expect("mkdir");
+        std::fs::write(&path, edit("/a")).expect("write");
+        assert_eq!(files(&path), ["/a"]);
+
+        std::fs::write(subs.join("agent-1.jsonl"), edit("/sub")).expect("write");
+        assert_eq!(files(&path), ["/a", "/sub"], "a subagent's transcript");
+
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        f.write_all(edit("/b").as_bytes()).expect("append");
+        f.set_modified(mtime).expect("same mtime");
+        drop(f);
+        assert_eq!(
+            files(&path),
+            ["/a", "/b", "/sub"],
+            "an append in the same mtime"
+        );
+
+        let tmp = dir.join("s.tmp");
+        std::fs::write(&tmp, edit("/c") + &edit("/d") + &edit("/e")).expect("write");
+        std::fs::rename(&tmp, &path).expect("rename");
+        assert_eq!(files(&path), ["/c", "/d", "/e", "/sub"], "a longer rewrite");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 
     #[test]
     fn git_tree_is_found_from_a_subfolder_and_a_worktree_file() {
