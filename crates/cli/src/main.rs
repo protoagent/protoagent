@@ -208,11 +208,12 @@ fn handoff(blocked: Option<String>) -> Result<()> {
 
 /// An old daemon cannot parse pipeline requests: say what to do instead of serde's text.
 fn pipeline_err(e: anyhow::Error) -> anyhow::Error {
-    match e.downcast_ref::<protoagent_protocol::DaemonError>() {
-        Some(d) if d.code.is_none() && d.message.contains("unknown variant") => anyhow::anyhow!(
+    if protoagent_protocol::is_unknown_request(&e) {
+        anyhow::anyhow!(
             "this daemon does not know pipelines; update it with `protoagent daemon --restart`"
-        ),
-        _ => e,
+        )
+    } else {
+        e
     }
 }
 

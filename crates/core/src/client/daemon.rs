@@ -90,14 +90,18 @@ pub fn project(conn: &mut Connection, workdir: &str, open: bool) -> Result<Proje
     )
 }
 
-/// The assignments of one project, read by the daemon; see `Request::Assignments`.
+/// The assignments of one project, read by the daemon; see `Request::Assignments`. A daemon
+/// older than that request (a remote node not updated yet) is asked for the whole project.
 pub fn assignments(conn: &mut Connection, workdir: &str) -> Result<Vec<crate::store::Assignment>> {
-    call_as(
-        conn,
-        &Request::Assignments {
-            workdir: workdir.into(),
-        },
-    )
+    let req = Request::Assignments {
+        workdir: workdir.into(),
+    };
+    match call_as(conn, &req) {
+        Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+            Ok(project(conn, workdir, false)?.assignments)
+        }
+        r => r,
+    }
 }
 
 /// GitHub status computed by the node with its own token; see `Request::Github`.
@@ -209,4 +213,60 @@ pub fn delete_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Res
             key: key.into(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response, PROTO_VERSION};
+
+    /// A daemon from before `Request::Assignments` rejects it; the project request still
+    /// lists the assignments (#309).
+    #[test]
+    fn assignments_fall_back_to_the_project_on_an_older_daemon() {
+        let dir = std::env::temp_dir().join(format!("pa-old-daemon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _: Hello = read_json(&mut s).expect("hello");
+            let ack = HelloAck {
+                proto: PROTO_VERSION,
+                server: "old".into(),
+            };
+            write_json(&mut s, &ack).expect("ack");
+            // what an old daemon's serde says, with id 0 since it could not read the id
+            let _: serde_json::Value = read_json(&mut s).expect("assignments request");
+            let unknown = Response {
+                error: Some("unknown variant `assignments`".into()),
+                ..Default::default()
+            };
+            write_json(&mut s, &unknown).expect("error");
+            let req: serde_json::Value = read_json(&mut s).expect("project request");
+            assert_eq!(req["action"], "project");
+            let snap = ProjectSnapshot {
+                assignments: vec![Assignment {
+                    id: "a1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let ok = Response {
+                id: req["id"].as_u64().expect("id"),
+                ok: true,
+                data: Some(serde_json::to_value(snap).expect("json")),
+                ..Default::default()
+            };
+            write_json(&mut s, &ok).expect("answer");
+        });
+        let mut conn = Connection::connect_to(&sock).expect("connect");
+        let got = assignments(&mut conn, "/w").expect("assignments");
+        assert_eq!(
+            got.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["a1"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
