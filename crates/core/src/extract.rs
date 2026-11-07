@@ -354,6 +354,21 @@ impl Extractor {
     pub fn artifacts(&self) -> &[Artifact] {
         &self.artifacts
     }
+
+    /// The session's saved log has been fed through the extractor once: later output reaches
+    /// it live, so the history is not rescanned on every start.
+    pub fn history_scanned(&self) -> bool {
+        history_marker(&self.path).exists()
+    }
+
+    pub fn mark_history_scanned(&self) -> std::io::Result<()> {
+        std::fs::write(history_marker(&self.path), b"")
+    }
+}
+
+/// `<id>.extracted.scanned` next to `<id>.extracted.json`: the log history was scanned.
+pub fn history_marker(extracted: &std::path::Path) -> PathBuf {
+    extracted.with_extension("scanned")
 }
 
 /// Удаление ANSI escape-последовательностей (state machine).
