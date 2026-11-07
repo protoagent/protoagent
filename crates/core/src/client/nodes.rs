@@ -301,14 +301,19 @@ struct NodesFile {
     nodes: Vec<Node>,
 }
 
-pub(crate) fn validate(n: &Node) -> Result<()> {
-    let id_ok = (1..=64).contains(&n.id.len())
-        && n.id != LOCAL
-        && !n.id.starts_with(['-', '.'])
-        && n.id
+/// A node id: 1–64 of `A-Za-z0-9-_.`, not `local`, not starting with `-` or `.` (it names the
+/// tunnel's socket file and goes to `--node`).
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id != LOCAL
+        && !id.starts_with(['-', '.'])
+        && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-    if !id_ok {
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub(crate) fn validate(n: &Node) -> Result<()> {
+    if !valid_id(&n.id) {
         bail!("bad node id {:?}", n.id);
     }
     let host_ok = (1..=253).contains(&n.host.len())
@@ -380,6 +385,22 @@ pub fn add(home: &Path, node: Node) -> Result<()> {
         bail!("node {:?} already exists; remove it first", old.id);
     }
     nodes.push(node);
+    write(home, nodes)
+}
+
+/// Gives node `id` a new id. A tunnel follows `nodes.json`: the old one closes, a new one opens
+/// under the new id; nothing on the node changes.
+pub fn rename(home: &Path, id: &str, new_id: &str) -> Result<()> {
+    if !valid_id(new_id) {
+        bail!("bad node id {new_id:?}: 1–64 of letters, digits, - _ .");
+    }
+    let _lock = lock(home)?;
+    let mut nodes = list(home)?;
+    if nodes.iter().any(|n| n.id == new_id) {
+        bail!("node {new_id:?} already exists");
+    }
+    let n = (nodes.iter_mut().find(|n| n.id == id)).with_context(|| format!("no node {id:?}"))?;
+    n.id = new_id.into();
     write(home, nodes)
 }
 

@@ -25,6 +25,7 @@ pub enum FleetMsg {
     RemoveConfirm(NodeId),
     AddOpen,
     AddHost(String),
+    AddName(String),
     AddPick(usize),
     AddTest,
     AddStep(u64, Step, Result<String, String>),
@@ -55,6 +56,8 @@ pub enum Dialog {
 #[derive(Debug, Clone, Default)]
 pub struct AddNode {
     pub host: String,
+    /// the node id typed by the user; empty: derived from the host
+    pub name: String,
     /// `~/.ssh/config` hosts: (alias, "user@host · port N")
     pub suggestions: Vec<(String, String)>,
     pub sel: Option<usize>,
@@ -63,6 +66,16 @@ pub struct AddNode {
     pub testing: bool,
     pub steps: Vec<(Step, Result<String, String>)>,
     pub result: Option<Result<Node, NodeState>>,
+}
+
+impl AddNode {
+    /// The id the node is saved under.
+    pub fn id(&self) -> String {
+        match self.name.trim() {
+            "" => fleet::id_for(&self.host),
+            n => n.to_string(),
+        }
+    }
 }
 
 /// A row of the new-session dialog: a project on a node.
@@ -282,6 +295,11 @@ impl App {
                     a.testing = false;
                 }
             }
+            FleetMsg::AddName(n) => {
+                if let Some(Dialog::Add(a)) = &mut self.fl.dialog {
+                    a.name = n;
+                }
+            }
             FleetMsg::AddPick(i) => {
                 let pick = match &self.fl.dialog {
                     Some(Dialog::Add(a)) => a.suggestions.get(i).map(|s| s.0.clone()),
@@ -302,7 +320,7 @@ impl App {
                 a.testing = true;
                 a.steps.clear();
                 a.result = None;
-                return run_check(a.gen, fleet::id_for(&a.host), a.host.clone());
+                return run_check(a.gen, a.id(), a.host.clone());
             }
             FleetMsg::AddStep(gen, step, r) => {
                 if let Some(Dialog::Add(a)) = &mut self.fl.dialog {
@@ -320,15 +338,19 @@ impl App {
                 }
             }
             FleetMsg::AddSave => {
-                let Some(Dialog::Add(AddNode {
-                    result: Some(Ok(node)),
-                    ..
-                })) = &self.fl.dialog
-                else {
+                let Some(Dialog::Add(a)) = &self.fl.dialog else {
                     return Task::none();
                 };
+                let (Some(Ok(node)), None) = (&a.result, self.add_id_problem(a)) else {
+                    return Task::none();
+                };
+                // the check ran under the id of that moment; the name may have changed since
+                let node = Node {
+                    id: a.id(),
+                    ..node.clone()
+                };
                 let id = NodeId::new(&node.id);
-                match nodes::add(crate::home(), node.clone()) {
+                match nodes::add(crate::home(), node) {
                     Ok(()) => {
                         self.fl.dialog = None;
                         self.push_event(&format!("added node {id}"), None);
@@ -430,6 +452,18 @@ impl App {
             FleetMsg::ToastClose => self.fl.toast = None,
         }
         Task::none()
+    }
+
+    /// Why the add dialog's name cannot be saved, if it cannot.
+    pub fn add_id_problem(&self, a: &AddNode) -> Option<&'static str> {
+        let id = a.id();
+        if !nodes::valid_id(&id) {
+            Some("Name: letters, digits, - _ . (up to 64)")
+        } else if self.fl.fleet.get(&NodeId::new(&id)).is_some() {
+            Some("A node with this name exists")
+        } else {
+            None
+        }
     }
 
     /// `host` is a node already (the add dialog greys it out).

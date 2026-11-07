@@ -727,7 +727,18 @@ fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
         .wrapping(iced::widget::text::Wrapping::Word),
     ]
     .spacing(SP1);
-    let mut body = column![field].spacing(SP3);
+    let id_problem = app.add_id_problem(a);
+    let mut name = column![
+        semi("Name", T_META, FG_2),
+        input(&crate::fleet::id_for(&a.host), &a.name, true)
+            .on_input(|s| Msg::Fleet(FleetMsg::AddName(s)))
+            .on_submit(f(FleetMsg::Enter)),
+    ]
+    .spacing(SP1);
+    if let Some(p) = id_problem.filter(|_| !a.name.trim().is_empty()) {
+        name = name.push(t(p, T_META, FG_3));
+    }
+    let mut body = column![field, name].spacing(SP3);
     let started = a.testing || a.result.is_some();
     if !started {
         if !a.suggestions.is_empty() {
@@ -814,12 +825,8 @@ fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
                             ]
                             .spacing(SP2)
                             .align_y(Alignment::Center),
-                            t(
-                                format!("{ver} · node id {} · daemon socket {}", n.id, n.socket),
-                                T_META,
-                                FG_2
-                            )
-                            .wrapping(iced::widget::text::Wrapping::Word),
+                            t(format!("{ver} · daemon socket {}", n.socket), T_META, FG_2)
+                                .wrapping(iced::widget::text::Wrapping::Word),
                         ]
                         .spacing(SP1),
                         RAISED,
@@ -866,7 +873,7 @@ fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
         let ok = matches!(a.result, Some(Ok(_)));
         let main = if a.testing {
             off("Testing…")
-        } else if ok {
+        } else if ok && id_problem.is_none() {
             btn(
                 "Add node",
                 Kind::Primary,
