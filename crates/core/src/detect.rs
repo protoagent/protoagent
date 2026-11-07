@@ -15,10 +15,6 @@ pub struct Marker {
     pub known: Vec<String>,
 }
 
-fn claude_dir(workdir: &str) -> PathBuf {
-    paths::claude_projects_dir().join(paths::claude_encode_path(workdir))
-}
-
 /// (*.jsonl путь, mtime нс) в каталоге.
 fn jsonl_files(dir: &PathBuf) -> Vec<(String, i64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -104,7 +100,7 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
 
 fn claude_dir_for(profile: &Profile, workdir: &str) -> PathBuf {
     if profile.detect.dir.is_empty() {
-        return claude_dir(workdir);
+        return paths::claude_project_dir(workdir);
     }
     let d = profile
         .detect
