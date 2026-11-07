@@ -5,6 +5,9 @@ use super::*;
 /// Lines of the error block's output tail.
 const TAIL: u16 = 8;
 
+/// Reads of one errored run that may come back empty before the tail stops being polled.
+const TAIL_TRIES: u8 = 3;
+
 /// Fork of a failed session: as in `history`, only where the profile forks and there is a
 /// conversation to fork.
 fn fork_msg(
@@ -53,9 +56,10 @@ pub(super) fn tail_key(p: &ProjectState, a: &Assignment) -> String {
     format!("{}@{started}", a.id)
 }
 
-/// The held tail is another run's, or empty: the first read can race the failure, or fail.
-fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str) -> bool {
-    held.0 != key || held.1.is_empty()
+/// The held tail is another run's, or empty after fewer than `TAIL_TRIES` reads: the first
+/// read can race the failure, while a daemon that always answers empty must not be asked forever.
+fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str, tries: u8) -> bool {
+    held.0 != key || (held.1.is_empty() && tries < TAIL_TRIES)
 }
 
 /// Screen rows → the error block's lines (text, bold), blank rows around them dropped.
@@ -87,10 +91,14 @@ impl App {
             return Task::none();
         }
         let key = tail_key(p, a);
-        if !tail_stale(&self.insp_tail, &key) {
+        if !tail_stale(&self.insp_tail, &key, self.insp_tail_tries) {
             return Task::none();
         }
         let (name, d) = (a.id.clone(), crate::Daemon::for_node(&p.key().node));
+        if self.insp_tail.0 != key {
+            self.insp_tail_tries = 0;
+        }
+        self.insp_tail_tries += 1;
         self.insp_tail = (key.clone(), Vec::new());
         crate::perform(
             move || {
@@ -109,6 +117,22 @@ impl App {
 mod tests {
     use super::*;
     use protoagent_protocol::Segment;
+
+    #[test]
+    fn an_empty_tail_is_retried_a_few_times_only() {
+        let empty = ("s@1".to_string(), Vec::new());
+        assert!(tail_stale(&empty, "s@2", TAIL_TRIES), "another run");
+        assert!(
+            tail_stale(&empty, "s@1", TAIL_TRIES - 1),
+            "the first read may race"
+        );
+        assert!(
+            !tail_stale(&empty, "s@1", TAIL_TRIES),
+            "a daemon that answers empty"
+        );
+        let got = ("s@1".to_string(), vec![("boom".to_string(), false)]);
+        assert!(!tail_stale(&got, "s@1", 1));
+    }
 
     #[test]
     fn tail_lines_trim_blank_rows() {
@@ -164,8 +188,8 @@ mod tests {
     #[test]
     fn empty_or_foreign_tail_is_stale() {
         let line = vec![("x".to_string(), false)];
-        assert!(tail_stale(&("a".into(), line.clone()), "b"));
-        assert!(tail_stale(&("a".into(), Vec::new()), "a"));
-        assert!(!tail_stale(&("a".into(), line), "a"));
+        assert!(tail_stale(&("a".into(), line.clone()), "b", 1));
+        assert!(tail_stale(&("a".into(), Vec::new()), "a", 1));
+        assert!(!tail_stale(&("a".into(), line), "a", 1));
     }
 }
