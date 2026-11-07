@@ -278,10 +278,12 @@ pub fn tab<'a, M: Clone + 'a>(label: &str, n: Option<usize>, on: bool, msg: M) -
     .into()
 }
 
-/// agent glyph: claude ✻, opencode "oc" (9 px mono — the one size outside the scale, as in the mockup)
+/// agent glyph: claude ✻, opencode "oc", shell "$" (9 px mono — the one size outside the scale, as in the mockup)
 pub fn ag<'a, M: 'a>(agent: &str) -> Element<'a, M> {
     let inner: Text<'a> = if agent == "opencode" {
         t("oc", 9.0, FG).font(MONO_SEMI)
+    } else if agent == "shell" {
+        semi("$", T_META, FG).font(MONO_SEMI)
     } else {
         semi("✻", T_META, FG)
     };

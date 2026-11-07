@@ -103,6 +103,17 @@ kind = "sqlite"
 db = "{opencode_db}"
 "#;
 
+/// A plain terminal: the user's login shell ($SHELL; launchd sets it for GUI apps too).
+/// Nothing to resume: a restart opens a fresh shell.
+pub const SHELL_TOML: &str = r#"
+name = "shell"
+description = "Login shell ($SHELL)"
+launch = 'exec "${SHELL:-/bin/sh}" -l'
+
+[detect]
+kind = "none"
+"#;
+
 /// A pipeline `run` step: the command travels as `prompt` through `Assignment::cmd_suffix`.
 pub const SH_TOML: &str = r#"
 name = "sh"
@@ -115,7 +126,7 @@ kind = "none"
 "#;
 
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 3] = ["claude", "opencode", "sh"];
+pub const BUILTIN: [&str; 4] = ["claude", "opencode", "shell", "sh"];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
 pub fn pickable(p: &Profile) -> bool {
@@ -127,6 +138,7 @@ impl Profile {
         let toml = match name {
             "claude" => CLAUDE_TOML,
             "opencode" => OPENCODE_TOML,
+            "shell" => SHELL_TOML,
             "sh" => SH_TOML,
             _ => return None,
         };
