@@ -16,7 +16,9 @@ impl Manager {
                     // Peek without reaping; children of `output()` are left to its own wait.
                     let exited = match protoagent_sys::peek_exited() {
                         Ok(Some(pid)) if OWN.lock().unwrap().contains(&pid) => {
-                            std::thread::sleep(Duration::from_millis(5));
+                            // output() reaps it itself; the peek would see it again until then
+                            let own = OWN.lock().unwrap();
+                            drop(OWN_GONE.wait_while(own, |o| o.contains(&pid)).unwrap());
                             None
                         }
                         Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
@@ -34,7 +36,7 @@ impl Manager {
                         Err(_) => None,
                     };
                     let Some((pid, code)) = exited else { continue };
-                    reg.exits.lock().unwrap().insert(pid.as_raw(), code);
+                    reg.record_exit(pid.as_raw(), code);
                     // The session leader is gone but its children may still hold the PTY open
                     // (those that ignore SIGHUP: MCP and dev servers): the reader never sees
                     // EOF and the session would stay "running" forever. Same as stop():
@@ -128,7 +130,7 @@ impl Manager {
                                 sub_jobs.push((Arc::clone(s), dir));
                             }
                         }
-                        let mut exits = reg.exits.lock().unwrap();
+                        let mut exits = reg.exits.0.lock().unwrap();
                         if exits.len() > 4096 {
                             exits.clear();
                         }

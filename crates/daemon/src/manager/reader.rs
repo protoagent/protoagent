@@ -13,7 +13,6 @@ impl Manager {
     ) -> anyhow::Result<()> {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
-        let exits = self.reg.exits.clone();
         let mut extractor = match protoagent_core::extract::Extractor::load(
             session.extracted_path.clone(),
             &profile.extract,
@@ -83,7 +82,9 @@ impl Manager {
                     }
                 }
                 let _ = extractor.flush();
-                let code = wait_exit_code(&exits, pid, 1500);
+                let code = reg
+                    .wait_exit(pid, Duration::from_millis(1500))
+                    .unwrap_or(-1);
                 let started = session.snapshot().started_at;
                 session.finalize(code);
                 reg.persist(); // stopped/failed не поднимаются при следующем старте
@@ -102,22 +103,5 @@ impl Manager {
             })
             .ok();
         Ok(())
-    }
-}
-
-fn wait_exit_code(
-    exits: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<i32, i32>>>,
-    pid: i32,
-    timeout_ms: u64,
-) -> i32 {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        if let Some(code) = exits.lock().unwrap().get(&pid) {
-            return *code;
-        }
-        if std::time::Instant::now() > deadline {
-            return -1;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }

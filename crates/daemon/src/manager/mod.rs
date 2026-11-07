@@ -22,6 +22,8 @@ mod watchdog;
 /// Pids of children spawned by `output()`; the reaper leaves them to that function's own wait.
 /// Held across spawn + insert, so any zombie the reaper peeks at is already registered.
 static OWN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+/// Signalled when `output()` drops a pid from `OWN`: the reaper waits on it instead of spinning.
+static OWN_GONE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// `Command::output()` whose child the subreaper's reaper thread does not steal (which would
 /// fail the wait with ECHILD). Every short-lived child of the daemon process goes through here.
@@ -38,6 +40,7 @@ pub fn output(cmd: &mut Command) -> std::io::Result<Output> {
     let pid = child.id() as i32;
     let out = child.wait_with_output();
     OWN.lock().unwrap().remove(&pid);
+    OWN_GONE.notify_all();
     out
 }
 
@@ -53,6 +56,8 @@ pub struct Manager {
     pub github: Mutex<protoagent_core::github::Poller>,
     /// queue of the pipeline engine thread (`pipelines.rs`)
     pub(crate) engine: crate::pipelines::Queue,
+    /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
+    watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
 }
 
 impl Manager {
@@ -67,6 +72,7 @@ impl Manager {
             assign_lock: Arc::default(),
             github: Mutex::default(),
             engine: Default::default(),
+            watch_cache: Mutex::default(),
         }
     }
 
@@ -180,6 +186,25 @@ impl Manager {
         v
     }
 
+    /// The serialized `SessionsUpdate` as of generation `gen` (read before calling): built once
+    /// per generation however many clients watch. A later change bumps the generation, so a
+    /// list newer than its key is harmless.
+    pub fn watch_update(&self, gen: u64) -> Arc<[u8]> {
+        let mut cache = self.watch_cache.lock().unwrap();
+        if let Some((g, bytes)) = &*cache {
+            if *g == gen {
+                return Arc::clone(bytes);
+            }
+        }
+        let update = protoagent_protocol::SessionsUpdate {
+            sessions: self.list(),
+            projects_gen: Some(self.reg.projects_gen()),
+        };
+        let bytes: Arc<[u8]> = serde_json::to_vec(&update).unwrap_or_default().into();
+        *cache = Some((gen, Arc::clone(&bytes)));
+        bytes
+    }
+
     fn session_dir(&self, workdir: &str) -> PathBuf {
         PathBuf::from(workdir)
             .join(".protoagent")
@@ -273,10 +298,9 @@ impl Manager {
         s.user_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
         child.terminate();
-        wait_done(&child, Duration::from_secs(5));
-        if !child.done.load(Ordering::SeqCst) {
+        if !child.wait_done(Duration::from_secs(5)) {
             child.kill();
-            wait_done(&child, Duration::from_secs(3));
+            child.wait_done(Duration::from_secs(3));
         }
         Ok(())
     }
@@ -355,12 +379,35 @@ impl Manager {
     }
 }
 
-fn wait_done(child: &Arc<PtyChild>, timeout: Duration) {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if child.done.load(Ordering::SeqCst) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_update_is_built_once_per_generation() {
+        let home = std::env::temp_dir().join(format!("pa-watch-{}", std::process::id()));
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let gen = m.reg.generation();
+        let a = m.watch_update(gen);
+        assert!(Arc::ptr_eq(&a, &m.watch_update(gen)));
+        m.reg.projects_changed();
+        let b = m.watch_update(m.reg.generation());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(
+            String::from_utf8_lossy(&b).contains("\"projects_gen\":1"),
+            "{b:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wait_exit_wakes_on_record() {
+        let reg = Registry::new(std::env::temp_dir().join("pa-exit-unused"));
+        let r = reg.clone();
+        let t = std::thread::spawn(move || r.wait_exit(42, Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        reg.record_exit(42, 3);
+        assert_eq!(t.join().unwrap(), Some(3));
+        assert_eq!(reg.wait_exit(7, Duration::ZERO), None);
     }
 }

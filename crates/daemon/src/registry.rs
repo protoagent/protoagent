@@ -261,7 +261,7 @@ impl Session {
         };
         self.set_status(status, exit_code);
         if let Some(c) = self.child.lock().unwrap().take() {
-            c.done.store(true, Ordering::SeqCst); // stop() ждёт именно этого
+            c.set_done(); // stop() waits for exactly this
         }
     }
 }
@@ -286,12 +286,16 @@ impl Session {
 /// - `Manager::assign_lock` is a leaf: it guards assignment files only, and its holders
 ///   (`assignments.rs`, discovery) take no other lock under it and call `ensure` / `delete`
 ///   (`spawn_lock`) only before taking it or after letting it go.
-/// - `exits`, `changes` and the `PtyChild` writer/master locks are leaves.
+/// - `Manager::watch_cache` → `sessions` (`watch_update` lists under it, one build per
+///   generation).
+/// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).
+/// - `exits`, `changes`, `PtyChild::done` and the `PtyChild` writer/master locks are leaves.
 #[derive(Clone)]
 pub struct Registry {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     /// pid → exit code. Пишет reaper-поток, читает ридер сессии при EOF.
-    pub exits: Arc<Mutex<HashMap<i32, i32>>>,
+    /// The condvar wakes readers waiting for a code (`record_exit`, `wait_exit`).
+    pub exits: Arc<(Mutex<HashMap<i32, i32>>, std::sync::Condvar)>,
     /// protoagent home this daemon serves: sessions.json, logs, the index, agents.d, projects,
     /// recents, General and the GitHub cache all derive from it
     pub home: PathBuf,
@@ -311,7 +315,7 @@ impl Registry {
     pub fn new(home: PathBuf) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            exits: Arc::new(Mutex::new(HashMap::new())),
+            exits: Arc::default(),
             logs_dir: protoagent_core::paths::logs_dir(&home),
             home,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -326,6 +330,26 @@ impl Registry {
         let (gen, cv) = &*self.changes;
         *gen.lock().unwrap() += 1;
         cv.notify_all();
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.changes.0.lock().unwrap()
+    }
+
+    pub fn record_exit(&self, pid: i32, code: i32) {
+        self.exits.0.lock().unwrap().insert(pid, code);
+        self.exits.1.notify_all();
+    }
+
+    /// The exit code the reaper recorded for `pid`, waiting up to `timeout` for it.
+    pub fn wait_exit(&self, pid: i32, timeout: std::time::Duration) -> Option<i32> {
+        let (exits, cv) = &*self.exits;
+        let exits = exits.lock().unwrap();
+        let exits = cv
+            .wait_timeout_while(exits, timeout, |e| !e.contains_key(&pid))
+            .unwrap()
+            .0;
+        exits.get(&pid).copied()
     }
 
     /// Project data changed (an assignment file, artifacts, the session set): watchers reload.
