@@ -267,8 +267,12 @@ run = "echo b >> log"
     let log = std::fs::read_to_string(s.proj.join("log")).unwrap();
     assert!(log.ends_with("a\nb\n"), "{log}");
     assert_eq!(step_state(&r, 1), "done");
-    let runs_json = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
-    assert!(!runs_json.contains(&id), "{runs_json}");
+    // the engine writes runs.json after run.json and the transition's actions
+    wait_for("runs.json drops the run", T, || {
+        !std::fs::read_to_string(s.home.join("runs.json"))
+            .unwrap()
+            .contains(&id)
+    });
 }
 
 // ---- T10 (#178): end to end, timeouts, worktree, queue, kill -9 at every stage ----
@@ -411,8 +415,11 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
         assert_eq!(total, 1, "one session for step {step}");
         assert!(running <= 1, "{step}: {running} running");
     }
-    let runs = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
-    assert!(!runs.contains(&id), "{runs}");
+    wait_for("runs.json drops the run", T, || {
+        !std::fs::read_to_string(s.home.join("runs.json"))
+            .unwrap()
+            .contains(&id)
+    });
 }
 
 /// T10: the whole scenario with no crash.
