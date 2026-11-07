@@ -94,7 +94,7 @@ pub struct Frame {
     glyphs: Vec<Glyph>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Rect {
     x: f32,
     y: f32,
@@ -103,7 +103,7 @@ struct Rect {
     color: Color,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Glyph {
     c: char,
     style: Style,
@@ -268,7 +268,7 @@ pub struct GridPrimitive {
 }
 
 /// Cursor drawn over the frame: its rects, then the glyph under a block cursor.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Cursor {
     rects: Vec<Rect>,
     glyph: Option<Glyph>,
@@ -304,6 +304,10 @@ struct Geo {
     origin: (f32, f32),
     size: (f32, f32),
     linear: bool,
+    /// cell metrics of this frame: read once, not per glyph (each is an atomic load + math)
+    cw: f32,
+    ch: f32,
+    half_spacing: f32,
 }
 
 impl Geo {
@@ -345,20 +349,21 @@ impl Geo {
         queue: &wgpu::Queue,
         glyphs: impl Iterator<Item = &'a Glyph>,
     ) -> (Vec<u8>, u32) {
-        let (mut out, mut count) = (Vec::new(), 0);
+        let mut out = Vec::with_capacity(glyphs.size_hint().0 * GLYPH as usize);
+        let mut count = 0;
         let n = ATLAS as f32;
         for g in glyphs {
             let cell = [
                 self.sx(g.x),
                 self.sy(g.y),
-                self.sx(g.x + cell_w()),
-                self.sy(g.y + cell_h()),
+                self.sx(g.x + self.cw),
+                self.sy(g.y + self.ch),
             ];
             // box drawing fills its exact cell; cells are 8 or 9 px wide and 20 or 21 px high,
             // and squeezing one mask into both dropped the very row the line was on
             let (e, quad) = if super::boxdraw::covers(g.c) {
                 let (w, h) = ((cell[2] - cell[0]) as u32, (cell[3] - cell[1]) as u32);
-                let t = super::boxdraw::stroke(cell_w() * self.scale);
+                let t = super::boxdraw::stroke(self.cw * self.scale);
                 let Some(e) = atlas.get_box(queue, g.c, w, h, t) else {
                     continue;
                 };
@@ -368,7 +373,7 @@ impl Geo {
                     continue;
                 };
                 // the spacing is split evenly around the glyph
-                let x0 = self.sx(g.x + super::letter_spacing() / 2.0) + e.left as f32;
+                let x0 = self.sx(g.x + self.half_spacing) + e.left as f32;
                 let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
                 (e, [x0, y0, x0 + e.w as f32, y0 + e.h as f32])
             };
@@ -415,6 +420,9 @@ impl shader::Primitive for GridPrimitive {
             origin: (bounds.x * scale, bounds.y * scale),
             size: (bounds.width * scale, bounds.height * scale),
             linear: p.linear,
+            cw: cell_w(),
+            ch: cell_h(),
+            half_spacing: super::letter_spacing() / 2.0,
         };
         let epoch = p.atlas.epoch;
         let pane = p
@@ -442,13 +450,19 @@ impl shader::Primitive for GridPrimitive {
             pane.key = Some(key);
             pane.atlas_epoch = p.atlas.epoch;
         }
-        let rects = geo.rects(&self.cursor.rects);
-        let (glyph, count) = geo.glyphs(&mut p.atlas, queue, self.cursor.glyph.iter());
+        let drawn = (self.cursor.clone(), key.1, key.2, key.3, p.atlas.epoch);
         let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
-        pane.cursor_rects.write(device, queue, &rects, RECT);
-        pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
-        pane.cursor_rect_count = self.cursor.rects.len() as u32;
-        pane.cursor_glyph_count = count;
+        if pane.cursor_drawn.as_ref() != Some(&drawn) {
+            let rects = geo.rects(&self.cursor.rects);
+            let (glyph, count) = geo.glyphs(&mut p.atlas, queue, self.cursor.glyph.iter());
+            let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
+            pane.cursor_rects.write(device, queue, &rects, RECT);
+            pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
+            pane.cursor_rect_count = self.cursor.rects.len() as u32;
+            pane.cursor_glyph_count = count;
+            // the cursor glyph may have cleared the atlas: then the next draw rebuilds both
+            pane.cursor_drawn = Some(drawn);
+        }
         super::prof::add(&super::prof::PREP_NS, t_prep);
         if super::prof::on() {
             use super::prof::{ATLAS_FILL, ATLAS_GLYPHS, BUF_BYTES, R};
@@ -535,6 +549,9 @@ struct PaneBufs {
     cursor_glyph_count: u32,
     /// (gen, bounds, scale) the buffers were filled for
     key: Option<(u64, [u32; 4], u32, u32)>,
+    /// the cursor in its buffers, with the (bounds, scale, font) and atlas epoch they were
+    /// built for: an unchanged cursor is not uploaded again on every draw
+    cursor_drawn: Option<(Cursor, [u32; 4], u32, u32, u64)>,
     atlas_epoch: u64,
     /// drawn since the last trim; closed panes free their buffers
     used: bool,
@@ -564,6 +581,7 @@ impl PaneBufs {
             cursor_rect_count: 0,
             cursor_glyph_count: 0,
             key: None,
+            cursor_drawn: None,
             atlas_epoch: 0,
             used: false,
         }
@@ -594,6 +612,8 @@ struct Atlas {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     entries: HashMap<(char, Style), Option<Entry>>,
+    /// `entries` for ASCII by style: most cells skip the SipHash lookup. None = not rasterized
+    ascii: Box<[[Option<Option<Entry>>; 128]; 3]>,
     /// procedural box drawing per exact cell size
     boxes: HashMap<(char, u32, u32), Option<Entry>>,
     shelf_x: u32,
@@ -623,13 +643,19 @@ impl Atlas {
 
     fn clear(&mut self) {
         self.entries.clear();
+        *self.ascii = [[None; 128]; 3];
         self.boxes.clear();
         (self.shelf_x, self.shelf_y, self.shelf_h) = (0, 0, 0);
         self.epoch += 1;
     }
 
     fn get(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
-        if let Some(e) = self.entries.get(&(c, style)) {
+        let ascii = c.is_ascii().then_some((style as usize, c as usize));
+        if let Some((s, i)) = ascii {
+            if let Some(e) = self.ascii[s][i] {
+                return e;
+            }
+        } else if let Some(e) = self.entries.get(&(c, style)) {
             return *e;
         }
         let t = std::time::Instant::now();
@@ -637,6 +663,9 @@ impl Atlas {
         super::prof::add(&super::prof::RASTER_NS, t);
         super::prof::RASTERS.fetch_add(1, super::prof::R);
         self.entries.insert((c, style), e);
+        if let Some((s, i)) = ascii {
+            self.ascii[s][i] = Some(e);
+        }
         e
     }
 
@@ -1028,6 +1057,7 @@ impl shader::Pipeline for Pipeline {
                 texture,
                 bind_group,
                 entries: HashMap::new(),
+                ascii: Box::new([[None; 128]; 3]),
                 boxes: HashMap::new(),
                 shelf_x: 0,
                 shelf_y: 0,
@@ -1283,6 +1313,68 @@ mod tests {
 
     /// One pane whose unique glyphs exceed the atlas: `prepare` cleared it and recursed
     /// with the guard reset, until the stack overflowed (#212). Skipped without a wgpu adapter.
+    /// ASCII entries come from the fast table and match the map; an unchanged cursor is not
+    /// uploaded again, a moved one is.
+    #[test]
+    fn ascii_fast_path_and_cursor_reuse() {
+        use shader::{Pipeline as _, Primitive as _};
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = iced::futures::executor::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) else {
+            eprintln!("no wgpu adapter, skipped");
+            return;
+        };
+        let (device, queue) = iced::futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("device");
+        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let atlas = &mut pipeline.atlas;
+        atlas.set_scale(1.0);
+        let e = atlas.get(&queue, 'a', Style::Bold).expect("a has a bitmap");
+        let cached = atlas.ascii[Style::Bold as usize]['a' as usize].flatten();
+        let mapped = atlas.entries[&('a', Style::Bold)].expect("in the map too");
+        assert_eq!(
+            (cached.map(|c| (c.u, c.v)), mapped.u),
+            (Some((e.u, e.v)), e.u)
+        );
+        atlas.clear();
+        assert!(atlas.ascii[Style::Bold as usize]['a' as usize].is_none());
+
+        let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+        shared.lock().unwrap().feed(b"ab");
+        let grid = Grid {
+            shared: Arc::clone(&shared),
+        };
+        let bounds = Rectangle::new(iced::Point::ORIGIN, Size::new(400.0, 100.0));
+        let viewport = Viewport::with_physical_size(Size::new(400, 100), 1.0);
+        let state = GridState::default();
+        let draw = || {
+            <Grid as shader::Program<()>>::draw(&grid, &state, mouse::Cursor::Unavailable, bounds)
+        };
+        let prim = draw();
+        prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+        fn pane(p: &mut Pipeline) -> &mut PaneBufs {
+            p.panes.values_mut().next().expect("pane")
+        }
+        // a marker the upload would overwrite
+        pane(&mut pipeline).cursor_rect_count = 99;
+        draw().prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+        assert_eq!(
+            pane(&mut pipeline).cursor_rect_count,
+            99,
+            "same cursor: no upload"
+        );
+        shared.lock().unwrap().feed(b"c");
+        draw().prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+        assert_ne!(
+            pane(&mut pipeline).cursor_rect_count,
+            99,
+            "the cursor moved"
+        );
+    }
+
     #[test]
     fn atlas_overflow_in_one_pane_terminates() {
         use shader::{Pipeline as _, Primitive as _};
