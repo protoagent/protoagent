@@ -68,6 +68,7 @@ impl Tunnel {
             node: node.clone(),
             saved,
             home: home.to_path_buf(),
+            seen: Default::default(),
             sock: sock.clone(),
             state: state.clone(),
             info: info.clone(),
@@ -186,6 +187,9 @@ struct Supervisor {
     saved: bool,
     /// where `nodes.json` is: `removed` rereads it
     home: PathBuf,
+    /// (mtime, size) of `nodes.json` when `removed` last read it; the size catches an edit
+    /// within a coarse mtime's resolution
+    seen: std::cell::Cell<Option<(std::time::SystemTime, u64)>>,
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
     info: Arc<Mutex<Option<NodeInfo>>>,
@@ -203,8 +207,19 @@ impl Supervisor {
         *self.state.lock().unwrap() = s;
     }
 
+    /// The node was deleted from `nodes.json`; the file is parsed again only when it changed.
     fn removed(&self) -> bool {
-        self.saved && nodes::list(&self.home).is_ok_and(|l| !l.iter().any(|n| n.id == self.node.id))
+        if !self.saved {
+            return false;
+        }
+        let stamp = std::fs::metadata(crate::paths::nodes_file(&self.home))
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok();
+        if stamp.is_some() && stamp == self.seen.get() {
+            return false;
+        }
+        self.seen.set(stamp);
+        nodes::list(&self.home).is_ok_and(|l| !l.iter().any(|n| n.id == self.node.id))
     }
 
     /// Waits `d` for a command; true = go on (timeout or Retry), false = stop.
@@ -360,7 +375,8 @@ impl Supervisor {
     fn follow_shared(&self) -> End {
         self.set(NodeState::Connected);
         loop {
-            if !self.pause(Duration::from_secs(1)) {
+            // as often as the owner checks its daemon (`HEALTH_TICKS`); Stop/Retry wake it at once
+            if !self.pause(Duration::from_secs(5)) {
                 return End::Stop;
             }
             if self.removed() {
