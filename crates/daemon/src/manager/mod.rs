@@ -1,7 +1,6 @@
 //! `Manager` and its public API: create/ensure/fork, stop/restart, persistence.
 //! Lifecycle pieces live in `spawn`, `reader` and `watchdog`.
 
-use crate::hub::HubEvent;
 use crate::pty::PtyChild;
 use crate::registry::{Registry, Session, Status};
 use protoagent_core::profiles::{load_all, Profile};
