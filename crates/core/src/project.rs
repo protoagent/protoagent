@@ -80,6 +80,10 @@ pub struct ProjectSnapshot {
     /// `.protoagent/pipelines/*.toml` by file stem; `Err` holds why the file was rejected
     #[serde(default)]
     pub pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)>,
+    /// conversation titles of the sessions, by agent session id; read by the node from its
+    /// agent stores (a remote client cannot read them)
+    #[serde(default)]
+    pub titles: HashMap<String, String>,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -150,8 +154,10 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
     let roles = crate::roles::load(&abs);
+    let profiles = crate::profiles::load_all(home, Some(&store.workdir)).0;
     Ok(ProjectSnapshot {
-        profiles: crate::profiles::load_all(home, Some(&store.workdir)).0,
+        titles: titles(&profiles, &abs, &assignments),
+        profiles,
         runs: crate::pipeline::run::list(Path::new(&abs)),
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
             .into_iter()
@@ -168,6 +174,29 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         cpu_hist,
         data_bytes,
     })
+}
+
+/// Conversation titles of the sessions in `assignments`, by agent session id.
+fn titles(
+    profiles: &[Profile],
+    workdir: &str,
+    assignments: &[Assignment],
+) -> HashMap<String, String> {
+    let linked: std::collections::HashSet<&str> = assignments
+        .iter()
+        .map(|a| a.agent_session_id.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if linked.is_empty() {
+        return HashMap::new();
+    }
+    profiles
+        .iter()
+        .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
+        .flat_map(|p| crate::detect::list_sessions(p, workdir))
+        .filter(|s| linked.contains(s.id.as_str()))
+        .map(|s| (s.id, s.title))
+        .collect()
 }
 
 /// The project at `path` (General's store is created on first use): its absolute path and info.

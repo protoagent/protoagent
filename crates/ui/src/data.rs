@@ -311,7 +311,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         .connect()
         .and_then(|mut c| protoagent_core::client::daemon::project(&mut c, path, open))?;
     // agent stores are files of this machine: a node's history is not read from here
-    let (history, titles) = if d.node().is_local() {
+    let history = if d.node().is_local() {
         agent_history(&snap.profiles, &snap.path, &snap.assignments)
     } else {
         Default::default()
@@ -342,7 +342,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         data_bytes: snap.data_bytes,
         profiles,
         history,
-        titles,
+        titles: snap.titles,
         review: Default::default(),
         roles: snap.roles,
         branches: snap.branches,
@@ -365,17 +365,13 @@ fn agent_history(
     profiles: &[protoagent_core::profiles::Profile],
     workdir: &str,
     assignments: &[Assignment],
-) -> (
-    Vec<(String, protoagent_core::detect::AgentSession)>,
-    HashMap<String, String>,
-) {
+) -> Vec<(String, protoagent_core::detect::AgentSession)> {
     let linked: std::collections::HashSet<&str> = assignments
         .iter()
         .map(|a| a.agent_session_id.as_str())
         .filter(|s| !s.is_empty())
         .collect();
     let mut seen = std::collections::HashSet::new();
-    let mut titles = HashMap::new();
     let mut out: Vec<_> = profiles
         .iter()
         .filter(|p| p.detect.kind != protoagent_core::profiles::DetectKind::None)
@@ -385,17 +381,11 @@ fn agent_history(
                 .map(|s| (p.name.clone(), s))
         })
         // профили-варианты одного агента смотрят в одно хранилище — без дублей
-        .filter(|(_, s)| {
-            if linked.contains(s.id.as_str()) {
-                titles.insert(s.id.clone(), s.title.clone());
-                return false;
-            }
-            seen.insert(s.id.clone())
-        })
+        .filter(|(_, s)| !linked.contains(s.id.as_str()) && seen.insert(s.id.clone()))
         .collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.1.updated));
     out.truncate(30);
-    (out, titles)
+    out
 }
 
 // ——— время ———
