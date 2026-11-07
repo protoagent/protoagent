@@ -225,11 +225,8 @@ mod tests {
             "ERR",
             "PipelineGraph: the frame of the node that needs me (pipeline.html .node.cur.err)",
         ),
-        (
-            "termw.rs",
-            "RUN",
-            "terminal text selection and link underline",
-        ),
+        ("termw.rs", "RUN", "terminal link underline"),
+        ("termw/frame.rs", "RUN", "terminal text selection"),
     ];
 
     const STATE: &[&str] = &[

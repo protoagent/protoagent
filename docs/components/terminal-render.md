@@ -130,7 +130,7 @@ TermShared (Arc<Mutex>) ── gen ──┐
 
 ```
 crates/ui/src/termw.rs          — TermShared, ввод, мышь, ссылки, prof (как есть)
-crates/ui/src/termw/frame.rs    — build_frame: grid → FrameData (чистая логика, тесты без GPU)
+crates/ui/src/termw/frame.rs    — Snapshot/Run: grid → styled runs, colors (pure logic; build_frame in gpu.rs)
 crates/ui/src/termw/gpu.rs      — Program/Primitive, Pipeline, PaneBuffers
 crates/ui/src/termw/atlas.rs    — GlyphAtlas: растр, упаковка, uv
 crates/ui/src/termw/boxdraw.rs  — процедурные box-drawing / блоки (фаза 4)

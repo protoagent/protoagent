@@ -2,7 +2,8 @@
 //! the cursor as instanced draws, glyphs rasterized once into an atlas. The canvas stacked on
 //! top keeps input, the hover link and the scrollbar.
 
-use super::{cell_h, cell_w, font_size, Run, Snapshot, TermShared, BG, PAD_X, PAD_Y};
+use super::frame::{Run, Snapshot};
+use super::{cell_h, cell_w, font_size, TermShared, BG, PAD_X, PAD_Y};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use iced::advanced::graphics::text::cosmic_text as ct;
@@ -1081,7 +1082,7 @@ impl shader::Pipeline for Pipeline {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{blend, color_of, SELECTION};
+    use super::super::frame::{blend, color_of, SELECTION};
     use super::*;
 
     fn snapshot_frame(s: &TermShared, size: Size) -> Frame {
