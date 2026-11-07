@@ -90,6 +90,16 @@ pub fn project(conn: &mut Connection, workdir: &str, open: bool) -> Result<Proje
     )
 }
 
+/// The assignments of one project, read by the daemon; see `Request::Assignments`.
+pub fn assignments(conn: &mut Connection, workdir: &str) -> Result<Vec<crate::store::Assignment>> {
+    call_as(
+        conn,
+        &Request::Assignments {
+            workdir: workdir.into(),
+        },
+    )
+}
+
 /// GitHub status computed by the node with its own token; see `Request::Github`.
 pub fn github(
     conn: &mut Connection,

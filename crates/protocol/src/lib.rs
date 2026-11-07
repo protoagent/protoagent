@@ -292,6 +292,11 @@ pub enum Request {
     /// General and the recent projects with their assignments, as the daemon reads them
     /// (`core::project::ProjectSummary` list). An old daemon rejects it.
     Projects,
+    /// The assignments of one project as written (`core::store::Assignment` list), without
+    /// the rest of `Project`: what a CLI command needs to find one. An old daemon rejects it.
+    Assignments {
+        workdir: String,
+    },
     /// Load of the node's machine ([`Machine`]), for the gauges on its card.
     /// An old daemon rejects it.
     Machine,

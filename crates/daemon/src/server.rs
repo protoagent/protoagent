@@ -298,6 +298,12 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
                 Err(e) => error_response(&e),
             }
         }
+        Request::Assignments { workdir } => {
+            match protoagent_core::project::assignments(&manager.reg.home, &workdir) {
+                Ok(a) => json_ok(serde_json::to_value(a).unwrap_or_default()),
+                Err(e) => error_response(&e),
+            }
+        }
         Request::Github {
             urls,
             heads,

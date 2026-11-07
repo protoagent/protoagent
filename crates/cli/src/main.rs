@@ -319,8 +319,7 @@ fn find_assignment(
     wd: &str,
     key: &str,
 ) -> Result<protoagent_core::store::Assignment> {
-    protoagent_core::client::daemon::project(conn, wd, false)?
-        .assignments
+    protoagent_core::client::daemon::assignments(conn, wd)?
         .into_iter()
         .find(|a| a.id == key || a.name == key)
         .ok_or_else(|| anyhow::anyhow!("assignment \"{key}\" not found"))
@@ -590,7 +589,7 @@ fn ls_projects(conn: &mut Connection, json: bool) -> Result<()> {
 
 /// `ls`: the assignments of the project at `wd`.
 fn ls(conn: &mut Connection, wd: &str, json: bool) -> Result<()> {
-    let assignments = protoagent_core::client::daemon::project(conn, wd, false)?.assignments;
+    let assignments = protoagent_core::client::daemon::assignments(conn, wd)?;
     let infos = conn.list()?;
     if json {
         println!("{}", serde_json::to_string_pretty(&assignments)?);
