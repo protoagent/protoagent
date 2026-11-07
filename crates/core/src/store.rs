@@ -366,10 +366,6 @@ impl Store {
     }
 }
 
-pub fn now() -> String {
-    protoagent_protocol::now_rfc3339()
-}
-
 // ——— project.json ———
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

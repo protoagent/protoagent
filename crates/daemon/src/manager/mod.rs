@@ -121,15 +121,7 @@ impl Manager {
             let profile = info.profile.clone().unwrap_or_default();
             let cmd = info.cmd.clone();
             let logs = self.reg.logs_dir.clone();
-            let session = Session::new(
-                &assignment_id,
-                &profile,
-                &cmd,
-                BTreeMap::new(),
-                info,
-                None,
-                &logs,
-            );
+            let session = Session::new(&assignment_id, &profile, &cmd, info, None, &logs);
             // a stopped session shows its last screen: rebuild it once from the log tail
             {
                 let tail = session.log.lock().unwrap().tail(512 * 1024);

@@ -2,12 +2,10 @@ use crate::hub::Hub;
 use crate::log::RotatingLog;
 use crate::pty::PtyChild;
 use protoagent_protocol::{Health, SessionInfo};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-pub type Env = BTreeMap<String, String>;
 
 pub use protoagent_protocol::Status;
 
@@ -38,7 +36,6 @@ pub struct Session {
     pub profile_name: String,
     pub cmd: String,
     pub workdir: PathBuf,
-    pub env: Env,
     pub info: Mutex<SessionInfo>,
     pub hub: Hub,
     pub log: Mutex<RotatingLog>,
@@ -71,7 +68,6 @@ impl Session {
         name: &str,
         profile_name: &str,
         cmd: &str,
-        env: Env,
         info: SessionInfo,
         child: Option<Arc<PtyChild>>,
         logs_dir: &std::path::Path,
@@ -83,7 +79,6 @@ impl Session {
             profile_name: profile_name.to_string(),
             cmd: cmd.to_string(),
             workdir,
-            env,
             info: Mutex::new(info),
             hub: Hub::new(),
             log: Mutex::new(RotatingLog::new(
@@ -470,7 +465,6 @@ mod tests {
             "ab12",
             "claude",
             "claude",
-            Env::new(),
             info,
             None,
             std::path::Path::new("/logs"),
