@@ -274,7 +274,7 @@ kind = "none"
     std::fs::write(
         agents_dir.join("disc.toml"),
         format!(
-            "name = \"disc\"\nlaunch = \"cat\"\n[detect]\nkind = \"file-glob\"\ndir = \"{}\"\npattern = \"*.jsonl\"\n",
+            "name = \"disc\"\nlaunch = \"cat\"\n[detect]\nkind = \"file-glob\"\ndir = \"{}\"\n",
             sessions_dir.display()
         ),
     )

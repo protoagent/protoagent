@@ -60,7 +60,7 @@ pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> boo
             .join(format!("{session_id}.jsonl"))
             .is_file(),
         DetectKind::Sqlite => rusqlite::Connection::open_with_flags(
-            paths::opencode_db_path(),
+            &profile.detect.db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .and_then(|c| {
@@ -87,7 +87,7 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
             }
         }
         DetectKind::Sqlite => {
-            let db = paths::opencode_db_path();
+            let db = PathBuf::from(&profile.detect.db);
             let mut m = Marker {
                 kind: "sqlite".into(),
                 path: db.to_string_lossy().to_string(),
@@ -258,7 +258,7 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
                 })
                 .collect()
         }
-        DetectKind::Sqlite => opencode_sessions(workdir),
+        DetectKind::Sqlite => opencode_sessions(&profile.detect.db, workdir),
         _ => Vec::new(),
     };
     let live = live_sessions();
@@ -273,11 +273,10 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     out
 }
 
-fn opencode_sessions(workdir: &str) -> Vec<AgentSession> {
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        paths::opencode_db_path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
+fn opencode_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
         return Vec::new();
     };
     let _ = conn.execute_batch("PRAGMA busy_timeout=2000");
