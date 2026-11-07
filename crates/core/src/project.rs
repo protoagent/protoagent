@@ -1,5 +1,5 @@
 //! What clients show of projects, read on the machine that holds them. The daemon answers
-//! `Request::Projects` / `Request::Project` with these, so a client never opens
+//! `Request::Projects` / `Request::Project` / `Request::Assignments` with these, so a client never opens
 //! `~/.protoagent` or `<project>/.protoagent` itself and a remote node looks the same.
 
 use crate::profiles::Profile;
@@ -138,13 +138,7 @@ pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
 /// Reads one project of `home`. `open`: the user opens it — it goes to the top of the recents.
 pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> {
     let general = path == general_path(home);
-    if general {
-        crate::store::general_store(home)?;
-    }
-    let abs = crate::store::validate_workdir(path)?
-        .to_string_lossy()
-        .to_string();
-    let info = crate::store::project_load(&abs)?;
+    let (abs, info) = open_project(home, path)?;
     if open && !general {
         crate::store::recent_add(home, &abs, &info)?;
     }
@@ -174,6 +168,24 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         cpu_hist,
         data_bytes,
     })
+}
+
+/// The project at `path` (General's store is created on first use): its absolute path and info.
+fn open_project(home: &Path, path: &str) -> Result<(String, ProjectInfo)> {
+    if path == general_path(home) {
+        crate::store::general_store(home)?;
+    }
+    let abs = crate::store::validate_workdir(path)?
+        .to_string_lossy()
+        .to_string();
+    let info = crate::store::project_load(&abs)?;
+    Ok((abs, info))
+}
+
+/// The assignments of the project at `path`, as `snapshot` lists them, and nothing else.
+pub fn assignments(home: &Path, path: &str) -> Result<Vec<Assignment>> {
+    let (abs, _) = open_project(home, path)?;
+    Store::open_in(home, &abs)?.list()
 }
 
 /// The checked-out branch of every session without a recorded one; one `git` per folder.
