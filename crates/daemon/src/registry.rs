@@ -57,6 +57,9 @@ pub struct Session {
     pub cpu_pct: AtomicU64,
     pub disk_read: AtomicU64,
     pub disk_write: AtomicU64,
+    /// the systemd scope found for the child with this pid (watchdog): it does not change while
+    /// the process runs; a restart brings a new pid
+    pub scope: Mutex<Option<(i32, PathBuf)>>,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
 }
@@ -100,6 +103,7 @@ impl Session {
             cpu_pct: AtomicU64::default(),
             disk_read: AtomicU64::default(),
             disk_write: AtomicU64::default(),
+            scope: Mutex::new(None),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
         }
