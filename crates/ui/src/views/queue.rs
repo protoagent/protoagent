@@ -507,6 +507,8 @@ pub struct QueueUi {
     pub screen: (Option<SessionKey>, Vec<ScreenLine>),
     /// an answer went out on this screen; its options are spent
     pub sent: bool,
+    /// the reply input got focus in this peek; later screens leave focus where the user put it
+    pub reply_focused: bool,
 }
 
 impl App {
@@ -552,6 +554,7 @@ impl App {
                 let id = id.clone();
                 self.mark_seen(&id);
                 self.queue.reply.clear();
+                self.queue.reply_focused = false;
             }
         }
         if next == Overlay::Closed {
@@ -694,7 +697,10 @@ impl App {
                     self.queue.screen = (Some(s), rows);
                     self.queue.sent = false;
                     // a free-text question: typing goes to the reply; a menu keeps its digit keys
-                    if self.peek_options().is_empty() {
+                    if !self.peek_options().is_empty() {
+                        self.queue.reply_focused = false;
+                    } else if !self.queue.reply_focused {
+                        self.queue.reply_focused = true;
                         return iced::widget::operation::focus(REPLY_ID);
                     }
                 }
@@ -844,6 +850,36 @@ mod tests {
         let rows = vec![line("Proceed?"), line("❯ 1. Yes"), line("  2. No")];
         let _ = app.handle_queue(QueueMsg::Screen(SessionKey::local("a"), rows));
         app
+    }
+
+    #[test]
+    fn reply_takes_focus_once_per_question() {
+        let mut app = waiting();
+        let a = SessionKey::local("a");
+        let screen = |app: &mut App, rows: Vec<ScreenLine>| {
+            app.handle_queue(QueueMsg::Screen(a.clone(), rows)).units()
+        };
+        let free = || vec![line("What should the title be?")];
+        assert_eq!(
+            screen(&mut app, free()),
+            1,
+            "a free-text question focuses the reply"
+        );
+        assert_eq!(
+            screen(&mut app, free()),
+            0,
+            "the next poll leaves focus alone"
+        );
+        let menu = vec![line("Proceed?"), line("❯ 1. Yes"), line("  2. No")];
+        assert_eq!(screen(&mut app, menu), 0, "a menu keeps its digit keys");
+        assert_eq!(
+            screen(&mut app, free()),
+            1,
+            "a new question after the menu focuses again"
+        );
+        let _ = app.handle_queue(QueueMsg::Close);
+        let _ = app.handle_queue(QueueMsg::Peek(a.clone()));
+        assert_eq!(screen(&mut app, free()), 1, "a reopened peek focuses again");
     }
 
     #[test]
