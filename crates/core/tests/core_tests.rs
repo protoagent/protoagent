@@ -418,6 +418,23 @@ fn list_claude_sessions_titles_and_skips_empty() {
         r#"{"type":"user","message":{"content":"просто вопрос"}}"#,
     )
     .unwrap();
+    // an attached image makes the content a list of parts
+    std::fs::write(
+        dir.join("ddd.jsonl"),
+        r#"{"type":"user","message":{"content":[{"type":"image"},{"type":"text","text":"глянь скрин"}]}}"#,
+    )
+    .unwrap();
+    // started by a /command: titled by Claude, no plain request
+    std::fs::write(
+        dir.join("eee.jsonl"),
+        concat!(
+            r#"{"type":"user","message":{"content":"<command-name>/deep-research</command-name>"}}"#,
+            "\n",
+            r#"{"type":"ai-title","aiTitle":"Research"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
     let list = protoagent_core::detect::list_sessions(&profile, "/unused");
     let got: Vec<(&str, &str)> = list
         .iter()
@@ -425,6 +442,8 @@ fn list_claude_sessions_titles_and_skips_empty() {
         .collect();
     assert!(got.contains(&("aaa", "Fix the build")), "{got:?}");
     assert!(got.contains(&("ccc", "просто вопрос")), "{got:?}");
+    assert!(got.contains(&("ddd", "глянь скрин")), "{got:?}");
+    assert!(got.contains(&("eee", "Research")), "{got:?}");
     assert!(
         !got.iter().any(|(id, _)| *id == "bbb"),
         "пустая сессия скрыта"

@@ -284,7 +284,7 @@ fn opencode_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
 }
 
 /// Заголовок разговора Claude: customTitle › aiTitle › первый настоящий запрос.
-/// None — в разговоре нет ни одного запроса (только /команды). Кэш по mtime:
+/// None: no title and no request in the conversation. Cached by mtime:
 /// файлы бывают по десяткам МБ, а UI спрашивает каждые 2 с.
 fn jsonl_title(path: &std::path::Path, mtime_ns: i64) -> Option<String> {
     use std::collections::HashMap;
@@ -336,7 +336,12 @@ fn read_jsonl_title(path: &std::path::Path) -> Option<String> {
                 Some("ai-title") => ai = v["aiTitle"].as_str().map(String::from),
                 Some("summary") if ai.is_none() => ai = v["summary"].as_str().map(String::from),
                 Some("user") if first_prompt.is_none() && v["isMeta"] != true => {
-                    if let Some(s) = v["message"]["content"].as_str() {
+                    // a string, or parts when an image is attached: the first text part
+                    let c = &v["message"]["content"];
+                    let text = c.as_str().or_else(|| {
+                        c.as_array()?.iter().find(|p| p["type"] == "text")?["text"].as_str()
+                    });
+                    if let Some(s) = text {
                         let s = s.trim();
                         // служебное: <command-name>, <local-command-stdout>…
                         if !s.is_empty() && !s.starts_with('<') {
@@ -348,7 +353,7 @@ fn read_jsonl_title(path: &std::path::Path) -> Option<String> {
             }
         }
     }
-    first_prompt.as_ref()?;
+    // Claude titles a conversation only once it has a request (one started by a /command too)
     custom.or(ai).or(first_prompt)
 }
 
