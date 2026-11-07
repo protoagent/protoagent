@@ -115,17 +115,13 @@ impl Assignment {
 
 /// UUID v4 (для профилей, назначающих session id сами, напр. claude --session-id).
 pub fn new_uuid() -> String {
-    let mut b = [0u8; 16];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .is_err()
-    {
+    let mut b = random_bytes::<16>().unwrap_or_else(|| {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        b = (t ^ ((std::process::id() as u128) << 64)).to_le_bytes();
-    }
+        (t ^ ((std::process::id() as u128) << 64)).to_le_bytes()
+    });
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
@@ -195,25 +191,28 @@ fn write_index(path: &Path, idx: &Index) -> Result<()> {
 /// Эксклюзивный flock на index.lock; снимается при drop файла.
 fn lock_index(home: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(home)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(home.join("index.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+    crate::paths::lock_file(&home.join("index.lock"))
 }
 
 pub fn new_id() -> String {
-    let mut b = [0u8; 4];
-    let f = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-    if f.is_err() {
+    let b = random_bytes::<4>().unwrap_or_else(|| {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
+        let mut b = [0u8; 4];
         b.copy_from_slice(&t.as_nanos().to_le_bytes()[..4]);
-    }
+        b
+    });
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `N` bytes from `/dev/urandom`; None when it cannot be read (callers fall back to time).
+fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+    let mut b = [0u8; N];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .ok()?;
+    Some(b)
 }
 
 #[derive(Debug, Clone)]

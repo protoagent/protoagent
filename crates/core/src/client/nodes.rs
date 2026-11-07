@@ -365,13 +365,7 @@ fn write(home: &Path, nodes: Vec<Node>) -> Result<()> {
 /// Exclusive flock for read-modify-write; released when the file drops. The UI and CLI both write.
 fn lock(home: &Path) -> Result<std::fs::File> {
     crate::paths::ensure_home(home)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(home.join("nodes.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+    crate::paths::lock_file(&home.join("nodes.lock"))
 }
 
 /// Adds a node. An id or ssh host already present is refused.

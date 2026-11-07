@@ -149,12 +149,6 @@ impl Drop for Tunnel {
     }
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn kill(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -238,7 +232,7 @@ impl Supervisor {
                 End::Failed { state, was_up } => (state, was_up),
             };
             if was_up {
-                (attempt, last_seen) = (0, now());
+                (attempt, last_seen) = (0, crate::time::unix_now());
             }
             if state.needs_user() {
                 self.set(state);
@@ -256,7 +250,7 @@ impl Supervisor {
                 let d = 1u64 << (attempt - 1);
                 self.set(NodeState::Reconnecting {
                     attempt,
-                    retry_at: now() + d,
+                    retry_at: crate::time::unix_now() + d,
                     error,
                 });
                 d
