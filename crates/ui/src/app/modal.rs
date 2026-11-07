@@ -36,9 +36,16 @@ impl App {
     pub(crate) fn handle_modal(&mut self, msg: ModalMsg) -> Task<Msg> {
         match msg {
             ModalMsg::Pin { project, session } => {
-                let name = self.name_of(&session);
+                let (name, agent) = self
+                    .find(&session)
+                    .map(|(_, a)| (a.name.clone(), a.agent.clone()))
+                    .unwrap_or_else(|| (session.id.clone(), String::new()));
+                // the auto name is "<agent>-xxxx"; older sessions have "quick-xxxx"
+                let auto = name
+                    .strip_prefix(&format!("{agent}-"))
+                    .or_else(|| name.strip_prefix("quick-"));
                 self.fields = modal::Fields {
-                    name: name.trim_start_matches("quick-").to_string(),
+                    name: auto.unwrap_or(&name).to_string(),
                     desc: String::new(),
                     ..Default::default()
                 };

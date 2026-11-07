@@ -422,7 +422,7 @@ pub(crate) fn new_adhoc_session(
     opts: persist::LaunchOpts,
 ) -> anyhow::Result<(String, String)> {
     let spec = protoagent_protocol::NewAssignment {
-        name: format!("quick-{}", &protoagent_core::store::new_id()[..4]),
+        name: format!("{agent}-{}", &protoagent_core::store::new_id()[..4]),
         unique_name: true,
         agent: agent.to_string(),
         adhoc: true,

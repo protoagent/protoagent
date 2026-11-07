@@ -19,7 +19,7 @@ pub struct Assignment {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_opened_at: String,
-    /// Ad-hoc сессия: без роли, авто-имя quick-xxxx; пинится в роль.
+    /// Ad-hoc сессия: без роли, авто-имя <agent>-xxxx; пинится в роль.
     #[serde(default, skip_serializing_if = "is_false")]
     pub adhoc: bool,
     /// доп. аргументы агента (модель, effort, bypass) — к каждому запуску и resume

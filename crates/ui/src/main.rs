@@ -736,7 +736,7 @@ mod tests {
     fn adhoc(id: &str) -> Assignment {
         Assignment {
             id: id.into(),
-            name: format!("quick-{id}"),
+            name: format!("claude-{id}"),
             agent: "claude".into(),
             adhoc: true,
             ..Default::default()
@@ -1050,7 +1050,10 @@ mod tests {
             session: SessionKey::local("a1"),
         }));
         assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
-        assert_eq!(app.fields.name, "a1", "имя предзаполнено без quick-");
+        assert_eq!(
+            app.fields.name, "a1",
+            "the name is prefilled without the agent prefix"
+        );
         // пустое имя — модалка остаётся
         let _ = app.update(Msg::Session(SessionMsg::Pin {
             project: ProjectKey::local("/p"),
