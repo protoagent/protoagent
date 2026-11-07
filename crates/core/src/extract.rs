@@ -851,9 +851,18 @@ impl Scan {
                                 self.add("file", format!("file://{f}"), f, ts, false);
                             }
                         }
-                        if let Some(id) = b["id"].as_str() {
+                        // only what the result is read with: a shell command or a PR tool's
+                        // arguments, not the whole input (a Write carries the file)
+                        let input: serde_json::Map<String, serde_json::Value> = CALL_KEYS
+                            .iter()
+                            .filter_map(|k| Some((k.to_string(), input.get(*k)?.clone())))
+                            .collect();
+                        let read_later =
+                            input.contains_key("command") || name.contains("pull_request");
+                        if let (Some(id), true) = (b["id"].as_str(), read_later) {
                             let cwd = v["cwd"].as_str().unwrap_or_default().to_string();
-                            calls.insert(id.to_string(), (b.clone(), cwd));
+                            let call = serde_json::json!({ "name": name, "input": input });
+                            calls.insert(id.to_string(), (call, cwd));
                         }
                     }
                     Some("tool_result") => {
@@ -877,10 +886,20 @@ impl Scan {
     }
 }
 
+/// `tool_use` input fields read when the result comes (`Scan::shell`, `Scan::mcp`).
+const CALL_KEYS: [&str; 6] = [
+    "command",
+    "owner",
+    "repo",
+    "pull_number",
+    "pullNumber",
+    "number",
+];
+
 /// Where a file's scan stopped: what its next lines still need.
 #[derive(Clone, Default)]
 struct FileScan {
-    /// tool calls waiting for their result: id → (block, the line's cwd)
+    /// tool calls whose result is read, waiting for it: id → (name and `CALL_KEYS`, cwd)
     calls: std::collections::HashMap<String, (serde_json::Value, String)>,
     /// the agent's last text so far, ts: the answer if no tool call follows
     last_text: Option<(String, String)>,
