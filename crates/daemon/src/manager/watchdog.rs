@@ -123,10 +123,11 @@ impl Manager {
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                let dir = protoagent_core::stats::claude_subagents_dir(
+                                use protoagent_core::paths;
+                                let dir = paths::claude_subagents_dir(&paths::claude_transcript(
                                     info.cwd(),
                                     &info.agent_session_id,
-                                );
+                                ));
                                 sub_jobs.push((Arc::clone(s), dir));
                             }
                         }

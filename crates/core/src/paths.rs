@@ -65,6 +65,21 @@ pub fn claude_projects_dir() -> PathBuf {
     Path::new(&home).join(".claude").join("projects")
 }
 
+/// Claude Code's folder for the conversations started in `cwd`.
+pub fn claude_project_dir(cwd: &str) -> PathBuf {
+    claude_projects_dir().join(claude_encode_path(cwd))
+}
+
+/// The transcript of conversation `session_id` started in `cwd`.
+pub fn claude_transcript(cwd: &str, session_id: &str) -> PathBuf {
+    claude_project_dir(cwd).join(format!("{session_id}.jsonl"))
+}
+
+/// Subagent transcripts of the conversation whose transcript is `transcript`.
+pub fn claude_subagents_dir(transcript: &Path) -> PathBuf {
+    transcript.with_extension("").join("subagents")
+}
+
 pub fn opencode_db_path() -> PathBuf {
     if let Ok(v) = std::env::var("XDG_DATA_HOME") {
         if !v.is_empty() {
@@ -127,5 +142,16 @@ mod tests {
             super::claude_encode_path("/home/me/.claude/my_proj"),
             "-home-me--claude-my-proj"
         );
+    }
+
+    #[test]
+    fn claude_transcript_and_subagents_share_one_layout() {
+        let t = super::claude_transcript("/w/a.b", "sid");
+        assert!(t.ends_with("-w-a-b/sid.jsonl"), "{t:?}");
+        assert_eq!(
+            t.parent(),
+            Some(super::claude_project_dir("/w/a.b").as_path())
+        );
+        assert!(super::claude_subagents_dir(&t).ends_with("-w-a-b/sid/subagents"));
     }
 }

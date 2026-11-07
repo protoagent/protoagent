@@ -916,7 +916,7 @@ impl Transcript {
 
 /// `<session>.jsonl` first, then its subagents' transcripts in name order.
 pub fn transcript_files(path: &std::path::Path) -> Vec<PathBuf> {
-    let mut subs: Vec<PathBuf> = std::fs::read_dir(path.with_extension("").join("subagents"))
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(crate::paths::claude_subagents_dir(path))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     subs.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));

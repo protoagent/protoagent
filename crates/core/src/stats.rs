@@ -124,25 +124,12 @@ pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
 
 /// Временная папка сессии Claude Code: `$TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>`.
 pub fn claude_tmp_dir(cwd: &str, session_id: &str) -> std::path::PathBuf {
-    let slug: String = cwd
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
     // SAFETY: getuid cannot fail and touches no memory.
     let uid = unsafe { libc::getuid() };
     std::env::temp_dir()
         .join(format!("claude-{uid}"))
-        .join(slug)
-        .join(session_id)
-}
-
-/// Subagent transcripts of a Claude Code session:
-/// `<claude projects>/<encoded cwd>/<session id>/subagents`.
-pub fn claude_subagents_dir(cwd: &str, session_id: &str) -> std::path::PathBuf {
-    crate::paths::claude_projects_dir()
         .join(crate::paths::claude_encode_path(cwd))
         .join(session_id)
-        .join("subagents")
 }
 
 /// (total, active) `agent-*.jsonl` files in `dir`; active = modified within `active_within`.

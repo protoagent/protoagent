@@ -210,15 +210,13 @@ fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
 
 /// Claude keeps the conversation under the agent's cwd: the worktree, not the workdir.
 fn transcript_path(a: &Assignment) -> Option<std::path::PathBuf> {
-    use crate::paths;
     if a.agent_session_id.is_empty() {
         return None;
     }
-    Some(
-        paths::claude_projects_dir()
-            .join(paths::claude_encode_path(a.cwd()))
-            .join(format!("{}.jsonl", a.agent_session_id)),
-    )
+    Some(crate::paths::claude_transcript(
+        a.cwd(),
+        &a.agent_session_id,
+    ))
 }
 
 /// Artifacts from the Claude transcript of `a` (and its subagents'), re-read only when one
