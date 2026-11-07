@@ -54,8 +54,9 @@ fn gigabyte_of_output_keeps_memory_bounded_and_neighbours_responsive() {
     let (mut peak, mut worst, mut n) = (rss0, Duration::ZERO, 0u32);
     while flood.snapshot().status == protoagent_protocol::Status::Running {
         assert!(
-            t0.elapsed() < Duration::from_secs(120),
-            "the flood took longer than 2 min"
+            // a bound against a hang, not a benchmark: 84 s was seen next to other builds
+            t0.elapsed() < Duration::from_secs(300),
+            "the flood took longer than 5 min"
         );
         // the neighbour must answer while the flood runs
         n += 1;
