@@ -323,6 +323,7 @@ impl Store {
         let mut v = vec![
             self.path(id),
             self.dir.join(format!("{id}.extracted.json")),
+            crate::extract::history_marker(&self.dir.join(format!("{id}.extracted.json"))),
             self.dir.join(format!("{id}.stats.json")),
         ];
         v.extend(crate::paths::session_logs(

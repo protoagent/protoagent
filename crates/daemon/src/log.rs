@@ -11,6 +11,8 @@ pub struct RotatingLog {
     written: u64,
     /// bytes gone with deleted segments: keeps the cursor growing across rotations
     dropped: u64,
+    /// bytes in the archived segments (`.log.1`…): `total_len` without a stat per segment
+    archived: u64,
     pub max_size: u64,
     pub keep: u32,
 }
@@ -27,16 +29,22 @@ impl RotatingLog {
         let written = std::fs::metadata(base.with_extension("log"))
             .map(|m| m.len())
             .unwrap_or(0);
-        Self {
+        let mut log = Self {
             base,
             dir: logs_dir,
             gen: 0,
             file: None,
             written,
             dropped: 0,
+            archived: 0,
             max_size: 64 * 1024 * 1024,
             keep: 3,
-        }
+        };
+        log.archived = (1..=log.keep as u64)
+            .filter_map(|g| std::fs::metadata(log.segment_name(g)).ok())
+            .map(|m| m.len())
+            .sum();
+        log
     }
 
     fn segment_name(&self, gen: u64) -> PathBuf {
@@ -81,7 +89,10 @@ impl RotatingLog {
         // size and every client reconnecting after a rotation got a Gap and a screen reset
         if let Ok(md) = std::fs::metadata(self.segment_name(self.keep as u64)) {
             self.dropped += md.len();
+            self.archived = self.archived.saturating_sub(md.len());
         }
+        // the active segment becomes `.log.1`
+        self.archived += self.written;
         // сдвиг: 2 → удалить, 1 → 2, 0 → 1, новый 0
         let keep = self.keep as i64;
         for g in (1..keep).rev() {
@@ -100,53 +111,93 @@ impl RotatingLog {
 
     /// Хвост истории: последние `limit` байт по всем сегментам (в порядке записи).
     pub fn tail(&self, limit: usize) -> Vec<u8> {
-        let mut parts: Vec<Vec<u8>> = Vec::new();
+        // от активного (новейшего) к старым, пока не наберём limit: (segment, bytes to take)
+        let mut takes = Vec::new();
         let mut total = 0usize;
-        // от активного (новейшего) к старым, пока не наберём limit
         for g in 0..=self.keep as u64 {
             if total >= limit {
                 break;
             }
+            let Ok(md) = std::fs::metadata(self.segment_name(g)) else {
+                continue;
+            };
+            let take = md.len().min((limit - total) as u64) as usize;
+            takes.push((g, take));
+            total += take;
+        }
+        // one buffer, each segment's end read into its place: parts + concat held the tail twice
+        let mut out = vec![0u8; total];
+        let mut end = total;
+        for (g, take) in takes {
+            let start = end - take;
             // only the needed end of the segment: reading whole 64 MB files under the log lock
             // stalled the session's PTY reader on every attach
-            if let Some(data) = read_end(&self.segment_name(g), limit - total) {
-                total += data.len();
-                parts.push(data);
+            if read_end_into(&self.segment_name(g), &mut out[start..end]).is_none() {
+                // changed under us: keep the newer segments already read, never zeros
+                return out.split_off(end);
             }
+            end = start;
         }
-        parts.reverse();
-        parts.concat()
+        out
     }
 
     /// Итоговая длина истории (для cursor).
     pub fn total_len(&self) -> u64 {
-        let mut n = self.dropped + self.written;
-        for g in 1..=self.keep as u64 {
-            if let Ok(md) = std::fs::metadata(self.segment_name(g)) {
-                n += md.len();
-            }
-        }
-        n
+        self.dropped + self.archived + self.written
     }
 }
 
 fn tracing_noop(_msg: &str) {}
 
-/// The last `max` bytes of a file (fewer if it is shorter).
-fn read_end(path: &std::path::Path, max: usize) -> Option<Vec<u8>> {
+/// Fills `buf` with the last `buf.len()` bytes of a file; None if it is shorter now or unreadable.
+fn read_end_into(path: &std::path::Path, buf: &mut [u8]) -> Option<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    let take = len.min(max as u64);
-    f.seek(SeekFrom::Start(len - take)).ok()?;
-    let mut buf = Vec::with_capacity(take as usize);
-    f.take(take).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let start = len.checked_sub(buf.len() as u64)?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    f.read_exact(buf).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cursor counts every byte ever written, and the tail joins segments in order.
+    #[test]
+    fn total_len_and_tail_across_rotations() {
+        let dir = std::env::temp_dir().join(format!("pa-log-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = RotatingLog::new(dir.join("s"), dir.clone());
+        log.max_size = 10;
+        let mut all = Vec::new();
+        for i in 0..20u8 {
+            let chunk = [b'a' + i; 4];
+            log.append(&chunk);
+            all.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            log.total_len(),
+            all.len() as u64,
+            "dropped segments still count"
+        );
+        assert_eq!(
+            log.tail(10),
+            all[all.len() - 10..],
+            "across a segment boundary"
+        );
+        // what is on disk is all a tail can give
+        let kept = log.tail(usize::MAX);
+        assert!(all.ends_with(&kept) && kept.len() <= 4 * 8);
+        // a reopened log counts the archive the same way
+        let again = RotatingLog::new(dir.join("s"), dir.clone());
+        assert_eq!(
+            again.total_len() - again.dropped,
+            log.total_len() - log.dropped
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tail_reads_only_the_end_of_a_huge_segment() {

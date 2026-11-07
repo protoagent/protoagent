@@ -33,6 +33,14 @@ fn extract_strip_and_artifacts() {
     ex.feed(b"\x1b]8;;https://github.com/o/r/pull/7\x1b\\again\x1b]8;;\x1b\\ https://x.io/a/b\r\n");
     ex.flush().unwrap();
 
+    assert!(!ex.history_scanned());
+    ex.mark_history_scanned().unwrap();
+    assert!(
+        ex.history_scanned(),
+        "the log history is scanned once per session"
+    );
+    assert!(home.join("a.extracted.scanned").exists());
+
     let arts = Extractor::load_artifacts(path);
     let pr: Vec<_> = arts.iter().filter(|a| a.text.contains("/pull/7")).collect();
     assert_eq!(pr.len(), 1, "дедуп: {arts:?}");
@@ -152,6 +160,7 @@ fn assignment_crud_and_index() {
     let dir = proj.join(".protoagent/assignments");
     std::fs::write(dir.join("deadbeef.extracted.json"), "[]").unwrap();
     std::fs::write(dir.join("deadbeef.stats.json"), "{}").unwrap();
+    std::fs::write(dir.join("deadbeef.extracted.scanned"), "").unwrap();
     // история вывода — в общем logs/; демон недоступен → удаляет сам store
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
@@ -161,6 +170,10 @@ fn assignment_crud_and_index() {
     store.delete("t1").unwrap();
     assert!(
         !dir.join("deadbeef.extracted.json").exists() && !dir.join("deadbeef.stats.json").exists()
+    );
+    assert!(
+        !dir.join("deadbeef.extracted.scanned").exists(),
+        "the history marker goes too"
     );
     assert!(!logs.join("deadbeef.log").exists() && !logs.join("deadbeef.log.2").exists());
     assert_eq!(store.data_bytes("deadbeef"), 0);
