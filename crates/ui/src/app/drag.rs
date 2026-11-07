@@ -79,7 +79,7 @@ impl App {
                             ids.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
                         });
                     }
-                    // в памяти сразу — чтобы фоновое обновление проекта не откатило; на диск на ближайшем Tick
+                    // in memory at once, so a background project refresh does not undo it; to disk on the next Tick
                     self.order.insert(project, ids);
                     self.drag.sess_moved = true;
                 }

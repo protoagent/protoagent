@@ -432,7 +432,7 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         // up to once a frame per printing pane, only to redraw: it changes no App state, so the
-        // tail below (review sync, sync_overlay, terminal locks, ui.json) would recompute the same
+        // tail below (review sync, sync_overlay, terminal locks) would recompute the same
         if let Msg::Term(TermMsg::Output(_)) = msg {
             return Task::none();
         }

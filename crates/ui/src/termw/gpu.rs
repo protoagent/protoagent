@@ -1364,8 +1364,6 @@ mod tests {
         assert!(c.glyph.is_none());
     }
 
-    /// One pane whose unique glyphs exceed the atlas: `prepare` cleared it and recursed
-    /// with the guard reset, until the stack overflowed (#212). Skipped without a wgpu adapter.
     /// ASCII entries come from the fast table and match the map; an unchanged cursor is not
     /// uploaded again, a moved one is.
     #[test]
@@ -1460,6 +1458,8 @@ mod tests {
         assert!(atlas.get(&queue, 'a', Style::Regular).is_some());
     }
 
+    /// One pane whose unique glyphs exceed the atlas: `prepare` cleared it and recursed
+    /// with the guard reset, until the stack overflowed (#212). Skipped without a wgpu adapter.
     #[test]
     fn atlas_overflow_in_one_pane_terminates() {
         use shader::{Pipeline as _, Primitive as _};

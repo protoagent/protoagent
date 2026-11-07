@@ -44,8 +44,6 @@ const MAX_LINE: usize = 4096;
 const PR_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+"#;
 const ISSUE_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+"#;
 const MAX_ARTIFACTS: usize = 500;
-/// Ссылки из текста (до OSC 8) — мусор: склеенные слова, примеры из вывода.
-/// Остаются только гиперссылки терминала.
 /// The artifacts file tidied, with the kind of old files' links refined; true when that
 /// changed anything (the file is worth rewriting).
 fn read_artifacts(path: &std::path::Path) -> (Vec<Artifact>, bool) {
@@ -65,6 +63,8 @@ fn read_artifacts(path: &std::path::Path) -> (Vec<Artifact>, bool) {
     (arts, dirty)
 }
 
+/// Ссылки из текста (до OSC 8) — мусор: склеенные слова, примеры из вывода.
+/// Остаются только гиперссылки терминала.
 fn tidy(arts: Vec<Artifact>) -> (Vec<Artifact>, bool) {
     let n = arts.len();
     let out: Vec<Artifact> = arts
