@@ -158,6 +158,38 @@ pub fn subagent_counts(dir: &std::path::Path, active_within: std::time::Duration
     (total, active)
 }
 
+/// Transcript of a Claude Code session: `<claude projects>/<encoded cwd>/<session id>.jsonl`.
+pub fn claude_transcript(cwd: &str, session_id: &str) -> std::path::PathBuf {
+    crate::paths::claude_projects_dir()
+        .join(crate::paths::claude_encode_path(cwd))
+        .join(format!("{session_id}.jsonl"))
+}
+
+/// Whether the session has a live `/loop`: a recurring `CronCreate` not deleted, or a pending
+/// `ScheduleWakeup` (last one not `stop`, its wake time plus 10 min not yet past `mtime`→now).
+/// shortcut: counts creates − deletes instead of matching cron ids; match ids if one
+/// session mixes several crons and deletes some.
+pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
+    let (mut crons, mut wake): (i64, Option<u64>) = (0, None);
+    // tool_use inputs are raw JSON; the same text inside a message is escaped (\")
+    for l in transcript.lines() {
+        if l.contains(r#""name":"CronCreate","input""#) && l.contains(r#""recurring":true"#) {
+            crons += 1;
+        } else if l.contains(r#""name":"CronDelete","input""#) {
+            crons -= 1;
+        } else if let Some(i) = l.find(r#""name":"ScheduleWakeup","input":{"#) {
+            let input = &l[i..];
+            let stop = input.contains(r#""stop":true"#);
+            let delay = input
+                .split(r#""delaySeconds":"#)
+                .nth(1)
+                .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+            wake = if stop { None } else { delay.or(Some(3600)) };
+        }
+    }
+    crons > 0 || wake.is_some_and(|d| idle.as_secs() <= d + 600)
+}
+
 /// Размер дерева файлов (байты), симлинки не раскрываются.
 pub fn dir_size(path: &std::path::Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(path) else {
@@ -182,4 +214,29 @@ pub fn append_run(path: &std::path::Path, run: &Run) -> Result<()> {
         stats.runs.remove(0);
     }
     crate::paths::atomic_write(path, serde_json::to_vec_pretty(&stats)?.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loop_active;
+    use std::time::Duration;
+
+    #[test]
+    fn loop_from_cron_and_wakeup() {
+        let min = Duration::from_secs(60);
+        let cron = r#"{"name":"CronCreate","input":{"cron":"*/30 * * * *","recurring":true}}"#;
+        let del = r#"{"name":"CronDelete","input":{"id":"x"}}"#;
+        let wake = r#"{"name":"ScheduleWakeup","input":{"delaySeconds":1200,"prompt":"p"}}"#;
+        let stop = r#"{"name":"ScheduleWakeup","input":{"stop":true}}"#;
+        assert!(loop_active(cron, min));
+        assert!(!loop_active(&format!("{cron}\n{del}"), min));
+        assert!(loop_active(wake, min));
+        assert!(!loop_active(wake, Duration::from_secs(1200 + 601)));
+        assert!(!loop_active(&format!("{wake}\n{stop}"), min));
+        // a mention in a message is escaped JSON, not a call
+        assert!(!loop_active(
+            r#"{"text":"\"name\":\"CronCreate\",\"input\""}"#,
+            min
+        ));
+    }
 }
