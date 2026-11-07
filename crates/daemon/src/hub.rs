@@ -1,5 +1,4 @@
 use crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError};
-use protoagent_protocol::now_rfc3339;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,12 +117,6 @@ impl Hub {
     pub fn send_status(&self, status: &str, exit_code: i32) {
         self.broadcast(&HubEvent::Status(status.to_string(), exit_code));
     }
-}
-
-/// Аудит-событие (для тестов).
-#[allow(dead_code)]
-pub fn gap_marker() -> String {
-    format!("{{\"type\":\"gap\"}} — {}", now_rfc3339())
 }
 
 #[cfg(test)]

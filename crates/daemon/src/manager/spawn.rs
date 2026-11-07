@@ -80,7 +80,6 @@ impl Manager {
             name,
             &profile.name,
             &cmdline,
-            merged_env,
             info,
             Some(child),
             &self.reg.logs_dir,

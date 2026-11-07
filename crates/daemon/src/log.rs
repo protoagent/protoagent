@@ -6,8 +6,9 @@ use std::path::PathBuf;
 pub struct RotatingLog {
     base: PathBuf,
     dir: PathBuf,
-    gen: u64,
     file: Option<std::fs::File>,
+    /// the last open failed and was reported: one line per outage, not one per chunk
+    open_failed: bool,
     written: u64,
     /// bytes gone with deleted segments: keeps the cursor growing across rotations
     dropped: u64,
@@ -15,12 +16,6 @@ pub struct RotatingLog {
     archived: u64,
     pub max_size: u64,
     pub keep: u32,
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum LogError {
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
 }
 
 impl RotatingLog {
@@ -32,8 +27,8 @@ impl RotatingLog {
         let mut log = Self {
             base,
             dir: logs_dir,
-            gen: 0,
             file: None,
+            open_failed: false,
             written,
             dropped: 0,
             archived: 0,
@@ -61,16 +56,21 @@ impl RotatingLog {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(self.segment_name(self.gen))?,
+                .open(self.segment_name(0))?,
         );
         Ok(())
     }
 
     pub fn append(&mut self, data: &[u8]) {
         if self.file.is_none() {
-            if let Err(e) = self.open() {
-                tracing_noop(&format!("log open: {e}"));
-                return;
+            match self.open() {
+                Ok(()) => self.open_failed = false,
+                Err(e) => {
+                    if !std::mem::replace(&mut self.open_failed, true) {
+                        eprintln!("[daemon] log open {}: {e}", self.base.display());
+                    }
+                    return;
+                }
             }
         }
         if self.written + data.len() as u64 > self.max_size {
@@ -94,17 +94,9 @@ impl RotatingLog {
         // the active segment becomes `.log.1`
         self.archived += self.written;
         // сдвиг: 2 → удалить, 1 → 2, 0 → 1, новый 0
-        let keep = self.keep as i64;
-        for g in (1..keep).rev() {
-            let from = self.base.with_extension(format!("log.{g}"));
-            let to = self.base.with_extension(format!("log.{}", g + 1));
-            let _ = std::fs::rename(&from, &to);
+        for g in (0..self.keep as u64).rev() {
+            let _ = std::fs::rename(self.segment_name(g), self.segment_name(g + 1));
         }
-        let _ = std::fs::rename(
-            self.base.with_extension("log"),
-            self.base.with_extension("log.1"),
-        );
-        self.gen = 0;
         self.written = 0;
         let _ = self.open();
     }
@@ -146,8 +138,6 @@ impl RotatingLog {
         self.dropped + self.archived + self.written
     }
 }
-
-fn tracing_noop(_msg: &str) {}
 
 /// Fills `buf` with the last `buf.len()` bytes of a file; None if it is shorter now or unreadable.
 fn read_end_into(path: &std::path::Path, buf: &mut [u8]) -> Option<()> {

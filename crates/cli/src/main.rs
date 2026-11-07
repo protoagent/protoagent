@@ -743,13 +743,8 @@ fn run_attach(assignment_id: &str) -> Result<()> {
                     _ => None,
                 };
                 match msg {
-                    Some(AttachInput::Data(d)) => {
-                        if tx.send(AttachInput::Data(d)).is_err() {
-                            return;
-                        }
-                    }
-                    Some(AttachInput::Resize(c, r)) => {
-                        if tx.send(AttachInput::Resize(c, r)).is_err() {
+                    Some(m) => {
+                        if tx.send(m).is_err() {
                             return;
                         }
                     }
