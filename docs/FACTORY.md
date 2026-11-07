@@ -62,14 +62,9 @@
 
 ### 3.2. Shell-прототип (PR #140)
 
-`scripts/run-issue.sh <N>`: issue → worktree → `claude -p` → гейт `scripts/ci.sh` → до 3 попыток
-через `--resume` с хвостом лога → commit, push, PR; строка в `.protoagent/factory.jsonl`.
-`scripts/factory.sh`: open issues с лейблом `ready`, лейблы как замок `ready → in-progress →
-in-review | blocked`.
-
-Ни разу не запускался с настоящим `claude`. Остаётся эталоном для сравнения, пока фабрика на
-конвейере не пройдёт 10 тикетов (B1), потом удаляется. Его известные дыры (`|| true` глотает
-ошибки агента, неатомарный захват, нет таймаута) в конвейере закрыты движком, кроме захвата (B2).
+`scripts/run-issue.sh` и `scripts/factory.sh` (issue → worktree → `claude -p` → гейт `ci.sh` →
+PR, лейблы как замок) ни разу не запускались с настоящим `claude` и удалены 2026-11-07: фабрика
+строится на движке и агентах, а не на shell-обвязке. Код — в истории git (PR #140).
 
 ## 4. Разбор движка: что закрыть до фабрики
 
@@ -135,10 +130,10 @@ handoff, снимки конвейера и ролей в прогоне. Ниж
 issues (label ready) ──claim──▶ task.md ──protoagent run issue --task-file──▶ engine (daemon)
         ▲                                                                       │ steps = sessions
         │ labels: in-progress → in-review | blocked                             ▼
-        └──────────────── scripts/factory.sh ◀── run.json (state, history) ──▶ metrics + cost
+        └──────────────── ticket intake (B2) ◀── run.json (state, history) ──▶ metrics + cost
 ```
 
-- **Источник** (shell, `scripts/factory.sh`): выбирает тикет, захватывает его, пишет `task.md`,
+- **Источник** (приём тикетов, B2): выбирает тикет, захватывает его, пишет `task.md`,
   запускает прогон через CLI, по итогу прогона ставит лейбл. Логики шагов в нём нет.
 - **Конвейер** (`.protoagent/pipelines/issue.toml` + `.protoagent/steps/*.sh`): всё, что делает
   агент и что проверяется. Это и есть адаптер проекта: другой проект — другой TOML и другие скрипты.
@@ -151,7 +146,7 @@ issues (label ready) ──claim──▶ task.md ──protoagent run issue --t
 |---|---|
 | движок, сессии, worktree, возвраты, таймауты, доверие, needs-me | `issue.toml`: шаги, модели (`args`), лимиты |
 | метрики, стоимость, `runs --stats` | `steps/gate.sh`: команда гейта (быстрый/полный) |
-| захват тикета, лейблы (`factory.sh`) | `steps/critical.sh`: критичные пути |
+| захват тикета, лейблы (приём, B2) | `steps/critical.sh`: критичные пути |
 | — | `steps/pr.sh`: commit, push, PR; `CLAUDE.md` |
 
 ### 5.2. Шаблон конвейера
@@ -222,7 +217,7 @@ run = ".protoagent/steps/pr.sh"  # idempotent: commit, push, `gh pr view || gh p
 
 ### 5.3. Приём тикетов (B2)
 
-- `factory.sh` берёт open issues с `ready`, старые первыми, и для каждого:
+- Приём тикетов берёт open issues с `ready`, старые первыми, и для каждого:
   1. **Захват**: `git push origin <base>:refs/heads/pa/issue-<N>` без `--force` — второй воркер
      получает отказ (код выхода 75, «занято»). Лейбл `ready → in-progress` ставится после захвата
      и служит индикатором, а не замком.
@@ -291,8 +286,8 @@ G8 (повтор run-шага после краха) кодом не закры�
 
 | # | Что | Зависит | Статус |
 |---|---|---|---|
-| B1 | `issue.toml` и `steps/` (red-check, gate, critical, pr) в этом репозитории; ручные прогоны на 10 тикетах; сравнение с `run-issue.sh`, затем удаление скрипта | A1, A2, A3, A8 | не начат |
-| B2 | `factory.sh` поверх `protoagent run`: захват веткой, лейблы по итогу, ветка в `RunStart` | B1 | не начат |
+| B1 | `issue.toml` и `steps/` (red-check, gate, critical, pr) в этом репозитории; ручные прогоны на 10 тикетах | A1, A2, A3, A8 | не начат |
+| B2 | Приём тикетов поверх `protoagent run`: захват веткой, лейблы по итогу, ветка в `RunStart` | B1 | не начат |
 | B3 | `Run.ticket` и PR прогона | — | не начат |
 | B4 | Стоимость из транскриптов + `runs --stats` | B3 | не начат |
 | B5 | Лимит денег на прогон (`max_usd`, проверка на тике движка; мягкий: текущий ход может превысить) | B4 | ждёт данных B4 |
@@ -344,4 +339,6 @@ F8 → B7; F9 → сделан движком; F10 → B9; S1 → B4; H1 → B8.
   `factory.json` и `factory.jsonl` не будет. Shell остаётся только для приёма тикетов.
 - 2026-11-07: до фабрики закрываются дыры движка (этап A); без A5 и A8 фабрика не запускается
   по расписанию.
+- 2026-11-07: shell-прототип (`run-issue.sh`, `factory.sh`) удалён; приём тикетов (B2) — не
+  shell-скрипт, его форма не выбрана. Отменяет «shell остаётся для приёма тикетов» выше.
 - 2026-11-07: критичные пути — run-шаг, который ставит прогон на паузу; условий в TOML не вводим.
