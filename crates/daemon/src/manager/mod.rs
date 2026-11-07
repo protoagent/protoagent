@@ -122,11 +122,9 @@ impl Manager {
             let cmd = info.cmd.clone();
             let logs = self.reg.logs_dir.clone();
             let session = Session::new(&assignment_id, &profile, &cmd, info, None, &logs);
-            // a stopped session shows its last screen: rebuild it once from the log tail
-            {
-                let tail = session.log.lock().unwrap().tail(512 * 1024);
-                session.screen.lock().unwrap().feed(&tail);
-            }
+            // a stopped session shows its last screen, rebuilt from the log tail when first
+            // asked for: parsing every log here delayed the bind
+            session.screen_pending.store(true, Ordering::Relaxed);
             reg.insert(session.name.clone(), Arc::new(session));
         }
         was_running

@@ -53,8 +53,10 @@ impl Manager {
                                 // лог и broadcast под одним локом: attach читает
                                 // хвост и подписывается атомарно — без дыр и дублей
                                 let mut log = session.log.lock().unwrap();
+                                // before the append: a pending screen is built from the tail,
+                                // which must not hold these bytes yet
+                                let mut screen = session.screen_locked(&log);
                                 log.append(&buf[..n]);
-                                let mut screen = session.screen.lock().unwrap();
                                 screen.feed(&buf[..n]);
                                 session.hub.broadcast_output(&buf[..n]);
                                 screen.take_bell()
