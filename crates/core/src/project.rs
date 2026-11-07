@@ -148,13 +148,13 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     }
     let store = Store::open_in(home, &abs)?;
     let assignments = store.list()?;
-    let (artifacts, peaks, cpu_hist) = collect_extras(&store, &assignments);
+    let profiles = crate::profiles::load_all(home, Some(&store.workdir)).0;
+    let (artifacts, peaks, cpu_hist) = collect_extras(&store, &assignments, &profiles);
     let data_bytes = assignments
         .iter()
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
     let roles = crate::roles::load(&abs);
-    let profiles = crate::profiles::load_all(home, Some(&store.workdir)).0;
     Ok(ProjectSnapshot {
         titles: titles(&profiles, &abs, &assignments),
         profiles,
@@ -238,11 +238,13 @@ fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
 }
 
 /// Claude keeps the conversation under the agent's cwd: the worktree, not the workdir.
-fn transcript_path(a: &Assignment) -> Option<std::path::PathBuf> {
+/// `detect_dir`: the agent profile's `detect.dir` template ("" = Claude's default folder).
+fn transcript_path(a: &Assignment, detect_dir: &str) -> Option<std::path::PathBuf> {
     if a.agent_session_id.is_empty() {
         return None;
     }
-    Some(crate::paths::claude_transcript(
+    Some(crate::detect::claude_transcript(
+        detect_dir,
         a.cwd(),
         &a.agent_session_id,
     ))
@@ -250,8 +252,8 @@ fn transcript_path(a: &Assignment) -> Option<std::path::PathBuf> {
 
 /// Artifacts from the Claude transcript of `a` (and its subagents'), re-read only when one
 /// of the files changes and then only past what was read before; None = no transcript.
-fn transcript_artifacts(a: &Assignment) -> Option<Vec<crate::extract::Artifact>> {
-    cached_artifacts(&transcript_path(a)?)
+fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::extract::Artifact>> {
+    cached_artifacts(&transcript_path(a, detect_dir)?)
 }
 
 /// `transcript_artifacts` of the transcript at `path`, cached per path.
@@ -287,7 +289,7 @@ type Extras = (
     HashMap<String, u64>,
 );
 
-fn collect_extras(store: &Store, assignments: &[Assignment]) -> Extras {
+fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile]) -> Extras {
     let mut artifacts = Vec::new();
     let mut peaks = HashMap::new();
     let mut cpu_hist = HashMap::new();
@@ -297,7 +299,11 @@ fn collect_extras(store: &Store, assignments: &[Assignment]) -> Extras {
             base.join(format!("{}.extracted.json", a.id)),
         );
         // the whole conversation from the agent's transcript, live or not
-        if let Some(proven) = transcript_artifacts(a) {
+        let detect_dir = profiles
+            .iter()
+            .find(|p| p.name == a.agent)
+            .map_or("", |p| p.detect.dir.as_str());
+        if let Some(proven) = transcript_artifacts(a, detect_dir) {
             // the transcript is the truth: links seen in the terminal are quotes, this also
             // clears those cached in `extracted.json` by older versions
             arts.retain(|x| !matches!(x.kind.as_str(), "pr" | "issue" | "link"));
@@ -422,11 +428,16 @@ mod tests {
             agent_session_id: "sid".into(),
             ..Default::default()
         };
-        let path = transcript_path(&a).expect("path");
+        let path = transcript_path(&a, "").expect("path");
         assert!(path.ends_with("-p--wt-x/sid.jsonl"), "{path:?}");
+        // a profile that points Claude elsewhere (#310)
+        let path = transcript_path(&a, "/alt/{dir_dash}").expect("path");
+        assert_eq!(path, PathBuf::from("/alt/-p--wt-x/sid.jsonl"));
         a.worktree.clear();
-        assert!(transcript_path(&a).expect("path").ends_with("-p/sid.jsonl"));
+        assert!(transcript_path(&a, "")
+            .expect("path")
+            .ends_with("-p/sid.jsonl"));
         a.agent_session_id.clear();
-        assert!(transcript_path(&a).is_none());
+        assert!(transcript_path(&a, "").is_none());
     }
 }

@@ -62,6 +62,9 @@ pub struct Session {
     pub scope: Mutex<Option<(i32, PathBuf)>>,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
+    /// the profile's `detect.dir` template: where Claude keeps this session's transcript
+    /// ("" = Claude's default folder; set by spawn, the watchdog reads it)
+    pub detect_dir: String,
 }
 
 impl Session {
@@ -105,6 +108,7 @@ impl Session {
             screen_pending: AtomicBool::new(false),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
+            detect_dir: String::new(),
         }
     }
 
