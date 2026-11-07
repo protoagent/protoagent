@@ -471,7 +471,7 @@ impl App {
         task
     }
 
-    /// Writes ui.json if the UI state changed since the last write (Tick and exit).
+    /// Writes ui.json if the UI state changed since the last write (Tick, focus loss, exit).
     fn save_ui(&mut self) {
         let ui = self.ui_state();
         if ui != self.saved {
@@ -755,6 +755,21 @@ mod tests {
         assert_eq!(app.saved, before, "not written yet");
         let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
         assert_eq!(app.saved, app.ui_state(), "the next Tick writes it");
+    }
+
+    /// Between Ticks a change is written when the window closes or loses focus (#313).
+    /// RestartUi spawns the current executable and Shot needs a real screenshot: not here.
+    #[test]
+    fn ui_state_is_saved_on_close_and_focus_loss() {
+        let mut app = App::default();
+        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        assert_ne!(app.saved, app.ui_state());
+        let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+        assert_eq!(app.saved, app.ui_state(), "focus loss writes it");
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        let _ = app.update(Msg::Window(WindowMsg::Close));
+        assert_eq!(app.saved, app.ui_state(), "Close writes it");
     }
 
     /// A terminal's Output skips the update tail; the next message still runs it.
