@@ -128,11 +128,13 @@ impl App {
         m: keyboard::Modifiers,
         latin: Option<Key>,
     ) -> Task<Msg> {
-        debug(&format!(
-            "key {key:?} {m:?} screen={:?} focused={:?}",
-            self.screen,
-            self.ws.focused_key()
-        ));
+        debug(|| {
+            format!(
+                "key {key:?} {m:?} screen={:?} focused={:?}",
+                self.screen,
+                self.ws.focused_key()
+            )
+        });
         let ctrl = m.control();
 
         if self.palette.open {
