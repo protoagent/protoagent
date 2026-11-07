@@ -44,7 +44,6 @@ impl Manager {
                 }
                 let mut buf = [0u8; 8192];
                 let mut since_flush = std::time::Instant::now();
-                let mut osc = protoagent_core::extract::OscNotify::default();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -60,7 +59,7 @@ impl Manager {
                                 session.hub.broadcast_output(&buf[..n]);
                                 screen.take_bell()
                             };
-                            let note = osc.feed(&buf[..n]);
+                            let (added, note) = extractor.feed_notify(&buf[..n]);
                             // between turns a bell only says the turn ended, the hook knows more
                             if (bell || note.is_some())
                                 && !session.info.lock().unwrap().idle
@@ -73,7 +72,6 @@ impl Manager {
                                 );
                                 reg.notify();
                             }
-                            let added = extractor.feed(&buf[..n]);
                             if added || since_flush.elapsed() > COUNTERS_FLUSH {
                                 let _ = extractor.flush();
                                 since_flush = std::time::Instant::now();

@@ -926,3 +926,27 @@ fn transcript_read_in_pieces_matches_a_full_read() {
     std::fs::write(&p, paste("hi")).unwrap();
     assert!(t.update(&p).is_empty());
 }
+
+#[test]
+fn extractor_reports_links_and_notifications_in_one_pass() {
+    use protoagent_core::extract::Extractor;
+    let home = temp_home("extract-notify");
+    let mut ex = Extractor::load(
+        home.join("a.extracted.json"),
+        &protoagent_core::profiles::ExtractCfg::default(),
+    )
+    .unwrap();
+    let chunk = b"\x1b]8;;https://github.com/o/r/pull/3\x07PR\x1b]8;;\x07 \x1b]9;need";
+    assert_eq!(ex.feed_notify(chunk), (true, None));
+    // the notification cut by the chunk ends in the next one
+    assert_eq!(
+        ex.feed_notify(" you\x07 тест\r\n".as_bytes()),
+        (false, Some("need you".into()))
+    );
+    // a disabled extractor records nothing but still reports notifications
+    let mut off = Extractor::disabled(home.join("b.extracted.json"));
+    assert_eq!(
+        off.feed_notify(b"\x1b]9;hi\x07"),
+        (false, Some("hi".into()))
+    );
+}
