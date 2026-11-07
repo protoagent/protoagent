@@ -894,7 +894,14 @@ pub struct Transcript {
     file: FileScan,
     /// bytes of the main file consumed, up to its last complete line
     offset: u64,
+    /// inode of the main file: a new one is a rewrite (write + rename), read from the start
+    ino: u64,
+    /// when `scan.repos` (`git remote` per folder) was last emptied: a changed remote shows
+    repos_at: Option<std::time::Instant>,
 }
+
+/// How long a folder's `owner/repo` is trusted before `git remote` is asked again.
+const REPOS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Transcript {
     /// `transcript_artifacts`, reading only what was appended to `path` since the last call.
@@ -902,10 +909,21 @@ impl Transcript {
     /// file's state (`last_repo`). Make them incremental if they grow as large.
     pub fn update(&mut self, path: &std::path::Path) -> Vec<Artifact> {
         use std::io::{Read, Seek};
+        use std::os::unix::fs::MetadataExt;
+        if self.repos_at.is_none_or(|t| t.elapsed() > REPOS_TTL) {
+            self.scan.repos.clear();
+            self.repos_at = Some(std::time::Instant::now());
+        }
         let mut tail = Vec::new();
         let read = std::fs::File::open(path).and_then(|mut f| {
-            if f.metadata()?.len() < self.offset {
+            let md = f.metadata()?;
+            // shortcut: an in-place rewrite to the same or a longer length keeps the inode and
+            // goes unnoticed; Claude appends, and a replace (write + rename) changes the inode.
+            if md.len() < self.offset || md.ino() != self.ino {
+                let repos_at = self.repos_at;
                 *self = Self::default(); // rewritten, not appended to
+                self.repos_at = repos_at;
+                self.ino = md.ino();
             }
             f.seek(std::io::SeekFrom::Start(self.offset))?;
             f.read_to_end(&mut tail)
