@@ -16,6 +16,8 @@ pub enum TermCmd {
     Input(Vec<u8>),
     /// разбудить воркер: появился pending_pty (resize)
     Wake,
+    /// The node's session push says this session runs again: an exited pane reattaches.
+    Recheck,
 }
 
 /// Каналы команд в воркеры открытых терминалов: сессия → отправитель.
@@ -293,7 +295,8 @@ impl Worker {
                         self.restart_ok = true;
                         let _ = stream.send_input(&d);
                     }
-                    Ok(TermCmd::Wake) => {}
+                    // attached: the session runs, a push saying so has nothing to add
+                    Ok(TermCmd::Wake | TermCmd::Recheck) => {}
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     // иначе wait_ready возвращался бы сразу — холостой цикл
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return Phase::Done,
@@ -393,11 +396,22 @@ impl Worker {
     /// The agent exited: a key resumes it unless it failed; an outside Restart makes it
     /// running again.
     fn exited(&mut self, status: &str) -> Phase {
+        // a push that came while still streaming, or one that merged Running→Stopped→Running
+        if self.running() {
+            return Phase::Attach;
+        }
+        let mut polled = std::time::Instant::now();
         loop {
-            // the app wakes this on the node's session push (`newly_running`); the timeout is
-            // only the fallback for a node whose watch is down
-            match self.cmd_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            // the app sends Recheck on the node's session push (`newly_running`); the poll
+            // every 30 s is the fallback for a node whose watch is down, the 1 s wait notices
+            // a closed pane
+            match self.cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(TermCmd::Wake) => {
+                    // a resize while exited: the next attach sends the size, and the view stops
+                    // waking us on every layout
+                    self.shared.lock().unwrap().pending_pty = None;
+                }
+                Ok(TermCmd::Recheck) => {
                     if self.running() {
                         return Phase::Attach;
                     }
@@ -414,8 +428,11 @@ impl Worker {
                     if self.tx.is_closed() {
                         return Phase::Done;
                     }
-                    if self.running() {
-                        return Phase::Attach;
+                    if polled.elapsed() >= std::time::Duration::from_secs(30) {
+                        polled = std::time::Instant::now();
+                        if self.running() {
+                            return Phase::Attach;
+                        }
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Phase::Done,
@@ -564,6 +581,40 @@ mod tests {
         assert!(resumes_after_exit(&key, "stopped"));
         assert!(!resumes_after_exit(&key, "failed"));
         assert!(!resumes_after_exit(&TermCmd::Wake, "stopped"));
+        assert!(!resumes_after_exit(&TermCmd::Recheck, "stopped"));
+    }
+
+    /// A resize of an exited pane neither reattaches nor asks the daemon; it clears the
+    /// pending size so the view stops sending Wake on every layout (#304).
+    #[test]
+    fn a_resize_wake_leaves_an_exited_pane_alone() {
+        // a node with no tunnel: `running()` fails fast without touching the local daemon
+        let node = crate::NodeId::new("box");
+        let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
+        shared.lock().unwrap().pending_pty = Some((12, 5));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        cmd_tx.send(TermCmd::Wake).unwrap();
+        drop(cmd_tx);
+        let mut w = Worker {
+            daemon: Daemon::for_node(&node),
+            key: SessionKey {
+                node,
+                id: "s".into(),
+            },
+            workdir: String::new(),
+            shared: Arc::clone(&shared),
+            cmd_rx,
+            tx,
+            cursor: 0,
+            restart_ok: false,
+            attached: true,
+            lost: false,
+            restoring: None,
+            opened: std::time::Instant::now(),
+        };
+        assert!(matches!(w.exited("stopped"), Phase::Done));
+        assert_eq!(shared.lock().unwrap().pending_pty, None);
     }
 
     #[test]
