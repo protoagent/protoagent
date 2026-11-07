@@ -35,12 +35,18 @@ impl App {
                 Task::none()
             }
             PaletteMsg::Exec => Task::done(Msg::Palette(PaletteMsg::Run(self.palette.sel))),
-            PaletteMsg::Run(i) => {
-                let msg = self.palette.shown.get(i).map(|it| it.msg.clone());
-                self.palette.close();
-                msg.map(Task::done).unwrap_or_else(Task::none)
-            }
+            PaletteMsg::Run(i) => self
+                .palette_take(i)
+                .map_or_else(Task::none, |it| Task::done(it.msg)),
         }
+    }
+
+    /// Closes the palette and returns row `i` as it was on screen (`shown`), not as a
+    /// rebuilt list would have it now (#215).
+    fn palette_take(&mut self, i: usize) -> Option<palette::Item> {
+        let it = self.palette.shown.get(i).cloned();
+        self.palette.close();
+        it
     }
 
     pub(crate) fn palette_items(&self) -> Vec<palette::Item> {
@@ -328,5 +334,9 @@ mod tests {
             "the items must have shifted"
         );
         assert_eq!(app.palette.shown[i].label, label);
+        // what `Run(i)` runs
+        let run = app.palette_take(i).expect("row i");
+        assert_eq!(run.label, label);
+        assert!(!app.palette.open, "and the palette closes");
     }
 }

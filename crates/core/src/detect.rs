@@ -537,6 +537,25 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// A transcript that vanishes during the scan (here a dangling link: listed, but gone
+    /// when followed) does not abort it into an empty marker (#218).
+    #[test]
+    fn snapshot_survives_a_vanished_jsonl() {
+        let dir = std::env::temp_dir().join(format!("pa-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let a = dir.join("a.jsonl");
+        std::fs::write(&a, "{}\n").expect("write");
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("gone.jsonl")).expect("link");
+        let mut profile = Profile::default();
+        profile.detect.kind = DetectKind::FileGlob;
+        profile.detect.dir = dir.to_string_lossy().into_owned();
+        let m = snapshot(&profile, "/w");
+        assert!(!m.path.is_empty(), "{m:?}");
+        assert!(m.known.contains(&a.to_string_lossy().into_owned()), "{m:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     #[test]
     fn mac_app_names_the_outer_bundle() {
         let app = |p: &str| mac_app(Path::new(p));
