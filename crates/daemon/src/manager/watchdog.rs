@@ -71,8 +71,11 @@ impl Manager {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
                         // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
                         let mut usage = None;
-                        let sessions = reg.sessions.lock().unwrap();
-                        for s in sessions.values() {
+                        // a snapshot: /proc reads and the process walk run without the registry
+                        // lock, which every request, attach and the reaper wait on
+                        let sessions: Vec<Arc<Session>> =
+                            reg.sessions.lock().unwrap().values().cloned().collect();
+                        for s in &sessions {
                             if s.status() != Status::Running {
                                 continue;
                             }
@@ -81,7 +84,8 @@ impl Manager {
                                 continue;
                             };
                             // своя cgroup точнее sid: setsid-потомки и tmpfs; иначе — по sid
-                            let scope = protoagent_core::stats::own_scope(pid);
+                            let scope =
+                                cached_scope(&s.scope, pid, protoagent_core::stats::own_scope);
                             let u = scope
                                 .as_deref()
                                 .and_then(protoagent_core::stats::cgroup_usage)
@@ -113,7 +117,7 @@ impl Manager {
                                     info.cwd(),
                                     &info.agent_session_id,
                                 );
-                                tmp_jobs.push((s.clone(), dir));
+                                tmp_jobs.push((Arc::clone(s), dir));
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
@@ -121,7 +125,7 @@ impl Manager {
                                     info.cwd(),
                                     &info.agent_session_id,
                                 );
-                                sub_jobs.push((s.clone(), dir));
+                                sub_jobs.push((Arc::clone(s), dir));
                             }
                         }
                         let mut exits = reg.exits.lock().unwrap();
@@ -150,5 +154,47 @@ impl Manager {
                 }
             })
             .ok();
+    }
+}
+
+/// The scope of the child `pid`, looked up once per process: only a found scope is kept, since
+/// right after a spawn `systemd-run` may not have moved the child into it yet.
+fn cached_scope(
+    cache: &Mutex<Option<(i32, PathBuf)>>,
+    pid: i32,
+    lookup: impl FnOnce(i32) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut c = cache.lock().unwrap();
+    if let Some((p, path)) = c.as_ref() {
+        if *p == pid {
+            return Some(path.clone());
+        }
+    }
+    let found = lookup(pid);
+    *c = found.clone().map(|path| (pid, path));
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_scope_keeps_only_a_found_scope_per_pid() {
+        let cache = Mutex::new(None);
+        let scope = || Some(PathBuf::from("/sys/fs/cgroup/run-1.scope"));
+        assert_eq!(cached_scope(&cache, 7, |_| None), None);
+        assert!(
+            cache.lock().unwrap().is_none(),
+            "not moved into its scope yet: ask again"
+        );
+        assert_eq!(cached_scope(&cache, 7, |_| scope()), scope());
+        let cached = cached_scope(&cache, 7, |_| panic!("cached"));
+        assert_eq!(cached, scope());
+        assert_eq!(
+            cached_scope(&cache, 8, |_| None),
+            None,
+            "a restart is a new process"
+        );
     }
 }
