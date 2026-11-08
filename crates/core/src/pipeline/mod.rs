@@ -81,6 +81,6 @@ pub enum Action {
         from: String,
         reason: String,
     },
-    /// a line for the UI / needs-me
+    /// a line for the daemon log; needs-me reads gates and pauses from the run itself
     Notify(String),
 }
