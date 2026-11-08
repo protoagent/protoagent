@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// `(mtime, len)` of a file a cached result was read from.
+pub type LoopKey = (Option<std::time::SystemTime>, u64);
+
 pub use protoagent_protocol::Status;
 
 /// The named session is not in the registry; answered with `ERR_NOT_FOUND`.
@@ -60,6 +63,8 @@ pub struct Session {
     /// the systemd scope found for the child with this pid (watchdog): it does not change while
     /// the process runs; a restart brings a new pid
     pub scope: Mutex<Option<(i32, PathBuf)>>,
+    /// the loop scan of the transcript and the `(mtime, len)` it was read at (watchdog)
+    pub loop_scan: Mutex<Option<(LoopKey, protoagent_core::stats::LoopScan)>>,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
     /// the profile's `detect.dir` template: where Claude keeps this session's transcript
@@ -105,6 +110,7 @@ impl Session {
             disk_read: AtomicU64::default(),
             disk_write: AtomicU64::default(),
             scope: Mutex::new(None),
+            loop_scan: Mutex::new(None),
             screen_pending: AtomicBool::new(false),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
