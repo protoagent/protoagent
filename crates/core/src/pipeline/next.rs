@@ -1,8 +1,11 @@
 //! The pure transition function of a run (§5.3, T3 of the plan). No IO and no clock: time
 //! comes in only through [`Event::Now`] and is kept in [`Run::now`].
 //!
-//! `next` never writes `Starting` / `Running`: the engine does, as it executes `CreateStep`
-//! (assignment id → `Starting`) and `OpenStep` (→ `Running { since: <its clock> }`).
+//! Only the engine moves a step to `Running`, as it executes `OpenStep` (→ `Running { since:
+//! <its clock> }`); `next` only shifts that `since` by a hold's length (`release`).
+//! `Starting` comes from the engine for a new assignment (executing `CreateStep`),
+//! and from `next` itself when a step is reopened with its previous assignment (`reopen`:
+//! going back, or restarting a step that has one).
 
 use super::spec::{find_role, AGENT_TIMEOUT, DEFAULT_MAX_ATTEMPTS, RUN_TIMEOUT};
 use super::{Action, Event, HistoryItem, Run, RunState, StepKind, StepState};
