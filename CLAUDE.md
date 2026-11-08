@@ -45,4 +45,5 @@ Learned by the issue-loop role; each one cost a review round.
   that path. Key mtime caches on `(mtime, size)`; cache the parsed inputs, not a result that
   also depends on time.
 - **Messages.** Reusing a message for a new meaning: check its handler in every phase; prefer a
-  new variant. Send on the edge (a change), not on the level (a flag still set).
+  new variant. Send on the edge (a change), not on the level (a flag still set); a thread that
+  ends on a failed send then needs another exit (`tx.is_closed()`) while it sends nothing.
