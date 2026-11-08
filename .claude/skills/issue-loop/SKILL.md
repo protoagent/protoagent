@@ -70,7 +70,8 @@ its lessons wait for a human merge but already apply.
    against a full read at several cuts.
 6. PR flow: claim only what was run ("by reading" otherwise); `url=$(gh pr create ..)`
    then `gh issue comment N --body "PR (issue-loop): $url"`; note overlaps with other open PRs.
-   `origin/main` already failing a gate (`cargo fmt --check`): fix it in a separate commit.
+   `origin/main` already failing a gate (`cargo fmt --check`): fix it in a separate commit,
+   or cherry-pick that commit from an open PR that has it (identical hunks merge clean).
 7. Project-wide lessons (tests, protocol, refactors, editing, polls, messages) live in
    CLAUDE.md "Engineering lessons"; new ones of that kind go there via a PR note.
 
