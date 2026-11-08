@@ -92,9 +92,17 @@ impl Manager {
                                 .and_then(protoagent_core::stats::cgroup_usage)
                                 .unwrap_or_else(|| {
                                     usage
-                                        .get_or_insert_with(
-                                            protoagent_core::stats::usage_by_session,
-                                        )
+                                        .get_or_insert_with(|| {
+                                            // child pid = session id (setsid at spawn)
+                                            let sids = sessions
+                                                .iter()
+                                                .filter(|s| s.status() == Status::Running)
+                                                .filter_map(|s| {
+                                                    s.child.lock().unwrap().as_ref().map(|c| c.pid)
+                                                })
+                                                .collect();
+                                            protoagent_core::stats::usage_by_session(&sids)
+                                        })
                                         .get(&pid)
                                         .copied()
                                         .unwrap_or_default()

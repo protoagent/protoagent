@@ -513,8 +513,11 @@ fn usage_by_session_counts_cpu() {
         x = x.wrapping_add(std::hint::black_box(1));
     }
     let sid = unsafe { libc::getsid(0) };
-    let u = protoagent_core::stats::usage_by_session()[&sid];
+    let usage = protoagent_core::stats::usage_by_session(&[sid].into());
+    let u = usage[&sid];
     assert!(u.pids >= 1 && u.cpu_ms >= 100, "{u:?} x={x}");
+    // only the sessions asked for
+    assert_eq!(usage.len(), 1, "{:?}", usage.keys());
 }
 
 #[test]

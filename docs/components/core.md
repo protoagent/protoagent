@@ -117,7 +117,8 @@ re-parses a transcript only when its mtime changes.
 
 ## Ресурсы и бюджеты (`stats.rs`, `budgets.rs`)
 
-- `usage_by_session`: один проход `sys::processes()`, суммы RSS/pids/cpu/disk по sid (агент —
+- `usage_by_session(sids)`: один проход по pid — `live_sid` у каждого, полный `proc_info`
+  (rusage/io) только у членов запрошенных сессий; суммы RSS/pids/cpu/disk по sid (агент —
   лидер своей сессии). `own_scope` + `cgroup_usage`: если у сессии свой `run-*.scope` —
   учёт по cgroup (ловит ушедших через setsid и tmpfs).
 - Режим бюджетов (`detect_mode`, один раз): `Cgroup` (memory+pids и `systemd-run`) →
