@@ -143,6 +143,20 @@ fn assignment_crud_and_index() {
         ..Default::default()
     };
     store.save(&a).unwrap();
+    // side files of an assignment are not assignments, even if one parses as one
+    let dir = proj.join(".protoagent/assignments");
+    let side = Assignment {
+        id: "side".into(),
+        ..a.clone()
+    };
+    std::fs::write(
+        dir.join("deadbeef.stats.json"),
+        serde_json::to_vec(&side).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("deadbeef.extracted.json"), "{}").unwrap();
+    let ids: Vec<String> = store.list().unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(ids, ["deadbeef"]);
     assert!(store.name_taken("t1"));
     let got = store.get("t1").unwrap();
     assert_eq!(got.id, "deadbeef");
