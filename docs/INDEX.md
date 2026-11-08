@@ -1,0 +1,88 @@
+# Карта проекта (для агентов и людей)
+
+Точка входа: прочитай этот файл, затем [`ARCHITECTURE.md`](ARCHITECTURE.md) (правила разработки).
+Дальше открывай только тот документ и те файлы, которые нужны задаче.
+Документы в `docs/` первичны по отношению к коду: поменял поведение — поправь документ в том же PR.
+
+## Что это
+
+Нативное приложение (Rust, Linux + macOS) для управления сессиями CLI-агентов (Claude Code,
+opencode): демон держит PTY-сессии, клиенты (окно iced, CLI) — виды поверх unix-сокета.
+Поверх — конвейеры шагов (агент → проверка → решение человека) и план «фабрики» (тикет → PR → мёрж).
+
+## Крейты
+
+| Крейт | Бинарь | Роль | Документ |
+|---|---|---|---|
+| `crates/protocol` | — | wire-протокол v2: фрейминг, `enum Request`, блокирующий клиент | `components/protocol.md` |
+| `crates/core` | — | хранилища, профили, детект session id, экстракция, бюджеты, конвейеры (чистая логика), GitHub, клиент демона/нод | `components/core.md` |
+| `crates/daemon` | `protoagentd` | супервизор сессий: PTY, реестр, reaper/watchdog, сервер, движок конвейеров | `components/daemon.md` |
+| `crates/cli` | `protoagent` | clap-клиент для скриптов и терминального attach | `components/cli.md` |
+| `crates/sys` | — | весь OS-зависимый код (`linux.rs`, `macos.rs`) | `components/macos.md` |
+| `crates/ui` | `protoagent-ui` | дашборд iced + GPU-терминал | `components/ui.md`, `components/terminal.md` |
+
+Направление зависимостей: `sys` ← `protocol` ← `core` ← {`daemon`, `cli`, `ui`}. Клиенты не
+зависят от `daemon`.
+
+## Где что лежит в коде
+
+**core** (`crates/core/src/`)
+- `store.rs` — файлы заданий, индекс, recents; `project.rs` — снимок проектов для клиентов
+- `profiles.rs` — профили агентов (TOML, слои); `roles.rs` — роли проекта (`roles.json`)
+- `detect.rs` — детект agent session id; `extract.rs` — артефакты из вывода (ANSI-strip + regex)
+- `budgets.rs` — cgroups/prlimit; `stats.rs` — учёт ресурсов; `time.rs`, `paths.rs`, `menu.rs`
+- `pipeline/` — `spec.rs` (TOML конвейера), `run.rs` (`run.json`), `next.rs` (чистая функция
+  перехода), `trust.rs` (доверие командам), `metrics.rs`
+- `github/` — `auth`, `query` (пакетный GraphQL + кэш), `status`, `poller`, `actions` (merge, лог CI), `target`
+- `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель)
+
+**daemon** (`crates/daemon/src/`)
+- `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`)
+- `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
+- `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров
+- `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs`
+
+**ui** (`crates/ui/src/`)
+- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet`, `keys`, `panes`, `term`, `subscription`, `ui_state` …)
+- `views/` — экраны (`home`, `project`, `rail`, `inspector/`, `prs`, `run`, `queue`, `settings`, `fleet`, `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
+- `components/` — библиотека B4 (StateMark, SessionRow, PrRow, PipelineGraph, primitives, text)
+- `theme.rs` — токены дизайн-системы; `model.rs` — модель состояний B4; `keys_table.rs` — таблица клавиш
+- `daemon.rs` — единственное место, где UI открывает коннект к демону (`Daemon::for_node`)
+- `termw.rs` + `termw/` (`gpu`, `frame`, `boxdraw`, `input`), `termworker.rs` — терминал; `workspace.rs` — вкладки × панели
+- `persist.rs` — `ui.json`; `ids.rs` — типизированные ключи `NodeId`/`ProjectKey`/`SessionKey`
+- `examples/b4/` — галерея компонентов
+
+**Тесты**: `crates/*/tests/`; инварианты изоляции — `crates/daemon/tests/inv_*.rs`; фикстуры — `crates/core/tests/fixtures`.
+
+## Документы по темам
+
+| Тема | Документ |
+|---|---|
+| Видение, принципы, спецификация, форматы данных, milestones | `PLAN.md` |
+| Правила разработки (сводно) | `ARCHITECTURE.md` |
+| Фабрика (план) | `FACTORY.md` |
+| Протокол, демон, core, CLI | `components/{protocol,daemon,core,cli}.md` |
+| UI: устройство кода | `components/ui.md` |
+| UI: экраны и ТЗ | `ui/SPEC.md` |
+| UI: дизайн-система (обязательна для кода) | `ui/SYSTEM.md`, эталон `ui/mockup/b4.html` |
+| UI: правила iced, решения редизайна | `ui/REDESIGN.md` |
+| Терминал и его GPU-рендер | `components/terminal.md`, `components/terminal-render.md` |
+| Клавиши | `components/keys.md` |
+| Удалённые ноды (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
+| macOS, крейт `sys` | `components/macos.md` |
+| GitHub | `components/github.md` |
+| Конвейеры | `components/pipeline.md` |
+| Верификация, оркестрация (планы) | `components/verification.md`, `components/orchestration.md` |
+| Исследования | `research/` |
+
+## Команды
+
+```sh
+./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, тяжёлые инварианты
+cargo test --workspace               # быстрый прогон (тяжёлые инварианты #[ignore])
+./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
+scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
+./scripts/install.sh                 # release-сборка и установка
+```
+
+GitHub CI не запускается — проверки только локально.
