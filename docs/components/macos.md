@@ -134,7 +134,10 @@ macOS-реализация:
   целиком уходит агенту, Cmd-C/V и Cmd-клик по ссылке; `logo()` в агента не кодируется.
 - **Option as Meta** — настройка в Settings, по умолчанию вкл. (`Prefs::option_as_meta`; выкл. —
   Option набирает символ без ESC).
-- **Выход.** UI пишет `ui.json` после каждого изменения состояния, Cmd-Q ничего не теряет.
+- **Выход.** `ui.json` пишется на Tick (2 с в фокусе), при потере фокуса и на выходе через
+  `close_requests` / RestartUi / снимок (#313). Доходит ли Cmd-Q из меню приложения до
+  `close_requests` (`exit_on_close_request: false`), не проверено: если нет, теряется изменение
+  последних ≤2 с — проверить руками.
 - **Выбор папки** — NSOpenPanel через `rfd` (`AsyncFileDialog`), только на macOS; на Linux —
   `zenity`.
 - **Ссылки и уведомления** — `sys::open_url` (`open`), `sys::notify` (`osascript`).
