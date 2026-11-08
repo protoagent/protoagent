@@ -40,6 +40,7 @@ Learned by the issue-loop role; each one cost a review round.
   its neighbour's *doc comment*, not above its `fn` line. Comments state only checked facts —
   no invented "why"; verify wording an issue proposes, too.
 - **Polls and caches.** Before slowing a poll, grep the integration tests for timing asserts on
-  that path. Key mtime caches on `(mtime, size)`.
+  that path. Key mtime caches on `(mtime, size)`; cache the parsed inputs, not a result that
+  also depends on time.
 - **Messages.** Reusing a message for a new meaning: check its handler in every phase; prefer a
   new variant. Send on the edge (a change), not on the level (a flag still set).

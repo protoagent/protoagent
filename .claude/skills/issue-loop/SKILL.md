@@ -55,7 +55,8 @@ its lessons wait for a human merge but already apply.
    full run once; `cargo build --workspace --all-targets` after removals/moves.
 4. Scope: a bundle issue is fine whole if each item is local (one PR line per item).
    "Fix:" lines are suggestions — first read what the code already does; often a
-   constant or one call site is the whole fix. In the PR say why each skipped suggestion
+   constant or one call site is the whole fix; for a regression, check the fix against the
+   issue the code came from (#366 would bring #306 back). In the PR say why each skipped suggestion
    would only move the cost, add state, or be invasive; an item already fixed elsewhere
    (closed issue, earlier PR, main — check `git log -S`) is named and skipped.
    A tracking issue (a checklist of other issues, e.g. #254) is not a PR target: skip it.
