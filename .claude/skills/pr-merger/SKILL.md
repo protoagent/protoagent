@@ -48,4 +48,5 @@ its lessons wait for a human merge but already apply.
 
 ## Lessons
 
-(none yet)
+- Listing: `gh pr list` with `files`/`comments`/`commits` for 50 PRs exceeds the GraphQL
+  node limit. List `number,title,headRefName,createdAt`, then `gh pr view <n>` for the rest.
