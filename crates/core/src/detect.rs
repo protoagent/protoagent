@@ -262,6 +262,46 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     out
 }
 
+/// Titles of the given conversations, each `(cwd, session id)`, as `(session id, title)`:
+/// one stat per Claude transcript, one query for opencode. Unknown or untitled ones are left out.
+pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
+    match profile.detect.kind {
+        DetectKind::FileGlob => sessions
+            .iter()
+            .filter_map(|&(cwd, id)| {
+                let path = claude_transcript(&profile.detect.dir, cwd, id);
+                let mt = std::fs::metadata(&path).ok()?.modified().ok()?;
+                let mtime_ns = mt.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i64;
+                Some((id.to_string(), jsonl_title(&path, mtime_ns)?))
+            })
+            .collect(),
+        DetectKind::Sqlite => opencode_titles(&profile.detect.db, sessions),
+        _ => Vec::new(),
+    }
+}
+
+fn opencode_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout=2000");
+    let marks = vec!["?"; sessions.len()].join(",");
+    let q = format!("SELECT id, COALESCE(title, '') FROM session WHERE id IN ({marks})");
+    let Ok(mut stmt) = conn.prepare(&q) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(sessions.iter().map(|&(_, id)| id)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
+    rows.map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
 fn opencode_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     let Ok(conn) =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

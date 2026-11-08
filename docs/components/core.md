@@ -90,6 +90,8 @@ Enc-правило claude: `path.replace('/', "-")`.
 
 Ещё в модуле: `session_exists` (есть ли что resume-ить — иначе launch), `list_sessions`
 (история разговоров агента в папке, заголовки claude с кэшем по mtime),
+`session_titles` (заголовки заданных разговоров по `(cwd, id)`: stat на транскрипт claude, один
+запрос к opencode — для `titles` в snapshot),
 `live_sessions` (обход процессов через `protoagent_sys`: какие разговоры открыты и в каком
 приложении, кэш 2с).
 

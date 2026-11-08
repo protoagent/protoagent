@@ -913,6 +913,11 @@ fn sqlite_detect_reads_profile_db() {
     let list = protoagent_core::detect::list_sessions(&profile, "/w");
     assert_eq!(list.len(), 1);
     assert_eq!((list[0].id.as_str(), list[0].updated), ("ses_1", 7));
+    // titles by id: one query, an unknown id is left out
+    assert_eq!(
+        protoagent_core::detect::session_titles(&profile, &[("/w", "ses_1"), ("/w", "ses_2")]),
+        [("ses_1".to_string(), "hello".to_string())]
+    );
 
     // the built-in profile keeps following XDG_DATA_HOME through the placeholder
     let oc = Profile::builtin("opencode").unwrap();
