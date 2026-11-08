@@ -215,6 +215,43 @@ pub(crate) fn ssh() -> Command {
 /// bash, zsh, fish and csh; a missing binary still exits 127 (`NoProtoagent`).
 const NODE_INFO: &str = r#"sh -c 'PATH="$PATH:$HOME/.local/bin" exec protoagent node-info'"#;
 
+/// Writes `data` to `file` (a plain name, no slashes) in the node's private paste directory
+/// over ssh; returns the remote path. Used for clipboard images: the agent on the node reads
+/// the node's clipboard, never this machine's.
+pub fn upload(host: &str, file: &str, data: &[u8]) -> Result<String> {
+    use std::io::Write;
+    if file.is_empty()
+        || !file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        bail!("bad upload name {file:?}");
+    }
+    let cmd = format!(
+        r#"sh -c 'umask 077; d=/tmp/protoagent-paste-$(id -u); mkdir -p "$d" && cat > "$d/{file}" && echo "$d/{file}"'"#
+    );
+    let mut child = ssh()
+        .args(["--", host, &cmd])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot run ssh")?;
+    // stdout is one line and stderr short: writing all of stdin first cannot deadlock
+    let mut stdin = child.stdin.take().context("ssh stdin")?;
+    let wrote = stdin.write_all(data);
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "upload to {host}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    wrote?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// Runs `protoagent node-info` on `host`: steps Ssh, Protoagent and Version.
 pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
     let t0 = Instant::now();
