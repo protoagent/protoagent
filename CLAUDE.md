@@ -1,5 +1,10 @@
 # protoagent
 
+## Orientation
+
+Start with `docs/INDEX.md` (map of crates, modules and docs) and `docs/ARCHITECTURE.md`
+(mandatory development rules). Read further docs only as the task needs them.
+
 ## Language
 
 - Code comments, commit messages, PR titles and PR descriptions: **English only**.
