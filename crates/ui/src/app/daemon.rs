@@ -84,11 +84,14 @@ impl App {
         tasks
     }
 
-    /// The tick reloads projects: some node does not push changes, or the safety reload of a
-    /// focused window is due.
+    /// The tick reloads projects: some reachable node does not push changes (an old daemon), or
+    /// the safety reload of a focused window is due. A node that is down has nothing to load;
+    /// its watch reconnects and pushes a generation, which reloads.
     fn reload_due(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
-        self.nodes.values().any(|n| n.projects_gen.is_none())
+        self.nodes
+            .values()
+            .any(|n| n.ok && n.projects_gen.is_none())
             || (self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS))
     }
 
@@ -129,7 +132,7 @@ impl App {
                 };
                 n.ok = list.is_some();
                 if list.is_none() {
-                    n.projects_gen = None; // back to polling until the watch is back
+                    n.projects_gen = None; // the next watch counts from its own start
                 }
                 if let Some(l) = &list {
                     for id in crate::termworker::newly_running(&n.sessions, l) {
@@ -241,7 +244,8 @@ mod tests {
     #[test]
     fn projects_reload_on_push_and_slowly_otherwise() {
         let mut app = App::default();
-        // an old daemon (no generation): every tick reloads, as before
+        // an old daemon (up, no generation): every tick reloads, as before
+        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), Some(Vec::new())));
         assert!(app.reload_due() && app.reload_due());
         let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(NodeId::local(), 7));
         assert_eq!(app.local().projects_gen, Some(7));
@@ -251,8 +255,13 @@ mod tests {
         assert_eq!(due, 2);
         app.window_focused = false;
         assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
-        // the watch dropped: polling again
-        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), None));
+        // a node that is down is not polled: nothing to load until its watch is back (#373)
+        let other = NodeId::new("box");
+        app.nodes.insert(other.clone(), NodeView::default());
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), None));
+        assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
+        // back up with an old daemon: polled again
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other, Some(Vec::new())));
         assert!(app.reload_due());
     }
 }
