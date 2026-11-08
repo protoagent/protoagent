@@ -31,8 +31,9 @@ impl Manager {
             .spawn(move || {
                 // links of the old history: a TUI redraws them only when scrolled to, so they
                 // are collected from the session's saved log. Once per session, not per
-                // start: later output reaches the extractor live
-                if !extractor.history_scanned() {
+                // start: later output reaches the extractor live. A disabled one (a profile
+                // whose patterns failed) leaves the history for when the profile is fixed
+                if extractor.enabled() && !extractor.history_scanned() {
                     if !extractor.artifacts().iter().any(|a| a.hyper) {
                         let old = session.log.lock().unwrap().tail(16 << 20);
                         for chunk in old.chunks(64 << 10) {

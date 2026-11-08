@@ -343,6 +343,11 @@ impl Extractor {
         read_artifacts(&path).0
     }
 
+    /// It extracts: false for `disabled` (no patterns, e.g. a profile whose regex failed).
+    pub fn enabled(&self) -> bool {
+        !self.set.is_empty()
+    }
+
     /// Без экстракции (экстракция выключена в профиле).
     pub fn disabled(path: PathBuf) -> Self {
         Self {
