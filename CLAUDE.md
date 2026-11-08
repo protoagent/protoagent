@@ -36,6 +36,8 @@ Learned by the issue-loop role; each one cost a review round.
   wrappers, keep any with a different wire shape; merged loops keep their early exit on error.
   A new field on a widely built struct: `S { f, ..S::new(..) }` at the one site that sets it.
   Moving code between files: check file-based audits (ui `theme.rs` `tokens_stay_in_their_owners`).
+  Moving work out of a lock: list everything the lock serialized, not just its stated purpose
+  (#371: two creates raced on one branch name), and keep it — e.g. reserve the name.
 - **Editing.** Edit rustfmt'd code on exact text, not with one-line `sed`. Insert a new item above
   its neighbour's *doc comment*, not above its `fn` line. Comments state only checked facts —
   no invented "why"; verify wording an issue proposes, too.
