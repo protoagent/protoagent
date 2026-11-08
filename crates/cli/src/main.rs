@@ -44,6 +44,9 @@ enum Cmd {
         /// run the agent in a new git worktree on branch pa/<name>
         #[arg(long)]
         worktree: bool,
+        /// start from a role of the project (id or name): its agent, args, prompt and worktree
+        #[arg(long, conflicts_with_all = ["agent", "worktree"])]
+        role: Option<String>,
     },
     /// открыть задание (ensure + attach)
     Open {
@@ -447,6 +450,7 @@ fn run(cli: Cli) -> Result<()> {
             dir,
             no_attach,
             worktree,
+            role,
         } => new(
             &home,
             agent,
@@ -454,6 +458,7 @@ fn run(cli: Cli) -> Result<()> {
             dir.unwrap_or(wd),
             no_attach,
             worktree,
+            role,
             remote,
         ),
         Cmd::Open { name, no_attach } => open(&mut connect()?, &wd, &name, no_attach),
@@ -494,6 +499,7 @@ fn init(home: &Path, name: Option<String>, description: Option<String>) -> Resul
 }
 
 /// Connects only after the local checks, so a missing `init` fails without a daemon.
+#[allow(clippy::too_many_arguments)] // one per `new` flag
 fn new(
     home: &Path,
     agent: String,
@@ -501,6 +507,7 @@ fn new(
     workdir: String,
     no_attach: bool,
     worktree: bool,
+    role: Option<String>,
     remote: bool,
 ) -> Result<()> {
     // a path on the node is checked by the node's daemon
@@ -513,29 +520,53 @@ fn new(
         // the daemon has its own cwd: send an absolute path
         abs_path(&workdir)?
     };
+    let role = match role {
+        // shortcut: roles.json is read locally; a node's roles need a daemon request
+        Some(_) if remote => bail!("--role is not supported with --node yet"),
+        Some(key) => Some(
+            protoagent_core::roles::load(&workdir)
+                .into_iter()
+                .find(|r| r.id == key || r.name == key)
+                .ok_or_else(|| anyhow::anyhow!("no role `{key}` in {workdir}"))?,
+        ),
+        None => None,
+    };
+    let agent = role.as_ref().map_or(agent, |r| r.agent.clone());
     if protoagent_core::profiles::Profile::builtin(&agent)
         .is_some_and(|p| !protoagent_core::profiles::pickable(&p))
     {
         bail!("`{agent}` runs pipeline steps only; pick another agent");
     }
     let short = new_short();
-    let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
-    let spec = protoagent_protocol::NewAssignment {
-        name,
-        agent: agent.clone(),
-        // как в UI по умолчанию: claude без запросов разрешений
-        args: if agent.starts_with("claude") {
-            vec![protoagent_core::client::daemon::SKIP_PERMISSIONS.into()]
-        } else {
-            Vec::new()
-        },
-        worktree,
-        ..Default::default()
+    let spec = if let Some(r) = &role {
+        protoagent_protocol::NewAssignment {
+            // without -n the role's name, made unique by the daemon
+            name: name.unwrap_or_else(|| r.name.clone()),
+            ..r.assignment()
+        }
+    } else {
+        let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
+        protoagent_protocol::NewAssignment {
+            name,
+            agent: agent.clone(),
+            // как в UI по умолчанию: claude без запросов разрешений
+            args: if agent.starts_with("claude") {
+                vec![protoagent_core::client::daemon::SKIP_PERMISSIONS.into()]
+            } else {
+                Vec::new()
+            },
+            worktree,
+            ..Default::default()
+        }
     };
     let mut conn = connect_with_daemon_autostart()?;
     // без назначенного id его найдёт демон (discovery в фоне)
     let a = protoagent_core::client::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
     println!("launched {agent} session \"{}\" ({})", a.name, a.id);
+    if let Some(r) = &role {
+        // the session runs either way; a lost "last run" is not worth failing for
+        let _ = protoagent_core::roles::mark_run(&workdir, &r.id);
+    }
     if !remote {
         let info = protoagent_core::store::project_load(&workdir)?;
         protoagent_core::store::recent_add(home, &workdir, &info)?;
