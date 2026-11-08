@@ -1,6 +1,6 @@
 ---
 name: pr-merger
-description: One pass of the PR merger - verify open PRs locally one by one, merge the clean ones, comment on the rest, then reflect. Run it from a role with `/loop 30m /pr-merger`.
+description: One pass of the PR merger - verify open PRs locally one by one, merge the clean ones, comment on the rest, then reflect. Run it from a role with `/loop 15m /pr-merger`.
 ---
 
 # PR merger
@@ -9,7 +9,8 @@ Work as `/rust-engineer` and follow CLAUDE.md.
 
 ## Pass
 
-Take open PRs one by one, oldest first, in a separate worktree from a fresh `origin/main`.
+Each pass goes through **all** open PRs, oldest first, and merges every one that passes;
+it does not stop after the first merge. Work in a separate worktree from a fresh `origin/main`.
 A red GitHub CI does not count while Actions does not run (billing): local checks are the gate.
 
 1. Merge the PR into a fresh `origin/main`. A conflict: comment in the PR and skip it.

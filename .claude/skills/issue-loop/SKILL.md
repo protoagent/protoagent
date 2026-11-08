@@ -1,6 +1,6 @@
 ---
 name: issue-loop
-description: One pass of the issue loop - take the oldest open issue nobody works on, fix it in a worktree, open a PR, then reflect. Run it from a role with `/loop 30m /issue-loop`.
+description: One pass of the issue loop - take the oldest open issue nobody works on, fix it in a worktree, open a PR, then reflect. Run it from a role with `/loop 15m /issue-loop`.
 ---
 
 # Issue loop
