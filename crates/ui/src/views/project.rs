@@ -673,7 +673,7 @@ pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El
         project: project.clone(),
         session: session.clone(),
     });
-    let lifecycle = if status == "running" {
+    let stop = || {
         item(
             "Stop",
             Msg::Session(SessionMsg::Stop {
@@ -681,10 +681,14 @@ pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El
                 session: session.clone(),
             }),
         )
+    };
+    // a failed session's Stop clears the error: the daemon marks it stopped
+    let lifecycle = if status == "running" {
+        column![stop()]
     } else if theme::is_failed(status) {
-        item("Restart (resume)", restart)
+        column![item("Restart (resume)", restart), stop()].spacing(1)
     } else {
-        item("Start", restart)
+        column![item("Start", restart)]
     };
     let mut c = column![
         lifecycle,
