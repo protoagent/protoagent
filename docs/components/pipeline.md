@@ -386,7 +386,7 @@ args ролей из `roles.json` (G11 → A4).
 **Ретро** — agent-шаг в конвейере пользователя, отдельной функциональности нет. `aggregate(runs)`
 считает только по `run.json`, часов не читает: `states` по состоянию; `steps[id].attempts` /
 `max_attempts`; `steps[id].secs` от `started`/`gate` до следующей записи шага; `failures` —
-`detail` записей `failed`/`rejected` с подсчётом; `pauses` / `paused_secs`. Защита от правки
+`detail` записей `failed` с подсчётом (отклонённый gate пишет `rejected` и `failed` — считается один раз); `pauses` / `paused_secs`. Защита от правки
 агентом `.protoagent/` — run-шаг после ретро:
 
 ```toml

@@ -13,7 +13,7 @@ pub struct Metrics {
     pub states: BTreeMap<String, usize>,
     /// step id → figures for that step over all runs
     pub steps: BTreeMap<String, StepMetrics>,
-    /// failure / rejection reason (history `detail`) → count
+    /// failure / rejection reason (`detail` of a `failed` history entry) → count
     pub failures: BTreeMap<String, usize>,
     /// times a run went to `paused` (waiting for the human)
     pub pauses: usize,
@@ -31,7 +31,7 @@ pub struct StepMetrics {
     pub max_attempts: u32,
     /// seconds from `started` / `gate` to the step's next closing history entry
     pub secs: i64,
-    /// `failed` / `rejected` history entries of this step
+    /// `failed` history entries of this step (a rejected gate logs `rejected`, then `failed`)
     pub failures: usize,
 }
 
@@ -79,7 +79,7 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
             if h.step.is_empty() {
                 continue;
             }
-            if matches!(h.event.as_str(), "failed" | "rejected") {
+            if h.event == "failed" {
                 m.steps.entry(h.step.clone()).or_default().failures += 1;
                 if !h.detail.is_empty() {
                     *m.failures.entry(h.detail.clone()).or_default() += 1;
