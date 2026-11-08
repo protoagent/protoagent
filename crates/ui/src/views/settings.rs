@@ -173,6 +173,7 @@ fn shortcuts(app: &App) -> El<'_> {
     for w in &app.key_warnings {
         c = c.push(t(format!("ui.json keys: {w}"), T_META, FG_2));
     }
+    // the `?` sheet lists the rest; here only what it lacks, and how to change them
     for (k, what) in crate::app::hotkey_list(&app.keys) {
         c = c.push(
             row![t(what, T_BODY, FG), space::horizontal(), kbd(&k)]
@@ -180,6 +181,23 @@ fn shortcuts(app: &App) -> El<'_> {
                 .align_y(Alignment::Center),
         );
     }
+    let sheet = app.keys.label(crate::keys_table::Action::KeySheet);
+    c = c.push(
+        row![
+            t("All keyboard shortcuts", T_BODY, FG),
+            space::horizontal(),
+            kbd(&sheet),
+            btn(
+                "Show",
+                Kind::Normal,
+                true,
+                None,
+                Msg::Modal(crate::app::ModalMsg::ToggleKeys)
+            )
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+    );
     let path = tilde(&persist::ui_state_path().display().to_string());
     c = c.push(t(format!("Rebind in {path} → keys"), T_META, FG_3));
     c.into()

@@ -7,21 +7,24 @@ use keyboard::key::Named;
 use keyboard::Key;
 use pane_grid::{Axis, Direction};
 
-/// Shown in the settings list after the table and the link click; handled elsewhere
-/// (terminal widget, palette, modal).
+/// Shown in Settings after the link click; handled elsewhere (terminal widget, palette,
+/// modal).
 const OTHER_KEYS: &[(&str, &str)] = &[
     ("Shift drag", "select text while the TUI uses the mouse"),
     ("Esc", "close palette / dialog"),
 ];
 
-/// Rows of the "Keyboard shortcuts" list in the settings modal.
+/// Rows of the Settings shortcuts page: only what the `?` sheet (`Keymap::sheet`, the B4
+/// groups) does not list — the window and pane actions, the link click and `OTHER_KEYS`.
 pub(crate) fn hotkey_list(keys: &keys_table::Keymap) -> Vec<(String, &'static str)> {
+    use keys_table::Group;
     let link = (
         format!("{} click", keys.mouse_label()),
         "open link in terminal",
     );
     keys_table::ALL
         .iter()
+        .filter(|a| matches!(a.group(), Group::Window | Group::Panes))
         .map(|a| (keys.labels(*a), a.what()))
         .chain(std::iter::once(link))
         .chain(OTHER_KEYS.iter().map(|(k, w)| (k.to_string(), *w)))
@@ -533,12 +536,23 @@ mod tests {
         );
     }
 
+    /// Settings lists only what the `?` sheet does not (#341): together they hold every
+    /// action exactly once, plus the link click and the other keys.
     #[test]
-    fn settings_list_shape() {
-        let list = hotkey_list(&app().keys);
-        assert_eq!(list.len(), keys_table::ALL.len() + 1 + OTHER_KEYS.len());
+    fn settings_list_adds_only_what_the_sheet_lacks() {
+        let keys = app().keys;
+        let list = hotkey_list(&keys);
+        let sheet: Vec<&str> = (keys.sheet().iter())
+            .flat_map(|(_, r)| r.iter().map(|x| x.1))
+            .collect();
+        assert!(list.iter().all(|r| !sheet.contains(&r.1)), "no row twice");
+        let actions = list.len() - 1 - OTHER_KEYS.len();
+        assert_eq!(
+            sheet.len() + actions,
+            keys_table::ALL.len(),
+            "every action once"
+        );
         assert!(list.contains(&("Ctrl click".to_string(), "open link in terminal")));
-        assert_eq!(list[0], ("Alt ↑".to_string(), "previous session"));
         let tabs = list.iter().find(|r| r.1 == "next tab");
         assert_eq!(tabs.map(|r| r.0.as_str()), Some("Ctrl Tab · Ctrl PgDn"));
         assert_eq!(
