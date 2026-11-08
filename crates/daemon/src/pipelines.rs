@@ -361,13 +361,18 @@ impl Engine {
             let StepState::Running { assignment, .. } = &run.steps[run.cursor].state else {
                 continue;
             };
-            let ev = match self.m.reg.get(assignment).map(|s| s.snapshot()) {
-                Ok(i) => Event::Session {
+            // four fields under the info lock, not a clone of the whole `SessionInfo`
+            let state = self.m.reg.get(assignment).map(|s| {
+                let i = s.info.lock().unwrap();
+                (i.status, i.idle, !i.waiting_since.is_empty(), i.exit_code)
+            });
+            let ev = match state {
+                Ok((status, idle, waiting, exit_code)) => Event::Session {
                     assignment: assignment.clone(),
-                    alive: matches!(i.status, Status::Running | Status::Restarting),
-                    idle: i.idle,
-                    waiting: !i.waiting_since.is_empty(),
-                    exit_code: Some(i.exit_code),
+                    alive: matches!(status, Status::Running | Status::Restarting),
+                    idle,
+                    waiting,
+                    exit_code: Some(exit_code),
                 },
                 // the session was deleted under the run
                 Err(_) => Event::Session {
