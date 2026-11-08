@@ -26,7 +26,9 @@ Learned by the issue-loop role; each one cost a review round.
 - **Tests.** Before changing a shape, grep the tests that pin it (e.g. `sheet_lists_the_b4_groups`
   is a design decision). Read how the code reports a thing before asserting it. `git commit` in
   tests needs `user.name`/`user.email` and `commit.gpgsign=false`. wgpu tests skip without an
-  adapter: run with `--nocapture` and check there is no "skipped" line.
+  adapter: run with `--nocapture` and check there is no "skipped" line. A regression test calls
+  the code that had the bug (a private fn: a unit test in its module), not only a new helper;
+  revert the fix line and see it fail.
 - **Protocol.** A new request is a variant + wire-shape test + server arm + client fn, with a
   fallback to the old request on `is_unknown_request` (remote daemons lag).
 - **Refactors.** Keep the original comparisons verbatim when extracting a helper (raw vs canonical
