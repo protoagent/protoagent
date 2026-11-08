@@ -226,7 +226,13 @@ impl App {
                 }
                 // a node's role comes from its snapshot: there is no editor for it to be newer
                 let known = (!project.node.is_local())
-                    .then(|| self.states.get(&project)?.roles.iter().find(|r| r.id == role))
+                    .then(|| {
+                        self.states
+                            .get(&project)?
+                            .roles
+                            .iter()
+                            .find(|r| r.id == role)
+                    })
                     .flatten()
                     .cloned();
                 let (p2, r2, d) = (
