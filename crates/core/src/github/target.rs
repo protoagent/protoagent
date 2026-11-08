@@ -132,12 +132,41 @@ pub fn branch_of(dir: &std::path::Path) -> Option<String> {
     };
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let r = head.strip_prefix("ref:")?.trim();
-    Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+    match r.strip_prefix("refs/heads/").unwrap_or(r) {
+        // a reftable repo keeps this stub in HEAD; git itself knows the branch
+        ".invalid" => git_branch(dir),
+        b => Some(b.to_string()),
+    }
+}
+
+/// `git symbolic-ref --short HEAD` at `dir`: for the HEAD formats `branch_of` does not read.
+fn git_branch(dir: &std::path::Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reftable repo's HEAD stub is not reported as a branch named ".invalid" (#318).
+    #[test]
+    fn reftable_head_stub_is_not_a_branch() {
+        let dir = std::env::temp_dir().join(format!("pa-reftable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).expect("mkdir");
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/.invalid\n").expect("write");
+        assert_ne!(branch_of(&dir).as_deref(), Some(".invalid"));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 
     #[test]
     fn urls_targets_and_short_refs() {

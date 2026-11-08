@@ -659,22 +659,45 @@ struct ResizeMsg {
 
 /// CPU ticks `(busy, total)` of the previous `machine` call (or of the daemon start, see
 /// `prime_cpu`): cpu_pct averages since then.
-static LAST_CPU: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+/// and the cpu_pct it gave, answered again while a new interval is too short
+static LAST_CPU: std::sync::Mutex<(Option<(u64, u64)>, f32)> = std::sync::Mutex::new((None, 0.0));
 
 /// Gives the first `machine` call something to average over without sleeping.
 pub fn prime_cpu() {
-    *LAST_CPU.lock().unwrap() = protoagent_sys::cpu_ticks();
+    LAST_CPU.lock().unwrap().0 = protoagent_sys::cpu_ticks();
+}
+
+/// CPU % between two `(busy, total)` tick samples; None when the interval is under ~0.25 s
+/// of all cores (two calls at once: the second would read about 0 %).
+fn cpu_pct(prev: (u64, u64), now: (u64, u64), cores: u32) -> Option<f32> {
+    let (b0, t0) = prev;
+    let (b1, t1) = now;
+    // ticks are summed over cores at ~100 per core-second
+    let total = t1
+        .checked_sub(t0)
+        .filter(|&t| t >= u64::from(cores.max(1)) * 25)?;
+    Some((b1.saturating_sub(b0) as f32 * 100.0 / total as f32).clamp(0.0, 100.0))
 }
 
 fn machine(manager: &Manager) -> protoagent_protocol::Machine {
     let now = protoagent_sys::cpu_ticks();
-    // one swap under the lock: concurrent calls each get a distinct interval
-    let prev = std::mem::replace(&mut *LAST_CPU.lock().unwrap(), now);
-    let cpu_pct = match (prev, now) {
-        (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
-            (b1.saturating_sub(b0) as f32 * 100.0 / (t1 - t0) as f32).clamp(0.0, 100.0)
+    let cpu_pct = {
+        // under one lock: concurrent calls each get a distinct interval or the last answer
+        let mut last = LAST_CPU.lock().unwrap();
+        match (last.0, now) {
+            (Some(prev), Some(now)) => match cpu_pct(prev, now, protoagent_sys::cores()) {
+                Some(p) => {
+                    *last = (Some(now), p);
+                    p
+                }
+                None => last.1,
+            },
+            (None, now) => {
+                last.0 = now;
+                0.0
+            }
+            (Some(_), None) => 0.0,
         }
-        _ => 0.0,
     };
     let home = &manager.reg.home;
     let (mem_used, mem_total) = protoagent_sys::memory();
@@ -696,6 +719,19 @@ fn machine(manager: &Manager) -> protoagent_protocol::Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second of two calls at once answers the last value, not about 0 % (#318).
+    #[test]
+    fn cpu_pct_needs_a_long_enough_interval() {
+        // 4 cores, 1 s: 400 ticks, half busy
+        assert_eq!(cpu_pct((0, 0), (200, 400), 4), Some(50.0));
+        assert_eq!(cpu_pct((200, 400), (201, 402), 4), None, "a few ms later");
+        assert_eq!(
+            cpu_pct((200, 400), (100, 300), 4),
+            None,
+            "counters went back"
+        );
+    }
 
     #[test]
     fn replay_from_cursor() {
