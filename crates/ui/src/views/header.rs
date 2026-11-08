@@ -156,21 +156,15 @@ fn attention(app: &App) -> El<'_> {
         .into()
 }
 
-/// Local daemon state: mark + memory (zombies when any), or why it is not running + the fix.
+/// Local daemon state: mark + memory (zombies when any), or why it is not running. A stopped
+/// daemon's Start is the banner's (one control for one action); an old build's Restart is here.
 fn daemon(app: &App) -> El<'_> {
     let local = app.local();
     let mut r = row![].spacing(SP2).align_y(Alignment::Center);
     if !local.ok {
         r = r
             .push(state_mark(SessionState::Error))
-            .push(t("daemon stopped", T_META, FG_2))
-            .push(btn(
-                "Start",
-                Kind::Normal,
-                true,
-                None,
-                Msg::Daemon(DaemonMsg::Start),
-            ));
+            .push(t("daemon stopped", T_META, FG_2));
     } else if local.stale {
         r = r
             .push(state_mark(SessionState::Waiting))
