@@ -13,3 +13,26 @@
   failing loudly is the intended outcome.
 - Any other `unwrap()` in non-test code: use `?`, a default, or `expect("why it cannot fail")`.
 - Every `unsafe` block has a `// SAFETY:` comment; prefer std / `nix` where they cover the call.
+
+## Engineering lessons
+
+Learned by the issue-loop role; each one cost a review round.
+
+- **Tests.** Before changing a shape, grep the tests that pin it (e.g. `sheet_lists_the_b4_groups`
+  is a design decision). Read how the code reports a thing before asserting it. `git commit` in
+  tests needs `user.name`/`user.email` and `commit.gpgsign=false`. wgpu tests skip without an
+  adapter: run with `--nocapture` and check there is no "skipped" line.
+- **Protocol.** A new request is a variant + wire-shape test + server arm + client fn, with a
+  fallback to the old request on `is_unknown_request` (remote daemons lag).
+- **Refactors.** Keep the original comparisons verbatim when extracting a helper (raw vs canonical
+  path). After moving or removing a pub item, grep the crates *and* the docs. When merging
+  wrappers, keep any with a different wire shape; merged loops keep their early exit on error.
+  A new field on a widely built struct: `S { f, ..S::new(..) }` at the one site that sets it.
+  Moving code between files: check file-based audits (ui `theme.rs` `tokens_stay_in_their_owners`).
+- **Editing.** Edit rustfmt'd code on exact text, not with one-line `sed`. Insert a new item above
+  its neighbour's *doc comment*, not above its `fn` line. Comments state only checked facts —
+  no invented "why"; verify wording an issue proposes, too.
+- **Polls and caches.** Before slowing a poll, grep the integration tests for timing asserts on
+  that path. Key mtime caches on `(mtime, size)`.
+- **Messages.** Reusing a message for a new meaning: check its handler in every phase; prefer a
+  new variant. Send on the edge (a change), not on the level (a flag still set).
