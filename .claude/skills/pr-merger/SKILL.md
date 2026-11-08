@@ -50,3 +50,5 @@ its lessons wait for a human merge but already apply.
 
 - Listing: `gh pr list` with `files`/`comments`/`commits` for 50 PRs exceeds the GraphQL
   node limit. List `number,title,headRefName,createdAt`, then `gh pr view <n>` for the rest.
+- A PR waiting for a human (`.claude/skills/`, `.protoagent/hooks/`) that got new commits after
+  your comment: check it still touches those paths and skip it without a new comment.
