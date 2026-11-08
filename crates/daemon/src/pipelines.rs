@@ -540,17 +540,9 @@ impl Engine {
                 protoagent_core::paths::atomic_write(&file, body.as_bytes())
                     .map_err(|e| (String::new(), e))?;
             }
-            Action::Notify(text) => {
-                eprintln!("[engine] {}: {text}", run.id);
-                // needs-me shows waiting sessions: mark the current step's session if it is down
-                if let Some(a) = step_assignment(&run.steps[run.cursor]) {
-                    if let Ok(s) = m.reg.get(&a) {
-                        if s.status() != Status::Running && s.set_waiting(Some(&text)) {
-                            m.reg.notify();
-                        }
-                    }
-                }
-            }
+            // needs-me reads gates and pauses from the run in the project snapshot; an attention
+            // item per node is planned (orchestration.md §7.1, O4)
+            Action::Notify(text) => eprintln!("[engine] {}: {text}", run.id),
         }
         Ok(())
     }
