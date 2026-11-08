@@ -105,8 +105,7 @@ impl Manager {
                         reason: session.status().as_str().into(),
                     },
                 );
-            })
-            .ok();
+            })?;
         Ok(())
     }
 }
