@@ -158,7 +158,7 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     Ok(ProjectSnapshot {
         titles: titles(&profiles, &assignments),
         profiles,
-        runs: crate::pipeline::run::list(Path::new(&abs)),
+        runs: shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments),
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
             .into_iter()
             .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
@@ -174,6 +174,29 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         cpu_hist,
         data_bytes,
     })
+}
+
+/// Finished runs a snapshot carries besides the live ones and those a session still belongs to.
+const FINISHED_RUNS: usize = 20;
+
+/// The runs a snapshot sends (`runs` newest first): live ones, ones an assignment points at (the
+/// project list groups those sessions under them), and the newest `FINISHED_RUNS` of the rest.
+fn shown_runs(
+    runs: Vec<crate::pipeline::Run>,
+    assignments: &[Assignment],
+) -> Vec<crate::pipeline::Run> {
+    use crate::pipeline::RunState;
+    let mut finished = 0;
+    runs.into_iter()
+        .filter(|r| {
+            matches!(r.state, RunState::Running | RunState::Paused)
+                || assignments.iter().any(|a| a.run == r.id)
+                || {
+                    finished += 1;
+                    finished <= FINISHED_RUNS
+                }
+        })
+        .collect()
 }
 
 /// Conversation titles of the sessions in `assignments`, by agent session id. Looked up under
@@ -345,6 +368,36 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live runs, runs a session belongs to, and the newest finished ones up to the cap (#370).
+    #[test]
+    fn shown_runs_keep_live_linked_and_newest_finished() {
+        use crate::pipeline::{Run, RunState};
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline/run-done.json");
+        let base: Run =
+            serde_json::from_str(&std::fs::read_to_string(fixture).expect("fixture")).expect("run");
+        let run = |id: String, state| Run {
+            id,
+            state,
+            ..base.clone()
+        };
+        // newest first: a live run, then finished ones; the oldest is still linked
+        let mut runs = vec![run("live".into(), RunState::Paused)];
+        runs.extend((0..FINISHED_RUNS + 5).map(|i| run(format!("f{i}"), RunState::Done)));
+        let linked = Assignment {
+            run: format!("f{}", FINISHED_RUNS + 4),
+            ..Default::default()
+        };
+        let ids: Vec<String> = shown_runs(runs, &[linked])
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids.len(), 1 + FINISHED_RUNS + 1, "{ids:?}");
+        assert_eq!(ids[0], "live");
+        assert_eq!(ids[FINISHED_RUNS], format!("f{}", FINISHED_RUNS - 1));
+        assert_eq!(ids.last().expect("ids"), &format!("f{}", FINISHED_RUNS + 4));
+    }
 
     /// A session in a worktree keeps its transcript under the worktree, not the workdir (#361).
     #[test]

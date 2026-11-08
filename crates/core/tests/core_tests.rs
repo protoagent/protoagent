@@ -1001,3 +1001,41 @@ fn extractor_reports_links_and_notifications_in_one_pass() {
         (false, Some("hi".into()))
     );
 }
+
+/// `run::list` caches parsed runs but follows every write and removal.
+#[test]
+fn run_list_follows_writes_and_removals() {
+    use protoagent_core::pipeline::{run, RunState};
+    let wd = temp_home("run-list");
+    let fixture = |name: &str| {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline")
+            .join(name);
+        serde_json::from_str::<protoagent_core::pipeline::Run>(&std::fs::read_to_string(p).unwrap())
+            .unwrap()
+    };
+    let put = |id: &str, r: &protoagent_core::pipeline::Run| {
+        let d = wd.join(".protoagent/runs").join(id);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("run.json"), serde_json::to_vec(r).unwrap()).unwrap();
+    };
+    let mut a = fixture("run-running.json");
+    a.id = "a".into();
+    let mut b = fixture("run-running.json");
+    b.id = "b".into();
+    put("a", &a);
+    put("b", &b);
+    assert_eq!(run::list(&wd).len(), 2);
+    a.state = RunState::Done;
+    a.history.clear();
+    put("a", &a);
+    let got = run::list(&wd);
+    assert_eq!(
+        got.iter().find(|r| r.id == "a").unwrap().state,
+        RunState::Done
+    );
+    std::fs::remove_dir_all(wd.join(".protoagent/runs/b")).unwrap();
+    let ids: Vec<String> = run::list(&wd).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["a"]);
+    let _ = std::fs::remove_dir_all(&wd);
+}
