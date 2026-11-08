@@ -280,6 +280,12 @@ impl Store {
             if p.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
+            // `<id>.extracted.json`, `<id>.stats.json`: ids are hex (`new_id`), never dotted
+            if p.file_stem()
+                .is_some_and(|s| s.to_string_lossy().contains('.'))
+            {
+                continue;
+            }
             if let Ok(d) = std::fs::read(&p) {
                 if let Ok(a) = serde_json::from_slice::<Assignment>(&d) {
                     if !a.id.is_empty() {
