@@ -45,6 +45,8 @@ its lessons wait for a human merge but already apply.
    same login, so every loop comment (taking, question, `PR (issue-loop): url`) carries
    `(issue-loop)`; jq `.comments[-1].body | test("issue-loop")`. A long list issue: do the
    stated priority, PR says "Part of #N" + what stays open — never `Closes` a partial.
+   Skip a partial issue whose rest a loop PR listed as needing its own change; an owner
+   comment there pointing at another issue is done in that issue's PR.
 2. zsh: cwd resets per Bash call (`cd <abs worktree> &&`); quote globs (`--include='*.rs'`).
 3. Cargo (one test filter per `cargo test`; a second one is silently taken as an arg):
    every call gets `timeout: 600000` (cold worktree > 2 min); tests always under
@@ -64,12 +66,11 @@ its lessons wait for a human merge but already apply.
    in the docs and the PR, say so in the issue. UI audit issues: read the referenced mock
    and app PNGs (`git show <commit>:path > scratchpad`, then Read) — they often decide it;
    an unconfirmed finding explained by a later fix gets an analysis comment, no PR.
-   Moving code between files: grep the tests for file-based audits (ui `theme.rs`
-   `tokens_stay_in_their_owners` lists allowed files per token).
 5. Incremental parsers: checkpoint at complete records, tail/end logic on a clone; test
    against a full read at several cuts.
 6. PR flow: claim only what was run ("by reading" otherwise); `url=$(gh pr create ..)`
    then `gh issue comment N --body "PR (issue-loop): $url"`; note overlaps with other open PRs.
+   `origin/main` already failing a gate (`cargo fmt --check`): fix it in a separate commit.
 7. Project-wide lessons (tests, protocol, refactors, editing, polls, messages) live in
    CLAUDE.md "Engineering lessons"; new ones of that kind go there via a PR note.
 
