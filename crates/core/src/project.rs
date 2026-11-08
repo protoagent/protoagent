@@ -156,7 +156,7 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .collect();
     let roles = crate::roles::load(&abs);
     Ok(ProjectSnapshot {
-        titles: titles(&profiles, &abs, &assignments),
+        titles: titles(&profiles, &assignments),
         profiles,
         runs: crate::pipeline::run::list(Path::new(&abs)),
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
@@ -176,16 +176,13 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     })
 }
 
-/// Conversation titles of the sessions in `assignments`, by agent session id.
-fn titles(
-    profiles: &[Profile],
-    workdir: &str,
-    assignments: &[Assignment],
-) -> HashMap<String, String> {
-    let linked: std::collections::HashSet<&str> = assignments
+/// Conversation titles of the sessions in `assignments`, by agent session id. Looked up under
+/// each assignment's `cwd()`: a session in a worktree keeps its transcript there.
+fn titles(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, String> {
+    let linked: Vec<(&str, &str)> = assignments
         .iter()
-        .map(|a| a.agent_session_id.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|a| !a.agent_session_id.is_empty())
+        .map(|a| (a.cwd(), a.agent_session_id.as_str()))
         .collect();
     if linked.is_empty() {
         return HashMap::new();
@@ -193,9 +190,7 @@ fn titles(
     profiles
         .iter()
         .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
-        .flat_map(|p| crate::detect::list_sessions(p, workdir))
-        .filter(|s| linked.contains(s.id.as_str()))
-        .map(|s| (s.id, s.title))
+        .flat_map(|p| crate::detect::session_titles(p, &linked))
         .collect()
 }
 
@@ -350,6 +345,37 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session in a worktree keeps its transcript under the worktree, not the workdir (#361).
+    #[test]
+    fn titles_look_under_each_assignment_cwd() {
+        let home = std::env::temp_dir().join(format!("pa-titles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let template = format!("{}/{{dir_dash}}", home.display());
+        let profile = Profile {
+            name: "claude".into(),
+            detect: crate::profiles::DetectCfg {
+                kind: crate::profiles::DetectKind::FileGlob,
+                dir: template.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wt = "/repo/.worktrees/role";
+        let path = crate::detect::claude_transcript(&template, wt, "aaa");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&path, r#"{"type":"ai-title","aiTitle":"In a worktree"}"#).expect("write");
+        let a = |sid: &str| Assignment {
+            workdir: "/repo".into(),
+            worktree: wt.into(),
+            agent_session_id: sid.into(),
+            ..Default::default()
+        };
+        let got = titles(&[profile], &[a("aaa"), a("missing"), a("")]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["aaa"], "In a worktree");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// One Claude transcript line that edits `file` (a `file` artifact).
     fn edit(file: &str) -> String {
