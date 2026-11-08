@@ -158,29 +158,47 @@ pub fn subagent_counts(dir: &std::path::Path, active_within: std::time::Duration
     (total, active)
 }
 
-/// Whether the session has a live `/loop`: a recurring `CronCreate` not deleted, or a pending
-/// `ScheduleWakeup` (last one not `stop`, its wake time plus 10 min not yet past `mtime`→now).
+/// What decides whether a session has a live `/loop`, read from its transcript: recurring
+/// `CronCreate`s not deleted, and the delay of the last `ScheduleWakeup` (`None` after `stop`).
 /// shortcut: counts creates − deletes instead of matching cron ids; match ids if one
 /// session mixes several crons and deletes some.
-pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
-    let (mut crons, mut wake): (i64, Option<u64>) = (0, None);
-    // tool_use inputs are raw JSON; the same text inside a message is escaped (\")
-    for l in transcript.lines() {
-        if l.contains(r#""name":"CronCreate","input""#) && l.contains(r#""recurring":true"#) {
-            crons += 1;
-        } else if l.contains(r#""name":"CronDelete","input""#) {
-            crons -= 1;
-        } else if let Some(i) = l.find(r#""name":"ScheduleWakeup","input":{"#) {
-            let input = &l[i..];
-            let stop = input.contains(r#""stop":true"#);
-            let delay = input
-                .split(r#""delaySeconds":"#)
-                .nth(1)
-                .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
-            wake = if stop { None } else { delay.or(Some(3600)) };
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoopScan {
+    crons: i64,
+    wake: Option<u64>,
+}
+
+impl LoopScan {
+    pub fn of(transcript: &str) -> Self {
+        let mut scan = Self::default();
+        // tool_use inputs are raw JSON; the same text inside a message is escaped (\")
+        for l in transcript.lines() {
+            if l.contains(r#""name":"CronCreate","input""#) && l.contains(r#""recurring":true"#) {
+                scan.crons += 1;
+            } else if l.contains(r#""name":"CronDelete","input""#) {
+                scan.crons -= 1;
+            } else if let Some(i) = l.find(r#""name":"ScheduleWakeup","input":{"#) {
+                let input = &l[i..];
+                let stop = input.contains(r#""stop":true"#);
+                let delay = input
+                    .split(r#""delaySeconds":"#)
+                    .nth(1)
+                    .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+                scan.wake = if stop { None } else { delay.or(Some(3600)) };
+            }
         }
+        scan
     }
-    crons > 0 || wake.is_some_and(|d| idle.as_secs() <= d + 600)
+
+    /// A live cron, or a pending wakeup: its wake time plus 10 min not yet past `mtime`→now.
+    pub fn active(&self, idle: std::time::Duration) -> bool {
+        self.crons > 0 || self.wake.is_some_and(|d| idle.as_secs() <= d + 600)
+    }
+}
+
+/// Whether the session has a live `/loop` (see [`LoopScan`]).
+pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
+    LoopScan::of(transcript).active(idle)
 }
 
 /// Размер дерева файлов (байты), симлинки не раскрываются.
