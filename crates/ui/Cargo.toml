@@ -26,6 +26,8 @@ serde = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
 arboard = "3"
+# clipboard images go to the agent as PNG files; already in the tree through iced
+png = "0.17"
 tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }
 
 # NSOpenPanel for "Open folder": a Mac has no zenity. Linux keeps zenity until it can be

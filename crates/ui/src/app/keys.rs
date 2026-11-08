@@ -228,6 +228,15 @@ impl App {
             } else {
                 (typed, m)
             };
+            // the agent on a remote node reads that node's clipboard (and `wl-paste` there can
+            // hang), so Ctrl+V brings this machine's image itself
+            let remote = self
+                .ws
+                .focused()
+                .is_some_and(|t| !t.session.node.is_local());
+            if remote && m == keyboard::Modifiers::CTRL && key == Key::Character("v".into()) {
+                return Task::done(Msg::Term(TermMsg::CtrlV));
+            }
             if let Some(bytes) = key_to_input(&key, &typed, m, mode) {
                 return Task::done(Msg::Term(TermMsg::Key(bytes)));
             }

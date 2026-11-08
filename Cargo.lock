@@ -3037,6 +3037,7 @@ dependencies = [
  "crossbeam-channel",
  "iced",
  "libc",
+ "png 0.17.16",
  "protoagent-core",
  "protoagent-protocol",
  "protoagent-sys",

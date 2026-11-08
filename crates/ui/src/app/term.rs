@@ -12,6 +12,10 @@ pub enum TermMsg {
     Widget(SessionKey, TermWidgetMsg),
     Key(Vec<u8>),
     Paste,
+    /// Ctrl+V in a remote session: the clipboard image as a file on the node, else ^V
+    CtrlV,
+    /// a clipboard image saved where the session's agent can read it: its path, or why not
+    PastePath(SessionKey, Result<String, String>),
     Copy,
     /// второй шаг отправки из редактора: Enter отдельной записью
     SendRaw(SessionKey, Vec<u8>),
@@ -67,12 +71,36 @@ impl App {
                 Task::none()
             }
             TermMsg::Paste => {
-                if let (Some(t), Ok(text)) = (
-                    self.ws.focused(),
-                    arboard::Clipboard::new().and_then(|mut c| c.get_text()),
-                ) {
+                let (Some(t), Ok(mut cb)) = (self.ws.focused(), arboard::Clipboard::new()) else {
+                    return Task::none();
+                };
+                if let Ok(text) = cb.get_text() {
                     let bracketed = t.shared.lock().unwrap().bracketed_paste();
                     term_cmd(&t.session, TermCmd::Input(paste_bytes(&text, bracketed)));
+                    return Task::none();
+                }
+                match cb.get_image() {
+                    Ok(img) => paste_image(t.session.clone(), img),
+                    Err(_) => Task::none(),
+                }
+            }
+            TermMsg::CtrlV => {
+                let Some(t) = self.ws.focused() else {
+                    return Task::none();
+                };
+                match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
+                    Ok(img) => paste_image(t.session.clone(), img),
+                    Err(_) => Task::done(Msg::Term(TermMsg::Key(vec![0x16]))),
+                }
+            }
+            TermMsg::PastePath(session, r) => {
+                match (r, self.ws.terms.get(&session)) {
+                    (Ok(path), Some(t)) => {
+                        let bracketed = t.shared.lock().unwrap().bracketed_paste();
+                        term_cmd(&session, TermCmd::Input(paste_bytes(&path, bracketed)));
+                    }
+                    (Ok(_), None) => {}
+                    (Err(e), _) => self.push_event(&format!("image paste failed: {e}"), None),
                 }
                 Task::none()
             }
@@ -125,4 +153,37 @@ impl App {
             TermWidgetMsg::Changed => Task::none(),
         }
     }
+}
+
+/// Saves a clipboard image as a PNG where the session's agent can read it (on its node),
+/// then pastes the path: agents attach a pasted image path as the image.
+fn paste_image(session: SessionKey, img: arboard::ImageData<'static>) -> Task<Msg> {
+    let node = session.node.clone();
+    perform(
+        move || save_png(&node, &img).map_err(|e| format!("{e:#}")),
+        move |r| Msg::Term(TermMsg::PastePath(session, r)),
+    )
+}
+
+fn save_png(node: &NodeId, img: &arboard::ImageData) -> anyhow::Result<String> {
+    let mut data = Vec::new();
+    let mut enc = png::Encoder::new(&mut data, img.width as u32, img.height as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&img.bytes)?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let file = format!("paste-{millis}.png");
+    if node.is_local() {
+        let dir = std::env::temp_dir().join("protoagent-paste");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(file);
+        std::fs::write(&path, data)?;
+        return Ok(path.display().to_string());
+    }
+    let tunnel = crate::daemon::tunnel(node)
+        .ok_or_else(|| anyhow::anyhow!("node {node} is not connected"))?;
+    protoagent_core::client::nodes::upload(tunnel.host(), &file, &data)
 }
