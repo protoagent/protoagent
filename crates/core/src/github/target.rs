@@ -1,7 +1,7 @@
 //! What to fetch: PR / issue URLs and branches as query targets, and the git checkouts they
 //! come from.
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// One alias of the batched query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,14 +96,13 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
 /// shortcut: `origin` only; a fork whose PRs go to `upstream` is not found — read the
 /// other remotes if that comes up.
 pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["remote", "get-url", "origin"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = protoagent_sys::output(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["remote", "get-url", "origin"]),
+    )
+    .ok()?;
     out.status.success().then_some(())?;
     parse_remote(&String::from_utf8_lossy(&out.stdout))
 }
@@ -141,14 +140,13 @@ pub fn branch_of(dir: &std::path::Path) -> Option<String> {
 
 /// `git symbolic-ref --short HEAD` at `dir`: for the HEAD formats `branch_of` does not read.
 fn git_branch(dir: &std::path::Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["symbolic-ref", "--short", "-q", "HEAD"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = protoagent_sys::output(Command::new("git").arg("-C").arg(dir).args([
+        "symbolic-ref",
+        "--short",
+        "-q",
+        "HEAD",
+    ]))
+    .ok()?;
     out.status.success().then_some(())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }

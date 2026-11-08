@@ -58,6 +58,59 @@ pub fn peek_exited() -> std::io::Result<Option<i32>> {
     Ok((pid > 0).then_some(pid))
 }
 
+/// Pids of children spawned by `spawn_own`; a process-wide reaper (the daemon's) leaves them
+/// to their own wait. Held across spawn + insert, so any zombie the reaper peeks at is
+/// already registered.
+static OWN: std::sync::Mutex<std::collections::BTreeSet<i32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Signalled when a pid leaves `OWN`: the reaper waits on it instead of spinning.
+static OWN_GONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Spawns `cmd` and hands the child to `wait`, which must wait for it. A reaper that calls
+/// `wait_if_own` first does not steal the child (which would fail the wait with ECHILD).
+/// Every short-lived child of the daemon process goes through here, core's git / gh included.
+pub fn spawn_own<T>(
+    cmd: &mut std::process::Command,
+    wait: impl FnOnce(std::process::Child) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    /// Drops the pid from `OWN` even if `wait` panics: the reaper would block on it forever.
+    struct Registered(i32);
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            OWN.lock().unwrap().remove(&self.0);
+            OWN_GONE.notify_all();
+        }
+    }
+    let (child, _reg) = {
+        let mut own = OWN.lock().unwrap();
+        let child = cmd.spawn()?;
+        let pid = child.id() as i32;
+        own.insert(pid);
+        (child, Registered(pid))
+    };
+    wait(child)
+}
+
+/// `Command::output()` through `spawn_own`, with stdin closed.
+pub fn output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_own(cmd, |child| child.wait_with_output())
+}
+
+/// For a reaper: if `pid` belongs to a `spawn_own` caller, waits until that caller has
+/// reaped it and returns true; false means the reaper may reap it itself.
+pub fn wait_if_own(pid: i32) -> bool {
+    let own = OWN.lock().unwrap();
+    if !own.contains(&pid) {
+        return false;
+    }
+    drop(OWN_GONE.wait_while(own, |o| o.contains(&pid)).unwrap());
+    true
+}
+
 /// The real user id of this process.
 pub fn uid() -> u32 {
     // SAFETY: getuid cannot fail and touches no memory.

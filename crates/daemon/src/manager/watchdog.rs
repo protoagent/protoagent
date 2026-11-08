@@ -13,14 +13,10 @@ impl Manager {
                 use nix::sys::wait::{waitpid, WaitStatus};
                 use nix::unistd::Pid;
                 loop {
-                    // Peek without reaping; children of `output()` are left to its own wait.
+                    // Peek without reaping; children of `protoagent_sys::spawn_own` are left to
+                    // their own wait (the peek would see them again until then).
                     let exited = match protoagent_sys::peek_exited() {
-                        Ok(Some(pid)) if OWN.lock().unwrap().contains(&pid) => {
-                            // output() reaps it itself; the peek would see it again until then
-                            let own = OWN.lock().unwrap();
-                            drop(OWN_GONE.wait_while(own, |o| o.contains(&pid)).unwrap());
-                            None
-                        }
+                        Ok(Some(pid)) if protoagent_sys::wait_if_own(pid) => None,
                         Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
                             Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
                             Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),

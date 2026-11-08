@@ -6,10 +6,9 @@ use crate::registry::{Registry, Session, Status};
 use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::{NotifyKind, SessionInfo};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,31 +17,6 @@ use std::time::Duration;
 mod reader;
 mod spawn;
 mod watchdog;
-
-/// Pids of children spawned by `output()`; the reaper leaves them to that function's own wait.
-/// Held across spawn + insert, so any zombie the reaper peeks at is already registered.
-static OWN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
-/// Signalled when `output()` drops a pid from `OWN`: the reaper waits on it instead of spinning.
-static OWN_GONE: std::sync::Condvar = std::sync::Condvar::new();
-
-/// `Command::output()` whose child the subreaper's reaper thread does not steal (which would
-/// fail the wait with ECHILD). Every short-lived child of the daemon process goes through here.
-pub fn output(cmd: &mut Command) -> std::io::Result<Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = {
-        let mut own = OWN.lock().unwrap();
-        let child = cmd.spawn()?;
-        own.insert(child.id() as i32);
-        child
-    };
-    let pid = child.id() as i32;
-    let out = child.wait_with_output();
-    OWN.lock().unwrap().remove(&pid);
-    OWN_GONE.notify_all();
-    out
-}
 
 pub struct Manager {
     pub reg: Registry,

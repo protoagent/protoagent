@@ -198,7 +198,7 @@ impl Manager {
 }
 
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = crate::manager::output(Command::new("git").arg("-C").arg(dir).args(args))?;
+    let out = protoagent_sys::output(Command::new("git").arg("-C").arg(dir).args(args))?;
     anyhow::ensure!(
         out.status.success(),
         "git {}: {}",
