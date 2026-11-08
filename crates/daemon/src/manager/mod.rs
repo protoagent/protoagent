@@ -285,6 +285,20 @@ impl Manager {
         Ok(())
     }
 
+    /// The user's Stop: a running session is stopped; a failed one, whose process is already
+    /// gone, is marked stopped so it no longer shows as an error.
+    pub fn user_stop(&self, name: &str) -> anyhow::Result<()> {
+        let s = self.reg.get(name)?;
+        if s.status() == Status::Failed && s.child.lock().unwrap().is_none() {
+            let code = s.snapshot().exit_code;
+            s.set_status(Status::Stopped, code);
+            self.persist();
+            self.reg.notify();
+            return Ok(());
+        }
+        self.stop(name)
+    }
+
     pub fn delete(&self, name: &str) -> anyhow::Result<()> {
         if let Ok(s) = self.reg.get(name) {
             if s.status() == Status::Running {

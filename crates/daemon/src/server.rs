@@ -236,7 +236,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             Some(from) => manager.fork(&name, &profile, &workdir, &from, env),
             None => manager.ensure(&name, &profile, &workdir, session_id, env),
         }),
-        Request::Stop { name } => wrap_ok(manager.stop(&name)),
+        Request::Stop { name } => wrap_ok(manager.user_stop(&name)),
         Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
         Request::Notify {
             name,
