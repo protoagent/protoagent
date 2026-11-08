@@ -1,0 +1,51 @@
+---
+name: pr-merger
+description: One pass of the PR merger - verify open PRs locally one by one, merge the clean ones, comment on the rest, then reflect. Run it from a role with `/loop 15m /pr-merger`.
+---
+
+# PR merger
+
+Work as `/rust-engineer` and follow CLAUDE.md.
+
+## Pass
+
+Each pass goes through **all** open PRs, oldest first, and merges every one that passes;
+it does not stop after the first merge. Work in a separate worktree from a fresh `origin/main`.
+A red GitHub CI does not count while Actions does not run (billing): local checks are the gate.
+
+1. Merge the PR into a fresh `origin/main`. A conflict: comment in the PR and skip it.
+2. Run what CI runs: `cargo fmt --all --check`,
+   `cargo clippy --workspace --all-targets -- -D warnings`,
+   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`.
+3. Read the whole diff and the code around it; check it against the issue and CLAUDE.md:
+   does it solve the task, edge cases, `unwrap`, `// SAFETY:` comments, tests for new logic,
+   code nobody needs.
+4. All green and the review clean: `gh pr merge --merge --delete-branch` (add `--admin` only when
+   the failed CI is the only blocker), then `git fetch` and check the next PR on the new main.
+   Otherwise comment the concrete problems (`file:line`) in the PR and do not merge.
+5. Skip a PR that has your earlier comment and no new commits since.
+6. Write a summary: merged / declined and why. Remove the worktree and scratch files.
+
+## Never
+
+- Merge a PR that changes `.claude/skills/` or `.protoagent/hooks/`: a human merges those
+  (the roles would approve their own instructions). Leave a comment that it waits for a human.
+
+## Reflection (every pass, last step)
+
+At the start of a pass also read `## Lessons` on `origin/skill/pr-merger-lessons` if that branch exists:
+its lessons wait for a human merge but already apply.
+
+1. Look back at this pass: what went wrong, what took extra time, what a rule would have prevented.
+2. A new lesson about **this role** → append it to `## Lessons` below, merged with any it repeats;
+   drop lessons that no longer hold. Keep the section under 40 lines. Never edit the sections above it.
+   Commit it to the branch `skill/pr-merger-lessons` in its own worktree (from `origin/skill/pr-merger-lessons`
+   if it exists, else from `origin/main`), push, and keep **one** open PR for it
+   (`gh pr list --head skill/pr-merger-lessons`; create it if missing). Never mix skill edits into a fix PR.
+3. A lesson for the whole project → a CLAUDE.md "Engineering lessons" line in that same PR.
+4. End the final message with a line `Рефлексия: <the lesson, or "нового урока нет" and why>`.
+   A Stop hook checks this line.
+
+## Lessons
+
+(none yet)
