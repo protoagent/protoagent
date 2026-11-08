@@ -312,7 +312,8 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 ///   the log tail on first use, under the log lock too (`Session::screen_locked`).
 /// - `Manager::assign_lock` is a leaf: it guards assignment files only, and its holders
 ///   (`assignments.rs`, discovery) take no other lock under it and call `ensure` / `delete`
-///   (`spawn_lock`) only before taking it or after letting it go.
+///   (`spawn_lock`) only before taking it or after letting it go. `assignment_create` checks
+///   the role's live session before taking it and runs `git worktree add` between two holds.
 /// - `Manager::watch_cache` → `sessions` (`watch_update` lists under it, one build per
 ///   generation).
 /// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).

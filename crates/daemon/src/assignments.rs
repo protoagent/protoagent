@@ -53,69 +53,85 @@ impl Manager {
     ) -> anyhow::Result<Assignment> {
         self.resolve_profile(workdir, &spec.agent)?; // unknown agent fails before anything is written
         let store = Store::open_in(&self.reg.home, workdir)?;
-        let a = {
-            let _guard = self.assign_lock.lock().unwrap();
-            let name = spec.name.trim();
-            anyhow::ensure!(!name.is_empty(), "assignment name is empty");
-            // one live session per role, whatever a client's stale list says
-            if !spec.role.is_empty() && step.is_none() {
-                let live = store.list()?.into_iter().find(|a| {
-                    a.role == spec.role
-                        && a.run.is_empty()
-                        && self.reg.get(&a.id).is_ok_and(|s| {
-                            matches!(s.status(), Status::Running | Status::Restarting)
-                        })
-                });
-                if let Some(a) = live {
-                    return Ok(a);
-                }
+        let name = spec.name.trim();
+        anyhow::ensure!(!name.is_empty(), "assignment name is empty");
+        // one live session per role, whatever a client's stale list says. Outside the lock:
+        // a create starts no session, so holding it would not make this check atomic anyway
+        if !spec.role.is_empty() && step.is_none() {
+            let live = store.list()?.into_iter().find(|a| {
+                a.role == spec.role
+                    && a.run.is_empty()
+                    && self
+                        .reg
+                        .get(&a.id)
+                        .is_ok_and(|s| matches!(s.status(), Status::Running | Status::Restarting))
+            });
+            if let Some(a) = live {
+                return Ok(a);
             }
-            let mem_max = spec.mem_max.trim();
-            anyhow::ensure!(
-                mem_max.is_empty()
-                    || protoagent_core::budgets::parse_size(mem_max).is_some_and(|b| b > 0),
-                "invalid memory limit \"{mem_max}\": use a size such as 4G or 512M"
-            );
+        }
+        let mem_max = spec.mem_max.trim();
+        anyhow::ensure!(
+            mem_max.is_empty()
+                || protoagent_core::budgets::parse_size(mem_max).is_some_and(|b| b > 0),
+            "invalid memory limit \"{mem_max}\": use a size such as 4G or 512M"
+        );
+        let id = new_id();
+        let add_worktree_for = step.is_none() && spec.worktree;
+        let unique = {
+            let mut creating = self.assign_lock.lock().unwrap();
+            let taken = |n: &str| {
+                store.name_taken(n) || creating.contains(&(store.workdir.clone(), n.into()))
+            };
             let mut unique = name.to_string();
             let mut n = 2;
-            while store.name_taken(&unique) {
+            while taken(&unique) {
                 anyhow::ensure!(spec.unique_name, "assignment \"{name}\" already exists");
                 unique = format!("{name} ({n})");
                 n += 1;
             }
-            let id = new_id();
-            // under the lock: the slug comes from the unique name; nothing is saved on failure
-            let (run, worktree, branch) = match step {
-                Some((run, wt, br)) => (run.to_string(), wt.to_string(), br.to_string()),
-                None if spec.worktree => {
-                    let (wt, br) = add_worktree(&store.workdir, &unique, &id)?;
-                    (String::new(), wt, br)
-                }
-                None => Default::default(),
-            };
-            let now = now_rfc3339();
-            let a = Assignment {
-                id,
-                run,
-                worktree,
-                branch,
-                name: unique,
-                agent: spec.agent,
-                agent_session_id: spec.agent_session_id,
-                workdir: store.workdir.to_string_lossy().to_string(),
-                status: AssignmentStatus::Created,
-                adhoc: spec.adhoc,
-                created_at: now.clone(),
-                last_opened_at: now,
-                args: spec.args,
-                prompt: spec.prompt,
-                mem_max: spec.mem_max.trim().to_string(),
-                role: spec.role,
-                ..Default::default()
-            };
-            store.save(&a)?;
-            a
+            if add_worktree_for {
+                // reserved: the worktree is added without the lock (git checkout can take long)
+                creating.insert((store.workdir.clone(), unique.clone()));
+            }
+            unique
         };
+        // the slug comes from the unique name; nothing is saved on failure
+        let added = add_worktree_for.then(|| add_worktree(&store.workdir, &unique, &id));
+        let mut creating = self.assign_lock.lock().unwrap();
+        if add_worktree_for {
+            creating.remove(&(store.workdir.clone(), unique.clone()));
+        }
+        let (run, worktree, branch) = match (step, added) {
+            (Some((run, wt, br)), _) => (run.to_string(), wt.to_string(), br.to_string()),
+            (None, Some(added)) => {
+                let (wt, br) = added?;
+                (String::new(), wt, br)
+            }
+            (None, None) => Default::default(),
+        };
+        let now = now_rfc3339();
+        let a = Assignment {
+            id,
+            run,
+            worktree,
+            branch,
+            name: unique,
+            agent: spec.agent,
+            agent_session_id: spec.agent_session_id,
+            workdir: store.workdir.to_string_lossy().to_string(),
+            status: AssignmentStatus::Created,
+            adhoc: spec.adhoc,
+            created_at: now.clone(),
+            last_opened_at: now,
+            args: spec.args,
+            prompt: spec.prompt,
+            mem_max: spec.mem_max.trim().to_string(),
+            role: spec.role,
+            ..Default::default()
+        };
+        store.save(&a)?;
+        drop(creating);
         Ok(a)
     }
 

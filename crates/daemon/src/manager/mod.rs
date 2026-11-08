@@ -24,8 +24,9 @@ pub struct Manager {
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// check-then-spawn в create/ensure атомарен: два open (UI+CLI) ≠ два агента.
     spawn_lock: Mutex<()>,
-    /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery)
-    pub(crate) assign_lock: Arc<Mutex<()>>,
+    /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery); holds
+    /// the `(workdir, name)` of assignments whose worktree is being added outside the lock
+    pub(crate) assign_lock: Arc<Mutex<std::collections::HashSet<(PathBuf, String)>>>,
     /// GitHub poller: this node's token, cache and intervals (`Request::Github`)
     pub github: Mutex<protoagent_core::github::Poller>,
     /// queue of the pipeline engine thread (`pipelines.rs`)
