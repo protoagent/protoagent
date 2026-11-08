@@ -180,8 +180,7 @@ impl App {
                     .collect();
                 let ids = place_after(ids, &session.id, after.as_deref());
                 self.order.insert(project.clone(), ids);
-                persist::save_ui_state(&self.ui_state());
-                self.update(Msg::Session(SessionMsg::OpenTerminal { project, session }))
+                self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             SessionMsg::Stop { project, session } => {
                 let name = self.name_of(&session);
