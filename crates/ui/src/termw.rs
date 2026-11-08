@@ -187,19 +187,23 @@ impl TermShared {
         self.touch();
     }
 
-    /// Подгонка сетки под область виджета (вызывает view через `responsive`).
-    pub fn fit(&mut self, width: f32, height: f32) {
+    /// Подгонка сетки под область виджета (вызывает view через `responsive`). True when this
+    /// call changed the size: the view wakes the worker once per resize, not on every layout
+    /// while the worker cannot take `pending_pty` (Backoff, exited).
+    pub fn fit(&mut self, width: f32, height: f32) -> bool {
         // промежуточная раскладка (окно ещё не получило размер) даёт крошки —
         // сжатие сетки до 10 колонок необратимо обрезало бы историю
         if width < 240.0 || height < 120.0 {
-            return;
+            return false;
         }
         let cols = (((width - 2.0 * PAD_X) / cell_w()) as usize).max(10);
         let rows = (((height - 2.0 * PAD_Y) / cell_h()) as usize).max(4);
-        if cols != self.dim.cols || rows != self.dim.rows {
+        let changed = cols != self.dim.cols || rows != self.dim.rows;
+        if changed {
             self.resize(cols, rows);
             self.pending_pty = Some((cols as u16, rows as u16));
         }
+        changed
     }
 
     /// When a synchronized update must be shown even without its ESU (150 ms after BSU).
@@ -863,6 +867,18 @@ mod tests {
         ));
         assert!(shared.lock().unwrap().hover_link.is_none());
         assert_eq!(gen(), g, "hover lives in the overlay");
+    }
+
+    /// One `true` per real resize: a pane whose worker cannot take `pending_pty` (Backoff)
+    /// no longer queues a Wake on every layout (#332).
+    #[test]
+    fn fit_reports_only_a_size_change() {
+        let mut s = TermShared::new(10, 4);
+        let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+        assert!(s.fit(w, h));
+        assert!(!s.fit(w, h), "same size again");
+        assert!(s.pending_pty.is_some(), "still pending for the worker");
+        assert!(!s.fit(10.0, 10.0), "a crumb layout is ignored");
     }
 
     #[test]

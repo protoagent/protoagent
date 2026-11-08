@@ -189,11 +189,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let ctrl_scroll = app.prefs.ctrl_scroll;
     let mouse_mods = app.keys.mouse_mods();
     let body = responsive(move |size| {
-        let resized = {
-            let mut s = shared.lock().unwrap();
-            s.fit(size.width, size.height);
-            s.pending_pty.is_some()
-        };
+        let resized = shared.lock().unwrap().fit(size.width, size.height);
         if resized {
             crate::term_cmd(&id, crate::TermCmd::Wake);
         }
