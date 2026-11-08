@@ -71,10 +71,19 @@ fn kv_u64(text: &str, key: &str) -> Option<u64> {
     })
 }
 
-pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
+/// Usage of the sessions in `sids`, by session id. Only their members get the full read
+/// (rusage / io): the rest of the process table costs a sid lookup each.
+pub fn usage_by_session(
+    sids: &std::collections::HashSet<i32>,
+) -> std::collections::HashMap<i32, Usage> {
     let mut out: std::collections::HashMap<i32, Usage> = Default::default();
-    for p in protoagent_sys::processes() {
-        out.entry(p.sid).or_default().add(&Usage::from(&p));
+    for pid in protoagent_sys::pids() {
+        if !protoagent_sys::live_sid(pid).is_some_and(|sid| sids.contains(&sid)) {
+            continue;
+        }
+        if let Some(p) = protoagent_sys::proc_info(pid) {
+            out.entry(p.sid).or_default().add(&Usage::from(&p));
+        }
     }
     out
 }
@@ -82,6 +91,10 @@ pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
 /// Собственный systemd-scope процесса (`run-*.scope`), если он не общий с нами:
 /// без обёртки ребёнок живёт в cgroup демона, и мерить её — мерить всех.
 pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
+    // systemd scopes are Linux only: elsewhere the `/proc` reads below fail every call
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let cg = |p: &str| {
         std::fs::read_to_string(format!("/proc/{p}/cgroup"))
             .ok()
