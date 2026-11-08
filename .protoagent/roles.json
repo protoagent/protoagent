@@ -3,17 +3,38 @@
     "id": "aee721b4",
     "name": "Issue Loop",
     "agent": "claude",
-    "prompt": "/loop 30 минут /rust-engineer возьми самое старое issue напиши подробный план по решение и закрой проблему, делай в отдельном worktree и в конце сделай pr. после отпиши на github. в конце почисти все артефакты",
+    "prompt": "/loop 30 минут /issue-loop",
     "args": [
       "--dangerously-skip-permissions",
       "--model",
       "opus",
       "--effort",
-      "medium"
+      "medium",
+      "--settings",
+      ".protoagent/hooks/reflect.json"
     ],
     "worktree": true,
     "mem_max": "",
     "star": false,
-    "last_run_at": "2026-11-06T18:24:43+00:00"
+    "last_run_at": "2026-11-07T06:59:34+00:00"
+  },
+  {
+    "id": "f0c3e028",
+    "name": "PR Merger",
+    "agent": "claude",
+    "prompt": "/loop 30 минут /pr-merger",
+    "args": [
+      "--dangerously-skip-permissions",
+      "--model",
+      "opus",
+      "--effort",
+      "medium",
+      "--settings",
+      ".protoagent/hooks/reflect.json"
+    ],
+    "worktree": true,
+    "mem_max": "",
+    "star": false,
+    "last_run_at": "2026-11-07T06:40:38+00:00"
   }
 ]
