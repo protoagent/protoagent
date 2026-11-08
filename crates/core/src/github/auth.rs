@@ -78,11 +78,14 @@ pub fn token_from(source: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<
         if let Some(path) = env("PATH") {
             cmd.env("PATH", path);
         }
-        let mut child = cmd.spawn().ok()?;
-        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin.write_all(input.as_bytes()).ok()?;
-        }
-        let out = child.wait_with_output().ok()?;
+        // the daemon's reaper must not reap it before `wait_with_output` (#359)
+        let out = protoagent_sys::spawn_own(&mut cmd, |mut child| {
+            if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+                stdin.write_all(input.as_bytes())?;
+            }
+            child.wait_with_output()
+        })
+        .ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

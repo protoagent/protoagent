@@ -9,7 +9,7 @@ use protoagent_protocol::NewAssignment;
 
 fn git(dir: &std::path::Path, args: &[&str]) {
     // via `output()`: the Manager's reaper runs in this process and would steal the child
-    let out = protoagent_daemon::manager::output(
+    let out = protoagent_sys::output(
         std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
             .arg(dir)
