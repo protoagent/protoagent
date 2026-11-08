@@ -64,6 +64,12 @@ fn pauses_failures_and_spans() {
             "rejected",
             "too vague",
         ),
+        item(
+            "2026-11-05T10:30:00Z",
+            "approve-plan",
+            "failed",
+            "too vague",
+        ),
         item("2026-11-05T10:30:00Z", "", "paused", "too vague"),
     ];
     run.now = "2026-11-05T11:00:00Z".into();

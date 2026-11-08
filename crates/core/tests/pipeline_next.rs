@@ -2,6 +2,7 @@
 //! out, no IO. `drive` plays the engine's part: it writes `Starting`/`Running` as it would when
 //! executing `CreateStep` / `OpenStep`.
 
+use protoagent_core::pipeline::metrics::aggregate;
 use protoagent_core::pipeline::{
     next, render_prompt, Action, Event, Pipeline, Run, RunState, Step, StepKind, StepRun, StepState,
 };
@@ -527,6 +528,10 @@ fn gate_reject_returns_or_pauses() {
             reason: "too vague".into()
         }
     );
+    // `rejected` + `failed` in the history count as one failure (#362)
+    let m = aggregate(std::slice::from_ref(&p));
+    assert_eq!(m.steps["ok"].failures, 1);
+    assert_eq!(m.failures["too vague"], 1);
     // Retry reopens the gate
     let (g, acts) = drive(&p, Event::Retry);
     assert!(matches!(g.steps[1].state, StepState::Gate { .. }));
