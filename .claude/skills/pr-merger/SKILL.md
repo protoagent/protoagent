@@ -54,3 +54,5 @@ its lessons wait for a human merge but already apply.
   your comment: check it still touches those paths and skip it without a new comment.
 - A PR that trims what a reply or snapshot carries (a cap, a filter): grep every reader of that
   field and check readers that filter it by a sub-key (per pipeline, per node) or count it.
+- A PR that moves work out of a lock (a reservation, two holds): grep every other holder of
+  that lock and check it honours the new state (a rename must see a reserved name).
