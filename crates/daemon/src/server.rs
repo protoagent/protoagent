@@ -424,26 +424,24 @@ fn json_ok(data: impl serde::Serialize) -> Response {
 }
 
 /// Watch connection: the session list now and after every change. Unchanged lists are not
-/// resent (stats tick every second), except as a heartbeat after a quiet spell — the failed
-/// write is how a client that went away ends this thread.
+/// resent (stats tick every second), except as a heartbeat 5 s after the last write — the
+/// failed write is how a client that went away ends this thread.
 fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
+    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
     let mut seen = manager.reg.generation();
     let mut last: Option<Arc<[u8]>> = None;
+    let mut written = std::time::Instant::now();
     loop {
         let bytes = manager.watch_update(seen);
-        if last.as_ref() != Some(&bytes) {
+        // by time since the write: the watchdog notifies every second, so a wait never times out
+        if last.as_ref() != Some(&bytes) || written.elapsed() >= HEARTBEAT {
             if write_frame(w, &bytes, false).is_err() {
                 return;
             }
             last = Some(bytes);
+            written = std::time::Instant::now();
         }
-        let now = manager
-            .reg
-            .wait_change(seen, std::time::Duration::from_secs(5));
-        if now == seen {
-            last = None; // quiet for 5 s: resend as a heartbeat
-        }
-        seen = now;
+        seen = manager.reg.wait_change(seen, HEARTBEAT);
     }
 }
 

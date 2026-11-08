@@ -125,3 +125,22 @@ fn watch_pushes_project_generation() {
     moved("delete");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// An idle daemon still writes to a watch client every 5 s, though the watchdog wakes the
+/// stream every second with an unchanged list: a failed write is how a gone client is found (#364).
+#[test]
+fn watch_heartbeat_on_an_idle_daemon() {
+    let home = common::temp_home("pa-watch-beat");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let mut watch = Connection::connect_to(&sock).unwrap().watch().unwrap();
+    assert!(watch.next_update().unwrap().is_empty());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        let _ = tx.send(watch.next_update().map(|l| l.len()).ok());
+    });
+    let beat = rx.recv_timeout(Duration::from_secs(8));
+    assert_eq!(beat, Ok(Some(0)), "no heartbeat within 8 s");
+}

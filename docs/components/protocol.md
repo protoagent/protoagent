@@ -77,7 +77,7 @@ attach  {name, after_off}            // коннект → поток вывод
 
 После `watch` → ack, сразу `SessionsUpdate{sessions}` (полный список, не diff),
 дальше — при каждом изменении реестра (статус, сессия добавлена/удалена, stats
-раз в секунду); одинаковый список не повторяется, кроме heartbeat после 5с тишины.
+раз в секунду); одинаковый список не повторяется, кроме heartbeat через 5с после последней записи.
 
 `SessionsUpdate.projects_gen` (optional, since #146): a counter the daemon bumps on every
 assignment request, discovery write, new artifact and session-registry change. The UI reloads
