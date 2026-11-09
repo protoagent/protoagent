@@ -300,6 +300,10 @@ impl App {
         });
         let ctrl = m.control();
 
+        // the rail can leave Settings mid-capture: the capture ends with the page
+        if self.screen != Screen::Settings(SettingsPage::Shortcuts) {
+            self.rebinding = None;
+        }
         // Settings is capturing a chord: the press is the chord, no app key fires
         if let Some(r) = self.rebinding {
             return self.capture(r, &key, &typed, m, latin.as_ref());
@@ -810,6 +814,13 @@ mod tests {
         let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
         let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
         assert_eq!(app.rebinding, None);
+        // so does leaving it through the rail: the press is a normal key
+        let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        let _ = app.update(Msg::Nav(NavMsg::Home));
+        let _ = press(&mut app, "Ctrl+Shift+Y");
+        assert_eq!(app.rebinding, None);
+        assert!(!app.prefs.keys.bind.contains_key("search"));
     }
 
     #[test]
