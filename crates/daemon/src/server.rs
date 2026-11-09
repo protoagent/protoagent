@@ -473,18 +473,24 @@ fn attach_stream(
 
     // Хвост, позиция и подписка — под локом лога: ридер сессии пишет лог и
     // делает broadcast под ним же, поэтому между хвостом и live нет дыр/дублей.
+    // a finished session shows no old output: its log was drawn for sizes the pane no longer
+    // has, and replayed at another width the redraws overlap. A failed one keeps it: the error.
+    let stopped = session.status() == Status::Stopped;
     let (tail, replay, total, (sub_id, rx)) = {
         let log = session.log.lock().unwrap();
         let total = log.total_len();
         let replay = replay_from(after_off, total);
         let tail = match replay {
+            _ if stopped => Vec::new(),
             Replay::Missed(n) => log.tail(n as usize),
             // a screen still pending would be built at 80×24, not the width the log was drawn
             // for; the client parses the raw tail at its own size instead.
             // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
             // persist the PTY size if that shows up
             Replay::Snapshot | Replay::Gap
-                if session.screen_pending.load(std::sync::atomic::Ordering::Acquire) =>
+                if session
+                    .screen_pending
+                    .load(std::sync::atomic::Ordering::Acquire) =>
             {
                 log.tail(crate::registry::SCREEN_TAIL)
             }
