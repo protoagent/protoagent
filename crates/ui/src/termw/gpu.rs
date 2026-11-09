@@ -5,6 +5,7 @@
 use super::frame::{Run, Snapshot};
 use super::{cell_h, cell_w, font_size, TermShared, BG, PAD_X, PAD_Y};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use iced::advanced::graphics::text::cosmic_text as ct;
 use iced::advanced::graphics::text::font_system;
@@ -95,7 +96,7 @@ pub struct Frame {
     glyphs: Vec<Glyph>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Rect {
     x: f32,
     y: f32,
@@ -216,34 +217,38 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
 /// Blinking shapes draw steady: a blink timer would repaint the whole window twice a second.
 fn cursor(s: &TermShared) -> Cursor {
     let mut out = Cursor::default();
-    let rc = s.term.renderable_content();
-    let shape = rc.cursor.shape;
-    let row = rc.cursor.point.line.0 + rc.display_offset as i32;
+    // what `renderable_content().cursor` computes, without its selection range (no vi mode here)
+    let mut point = s.term.grid().cursor.point;
+    if s.term.grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        point.column -= 1;
+    }
+    let shape = if s.term.mode().contains(TermMode::SHOW_CURSOR) {
+        s.term.cursor_style().shape
+    } else {
+        CursorShape::Hidden
+    };
+    let row = point.line.0 + s.term.grid().display_offset() as i32;
     if shape == CursorShape::Hidden || row < 0 || row as usize >= s.rows() {
         return out;
     }
     let (x, y) = (
-        PAD_X + rc.cursor.point.column.0 as f32 * cell_w(),
+        PAD_X + point.column.0 as f32 * cell_w(),
         PAD_Y + row as f32 * cell_h(),
     );
     let c = crate::theme::FG;
     let rect = |x, y, w, h, color| Rect { x, y, w, h, color };
     match (shape, s.focused) {
-        (CursorShape::Beam, _) => out.rects.push(rect(x, y, 2.0, cell_h(), c)),
-        (CursorShape::Underline, _) => {
-            out.rects
-                .push(rect(x, y + cell_h() - 2.0, cell_w(), 2.0, c))
-        }
-        (CursorShape::HollowBlock, _) | (_, false) => out.rects.extend([
+        (CursorShape::Beam, _) => out.push(&[rect(x, y, 2.0, cell_h(), c)]),
+        (CursorShape::Underline, _) => out.push(&[rect(x, y + cell_h() - 2.0, cell_w(), 2.0, c)]),
+        (CursorShape::HollowBlock, _) | (_, false) => out.push(&[
             rect(x, y, cell_w(), 1.0, c),
             rect(x, y + cell_h() - 1.0, cell_w(), 1.0, c),
             rect(x, y, 1.0, cell_h(), c),
             rect(x + cell_w() - 1.0, y, 1.0, cell_h(), c),
         ]),
         _ => {
-            out.rects
-                .push(rect(x, y, cell_w(), cell_h(), Color { a: 0.85, ..c }));
-            let ch = s.term.grid()[rc.cursor.point].c;
+            out.push(&[rect(x, y, cell_w(), cell_h(), Color { a: 0.85, ..c })]);
+            let ch = s.term.grid()[point].c;
             if ch != ' ' && ch != '\0' {
                 out.glyph = Some(Glyph {
                     c: ch,
@@ -269,10 +274,23 @@ pub struct GridPrimitive {
 }
 
 /// Cursor drawn over the frame: its rects, then the glyph under a block cursor.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Cursor {
-    rects: Vec<Rect>,
+    /// the first `len` are used: at most four (a hollow block)
+    rect_buf: [Rect; 4],
+    len: usize,
     glyph: Option<Glyph>,
+}
+
+impl Cursor {
+    fn rects(&self) -> &[Rect] {
+        &self.rect_buf[..self.len]
+    }
+
+    fn push(&mut self, rects: &[Rect]) {
+        self.rect_buf[..rects.len()].copy_from_slice(rects);
+        self.len = rects.len();
+    }
 }
 
 /// Background instance: rect in NDC (x0, y0, x1, y1) + premultiplied linear rgba.
@@ -459,15 +477,15 @@ impl shader::Primitive for GridPrimitive {
             pane.key = Some(key);
             pane.atlas_epoch = p.atlas.epoch;
         }
-        let drawn = (self.cursor.clone(), key.1, key.2, key.3, p.atlas.epoch);
+        let drawn = (self.cursor, key.1, key.2, key.3, p.atlas.epoch);
         let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
         if pane.cursor_drawn.as_ref() != Some(&drawn) {
-            let rects = geo.rects(&self.cursor.rects);
+            let rects = geo.rects(self.cursor.rects());
             let (glyph, count) = geo.glyphs(&mut p.atlas, queue, self.cursor.glyph.iter());
             let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
             pane.cursor_rects.write(device, queue, &rects, RECT);
             pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
-            pane.cursor_rect_count = self.cursor.rects.len() as u32;
+            pane.cursor_rect_count = self.cursor.len as u32;
             pane.cursor_glyph_count = count;
             // the cursor glyph may have cleared the atlas: then the next draw rebuilds both
             pane.cursor_drawn = Some(drawn);
@@ -1355,12 +1373,12 @@ mod tests {
         let mut s = TermShared::new(20, 3);
         s.feed(b"ab\x1b[D"); // cursor back onto `b`
         let c = cursor(&s);
-        assert_eq!(c.rects.len(), 1);
+        assert_eq!(c.len, 1);
         assert_eq!(c.glyph.map(|g| g.c), Some('b'));
         // unfocused pane: hollow outline, no glyph
         s.focused = false;
         let c = cursor(&s);
-        assert_eq!(c.rects.len(), 4);
+        assert_eq!(c.len, 4);
         assert!(c.glyph.is_none());
     }
 
