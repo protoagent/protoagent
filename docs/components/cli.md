@@ -25,7 +25,6 @@ protoagent set-id <name|id> <session-id>
 protoagent id   <name|id>
 protoagent log <name|id>                         # поток вывода без raw-режима, до завершения сессии
 protoagent signal <name|id> [sig=15]             # сигнал группе процессов сессии
-protoagent sync                                  # сверка глобального индекса
 protoagent notify [--kind wait|stop|clear] [message]   # из хука агента: сессия ждёт пользователя / нет
 protoagent pipelines                             # pipelines проекта с ошибками разбора (JSON)
 protoagent run <pipeline> "<task>" | --task-file F [--trust]   # старт run (JSON)

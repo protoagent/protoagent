@@ -161,20 +161,12 @@ fn assignment_crud_and_index() {
     let got = store.get("t1").unwrap();
     assert_eq!(got.id, "deadbeef");
 
-    // индекс получил запись
-    let idx_path = home.join("index.json");
-    let idx: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
-    assert_eq!(idx["assignments"].as_array().unwrap().len(), 1);
-
-    // обновление — дедуп в индексе
+    // an update rewrites the file in place
     let mut a2 = a.clone();
     a2.status = AssignmentStatus::Running;
     store.save(&a2).unwrap();
-    let idx: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
-    assert_eq!(idx["assignments"].as_array().unwrap().len(), 1);
-    assert_eq!(idx["assignments"][0]["status"], "running");
+    assert_eq!(store.get("t1").unwrap().status, AssignmentStatus::Running);
+    assert!(!home.join("index.json").exists(), "no global index (#378)");
 
     let dir = proj.join(".protoagent/assignments");
     std::fs::write(dir.join("deadbeef.extracted.json"), "[]").unwrap();
@@ -196,39 +188,7 @@ fn assignment_crud_and_index() {
     );
     assert!(!logs.join("deadbeef.log").exists() && !logs.join("deadbeef.log.2").exists());
     assert_eq!(store.data_bytes("deadbeef"), 0);
-    let idx: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
-    assert_eq!(idx["assignments"].as_array().unwrap().len(), 0);
-}
-
-#[test]
-fn reconcile_drops_stale_entries() {
-    let home = temp_home("reconcile");
-    let proj = home.join("proj");
-    std::fs::create_dir_all(&proj).unwrap();
-    project_init(&proj.to_string_lossy(), "p", "").unwrap();
-    let store = Store::open_in(&home, &proj.to_string_lossy()).unwrap();
-    let a = Assignment {
-        id: "cafe01".into(),
-        name: "x".into(),
-        agent: "claude".into(),
-        agent_session_id: String::new(),
-        workdir: proj.to_string_lossy().to_string(),
-        status: AssignmentStatus::Created,
-        adhoc: false,
-        created_at: "t".into(),
-        updated_at: "t".into(),
-        last_opened_at: String::new(),
-        ..Default::default()
-    };
-    store.save(&a).unwrap();
-
-    // файл задания удалён вручную → sync должен выбросить запись
-    std::fs::remove_file(proj.join(".protoagent/assignments/cafe01.json")).unwrap();
-    let (kept, dropped) = protoagent_core::store::index_reconcile(&home).unwrap();
-    assert_eq!(dropped, 1);
-    assert_eq!(kept, 0);
-    let _ = a;
+    assert!(store.get("t1").is_err());
 }
 
 #[test]

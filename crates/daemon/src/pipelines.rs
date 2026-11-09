@@ -308,7 +308,7 @@ impl Engine {
     /// Runs listed in `runs.json` come back: sessions the daemon's death took down are reopened,
     /// then each run gets `Recover`.
     fn recover(&mut self) {
-        // shortcut: a lost runs.json is not rebuilt by walking the projects of index.json (§3.3)
+        // shortcut: a lost runs.json is not rebuilt by walking the projects (§3.3)
         let paths: Vec<PathBuf> = std::fs::read(&self.runs_json)
             .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())

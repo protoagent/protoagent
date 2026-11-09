@@ -48,10 +48,6 @@ pub fn run() -> anyhow::Result<()> {
     // orphaned agent processes are re-parented to the daemon, so the reaper collects them
     protoagent_sys::become_subreaper()?;
     let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
-    // drop index entries whose project folders are gone, pick up new ones
-    if let Err(e) = protoagent_core::store::index_reconcile(&home) {
-        eprintln!("index reconcile: {e}");
-    }
     // миграция логов старого именования (.log.0 → .log)
     if let Ok(entries) = std::fs::read_dir(&manager.reg.logs_dir) {
         for e in entries.flatten() {

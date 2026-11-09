@@ -8,7 +8,7 @@ use crate::store::{project_exists, Assignment, ProjectInfo, Store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A card on Home: General first, then the recent projects whose folders still exist.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,16 +98,6 @@ pub fn general_path(home: &Path) -> String {
 /// General + recent projects of `home` with their assignments (the folders are the source
 /// of truth).
 pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
-    // once per home and process: callers poll this and reconcile rewrites index.json; best
-    // effort, a stale index only shows a stale list
-    static RECONCILED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut done = RECONCILED.lock().unwrap();
-        if !done.iter().any(|h| h == home) {
-            done.push(home.to_path_buf());
-            let _ = crate::store::index_reconcile(home);
-        }
-    }
     let general = general_path(home);
     let mut out = Vec::new();
     if let Ok(g) = crate::store::general_store(home) {
@@ -345,6 +335,7 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A session in a worktree keeps its transcript under the worktree, not the workdir (#361).
     #[test]
