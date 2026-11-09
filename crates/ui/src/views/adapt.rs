@@ -79,8 +79,6 @@ pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>)
     }
 }
 
-/// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
-/// `PrState::from_group`).
 /// The row of an issue; None for a PR (an `/issues/N` link can resolve to one).
 pub fn issue_view(s: &Status) -> Option<IssueView> {
     if !s.is_issue() {
@@ -101,6 +99,8 @@ pub fn issue_view(s: &Status) -> Option<IssueView> {
     })
 }
 
+/// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
+/// `PrState::from_group`).
 pub fn pr_view(s: &Status) -> Option<PrView> {
     let review = match s.state {
         State::Closed => return None,

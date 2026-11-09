@@ -57,7 +57,6 @@ pub(super) fn pr_section<'a>(
 }
 
 /// The authored PRs: summary card, groups by `ORDER`, merged collapsed.
-/// The authored PRs: summary card, groups by `ORDER`, merged collapsed.
 pub(super) fn pr_area<'a>(
     app: &'a App,
     p: &'a ProjectState,
