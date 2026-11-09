@@ -43,7 +43,8 @@ Learned by the issue-loop role; each one cost a review round.
   no invented "why"; verify wording an issue proposes, too.
 - **Polls and caches.** Before slowing a poll, grep the integration tests for timing asserts on
   that path. Key mtime caches on `(mtime, size)`; cache the parsed inputs, not a result that
-  also depends on time.
+  also depends on time. Bound a cache by idle time, not by a count below one pass's working set
+  (a snapshot asks for every session at once: a smaller cap reparses them all each time).
 - **Messages.** Reusing a message for a new meaning: check its handler in every phase; prefer a
   new variant. Send on the edge (a change), not on the level (a flag still set); a thread that
   ends on a failed send then needs another exit (`tx.is_closed()`) while it sends nothing.
