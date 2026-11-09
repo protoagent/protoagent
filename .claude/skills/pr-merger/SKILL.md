@@ -56,3 +56,5 @@ its lessons wait for a human merge but already apply.
   field and check readers that filter it by a sub-key (per pipeline, per node) or count it.
 - A PR that moves work out of a lock (a reservation, two holds): grep every other holder of
   that lock and check it honours the new state (a rename must see a reserved name).
+- A PR adding a mode tied to one screen (key capture, a drag): grep every `self.screen =` and
+  check each way out ends the mode, not only the exits the PR names (the rail stays clickable).
