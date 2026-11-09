@@ -116,16 +116,12 @@ impl Workspace {
         self.sync_focus();
     }
 
-    /// Сплошной курсор — только у активной панели.
+    /// Сплошной курсор — только у активной панели. No `gen` bump: the frame does not use
+    /// `focused`, the cursor is built on every draw (`gpu.rs` `cursor`).
     pub fn sync_focus(&mut self) {
         let focused = self.focused_key().cloned();
         for (key, t) in &self.terms {
-            let mut s = t.shared.lock().unwrap();
-            let on = Some(key) == focused.as_ref();
-            if s.focused != on {
-                s.focused = on;
-                s.gen = s.gen.wrapping_add(1);
-            }
+            t.shared.lock().unwrap().focused = Some(key) == focused.as_ref();
         }
     }
 
