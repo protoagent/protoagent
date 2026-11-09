@@ -21,7 +21,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
-    RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg,
+    RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
 };
 use daemon::Daemon;
 use data::{HomeData, ProjectState};
@@ -200,6 +200,8 @@ pub struct App {
     pub window_focused: bool,
     /// `DaemonMsg::Tick`s so far: the safety reload runs every `SAFETY_TICKS`-th
     pub ticks: u32,
+    /// Ticks seen while unfocused: only every `BG_TICKS`-th runs (#224).
+    pub bg_ticks: u32,
     pub inspector_tab: InspectorTab,
     pub art_filter: Option<String>,
     /// inspector PR groups shown in full
@@ -258,6 +260,7 @@ impl Default for App {
             key_warnings: Vec::new(),
             window_focused: true,
             ticks: 0,
+            bg_ticks: 0,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
             insp_open: Vec::new(),
@@ -450,6 +453,14 @@ impl App {
             return self.handle(msg);
         }
         let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
+        // a window in the background polls 5x less: nobody looks at what the Tick refreshes;
+        // the timer itself stays, so a focus change does not restart its period
+        if tick && !self.window_focused {
+            self.bg_ticks = self.bg_ticks.wrapping_add(1);
+            if !self.bg_ticks.is_multiple_of(BG_TICKS) {
+                return Task::none();
+            }
+        }
         let mut task = self.handle(msg);
         if tick {
             task = Task::batch([
@@ -782,6 +793,24 @@ mod tests {
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
         let _ = app.update(Msg::Window(WindowMsg::Close));
         assert_eq!(app.saved, app.ui_state(), "Close writes it");
+    }
+
+    /// An unfocused window runs one Tick in `BG_TICKS`; focus does not reset the timer (#224).
+    #[test]
+    fn unfocused_window_skips_most_ticks() {
+        let mut app = App::default();
+        let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        for _ in 1..BG_TICKS {
+            let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        }
+        assert_ne!(
+            app.saved,
+            app.ui_state(),
+            "skipped Ticks do not write ui.json"
+        );
+        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        assert_eq!(app.saved, app.ui_state(), "the BG_TICKS-th runs");
     }
 
     /// A terminal's Output skips the update tail; the next message still runs it.

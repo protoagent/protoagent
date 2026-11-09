@@ -67,13 +67,9 @@ impl App {
         let mut subs = vec![
             // GitHub, inspector tail and peek poll; projects reload on the daemon's push
             // (`DaemonMsg::ProjectsChanged`), with a slow safety reload (`App::reload_due`)
-            // a window in the background polls 5x less: nobody looks at what the Tick refreshes
-            iced::time::every(std::time::Duration::from_secs(if self.window_focused {
-                2
-            } else {
-                10
-            }))
-            .map(|_| Msg::Daemon(DaemonMsg::Tick)),
+            // (an unfocused window skips most Ticks, `App::update`)
+            iced::time::every(std::time::Duration::from_secs(2))
+                .map(|_| Msg::Daemon(DaemonMsg::Tick)),
             iced::window::resize_events()
                 .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
             iced::window::close_requests().map(|_| Msg::Window(WindowMsg::Close)),
