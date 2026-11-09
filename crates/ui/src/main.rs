@@ -231,6 +231,8 @@ pub struct App {
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
+    /// session id → colour tag (`UiState::tab_colors`)
+    pub tab_colors: std::collections::BTreeMap<String, u8>,
     pub drag: app::RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, app::MenuAt)>,
@@ -282,6 +284,7 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
+            tab_colors: Default::default(),
             drag: Default::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),

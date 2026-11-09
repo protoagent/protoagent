@@ -67,11 +67,18 @@ pub enum SessionMsg {
     ToggleProject(ProjectKey),
     /// ★: pin a project to the top of the rail and Home (or unpin)
     PinProject(ProjectKey),
+    /// a session's colour tag from its menu; None clears it
+    SetColor(SessionKey, Option<u8>),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     Step(i32),
 }
 
 impl App {
+    /// The session's colour tag, if the user set one.
+    pub(crate) fn tab_color(&self, session: &SessionKey) -> Option<u8> {
+        self.tab_colors.get(&session.id).copied()
+    }
+
     /// Id of the session the rail highlights, if it belongs to `project`.
     fn current_in(&self, project: &ProjectKey) -> Option<String> {
         let s = match self.screen {
@@ -340,6 +347,15 @@ impl App {
                 if !self.pinned.remove(&project) {
                     self.pinned.insert(project);
                 }
+                Task::none()
+            }
+            SessionMsg::SetColor(session, c) => {
+                // shortcut: keyed by bare id, so equal ids on two nodes share a colour
+                match c {
+                    Some(c) => self.tab_colors.insert(session.id, c),
+                    None => self.tab_colors.remove(&session.id),
+                };
+                self.row_menu = None;
                 Task::none()
             }
             SessionMsg::Step(d) => {

@@ -56,6 +56,19 @@ pub const GH_OPEN: Color = color(0x3f, 0xb9, 0x50);
 pub const GH_MERGED: Color = color(0xab, 0x7d, 0xf8);
 pub const GH_CLOSED: Color = color(0xf8, 0x51, 0x49);
 pub const GH_DRAFT: Color = color(0x91, 0x98, 0xa1);
+/// Session colour tags: red, green, yellow, blue, pink, lavender. Rows take them as a tint.
+pub const TAGS: [Color; 6] = [
+    color(0xff, 0x80, 0x70),
+    color(0xa8, 0xe0, 0x60),
+    color(0xff, 0xf0, 0xa0),
+    color(0x88, 0xc8, 0xf0),
+    color(0xf0, 0x80, 0xf0),
+    color(0xc8, 0xc8, 0xf8),
+];
+/// Row background for a colour tag.
+pub fn tag_tint(i: u8) -> Option<Color> {
+    TAGS.get(i as usize).map(|c| Color { a: 0.16, ..*c })
+}
 pub const GH_PENDING: Color = color(0xd2, 0x99, 0x22);
 pub const GH_LINK: Color = color(0x44, 0x93, 0xf8);
 
