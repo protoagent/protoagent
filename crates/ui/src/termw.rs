@@ -187,7 +187,7 @@ impl TermShared {
         self.touch();
     }
 
-    /// Подгонка сетки под область виджета (вызывает view через `responsive`). True when this
+    /// Fits the grid to the widget's area (the view calls it through `responsive`). True when this
     /// call changed the size: the view wakes the worker once per resize, not on every layout
     /// while the worker cannot take `pending_pty` (Backoff, exited).
     pub fn fit(&mut self, width: f32, height: f32) -> bool {
@@ -988,7 +988,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(160));
         assert!(s.expire_sync());
         assert_eq!(cell(&s), 'Y');
-        // BSU/ESU split across PTY chunks (the worker feeds 64 KiB pieces): state carries over
+        // BSU/ESU split across PTY chunks (the worker feeds `FEED_CHUNK` = 128 KiB pieces): state carries over
         for chunk in [&b"\x1b[?20"[..], b"26h\rZ", b"\x1b[?2", b"026"] {
             s.feed(chunk);
             assert_eq!(cell(&s), 'Y');
@@ -1094,6 +1094,8 @@ pub mod prof {
         busy_us: Vec<u64>,
     }
     static WIN: Mutex<Option<Win>> = Mutex::new(None);
+    /// Pane draws closer than this to the frame's first draw belong to that frame.
+    const SAME_FRAME: std::time::Duration = std::time::Duration::from_millis(4);
 
     /// с первого вызова (начало main)
     pub fn since_start() -> std::time::Duration {
@@ -1148,10 +1150,12 @@ pub mod prof {
             if let Some(k) = w.key.take() {
                 w.key_lat_us.push(now.duration_since(k).as_micros() as u64);
             }
+            // by frame (the first pane's draw), not by pane: several panes change in one frame
+            let cur = w.last_frame.unwrap_or(now);
             if let Some(p) = w.prev_draw.filter(|p| Some(*p) == w.last_changed) {
-                w.busy_us.push(now.duration_since(p).as_micros() as u64);
+                w.busy_us.push(cur.duration_since(p).as_micros() as u64);
             }
-            w.last_changed = Some(now);
+            w.last_changed = Some(cur);
         }
     }
 
@@ -1172,6 +1176,12 @@ pub mod prof {
             busy_us: Vec::new(),
         });
         if let Some(l) = w.last_frame {
+            // every pane's draw calls this: draws right after the frame's first one are the
+            // same window frame, or fps counted panes and max_gap measured between them.
+            // shortcut: grouped by time; count from the renderer if one frame ever takes longer
+            if now.duration_since(l) < SAME_FRAME {
+                return;
+            }
             w.max_gap_us = w.max_gap_us.max(now.duration_since(l).as_micros() as u64);
         }
         w.prev_draw = w.last_frame;

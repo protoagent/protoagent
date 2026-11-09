@@ -147,6 +147,8 @@ pub enum Msg {
     Queue(QueueMsg),
     /// nodes, their screen and dialogs, handled by `App::handle_fleet`
     Fleet(FleetMsg),
+    /// the key editor of Settings, handled by `App::handle_keys`
+    Keys(app::KeysMsg),
 }
 
 // ═══ приложение ═══
@@ -196,6 +198,10 @@ pub struct App {
     pub keys: keys_table::Keymap,
     /// What `prefs.keys` had that could not apply; shown in Settings
     pub key_warnings: Vec<String>,
+    /// Settings is capturing a chord for this action and slot
+    pub rebinding: Option<app::Rebind>,
+    /// the editor's last warning or refusal, shown under its action
+    pub rebind_note: Option<app::RebindNote>,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
     /// `DaemonMsg::Tick`s so far: the safety reload runs every `SAFETY_TICKS`-th
@@ -225,6 +231,8 @@ pub struct App {
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
+    /// session id → colour tag (`UiState::tab_colors`)
+    pub tab_colors: std::collections::BTreeMap<String, u8>,
     pub drag: app::RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, app::MenuAt)>,
@@ -254,6 +262,8 @@ impl Default for App {
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
+            rebinding: None,
+            rebind_note: None,
             window_focused: true,
             ticks: 0,
             inspector_tab: InspectorTab::default(),
@@ -274,6 +284,7 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
+            tab_colors: Default::default(),
             drag: Default::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),
@@ -514,6 +525,7 @@ impl App {
             Msg::Pane(m) => self.handle_panes(m),
             Msg::Palette(m) => self.handle_palette(m),
             Msg::Modal(m) => self.handle_modal(m),
+            Msg::Keys(m) => self.handle_keys(m),
             Msg::Window(m) => self.handle_window(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);

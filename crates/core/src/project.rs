@@ -241,12 +241,19 @@ fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::e
     cached_artifacts(&transcript_path(a, detect_dir)?)
 }
 
+/// A transcript `cached_artifacts` has not been asked for in this long is dropped when another
+/// one is added: a long-lived daemon otherwise holds every session it ever showed, deleted ones
+/// too. By idle time, not by count: a snapshot asks for every session of its project, so a
+/// count below that would reparse them all on every snapshot.
+const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// `transcript_artifacts` of the transcript at `path`, cached per path.
 fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
+    use std::time::Instant;
     // (mtime, size) per file: an append in the same mtime tick still changes the size
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
-    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>)>;
+    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>, Instant)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let stamps: Stamps = crate::extract::transcript_files(path)
         .iter()
@@ -257,10 +264,19 @@ fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifa
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
     let mut cache = CACHE.lock().unwrap();
-    let (seen, t, arts) = cache
-        .get_or_insert_with(HashMap::new)
-        .entry(path.to_path_buf())
-        .or_default();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(path) {
+        cache.retain(|_, e| e.3.elapsed() < TRANSCRIPT_IDLE);
+    }
+    let (seen, t, arts, used) = cache.entry(path.to_path_buf()).or_insert_with(|| {
+        (
+            Stamps::new(),
+            Transcript::default(),
+            Vec::new(),
+            Instant::now(),
+        )
+    });
+    *used = Instant::now();
     if *seen != stamps {
         *arts = t.update(path);
         *seen = stamps;
