@@ -432,18 +432,20 @@ impl Registry {
     }
 
     pub fn health(&self, daemon_pid: i32) -> Health {
-        let (sessions, zombies) = {
+        // pids under the lock, /proc reads after: `Health` is the UI's latency ping, and
+        // every `reg.get` waits on this lock
+        let (sessions, pids): (usize, Vec<i32>) = {
             let sessions = self.sessions.lock().unwrap();
-            let mut zombies = 0usize;
-            for s in sessions.values() {
-                if let Some(c) = s.child.lock().unwrap().as_ref() {
-                    if protoagent_sys::proc_info(c.pid).is_some_and(|p| p.zombie) {
-                        zombies += 1;
-                    }
-                }
-            }
-            (sessions.len(), zombies)
+            let pids = sessions
+                .values()
+                .filter_map(|s| s.child.lock().unwrap().as_ref().map(|c| c.pid))
+                .collect();
+            (sessions.len(), pids)
         };
+        let zombies = pids
+            .into_iter()
+            .filter(|&pid| protoagent_sys::proc_info(pid).is_some_and(|p| p.zombie))
+            .count();
         let daemon_rss_kb = protoagent_sys::proc_info(daemon_pid).map_or(0, |p| p.rss_kb);
         Health {
             pid: daemon_pid,

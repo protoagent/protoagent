@@ -77,8 +77,6 @@ enum Cmd {
         #[arg(default_value_t = 15)]
         sig: i32,
     },
-    /// сверка глобального индекса
-    Sync,
     /// report from an agent hook that its session waits for the user (or no longer does);
     /// the session comes from PROTOAGENT_SESSION, a Claude hook's JSON from stdin.
     /// Always exits 0: a hook must never break the agent.
@@ -419,7 +417,6 @@ impl Cmd {
             | Cmd::Run { .. }
             | Cmd::Runs => true,
             Cmd::Init { .. }
-            | Cmd::Sync
             | Cmd::Notify { .. }
             | Cmd::Handoff { .. }
             | Cmd::Node { .. }
@@ -470,7 +467,6 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Id { name } => id(&mut connect()?, &wd, &name),
         Cmd::Log { name } => log(&mut connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
-        Cmd::Sync => sync(&home),
         Cmd::Notify { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
@@ -708,12 +704,6 @@ fn signal(conn: &mut Connection, wd: &str, name: &str, sig: i32) -> Result<()> {
     Ok(())
 }
 
-fn sync(home: &Path) -> Result<()> {
-    let (kept, dropped) = protoagent_core::store::index_reconcile(home)?;
-    println!("index: {kept} kept, {dropped} dropped");
-    Ok(())
-}
-
 fn node_info() -> Result<()> {
     let info = protoagent_core::client::nodes::NodeInfo::here()?;
     println!("{}", serde_json::to_string(&info)?);
@@ -910,7 +900,6 @@ mod tests {
         }
         for args in [
             &["init"][..],
-            &["sync"],
             &["notify"],
             &["handoff"],
             &["node", "ls"],

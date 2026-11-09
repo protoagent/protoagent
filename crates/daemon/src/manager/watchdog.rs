@@ -66,6 +66,7 @@ impl Manager {
             .spawn(move || {
                 for tick in 0u64..=u64::MAX {
                     let mut tmp_jobs = Vec::new();
+                    let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
                     {
@@ -128,6 +129,10 @@ impl Manager {
                                 );
                                 tmp_jobs.push((Arc::clone(s), dir));
                             }
+                            // a worktree may hold a build dir: walk it once a minute
+                            if tick % 60 == 0 && !info.cwd.is_empty() {
+                                wt_jobs.push((Arc::clone(s), PathBuf::from(&info.cwd)));
+                            }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
                                 let t = protoagent_core::detect::claude_transcript(
@@ -153,6 +158,12 @@ impl Manager {
                             let mut info = s.info.lock().unwrap();
                             info.tmp_bytes = n;
                             info.tmp_dir = dir.display().to_string();
+                        }
+                    }
+                    for (s, dir) in wt_jobs {
+                        if dir.is_dir() {
+                            let n = protoagent_core::stats::dir_size(&dir);
+                            s.info.lock().unwrap().worktree_bytes = n;
                         }
                     }
                     for (s, t) in loop_jobs {

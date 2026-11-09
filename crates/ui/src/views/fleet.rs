@@ -4,7 +4,7 @@
 use super::project::{launch_tags, pill};
 use super::*;
 use crate::app::{AddNode, Dialog, FleetMsg, ADD_INPUT, NEW_INPUT};
-use crate::{NodeId, QueueMsg};
+use crate::NodeId;
 use components::{
     area, boxed, btn, gauge, hline, kbd, label, node_mark, node_word, notice, semi, session_row,
     step, t, Kind, NodeTone, Part, RowCtx, Var,
@@ -481,16 +481,8 @@ fn tilde_remote(path: &str, node: &NodeId) -> String {
 }
 
 fn session_table<'a>(app: &'a App, rows: &[(&'a HomeCard, &'a Assignment)], live: bool) -> El<'a> {
-    let th = row![
-        space::horizontal().width(SP2),
-        label("Session").width(Length::Fill),
-        label("Agent · branch").width(150),
-        label("CPU · RAM").width(96),
-        space::horizontal().width(116),
-    ]
-    .spacing(SP3)
-    .padding([SP1, SP3]);
-    let mut tbl = column![th].spacing(theme::SP_XS);
+    // no `⋯` after the rows: the state column alone
+    let mut tbl = column![super::project::table_header(116.0)].spacing(theme::SP_XS);
     for (c, a) in rows {
         let n = app.node(&c.node);
         let (info, state) = (n.live.info_of(&a.id), n.live.dot_status(a));
@@ -507,11 +499,8 @@ fn session_table<'a>(app: &'a App, rows: &[(&'a HomeCard, &'a Assignment)], live
             project: project.clone(),
             session: session.clone(),
         });
-        let action = match state {
-            data::SessionState::Waiting => Msg::Queue(QueueMsg::Peek(session)),
-            data::SessionState::Error => Msg::Session(SessionMsg::Restart { project, session }),
-            _ => open.clone(),
-        };
+        let pr = app.own_pr(&c.node, a);
+        let action = super::project::action(state, project, session, pr);
         let cx = RowCtx {
             on: false,
             num: None,

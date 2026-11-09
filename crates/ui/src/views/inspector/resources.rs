@@ -90,6 +90,25 @@ pub(super) fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         );
     }
 
+    // the daemon's cwd is set for any worktree session; the assignment field may be empty
+    let wt = live
+        .map(|i| i.cwd.as_str())
+        .filter(|c| !c.is_empty())
+        .unwrap_or(&a.worktree);
+    if !wt.is_empty() {
+        let n = live.map_or(0, |i| i.worktree_bytes);
+        col = col
+            .push(kv("Worktree", if n > 0 { bytes(n) } else { "—".into() }))
+            .push(
+                area(
+                    fit(wt.to_string(), T_META, FG_2, MONO),
+                    false,
+                    Msg::Window(WindowMsg::OpenUrl(wt.to_string())),
+                )
+                .width(Length::Fill),
+            );
+    }
+
     // ── limits
     col = col.push(h5("Limits", false)).push(kv(
         "RAM limit",
@@ -143,7 +162,7 @@ fn running_rows<'a>(
     )
     .width(Length::Fill);
     col = col
-        .push(kv("CPU", format!("{}%", i.cpu_pct)))
+        .push(kv("CPU", format!("{}% of a core", i.cpu_pct)))
         .push(kv("RAM", ram))
         .push(container(meter).padding([SP1, 0.0]));
     if i.shmem_kb > 0 {

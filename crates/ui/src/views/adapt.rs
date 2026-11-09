@@ -56,6 +56,12 @@ pub fn session_view(
             .map_or_else(String::new, |i| mb(i.rss_kb)),
         role: !a.role.is_empty(),
         looping: info.is_some_and(|i| i.loop_active),
+        exited: !info.is_some_and(|i| {
+            matches!(
+                i.status,
+                protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
+            )
+        }),
     }
 }
 
@@ -79,8 +85,6 @@ pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>)
     }
 }
 
-/// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
-/// `PrState::from_group`).
 /// The row of an issue; None for a PR (an `/issues/N` link can resolve to one).
 pub fn issue_view(s: &Status) -> Option<IssueView> {
     if !s.is_issue() {
@@ -101,6 +105,8 @@ pub fn issue_view(s: &Status) -> Option<IssueView> {
     })
 }
 
+/// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
+/// `PrState::from_group`).
 pub fn pr_view(s: &Status) -> Option<PrView> {
     let review = match s.state {
         State::Closed => return None,
@@ -331,5 +337,17 @@ mod tests {
         assert!(session_view(&a, None, SessionState::Done, None, None)
             .age
             .is_empty());
+        // a live process is not exited; a stopped one or one the daemon forgot is
+        let live = SessionInfo {
+            status: protoagent_protocol::Status::Running,
+            ..i.clone()
+        };
+        assert!(!session_view(&a, Some(&live), SessionState::Ready, None, None).exited);
+        let stopped = SessionInfo {
+            status: protoagent_protocol::Status::Stopped,
+            ..i
+        };
+        assert!(session_view(&a, Some(&stopped), SessionState::Ready, None, None).exited);
+        assert!(session_view(&a, None, SessionState::Ready, None, None).exited);
     }
 }

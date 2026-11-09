@@ -243,7 +243,7 @@ fn new_outside_a_project_fails() {
 #[test]
 fn node_flag_on_a_local_command_fails() {
     let t = Cleanup::new("nodeflag");
-    for args in [&["--node", "x", "init"][..], &["--node", "x", "sync"]] {
+    for args in [&["--node", "x", "init"][..], &["--node", "x", "node", "ls"]] {
         let out = t.run(&t.proj(), args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert_eq!(
@@ -264,14 +264,6 @@ fn node_ls_on_an_empty_home() {
     let cols: Vec<&str> = stdout.split_whitespace().collect();
     assert_eq!(cols, ["ID", "HOST", "SOCKET"], "{stdout}");
     assert_eq!(stdout.lines().count(), 1);
-}
-
-#[test]
-fn sync_prints_the_index_counts() {
-    let t = Cleanup::new("sync");
-    let out = t.run(&t.proj(), &["sync"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "index: 0 kept, 0 dropped\n");
 }
 
 #[test]
