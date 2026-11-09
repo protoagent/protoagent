@@ -479,6 +479,15 @@ fn attach_stream(
         let replay = replay_from(after_off, total);
         let tail = match replay {
             Replay::Missed(n) => log.tail(n as usize),
+            // a screen still pending would be built at 80×24, not the width the log was drawn
+            // for; the client parses the raw tail at its own size instead.
+            // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
+            // persist the PTY size if that shows up
+            Replay::Snapshot | Replay::Gap
+                if session.screen_pending.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                log.tail(crate::registry::SCREEN_TAIL)
+            }
             Replay::Snapshot | Replay::Gap => session.screen_locked(&log).snapshot(),
         };
         (tail, replay, total, session.hub.subscribe())
