@@ -655,15 +655,25 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
         )
         .width(H_CTL)
         .padding(0),
-        menu_open.then(|| row_menu(p, a, &a.effective_status(&p.daemon_status))),
+        menu_open.then(|| {
+            row_menu(
+                p,
+                a,
+                &a.effective_status(&p.daemon_status),
+                app.tab_color(&session),
+            )
+        }),
         Msg::View(ViewMsg::RowMenu(None)),
     );
     let line = row![container(row_el).width(Length::Fill), more].align_y(Alignment::Center);
+    let tint = app.tab_color(&session).and_then(theme::tag_tint);
     // the selection spans the whole row, `⋯` included
     container(line)
         .style(move |_| {
             if on {
                 components::surface(theme::RAISED, theme::RAISED, theme::R_M)
+            } else if let Some(c) = tint {
+                components::surface(c, c, theme::R_M)
             } else {
                 container::Style::default()
             }
@@ -672,7 +682,12 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
 }
 
 /// The `⋯` popover: lifecycle, pin, limits, delete.
-pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El<'a> {
+pub(super) fn row_menu<'a>(
+    p: &ProjectState,
+    a: &Assignment,
+    status: &str,
+    color: Option<u8>,
+) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
     let item = |l: &str, m: Msg| -> El<'a> {
         btn(l, Kind::Quiet, true, None, m)
@@ -731,6 +746,8 @@ pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El
             }),
         ))
         .push(container(components::hline()).padding([SP1, 0.0]))
+        .push(color_dots(&session, color))
+        .push(container(components::hline()).padding([SP1, 0.0]))
         .push(item(
             "Delete…",
             Msg::Modal(ModalMsg::Delete {
@@ -740,6 +757,31 @@ pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El
             }),
         ));
     boxed(c, RAISED, LINE, R_L).padding(SP1).into()
+}
+
+/// The menu's colour tag row: ⊘ clears, a dot sets; the current one is ringed.
+fn color_dots<'a>(session: &SessionKey, current: Option<u8>) -> El<'a> {
+    let dot = |c: Option<u8>| -> El<'a> {
+        let fill = c.map_or(theme::RAISED, |i| theme::TAGS[i as usize]);
+        let ring = if c == current { FG } else { LINE };
+        let face = container(if c.is_none() {
+            t("⊘", theme::T_META, FG_2)
+        } else {
+            t("", theme::T_META, FG_2)
+        })
+        .center(16)
+        .style(move |_| components::surface(fill, ring, 8.0));
+        iced::widget::button(face)
+            .padding(2)
+            .style(|_, _| iced::widget::button::Style::default())
+            .on_press(Msg::Session(SessionMsg::SetColor(session.clone(), c)))
+            .into()
+    };
+    let mut r = row![dot(None)].spacing(SP1);
+    for i in 0..theme::TAGS.len() as u8 {
+        r = r.push(dot(Some(i)));
+    }
+    container(r).padding([SP1, SP2]).into()
 }
 
 /// Подпись сессии: заголовок разговора (или имя) и, у роли, её имя второй строкой.

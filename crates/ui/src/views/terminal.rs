@@ -155,10 +155,10 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     };
     let at = Some((key.clone(), crate::app::MenuAt::Head));
     let open = app.row_menu == at;
-    let menu = open
-        .then(|| app.find(key))
-        .flatten()
-        .map(|(p, a)| super::project::row_menu(p, a, &a.effective_status(&p.daemon_status)));
+    let menu = open.then(|| app.find(key)).flatten().map(|(p, a)| {
+        let status = a.effective_status(&p.daemon_status);
+        super::project::row_menu(p, a, &status, app.tab_color(key))
+    });
     let more = crate::w::popover(
         icon_btn(
             components::ICON_MORE,

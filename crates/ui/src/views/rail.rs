@@ -332,7 +332,21 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     let menu = (app.row_menu.as_ref() == Some(&at))
         .then(|| app.find(&session))
         .flatten()
-        .map(|(p, a)| super::project::row_menu(p, a, &a.effective_status(&p.daemon_status)));
+        .map(|(p, a)| {
+            super::project::row_menu(
+                p,
+                a,
+                &a.effective_status(&p.daemon_status),
+                app.tab_color(&session),
+            )
+        });
+    let tint = app.tab_color(&session).and_then(theme::tag_tint);
+    let row: El<'a> = match tint {
+        Some(c) => container(row)
+            .style(move |_| components::surface(c, c, theme::R_M))
+            .into(),
+        None => row,
+    };
     crate::w::popover(
         Stack::with_children([row, drag.into()]),
         menu,
