@@ -58,3 +58,6 @@ its lessons wait for a human merge but already apply.
   that lock and check it honours the new state (a rename must see a reserved name).
 - A PR adding a mode tied to one screen (key capture, a drag): grep every `self.screen =` and
   check each way out ends the mode, not only the exits the PR names (the rail stays clickable).
+- Builds: the scratchpad is shared with other agents; keep scripts and logs in your own
+  subdirectory. A cold workspace test run exceeds the 10-minute tool limit: start it with
+  `setsid nohup ... &`, poll a result file, and put `CARGO_TARGET_DIR` outside tmpfs /tmp (quota).
