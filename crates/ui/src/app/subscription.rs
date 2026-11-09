@@ -21,10 +21,19 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                     down_sent = false;
                     // per connection: a restarted daemon counts from 0 again
                     let mut gen = None;
+                    let mut last = None;
                     while let Ok(u) = w.next_full() {
-                        let msg = Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
-                        if tx.send(msg).is_err() {
-                            return;
+                        // the daemon's 5 s heartbeat repeats the list: each one swapped every
+                        // project's sessions and rebuilt the view
+                        if last.as_ref() != Some(&u.sessions) {
+                            last = Some(u.sessions.clone());
+                            let msg =
+                                Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
+                            if tx.send(msg).is_err() {
+                                return;
+                            }
+                        } else if tx.is_closed() {
+                            return; // the heartbeat no longer sends: the window may be gone
                         }
                         if let Some(g) = u.projects_gen.filter(|g| Some(*g) != gen) {
                             gen = Some(g);
