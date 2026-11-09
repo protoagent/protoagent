@@ -90,6 +90,20 @@ pub(super) fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         );
     }
 
+    if !a.worktree.is_empty() {
+        let n = live.map_or(0, |i| i.worktree_bytes);
+        col = col
+            .push(kv("Worktree", if n > 0 { bytes(n) } else { "—".into() }))
+            .push(
+                area(
+                    fit(a.worktree.clone(), T_META, FG_2, MONO),
+                    false,
+                    Msg::Window(WindowMsg::OpenUrl(a.worktree.clone())),
+                )
+                .width(Length::Fill),
+            );
+    }
+
     // ── limits
     col = col.push(h5("Limits", false)).push(kv(
         "RAM limit",
@@ -143,7 +157,7 @@ fn running_rows<'a>(
     )
     .width(Length::Fill);
     col = col
-        .push(kv("CPU", format!("{}%", i.cpu_pct)))
+        .push(kv("CPU", format!("{}% of a core", i.cpu_pct)))
         .push(kv("RAM", ram))
         .push(container(meter).padding([SP1, 0.0]));
     if i.shmem_kb > 0 {
