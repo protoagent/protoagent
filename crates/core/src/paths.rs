@@ -70,11 +70,6 @@ pub fn claude_project_dir(cwd: &str) -> PathBuf {
     claude_projects_dir().join(claude_encode_path(cwd))
 }
 
-/// The transcript of conversation `session_id` started in `cwd`.
-pub fn claude_transcript(cwd: &str, session_id: &str) -> PathBuf {
-    claude_project_dir(cwd).join(format!("{session_id}.jsonl"))
-}
-
 /// Subagent transcripts of the conversation whose transcript is `transcript`.
 pub fn claude_subagents_dir(transcript: &Path) -> PathBuf {
     transcript.with_extension("").join("subagents")
@@ -126,7 +121,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Reads a JSON state file. A file that does not parse (cut short by a crash or a power cut)
 /// is moved aside to `<file>.bad` instead of being treated as empty — the next write would
-/// otherwise overwrite it and the data (session list, index) would be gone for good.
+/// otherwise overwrite it and the data (node list, roles) would be gone for good.
 pub fn read_json_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let data = std::fs::read(path).ok()?;
     match serde_json::from_slice(&data) {
@@ -157,7 +152,7 @@ mod tests {
 
     #[test]
     fn claude_transcript_and_subagents_share_one_layout() {
-        let t = super::claude_transcript("/w/a.b", "sid");
+        let t = crate::detect::claude_transcript("", "/w/a.b", "sid");
         assert!(t.ends_with("-w-a-b/sid.jsonl"), "{t:?}");
         assert_eq!(
             t.parent(),

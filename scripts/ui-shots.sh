@@ -75,8 +75,7 @@ done
 (cd "$root/p2" && "$bin/protoagent" new -a fake -n gamma --no-attach >/dev/null)
 # freeze ages and order: sessions made in the same second sort by random id, and "now"/"1m"
 # would tick during the run; backdated by fixed offsets they read "3h" for the whole run
-python3 - "$root"/p1/.protoagent/assignments/*.json "$root"/p2/.protoagent/assignments/*.json \
-    "$PROTOAGENT_HOME/index.json" <<'EOF'
+python3 - "$root"/p1/.protoagent/assignments/*.json "$root"/p2/.protoagent/assignments/*.json <<'EOF'
 import json, sys, time
 ago = {"alpha": 12600, "beta": 12000, "gamma": 11400}
 def fix(o):

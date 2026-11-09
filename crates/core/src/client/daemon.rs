@@ -58,12 +58,8 @@ pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
     Ok((client::restart_daemon()?, DaemonBuild::Updated))
 }
 
-/// The daemon is the only writer of assignment files; these send it the change and return the
-/// assignment as written.
-fn assignment_call(conn: &mut Connection, req: &Request) -> Result<Assignment> {
-    call_as(conn, req)
-}
-
+/// Sends `req` and parses the reply's data. The daemon is the only writer of assignment files:
+/// the assignment requests below return the assignment as written.
 fn call_as<T: serde::de::DeserializeOwned>(conn: &mut Connection, req: &Request) -> Result<T> {
     let data = conn.call(req)?.data.unwrap_or_default();
     Ok(serde_json::from_value(data)?)
@@ -155,7 +151,7 @@ pub fn new_assignment(
     start: bool,
     fork_from: Option<String>,
 ) -> Result<Assignment> {
-    assignment_call(
+    call_as(
         conn,
         &Request::AssignmentNew {
             workdir: workdir.into(),
@@ -169,7 +165,7 @@ pub fn new_assignment(
 /// Starts (or reuses) the assignment's session and records what the daemon reports: the agent
 /// session id if it was unknown, the time it was opened, status running.
 pub fn open_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Result<Assignment> {
-    assignment_call(
+    call_as(
         conn,
         &Request::AssignmentOpen {
             workdir: workdir.into(),
@@ -194,7 +190,7 @@ pub fn update_assignment(
     key: &str,
     patch: AssignmentPatch,
 ) -> Result<Assignment> {
-    assignment_call(
+    call_as(
         conn,
         &Request::AssignmentUpdate {
             workdir: workdir.into(),
@@ -206,7 +202,7 @@ pub fn update_assignment(
 
 /// Deletes the session, its logs and the assignment with all its data.
 pub fn delete_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Result<Assignment> {
-    assignment_call(
+    call_as(
         conn,
         &Request::AssignmentDelete {
             workdir: workdir.into(),
