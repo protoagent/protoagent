@@ -977,6 +977,8 @@ impl Transcript {
         for p in transcript_files(path).iter().skip(1) {
             view.file(p, false);
         }
+        // `git remote` answers found in subagent transcripts outlive the view (`REPOS_TTL`)
+        self.scan.repos.extend(std::mem::take(&mut view.repos));
         view.out
     }
 }
