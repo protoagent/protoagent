@@ -166,24 +166,27 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     })
 }
 
-/// Finished runs a snapshot carries besides the live ones and those a session still belongs to.
+/// Finished runs of each pipeline a snapshot carries besides the live ones and those a session
+/// still belongs to.
 const FINISHED_RUNS: usize = 20;
 
 /// The runs a snapshot sends (`runs` newest first): live ones, ones an assignment points at (the
-/// project list groups those sessions under them), and the newest `FINISHED_RUNS` of the rest.
+/// project list groups those sessions under them), and the newest `FINISHED_RUNS` of the rest
+/// per pipeline: the run page lists one pipeline's runs.
 fn shown_runs(
     runs: Vec<crate::pipeline::Run>,
     assignments: &[Assignment],
 ) -> Vec<crate::pipeline::Run> {
     use crate::pipeline::RunState;
-    let mut finished = 0;
+    let mut finished: HashMap<String, usize> = HashMap::new();
     runs.into_iter()
         .filter(|r| {
             matches!(r.state, RunState::Running | RunState::Paused)
                 || assignments.iter().any(|a| a.run == r.id)
                 || {
-                    finished += 1;
-                    finished <= FINISHED_RUNS
+                    let n = finished.entry(r.pipeline.name.clone()).or_default();
+                    *n += 1;
+                    *n <= FINISHED_RUNS
                 }
         })
         .collect()
@@ -389,9 +392,13 @@ mod tests {
             state,
             ..base.clone()
         };
+        // a rarely used pipeline whose only run is older than the busy one's cap
+        let mut rare = run("rare".into(), RunState::Done);
+        rare.pipeline.name = "rare".into();
         // newest first: a live run, then finished ones; the oldest is still linked
         let mut runs = vec![run("live".into(), RunState::Paused)];
         runs.extend((0..FINISHED_RUNS + 5).map(|i| run(format!("f{i}"), RunState::Done)));
+        runs.push(rare);
         let linked = Assignment {
             run: format!("f{}", FINISHED_RUNS + 4),
             ..Default::default()
@@ -400,10 +407,11 @@ mod tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        assert_eq!(ids.len(), 1 + FINISHED_RUNS + 1, "{ids:?}");
+        assert_eq!(ids.len(), 1 + FINISHED_RUNS + 2, "{ids:?}");
         assert_eq!(ids[0], "live");
         assert_eq!(ids[FINISHED_RUNS], format!("f{}", FINISHED_RUNS - 1));
-        assert_eq!(ids.last().expect("ids"), &format!("f{}", FINISHED_RUNS + 4));
+        assert_eq!(ids[ids.len() - 2], format!("f{}", FINISHED_RUNS + 4));
+        assert_eq!(ids.last().expect("ids"), "rare");
     }
 
     /// A session in a worktree keeps its transcript under the worktree, not the workdir (#361).
