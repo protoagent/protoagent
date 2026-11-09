@@ -10,9 +10,15 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
         |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
             use iced::futures::SinkExt;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s)
+            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s), or
+            // at the next retry while the daemon is down
+            let mut down_sent = false;
             std::thread::spawn(move || loop {
+                if tx.is_closed() {
+                    return;
+                }
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
+                    down_sent = false;
                     // per connection: a restarted daemon counts from 0 again
                     let mut gen = None;
                     while let Ok(u) = w.next_full() {
@@ -29,9 +35,11 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                         }
                     }
                 }
-                if tx
-                    .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
-                    .is_err()
+                // once per outage: each one ran the whole update tail every 1.5 s
+                if !std::mem::replace(&mut down_sent, true)
+                    && tx
+                        .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
+                        .is_err()
                 {
                     return;
                 }
