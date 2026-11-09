@@ -90,15 +90,17 @@ pub(super) fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         );
     }
 
-    if !a.worktree.is_empty() {
+    // the daemon's cwd is set for any worktree session; the assignment field may be empty
+    let wt = live.map(|i| i.cwd.as_str()).filter(|c| !c.is_empty()).unwrap_or(&a.worktree);
+    if !wt.is_empty() {
         let n = live.map_or(0, |i| i.worktree_bytes);
         col = col
             .push(kv("Worktree", if n > 0 { bytes(n) } else { "—".into() }))
             .push(
                 area(
-                    fit(a.worktree.clone(), T_META, FG_2, MONO),
+                    fit(wt.to_string(), T_META, FG_2, MONO),
                     false,
-                    Msg::Window(WindowMsg::OpenUrl(a.worktree.clone())),
+                    Msg::Window(WindowMsg::OpenUrl(wt.to_string())),
                 )
                 .width(Length::Fill),
             );
