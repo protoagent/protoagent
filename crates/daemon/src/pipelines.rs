@@ -547,7 +547,7 @@ impl Engine {
                         lines[lines.len().saturating_sub(200)..].join("\n")
                     })
                     .unwrap_or_default();
-                let file = Path::new(&pipeline::run_dir(&run)).join(format!(
+                let file = Path::new(&pipeline::run_dir(run)).join(format!(
                     "feedback-{}-{attempt}.md",
                     run.pipeline.steps[step].id
                 ));
