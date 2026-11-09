@@ -693,7 +693,8 @@ pub(super) fn row_menu<'a>(p: &ProjectState, a: &Assignment, status: &str) -> El
         )
     };
     // a failed session's Stop clears the error: the daemon marks it stopped
-    let lifecycle = if status == "running" {
+    // `restarting` is alive too: the rail marks it running/waiting, so it gets Stop
+    let lifecycle = if matches!(status, "running" | "restarting") {
         column![stop()]
     } else if theme::is_failed(status) {
         column![item("Restart (resume)", restart), stop()].spacing(1)
