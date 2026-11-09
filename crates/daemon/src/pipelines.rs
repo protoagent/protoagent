@@ -448,31 +448,42 @@ impl Engine {
         }
     }
 
-    /// Changes `run` in place and saves it.
+    /// Changes `run` in place and writes it without the compare in `save` (no clone).
     fn update(&mut self, path: &Path, f: impl FnOnce(&mut Run)) {
-        if let Some(mut run) = self.active.get(path).cloned() {
-            f(&mut run);
-            self.save(path, run);
+        let Some(run) = self.active.get_mut(path) else {
+            return;
+        };
+        f(run);
+        let res = serde_json::to_vec_pretty(run)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
+        if let Err(e) = res {
+            eprintln!("[engine] write {}: {e:#}", path.display());
         }
     }
 
     /// Executes one action; an error carries the assignment it concerns ("" before one exists).
     fn exec(&mut self, path: &Path, act: Action) -> Result<(), (String, anyhow::Error)> {
-        let Some(run) = self.active.get(path).cloned() else {
+        let Some(run) = self.active.get(path) else {
             return Ok(());
         };
         let m = Arc::clone(&self.m);
         match act {
             Action::CreateWorktree => {
-                let name = format!("{}-{}", run.pipeline.name, run.id);
-                let (wt, br) =
-                    crate::assignments::add_worktree(Path::new(&run.workdir), &name, &run.id)
-                        .map_err(|e| (String::new(), e))?;
+                let (name, workdir, id) = (
+                    format!("{}-{}", run.pipeline.name, run.id),
+                    run.workdir.clone(),
+                    run.id.clone(),
+                );
+                let (wt, br) = crate::assignments::add_worktree(Path::new(&workdir), &name, &id)
+                    .map_err(|e| (String::new(), e))?;
                 self.update(path, |r| (r.worktree, r.branch) = (wt, br));
             }
             Action::CreateStep { step, spec } => {
+                let (wd, id) = (run.workdir.clone(), run.id.clone());
+                let (wt, br) = (run.worktree.clone(), run.branch.clone());
                 let a = m
-                    .assignment_new_step(&run.workdir, spec, &run.id, &run.worktree, &run.branch)
+                    .assignment_new_step(&wd, spec, &id, &wt, &br)
                     .map_err(|e| (String::new(), e))?;
                 let assignment = a.id.clone();
                 self.update(path, |r| {
@@ -486,7 +497,8 @@ impl Engine {
                 let starting = matches!(&run.steps[step].state,
                     StepState::Starting { assignment: a } if *a == assignment);
                 if starting {
-                    m.assignment_open(&run.workdir, &assignment)
+                    let wd = run.workdir.clone();
+                    m.assignment_open(&wd, &assignment)
                         .map_err(|e| (assignment.clone(), e))?;
                     self.update(path, |r| {
                         r.steps[step].state = StepState::Running {
