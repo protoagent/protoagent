@@ -364,16 +364,8 @@ pub(super) fn pill<'a>(l: String, risk: bool) -> El<'a> {
 }
 
 fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    // column widths follow `session_row` Var::Standard; the last one adds the `⋯` button
-    let th = row![
-        space::horizontal().width(SP2),
-        label("Session").width(Length::Fill),
-        label("Agent · branch").width(150),
-        label("CPU · RAM").width(96),
-        space::horizontal().width(116.0 + H_CTL),
-    ]
-    .spacing(SP3)
-    .padding([SP1, SP3]);
+    // the last column adds the `⋯` button
+    let th = table_header(116.0 + H_CTL);
     let sel = app.inspected().map(|(_, a)| a.id.as_str());
     let mut tbl = column![th].spacing(theme::SP_XS);
     let row_of = |a: &'a Assignment| table_row(app, p, a, sel == Some(a.id.as_str()));
@@ -596,9 +588,27 @@ fn strip<'a>(r: &Run, now: i64) -> El<'a> {
     s.into()
 }
 
+/// The header of a session table; column widths follow `session_row` Var::Standard, `last` is
+/// the width of the state column plus whatever the table adds after the row.
+pub(super) fn table_header<'a>(last: f32) -> Row<'a, Msg> {
+    row![
+        space::horizontal().width(SP2),
+        label("Session").width(Length::Fill),
+        label("Agent · branch").width(150),
+        label("CPU · RAM").width(96),
+        space::horizontal().width(last),
+    ]
+    .spacing(SP3)
+    .padding([SP1, SP3])
+}
+
 /// What the state button does: Answer opens the peek, Restart resumes, Review opens the session's PR (its terminal when it has none).
-fn action(state: SessionState, p: &ProjectState, a: &Assignment, pr: Option<&Status>) -> Msg {
-    let (project, session) = (p.key(), p.key().session(&a.id));
+pub(super) fn action(
+    state: SessionState,
+    project: ProjectKey,
+    session: SessionKey,
+    pr: Option<&Status>,
+) -> Msg {
     match (state, pr) {
         (SessionState::Error, _) => Msg::Session(SessionMsg::Restart { project, session }),
         (SessionState::Waiting, _) => Msg::Queue(QueueMsg::Peek(session)),
@@ -625,7 +635,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
                 project: p.key(),
                 session: p.key().session(&a.id),
             }),
-            action: action(state, p, a, gh),
+            action: action(state, p.key(), p.key().session(&a.id), gh),
             terminal: Msg::Session(SessionMsg::OpenTerminal {
                 project: p.key(),
                 session: p.key().session(&a.id),
@@ -904,15 +914,15 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            action(SessionState::Error, &p, &a, None),
+            action(SessionState::Error, p.key(), p.key().session(&a.id), None),
             Msg::Session(SessionMsg::Restart { .. })
         ));
         assert!(matches!(
-            action(SessionState::Waiting, &p, &a, None),
+            action(SessionState::Waiting, p.key(), p.key().session(&a.id), None),
             Msg::Queue(QueueMsg::Peek(s)) if s == SessionKey::local("s1")
         ));
         assert!(matches!(
-            action(SessionState::Ready, &p, &a, None),
+            action(SessionState::Ready, p.key(), p.key().session(&a.id), None),
             Msg::Session(SessionMsg::OpenTerminal { .. })
         ));
     }
