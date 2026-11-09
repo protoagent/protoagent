@@ -954,6 +954,33 @@ mod tests {
         assert_eq!(app.queue.overlay, Overlay::Closed);
     }
 
+    /// The step session of a shown run is gone: its empty tail is asked `TAIL_TRIES` times,
+    /// not on every tick (#374).
+    #[test]
+    fn a_gone_step_session_tail_is_asked_a_few_times() {
+        let mut app = app(&["a"]);
+        let p = ProjectKey::local("/p");
+        let mut run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-step-failed.json"
+        ))
+        .expect("fixture");
+        run.id = "r1".into();
+        let mut state = ProjectState {
+            path: "/p".into(),
+            ..Default::default()
+        };
+        state.runs.push(run);
+        app.states.insert(p.clone(), state);
+        app.queue.overlay = Overlay::Run(p, "r1".into());
+        for _ in 0..10 {
+            let _ = app.run_tail_poll();
+        }
+        assert_eq!(
+            app.runs.tail_tries,
+            crate::views::inspector::error::TAIL_TRIES
+        );
+    }
+
     #[test]
     fn queue_filter_resets_with_its_chip_and_on_close() {
         let mut app = app(&["a"]);

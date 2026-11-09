@@ -66,6 +66,9 @@ pub struct RunsUi {
     pub starting: bool,
     /// the last lines of the step session the run screen shows: (session id, lines)
     pub tail: (String, Vec<(String, bool)>),
+    /// reads of `tail`'s session so far: a session that is over and answers empty (gone, an old
+    /// daemon) is asked `TAIL_TRIES` times, not on every tick
+    pub tail_tries: u8,
 }
 
 /// Lines of a step session's tail on the run screen.
@@ -276,12 +279,14 @@ impl App {
             self.runs.tail = Default::default();
             return Task::none();
         };
-        if self.runs.tail.0 == id && !self.runs.tail.1.is_empty() && !alive {
+        if !alive && !views::tail_stale(&self.runs.tail, &id, self.runs.tail_tries) {
             return Task::none();
         }
         if self.runs.tail.0 != id {
             self.runs.tail = (id.clone(), Vec::new());
+            self.runs.tail_tries = 0;
         }
+        self.runs.tail_tries = self.runs.tail_tries.saturating_add(1);
         perform(
             move || {
                 let lines = d
