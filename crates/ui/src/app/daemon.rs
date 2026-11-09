@@ -50,6 +50,9 @@ pub struct NodeView {
 /// Ticks (2 s each) between safety reloads of a daemon that pushes changes: 30 s.
 pub const SAFETY_TICKS: u32 = 15;
 
+/// An unfocused window runs one Tick in this many (every 10 s at the 2 s period).
+pub const BG_TICKS: u32 = 5;
+
 impl App {
     /// The node a key names. Only the local node exists yet; a key of a node the window does
     /// not hold reads as a node that is down and empty.

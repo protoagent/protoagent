@@ -21,7 +21,7 @@ mod ui_state;
 mod view;
 mod window;
 
-pub(crate) use daemon::{DaemonMsg, NodeView};
+pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailDrag};
 pub(crate) use fleet::{AddNode, Dialog, FleetMsg, FleetUi, ADD_INPUT, NEW_INPUT};
 pub(crate) use gh::Gh;
