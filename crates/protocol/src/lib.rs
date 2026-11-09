@@ -138,6 +138,9 @@ pub struct SessionInfo {
     pub tmp_dir: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tmp_bytes: u64,
+    /// Size of the session's worktree (`cwd`), bytes; 0 = no worktree or not measured yet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub worktree_bytes: u64,
     /// The agent waits for the user since this time (RFC 3339); "" = not waiting.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waiting_since: String,
