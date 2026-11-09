@@ -164,13 +164,15 @@ impl Manager {
         patch: AssignmentPatch,
     ) -> anyhow::Result<Assignment> {
         let store = Store::open_in(&self.reg.home, workdir)?;
-        let _guard = self.assign_lock.lock().unwrap();
+        let creating = self.assign_lock.lock().unwrap();
         let mut a = store.get(key)?;
         if let Some(name) = patch.name {
             let name = name.trim();
             anyhow::ensure!(!name.is_empty(), "assignment name is empty");
+            // a create adding its worktree outside the lock has reserved its name
+            let reserved = creating.contains(&(store.workdir.clone(), name.into()));
             anyhow::ensure!(
-                name == a.name || !store.name_taken(name),
+                name == a.name || !(store.name_taken(name) || reserved),
                 "name \"{name}\" is already taken"
             );
             a.name = name.to_string();

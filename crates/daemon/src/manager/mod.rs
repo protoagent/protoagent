@@ -370,6 +370,44 @@ mod tests {
     }
 
     #[test]
+    fn rename_sees_a_reserved_name() {
+        let home = std::env::temp_dir().join(format!("pa-reserve-{}", std::process::id()));
+        let dir = home.join("proj");
+        let agents = dir.join(".protoagent").join("agents.d");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("probe.toml"),
+            "name = \"probe\"\nlaunch = \"true\"\n\n[detect]\nkind = \"none\"\n",
+        )
+        .unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let wd = dir.to_str().unwrap();
+        let spec = protoagent_protocol::NewAssignment {
+            name: "job".into(),
+            agent: "probe".into(),
+            ..Default::default()
+        };
+        let a = m.assignment_new(wd, spec, false, None).unwrap();
+        // what assignment_create holds while `git worktree add` runs for "twin"
+        let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
+        m.assign_lock
+            .lock()
+            .unwrap()
+            .insert((store.workdir.clone(), "twin".into()));
+        let patch = |n: &str| protoagent_protocol::AssignmentPatch {
+            name: Some(n.into()),
+            ..Default::default()
+        };
+        let err = m.assignment_update(wd, &a.id, patch("twin")).unwrap_err();
+        assert!(format!("{err:#}").contains("already taken"), "{err:#}");
+        assert_eq!(
+            m.assignment_update(wd, &a.id, patch("solo")).unwrap().name,
+            "solo"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn wait_exit_wakes_on_record() {
         let reg = Registry::new(std::env::temp_dir().join("pa-exit-unused"));
         let r = reg.clone();
