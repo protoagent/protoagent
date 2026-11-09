@@ -1,7 +1,7 @@
 //! Keyboard: `handle_key`. Every app key comes from the `Keymap` (`keys_table`); here are
 //! the messages of its actions and the keys that are not the app's (terminal input).
 
-use crate::keys_table::{Action, Ctx, Hit};
+use crate::keys_table::{Action, Chord, Ctx, Hit, KeyName, Keymap};
 use crate::*;
 use keyboard::key::Named;
 use keyboard::Key;
@@ -14,24 +14,184 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Esc", "close palette / dialog"),
 ];
 
-/// Rows of the Settings shortcuts page: only what the `?` sheet (`Keymap::sheet`, the B4
-/// groups) does not list — the window and pane actions, the link click and `OTHER_KEYS`.
+/// Reference rows of the Settings shortcuts page, below the editable table: the keys that
+/// are not table actions — the link click and `OTHER_KEYS`.
 pub(crate) fn hotkey_list(keys: &keys_table::Keymap) -> Vec<(String, &'static str)> {
-    use keys_table::Group;
     let link = (
         format!("{} click", keys.mouse_label()),
         "open link in terminal",
     );
-    keys_table::ALL
-        .iter()
-        .filter(|a| matches!(a.group(), Group::Window | Group::Panes))
-        .map(|a| (keys.labels(*a), a.what()))
-        .chain(std::iter::once(link))
+    std::iter::once(link)
         .chain(OTHER_KEYS.iter().map(|(k, w)| (k.to_string(), *w)))
         .collect()
 }
 
+/// A chord being captured in Settings: the action and the slot it replaces (`None` adds one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rebind {
+    pub action: Action,
+    pub slot: Option<usize>,
+}
+
+/// The last thing the editor said about an action: a warning, or a refusal (`refused`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebindNote {
+    pub action: Action,
+    pub text: String,
+    pub refused: bool,
+}
+
+/// The key editor of Settings → Keyboard shortcuts. Not a `PrefMsg`: `Prefs::update` sees only
+/// `Prefs`, while the editor rebuilds `App::keys` and reports refusals.
+#[derive(Debug, Clone)]
+pub enum KeysMsg {
+    /// start capturing a chord for the action's slot (`None`: a new chord)
+    Capture(Action, Option<usize>),
+    CancelCapture,
+    /// drop one chord of the action
+    Remove(Action, usize),
+    /// back to the preset's chords
+    Reset(Action),
+    /// drop every override
+    ResetAll,
+    /// "" (this OS), "linux", "macos"
+    Preset(String),
+}
+
 impl App {
+    pub(crate) fn handle_keys(&mut self, msg: KeysMsg) -> Task<Msg> {
+        match msg {
+            KeysMsg::Capture(action, slot) => {
+                self.rebinding = Some(Rebind { action, slot });
+                self.rebind_note = None;
+            }
+            KeysMsg::CancelCapture => self.rebinding = None,
+            KeysMsg::Remove(a, i) => {
+                let mut chords = self.keys.chords(a).to_vec();
+                if i < chords.len() {
+                    chords.remove(i);
+                    self.rebind(a, chords);
+                }
+            }
+            KeysMsg::Reset(a) => {
+                let preset = Keymap::preset_of(&self.prefs.keys).chords(a).to_vec();
+                self.rebind(a, preset);
+            }
+            KeysMsg::ResetAll => {
+                self.prefs.keys.bind.clear();
+                self.rebind_note = None;
+                self.reload_keys();
+            }
+            KeysMsg::Preset(p) => {
+                self.prefs.keys.preset = p;
+                self.rebind_note = None;
+                self.reload_keys();
+            }
+        }
+        Task::none()
+    }
+
+    /// The key table from `prefs.keys`, the single source of truth.
+    fn reload_keys(&mut self) {
+        (self.keys, self.key_warnings) = Keymap::from_config(&self.prefs.keys);
+    }
+
+    /// Gives `a` these chords, unless one is taken by another action where both listen: then
+    /// the note says by what and nothing changes. `bind` keeps only what differs from the
+    /// preset. True when applied.
+    fn rebind(&mut self, a: Action, chords: Vec<Chord>) -> bool {
+        let mut candidate = self.keys.clone();
+        candidate.set(a, chords.clone());
+        if let Some(c) = candidate
+            .conflicts()
+            .into_iter()
+            .find(|c| c.a == a || c.b == a)
+        {
+            let other = if c.a == a { c.b } else { c.a };
+            self.rebind_note = Some(RebindNote {
+                action: a,
+                text: format!(
+                    "{} is taken by «{}»",
+                    self.keys.chord_label(c.chord),
+                    other.what()
+                ),
+                refused: true,
+            });
+            return false;
+        }
+        if Keymap::preset_of(&self.prefs.keys).chords(a) == chords.as_slice() {
+            self.prefs.keys.bind.remove(a.id());
+        } else {
+            let cfg = chords.iter().map(|c| c.to_config()).collect();
+            self.prefs.keys.bind.insert(a.id().into(), cfg);
+        }
+        self.reload_keys();
+        let warnings: Vec<String> = chords
+            .iter()
+            .flat_map(|c| self.keys.warnings(a, *c))
+            .collect();
+        self.rebind_note = (!warnings.is_empty()).then(|| RebindNote {
+            action: a,
+            text: warnings.join("; "),
+            refused: false,
+        });
+        true
+    }
+
+    /// A press while a chord is being captured: Esc cancels, Backspace removes the slot's
+    /// chord, anything else becomes the chord. No app key fires meanwhile.
+    fn capture(
+        &mut self,
+        r: Rebind,
+        key: &Key,
+        typed: &Key,
+        m: keyboard::Modifiers,
+        latin: Option<&Key>,
+    ) -> Task<Msg> {
+        let a = r.action;
+        match key {
+            Key::Named(Named::Escape) => self.rebinding = None,
+            Key::Named(Named::Backspace) => {
+                self.rebinding = None;
+                if let Some(i) = r.slot {
+                    return self.handle_keys(KeysMsg::Remove(a, i));
+                }
+            }
+            _ => {
+                let note = |text: String| RebindNote {
+                    action: a,
+                    text,
+                    refused: true,
+                };
+                let mut c = match Chord::from_press(key, typed, latin, m) {
+                    Ok(None) => return Task::none(),
+                    Ok(Some(c)) => c,
+                    Err(e) => {
+                        self.rebind_note = Some(note(e));
+                        return Task::none();
+                    }
+                };
+                // a number action keeps its digits: only the modifiers change
+                if a.takes_digit() {
+                    if !matches!(c.key, KeyName::Char(d) if d.is_ascii_digit()) {
+                        self.rebind_note = Some(note("press a modifier and a digit".into()));
+                        return Task::none();
+                    }
+                    c.key = KeyName::Digit;
+                }
+                let mut chords = self.keys.chords(a).to_vec();
+                match r.slot {
+                    Some(i) if i < chords.len() => chords[i] = c,
+                    _ => chords.push(c),
+                }
+                if self.rebind(a, chords) {
+                    self.rebinding = None;
+                }
+            }
+        }
+        Task::none()
+    }
+
     /// The message for a table action; None — nothing to do (no such session number).
     fn action_msg(&self, h: Hit) -> Option<Msg> {
         match h.action {
@@ -140,6 +300,10 @@ impl App {
         });
         let ctrl = m.control();
 
+        // Settings is capturing a chord: the press is the chord, no app key fires
+        if let Some(r) = self.rebinding {
+            return self.capture(r, &key, &typed, m, latin.as_ref());
+        }
         if self.palette.open {
             return match key {
                 Key::Named(Named::Escape) => Task::done(Msg::Palette(PaletteMsg::Close)),
@@ -545,28 +709,119 @@ mod tests {
         );
     }
 
-    /// Settings lists only what the `?` sheet does not (#341): together they hold every
-    /// action exactly once, plus the link click and the other keys.
+    /// The reference rows under the editable table are the keys that are not table actions.
     #[test]
-    fn settings_list_adds_only_what_the_sheet_lacks() {
+    fn settings_reference_rows_are_not_actions() {
         let keys = app().keys;
         let list = hotkey_list(&keys);
-        let sheet: Vec<&str> = (keys.sheet().iter())
-            .flat_map(|(_, r)| r.iter().map(|x| x.1))
-            .collect();
-        assert!(list.iter().all(|r| !sheet.contains(&r.1)), "no row twice");
-        let actions = list.len() - 1 - OTHER_KEYS.len();
-        assert_eq!(
-            sheet.len() + actions,
-            keys_table::ALL.len(),
-            "every action once"
-        );
+        let whats: Vec<&str> = keys_table::ALL.iter().map(|a| a.what()).collect();
+        assert!(list.iter().all(|r| !whats.contains(&r.1)));
+        assert_eq!(list.len(), 1 + OTHER_KEYS.len());
         assert!(list.contains(&("Ctrl click".to_string(), "open link in terminal")));
-        let tabs = list.iter().find(|r| r.1 == "next tab");
-        assert_eq!(tabs.map(|r| r.0.as_str()), Some("Ctrl Tab · Ctrl PgDn"));
+    }
+
+    /// The editor on the Settings screen with the Linux preset.
+    fn editor() -> App {
+        let mut a = App {
+            screen: Screen::Settings(SettingsPage::Shortcuts),
+            ..app()
+        };
+        a.prefs.keys.preset = "linux".into();
+        a
+    }
+
+    fn press(app: &mut App, s: &str) -> Task<Msg> {
+        let c = keys_table::Chord::parse(s).expect("chord");
+        let key = match c.key {
+            KeyName::Char(ch) => Key::Character(ch.to_string().into()),
+            KeyName::Named(n) => Key::Named(n),
+            KeyName::Digit => Key::Character("5".into()),
+        };
+        app.handle_key(key.clone(), key, c.mods, None)
+    }
+
+    #[test]
+    fn a_taken_chord_is_refused() {
+        let mut app = editor();
+        let before = app.keys.clone();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
+        // Ctrl B is the rail's
+        assert_eq!(press(&mut app, "Ctrl+B").units(), 0, "not executed");
+        assert_eq!(app.keys, before);
+        assert!(app.prefs.keys.bind.is_empty());
+        let note = app.rebind_note.clone().expect("refused");
+        assert!(
+            note.refused && note.text.contains("show / hide sessions rail"),
+            "{note:?}"
+        );
+        assert!(app.rebinding.is_some(), "still capturing");
+    }
+
+    #[test]
+    fn bind_keeps_only_differences() {
+        let mut app = editor();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
+        let _ = press(&mut app, "Ctrl+Shift+N");
+        assert_eq!(app.rebinding, None);
         assert_eq!(
-            list.last(),
-            Some(&("Esc".to_string(), "close palette / dialog"))
+            app.prefs.keys.bind.get("new_terminal"),
+            Some(&vec!["Ctrl+Shift+N".to_string()])
+        );
+        assert_eq!(app.keys.label(Action::NewTerminal), "Ctrl ⇧ N");
+        // the preset's chord again: no override left
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
+        let _ = press(&mut app, "Ctrl+T");
+        assert!(app.prefs.keys.bind.is_empty());
+        // Reset, then Reset all
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, None));
+        let _ = press(&mut app, "Ctrl+Shift+N");
+        let _ = app.handle_keys(KeysMsg::Reset(Action::NewTerminal));
+        assert!(app.prefs.keys.bind.is_empty());
+        let _ = app.handle_keys(KeysMsg::Remove(Action::TabNext, 1));
+        let _ = app.handle_keys(KeysMsg::Remove(Action::TabPrev, 1));
+        assert_eq!(app.prefs.keys.bind.len(), 2);
+        let _ = app.handle_keys(KeysMsg::ResetAll);
+        assert!(app.prefs.keys.bind.is_empty());
+        assert_eq!(app.keys.labels(Action::TabNext), "Ctrl Tab · Ctrl PgDn");
+    }
+
+    #[test]
+    fn capture_takes_the_keys() {
+        let mut app = editor();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        // Esc ends the capture, not Settings
+        let _ = press(&mut app, "Esc");
+        assert_eq!(app.rebinding, None);
+        assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
+        // an app chord is captured, not run (Ctrl T is taken: refused, still capturing)
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        assert_eq!(press(&mut app, "Ctrl+T").units(), 0);
+        assert!(app.rebinding.is_some());
+        // a number action keeps its digits
+        let _ = app.handle_keys(KeysMsg::Capture(Action::SessionByNumber, Some(0)));
+        let _ = press(&mut app, "Alt+Shift+K");
+        assert!(app
+            .rebind_note
+            .as_ref()
+            .is_some_and(|n| n.text.contains("digit")));
+        let _ = press(&mut app, "Alt+Shift+5");
+        assert_eq!(app.keys.label(Action::SessionByNumber), "Alt ⇧ 1–0");
+        // leaving Settings ends a capture
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
+        assert_eq!(app.rebinding, None);
+    }
+
+    #[test]
+    fn a_binding_survives_ui_json() {
+        let mut app = editor();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
+        let _ = press(&mut app, "Ctrl+Shift+N");
+        let back = App::from_ui(app.ui_state());
+        assert_eq!(back.prefs.keys, app.prefs.keys);
+        assert_eq!(
+            back.keys.chords(Action::NewTerminal),
+            app.keys.chords(Action::NewTerminal)
         );
     }
 }
