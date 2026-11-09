@@ -408,11 +408,14 @@ pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .as_deref()
         .filter(|s| p.pipelines.iter().any(|(n, _)| n == s))
         .unwrap_or(&p.pipelines[0].0);
-    let chips = Row::with_children(p.pipelines.iter().map(|(name, spec)| {
-        let n = spec
-            .is_ok()
-            .then(|| p.runs.iter().filter(|r| r.pipeline.name == *name).count());
-        components::chip(name, n, name == sel, Msg::Run(RunMsg::Select(name.clone())))
+    let chips = Row::with_children(p.pipelines.iter().map(|(name, _)| {
+        // no count: a snapshot carries only the recent finished runs (#370)
+        components::chip(
+            name,
+            None,
+            name == sel,
+            Msg::Run(RunMsg::Select(name.clone())),
+        )
     }))
     .spacing(SP1);
     let edit = btn(
