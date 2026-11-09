@@ -91,7 +91,10 @@ pub(super) fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     }
 
     // the daemon's cwd is set for any worktree session; the assignment field may be empty
-    let wt = live.map(|i| i.cwd.as_str()).filter(|c| !c.is_empty()).unwrap_or(&a.worktree);
+    let wt = live
+        .map(|i| i.cwd.as_str())
+        .filter(|c| !c.is_empty())
+        .unwrap_or(&a.worktree);
     if !wt.is_empty() {
         let n = live.map_or(0, |i| i.worktree_bytes);
         col = col
