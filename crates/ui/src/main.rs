@@ -437,6 +437,15 @@ impl App {
         if let Msg::Term(TermMsg::Output(_)) = msg {
             return Task::none();
         }
+        // the same for a widget's redraw (wheel, selection, link hover), its typed input and a
+        // key `handle_key` hands on (a second update per keystroke): their handlers change no
+        // App state the tail reads
+        if let Msg::Term(
+            TermMsg::Key(_) | TermMsg::Widget(_, TermWidgetMsg::Changed | TermWidgetMsg::Input(_)),
+        ) = msg
+        {
+            return self.handle(msg);
+        }
         let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
         let mut task = self.handle(msg);
         if tick {
@@ -780,6 +789,12 @@ mod tests {
         n.gh.review = ["a".to_string()].into();
         let _ = app.update(Msg::Term(TermMsg::Output(SessionKey::local("a"))));
         assert!(app.local_node().live.review.is_empty(), "no tail on Output");
+        let changed = TermMsg::Widget(SessionKey::local("a"), TermWidgetMsg::Changed);
+        let _ = app.update(Msg::Term(changed));
+        assert!(
+            app.local_node().live.review.is_empty(),
+            "no tail on a widget redraw"
+        );
         let _ = app.update(Msg::Noop);
         assert!(
             app.local_node().live.review.contains("a"),

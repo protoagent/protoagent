@@ -312,19 +312,20 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
     let (project, session) = (c.key(), c.key().session(&a.id));
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
-        .on_press(Msg::Drag(DragMsg::SessPress(session.clone())))
-        .on_enter(Msg::Drag(DragMsg::SessEnter {
-            project: project.clone(),
-            session: session.clone(),
-        }))
-        .on_exit(Msg::Drag(DragMsg::SessExit(session.clone())))
-        .on_release(Msg::Drag(DragMsg::SessRelease {
-            project,
-            session: session.clone(),
-        }));
+        .on_press(Msg::Drag(DragMsg::SessPress(session.clone())));
+    // enter only while dragging: on every row the pointer crossed it ran an update and a view
     if app.drag.sess.is_some() {
-        drag = drag.interaction(iced::mouse::Interaction::Grabbing);
+        drag = drag
+            .on_enter(Msg::Drag(DragMsg::SessEnter {
+                project: project.clone(),
+                session: session.clone(),
+            }))
+            .interaction(iced::mouse::Interaction::Grabbing);
     }
+    drag = drag.on_release(Msg::Drag(DragMsg::SessRelease {
+        project,
+        session: session.clone(),
+    }));
     let at = (session.clone(), crate::app::MenuAt::Rail);
     drag = drag.on_right_press(Msg::View(ViewMsg::RowMenu(Some(at.clone()))));
     // the menu needs the loaded project; the rail's copy of a remote one has no state yet

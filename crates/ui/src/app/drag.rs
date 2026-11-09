@@ -16,7 +16,6 @@ pub enum DragMsg {
         project: ProjectKey,
         session: SessionKey,
     },
-    SessExit(SessionKey),
     /// project drag in the rail, like `Sess*`: press on a header, enter another, release
     ProjPress(ProjectKey),
     ProjEnter(ProjectKey),
@@ -30,7 +29,6 @@ pub struct RailDrag {
     pub sess: Option<SessionKey>,
     /// за этот перенос порядок уже менялся (тогда отпускание — не клик)
     pub sess_moved: bool,
-    pub sess_hover: Option<SessionKey>,
     /// project header being dragged, the header under the cursor (drop goes before it)
     pub proj: Option<ProjectKey>,
     pub proj_drop: Option<ProjectKey>,
@@ -45,14 +43,7 @@ impl App {
                 self.drag.sess_moved = false;
                 Task::none()
             }
-            DragMsg::SessExit(session) => {
-                if self.drag.sess_hover.as_ref() == Some(&session) {
-                    self.drag.sess_hover = None;
-                }
-                Task::none()
-            }
             DragMsg::SessEnter { project, session } => {
-                self.drag.sess_hover = Some(session.clone());
                 let Some(from) = self.drag.sess.clone().filter(|f| *f != session) else {
                     return Task::none();
                 };
