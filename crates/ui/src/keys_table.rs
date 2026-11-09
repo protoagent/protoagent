@@ -201,6 +201,13 @@ impl Action {
         }
     }
 
+    /// The action takes a number (`Digit` chords): the editor changes only its modifiers.
+    pub fn takes_digit(self) -> bool {
+        parse_preset(self.linux())
+            .iter()
+            .any(|c| c.key == KeyName::Digit)
+    }
+
     /// The Linux chords, in the config form (`Chord::parse`).
     fn linux(self) -> &'static [&'static str] {
         match self {
@@ -320,6 +327,71 @@ pub struct Chord {
 }
 
 impl Chord {
+    /// The chord of a key press in the editor: `key` without Shift, `typed` with it, `latin`
+    /// the US-layout key of a non-Latin press (`latin_key`). `Ok(None)`: a modifier alone,
+    /// keep waiting. A symbol Shift turned into another one is stored as typed and without
+    /// Shift (`?`, as `matches` reads it); anything else keeps its modifiers.
+    pub fn from_press(
+        key: &Key,
+        typed: &Key,
+        latin: Option<&Key>,
+        m: Modifiers,
+    ) -> Result<Option<Chord>, String> {
+        let mods = m & (Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::LOGO);
+        let one = |k: &Key| match k {
+            Key::Character(c) => {
+                let mut cs = c.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(ch), None) => Some(ch.to_ascii_lowercase()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match key {
+            Key::Named(
+                Named::Shift
+                | Named::Control
+                | Named::Alt
+                | Named::AltGraph
+                | Named::Super
+                | Named::Meta
+                | Named::Hyper,
+            ) => Ok(None),
+            Key::Named(n) => NAMED
+                .iter()
+                .find(|x| x.1 == *n)
+                .map(|x| {
+                    Some(Chord {
+                        mods,
+                        key: KeyName::Named(x.1),
+                    })
+                })
+                .ok_or_else(|| format!("{n:?} is not supported")),
+            _ => {
+                let base = latin.unwrap_or(key);
+                let ch = one(base).ok_or_else(|| "this key is not supported".to_string())?;
+                if ch.is_ascii_alphanumeric() {
+                    return Ok(Some(Chord {
+                        mods,
+                        key: KeyName::Char(ch),
+                    }));
+                }
+                // Shift that made another symbol (`/` → `?`) is in the symbol, not the chord
+                match (latin, one(typed)) {
+                    (None, Some(t)) if t != ch && !t.is_ascii_alphanumeric() => Ok(Some(Chord {
+                        mods: mods.difference(Modifiers::SHIFT),
+                        key: KeyName::Char(t),
+                    })),
+                    _ => Ok(Some(Chord {
+                        mods,
+                        key: KeyName::Char(ch),
+                    })),
+                }
+            }
+        }
+    }
+
     /// The config form: modifiers then the key, joined by `+` (`Ctrl+Shift+J`, `Alt+Up`, `?`).
     pub fn parse(s: &str) -> Result<Chord, String> {
         let (mods_part, key) = match s.rsplit_once('+') {
@@ -624,15 +696,10 @@ impl Keymap {
     /// first, so swapping two actions' keys works.
     pub fn from_config(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
         let mut warnings = Vec::new();
-        let preset = match cfg.preset.as_str() {
-            "" => Keymap::default(),
-            "linux" => Keymap::linux(),
-            "macos" => Keymap::macos(),
-            other => {
-                warnings.push(format!("unknown preset {other:?}: using this OS's"));
-                Keymap::default()
-            }
-        };
+        if !matches!(cfg.preset.as_str(), "" | "linux" | "macos") {
+            warnings.push(format!("unknown preset {:?}: using this OS's", cfg.preset));
+        }
+        let preset = Keymap::preset_of(cfg);
         let mut k = preset.clone();
         let mut overridden = Vec::new();
         for (id, chords) in &cfg.bind {
@@ -664,6 +731,59 @@ impl Keymap {
             overridden.retain(|a| *a != back);
         }
         (k, warnings)
+    }
+
+    /// The preset `cfg` names, without its overrides; an unknown one is this OS's.
+    pub fn preset_of(cfg: &KeysConfig) -> Keymap {
+        match cfg.preset.as_str() {
+            "linux" => Keymap::linux(),
+            "macos" => Keymap::macos(),
+            _ => Keymap::default(),
+        }
+    }
+
+    /// What the editor says about binding `c` to `a` (shown, not refused): the agent loses a
+    /// key, the chord never fires in a terminal, or it holds the letter O.
+    pub fn warnings(&self, a: Action, c: Chord) -> Vec<String> {
+        let mut out = Vec::new();
+        if a.ctxs().contains(&Ctx::Terminal) {
+            if !c.leaves_agent_keys() {
+                out.push("never fires in a terminal (it types there)".into());
+            } else if c.mods.intersects(Modifiers::CTRL | Modifiers::ALT) && !self.reserved(c.mods)
+            {
+                // the keys agents and shells act on
+                let control = c.mods == Modifiers::CTRL
+                    && match c.key {
+                        KeyName::Char(k) => "cdrzlaeuw".contains(k),
+                        KeyName::Named(n) => matches!(
+                            n,
+                            Named::ArrowUp
+                                | Named::ArrowDown
+                                | Named::ArrowLeft
+                                | Named::ArrowRight
+                        ),
+                        KeyName::Digit => false,
+                    };
+                let what = if control {
+                    " (one of its control keys)"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "the agent will not get {}{what}",
+                    c.label(self.glyphs)
+                ));
+            }
+        }
+        if c.key == KeyName::Char('o') {
+            out.push("the letter O reads as 0 in a monospace font".into());
+        }
+        out
+    }
+
+    /// A chord's label in this map's style.
+    pub fn chord_label(&self, c: Chord) -> String {
+        c.label(self.glyphs)
     }
 
     /// The same keys with another label style.
@@ -934,6 +1054,82 @@ mod tests {
                 assert_eq!(Chord::parse(&c.to_config()), Ok(c), "{s}");
             }
         }
+    }
+
+    /// Every preset chord of both presets comes back from a press of its keys.
+    #[test]
+    fn from_press_rebuilds_every_preset_chord() {
+        for (name, k) in presets() {
+            for a in ALL {
+                for &c in k.chords(*a) {
+                    let key = match c.key {
+                        KeyName::Char(c) => ch(&c.to_string()),
+                        KeyName::Named(n) => Key::Named(n),
+                        KeyName::Digit => ch("5"),
+                    };
+                    let got = Chord::from_press(&key, &key, None, c.mods)
+                        .unwrap()
+                        .unwrap();
+                    let want = match c.key {
+                        KeyName::Digit => Chord {
+                            key: KeyName::Char('5'),
+                            ..c
+                        },
+                        _ => c,
+                    };
+                    assert_eq!(got, want, "{name} {a:?}");
+                    assert_eq!(Chord::parse(&got.to_config()), Ok(got));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_press_forms() {
+        let ctrl = Modifiers::CTRL;
+        // a Russian layout: the T key's US letter
+        let t = Key::Character("т".into());
+        let latin = latin_key(&t, Physical::Code(Code::KeyT));
+        assert_eq!(
+            Chord::from_press(&t, &t, latin.as_ref(), ctrl),
+            Ok(Some(Chord::parse("Ctrl+T").unwrap()))
+        );
+        // a modifier alone keeps the capture waiting; a key outside NAMED is refused
+        assert_eq!(
+            Chord::from_press(
+                &Key::Named(Named::Control),
+                &Key::Named(Named::Control),
+                None,
+                ctrl
+            ),
+            Ok(None)
+        );
+        let f5 = Key::Named(Named::F5);
+        assert!(Chord::from_press(&f5, &f5, None, Modifiers::empty()).is_err());
+        // Shift / gives ? without Shift, as the preset writes it
+        let got = Chord::from_press(&ch("/"), &ch("?"), None, Modifiers::SHIFT);
+        assert_eq!(got, Ok(Some(Chord::parse("?").unwrap())));
+        assert!(SessionByNumber.takes_digit() && PickAnswer.takes_digit());
+        assert!(!NewTerminal.takes_digit());
+    }
+
+    #[test]
+    fn editor_warnings() {
+        let k = linux();
+        let c = |s: &str| Chord::parse(s).unwrap();
+        let has =
+            |a: Action, s: &str, what: &str| k.warnings(a, c(s)).iter().any(|w| w.contains(what));
+        // K4: a Ctrl chord in the terminal takes the key from the agent; Ctrl Shift is the app's
+        assert!(has(
+            NewTerminal,
+            "Ctrl+R",
+            "the agent will not get Ctrl R (one of its"
+        ));
+        assert!(k.warnings(NewTerminal, c("Ctrl+Shift+R")).is_empty());
+        assert!(has(Copy, "M", "never fires in a terminal"));
+        assert!(has(Search, "Ctrl+Shift+O", "the letter O"));
+        // an action off the terminal: no K4
+        assert!(k.warnings(Merge, c("Ctrl+R")).is_empty());
     }
 
     #[test]

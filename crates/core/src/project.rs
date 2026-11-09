@@ -8,7 +8,7 @@ use crate::store::{project_exists, Assignment, ProjectInfo, Store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A card on Home: General first, then the recent projects whose folders still exist.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,16 +98,6 @@ pub fn general_path(home: &Path) -> String {
 /// General + recent projects of `home` with their assignments (the folders are the source
 /// of truth).
 pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
-    // once per home and process: callers poll this and reconcile rewrites index.json; best
-    // effort, a stale index only shows a stale list
-    static RECONCILED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut done = RECONCILED.lock().unwrap();
-        if !done.iter().any(|h| h == home) {
-            done.push(home.to_path_buf());
-            let _ = crate::store::index_reconcile(home);
-        }
-    }
     let general = general_path(home);
     let mut out = Vec::new();
     if let Ok(g) = crate::store::general_store(home) {
@@ -274,12 +264,19 @@ fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::e
     cached_artifacts(&transcript_path(a, detect_dir)?)
 }
 
+/// A transcript `cached_artifacts` has not been asked for in this long is dropped when another
+/// one is added: a long-lived daemon otherwise holds every session it ever showed, deleted ones
+/// too. By idle time, not by count: a snapshot asks for every session of its project, so a
+/// count below that would reparse them all on every snapshot.
+const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// `transcript_artifacts` of the transcript at `path`, cached per path.
 fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
+    use std::time::Instant;
     // (mtime, size) per file: an append in the same mtime tick still changes the size
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
-    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>)>;
+    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>, Instant)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let stamps: Stamps = crate::extract::transcript_files(path)
         .iter()
@@ -290,10 +287,19 @@ fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifa
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
     let mut cache = CACHE.lock().unwrap();
-    let (seen, t, arts) = cache
-        .get_or_insert_with(HashMap::new)
-        .entry(path.to_path_buf())
-        .or_default();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(path) {
+        cache.retain(|_, e| e.3.elapsed() < TRANSCRIPT_IDLE);
+    }
+    let (seen, t, arts, used) = cache.entry(path.to_path_buf()).or_insert_with(|| {
+        (
+            Stamps::new(),
+            Transcript::default(),
+            Vec::new(),
+            Instant::now(),
+        )
+    });
+    *used = Instant::now();
     if *seen != stamps {
         *arts = t.update(path);
         *seen = stamps;
@@ -368,6 +374,7 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// Live runs, runs a session belongs to, and the newest finished ones up to the cap (#370).
     #[test]

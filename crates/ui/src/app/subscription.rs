@@ -10,15 +10,30 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
         |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
             use iced::futures::SinkExt;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s)
+            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s), or
+            // at the next retry while the daemon is down
+            let mut down_sent = false;
             std::thread::spawn(move || loop {
+                if tx.is_closed() {
+                    return;
+                }
                 if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
+                    down_sent = false;
                     // per connection: a restarted daemon counts from 0 again
                     let mut gen = None;
+                    let mut last = None;
                     while let Ok(u) = w.next_full() {
-                        let msg = Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
-                        if tx.send(msg).is_err() {
-                            return;
+                        // the daemon's 5 s heartbeat repeats the list: each one swapped every
+                        // project's sessions and rebuilt the view
+                        if last.as_ref() != Some(&u.sessions) {
+                            last = Some(u.sessions.clone());
+                            let msg =
+                                Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
+                            if tx.send(msg).is_err() {
+                                return;
+                            }
+                        } else if tx.is_closed() {
+                            return; // the heartbeat no longer sends: the window may be gone
                         }
                         if let Some(g) = u.projects_gen.filter(|g| Some(*g) != gen) {
                             gen = Some(g);
@@ -29,9 +44,11 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                         }
                     }
                 }
-                if tx
-                    .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
-                    .is_err()
+                // once per outage: each one ran the whole update tail every 1.5 s
+                if !std::mem::replace(&mut down_sent, true)
+                    && tx
+                        .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
+                        .is_err()
                 {
                     return;
                 }

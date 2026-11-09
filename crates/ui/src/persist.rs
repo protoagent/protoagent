@@ -83,6 +83,9 @@ pub struct UiState {
     /// session id → the ready time (`model::state_since`) last seen; `model::needs_me` skips it
     #[serde(default)]
     pub seen_ready: BTreeMap<String, String>,
+    /// session id → its colour tag (an index into `theme::TAGS`)
+    #[serde(default)]
+    pub tab_colors: BTreeMap<String, u8>,
     /// the user's settings, stored as top-level keys of ui.json
     #[serde(flatten)]
     pub prefs: Prefs,
@@ -318,6 +321,7 @@ impl Default for UiState {
             pinned: BTreeSet::new(),
             collapsed: BTreeSet::new(),
             seen_ready: BTreeMap::new(),
+            tab_colors: BTreeMap::new(),
             prefs: Prefs::default(),
         }
     }
@@ -517,6 +521,7 @@ mod tests {
                 "scale",
                 "screen",
                 "seen_ready",
+                "tab_colors",
                 "tabs",
                 "term_font",
             ]

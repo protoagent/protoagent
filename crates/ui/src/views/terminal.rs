@@ -1,6 +1,6 @@
 use super::*;
 use components::{
-    btn, cpu_label, edge, fit, session_row, surface, t, Kind, RowCtx, SessionView, Var,
+    btn, cpu_label, edge, fit, icon_btn, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
 use theme::{CANVAS, FG, FG_3, LINE, R_L, SANS, SP2, SP3, TERM_BG, T_BODY, T_META};
 
@@ -113,7 +113,7 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             let right = right.map(|s| -> El {
                 let note: El = match s {
                     Err(w) => components::where_pill(w),
-                    Ok(s) => t(s, T_META, FG_3).into(),
+                    Ok(s) => t(s, T_BODY, FG_3).into(),
                 };
                 match app.ws.terms.get(key) {
                     Some(TermScreen {
@@ -155,24 +155,22 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     };
     let at = Some((key.clone(), crate::app::MenuAt::Head));
     let open = app.row_menu == at;
-    let menu = open
-        .then(|| app.find(key))
-        .flatten()
-        .map(|(p, a)| super::project::row_menu(p, a, &a.effective_status(&p.daemon_status)));
+    let menu = open.then(|| app.find(key)).flatten().map(|(p, a)| {
+        let status = a.effective_status(&p.daemon_status);
+        super::project::row_menu(p, a, &status, app.tab_color(key))
+    });
     let more = crate::w::popover(
-        btn(
-            "⋯",
-            Kind::Quiet,
-            false,
-            None,
+        icon_btn(
+            components::ICON_MORE,
+            Kind::Normal,
             Msg::View(ViewMsg::RowMenu(if open { None } else { at })),
-        )
-        .width(protoagent_ui_lib::theme::H_CTL)
-        .padding(0),
+        ),
         menu,
         Msg::View(ViewMsg::RowMenu(None)),
     );
-    let head = row![container(head).width(Length::Fill), more].align_y(Alignment::Center);
+    let head = row![container(head).width(Length::Fill), more]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
     container(head)
         .width(Length::Fill)
         .height(HEAD_H)

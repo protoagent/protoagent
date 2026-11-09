@@ -119,10 +119,12 @@ impl App {
                 Task::none()
             }
             ModalMsg::SettingsGo(page) => {
+                self.rebinding = None;
                 self.screen = Screen::Settings(page);
                 Task::none()
             }
             ModalMsg::CloseSettings => {
+                self.rebinding = None;
                 if matches!(self.screen, Screen::Settings(_)) {
                     self.screen = std::mem::take(&mut self.settings_back);
                 }

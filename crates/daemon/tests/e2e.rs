@@ -162,6 +162,13 @@ kind = "none"
         protoagent_daemon::registry::Status::Stopped
     );
 
+    // a finished session's pane starts blank
+    let mut conn = Connection::connect_to(&sock).unwrap();
+    let mut blank = conn.attach_at("e2e", 0).unwrap();
+    let (out, _) = pump_until(&mut blank, |e| matches!(e, AttachEvent::TailEnd { .. }));
+    assert!(!String::from_utf8_lossy(&out).contains("got:hello"));
+    drop(blank);
+
     // ноль зомби после остановки
     std::thread::sleep(Duration::from_millis(100));
     assert!(

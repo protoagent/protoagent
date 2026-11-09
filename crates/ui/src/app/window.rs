@@ -210,7 +210,9 @@ impl App {
                 // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
                 match std::env::current_exe().and_then(|exe| {
                     use std::os::unix::process::CommandExt;
-                    std::process::Command::new(exe).process_group(0).spawn()
+                    std::process::Command::new(installed(exe))
+                        .process_group(0)
+                        .spawn()
                 }) {
                     Ok(_) => {
                         crate::daemon::drop_tunnels();
@@ -239,5 +241,26 @@ impl App {
                 iced::exit()
             }
         }
+    }
+}
+
+/// The path to relaunch: after `install.sh` replaces the binary, Linux reports the running one
+/// as `<path> (deleted)`; the new build sits at `<path>`.
+fn installed(exe: std::path::PathBuf) -> std::path::PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(p) => p.into(),
+        None => exe,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::installed;
+
+    #[test]
+    fn relaunch_runs_the_replaced_binary() {
+        let p = |s: &str| std::path::PathBuf::from(s);
+        assert_eq!(installed(p("/bin/ui (deleted)")), p("/bin/ui"));
+        assert_eq!(installed(p("/bin/ui")), p("/bin/ui"));
     }
 }

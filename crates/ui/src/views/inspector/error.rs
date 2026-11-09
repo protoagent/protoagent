@@ -6,7 +6,7 @@ use super::*;
 const TAIL: u16 = 8;
 
 /// Reads of one errored run that may come back empty before the tail stops being polled.
-const TAIL_TRIES: u8 = 3;
+pub(crate) const TAIL_TRIES: u8 = 3;
 
 /// Fork of a failed session: as in `history`, only where the profile forks and there is a
 /// conversation to fork.
@@ -58,7 +58,7 @@ pub(super) fn tail_key(p: &ProjectState, a: &Assignment) -> String {
 
 /// The held tail is another run's, or empty after fewer than `TAIL_TRIES` reads: the first
 /// read can race the failure, while a daemon that always answers empty must not be asked forever.
-fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str, tries: u8) -> bool {
+pub(crate) fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str, tries: u8) -> bool {
     held.0 != key || (held.1.is_empty() && tries < TAIL_TRIES)
 }
 

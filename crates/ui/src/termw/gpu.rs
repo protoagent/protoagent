@@ -1364,23 +1364,33 @@ mod tests {
         assert!(c.glyph.is_none());
     }
 
-    /// ASCII entries come from the fast table and match the map; an unchanged cursor is not
-    /// uploaded again, a moved one is.
-    #[test]
-    fn ascii_fast_path_and_cursor_reuse() {
-        use shader::{Pipeline as _, Primitive as _};
+    /// A device, its queue and a pipeline for the GPU tests; `None` and a "skipped" line
+    /// without a wgpu adapter.
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue, Pipeline)> {
+        use shader::Pipeline as _;
         let instance = wgpu::Instance::default();
         let Ok(adapter) = iced::futures::executor::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         ) else {
             eprintln!("no wgpu adapter, skipped");
-            return;
+            return None;
         };
         let (device, queue) = iced::futures::executor::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor::default()),
         )
         .expect("device");
-        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        Some((device, queue, pipeline))
+    }
+
+    /// ASCII entries come from the fast table and match the map; an unchanged cursor is not
+    /// uploaded again, a moved one is.
+    #[test]
+    fn ascii_fast_path_and_cursor_reuse() {
+        use shader::Primitive as _;
+        let Some((device, queue, mut pipeline)) = gpu() else {
+            return;
+        };
         let atlas = &mut pipeline.atlas;
         atlas.set_scale(1.0);
         let e = atlas.get(&queue, 'a', Style::Bold).expect("a has a bitmap");
@@ -1430,19 +1440,9 @@ mod tests {
     /// the atlas has room again (#305). Skipped without a wgpu adapter.
     #[test]
     fn a_glyph_refused_for_space_is_not_cached_as_missing() {
-        use shader::Pipeline as _;
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) = iced::futures::executor::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        ) else {
-            eprintln!("no wgpu adapter, skipped");
+        let Some((_, queue, mut pipeline)) = gpu() else {
             return;
         };
-        let (device, queue) = iced::futures::executor::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        )
-        .expect("device");
-        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
         let atlas = &mut pipeline.atlas;
         atlas.set_scale(1.0);
         // full, and the retry pass may not clear it
@@ -1462,19 +1462,10 @@ mod tests {
     /// with the guard reset, until the stack overflowed (#212). Skipped without a wgpu adapter.
     #[test]
     fn atlas_overflow_in_one_pane_terminates() {
-        use shader::{Pipeline as _, Primitive as _};
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) = iced::futures::executor::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        ) else {
-            eprintln!("no wgpu adapter, skipped");
+        use shader::Primitive as _;
+        let Some((device, queue, mut pipeline)) = gpu() else {
             return;
         };
-        let (device, queue) = iced::futures::executor::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        )
-        .expect("device");
-        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
         // the #212 path: no room to grow
         pipeline.atlas.max = ATLAS;
         // CJK at 2x is ~30 px square: ~1500 fit the atlas, the screen has 2500 distinct ones
@@ -1520,7 +1511,11 @@ mod tests {
 
         // with room to grow the same screen fits a bigger atlas, and new output no longer
         // clears it on every rebuild (#306, #331)
-        let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
         prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
         assert!(pipeline.atlas.size > ATLAS, "grew");
         let epoch = pipeline.atlas.epoch;

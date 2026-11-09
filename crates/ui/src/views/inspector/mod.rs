@@ -57,8 +57,14 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
             class: app.pr_class(node, a, st),
         })
         .collect();
-    // the row's "why" names the session's own open PR
-    let own_pr = app.own_pr(node, a).and_then(adapt::pr_view);
+    // the row's "why" names the session's own open PR (`App::own_pr`, from `prs` above)
+    let own_pr = prs
+        .iter()
+        .find(|x| {
+            x.class.relation == github::Relation::Authored
+                && !matches!(x.class.group, github::Group::Merged | github::Group::Closed)
+        })
+        .and_then(|x| adapt::pr_view(x.st));
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
     let open_term = Msg::Session(SessionMsg::OpenTerminal {
         project: p.key(),

@@ -187,7 +187,7 @@ impl TermShared {
         self.touch();
     }
 
-    /// Подгонка сетки под область виджета (вызывает view через `responsive`). True when this
+    /// Fits the grid to the widget's area (the view calls it through `responsive`). True when this
     /// call changed the size: the view wakes the worker once per resize, not on every layout
     /// while the worker cannot take `pending_pty` (Backoff, exited).
     pub fn fit(&mut self, width: f32, height: f32) -> bool {
@@ -236,9 +236,16 @@ impl TermShared {
         }
     }
 
-    pub fn scroll_display(&mut self, lines: i32) {
+    /// Scrolls the view; false when it was already at that end (alacritty clamps), so
+    /// momentum scrolling at the bottom builds no new frame.
+    pub fn scroll_display(&mut self, lines: i32) -> bool {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(Scroll::Delta(lines));
-        self.touch();
+        let moved = self.term.grid().display_offset() != before;
+        if moved {
+            self.touch();
+        }
+        moved
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -464,6 +471,8 @@ pub struct WidgetState {
     last_click: Option<(Instant, usize, usize, u8)>,
     /// the selection's end at the last move: moves within one cell change nothing
     sel_end: Option<(GPoint, Side)>,
+    /// the cell whose link was looked up at the last move with the link modifier held
+    link_cell: Option<(usize, usize)>,
     mods: keyboard::Modifiers,
 }
 
@@ -475,6 +484,7 @@ impl Default for WidgetState {
             reporting: None,
             last_click: None,
             sel_end: None,
+            link_cell: None,
             mods: keyboard::Modifiers::empty(),
         }
     }
@@ -512,6 +522,7 @@ impl TerminalWidget {
         let msg = |m: TermWidgetMsg| Some(M::from(m));
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
             st.mods = m;
+            st.link_cell = None;
             let mut s = self.shared.lock().unwrap();
             // the underline is the overlay's, drawn on every draw: no new grid frame
             if !m.contains(self.mouse_mods) && s.hover_link.take().is_some() {
@@ -523,6 +534,13 @@ impl TerminalWidget {
             return (Status::Ignored, None);
         };
         let inside = cursor.position_in(bounds);
+        // outside the pane only a release that ends its own drag matters: every pointer move
+        // in the window reached every pane and waited for its lock behind a parse chunk
+        let ends_drag = matches!(ev, mouse::Event::ButtonReleased(_))
+            && (st.reporting.is_some() || st.selecting);
+        if inside.is_none() && !ends_drag {
+            return (Status::Ignored, None);
+        }
         let mut s = self.shared.lock().unwrap();
         let mode = s.mode();
         // мышь TUI (claude/opencode включают режим) — Shift оставляет выделение нам
@@ -600,8 +618,15 @@ impl TerminalWidget {
                 }
                 // подсветка ссылки под курсором при зажатом Ctrl
                 let link = if st.mods.contains(self.mouse_mods) {
+                    // within one cell the link is the same: `link_at` builds strings and runs
+                    // a regex
+                    if st.link_cell == Some((col, row)) {
+                        return (Status::Ignored, None);
+                    }
+                    st.link_cell = Some((col, row));
                     s.link_at(row, col)
                 } else {
+                    st.link_cell = None;
                     None
                 };
                 if link != s.hover_link {
@@ -668,7 +693,9 @@ impl TerminalWidget {
                     let bytes = key.repeat(n as usize);
                     return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
                 }
-                s.scroll_display(ctrl.unwrap_or(lines * 3));
+                if !s.scroll_display(ctrl.unwrap_or(lines * 3)) {
+                    return (Status::Captured, None);
+                }
                 (Status::Captured, msg(TermWidgetMsg::Changed))
             }
             _ => (Status::Ignored, None),
@@ -867,6 +894,17 @@ mod tests {
         ));
         assert!(shared.lock().unwrap().hover_link.is_none());
         assert_eq!(gen(), g, "hover lives in the overlay");
+
+        // the wheel down at the bottom of the history moves nothing: no message, no frame (#376)
+        let down = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        assert!(send(&mut st, down, 1.0).is_none());
+        assert_eq!(gen(), g);
+        // a move outside the pane is not this pane's
+        let away = Cursor::Available(Point::new(-5.0, -5.0));
+        let (status, m) = w.handle::<TermWidgetMsg>(&mut st, moved(), bounds, away);
+        assert!(matches!(status, Status::Ignored) && m.is_none());
     }
 
     /// One `true` per real resize: a pane whose worker cannot take `pending_pty` (Backoff)
@@ -950,7 +988,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(160));
         assert!(s.expire_sync());
         assert_eq!(cell(&s), 'Y');
-        // BSU/ESU split across PTY chunks (the worker feeds 64 KiB pieces): state carries over
+        // BSU/ESU split across PTY chunks (the worker feeds `FEED_CHUNK` = 128 KiB pieces): state carries over
         for chunk in [&b"\x1b[?20"[..], b"26h\rZ", b"\x1b[?2", b"026"] {
             s.feed(chunk);
             assert_eq!(cell(&s), 'Y');
@@ -1056,6 +1094,8 @@ pub mod prof {
         busy_us: Vec<u64>,
     }
     static WIN: Mutex<Option<Win>> = Mutex::new(None);
+    /// Pane draws closer than this to the frame's first draw belong to that frame.
+    const SAME_FRAME: std::time::Duration = std::time::Duration::from_millis(4);
 
     /// с первого вызова (начало main)
     pub fn since_start() -> std::time::Duration {
@@ -1110,10 +1150,12 @@ pub mod prof {
             if let Some(k) = w.key.take() {
                 w.key_lat_us.push(now.duration_since(k).as_micros() as u64);
             }
+            // by frame (the first pane's draw), not by pane: several panes change in one frame
+            let cur = w.last_frame.unwrap_or(now);
             if let Some(p) = w.prev_draw.filter(|p| Some(*p) == w.last_changed) {
-                w.busy_us.push(now.duration_since(p).as_micros() as u64);
+                w.busy_us.push(cur.duration_since(p).as_micros() as u64);
             }
-            w.last_changed = Some(now);
+            w.last_changed = Some(cur);
         }
     }
 
@@ -1134,6 +1176,12 @@ pub mod prof {
             busy_us: Vec::new(),
         });
         if let Some(l) = w.last_frame {
+            // every pane's draw calls this: draws right after the frame's first one are the
+            // same window frame, or fps counted panes and max_gap measured between them.
+            // shortcut: grouped by time; count from the renderer if one frame ever takes longer
+            if now.duration_since(l) < SAME_FRAME {
+                return;
+            }
             w.max_gap_us = w.max_gap_us.max(now.duration_since(l).as_micros() as u64);
         }
         w.prev_draw = w.last_frame;

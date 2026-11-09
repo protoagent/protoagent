@@ -21,7 +21,6 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 | Assignment | `<dir>/.protoagent/assignments/<id>.json` | `Assignment` (`store.rs`): id, name, agent, agent_session_id, workdir, status `created\|running`, adhoc, args, prompt, worktree, branch, mem_max, role, run (шаг какого run), title, таймстампы |
 | Артефакты | `<dir>/.protoagent/assignments/<id>.extracted.json` | `{kind,text,url,first_seen,last_seen,count,hyper}`, cap 500 по last_seen |
 | Статистика | `<dir>/.protoagent/assignments/<id>.stats.json` | `runs: [{started, finished, exit_code, peak_mem_kb, out_bytes, cpu_ms, reason}]`, cap 50 |
-| Индекс | `~/.protoagent/index.json` | типизированный `Index{version, updated_at, assignments}`; flock на `index.lock` + tmp/rename |
 | Проект | `<dir>/.protoagent/project.json` | `{name, description}` |
 | Роли | `<dir>/.protoagent/roles.json` | `roles.rs` |
 | Pipelines | `<dir>/.protoagent/pipelines/*.toml` | спецификация, pipeline.md |
@@ -36,8 +35,8 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 
 Инварианты: валидация путей (canonicalize/is_dir/есть `.protoagent`), id = 8 hex, имена
 уникальны в папке (демон добавляет ` (2)`, если `unique_name`); запись — атомарная
-(уникальный tmp + fsync + rename); индекс — rebuildable (`index_reconcile`), никогда не
-единственный источник. Непарсящийся JSON-файл состояния не затирается — уходит в
+(уникальный tmp + fsync + rename); глобального индекса заданий нет — их список читается
+из папок проектов. Непарсящийся JSON-файл состояния не затирается — уходит в
 `<file>.bad` (`read_json_or_set_aside`). Пишет assignment-файлы только демон; клиенты
 читают `Store` и меняют через `core::client::daemon`.
 
@@ -142,11 +141,11 @@ running → `DaemonBuild::{Current,Updated,Stale}`), `new_assignment`, `open_ass
 
 ## Тесты
 
-- Unit: parse_size/wrap_command, совместимость индекса со старым форматом.
+- Unit: parse_size/wrap_command.
 - Интеграция (`tests/core_tests.rs`): слои профилей и запрет подмены проектом, detect
-  kinds, file-glob discovery, CRUD + индекс + reconcile, экстракция (классификация,
+  kinds, file-glob discovery, CRUD, экстракция (классификация,
   OSC 8 на границе кусков, длинная кириллица), заголовки claude, live_sessions,
-  usage/cgroup; `damaged_state.rs` — битый индекс уходит в `.bad`; `home_perms.rs` — 0700;
+  usage/cgroup; `damaged_state.rs` — битый файл состояния уходит в `.bad`; `home_perms.rs` — 0700;
   `nodes.rs` — `nodes.json`, имена и rename; `pipeline_*.rs` — разбор, фикстуры, автомат, метрики.
 - `core_tests::live_sessions_sees_parent_claude` выполняется только внутри Claude Code (ищет
   родительский `claude` в таблице процессов) и изредка падает в полном прогоне; отдельно проходит.

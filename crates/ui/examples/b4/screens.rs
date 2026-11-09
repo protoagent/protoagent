@@ -414,7 +414,7 @@ impl App {
                     row![
                         t("New session", T_BODY, FG_2),
                         select,
-                        icon_btn(GEAR, Msg::Noop),
+                        icon_btn(GEAR, Kind::Normal, Msg::Noop),
                         lsum,
                         space::horizontal(),
                         btn("Start", Kind::Primary, false, None, Msg::Noop)

@@ -294,9 +294,13 @@ pub fn open_project(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectStat
 impl ProjectState {
     /// Session statuses pushed by the daemon; peaks only grow.
     pub fn set_sessions(&mut self, sessions: &std::sync::Arc<Vec<SessionInfo>>) {
+        // the node's whole list: only this project's sessions get a peak, without a key per call
         for i in sessions.iter() {
-            let p = self.peaks.entry(i.name.clone()).or_default();
-            *p = (*p).max(i.peak_kb);
+            if let Some(p) = self.peaks.get_mut(&i.name) {
+                *p = (*p).max(i.peak_kb);
+            } else if self.assignments.iter().any(|a| a.id == i.name) {
+                self.peaks.insert(i.name.clone(), i.peak_kb);
+            }
         }
         self.daemon_status = std::sync::Arc::clone(sessions);
     }
@@ -531,8 +535,18 @@ mod tests {
         }]);
         let (mut p, mut q) = (ProjectState::default(), ProjectState::default());
         p.peaks.insert("a".into(), 9);
+        q.assignments.push(protoagent_core::store::Assignment {
+            id: "a".into(),
+            ..Default::default()
+        });
+        let mut other = ProjectState::default();
         p.set_sessions(&list);
         q.set_sessions(&list);
+        other.set_sessions(&list);
+        assert!(
+            other.peaks.is_empty(),
+            "another project's session gets no peak"
+        );
         assert!(
             std::sync::Arc::ptr_eq(&p.daemon_status, &list),
             "no copy per project"

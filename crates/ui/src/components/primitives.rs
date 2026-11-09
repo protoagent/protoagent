@@ -331,28 +331,25 @@ pub fn avatar<'a, M: 'a>(who: &str) -> Element<'a, M> {
 /// terminal glyph for `icon_btn`
 pub const ICON_TERM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2 1.5-2 1.5M8.5 10h3"/></svg>"##;
 
-/// 28 px square button with a 15 px SVG glyph tinted FG_2
-pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, msg: M) -> Element<'a, M> {
+/// "more" (horizontal kebab) glyph for `icon_btn`
+pub const ICON_MORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/></svg>"##;
+
+/// Square `H_CTL` button with a 18 px SVG glyph centred in it, themed by `kind` like `btn`.
+/// Use it for every icon-only button: a text glyph ("⋯") sits on the baseline, off centre.
+pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) -> Button<'a, M> {
+    let fg = btn_style(kind, button::Status::Active).text_color;
     button(
         container(
             svg(svg::Handle::from_memory(svg_src.as_bytes()))
-                .width(15)
-                .height(15)
-                .style(|_, _| svg::Style { color: Some(FG_2) }),
+                .width(18)
+                .height(18)
+                .style(move |_, _| svg::Style { color: Some(fg) }),
         )
         .center(H_CTL),
     )
     .padding(0)
-    .style(|_, s| button::Style {
-        background: matches!(s, button::Status::Hovered).then_some(Background::Color(HOVER)),
-        border: Border {
-            radius: R_M.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
+    .style(move |_, s| btn_style(kind, s))
     .on_press(msg)
-    .into()
 }
 
 /// thin neutral scrollbar (iced's default one takes the theme accent, a hue the system forbids)
