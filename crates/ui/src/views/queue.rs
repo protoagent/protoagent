@@ -252,7 +252,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
     };
     let right = row![
         mono(c.name.clone(), FG_3),
-        icon_btn(ICON_TERM, terminal.clone())
+        icon_btn(ICON_TERM, Kind::Normal, terminal.clone())
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);

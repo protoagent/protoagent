@@ -293,7 +293,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         row![
             t("New session", T_BODY, FG_2),
             agent,
-            icon_btn(GEAR, Msg::View(ViewMsg::OpenLaunch)),
+            icon_btn(GEAR, Kind::Normal, Msg::View(ViewMsg::OpenLaunch)),
             lsum,
             space::horizontal(),
             btn(

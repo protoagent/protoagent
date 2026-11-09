@@ -207,7 +207,7 @@ pub fn session_row<'a, M: Clone + 'a>(
             if let Some(l) = action_label(s.state) {
                 acts = acts.push(btn(l, Kind::Normal, true, None, cx.action));
             }
-            acts = acts.push(icon_btn(ICON_TERM, cx.terminal));
+            acts = acts.push(icon_btn(ICON_TERM, Kind::Normal, cx.terminal));
             let r = row![
                 m,
                 container(main).width(Length::Fill),
