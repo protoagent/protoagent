@@ -205,7 +205,7 @@ impl App {
                     &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
                     Some(session.clone()),
                 );
-                let refresh = self.refresh(&project);
+                let refresh = self.refresh_unpushed(&project);
                 let (i2, d) = (session.id.clone(), Daemon::for_node(&session.node));
                 perform(
                     move || {
@@ -222,7 +222,7 @@ impl App {
                     &format!("resume {name}: same agent session id"),
                     Some(session.clone()),
                 );
-                let refresh = self.refresh(&project);
+                let refresh = self.refresh_unpushed(&project);
                 let d = Daemon::for_node(&session.node);
                 let (path, i2) = (project.path, session.id.clone());
                 perform(
@@ -250,7 +250,7 @@ impl App {
                 if self.selected.as_ref().is_some_and(|(_, s)| *s == session) {
                     self.selected = None;
                 }
-                let refresh = self.refresh(&project);
+                let refresh = self.refresh_unpushed(&project);
                 let d = Daemon::for_node(&session.node);
                 let (path, id) = (project.path, session.id.clone());
                 perform(
@@ -291,7 +291,7 @@ impl App {
                 if self.selected.as_ref().is_some_and(|(_, s)| *s == session) {
                     self.selected = None;
                 }
-                let refresh = self.refresh(&project);
+                let refresh = self.refresh_unpushed(&project);
                 let d = Daemon::for_node(&session.node);
                 let (path, id) = (project.path, session.id);
                 perform(
@@ -324,7 +324,7 @@ impl App {
                     return Task::none();
                 }
                 self.modal = None;
-                let refresh = self.refresh(&project);
+                let refresh = self.refresh_unpushed(&project);
                 let a = self
                     .states
                     .get(&project)
@@ -346,7 +346,7 @@ impl App {
                 title,
             } => {
                 self.modal = None;
-                let refresh = self.refresh(&project);
+                let refresh = self.refresh_unpushed(&project);
                 let d = Daemon::for_node(&session.node);
                 let (path, id) = (project.path, session.id.clone());
                 perform(

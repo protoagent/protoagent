@@ -271,4 +271,22 @@ mod tests {
         let _ = app.handle_daemon(DaemonMsg::Sessions(other, Some(Vec::new())));
         assert!(app.reload_due());
     }
+
+    #[test]
+    fn an_action_on_a_pushing_node_leaves_the_refresh_to_the_push() {
+        let mut app = App::default();
+        let p = ProjectKey {
+            node: NodeId::local(),
+            path: "/w".into(),
+        };
+        app.screen = Screen::Project(p.clone());
+        // an old daemon (no generation) does not push: the action refreshes itself
+        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), Some(Vec::new())));
+        assert_eq!(app.refresh_unpushed(&p).units(), 1);
+        let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(NodeId::local(), 1));
+        assert_eq!(app.refresh_unpushed(&p).units(), 0);
+        // the push reloads only open projects
+        app.screen = Screen::Home;
+        assert_eq!(app.refresh_unpushed(&p).units(), 1);
+    }
 }
