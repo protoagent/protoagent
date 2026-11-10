@@ -20,7 +20,7 @@ Work as `/rust-engineer` and follow CLAUDE.md.
    `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`.
 6. Open the PR with `Closes #N` (or `Part of #N`): what changed, why, how it was checked.
    Comment the PR link in the issue.
-7. Remove the worktree and scratch files.
+7. Remove the worktree, its `CARGO_TARGET_DIR` (a per-worktree target is ~14 GB; the disk fills) and scratch files.
 
 ## Reflection (every pass, last step)
 
