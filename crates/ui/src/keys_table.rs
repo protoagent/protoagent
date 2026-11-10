@@ -316,6 +316,20 @@ impl Glyphs {
     }
 }
 
+/// Modifiers of the config form joined by `+` (`Ctrl+Shift`); `s` names the whole entry in errors.
+fn parse_mods(part: &str, s: &str) -> Result<Modifiers, String> {
+    let mut mods = Modifiers::empty();
+    for tok in part.split('+').filter(|t| !t.is_empty()) {
+        let m = MODS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(tok))
+            .map(|m| m.1)
+            .ok_or_else(|| format!("unknown modifier {tok:?} in {s:?}"))?;
+        mods |= m;
+    }
+    Ok(mods)
+}
+
 /// The modifiers alone, in `MODS` order (the Mac's ⌃⌥⇧⌘ too).
 fn mods_label(mods: Modifiers, g: Glyphs) -> String {
     let names = MODS
@@ -416,15 +430,7 @@ impl Chord {
             Some((m, k)) => (m, k),
             None => ("", s),
         };
-        let mut mods = Modifiers::empty();
-        for tok in mods_part.split('+').filter(|t| !t.is_empty()) {
-            let m = MODS
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(tok))
-                .map(|m| m.1)
-                .ok_or_else(|| format!("unknown modifier {tok:?} in {s:?}"))?;
-            mods |= m;
-        }
+        let mods = parse_mods(mods_part, s)?;
         let mut chars = key.chars();
         let key = match (chars.next(), chars.next()) {
             (Some(c), None) if !c.is_whitespace() => KeyName::Char(c.to_ascii_lowercase()),
@@ -608,6 +614,9 @@ pub struct KeysConfig {
     /// action id → its chords (`Chord::parse` form), replacing the preset's; `[]` unbinds
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bind: BTreeMap<String, Vec<String>>,
+    /// modifiers held for a link click and the wheel step (`Ctrl`, `Ctrl+Shift`); empty — the preset's
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mouse: String,
 }
 
 /// Two actions that one press would trigger in a shared context.
@@ -746,6 +755,20 @@ impl Keymap {
             ));
             k.set(back, preset.chords(back).to_vec());
             overridden.retain(|a| *a != back);
+        }
+        if !cfg.mouse.is_empty() {
+            match parse_mods(&cfg.mouse, &cfg.mouse) {
+                Ok(m) if m.is_empty() => {
+                    warnings.push("mouse: no modifier, kept the preset".into());
+                }
+                Ok(m) => {
+                    if m.contains(Modifiers::SHIFT) {
+                        warnings.push("mouse: Shift drag also selects text".into());
+                    }
+                    k.mouse = m;
+                }
+                Err(e) => warnings.push(format!("mouse: {e}, kept the preset")),
+            }
         }
         (k, warnings)
     }
@@ -1227,6 +1250,7 @@ mod tests {
                 .iter()
                 .map(|(id, c)| (id.to_string(), c.iter().map(|s| s.to_string()).collect()))
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -1309,6 +1333,33 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<KeysConfig>(&json).unwrap(), c);
         assert_eq!(serde_json::to_string(&KeysConfig::default()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn mouse_modifier_from_config() {
+        let mouse = |m: &str| {
+            let c = KeysConfig {
+                mouse: m.into(),
+                ..cfg("linux", &[])
+            };
+            Keymap::from_config(&c)
+        };
+        let (k, w) = mouse("Alt");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(k.mouse_mods(), Modifiers::ALT);
+        assert_eq!(k.mouse_label(), "Alt");
+        assert_eq!(k.with_glyphs(Glyphs::Mac).mouse_label(), "⌥");
+        let (k, w) = mouse("");
+        assert!(w.is_empty());
+        assert_eq!(k.mouse_mods(), Modifiers::CTRL);
+        for bad in ["Hyper", "+"] {
+            let (k, w) = mouse(bad);
+            assert_eq!(k.mouse_mods(), Modifiers::CTRL, "{bad}");
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
+        }
+        let (k, w) = mouse("Ctrl+Shift");
+        assert_eq!(k.mouse_mods(), Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(w[0].contains("Shift drag"), "{w:?}");
     }
 
     #[test]

@@ -434,6 +434,7 @@ mod tests {
                 keys: crate::keys_table::KeysConfig {
                     preset: "linux".into(),
                     bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -468,6 +469,7 @@ mod tests {
             keys: crate::keys_table::KeysConfig {
                 preset: "linux".into(),
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+                ..Default::default()
             },
         };
         assert_eq!(ui.prefs, want);
