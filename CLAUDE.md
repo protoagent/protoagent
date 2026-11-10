@@ -26,19 +26,27 @@ Learned by the issue-loop role; each one cost a review round.
 - **Tests.** Before changing a shape, grep the tests that pin it (e.g. `sheet_lists_the_b4_groups`
   is a design decision). Read how the code reports a thing before asserting it. `git commit` in
   tests needs `user.name`/`user.email` and `commit.gpgsign=false`. wgpu tests skip without an
-  adapter: run with `--nocapture` and check there is no "skipped" line.
+  adapter: run with `--nocapture` and check there is no "skipped" line. A regression test calls
+  the code that had the bug (a private fn: a unit test in its module), not only a new helper;
+  revert the fix line and see it fail.
 - **Protocol.** A new request is a variant + wire-shape test + server arm + client fn, with a
   fallback to the old request on `is_unknown_request` (remote daemons lag).
 - **Refactors.** Keep the original comparisons verbatim when extracting a helper (raw vs canonical
   path). After moving or removing a pub item or a file, `git grep` the whole tree: crates, docs
-  *and* `scripts/` (`ui-shots.sh` reads home files). When merging
+  *and* `scripts/` (`ui-shots.sh` reads home files); for a CLI command or request, grep its name
+  as a string too (`cli/tests` run it by name). When merging
   wrappers, keep any with a different wire shape; merged loops keep their early exit on error.
   A new field on a widely built struct: `S { f, ..S::new(..) }` at the one site that sets it.
   Moving code between files: check file-based audits (ui `theme.rs` `tokens_stay_in_their_owners`).
+  Moving work out of a lock: list everything the lock serialized, not just its stated purpose
+  (#371: two creates raced on one branch name), and keep it — e.g. reserve the name.
 - **Editing.** Edit rustfmt'd code on exact text, not with one-line `sed`. Insert a new item above
   its neighbour's *doc comment*, not above its `fn` line. Comments state only checked facts —
   no invented "why"; verify wording an issue proposes, too.
 - **Polls and caches.** Before slowing a poll, grep the integration tests for timing asserts on
-  that path. Key mtime caches on `(mtime, size)`.
+  that path. Key mtime caches on `(mtime, size)`; cache the parsed inputs, not a result that
+  also depends on time. Bound a cache by idle time, not by a count below one pass's working set
+  (a snapshot asks for every session at once: a smaller cap reparses them all each time).
 - **Messages.** Reusing a message for a new meaning: check its handler in every phase; prefer a
-  new variant. Send on the edge (a change), not on the level (a flag still set).
+  new variant. Send on the edge (a change), not on the level (a flag still set); a thread that
+  ends on a failed send then needs another exit (`tx.is_closed()`) while it sends nothing.

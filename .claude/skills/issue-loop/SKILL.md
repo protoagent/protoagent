@@ -45,6 +45,8 @@ its lessons wait for a human merge but already apply.
    same login, so every loop comment (taking, question, `PR (issue-loop): url`) carries
    `(issue-loop)`; jq `.comments[-1].body | test("issue-loop")`. A long list issue: do the
    stated priority, PR says "Part of #N" + what stays open — never `Closes` a partial.
+   Skip a partial issue whose rest a loop PR listed as needing its own change; an owner
+   comment there pointing at another issue is done in that issue's PR.
 2. zsh: cwd resets per Bash call (`cd <abs worktree> &&`); quote globs (`--include='*.rs'`).
 3. Cargo (one test filter per `cargo test`; a second one is silently taken as an arg):
    every call gets `timeout: 600000` (cold worktree > 2 min); tests always under
@@ -53,7 +55,8 @@ its lessons wait for a human merge but already apply.
    full run once; `cargo build --workspace --all-targets` after removals/moves.
 4. Scope: a bundle issue is fine whole if each item is local (one PR line per item).
    "Fix:" lines are suggestions — first read what the code already does; often a
-   constant or one call site is the whole fix. In the PR say why each skipped suggestion
+   constant or one call site is the whole fix; for a regression, check the fix against the
+   issue the code came from (#366 would bring #306 back). In the PR say why each skipped suggestion
    would only move the cost, add state, or be invasive; an item already fixed elsewhere
    (closed issue, earlier PR, main — check `git log -S`) is named and skipped.
    A tracking issue (a checklist of other issues, e.g. #254) is not a PR target: skip it.
@@ -64,12 +67,12 @@ its lessons wait for a human merge but already apply.
    in the docs and the PR, say so in the issue. UI audit issues: read the referenced mock
    and app PNGs (`git show <commit>:path > scratchpad`, then Read) — they often decide it;
    an unconfirmed finding explained by a later fix gets an analysis comment, no PR.
-   Moving code between files: grep the tests for file-based audits (ui `theme.rs`
-   `tokens_stay_in_their_owners` lists allowed files per token).
 5. Incremental parsers: checkpoint at complete records, tail/end logic on a clone; test
    against a full read at several cuts.
 6. PR flow: claim only what was run ("by reading" otherwise); `url=$(gh pr create ..)`
    then `gh issue comment N --body "PR (issue-loop): $url"`; note overlaps with other open PRs.
+   `origin/main` already failing a gate (`cargo fmt --check`): fix it in a separate commit,
+   or cherry-pick that commit from an open PR that has it (identical hunks merge clean).
 7. Project-wide lessons (tests, protocol, refactors, editing, polls, messages) live in
    CLAUDE.md "Engineering lessons"; new ones of that kind go there via a PR note.
 
