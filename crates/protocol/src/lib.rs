@@ -907,4 +907,28 @@ mod frame_tests {
         assert!(binary);
         assert_eq!(back, payload);
     }
+
+    /// Records the slices of each vectored write; a plain `write` is a test failure.
+    struct Slices(Vec<usize>);
+
+    impl Write for Slices {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("write_frame must not glue the frame into one buffer");
+        }
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            self.0.push(bufs.len());
+            Ok(bufs.iter().map(|b| b.len()).sum())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Header and payload go out as two slices of one writev, without a copied frame.
+    #[test]
+    fn write_frame_sends_header_and_payload_in_one_writev() {
+        let mut w = Slices(Vec::new());
+        write_frame(&mut w, b"payload", false).unwrap();
+        assert_eq!(w.0, [2]);
+    }
 }

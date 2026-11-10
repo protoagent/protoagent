@@ -1002,3 +1002,25 @@ pub fn transcript_files(path: &std::path::Path) -> Vec<PathBuf> {
 pub fn transcript_artifacts(path: &std::path::Path) -> Vec<Artifact> {
     Transcript::default().update(path)
 }
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    /// A folder's `owner/repo` is kept within `REPOS_TTL` and asked again after it.
+    #[test]
+    fn repos_cache_expires_after_its_ttl() {
+        let file = std::env::temp_dir().join(format!("pa-repos-ttl-{}.jsonl", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let file = file.as_path();
+        let mut t = Transcript::default();
+        t.update(file);
+        t.scan.repos.insert("/w".into(), Some("acme/app".into()));
+        t.update(file);
+        assert!(t.scan.repos.contains_key("/w"), "fresh entry kept");
+        t.repos_at = std::time::Instant::now().checked_sub(REPOS_TTL * 2);
+        t.update(file);
+        assert!(t.scan.repos.is_empty(), "expired entry dropped");
+        let _ = std::fs::remove_file(file);
+    }
+}

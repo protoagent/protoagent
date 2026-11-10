@@ -201,6 +201,15 @@ struct Worker {
     opened: std::time::Instant,
 }
 
+/// A Gap: the full tail follows, so the screen is reset right away, before the next feed;
+/// the pane's own state (size, focus, visibility, pending resize) stays.
+fn on_gap(restoring: &mut Option<(u64, bool)>, shared: &Mutex<TermShared>) {
+    if let Some((_, gap)) = restoring {
+        *gap = true;
+    }
+    shared.lock().unwrap().reset();
+}
+
 /// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
 fn worker_loop(
     daemon: Daemon,
@@ -340,13 +349,7 @@ impl Worker {
                         let _ = tx.send(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
                     }
                 }
-                Ok(Some(AttachEvent::Gap { .. })) => {
-                    if let Some((_, gap)) = &mut self.restoring {
-                        *gap = true;
-                    }
-                    // дальше полный хвост; сброс тут же — до следующего feed
-                    shared.lock().unwrap().reset();
-                }
+                Ok(Some(AttachEvent::Gap { .. })) => on_gap(&mut self.restoring, shared),
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
                     let _ = tx.send(Msg::Term(TermMsg::Conn(
                         key.clone(),
@@ -620,6 +623,30 @@ mod tests {
         };
         assert!(matches!(w.exited("stopped"), Phase::Done));
         assert_eq!(shared.lock().unwrap().pending_pty, None);
+    }
+
+    #[test]
+    fn a_gap_resets_the_screen_but_keeps_the_pane() {
+        let shared = Mutex::new(TermShared::new(10, 3));
+        {
+            let mut s = shared.lock().unwrap();
+            s.feed(b"X");
+            (s.focused, s.visible, s.pending_pty) = (false, false, Some((12, 4)));
+        }
+        let mut restoring = Some((5, false));
+        on_gap(&mut restoring, &shared);
+        assert_eq!(restoring, Some((5, true)));
+        let s = shared.lock().unwrap();
+        let origin = alacritty_terminal::index::Point::new(
+            alacritty_terminal::index::Line(0),
+            alacritty_terminal::index::Column(0),
+        );
+        assert_eq!(s.term.grid()[origin].c, ' ', "screen reset");
+        assert_eq!(
+            (s.focused, s.visible, s.pending_pty),
+            (false, false, Some((12, 4)))
+        );
+        assert_eq!((s.cols(), s.rows()), (10, 3));
     }
 
     #[test]

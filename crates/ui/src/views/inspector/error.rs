@@ -62,6 +62,15 @@ pub(crate) fn tail_stale(held: &(String, Vec<(String, bool)>), key: &str, tries:
     held.0 != key || (held.1.is_empty() && tries < TAIL_TRIES)
 }
 
+/// The read count after one more read of `key`: a new run starts counting again.
+fn next_tries(held: &str, key: &str, tries: u8) -> u8 {
+    if held != key {
+        1
+    } else {
+        tries + 1
+    }
+}
+
 /// Screen rows → the error block's lines (text, bold), blank rows around them dropped.
 pub(crate) fn tail_lines(rows: Vec<protoagent_protocol::ScreenLine>) -> Vec<(String, bool)> {
     let lines: Vec<(String, bool)> = rows
@@ -95,10 +104,7 @@ impl App {
             return Task::none();
         }
         let (name, d) = (a.id.clone(), crate::Daemon::for_node(&p.key().node));
-        if self.insp_tail.0 != key {
-            self.insp_tail_tries = 0;
-        }
-        self.insp_tail_tries += 1;
+        self.insp_tail_tries = next_tries(&self.insp_tail.0, &key, self.insp_tail_tries);
         self.insp_tail = (key.clone(), Vec::new());
         crate::perform(
             move || {
@@ -132,6 +138,12 @@ mod tests {
         );
         let got = ("s@1".to_string(), vec![("boom".to_string(), false)]);
         assert!(!tail_stale(&got, "s@1", 1));
+    }
+
+    #[test]
+    fn a_new_run_resets_the_read_count() {
+        assert_eq!(next_tries("s@1", "s@1", TAIL_TRIES), TAIL_TRIES + 1);
+        assert_eq!(next_tries("s@1", "s@2", TAIL_TRIES), 1);
     }
 
     #[test]

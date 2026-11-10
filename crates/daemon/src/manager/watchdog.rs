@@ -123,11 +123,7 @@ impl Manager {
                             info.scope = scope.map(|p| p.display().to_string()).unwrap_or_default();
                             // обход дерева дорогой — раз в 10 с и без блокировок
                             if tick % 10 == 0 && !info.agent_session_id.is_empty() {
-                                let dir = protoagent_core::stats::claude_tmp_dir(
-                                    info.cwd(),
-                                    &info.agent_session_id,
-                                );
-                                tmp_jobs.push((Arc::clone(s), dir));
+                                tmp_jobs.push((Arc::clone(s), claude_tmp_dir(&info)));
                             }
                             // a worktree may hold a build dir: walk it once a minute
                             if tick % 60 == 0 && !info.cwd.is_empty() {
@@ -135,11 +131,7 @@ impl Manager {
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                let t = protoagent_core::detect::claude_transcript(
-                                    &s.detect_dir,
-                                    info.cwd(),
-                                    &info.agent_session_id,
-                                );
+                                let t = transcript(&s.detect_dir, &info);
                                 let dir = protoagent_core::paths::claude_subagents_dir(&t);
                                 sub_jobs.push((Arc::clone(s), dir));
                                 if tick % 10 == 0 {
@@ -230,9 +222,38 @@ fn cached_loop_scan(
     scan
 }
 
+/// Claude's tmp dir of a session: under its cwd (a worktree), not the assignment workdir.
+fn claude_tmp_dir(info: &SessionInfo) -> PathBuf {
+    protoagent_core::stats::claude_tmp_dir(info.cwd(), &info.agent_session_id)
+}
+
+/// A session's transcript under its profile's `detect.dir`, in its cwd.
+fn transcript(detect_dir: &str, info: &SessionInfo) -> PathBuf {
+    protoagent_core::detect::claude_transcript(detect_dir, info.cwd(), &info.agent_session_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_paths_follow_the_session_cwd_and_detect_dir() {
+        let info = SessionInfo {
+            workdir: "/w".into(),
+            cwd: "/w/.worktrees/a".into(),
+            agent_session_id: "sid".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            claude_tmp_dir(&info),
+            protoagent_core::stats::claude_tmp_dir("/w/.worktrees/a", "sid")
+        );
+        assert_eq!(
+            transcript("/cfg/{dir_dash}", &info),
+            protoagent_core::detect::claude_transcript("/cfg/{dir_dash}", "/w/.worktrees/a", "sid")
+        );
+        assert!(transcript("/cfg/{dir_dash}", &info).starts_with("/cfg/"));
+    }
 
     #[test]
     fn loop_scan_is_reread_only_on_a_new_mtime_or_len() {

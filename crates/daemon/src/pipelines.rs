@@ -621,3 +621,39 @@ fn step_assignment(s: &StepRun) -> Option<String> {
         StepState::Pending | StepState::Gate { .. } => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tick that changes only `now` leaves run.json untouched; a real change writes it.
+    #[test]
+    fn an_idle_tick_leaves_run_json_untouched() {
+        let home = std::env::temp_dir().join(format!("pa-engine-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut e = Engine::new(Arc::new(Manager::new(
+            home.clone(),
+            std::process::id() as i32,
+        )));
+        let json = r#"{
+          "v": 1, "id": "r1",
+          "pipeline": {"name": "check", "step": [{"id": "test", "run": "true"}]},
+          "roles": [], "workdir": "/p", "state": "running", "cursor": 0,
+          "steps": [{"attempt": 0, "state": "pending"}],
+          "history": [], "created_at": "2026-11-05T10:00:00Z"
+        }"#;
+        let mut run: Run = serde_json::from_str(json).unwrap();
+        let path = home.join("run.json");
+        e.save(&path, run.clone());
+        assert!(path.exists(), "a new run is written");
+        std::fs::remove_file(&path).unwrap();
+        run.now = "2026-11-05T10:00:01Z".into();
+        e.save(&path, run.clone());
+        assert!(!path.exists(), "only `now` changed: not written");
+        run.cursor = 1;
+        e.save(&path, run);
+        assert!(path.exists(), "a real change is written");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

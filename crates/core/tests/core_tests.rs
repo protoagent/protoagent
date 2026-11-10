@@ -745,6 +745,21 @@ fn transcript_proves_prs_by_what_the_session_did() {
         "{}",
         false,
     ));
+    // the other PR-number spellings of `CALL_KEYS`
+    l.extend(tool(
+        "l",
+        "mcp__github__list_pull_request_comments",
+        serde_json::json!({"owner":"acme","repo":"app","pullNumber":9}),
+        "[]",
+        false,
+    ));
+    l.extend(tool(
+        "m",
+        "mcp__github__update_pull_request",
+        serde_json::json!({"owner":"acme","repo":"app","number":10}),
+        "{}",
+        false,
+    ));
     let got: Vec<(String, bool)> = urls(&l).into_iter().map(|(_, u, c)| (u, c)).collect();
     assert_eq!(
         got,
@@ -757,6 +772,8 @@ fn transcript_proves_prs_by_what_the_session_did() {
             (pr(6), false),
             (pr(7), true),
             (pr(8), false),
+            (pr(9), false),
+            (pr(10), false),
         ]
     );
 }
