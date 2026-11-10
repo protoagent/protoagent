@@ -30,7 +30,8 @@ Learned by the issue-loop role; each one cost a review round.
 - **Protocol.** A new request is a variant + wire-shape test + server arm + client fn, with a
   fallback to the old request on `is_unknown_request` (remote daemons lag).
 - **Refactors.** Keep the original comparisons verbatim when extracting a helper (raw vs canonical
-  path). After moving or removing a pub item, grep the crates *and* the docs. When merging
+  path). After moving or removing a pub item or a file, `git grep` the whole tree: crates, docs
+  *and* `scripts/` (`ui-shots.sh` reads home files). When merging
   wrappers, keep any with a different wire shape; merged loops keep their early exit on error.
   A new field on a widely built struct: `S { f, ..S::new(..) }` at the one site that sets it.
   Moving code between files: check file-based audits (ui `theme.rs` `tokens_stay_in_their_owners`).
