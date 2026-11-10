@@ -24,7 +24,7 @@ A red GitHub CI does not count while Actions does not run (billing): local check
    the failed CI is the only blocker), then `git fetch` and check the next PR on the new main.
    Otherwise comment the concrete problems (`file:line`) in the PR and do not merge.
 5. Skip a PR that has your earlier comment and no new commits since.
-6. Write a summary: merged / declined and why. Remove the worktree and scratch files.
+6. Write a summary: merged / declined and why. Remove the worktree, its `CARGO_TARGET_DIR` (~14 GB each; the disk fills) and scratch files.
 
 ## Never
 
