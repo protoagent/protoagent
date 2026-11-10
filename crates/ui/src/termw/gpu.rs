@@ -370,7 +370,6 @@ impl Geo {
     ) -> (Vec<u8>, u32) {
         let mut out = Vec::with_capacity(glyphs.size_hint().0 * GLYPH as usize);
         let mut count = 0;
-        let n = atlas.size as f32;
         for g in glyphs {
             let cell = [
                 self.sx(g.x),
@@ -397,13 +396,14 @@ impl Geo {
                 (e, [x0, y0, x0 + e.w as f32, y0 + e.h as f32])
             };
             push_f32(&mut out, &self.ndc(quad[0], quad[1], quad[2], quad[3]));
+            // atlas pixels, not 0..1: they stay valid when the atlas grows (#363)
             push_f32(
                 &mut out,
                 &[
-                    e.u as f32 / n,
-                    e.v as f32 / n,
-                    (e.u + e.w) as f32 / n,
-                    (e.v + e.h) as f32 / n,
+                    e.u as f32,
+                    e.v as f32,
+                    (e.u + e.w) as f32,
+                    (e.v + e.h) as f32,
                 ],
             );
             push_f32(&mut out, &premul(g.color, self.linear));
@@ -452,23 +452,7 @@ impl shader::Primitive for GridPrimitive {
         // same content, size and scale: frame buffers are already right
         if pane.key != Some(key) || pane.atlas_epoch != epoch {
             let rects = geo.rects(&self.frame.rects);
-            let mut start = epoch;
-            let (mut glyphs, mut count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
-            // the atlas overflowed and was cleared mid-frame: a bigger one holds this pane and
-            // the others, so they stop evicting each other every frame (#306)
-            while p.atlas.epoch != start && p.atlas.size < p.atlas.max {
-                p.atlas.grow(device);
-                start = p.atlas.epoch;
-                (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
-            }
-            // overflowed at the largest size: uvs above may point at reused space. One more
-            // pass on the cleared atlas; if the pane alone does not fit, the glyphs past the
-            // end are dropped instead of clearing again (#212)
-            if p.atlas.epoch != start {
-                p.atlas.no_clear = true;
-                (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
-                p.atlas.no_clear = false;
-            }
+            let (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
             let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
             pane.rects.write(device, queue, &rects, RECT);
             pane.glyphs.write(device, queue, &glyphs, GLYPH);
@@ -487,7 +471,6 @@ impl shader::Primitive for GridPrimitive {
             pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
             pane.cursor_rect_count = self.cursor.len as u32;
             pane.cursor_glyph_count = count;
-            // the cursor glyph may have cleared the atlas: then the next draw rebuilds both
             pane.cursor_drawn = Some(drawn);
         }
         super::prof::add(&super::prof::PREP_NS, t_prep);
@@ -618,8 +601,8 @@ impl PaneBufs {
 // ——— glyph atlas ———
 
 /// Starting side: 1024² RGBA = 4 MB; four busy panes used ~400 glyphs. A frame that
-/// overflows it doubles the texture (up to `ATLAS_MAX`) instead of clearing it every frame
-/// (#306); it never shrinks.
+/// overflows it right after a clear doubles the texture (up to `ATLAS_MAX`) instead of
+/// clearing it every frame (#306); it never shrinks.
 const ATLAS: u32 = 1024;
 /// 4096² RGBA = 64 MB, or the device's limit if lower.
 const ATLAS_MAX: u32 = 4096;
@@ -636,9 +619,11 @@ struct Entry {
     color: bool,
 }
 
-/// Shelf-packed RGBA atlas; full → cleared and refilled with what is visible (rare: a
-/// terminal uses a few hundred glyphs).
+/// Shelf-packed RGBA atlas; full of old glyphs → cleared at the end of the frame and refilled
+/// with what is visible (rare: a terminal uses a few hundred glyphs).
 struct Atlas {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     /// what `grow` rebuilds the bind group with
@@ -663,9 +648,12 @@ struct Atlas {
     scaler: swash::scale::ScaleContext,
     /// bumps on every clear; panes rebuild uvs
     epoch: u64,
-    /// a full atlas drops new glyphs instead of clearing: the retry pass of `prepare`
-    no_clear: bool,
-    /// the last `alloc` was refused by `no_clear`: that glyph is not cached as missing
+    /// cleared and not yet through a whole frame: an overflow now is real, not old glyphs (#366)
+    fresh: bool,
+    /// an overflow of old glyphs: `Pipeline::trim` clears after the frame. Never mid-frame:
+    /// panes prepared earlier in the frame still draw with their uvs (#363)
+    clear_due: bool,
+    /// the last `alloc` was refused for space: that glyph is not cached as missing
     refused: bool,
 }
 
@@ -680,12 +668,26 @@ impl Atlas {
         }
     }
 
-    /// A texture twice the side, empty: every pane rebuilds its uvs (`epoch`).
-    fn grow(&mut self, device: &wgpu::Device) {
+    /// A texture twice the side with the old one copied in: uvs are in pixels, so every
+    /// entry and every pane's buffer stays valid.
+    fn grow(&mut self) {
+        let old = self.size;
         self.size = (self.size * 2).min(self.max);
-        (self.texture, self.bind_group) =
-            atlas_texture(device, &self.layout, &self.sampler, self.size);
-        self.clear();
+        let (texture, bind_group) =
+            atlas_texture(&self.device, &self.layout, &self.sampler, self.size);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(
+            self.texture.as_image_copy(),
+            texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: old,
+                height: old,
+                depth_or_array_layers: 1,
+            },
+        );
+        // pending `write_texture`s into the old texture run before this submission
+        self.queue.submit([enc.finish()]);
+        (self.texture, self.bind_group) = (texture, bind_group);
     }
 
     fn clear(&mut self) {
@@ -694,6 +696,8 @@ impl Atlas {
         self.boxes.clear();
         (self.shelf_x, self.shelf_y, self.shelf_h) = (0, 0, 0);
         self.epoch += 1;
+        self.fresh = true;
+        self.clear_due = false;
     }
 
     fn get(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
@@ -862,8 +866,9 @@ impl Atlas {
         );
     }
 
-    /// Next free spot on the current shelf; a new shelf when the row is full; clear when the
-    /// texture is full, unless `no_clear`.
+    /// Next free spot on the current shelf; a new shelf when the row is full. A full texture
+    /// grows if it was just cleared (the visible glyphs need it); otherwise the glyph is
+    /// refused and the atlas is cleared after the frame.
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         let (w1, h1) = (w + 1, h + 1); // 1px gutter between glyphs
         if w1 > self.size || h1 > self.size {
@@ -874,11 +879,14 @@ impl Atlas {
             (self.shelf_x, self.shelf_h) = (0, 0);
         }
         if self.shelf_y + h1 > self.size {
-            if self.no_clear {
+            if !self.fresh || self.size == self.max {
                 self.refused = true;
+                // at the largest size a fresh atlas holds what fits; clearing would only repeat
+                self.clear_due |= !self.fresh;
                 return None;
             }
-            self.clear();
+            // the new shelf starts below the old texture: it fits, h1 <= old size
+            self.grow();
         }
         let at = (self.shelf_x, self.shelf_y);
         self.shelf_x += w1;
@@ -966,7 +974,7 @@ fn glyph_vs(
 
 @fragment
 fn glyph_fs(o: GlyphOut) -> @location(0) vec4<f32> {
-    let s = textureSample(atlas, atlas_sampler, o.uv);
+    let s = textureSample(atlas, atlas_sampler, o.uv / vec2<f32>(textureDimensions(atlas)));
     if (o.flags > 0.5) {
         // color glyph (emoji): straight alpha in the atlas
         return vec4(s.rgb * s.a, s.a);
@@ -1033,7 +1041,9 @@ fn atlas_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1056,7 +1066,7 @@ fn atlas_texture(
 }
 
 impl shader::Pipeline for Pipeline {
-    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("term"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -1120,6 +1130,8 @@ impl shader::Pipeline for Pipeline {
                 &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32],
             ),
             atlas: Atlas {
+                device: device.clone(),
+                queue: queue.clone(),
                 texture,
                 bind_group,
                 layout: bind_layout,
@@ -1137,7 +1149,8 @@ impl shader::Pipeline for Pipeline {
                 baseline: 0.0,
                 scaler: swash::scale::ScaleContext::new(),
                 epoch: 0,
-                no_clear: false,
+                fresh: false,
+                clear_due: false,
                 refused: false,
             },
             panes: HashMap::new(),
@@ -1147,6 +1160,13 @@ impl shader::Pipeline for Pipeline {
 
     fn trim(&mut self) {
         self.panes.retain(|_, p| std::mem::take(&mut p.used));
+        let a = &mut self.atlas;
+        a.fresh = false;
+        // every pane rebuilds on the next frame (`epoch`); an idle window gets one from the
+        // app's 2 s Tick, since any message redraws
+        if a.clear_due {
+            a.clear();
+        }
     }
 }
 
@@ -1454,8 +1474,8 @@ mod tests {
         );
     }
 
-    /// A glyph refused by the `no_clear` retry pass is not cached as missing: it shows once
-    /// the atlas has room again (#305). Skipped without a wgpu adapter.
+    /// A glyph refused for space is not cached as missing: it shows once the atlas has room
+    /// again (#305). Skipped without a wgpu adapter.
     #[test]
     fn a_glyph_refused_for_space_is_not_cached_as_missing() {
         let Some((_, queue, mut pipeline)) = gpu() else {
@@ -1463,17 +1483,42 @@ mod tests {
         };
         let atlas = &mut pipeline.atlas;
         atlas.set_scale(1.0);
-        // full, and the retry pass may not clear it
+        // full of old glyphs: refused now, cleared after the frame (#366)
+        atlas.fresh = false;
         atlas.shelf_y = atlas.size;
-        atlas.no_clear = true;
+        let epoch = atlas.epoch;
         assert!(atlas.get(&queue, 'a', Style::Regular).is_none());
         assert!(atlas.get_box(&queue, '─', 8, 16, 1).is_none());
         assert!(atlas.ascii[Style::Regular as usize]['a' as usize].is_none());
         assert!(!atlas.entries.contains_key(&('a', Style::Regular)));
         assert!(!atlas.boxes.contains_key(&('─', 8, 16)));
-        // the next normal frame clears the full atlas and gets the glyph
-        atlas.no_clear = false;
+        assert_eq!(atlas.size, ATLAS, "old glyphs do not grow the atlas (#366)");
+        assert_eq!(atlas.epoch, epoch, "no clear mid-frame (#363)");
+        assert!(atlas.clear_due);
+        // the end of the frame clears the atlas and the next frame gets the glyph
+        shader::Pipeline::trim(&mut pipeline);
+        let atlas = &mut pipeline.atlas;
+        assert_eq!(atlas.epoch, epoch + 1);
         assert!(atlas.get(&queue, 'a', Style::Regular).is_some());
+    }
+
+    /// An overflow right after a clear grows the atlas by copying: entries keep their pixel
+    /// uvs and no pane has to rebuild (#363). Skipped without a wgpu adapter.
+    #[test]
+    fn growth_keeps_the_glyphs_in_place() {
+        let Some((_, queue, mut pipeline)) = gpu() else {
+            return;
+        };
+        let atlas = &mut pipeline.atlas;
+        atlas.set_scale(1.0);
+        let a = atlas.get(&queue, 'a', Style::Regular).expect("a");
+        let epoch = atlas.epoch;
+        atlas.shelf_y = atlas.size;
+        assert!(atlas.get(&queue, 'b', Style::Regular).is_some());
+        assert_eq!(atlas.size, 2 * ATLAS, "grew");
+        assert_eq!(atlas.epoch, epoch, "no rebuild");
+        let kept = atlas.get(&queue, 'a', Style::Regular).expect("a");
+        assert_eq!((kept.u, kept.v), (a.u, a.v));
     }
 
     /// One pane whose unique glyphs exceed the atlas: `prepare` cleared it and recursed
@@ -1519,13 +1564,14 @@ mod tests {
         for _ in 0..2 {
             prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
         }
-        // one clear for the first scale, one for the overflow
-        assert!(
-            pipeline.atlas.epoch >= 2,
-            "the screen must overflow the atlas"
-        );
+        // the glyphs past the end are dropped, not cleared for again (#212)
+        assert_eq!(pipeline.atlas.epoch, 1, "one clear, for the first scale");
         let pane = pipeline.panes.values().next().expect("pane");
         assert!(pane.glyph_count > 0);
+        assert!(
+            pane.glyph_count < (cols / 2 * rows) as u32,
+            "the screen must overflow the atlas"
+        );
 
         // with room to grow the same screen fits a bigger atlas, and new output no longer
         // clears it on every rebuild (#306, #331)
