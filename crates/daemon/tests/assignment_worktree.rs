@@ -126,4 +126,33 @@ fn worktree_per_assignment() {
     let gone = delete_assignment(&mut conn, &wd, &done.id).unwrap();
     assert_eq!(gone.worktree, done.worktree, "kept: {gone:?}");
     assert!(dw.join("feature").exists());
+
+    // two creates of one name at once: git runs outside the lock, yet each gets its own name
+    // and worktree (the first one's name is reserved until it is saved)
+    let twins: Vec<_> = (0..2)
+        .map(|_| {
+            let (sock, wd) = (sock.clone(), wd.clone());
+            std::thread::spawn(move || {
+                let mut c = Connection::connect_to(&sock).unwrap();
+                let spec = NewAssignment {
+                    name: "twin".into(),
+                    agent: "probe".into(),
+                    worktree: true,
+                    unique_name: true,
+                    ..Default::default()
+                };
+                new_assignment(&mut c, &wd, spec, false, None).unwrap()
+            })
+        })
+        .collect();
+    let mut names: Vec<String> = twins
+        .into_iter()
+        .map(|t| {
+            let a = t.join().unwrap();
+            assert!(Path::new(&a.worktree).is_dir(), "{a:?}");
+            a.name
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["twin", "twin (2)"]);
 }

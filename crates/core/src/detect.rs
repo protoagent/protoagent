@@ -262,6 +262,46 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     out
 }
 
+/// Titles of the given conversations, each `(cwd, session id)`, as `(session id, title)`:
+/// one stat per Claude transcript, one query for opencode. Unknown or untitled ones are left out.
+pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
+    match profile.detect.kind {
+        DetectKind::FileGlob => sessions
+            .iter()
+            .filter_map(|&(cwd, id)| {
+                let path = claude_transcript(&profile.detect.dir, cwd, id);
+                let mt = std::fs::metadata(&path).ok()?.modified().ok()?;
+                let mtime_ns = mt.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i64;
+                Some((id.to_string(), jsonl_title(&path, mtime_ns)?))
+            })
+            .collect(),
+        DetectKind::Sqlite => opencode_titles(&profile.detect.db, sessions),
+        _ => Vec::new(),
+    }
+}
+
+fn opencode_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout=2000");
+    let marks = vec!["?"; sessions.len()].join(",");
+    let q = format!("SELECT id, COALESCE(title, '') FROM session WHERE id IN ({marks})");
+    let Ok(mut stmt) = conn.prepare(&q) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(sessions.iter().map(|&(_, id)| id)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
+    rows.map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
 fn opencode_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     let Ok(conn) =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -287,31 +327,39 @@ fn opencode_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     rows.map(|it| it.flatten().collect()).unwrap_or_default()
 }
 
+/// A title `jsonl_title` has not been asked for in this long is dropped when another one is
+/// added: a long-lived daemon otherwise holds every transcript it ever saw. By idle time, not by
+/// count: the history list asks for every conversation of a folder at once.
+const TITLE_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Заголовок разговора Claude: customTitle › aiTitle › первый настоящий запрос.
 /// None: no title and no request in the conversation. Cached by mtime:
 /// файлы бывают по десяткам МБ, а UI спрашивает каждые 2 с.
 fn jsonl_title(path: &std::path::Path, mtime_ns: i64) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::Mutex;
-    /// путь → (mtime, заголовок)
-    type TitleCache = HashMap<std::path::PathBuf, (i64, Option<String>)>;
+    use std::time::Instant;
+    /// путь → (mtime, заголовок, last asked)
+    type TitleCache = HashMap<std::path::PathBuf, (i64, Option<String>, Instant)>;
     static CACHE: Mutex<Option<TitleCache>> = Mutex::new(None);
-    if let Some((m, t)) = CACHE
+    if let Some((m, t, used)) = CACHE
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
-        .get(path)
+        .get_mut(path)
     {
         if *m == mtime_ns {
+            *used = Instant::now();
             return t.clone();
         }
     }
     let t = read_jsonl_title(path);
-    CACHE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(path.to_path_buf(), (mtime_ns, t.clone()));
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(path) {
+        cache.retain(|_, e| e.2.elapsed() < TITLE_IDLE);
+    }
+    cache.insert(path.to_path_buf(), (mtime_ns, t.clone(), Instant::now()));
     t
 }
 

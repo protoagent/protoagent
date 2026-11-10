@@ -132,19 +132,40 @@ pub struct HistoryItem {
 }
 
 /// `<workdir>/.protoagent/runs/*/run.json`, newest first; a damaged file is skipped and logged.
+/// Parsed runs are cached by `(mtime, len)`: every snapshot lists them, few of them change.
 pub fn list(workdir: &std::path::Path) -> Vec<Run> {
-    let Ok(rd) = std::fs::read_dir(workdir.join(".protoagent/runs")) else {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    type Cache = HashMap<PathBuf, ((std::time::SystemTime, u64), Run)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    let dir = workdir.join(".protoagent/runs");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    let mut seen = Vec::new();
     let mut v: Vec<Run> = rd
         .filter_map(|e| {
             let path = e.ok()?.path().join("run.json");
+            let md = std::fs::metadata(&path).ok()?;
+            let stamp = (md.modified().ok()?, md.len());
+            seen.push(path.clone());
+            if let Some((s, run)) = cache.get(&path) {
+                if *s == stamp {
+                    return Some(run.clone());
+                }
+            }
             let text = std::fs::read_to_string(&path).ok()?;
-            serde_json::from_str(&text)
+            let run: Run = serde_json::from_str(&text)
                 .map_err(|e| eprintln!("[pipeline] {} skipped: {e}", path.display()))
-                .ok()
+                .ok()?;
+            cache.insert(path, (stamp, run.clone()));
+            Some(run)
         })
         .collect();
+    // removed runs leave the cache; other projects' entries stay
+    cache.retain(|p, _| !p.starts_with(&dir) || seen.contains(p));
     v.sort_by_key(|r| std::cmp::Reverse(crate::time::secs(&r.created_at)));
     v
 }

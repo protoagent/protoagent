@@ -19,7 +19,8 @@ rfd (диалог папки)
 - `core/src/budgets.rs` — режим определяется в рантайме: нет `/sys/fs/cgroup`,
   `systemd-run`, `prlimit` → `BudgetMode::None`. Кода под macOS не нужно.
 - `stats::own_scope`, `stats::cgroup_usage` — читают `/proc`/`/sys/fs/cgroup`, на macOS
-  возвращают `None`, вызывающий код уходит в ветку «по sid».
+  возвращают `None` (`own_scope` — сразу, без попыток открыть `/proc`), вызывающий код уходит
+  в ветку «по sid».
 - `stats::claude_tmp_dir` — `std::env::temp_dir()`, на macOS это `$TMPDIR`
   (`/var/folders/…/T/`); совпадает с папкой Claude, только если Claude тоже берёт
   `os.tmpdir()` — проверить.

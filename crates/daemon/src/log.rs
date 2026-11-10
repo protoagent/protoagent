@@ -92,10 +92,16 @@ impl RotatingLog {
             self.archived = self.archived.saturating_sub(md.len());
         }
         // the active segment becomes `.log.1`
-        self.archived += self.written;
+        if self.keep > 0 {
+            self.archived += self.written;
+        }
         // сдвиг: 2 → удалить, 1 → 2, 0 → 1, новый 0
         for g in (0..self.keep as u64).rev() {
             let _ = std::fs::rename(self.segment_name(g), self.segment_name(g + 1));
+        }
+        if self.keep == 0 {
+            // nothing renamed it away and `open` appends: delete it (counted in `dropped` above)
+            let _ = std::fs::remove_file(self.segment_name(0));
         }
         self.written = 0;
         let _ = self.open();
@@ -229,6 +235,23 @@ mod tests {
         }
         // the tail is still the newest bytes
         assert_eq!(log.tail(8), [b'a' + 19; 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `keep == 0`: a rotation drops the active segment instead of appending to it forever.
+    #[test]
+    fn keep_zero_drops_the_active_segment() {
+        let dir = std::env::temp_dir().join(format!("pa-log-keep0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut log = RotatingLog::new(dir.join("s"), dir.clone());
+        log.max_size = 10;
+        log.keep = 0;
+        for i in 0..5u8 {
+            log.append(&[b'a' + i; 8]);
+        }
+        assert_eq!(log.total_len(), 40);
+        assert_eq!(log.tail(usize::MAX), [b'a' + 4; 8]);
+        assert!(!dir.join("s.log.1").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

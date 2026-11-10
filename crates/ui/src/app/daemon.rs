@@ -50,6 +50,9 @@ pub struct NodeView {
 /// Ticks (2 s each) between safety reloads of a daemon that pushes changes: 30 s.
 pub const SAFETY_TICKS: u32 = 15;
 
+/// An unfocused window runs one Tick in this many (every 10 s at the 2 s period).
+pub const BG_TICKS: u32 = 5;
+
 impl App {
     /// The node a key names. Only the local node exists yet; a key of a node the window does
     /// not hold reads as a node that is down and empty.
@@ -70,10 +73,13 @@ impl App {
         self.nodes.entry(NodeId::local()).or_default()
     }
 
-    /// Reloads the cards of every node.
-    fn load_homes(&mut self) -> Vec<Task<Msg>> {
+    /// Reloads the cards of every node, or of `only`.
+    fn load_homes(&mut self, only: Option<&NodeId>) -> Vec<Task<Msg>> {
         let mut tasks = Vec::new();
         for (id, n) in &mut self.nodes {
+            if only.is_some_and(|o| o != id) {
+                continue;
+            }
             let d = Daemon::for_node(id);
             let (id, sessions) = (id.clone(), n.sessions.clone());
             tasks.push(perform(
@@ -84,22 +90,26 @@ impl App {
         tasks
     }
 
-    /// The tick reloads projects: some node does not push changes, or the safety reload of a
-    /// focused window is due.
+    /// The tick reloads projects: some reachable node does not push changes (an old daemon), or
+    /// the safety reload of a focused window is due. A node that is down has nothing to load;
+    /// its watch reconnects and pushes a generation, which reloads.
     fn reload_due(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
-        self.nodes.values().any(|n| n.projects_gen.is_none())
+        self.nodes
+            .values()
+            .any(|n| n.ok && n.projects_gen.is_none())
             || (self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS))
     }
 
-    /// Reloads the cards of every node and the open projects.
-    fn reload(&mut self) -> Task<Msg> {
-        let mut tasks = self.load_homes();
-        if let Some(p) = self.current_project() {
+    /// Reloads the cards and the open projects of every node, or of `only`.
+    fn reload(&mut self, only: Option<&NodeId>) -> Task<Msg> {
+        let mut tasks = self.load_homes(only);
+        let on = |p: &ProjectKey| only.is_none_or(|o| *o == p.node);
+        if let Some(p) = self.current_project().filter(|p| on(p)) {
             tasks.push(self.refresh(&p));
         }
         if let Some((p, _)) = &self.selected {
-            if Some(p) != self.current_project().as_ref() {
+            if on(p) && Some(p) != self.current_project().as_ref() {
                 tasks.push(self.refresh(p));
             }
         }
@@ -110,7 +120,7 @@ impl App {
         match msg {
             DaemonMsg::Tick => {
                 if self.reload_due() {
-                    self.reload()
+                    self.reload(None)
                 } else {
                     Task::none()
                 }
@@ -118,7 +128,7 @@ impl App {
             DaemonMsg::ProjectsChanged(node, gen) => match self.nodes.get_mut(&node) {
                 Some(n) if n.projects_gen != Some(gen) => {
                     n.projects_gen = Some(gen);
-                    self.reload()
+                    self.reload(Some(&node))
                 }
                 _ => Task::none(),
             },
@@ -129,7 +139,7 @@ impl App {
                 };
                 n.ok = list.is_some();
                 if list.is_none() {
-                    n.projects_gen = None; // back to polling until the watch is back
+                    n.projects_gen = None; // the next watch counts from its own start
                 }
                 if let Some(l) = &list {
                     for id in crate::termworker::newly_running(&n.sessions, l) {
@@ -202,7 +212,7 @@ impl App {
                 if let Some(n) = self.nodes.get_mut(&NodeId::local()) {
                     n.ok = ok;
                 }
-                let mut tasks = self.load_homes();
+                let mut tasks = self.load_homes(None);
                 // UI открывается там, где был: вкладки с панелями, затем экран
                 if let Some(ui) = self.restore.take() {
                     tasks.extend(self.restore_ui(ui));
@@ -241,7 +251,8 @@ mod tests {
     #[test]
     fn projects_reload_on_push_and_slowly_otherwise() {
         let mut app = App::default();
-        // an old daemon (no generation): every tick reloads, as before
+        // an old daemon (up, no generation): every tick reloads, as before
+        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), Some(Vec::new())));
         assert!(app.reload_due() && app.reload_due());
         let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(NodeId::local(), 7));
         assert_eq!(app.local().projects_gen, Some(7));
@@ -251,8 +262,13 @@ mod tests {
         assert_eq!(due, 2);
         app.window_focused = false;
         assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
-        // the watch dropped: polling again
-        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), None));
+        // a node that is down is not polled: nothing to load until its watch is back (#373)
+        let other = NodeId::new("box");
+        app.nodes.insert(other.clone(), NodeView::default());
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), None));
+        assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
+        // back up with an old daemon: polled again
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other, Some(Vec::new())));
         assert!(app.reload_due());
     }
 }

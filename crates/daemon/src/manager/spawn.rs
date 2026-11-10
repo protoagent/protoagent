@@ -89,7 +89,11 @@ impl Manager {
         });
 
         if let Some(child) = session.child.lock().unwrap().as_ref() {
-            self.spawn_reader(&session, child, profile)?;
+            if let Err(e) = self.spawn_reader(&session, child, profile) {
+                // nothing would drain its PTY and the session is not registered: stop the agent
+                child.kill();
+                return Err(e);
+            }
         }
 
         self.reg
@@ -114,10 +118,11 @@ impl Manager {
         marker: protoagent_core::detect::Marker,
         cwd: String,
     ) {
+        let name = session.name.clone();
         let session = Arc::clone(session);
         let reg = self.reg.clone();
         let mgr_assign_lock = Arc::clone(&self.assign_lock);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("discover-{}", session.name))
             .spawn(move || {
                 let workdir = session.workdir.to_string_lossy().to_string();
@@ -160,8 +165,10 @@ impl Manager {
                         }
                     }
                 }
-            })
-            .ok();
+            });
+        if let Err(e) = spawned {
+            eprintln!("[daemon] {name}: discovery thread did not start: {e}");
+        }
     }
 }
 

@@ -33,7 +33,7 @@ pub use fleet::{dialog, toast};
 use header::header;
 use history::history;
 use home::home;
-pub(crate) use inspector::error::tail_lines;
+pub(crate) use inspector::error::{tail_lines, tail_stale};
 use inspector::inspector;
 use inspector::resources::mb;
 use project::project;

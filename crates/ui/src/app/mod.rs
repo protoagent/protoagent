@@ -21,11 +21,11 @@ mod ui_state;
 mod view;
 mod window;
 
-pub(crate) use daemon::{DaemonMsg, NodeView};
+pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailDrag};
 pub(crate) use fleet::{AddNode, Dialog, FleetMsg, FleetUi, ADD_INPUT, NEW_INPUT};
 pub(crate) use gh::Gh;
-pub(crate) use keys::hotkey_list;
+pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
 pub(crate) use layout::{Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;

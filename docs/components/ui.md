@@ -84,7 +84,8 @@ approve/reject/…; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`
 - Список сессий демон пушит (`watch`-поток, реконнект через 1.5с). Tick — раз в 2с в фокусе и
   раз в 10с в фоне: GitHub, хвост инспектора, peek; проекты (`data::load_home`) — по сдвигу
   `projects_gen`, плюс страховочная перезагрузка раз в 15 тиков в фокусе (`app/daemon.rs`);
-  демон без `projects_gen` — каждый Tick.
+  доступный демон без `projects_gen` — каждый Tick; недоступный узел не опрашивается (его watch
+  при переподключении присылает поколение), а watch-поток шлёт «узел недоступен» раз за сбой.
 - Каждый открытый терминал — свой воркер-поток (`termworker.rs`): attach, разбор вывода
   вне UI-потока, ввод/resize в PTY, реконнект по cursor (см. terminal.md). Воркер — машина
   фаз `Phase`: `Attach` → `Stream` → (`Backoff` → `Attach`) / `Exited` (ждёт клавишу) /

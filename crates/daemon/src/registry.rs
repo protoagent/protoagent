@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// `(mtime, len)` of a file a cached result was read from.
+pub type LoopKey = (Option<std::time::SystemTime>, u64);
+
 pub use protoagent_protocol::Status;
 
 /// The named session is not in the registry; answered with `ERR_NOT_FOUND`.
@@ -60,6 +63,8 @@ pub struct Session {
     /// the systemd scope found for the child with this pid (watchdog): it does not change while
     /// the process runs; a restart brings a new pid
     pub scope: Mutex<Option<(i32, PathBuf)>>,
+    /// the loop scan of the transcript and the `(mtime, len)` it was read at (watchdog)
+    pub loop_scan: Mutex<Option<(LoopKey, protoagent_core::stats::LoopScan)>>,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
     /// the profile's `detect.dir` template: where Claude keeps this session's transcript
@@ -105,6 +110,7 @@ impl Session {
             disk_read: AtomicU64::default(),
             disk_write: AtomicU64::default(),
             scope: Mutex::new(None),
+            loop_scan: Mutex::new(None),
             screen_pending: AtomicBool::new(false),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
@@ -306,7 +312,8 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 ///   the log tail on first use, under the log lock too (`Session::screen_locked`).
 /// - `Manager::assign_lock` is a leaf: it guards assignment files only, and its holders
 ///   (`assignments.rs`, discovery) take no other lock under it and call `ensure` / `delete`
-///   (`spawn_lock`) only before taking it or after letting it go.
+///   (`spawn_lock`) only before taking it or after letting it go. `assignment_create` checks
+///   the role's live session before taking it and runs `git worktree add` between two holds.
 /// - `Manager::watch_cache` → `sessions` (`watch_update` lists under it, one build per
 ///   generation).
 /// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).
@@ -425,18 +432,20 @@ impl Registry {
     }
 
     pub fn health(&self, daemon_pid: i32) -> Health {
-        let (sessions, zombies) = {
+        // pids under the lock, /proc reads after: `Health` is the UI's latency ping, and
+        // every `reg.get` waits on this lock
+        let (sessions, pids): (usize, Vec<i32>) = {
             let sessions = self.sessions.lock().unwrap();
-            let mut zombies = 0usize;
-            for s in sessions.values() {
-                if let Some(c) = s.child.lock().unwrap().as_ref() {
-                    if protoagent_sys::proc_info(c.pid).is_some_and(|p| p.zombie) {
-                        zombies += 1;
-                    }
-                }
-            }
-            (sessions.len(), zombies)
+            let pids = sessions
+                .values()
+                .filter_map(|s| s.child.lock().unwrap().as_ref().map(|c| c.pid))
+                .collect();
+            (sessions.len(), pids)
         };
+        let zombies = pids
+            .into_iter()
+            .filter(|&pid| protoagent_sys::proc_info(pid).is_some_and(|p| p.zombie))
+            .count();
         let daemon_rss_kb = protoagent_sys::proc_info(daemon_pid).map_or(0, |p| p.rss_kb);
         Health {
             pid: daemon_pid,

@@ -95,7 +95,14 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
 /// GitHub (owner, repo) of the git checkout at `dir`, from its `origin` remote.
 /// shortcut: `origin` only; a fork whose PRs go to `upstream` is not found — read the
 /// other remotes if that comes up.
+/// Reads `remote "origin".url` from the git config itself (no process; the poller asks for
+/// every folder), falling back to git when the config does not name it.
+/// shortcut: `url.*.insteadOf` rewrites and `include` files are not applied by the direct
+/// read — fall back to git for them if a remote set up that way shows up.
 pub fn repo_of(dir: &std::path::Path) -> Option<(String, String)> {
+    if let Some(url) = git_dir(dir).and_then(|g| origin_url(&g)) {
+        return parse_remote(&url);
+    }
     let out = protoagent_sys::output(
         Command::new("git")
             .arg("-C")
@@ -120,15 +127,7 @@ pub fn branch_of(dir: &std::path::Path) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
-    let dot = git_dot(dir)?;
-    let git_dir = if dot.is_file() {
-        let text = std::fs::read_to_string(&dot).ok()?;
-        let target = text.strip_prefix("gitdir:")?.trim();
-        // a relative gitdir is relative to the folder holding the `.git` file
-        dot.parent()?.join(target)
-    } else {
-        dot
-    };
+    let git_dir = git_dir(dir)?;
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let r = head.strip_prefix("ref:")?.trim();
     match r.strip_prefix("refs/heads/").unwrap_or(r) {
@@ -136,6 +135,43 @@ pub fn branch_of(dir: &std::path::Path) -> Option<String> {
         ".invalid" => git_branch(dir),
         b => Some(b.to_string()),
     }
+}
+
+/// The git dir of the checkout holding `dir`: a `.git` file (worktree, submodule) points at
+/// the real dir.
+fn git_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dot = git_dot(dir)?;
+    if dot.is_file() {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let target = text.strip_prefix("gitdir:")?.trim();
+        // a relative gitdir is relative to the folder holding the `.git` file
+        Some(dot.parent()?.join(target))
+    } else {
+        Some(dot)
+    }
+}
+
+/// `remote "origin".url` from the config of `git_dir`; a worktree's config lives in the
+/// common dir its `commondir` file names.
+fn origin_url(git_dir: &std::path::Path) -> Option<String> {
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(c) => git_dir.join(c.trim()),
+        Err(_) => git_dir.to_path_buf(),
+    };
+    let config = std::fs::read_to_string(common.join("config")).ok()?;
+    let mut in_origin = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+        } else if in_origin {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "url" {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `git symbolic-ref --short HEAD` at `dir`: for the HEAD formats `branch_of` does not read.
@@ -163,6 +199,25 @@ mod tests {
         std::fs::create_dir_all(dir.join(".git")).expect("mkdir");
         std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/.invalid\n").expect("write");
         assert_ne!(branch_of(&dir).as_deref(), Some(".invalid"));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The origin URL is read from the config, also through a worktree's `commondir`.
+    #[test]
+    fn origin_from_config() {
+        let dir = std::env::temp_dir().join(format!("pa-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let git = dir.join("main/.git");
+        std::fs::create_dir_all(git.join("worktrees/wt")).expect("mkdir");
+        let config = "[core]\n\turl = no\n[remote \"origin\"]\n\turl = git@github.com:o/r.git\n";
+        std::fs::write(git.join("config"), config).expect("write");
+        std::fs::write(git.join("worktrees/wt/commondir"), "../..\n").expect("write");
+        std::fs::create_dir_all(dir.join("wt")).expect("mkdir");
+        let gitdir = format!("gitdir: {}\n", git.join("worktrees/wt").display());
+        std::fs::write(dir.join("wt/.git"), gitdir).expect("write");
+        let want = Some(("o".to_string(), "r".to_string()));
+        assert_eq!(repo_of(&dir.join("main")), want);
+        assert_eq!(repo_of(&dir.join("wt")), want);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

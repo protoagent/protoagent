@@ -1,6 +1,8 @@
 //! Background threads: the subreaper (`spawn_reaper`) and the watchdog (budgets, exits).
 
 use super::*;
+use crate::registry::LoopKey;
+use protoagent_core::stats::LoopScan;
 
 impl Manager {
     /// Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
@@ -64,6 +66,7 @@ impl Manager {
             .spawn(move || {
                 for tick in 0u64..=u64::MAX {
                     let mut tmp_jobs = Vec::new();
+                    let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
                     {
@@ -90,9 +93,17 @@ impl Manager {
                                 .and_then(protoagent_core::stats::cgroup_usage)
                                 .unwrap_or_else(|| {
                                     usage
-                                        .get_or_insert_with(
-                                            protoagent_core::stats::usage_by_session,
-                                        )
+                                        .get_or_insert_with(|| {
+                                            // child pid = session id (setsid at spawn)
+                                            let sids = sessions
+                                                .iter()
+                                                .filter(|s| s.status() == Status::Running)
+                                                .filter_map(|s| {
+                                                    s.child.lock().unwrap().as_ref().map(|c| c.pid)
+                                                })
+                                                .collect();
+                                            protoagent_core::stats::usage_by_session(&sids)
+                                        })
                                         .get(&pid)
                                         .copied()
                                         .unwrap_or_default()
@@ -117,23 +128,23 @@ impl Manager {
                                     &info.agent_session_id,
                                 );
                                 tmp_jobs.push((Arc::clone(s), dir));
+                            }
+                            // a worktree may hold a build dir: walk it once a minute
+                            if tick % 60 == 0 && !info.cwd.is_empty() {
+                                wt_jobs.push((Arc::clone(s), PathBuf::from(&info.cwd)));
+                            }
+                            // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
+                            if tick % 2 == 0 && !info.agent_session_id.is_empty() {
                                 let t = protoagent_core::detect::claude_transcript(
                                     &s.detect_dir,
                                     info.cwd(),
                                     &info.agent_session_id,
                                 );
-                                loop_jobs.push((Arc::clone(s), t));
-                            }
-                            // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
-                            if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                let dir = protoagent_core::paths::claude_subagents_dir(
-                                    &protoagent_core::detect::claude_transcript(
-                                        &s.detect_dir,
-                                        info.cwd(),
-                                        &info.agent_session_id,
-                                    ),
-                                );
+                                let dir = protoagent_core::paths::claude_subagents_dir(&t);
                                 sub_jobs.push((Arc::clone(s), dir));
+                                if tick % 10 == 0 {
+                                    loop_jobs.push((Arc::clone(s), t));
+                                }
                             }
                         }
                         let mut exits = reg.exits.0.lock().unwrap();
@@ -149,14 +160,23 @@ impl Manager {
                             info.tmp_dir = dir.display().to_string();
                         }
                     }
+                    for (s, dir) in wt_jobs {
+                        if dir.is_dir() {
+                            let n = protoagent_core::stats::dir_size(&dir);
+                            s.info.lock().unwrap().worktree_bytes = n;
+                        }
+                    }
                     for (s, t) in loop_jobs {
-                        let idle = std::fs::metadata(&t)
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|m| m.elapsed().ok())
-                            .unwrap_or_default();
-                        let on = std::fs::read_to_string(&t)
-                            .is_ok_and(|x| protoagent_core::stats::loop_active(&x, idle));
+                        let md = std::fs::metadata(&t).ok();
+                        let modified = md.as_ref().and_then(|m| m.modified().ok());
+                        let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
+                        let key = (modified, md.map_or(0, |m| m.len()));
+                        let on = cached_loop_scan(&s.loop_scan, key, || {
+                            std::fs::read_to_string(&t)
+                                .map(|x| LoopScan::of(&x))
+                                .unwrap_or_default()
+                        })
+                        .active(idle);
                         s.info.lock().unwrap().loop_active = on;
                     }
                     for (s, dir) in sub_jobs {
@@ -193,9 +213,41 @@ fn cached_scope(
     found
 }
 
+/// The loop scan of a transcript, read again only when its `(mtime, len)` changed: a `/loop`
+/// session's transcript runs to tens of MB and the badge is checked every 10 s.
+fn cached_loop_scan(
+    cache: &Mutex<Option<(LoopKey, LoopScan)>>,
+    key: LoopKey,
+    read: impl FnOnce() -> LoopScan,
+) -> LoopScan {
+    if let Some((k, scan)) = cache.lock().unwrap().as_ref() {
+        if *k == key {
+            return *scan;
+        }
+    }
+    let scan = read();
+    *cache.lock().unwrap() = Some((key, scan));
+    scan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_scan_is_reread_only_on_a_new_mtime_or_len() {
+        let cache = Mutex::new(None);
+        let t0 = Some(std::time::UNIX_EPOCH);
+        let looping = LoopScan::of(r#"{"name":"CronCreate","input":{"recurring":true}}"#);
+        assert_eq!(cached_loop_scan(&cache, (t0, 10), || looping), looping);
+        let cached = cached_loop_scan(&cache, (t0, 10), || panic!("cached"));
+        assert_eq!(cached, looping);
+        assert_eq!(
+            cached_loop_scan(&cache, (t0, 11), LoopScan::default),
+            LoopScan::default(),
+            "grown: read again"
+        );
+    }
 
     #[test]
     fn cached_scope_keeps_only_a_found_scope_per_pid() {

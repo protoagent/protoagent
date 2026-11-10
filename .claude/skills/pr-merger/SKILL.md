@@ -48,4 +48,16 @@ its lessons wait for a human merge but already apply.
 
 ## Lessons
 
-(none yet)
+- Listing: `gh pr list` with `files`/`comments`/`commits` for 50 PRs exceeds the GraphQL
+  node limit. List `number,title,headRefName,createdAt`, then `gh pr view <n>` for the rest.
+- A PR waiting for a human (`.claude/skills/`, `.protoagent/hooks/`) that got new commits after
+  your comment: check it still touches those paths and skip it without a new comment.
+- A PR that trims what a reply or snapshot carries (a cap, a filter): grep every reader of that
+  field and check readers that filter it by a sub-key (per pipeline, per node) or count it.
+- A PR that moves work out of a lock (a reservation, two holds): grep every other holder of
+  that lock and check it honours the new state (a rename must see a reserved name).
+- A PR adding a mode tied to one screen (key capture, a drag): grep every `self.screen =` and
+  check each way out ends the mode, not only the exits the PR names (the rail stays clickable).
+- Builds: the scratchpad is shared with other agents; keep scripts and logs in your own
+  subdirectory. A cold workspace test run exceeds the 10-minute tool limit: start it with
+  `setsid nohup ... &`, poll a result file, and put `CARGO_TARGET_DIR` outside tmpfs /tmp (quota).

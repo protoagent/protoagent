@@ -10,7 +10,7 @@
 - `Handoff` — durable ack после записи `run.json`, а не `try_send` с немедленным ответом (§4);
 - движок просыпается раз в 1 с, канал — `std::sync::mpsc::sync_channel` (§4);
 - `Notify` — строка в логе демона; needs-me читает прогоны из снимка проекта (§4, §8; #177);
-- сверки файла handoff на `Stop`, окружения run-шага и обхода `index.json` в коде нет: отмечены
+- сверки файла handoff на `Stop`, окружения run-шага и обхода проектов для восстановления `runs.json` в коде нет: отмечены
   как разрывы со ссылками на задачи A (§9);
 - правило: run-шаги идемпотентны (§3.4, G8);
 - поля `requires` и `verdict` — план (§3.1, verification.md).
@@ -386,7 +386,7 @@ args ролей из `roles.json` (G11 → A4).
 **Ретро** — agent-шаг в конвейере пользователя, отдельной функциональности нет. `aggregate(runs)`
 считает только по `run.json`, часов не читает: `states` по состоянию; `steps[id].attempts` /
 `max_attempts`; `steps[id].secs` от `started`/`gate` до следующей записи шага; `failures` —
-`detail` записей `failed`/`rejected` с подсчётом; `pauses` / `paused_secs`. Защита от правки
+`detail` записей `failed` с подсчётом (отклонённый gate пишет `rejected` и `failed` — считается один раз); `pauses` / `paused_secs`. Защита от правки
 агентом `.protoagent/` — run-шаг после ретро:
 
 ```toml

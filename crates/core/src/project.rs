@@ -8,7 +8,7 @@ use crate::store::{project_exists, Assignment, ProjectInfo, Store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A card on Home: General first, then the recent projects whose folders still exist.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,16 +98,6 @@ pub fn general_path(home: &Path) -> String {
 /// General + recent projects of `home` with their assignments (the folders are the source
 /// of truth).
 pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
-    // once per home and process: callers poll this and reconcile rewrites index.json; best
-    // effort, a stale index only shows a stale list
-    static RECONCILED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut done = RECONCILED.lock().unwrap();
-        if !done.iter().any(|h| h == home) {
-            done.push(home.to_path_buf());
-            let _ = crate::store::index_reconcile(home);
-        }
-    }
     let general = general_path(home);
     let mut out = Vec::new();
     if let Ok(g) = crate::store::general_store(home) {
@@ -156,9 +146,9 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .collect();
     let roles = crate::roles::load(&abs);
     Ok(ProjectSnapshot {
-        titles: titles(&profiles, &abs, &assignments),
+        titles: titles(&profiles, &assignments),
         profiles,
-        runs: crate::pipeline::run::list(Path::new(&abs)),
+        runs: shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments),
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
             .into_iter()
             .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
@@ -176,16 +166,39 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     })
 }
 
-/// Conversation titles of the sessions in `assignments`, by agent session id.
-fn titles(
-    profiles: &[Profile],
-    workdir: &str,
+/// Finished runs of each pipeline a snapshot carries besides the live ones and those a session
+/// still belongs to.
+const FINISHED_RUNS: usize = 20;
+
+/// The runs a snapshot sends (`runs` newest first): live ones, ones an assignment points at (the
+/// project list groups those sessions under them), and the newest `FINISHED_RUNS` of the rest
+/// per pipeline: the run page lists one pipeline's runs.
+fn shown_runs(
+    runs: Vec<crate::pipeline::Run>,
     assignments: &[Assignment],
-) -> HashMap<String, String> {
-    let linked: std::collections::HashSet<&str> = assignments
+) -> Vec<crate::pipeline::Run> {
+    use crate::pipeline::RunState;
+    let mut finished: HashMap<String, usize> = HashMap::new();
+    runs.into_iter()
+        .filter(|r| {
+            matches!(r.state, RunState::Running | RunState::Paused)
+                || assignments.iter().any(|a| a.run == r.id)
+                || {
+                    let n = finished.entry(r.pipeline.name.clone()).or_default();
+                    *n += 1;
+                    *n <= FINISHED_RUNS
+                }
+        })
+        .collect()
+}
+
+/// Conversation titles of the sessions in `assignments`, by agent session id. Looked up under
+/// each assignment's `cwd()`: a session in a worktree keeps its transcript there.
+fn titles(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, String> {
+    let linked: Vec<(&str, &str)> = assignments
         .iter()
-        .map(|a| a.agent_session_id.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|a| !a.agent_session_id.is_empty())
+        .map(|a| (a.cwd(), a.agent_session_id.as_str()))
         .collect();
     if linked.is_empty() {
         return HashMap::new();
@@ -193,9 +206,7 @@ fn titles(
     profiles
         .iter()
         .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
-        .flat_map(|p| crate::detect::list_sessions(p, workdir))
-        .filter(|s| linked.contains(s.id.as_str()))
-        .map(|s| (s.id, s.title))
+        .flat_map(|p| crate::detect::session_titles(p, &linked))
         .collect()
 }
 
@@ -256,12 +267,19 @@ fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::e
     cached_artifacts(&transcript_path(a, detect_dir)?)
 }
 
+/// A transcript `cached_artifacts` has not been asked for in this long is dropped when another
+/// one is added: a long-lived daemon otherwise holds every session it ever showed, deleted ones
+/// too. By idle time, not by count: a snapshot asks for every session of its project, so a
+/// count below that would reparse them all on every snapshot.
+const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// `transcript_artifacts` of the transcript at `path`, cached per path.
 fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
+    use std::time::Instant;
     // (mtime, size) per file: an append in the same mtime tick still changes the size
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
-    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>)>;
+    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>, Instant)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let stamps: Stamps = crate::extract::transcript_files(path)
         .iter()
@@ -272,10 +290,19 @@ fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifa
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
     let mut cache = CACHE.lock().unwrap();
-    let (seen, t, arts) = cache
-        .get_or_insert_with(HashMap::new)
-        .entry(path.to_path_buf())
-        .or_default();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(path) {
+        cache.retain(|_, e| e.3.elapsed() < TRANSCRIPT_IDLE);
+    }
+    let (seen, t, arts, used) = cache.entry(path.to_path_buf()).or_insert_with(|| {
+        (
+            Stamps::new(),
+            Transcript::default(),
+            Vec::new(),
+            Instant::now(),
+        )
+    });
+    *used = Instant::now();
     if *seen != stamps {
         *arts = t.update(path);
         *seen = stamps;
@@ -350,6 +377,73 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    /// Live runs, runs a session belongs to, and the newest finished ones up to the cap (#370).
+    #[test]
+    fn shown_runs_keep_live_linked_and_newest_finished() {
+        use crate::pipeline::{Run, RunState};
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline/run-done.json");
+        let base: Run =
+            serde_json::from_str(&std::fs::read_to_string(fixture).expect("fixture")).expect("run");
+        let run = |id: String, state| Run {
+            id,
+            state,
+            ..base.clone()
+        };
+        // a rarely used pipeline whose only run is older than the busy one's cap
+        let mut rare = run("rare".into(), RunState::Done);
+        rare.pipeline.name = "rare".into();
+        // newest first: a live run, then finished ones; the oldest is still linked
+        let mut runs = vec![run("live".into(), RunState::Paused)];
+        runs.extend((0..FINISHED_RUNS + 5).map(|i| run(format!("f{i}"), RunState::Done)));
+        runs.push(rare);
+        let linked = Assignment {
+            run: format!("f{}", FINISHED_RUNS + 4),
+            ..Default::default()
+        };
+        let ids: Vec<String> = shown_runs(runs, &[linked])
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids.len(), 1 + FINISHED_RUNS + 2, "{ids:?}");
+        assert_eq!(ids[0], "live");
+        assert_eq!(ids[FINISHED_RUNS], format!("f{}", FINISHED_RUNS - 1));
+        assert_eq!(ids[ids.len() - 2], format!("f{}", FINISHED_RUNS + 4));
+        assert_eq!(ids.last().expect("ids"), "rare");
+    }
+
+    /// A session in a worktree keeps its transcript under the worktree, not the workdir (#361).
+    #[test]
+    fn titles_look_under_each_assignment_cwd() {
+        let home = std::env::temp_dir().join(format!("pa-titles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let template = format!("{}/{{dir_dash}}", home.display());
+        let profile = Profile {
+            name: "claude".into(),
+            detect: crate::profiles::DetectCfg {
+                kind: crate::profiles::DetectKind::FileGlob,
+                dir: template.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wt = "/repo/.worktrees/role";
+        let path = crate::detect::claude_transcript(&template, wt, "aaa");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&path, r#"{"type":"ai-title","aiTitle":"In a worktree"}"#).expect("write");
+        let a = |sid: &str| Assignment {
+            workdir: "/repo".into(),
+            worktree: wt.into(),
+            agent_session_id: sid.into(),
+            ..Default::default()
+        };
+        let got = titles(&[profile], &[a("aaa"), a("missing"), a("")]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["aaa"], "In a worktree");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// One Claude transcript line that edits `file` (a `file` artifact).
     fn edit(file: &str) -> String {

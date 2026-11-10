@@ -149,7 +149,7 @@ pub(super) fn artifacts<'a>(
     }
     // the PR block already names the problem when there is nothing else to show
     let gh = app.gh(node);
-    if gh.problem.is_none() || app.session_prs(node, a).is_empty() {
+    if gh.problem.is_none() || prs.is_empty() {
         return col.into();
     }
     col.push(t(gh.status_line(), T_META, FG_3)).into()

@@ -71,10 +71,19 @@ fn kv_u64(text: &str, key: &str) -> Option<u64> {
     })
 }
 
-pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
+/// Usage of the sessions in `sids`, by session id. Only their members get the full read
+/// (rusage / io): the rest of the process table costs a sid lookup each.
+pub fn usage_by_session(
+    sids: &std::collections::HashSet<i32>,
+) -> std::collections::HashMap<i32, Usage> {
     let mut out: std::collections::HashMap<i32, Usage> = Default::default();
-    for p in protoagent_sys::processes() {
-        out.entry(p.sid).or_default().add(&Usage::from(&p));
+    for pid in protoagent_sys::pids() {
+        if !protoagent_sys::live_sid(pid).is_some_and(|sid| sids.contains(&sid)) {
+            continue;
+        }
+        if let Some(p) = protoagent_sys::proc_info(pid) {
+            out.entry(p.sid).or_default().add(&Usage::from(&p));
+        }
     }
     out
 }
@@ -82,6 +91,10 @@ pub fn usage_by_session() -> std::collections::HashMap<i32, Usage> {
 /// Собственный systemd-scope процесса (`run-*.scope`), если он не общий с нами:
 /// без обёртки ребёнок живёт в cgroup демона, и мерить её — мерить всех.
 pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
+    // systemd scopes are Linux only: elsewhere the `/proc` reads below fail every call
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let cg = |p: &str| {
         std::fs::read_to_string(format!("/proc/{p}/cgroup"))
             .ok()
@@ -158,29 +171,47 @@ pub fn subagent_counts(dir: &std::path::Path, active_within: std::time::Duration
     (total, active)
 }
 
-/// Whether the session has a live `/loop`: a recurring `CronCreate` not deleted, or a pending
-/// `ScheduleWakeup` (last one not `stop`, its wake time plus 10 min not yet past `mtime`→now).
+/// What decides whether a session has a live `/loop`, read from its transcript: recurring
+/// `CronCreate`s not deleted, and the delay of the last `ScheduleWakeup` (`None` after `stop`).
 /// shortcut: counts creates − deletes instead of matching cron ids; match ids if one
 /// session mixes several crons and deletes some.
-pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
-    let (mut crons, mut wake): (i64, Option<u64>) = (0, None);
-    // tool_use inputs are raw JSON; the same text inside a message is escaped (\")
-    for l in transcript.lines() {
-        if l.contains(r#""name":"CronCreate","input""#) && l.contains(r#""recurring":true"#) {
-            crons += 1;
-        } else if l.contains(r#""name":"CronDelete","input""#) {
-            crons -= 1;
-        } else if let Some(i) = l.find(r#""name":"ScheduleWakeup","input":{"#) {
-            let input = &l[i..];
-            let stop = input.contains(r#""stop":true"#);
-            let delay = input
-                .split(r#""delaySeconds":"#)
-                .nth(1)
-                .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
-            wake = if stop { None } else { delay.or(Some(3600)) };
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoopScan {
+    crons: i64,
+    wake: Option<u64>,
+}
+
+impl LoopScan {
+    pub fn of(transcript: &str) -> Self {
+        let mut scan = Self::default();
+        // tool_use inputs are raw JSON; the same text inside a message is escaped (\")
+        for l in transcript.lines() {
+            if l.contains(r#""name":"CronCreate","input""#) && l.contains(r#""recurring":true"#) {
+                scan.crons += 1;
+            } else if l.contains(r#""name":"CronDelete","input""#) {
+                scan.crons -= 1;
+            } else if let Some(i) = l.find(r#""name":"ScheduleWakeup","input":{"#) {
+                let input = &l[i..];
+                let stop = input.contains(r#""stop":true"#);
+                let delay = input
+                    .split(r#""delaySeconds":"#)
+                    .nth(1)
+                    .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+                scan.wake = if stop { None } else { delay.or(Some(3600)) };
+            }
         }
+        scan
     }
-    crons > 0 || wake.is_some_and(|d| idle.as_secs() <= d + 600)
+
+    /// A live cron, or a pending wakeup: its wake time plus 10 min not yet past `mtime`→now.
+    pub fn active(&self, idle: std::time::Duration) -> bool {
+        self.crons > 0 || self.wake.is_some_and(|d| idle.as_secs() <= d + 600)
+    }
+}
+
+/// Whether the session has a live `/loop` (see [`LoopScan`]).
+pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
+    LoopScan::of(transcript).active(idle)
 }
 
 /// Размер дерева файлов (байты), симлинки не раскрываются.

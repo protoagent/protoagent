@@ -187,7 +187,7 @@ impl TermShared {
         self.touch();
     }
 
-    /// Подгонка сетки под область виджета (вызывает view через `responsive`). True when this
+    /// Fits the grid to the widget's area (the view calls it through `responsive`). True when this
     /// call changed the size: the view wakes the worker once per resize, not on every layout
     /// while the worker cannot take `pending_pty` (Backoff, exited).
     pub fn fit(&mut self, width: f32, height: f32) -> bool {
@@ -236,9 +236,16 @@ impl TermShared {
         }
     }
 
-    pub fn scroll_display(&mut self, lines: i32) {
+    /// Scrolls the view; false when it was already at that end (alacritty clamps), so
+    /// momentum scrolling at the bottom builds no new frame.
+    pub fn scroll_display(&mut self, lines: i32) -> bool {
+        let before = self.term.grid().display_offset();
         self.term.scroll_display(Scroll::Delta(lines));
-        self.touch();
+        let moved = self.term.grid().display_offset() != before;
+        if moved {
+            self.touch();
+        }
+        moved
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -464,6 +471,8 @@ pub struct WidgetState {
     last_click: Option<(Instant, usize, usize, u8)>,
     /// the selection's end at the last move: moves within one cell change nothing
     sel_end: Option<(GPoint, Side)>,
+    /// the cell whose link was looked up at the last move with the link modifier held
+    link_cell: Option<(usize, usize)>,
     mods: keyboard::Modifiers,
 }
 
@@ -475,6 +484,7 @@ impl Default for WidgetState {
             reporting: None,
             last_click: None,
             sel_end: None,
+            link_cell: None,
             mods: keyboard::Modifiers::empty(),
         }
     }
@@ -512,6 +522,7 @@ impl TerminalWidget {
         let msg = |m: TermWidgetMsg| Some(M::from(m));
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
             st.mods = m;
+            st.link_cell = None;
             let mut s = self.shared.lock().unwrap();
             // the underline is the overlay's, drawn on every draw: no new grid frame
             if !m.contains(self.mouse_mods) && s.hover_link.take().is_some() {
@@ -523,157 +534,222 @@ impl TerminalWidget {
             return (Status::Ignored, None);
         };
         let inside = cursor.position_in(bounds);
+        // outside the pane only a release that ends its own drag matters: every pointer move
+        // in the window reached every pane and waited for its lock behind a parse chunk
+        let ends_drag = matches!(ev, mouse::Event::ButtonReleased(_))
+            && (st.reporting.is_some() || st.selecting);
+        if inside.is_none() && !ends_drag {
+            return (Status::Ignored, None);
+        }
         let mut s = self.shared.lock().unwrap();
         let mode = s.mode();
         // мышь TUI (claude/opencode включают режим) — Shift оставляет выделение нам
         let app_mouse = mode.intersects(TermMode::MOUSE_MODE) && !st.mods.shift();
 
-        match ev {
+        let (status, m) = match ev {
             mouse::Event::ButtonPressed(btn) => {
-                let Some(p) = inside else {
-                    return (Status::Ignored, None);
-                };
-                let (col, row, side) = cell_at(p, &s);
-                let code = match btn {
-                    Button::Left => 0,
-                    Button::Middle => 1,
-                    Button::Right => 2,
-                    _ => return (Status::Ignored, None),
-                };
-                if btn == Button::Left && st.mods.contains(self.mouse_mods) {
-                    if let Some(l) = s.link_at(row, col) {
-                        return (Status::Captured, msg(TermWidgetMsg::OpenUrl(l.url)));
-                    }
-                }
-                if app_mouse {
-                    st.reporting = Some(code);
-                    let bytes = mouse_report(mode, code, col, row, true, st.mods);
-                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
-                }
-                if btn != Button::Left {
-                    return (Status::Captured, msg(TermWidgetMsg::Focus));
-                }
-                // двойной клик — слово, тройной — строка (alacritty: Semantic/Lines)
-                let clicks = match st.last_click {
-                    Some((t, c, r, n))
-                        if t.elapsed() < Duration::from_millis(400) && c == col && r == row =>
-                    {
-                        n % 3 + 1
-                    }
-                    _ => 1,
-                };
-                st.last_click = Some((Instant::now(), col, row, clicks));
-                let ty = match clicks {
-                    2 => SelectionType::Semantic,
-                    3 => SelectionType::Lines,
-                    _ => SelectionType::Simple,
-                };
-                let point = grid_point(&s, col, row);
-                s.term.selection = Some(Selection::new(ty, point, side));
-                st.selecting = true;
-                st.sel_end = Some((point, side));
-                s.touch();
-                (Status::Captured, msg(TermWidgetMsg::Focus))
+                self.press(st, &mut s, btn, inside, mode, app_mouse)
             }
-            mouse::Event::CursorMoved { .. } => {
-                let Some(p) = inside else {
-                    return (Status::Ignored, None);
-                };
-                let (col, row, side) = cell_at(p, &s);
-                if st.selecting {
-                    let point = grid_point(&s, col, row);
-                    if st.sel_end == Some((point, side)) {
-                        return (Status::Captured, None);
-                    }
-                    st.sel_end = Some((point, side));
-                    if let Some(sel) = s.term.selection.as_mut() {
-                        sel.update(point, side);
-                    }
-                    s.touch();
-                    return (Status::Captured, msg(TermWidgetMsg::Changed));
-                }
-                if let Some(b) = st.reporting {
-                    if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
-                        let bytes = mouse_report(mode, 32 + b, col, row, true, st.mods);
-                        return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
-                    }
-                }
-                // подсветка ссылки под курсором при зажатом Ctrl
-                let link = if st.mods.contains(self.mouse_mods) {
-                    s.link_at(row, col)
-                } else {
-                    None
-                };
-                if link != s.hover_link {
-                    s.hover_link = link;
-                    return (Status::Ignored, msg(TermWidgetMsg::Changed));
-                }
-                (Status::Ignored, None)
-            }
+            mouse::Event::CursorMoved { .. } => self.moved(st, &mut s, inside, mode),
             mouse::Event::ButtonReleased(btn) => {
-                if let Some(b) = st.reporting.take() {
-                    let p = cursor.position_in(bounds).unwrap_or(Point::ORIGIN);
-                    let (col, row, _) = cell_at(p, &s);
-                    let bytes = mouse_report(mode, b, col, row, false, st.mods);
-                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
-                }
-                if btn == Button::Left && st.selecting {
-                    st.selecting = false;
-                    if s.term.selection.as_ref().is_some_and(|x| x.is_empty()) {
-                        s.term.selection = None;
-                        s.touch();
-                    }
-                    return (Status::Captured, msg(TermWidgetMsg::Changed));
-                }
-                (Status::Ignored, None)
+                release(st, &mut s, btn, cursor.position_in(bounds), mode)
             }
             mouse::Event::WheelScrolled { delta } => {
-                let Some(p) = inside else {
-                    return (Status::Ignored, None);
-                };
-                let lines = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => y.round() as i32,
-                    mouse::ScrollDelta::Pixels { y, .. } => (y / cell_h()).round() as i32,
-                };
-                if lines == 0 {
-                    return (Status::Captured, None);
-                }
-                let (col, row, _) = cell_at(p, &s);
-                // Ctrl: заданное в настройках число строк за щелчок
-                let ctrl = st
-                    .mods
-                    .contains(self.mouse_mods)
-                    .then(|| lines * self.ctrl_scroll as i32);
-                if app_mouse {
-                    let code = if lines > 0 { 64 } else { 65 };
-                    let n = ctrl.map_or(lines.unsigned_abs().min(5), |c| c.unsigned_abs());
-                    // Ctrl — наш шаг, не модификатор для TUI: Ctrl+колесо Claude Code не прокручивает
-                    let mods = st.mods.difference(self.mouse_mods);
-                    let bytes: Vec<u8> = (0..n)
-                        .flat_map(|_| mouse_report(mode, code, col, row, true, mods))
-                        .collect();
-                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
-                }
-                // alternate screen без мыши (less, man): колесо = стрелки
-                if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL)
-                {
-                    let app = mode.contains(TermMode::APP_CURSOR);
-                    let key: &[u8] = match (lines > 0, app) {
-                        (true, true) => b"\x1bOA",
-                        (true, false) => b"\x1b[A",
-                        (false, true) => b"\x1bOB",
-                        (false, false) => b"\x1b[B",
-                    };
-                    let n = ctrl.map_or(lines.unsigned_abs().min(10), |c| c.unsigned_abs());
-                    let bytes = key.repeat(n as usize);
-                    return (Status::Captured, msg(TermWidgetMsg::Input(bytes)));
-                }
-                s.scroll_display(ctrl.unwrap_or(lines * 3));
-                (Status::Captured, msg(TermWidgetMsg::Changed))
+                self.wheel(st, &mut s, delta, inside, mode, app_mouse)
             }
             _ => (Status::Ignored, None),
-        }
+        };
+        (status, m.map(M::from))
     }
+
+    /// A button press: a link with Ctrl, a report to a TUI that takes the mouse, or a selection.
+    fn press(
+        &self,
+        st: &mut WidgetState,
+        s: &mut TermShared,
+        btn: Button,
+        inside: Option<Point>,
+        mode: TermMode,
+        app_mouse: bool,
+    ) -> Reply {
+        let Some(p) = inside else {
+            return (Status::Ignored, None);
+        };
+        let (col, row, side) = cell_at(p, s);
+        let code = match btn {
+            Button::Left => 0,
+            Button::Middle => 1,
+            Button::Right => 2,
+            _ => return (Status::Ignored, None),
+        };
+        if btn == Button::Left && st.mods.contains(self.mouse_mods) {
+            if let Some(l) = s.link_at(row, col) {
+                return (Status::Captured, Some(TermWidgetMsg::OpenUrl(l.url)));
+            }
+        }
+        if app_mouse {
+            st.reporting = Some(code);
+            let bytes = mouse_report(mode, code, col, row, true, st.mods);
+            return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+        }
+        if btn != Button::Left {
+            return (Status::Captured, Some(TermWidgetMsg::Focus));
+        }
+        // двойной клик — слово, тройной — строка (alacritty: Semantic/Lines)
+        let clicks = match st.last_click {
+            Some((t, c, r, n))
+                if t.elapsed() < Duration::from_millis(400) && c == col && r == row =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        st.last_click = Some((Instant::now(), col, row, clicks));
+        let ty = match clicks {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        let point = grid_point(s, col, row);
+        s.term.selection = Some(Selection::new(ty, point, side));
+        st.selecting = true;
+        st.sel_end = Some((point, side));
+        s.touch();
+        (Status::Captured, Some(TermWidgetMsg::Focus))
+    }
+
+    /// A pointer move: grows the selection, reports a drag, or highlights a link.
+    fn moved(
+        &self,
+        st: &mut WidgetState,
+        s: &mut TermShared,
+        inside: Option<Point>,
+        mode: TermMode,
+    ) -> Reply {
+        let Some(p) = inside else {
+            return (Status::Ignored, None);
+        };
+        let (col, row, side) = cell_at(p, s);
+        if st.selecting {
+            let point = grid_point(s, col, row);
+            if st.sel_end == Some((point, side)) {
+                return (Status::Captured, None);
+            }
+            st.sel_end = Some((point, side));
+            if let Some(sel) = s.term.selection.as_mut() {
+                sel.update(point, side);
+            }
+            s.touch();
+            return (Status::Captured, Some(TermWidgetMsg::Changed));
+        }
+        if let Some(b) = st.reporting {
+            if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                let bytes = mouse_report(mode, 32 + b, col, row, true, st.mods);
+                return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+            }
+        }
+        // подсветка ссылки под курсором при зажатом Ctrl
+        let link = if st.mods.contains(self.mouse_mods) {
+            // within one cell the link is the same: `link_at` builds strings and runs
+            // a regex
+            if st.link_cell == Some((col, row)) {
+                return (Status::Ignored, None);
+            }
+            st.link_cell = Some((col, row));
+            s.link_at(row, col)
+        } else {
+            st.link_cell = None;
+            None
+        };
+        if link != s.hover_link {
+            s.hover_link = link;
+            return (Status::Ignored, Some(TermWidgetMsg::Changed));
+        }
+        (Status::Ignored, None)
+    }
+
+    /// The wheel: reported to a TUI, arrows on the alternate screen, or the history scroll.
+    fn wheel(
+        &self,
+        st: &mut WidgetState,
+        s: &mut TermShared,
+        delta: mouse::ScrollDelta,
+        inside: Option<Point>,
+        mode: TermMode,
+        app_mouse: bool,
+    ) -> Reply {
+        let Some(p) = inside else {
+            return (Status::Ignored, None);
+        };
+        let lines = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => y.round() as i32,
+            mouse::ScrollDelta::Pixels { y, .. } => (y / cell_h()).round() as i32,
+        };
+        if lines == 0 {
+            return (Status::Captured, None);
+        }
+        let (col, row, _) = cell_at(p, s);
+        // Ctrl: заданное в настройках число строк за щелчок
+        let ctrl = st
+            .mods
+            .contains(self.mouse_mods)
+            .then(|| lines * self.ctrl_scroll as i32);
+        if app_mouse {
+            let code = if lines > 0 { 64 } else { 65 };
+            let n = ctrl.map_or(lines.unsigned_abs().min(5), |c| c.unsigned_abs());
+            // Ctrl — наш шаг, не модификатор для TUI: Ctrl+колесо Claude Code не прокручивает
+            let mods = st.mods.difference(self.mouse_mods);
+            let bytes: Vec<u8> = (0..n)
+                .flat_map(|_| mouse_report(mode, code, col, row, true, mods))
+                .collect();
+            return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+        }
+        // alternate screen без мыши (less, man): колесо = стрелки
+        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            let app = mode.contains(TermMode::APP_CURSOR);
+            let key: &[u8] = match (lines > 0, app) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let n = ctrl.map_or(lines.unsigned_abs().min(10), |c| c.unsigned_abs());
+            let bytes = key.repeat(n as usize);
+            return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+        }
+        if !s.scroll_display(ctrl.unwrap_or(lines * 3)) {
+            return (Status::Captured, None);
+        }
+        (Status::Captured, Some(TermWidgetMsg::Changed))
+    }
+}
+
+/// What one input event does: captured or not, and the message it sends.
+type Reply = (Status, Option<TermWidgetMsg>);
+
+/// A release: ends a reported press or a selection (also outside the pane).
+fn release(
+    st: &mut WidgetState,
+    s: &mut TermShared,
+    btn: Button,
+    inside: Option<Point>,
+    mode: TermMode,
+) -> Reply {
+    if let Some(b) = st.reporting.take() {
+        let p = inside.unwrap_or(Point::ORIGIN);
+        let (col, row, _) = cell_at(p, s);
+        let bytes = mouse_report(mode, b, col, row, false, st.mods);
+        return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+    }
+    if btn == Button::Left && st.selecting {
+        st.selecting = false;
+        if s.term.selection.as_ref().is_some_and(|x| x.is_empty()) {
+            s.term.selection = None;
+            s.touch();
+        }
+        return (Status::Captured, Some(TermWidgetMsg::Changed));
+    }
+    (Status::Ignored, None)
 }
 
 impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
@@ -867,6 +943,17 @@ mod tests {
         ));
         assert!(shared.lock().unwrap().hover_link.is_none());
         assert_eq!(gen(), g, "hover lives in the overlay");
+
+        // the wheel down at the bottom of the history moves nothing: no message, no frame (#376)
+        let down = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        assert!(send(&mut st, down, 1.0).is_none());
+        assert_eq!(gen(), g);
+        // a move outside the pane is not this pane's
+        let away = Cursor::Available(Point::new(-5.0, -5.0));
+        let (status, m) = w.handle::<TermWidgetMsg>(&mut st, moved(), bounds, away);
+        assert!(matches!(status, Status::Ignored) && m.is_none());
     }
 
     /// One `true` per real resize: a pane whose worker cannot take `pending_pty` (Backoff)
@@ -950,7 +1037,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(160));
         assert!(s.expire_sync());
         assert_eq!(cell(&s), 'Y');
-        // BSU/ESU split across PTY chunks (the worker feeds 64 KiB pieces): state carries over
+        // BSU/ESU split across PTY chunks (the worker feeds `FEED_CHUNK` = 128 KiB pieces): state carries over
         for chunk in [&b"\x1b[?20"[..], b"26h\rZ", b"\x1b[?2", b"026"] {
             s.feed(chunk);
             assert_eq!(cell(&s), 'Y');
@@ -1056,6 +1143,8 @@ pub mod prof {
         busy_us: Vec<u64>,
     }
     static WIN: Mutex<Option<Win>> = Mutex::new(None);
+    /// Pane draws closer than this to the frame's first draw belong to that frame.
+    const SAME_FRAME: std::time::Duration = std::time::Duration::from_millis(4);
 
     /// с первого вызова (начало main)
     pub fn since_start() -> std::time::Duration {
@@ -1110,10 +1199,12 @@ pub mod prof {
             if let Some(k) = w.key.take() {
                 w.key_lat_us.push(now.duration_since(k).as_micros() as u64);
             }
+            // by frame (the first pane's draw), not by pane: several panes change in one frame
+            let cur = w.last_frame.unwrap_or(now);
             if let Some(p) = w.prev_draw.filter(|p| Some(*p) == w.last_changed) {
-                w.busy_us.push(now.duration_since(p).as_micros() as u64);
+                w.busy_us.push(cur.duration_since(p).as_micros() as u64);
             }
-            w.last_changed = Some(now);
+            w.last_changed = Some(cur);
         }
     }
 
@@ -1134,6 +1225,12 @@ pub mod prof {
             busy_us: Vec::new(),
         });
         if let Some(l) = w.last_frame {
+            // every pane's draw calls this: draws right after the frame's first one are the
+            // same window frame, or fps counted panes and max_gap measured between them.
+            // shortcut: grouped by time; count from the renderer if one frame ever takes longer
+            if now.duration_since(l) < SAME_FRAME {
+                return;
+            }
             w.max_gap_us = w.max_gap_us.max(now.duration_since(l).as_micros() as u64);
         }
         w.prev_draw = w.last_frame;

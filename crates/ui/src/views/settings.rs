@@ -168,12 +168,112 @@ fn general(app: &App) -> El<'_> {
 }
 
 fn shortcuts(app: &App) -> El<'_> {
-    let mut c = column![].spacing(SP_S);
+    use crate::app::KeysMsg;
+    use crate::keys_table::{Group, ALL};
+    let keys = |m: KeysMsg| Msg::Keys(m);
+    let bind = &app.prefs.keys.bind;
+    let top = row![
+        t("Preset", T_BODY, FG_2),
+        choice(
+            app.prefs.keys.preset.as_str(),
+            &[("", "This OS"), ("linux", "Linux"), ("macos", "macOS")],
+            move |p| keys(KeysMsg::Preset(p.to_string()))
+        ),
+        space::horizontal(),
+        btn(
+            "Reset all",
+            Kind::Normal,
+            true,
+            None,
+            keys(KeysMsg::ResetAll)
+        )
+        .on_press_maybe((!bind.is_empty()).then_some(keys(KeysMsg::ResetAll))),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let mut c = column![top].spacing(SP_S);
     // what ui.json → keys had that could not apply
     for w in &app.key_warnings {
         c = c.push(t(format!("ui.json keys: {w}"), T_META, FG_2));
     }
-    // the `?` sheet lists the rest; here only what it lacks, and how to change them
+    let capturing = |a, slot| app.rebinding == Some(crate::app::Rebind { action: a, slot });
+    let groups = [
+        Group::Nav,
+        Group::Selected,
+        Group::Peek,
+        Group::Pr,
+        Group::App,
+        Group::Window,
+        Group::Panes,
+    ];
+    for g in groups {
+        c = c.push(container(semi(g.title(), T_BODY, FG)).padding([SP3, 0.0]));
+        for &a in ALL.iter().filter(|a| a.group() == g) {
+            let mut slots = row![].spacing(SP_S).align_y(Alignment::Center);
+            for (i, chord) in app.keys.chords(a).iter().enumerate() {
+                slots = slots.push(if capturing(a, Some(i)) {
+                    btn(
+                        "Press keys… (Esc cancels, ⌫ removes)",
+                        Kind::Primary,
+                        true,
+                        None,
+                        keys(KeysMsg::CancelCapture),
+                    )
+                } else {
+                    btn(
+                        &app.keys.chord_label(*chord),
+                        Kind::Normal,
+                        true,
+                        None,
+                        keys(KeysMsg::Capture(a, Some(i))),
+                    )
+                });
+            }
+            slots = slots.push(if capturing(a, None) {
+                btn(
+                    "Press keys… (Esc cancels)",
+                    Kind::Primary,
+                    true,
+                    None,
+                    keys(KeysMsg::CancelCapture),
+                )
+            } else {
+                btn(
+                    "+",
+                    Kind::Quiet,
+                    true,
+                    None,
+                    keys(KeysMsg::Capture(a, None)),
+                )
+            });
+            if bind.contains_key(a.id()) {
+                slots = slots.push(btn(
+                    "Reset",
+                    Kind::Quiet,
+                    true,
+                    None,
+                    keys(KeysMsg::Reset(a)),
+                ));
+            }
+            c = c.push(
+                row![t(a.what(), T_BODY, FG), space::horizontal(), slots]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center),
+            );
+            if let Some(n) = app.rebind_note.as_ref().filter(|n| n.action == a) {
+                c = c.push(if n.refused {
+                    El::from(components::state_word_as(
+                        crate::data::SessionState::Error,
+                        &n.text,
+                    ))
+                } else {
+                    t(n.text.clone(), T_META, FG_2).into()
+                });
+            }
+        }
+    }
+    // keys that are not table actions
+    c = c.push(container(semi("Other keys", T_BODY, FG)).padding([SP3, 0.0]));
     for (k, what) in crate::app::hotkey_list(&app.keys) {
         c = c.push(
             row![t(what, T_BODY, FG), space::horizontal(), kbd(&k)]
@@ -181,24 +281,7 @@ fn shortcuts(app: &App) -> El<'_> {
                 .align_y(Alignment::Center),
         );
     }
-    let sheet = app.keys.label(crate::keys_table::Action::KeySheet);
-    c = c.push(
-        row![
-            t("All keyboard shortcuts", T_BODY, FG),
-            space::horizontal(),
-            kbd(&sheet),
-            btn(
-                "Show",
-                Kind::Normal,
-                true,
-                None,
-                Msg::Modal(crate::app::ModalMsg::ToggleKeys)
-            )
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center),
-    );
     let path = tilde(&persist::ui_state_path().display().to_string());
-    c = c.push(t(format!("Rebind in {path} → keys"), T_META, FG_3));
+    c = c.push(t(format!("Stored in {path} → keys"), T_META, FG_3));
     c.into()
 }

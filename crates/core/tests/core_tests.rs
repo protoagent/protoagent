@@ -143,24 +143,30 @@ fn assignment_crud_and_index() {
         ..Default::default()
     };
     store.save(&a).unwrap();
+    // side files of an assignment are not assignments, even if one parses as one
+    let dir = proj.join(".protoagent/assignments");
+    let side = Assignment {
+        id: "side".into(),
+        ..a.clone()
+    };
+    std::fs::write(
+        dir.join("deadbeef.stats.json"),
+        serde_json::to_vec(&side).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("deadbeef.extracted.json"), "{}").unwrap();
+    let ids: Vec<String> = store.list().unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(ids, ["deadbeef"]);
     assert!(store.name_taken("t1"));
     let got = store.get("t1").unwrap();
     assert_eq!(got.id, "deadbeef");
 
-    // индекс получил запись
-    let idx_path = home.join("index.json");
-    let idx: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
-    assert_eq!(idx["assignments"].as_array().unwrap().len(), 1);
-
-    // обновление — дедуп в индексе
+    // an update rewrites the file in place
     let mut a2 = a.clone();
     a2.status = AssignmentStatus::Running;
     store.save(&a2).unwrap();
-    let idx: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
-    assert_eq!(idx["assignments"].as_array().unwrap().len(), 1);
-    assert_eq!(idx["assignments"][0]["status"], "running");
+    assert_eq!(store.get("t1").unwrap().status, AssignmentStatus::Running);
+    assert!(!home.join("index.json").exists(), "no global index (#378)");
 
     let dir = proj.join(".protoagent/assignments");
     std::fs::write(dir.join("deadbeef.extracted.json"), "[]").unwrap();
@@ -182,39 +188,7 @@ fn assignment_crud_and_index() {
     );
     assert!(!logs.join("deadbeef.log").exists() && !logs.join("deadbeef.log.2").exists());
     assert_eq!(store.data_bytes("deadbeef"), 0);
-    let idx: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
-    assert_eq!(idx["assignments"].as_array().unwrap().len(), 0);
-}
-
-#[test]
-fn reconcile_drops_stale_entries() {
-    let home = temp_home("reconcile");
-    let proj = home.join("proj");
-    std::fs::create_dir_all(&proj).unwrap();
-    project_init(&proj.to_string_lossy(), "p", "").unwrap();
-    let store = Store::open_in(&home, &proj.to_string_lossy()).unwrap();
-    let a = Assignment {
-        id: "cafe01".into(),
-        name: "x".into(),
-        agent: "claude".into(),
-        agent_session_id: String::new(),
-        workdir: proj.to_string_lossy().to_string(),
-        status: AssignmentStatus::Created,
-        adhoc: false,
-        created_at: "t".into(),
-        updated_at: "t".into(),
-        last_opened_at: String::new(),
-        ..Default::default()
-    };
-    store.save(&a).unwrap();
-
-    // файл задания удалён вручную → sync должен выбросить запись
-    std::fs::remove_file(proj.join(".protoagent/assignments/cafe01.json")).unwrap();
-    let (kept, dropped) = protoagent_core::store::index_reconcile(&home).unwrap();
-    assert_eq!(dropped, 1);
-    assert_eq!(kept, 0);
-    let _ = a;
+    assert!(store.get("t1").is_err());
 }
 
 #[test]
@@ -499,8 +473,11 @@ fn usage_by_session_counts_cpu() {
         x = x.wrapping_add(std::hint::black_box(1));
     }
     let sid = unsafe { libc::getsid(0) };
-    let u = protoagent_core::stats::usage_by_session()[&sid];
+    let usage = protoagent_core::stats::usage_by_session(&[sid].into());
+    let u = usage[&sid];
     assert!(u.pids >= 1 && u.cpu_ms >= 100, "{u:?} x={x}");
+    // only the sessions asked for
+    assert_eq!(usage.len(), 1, "{:?}", usage.keys());
 }
 
 #[test]
@@ -913,6 +890,11 @@ fn sqlite_detect_reads_profile_db() {
     let list = protoagent_core::detect::list_sessions(&profile, "/w");
     assert_eq!(list.len(), 1);
     assert_eq!((list[0].id.as_str(), list[0].updated), ("ses_1", 7));
+    // titles by id: one query, an unknown id is left out
+    assert_eq!(
+        protoagent_core::detect::session_titles(&profile, &[("/w", "ses_1"), ("/w", "ses_2")]),
+        [("ses_1".to_string(), "hello".to_string())]
+    );
 
     // the built-in profile keeps following XDG_DATA_HOME through the placeholder
     let oc = Profile::builtin("opencode").unwrap();
@@ -978,4 +960,42 @@ fn extractor_reports_links_and_notifications_in_one_pass() {
         off.feed_notify(b"\x1b]9;hi\x07"),
         (false, Some("hi".into()))
     );
+}
+
+/// `run::list` caches parsed runs but follows every write and removal.
+#[test]
+fn run_list_follows_writes_and_removals() {
+    use protoagent_core::pipeline::{run, RunState};
+    let wd = temp_home("run-list");
+    let fixture = |name: &str| {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline")
+            .join(name);
+        serde_json::from_str::<protoagent_core::pipeline::Run>(&std::fs::read_to_string(p).unwrap())
+            .unwrap()
+    };
+    let put = |id: &str, r: &protoagent_core::pipeline::Run| {
+        let d = wd.join(".protoagent/runs").join(id);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("run.json"), serde_json::to_vec(r).unwrap()).unwrap();
+    };
+    let mut a = fixture("run-running.json");
+    a.id = "a".into();
+    let mut b = fixture("run-running.json");
+    b.id = "b".into();
+    put("a", &a);
+    put("b", &b);
+    assert_eq!(run::list(&wd).len(), 2);
+    a.state = RunState::Done;
+    a.history.clear();
+    put("a", &a);
+    let got = run::list(&wd);
+    assert_eq!(
+        got.iter().find(|r| r.id == "a").unwrap().state,
+        RunState::Done
+    );
+    std::fs::remove_dir_all(wd.join(".protoagent/runs/b")).unwrap();
+    let ids: Vec<String> = run::list(&wd).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["a"]);
+    let _ = std::fs::remove_dir_all(&wd);
 }

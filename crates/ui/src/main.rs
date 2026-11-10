@@ -21,7 +21,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
-    RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg,
+    RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
 };
 use daemon::Daemon;
 use data::{HomeData, ProjectState};
@@ -147,6 +147,8 @@ pub enum Msg {
     Queue(QueueMsg),
     /// nodes, their screen and dialogs, handled by `App::handle_fleet`
     Fleet(FleetMsg),
+    /// the key editor of Settings, handled by `App::handle_keys`
+    Keys(app::KeysMsg),
 }
 
 // ═══ приложение ═══
@@ -196,10 +198,16 @@ pub struct App {
     pub keys: keys_table::Keymap,
     /// What `prefs.keys` had that could not apply; shown in Settings
     pub key_warnings: Vec<String>,
+    /// Settings is capturing a chord for this action and slot
+    pub rebinding: Option<app::Rebind>,
+    /// the editor's last warning or refusal, shown under its action
+    pub rebind_note: Option<app::RebindNote>,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
     /// `DaemonMsg::Tick`s so far: the safety reload runs every `SAFETY_TICKS`-th
     pub ticks: u32,
+    /// Ticks seen while unfocused: only every `BG_TICKS`-th runs (#224).
+    pub bg_ticks: u32,
     pub inspector_tab: InspectorTab,
     pub art_filter: Option<String>,
     /// inspector PR groups shown in full
@@ -225,6 +233,8 @@ pub struct App {
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
+    /// session id → colour tag (`UiState::tab_colors`)
+    pub tab_colors: std::collections::BTreeMap<String, u8>,
     pub drag: app::RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, app::MenuAt)>,
@@ -254,8 +264,11 @@ impl Default for App {
             digit_mods_held: false,
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
+            rebinding: None,
+            rebind_note: None,
             window_focused: true,
             ticks: 0,
+            bg_ticks: 0,
             inspector_tab: InspectorTab::default(),
             art_filter: None,
             insp_open: Vec::new(),
@@ -274,6 +287,7 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
+            tab_colors: Default::default(),
             drag: Default::default(),
             row_menu: None,
             project_tab: ProjectTab::default(),
@@ -437,7 +451,24 @@ impl App {
         if let Msg::Term(TermMsg::Output(_)) = msg {
             return Task::none();
         }
+        // the same for a widget's redraw (wheel, selection, link hover), its typed input and a
+        // key `handle_key` hands on (a second update per keystroke): their handlers change no
+        // App state the tail reads
+        if let Msg::Term(
+            TermMsg::Key(_) | TermMsg::Widget(_, TermWidgetMsg::Changed | TermWidgetMsg::Input(_)),
+        ) = msg
+        {
+            return self.handle(msg);
+        }
         let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
+        // a window in the background polls 5x less: nobody looks at what the Tick refreshes;
+        // the timer itself stays, so a focus change does not restart its period
+        if tick && !self.window_focused {
+            self.bg_ticks = self.bg_ticks.wrapping_add(1);
+            if !self.bg_ticks.is_multiple_of(BG_TICKS) {
+                return Task::none();
+            }
+        }
         let mut task = self.handle(msg);
         if tick {
             task = Task::batch([
@@ -505,6 +536,7 @@ impl App {
             Msg::Pane(m) => self.handle_panes(m),
             Msg::Palette(m) => self.handle_palette(m),
             Msg::Modal(m) => self.handle_modal(m),
+            Msg::Keys(m) => self.handle_keys(m),
             Msg::Window(m) => self.handle_window(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);
@@ -772,6 +804,24 @@ mod tests {
         assert_eq!(app.saved, app.ui_state(), "Close writes it");
     }
 
+    /// An unfocused window runs one Tick in `BG_TICKS`; focus does not reset the timer (#224).
+    #[test]
+    fn unfocused_window_skips_most_ticks() {
+        let mut app = App::default();
+        let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+        let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+        for _ in 1..BG_TICKS {
+            let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        }
+        assert_ne!(
+            app.saved,
+            app.ui_state(),
+            "skipped Ticks do not write ui.json"
+        );
+        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+        assert_eq!(app.saved, app.ui_state(), "the BG_TICKS-th runs");
+    }
+
     /// A terminal's Output skips the update tail; the next message still runs it.
     #[test]
     fn term_output_skips_the_update_tail() {
@@ -780,6 +830,12 @@ mod tests {
         n.gh.review = ["a".to_string()].into();
         let _ = app.update(Msg::Term(TermMsg::Output(SessionKey::local("a"))));
         assert!(app.local_node().live.review.is_empty(), "no tail on Output");
+        let changed = TermMsg::Widget(SessionKey::local("a"), TermWidgetMsg::Changed);
+        let _ = app.update(Msg::Term(changed));
+        assert!(
+            app.local_node().live.review.is_empty(),
+            "no tail on a widget redraw"
+        );
         let _ = app.update(Msg::Noop);
         assert!(
             app.local_node().live.review.contains("a"),
