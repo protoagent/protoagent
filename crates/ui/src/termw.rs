@@ -436,6 +436,8 @@ pub enum TermWidgetMsg {
     OpenUrl(String),
     /// выделение/скролл изменили картинку — нужна перерисовка
     Changed,
+    /// a mouse selection ended with this text: it goes to the clipboard
+    Selected(String),
 }
 
 #[derive(Clone)]
@@ -747,6 +749,9 @@ fn release(
             s.term.selection = None;
             s.touch();
         }
+        if let Some(text) = s.selection_text() {
+            return (Status::Captured, Some(TermWidgetMsg::Selected(text)));
+        }
         return (Status::Captured, Some(TermWidgetMsg::Changed));
     }
     (Status::Ignored, None)
@@ -877,6 +882,41 @@ mod tests {
         let gen = shared.lock().unwrap().gen;
         feed_chunks(&shared, &vec![b'x'; 2 * FEED_CHUNK + 1]);
         assert_eq!(shared.lock().unwrap().gen, gen.wrapping_add(3));
+    }
+
+    /// A finished mouse selection carries its text (copy on select); a bare click carries none.
+    #[test]
+    fn released_selection_carries_its_text() {
+        let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+        shared.lock().unwrap().feed(b"see https://example.com/x ok");
+        let w = TerminalWidget {
+            shared,
+            ctrl_scroll: 3,
+            mouse_mods: keyboard::Modifiers::CTRL,
+        };
+        let mut st = WidgetState::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+        let mut send = |ev: mouse::Event, col: f32| {
+            let at = Cursor::Available(Point::new(col * cell_w(), cell_h() * 0.5));
+            w.handle::<TermWidgetMsg>(&mut st, Event::Mouse(ev), bounds, at)
+                .1
+        };
+        let moved = mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        };
+
+        send(mouse::Event::ButtonPressed(Button::Left), 1.1);
+        assert!(matches!(
+            send(mouse::Event::ButtonReleased(Button::Left), 1.1),
+            Some(TermWidgetMsg::Changed)
+        ));
+
+        send(mouse::Event::ButtonPressed(Button::Left), 4.1);
+        send(moved, 8.9);
+        match send(mouse::Event::ButtonReleased(Button::Left), 8.9) {
+            Some(TermWidgetMsg::Selected(text)) => assert_eq!(text, "https"),
+            m => panic!("expected Selected, got {m:?}"),
+        }
     }
 
     /// Moves within one cell and link-hover changes do not rebuild the grid frame (`gen`).
