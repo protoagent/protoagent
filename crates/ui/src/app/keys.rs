@@ -58,6 +58,8 @@ pub enum KeysMsg {
     ResetAll,
     /// "" (this OS), "linux", "macos"
     Preset(String),
+    /// the link click / wheel modifier, `KeysConfig::mouse` form; "" — the preset's
+    Mouse(String),
     /// apply the refused chords of the note, removing them from the actions they conflict with
     TakeOver,
 }
@@ -91,6 +93,11 @@ impl App {
             }
             KeysMsg::Preset(p) => {
                 self.prefs.keys.preset = p;
+                self.rebind_note = None;
+                self.reload_keys();
+            }
+            KeysMsg::Mouse(m) => {
+                self.prefs.keys.mouse = m;
                 self.rebind_note = None;
                 self.reload_keys();
             }

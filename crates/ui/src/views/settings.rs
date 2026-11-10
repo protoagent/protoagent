@@ -191,7 +191,22 @@ fn shortcuts(app: &App) -> El<'_> {
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
-    let mut c = column![top].spacing(SP_S);
+    let mouse = row![
+        t("Link click / wheel modifier", T_BODY, FG_2),
+        choice(
+            app.prefs.keys.mouse.as_str(),
+            &[
+                ("", "Preset"),
+                ("Ctrl", "Ctrl"),
+                ("Alt", "Alt"),
+                ("Cmd", "Cmd")
+            ],
+            move |m| keys(KeysMsg::Mouse(m.to_string()))
+        ),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let mut c = column![top, mouse].spacing(SP_S);
     // what ui.json → keys had that could not apply
     for w in &app.key_warnings {
         c = c.push(t(format!("ui.json keys: {w}"), T_META, FG_2));

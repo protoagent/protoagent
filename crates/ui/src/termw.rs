@@ -907,6 +907,38 @@ mod tests {
         assert!(matches!(status, Status::Ignored) && m.is_none());
     }
 
+    /// A link opens with the configured modifier, not with the preset's Ctrl.
+    #[test]
+    fn link_click_uses_the_configured_modifier() {
+        let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+        shared.lock().unwrap().feed(b"see https://example.com/x ok");
+        let w = TerminalWidget {
+            shared,
+            ctrl_scroll: 3,
+            mouse_mods: keyboard::Modifiers::ALT,
+        };
+        let mut st = WidgetState::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+        let at = Cursor::Available(Point::new(6.0 * cell_w(), cell_h() * 0.5));
+        let mut click = |m: keyboard::Modifiers| {
+            let mods = Event::Keyboard(keyboard::Event::ModifiersChanged(m));
+            w.handle::<TermWidgetMsg>(&mut st, mods, bounds, at);
+            let press = Event::Mouse(mouse::Event::ButtonPressed(Button::Left));
+            let got = w.handle::<TermWidgetMsg>(&mut st, press, bounds, at).1;
+            let release = Event::Mouse(mouse::Event::ButtonReleased(Button::Left));
+            w.handle::<TermWidgetMsg>(&mut st, release, bounds, at);
+            got
+        };
+        assert!(!matches!(
+            click(keyboard::Modifiers::CTRL),
+            Some(TermWidgetMsg::OpenUrl(_))
+        ));
+        assert!(matches!(
+            click(keyboard::Modifiers::ALT),
+            Some(TermWidgetMsg::OpenUrl(u)) if u == "https://example.com/x"
+        ));
+    }
+
     /// One `true` per real resize: a pane whose worker cannot take `pending_pty` (Backoff)
     /// no longer queues a Wake on every layout (#332).
     #[test]
