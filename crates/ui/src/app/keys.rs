@@ -527,6 +527,11 @@ mod tests {
         }
     }
 
+    /// The app's keymap with Linux labels: a rebind rebuilds it with the labels of this OS.
+    fn words(app: &App) -> keys_table::Keymap {
+        app.keys.clone().with_glyphs(keys_table::Glyphs::Words)
+    }
+
     fn msg(app: &App, key: Key, m: keyboard::Modifiers) -> Option<String> {
         app.keys
             .hit(&key, &key, m, app.key_ctx())
@@ -864,7 +869,7 @@ mod tests {
         let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
         let _ = press(&mut app, "Ctrl+Tab");
         let _ = app.handle_keys(KeysMsg::TakeOver);
-        assert_eq!(app.keys.labels(Action::TabNext), "Ctrl PgDn");
+        assert_eq!(words(&app).labels(Action::TabNext), "Ctrl PgDn");
         assert!(app.keys.conflicts().is_empty());
     }
 
@@ -906,7 +911,7 @@ mod tests {
             app.prefs.keys.bind.get("new_terminal"),
             Some(&vec!["Ctrl+Shift+N".to_string()])
         );
-        assert_eq!(app.keys.label(Action::NewTerminal), "Ctrl ⇧ N");
+        assert_eq!(words(&app).label(Action::NewTerminal), "Ctrl ⇧ N");
         // the preset's chord again: no override left
         let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
         let _ = press(&mut app, "Ctrl+T");
@@ -921,7 +926,7 @@ mod tests {
         assert_eq!(app.prefs.keys.bind.len(), 2);
         let _ = app.handle_keys(KeysMsg::ResetAll);
         assert!(app.prefs.keys.bind.is_empty());
-        assert_eq!(app.keys.labels(Action::TabNext), "Ctrl Tab · Ctrl PgDn");
+        assert_eq!(words(&app).labels(Action::TabNext), "Ctrl Tab · Ctrl PgDn");
     }
 
     #[test]
@@ -944,7 +949,7 @@ mod tests {
             .as_ref()
             .is_some_and(|n| n.text.contains("digit")));
         let _ = press(&mut app, "Alt+Shift+5");
-        assert_eq!(app.keys.label(Action::SessionByNumber), "Alt ⇧ 1–0");
+        assert_eq!(words(&app).label(Action::SessionByNumber), "Alt ⇧ 1–0");
         // leaving Settings ends a capture
         let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
         let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));

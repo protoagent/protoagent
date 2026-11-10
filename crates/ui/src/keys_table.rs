@@ -1347,7 +1347,7 @@ mod tests {
         let (k, w) = mouse("Alt");
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(k.mouse_mods(), Modifiers::ALT);
-        assert_eq!(k.mouse_label(), "Alt");
+        assert_eq!(k.clone().with_glyphs(Glyphs::Words).mouse_label(), "Alt");
         assert_eq!(k.with_glyphs(Glyphs::Mac).mouse_label(), "⌥");
         let (k, w) = mouse("");
         assert!(w.is_empty());
