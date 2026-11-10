@@ -493,7 +493,7 @@ impl Chord {
 
     /// Some press matches both chords (the same rules as `matches`). Shifted symbol pairs
     /// (`/` and `?`) depend on the layout and are not seen.
-    fn overlaps(self, other: Chord) -> bool {
+    pub fn overlaps(self, other: Chord) -> bool {
         let symbol = |c: Chord| matches!(c.key, KeyName::Char(ch) if !ch.is_ascii_alphanumeric());
         let mut mask = Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO;
         if !symbol(self) && !symbol(other) {

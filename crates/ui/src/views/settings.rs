@@ -262,10 +262,25 @@ fn shortcuts(app: &App) -> El<'_> {
             );
             if let Some(n) = app.rebind_note.as_ref().filter(|n| n.action == a) {
                 c = c.push(if n.refused {
-                    El::from(components::state_word_as(
-                        crate::data::SessionState::Error,
-                        &n.text,
-                    ))
+                    let word = components::state_word_as(crate::data::SessionState::Error, &n.text);
+                    if n.pending.is_some() {
+                        row![
+                            word,
+                            space::horizontal(),
+                            btn(
+                                "Take over",
+                                Kind::Normal,
+                                true,
+                                None,
+                                keys(KeysMsg::TakeOver)
+                            )
+                        ]
+                        .spacing(SP2)
+                        .align_y(Alignment::Center)
+                        .into()
+                    } else {
+                        El::from(word)
+                    }
                 } else {
                     t(n.text.clone(), T_META, FG_2).into()
                 });
