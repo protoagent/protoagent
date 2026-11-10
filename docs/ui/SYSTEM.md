@@ -9,7 +9,7 @@
 | Токен | Значение | Где разрешён |
 |---|---|---|
 | `--run` / `-t` / `-b` | агент работает | StateMark, StateWord, полоса прогресса терминала |
-| `--wait` / `-t` / `-b` | агент спрашивает меня | StateMark, StateWord, рамка вопроса в терминале |
+| `--wait` / `-t` / `-b` | агент спрашивает меня | StateMark, StateWord, рамка панели терминала (`wait_ring`: не строки вопроса — это TUI агента) |
 | `--ready` / `-t` / `-b` | агент закончил, есть PR | StateMark, StateWord |
 | `--err` / `-t` / `-b` | агент или система упали | StateMark, StateWord, StateBlock error, баннер демона |
 | `--done` | сессия завершена | StateMark |

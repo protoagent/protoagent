@@ -22,10 +22,12 @@ pub(super) fn terminals(app: &App) -> El<'_> {
             Some(t) => pane_body(app, t),
             None => loading(),
         };
-        // a lone pane has no outline (b4); in a split the focused one is marked
+        // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
+        // the focused one is marked
         let solo = tab.grid.len() == 1;
         let line = if focused && !solo { FG_3 } else { LINE };
-        let outline = if solo { TERM_BG } else { line };
+        let ring = view_of(app, id).and_then(|v| components::wait_ring(v.state));
+        let outline = ring.unwrap_or(if solo { TERM_BG } else { line });
         // a lone pane fills the centre edge to edge: no corners to round
         let radius = if solo { 0.0 } else { R_L };
         iced::widget::pane_grid::Content::new(body)

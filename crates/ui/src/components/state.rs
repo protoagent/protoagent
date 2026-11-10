@@ -83,6 +83,12 @@ pub fn state_word_as<'a>(s: SessionState, word: &str) -> Text<'a> {
     semi(word.to_string(), T_META, c)
 }
 
+/// The ring of a terminal pane whose session waits for my answer (SYSTEM.md §1, the
+/// question frame): the pane is framed, not the question lines of the agent's own TUI.
+pub fn wait_ring(s: SessionState) -> Option<iced::Color> {
+    (s == SessionState::Waiting).then_some(WAIT)
+}
+
 /// How a node state reads (docs/ui/FLEET-DESIGN.md §3): healthy, passing or expected
 /// (connecting, offline: neutral, a laptop asleep must not turn red), or the user must act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
