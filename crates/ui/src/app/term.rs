@@ -151,6 +151,15 @@ impl App {
             }
             TermWidgetMsg::OpenUrl(url) => Task::done(Msg::Window(WindowMsg::OpenUrl(url))),
             TermWidgetMsg::Changed => Task::none(),
+            TermWidgetMsg::Selected(text) => {
+                if arboard::Clipboard::new()
+                    .and_then(|mut c| c.set_text(text))
+                    .is_err()
+                {
+                    self.push_event("clipboard unavailable", None);
+                }
+                Task::none()
+            }
         }
     }
 }
