@@ -46,6 +46,16 @@ pub enum SessionMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// stop if running and hide from the lists; data stays, History reopens it
+    Close {
+        project: ProjectKey,
+        session: SessionKey,
+    },
+    /// Open on a closed session in History: back in the lists, resumed
+    Reopen {
+        project: ProjectKey,
+        session: SessionKey,
+    },
     Pin {
         project: ProjectKey,
         session: SessionKey,
@@ -230,6 +240,46 @@ impl App {
                     move |r| done(r, Some(session)),
                 )
                 .chain(refresh)
+            }
+            SessionMsg::Close { project, session } => {
+                let name = self.name_of(&session);
+                self.ws.close_session(&session);
+                if self.screen == Screen::Terminal && self.ws.is_empty() {
+                    self.screen = Screen::Project(project.clone());
+                }
+                if self.selected.as_ref().is_some_and(|(_, s)| *s == session) {
+                    self.selected = None;
+                }
+                let refresh = self.refresh(&project);
+                let d = Daemon::for_node(&session.node);
+                let (path, id) = (project.path, session.id.clone());
+                perform(
+                    move || {
+                        let mut c = d.connect_or_start()?;
+                        if c.list()?.iter().any(|i| {
+                            i.name == id && i.status == protoagent_protocol::Status::Running
+                        }) {
+                            c.call_stop(&id)?;
+                        }
+                        set_closed(&mut c, &path, &id, true)?;
+                        Ok(format!(
+                            "closed {name}: kept on disk, reopen it from History"
+                        ))
+                    },
+                    move |r| done(r, Some(session)),
+                )
+                .chain(refresh)
+            }
+            SessionMsg::Reopen { project, session } => {
+                let d = Daemon::for_node(&session.node);
+                let (path, id) = (project.path.clone(), session.id.clone());
+                perform(
+                    move || set_closed(&mut d.connect_or_start()?, &path, &id, false),
+                    move |r| match r {
+                        Ok(()) => Msg::Session(SessionMsg::Restart { project, session }),
+                        Err(e) => done(Err(e), Some(session)),
+                    },
+                )
             }
             SessionMsg::Delete { project, session } => {
                 self.modal = None;
@@ -561,6 +611,21 @@ fn has_failed(sessions: &[protoagent_protocol::SessionInfo], name: &str) -> bool
     sessions
         .iter()
         .any(|i| i.name == name && i.status == Status::Failed)
+}
+
+/// Close (true) or reopen (false) an assignment through the daemon.
+fn set_closed(
+    c: &mut protoagent_protocol::client::Connection,
+    path: &str,
+    id: &str,
+    closed: bool,
+) -> anyhow::Result<()> {
+    let patch = protoagent_protocol::AssignmentPatch {
+        closed: Some(closed),
+        ..Default::default()
+    };
+    protoagent_core::client::daemon::update_assignment(c, path, id, patch)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -186,6 +186,9 @@ impl Manager {
         if let Some(role) = patch.role {
             a.role = role;
         }
+        if let Some(closed) = patch.closed {
+            a.closed = closed;
+        }
         if let Some(title) = patch.title {
             a.title = title.trim().to_string();
         }

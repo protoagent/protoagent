@@ -72,7 +72,6 @@ pub struct Session {
 impl Session {
     pub fn view(&self) -> SessionView {
         SessionView {
-            exited: false,
             name: self.name.into(),
             state: self.st,
             age: self.age.into(),

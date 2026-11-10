@@ -47,6 +47,8 @@ pub struct ProjectState {
     /// разговоры из хранилищ агентов для этой папки, ещё не привязанные к
     /// заданию: (профиль, сессия) — их можно открыть (resume)
     pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
+    /// sessions the user closed: out of every list, reopened from History
+    pub closed: Vec<Assignment>,
     /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
     pub titles: HashMap<String, String>,
     /// assignment ids with an open PR of their own (`App::gh`, all sessions)
@@ -254,7 +256,7 @@ pub fn load_home(d: &crate::Daemon, daemon: &[SessionInfo]) -> HomeData {
 }
 
 fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
-    let list = p.assignments;
+    let list: Vec<Assignment> = p.assignments.into_iter().filter(|a| !a.closed).collect();
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
     let in_state = |s| count_state(&list, daemon, s);
     HomeCard {
@@ -336,11 +338,13 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
             name: p.name,
         })
         .collect();
+    let (closed, assignments) = snap.assignments.into_iter().partition(|a| a.closed);
     let mut state = ProjectState {
         node: d.node().clone(),
         path: snap.path,
         info: snap.info,
-        assignments: snap.assignments,
+        assignments,
+        closed,
         daemon_status: Default::default(), // filled from the daemon watch (`set_sessions`)
         peaks: snap.peaks,
         cpu_hist: snap.cpu_hist,
@@ -614,6 +618,22 @@ mod tests {
             SessionState::Ready,
             "a finished turn does not"
         );
+    }
+
+    #[test]
+    fn a_closed_session_leaves_the_card() {
+        let a = |id: &str, closed| Assignment {
+            id: id.into(),
+            closed,
+            ..Default::default()
+        };
+        let p = ProjectSummary {
+            assignments: vec![a("open", false), a("shut", true)],
+            ..Default::default()
+        };
+        let c = super::card(&NodeId::local(), p, &[]);
+        let ids: Vec<&str> = c.assignments.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!((ids, c.total), (vec!["open"], 1));
     }
 
     fn card(path: &str, ids: &[&str]) -> HomeCard {

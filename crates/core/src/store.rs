@@ -48,6 +48,9 @@ pub struct Assignment {
     /// title set by the user (Rename); shown instead of the conversation's title
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// closed by the user: hidden from the lists, kept on disk; History reopens it
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
 }
 
 impl Assignment {

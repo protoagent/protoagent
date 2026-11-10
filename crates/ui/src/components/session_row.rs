@@ -1,7 +1,7 @@
 //! SessionRow (SYSTEM.md §4): one component, four variants.
 
 use super::primitives::{ag, area, btn, icon_btn, kbd, surface, Kind, ICON_TERM};
-use super::state::{state_mark, state_word, state_word_as};
+use super::state::{state_mark, state_word};
 use super::text::{fit, id, t};
 use crate::model::SessionState;
 use crate::theme::{
@@ -43,8 +43,6 @@ pub struct SessionView {
     pub role: bool,
     /// a `/loop` is scheduled in it
     pub looping: bool,
-    /// its process has ended: a `Ready` session reads `exited` instead of `ready`
-    pub exited: bool,
 }
 
 /// Row context: selection, Ctrl number, right slot and the messages.
@@ -91,11 +89,7 @@ fn action_label(s: SessionState) -> Option<&'static str> {
 
 fn line2<'a, M: 'a>(s: &SessionView) -> Element<'a, M> {
     row![
-        if s.exited && s.state == SessionState::Ready {
-            state_word_as(s.state, "exited")
-        } else {
-            state_word(s.state)
-        },
+        state_word(s.state),
         t(s.age.clone(), T_META, FG_3),
         fit(s.why.clone(), T_META, FG_2, SANS)
     ]

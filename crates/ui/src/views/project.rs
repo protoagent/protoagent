@@ -71,7 +71,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ),
             tab(
                 "History",
-                Some(p.history.len()),
+                Some(p.history.len() + p.closed.len()),
                 cur == ProjectTab::History,
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
             ),
@@ -84,12 +84,15 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         ProjectTab::Sessions => sessions(app, p),
         ProjectTab::Roles => roles(app, p),
         ProjectTab::Pipelines => super::run::pipelines(app, p),
-        ProjectTab::History if p.history.is_empty() => state_block(Block::Empty {
-            title: "No agent sessions here".into(),
-            why: "Conversations from the claude / opencode stores for this folder show up here."
-                .into(),
-            action: None,
-        }),
+        ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
+            state_block(Block::Empty {
+                title: "No agent sessions here".into(),
+                why:
+                    "Conversations from the claude / opencode stores for this folder show up here."
+                        .into(),
+                action: None,
+            })
+        }
         ProjectTab::History => column(history(p, usize::MAX)).spacing(theme::SP_XS).into(),
     };
 
@@ -249,7 +252,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     } else {
         table(app, p)
     });
-    if !p.history.is_empty() {
+    if !p.history.is_empty() || !p.closed.is_empty() {
         c = c.push(column![
             components::lhead(
                 "Recent",
@@ -748,6 +751,13 @@ pub(super) fn row_menu<'a>(
         .push(container(components::hline()).padding([SP1, 0.0]))
         .push(color_dots(&session, color))
         .push(container(components::hline()).padding([SP1, 0.0]))
+        .push(item(
+            "Close",
+            Msg::Session(SessionMsg::Close {
+                project: project.clone(),
+                session: session.clone(),
+            }),
+        ))
         .push(item(
             "Delete…",
             Msg::Modal(ModalMsg::Delete {

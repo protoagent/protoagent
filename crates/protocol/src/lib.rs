@@ -607,6 +607,10 @@ pub struct AssignmentPatch {
     /// Rename: the shown title; empty goes back to the conversation's title
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Close (true) hides the session from the lists and keeps its data; Open in History
+    /// (false) brings it back
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
 }
 
 /// A session branch in [`Request::Github`]: the PRs opened from `branch` of the checkout `cwd`.

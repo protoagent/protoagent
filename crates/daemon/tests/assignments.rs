@@ -118,6 +118,16 @@ fn assignments_are_written_by_the_daemon() {
     update_assignment(&mut conn, &wd, "lead", title("")).unwrap();
     assert!(store.get(&a.id).unwrap().title.is_empty());
 
+    // close keeps the assignment on disk, flagged; reopen clears the flag
+    let closed = |c: bool| AssignmentPatch {
+        closed: Some(c),
+        ..Default::default()
+    };
+    update_assignment(&mut conn, &wd, "lead", closed(true)).unwrap();
+    assert!(store.get(&a.id).unwrap().closed);
+    update_assignment(&mut conn, &wd, "lead", closed(false)).unwrap();
+    assert!(!store.get(&a.id).unwrap().closed);
+
     // parallel writers: each unique name is decided under the lock, none lost or doubled
     let threads: Vec<_> = (0..8)
         .map(|_| {
