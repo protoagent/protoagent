@@ -7,6 +7,44 @@ use super::*;
 /// redraw the same links all the time), so those wait for this or the session's end.
 const COUNTERS_FLUSH: Duration = Duration::from_secs(60);
 
+/// The extractor is written on a new artifact; re-seen ones wait for `COUNTERS_FLUSH`.
+fn flush_due(added: bool, since_flush: Duration) -> bool {
+    added || since_flush > COUNTERS_FLUSH
+}
+
+/// Feeds the links of the saved log to the extractor, once per session (see the reader).
+fn scan_history(
+    extractor: &mut protoagent_core::extract::Extractor,
+    log: &std::sync::Mutex<crate::log::RotatingLog>,
+) {
+    if extractor.enabled() && !extractor.history_scanned() {
+        if !extractor.artifacts().iter().any(|a| a.hyper) {
+            let old = log.lock().unwrap().tail(16 << 20);
+            for chunk in old.chunks(64 << 10) {
+                extractor.feed(chunk);
+            }
+            let _ = extractor.flush();
+        }
+        let _ = extractor.mark_history_scanned();
+    }
+}
+
+impl Session {
+    /// PTY output → log, screen and subscribers; true if it rang the bell.
+    fn record_output(&self, data: &[u8]) -> bool {
+        // лог и broadcast под одним локом: attach читает
+        // хвост и подписывается атомарно — без дыр и дублей
+        let mut log = self.log.lock().unwrap();
+        // before the append: a pending screen is built from the tail,
+        // which must not hold these bytes yet
+        let mut screen = self.screen_locked(&log);
+        log.append(data);
+        screen.feed(data);
+        self.hub.broadcast_output(data);
+        screen.take_bell()
+    }
+}
+
 impl Manager {
     /// Reader: PTY → лог/hub/экстракция; EOF → финализация.
     pub(super) fn spawn_reader(
@@ -33,16 +71,7 @@ impl Manager {
                 // are collected from the session's saved log. Once per session, not per
                 // start: later output reaches the extractor live. A disabled one (a profile
                 // whose patterns failed) leaves the history for when the profile is fixed
-                if extractor.enabled() && !extractor.history_scanned() {
-                    if !extractor.artifacts().iter().any(|a| a.hyper) {
-                        let old = session.log.lock().unwrap().tail(16 << 20);
-                        for chunk in old.chunks(64 << 10) {
-                            extractor.feed(chunk);
-                        }
-                        let _ = extractor.flush();
-                    }
-                    let _ = extractor.mark_history_scanned();
-                }
+                scan_history(&mut extractor, &session.log);
                 let mut buf = [0u8; 8192];
                 let mut since_flush = std::time::Instant::now();
                 loop {
@@ -50,18 +79,7 @@ impl Manager {
                         Ok(0) => break,
                         Ok(n) => {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            let bell = {
-                                // лог и broadcast под одним локом: attach читает
-                                // хвост и подписывается атомарно — без дыр и дублей
-                                let mut log = session.log.lock().unwrap();
-                                // before the append: a pending screen is built from the tail,
-                                // which must not hold these bytes yet
-                                let mut screen = session.screen_locked(&log);
-                                log.append(&buf[..n]);
-                                screen.feed(&buf[..n]);
-                                session.hub.broadcast_output(&buf[..n]);
-                                screen.take_bell()
-                            };
+                            let bell = session.record_output(&buf[..n]);
                             let (added, note) = extractor.feed_notify(&buf[..n]);
                             // between turns a bell only says the turn ended, the hook knows more
                             if (bell || note.is_some())
@@ -75,7 +93,7 @@ impl Manager {
                                 );
                                 reg.notify();
                             }
-                            if added || since_flush.elapsed() > COUNTERS_FLUSH {
+                            if flush_due(added, since_flush.elapsed()) {
                                 let _ = extractor.flush();
                                 since_flush = std::time::Instant::now();
                             }
@@ -107,5 +125,78 @@ impl Manager {
                 );
             })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::extract::Extractor;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pa-reader-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A pending screen is built from the log before the new bytes are appended: they show once.
+    #[test]
+    fn a_pending_screen_sees_new_output_once() {
+        let home = temp("screen");
+        let info = SessionInfo {
+            workdir: home.display().to_string(),
+            ..Default::default()
+        };
+        let s = Session::new("s", "p", "true", info, None, &home);
+        s.log.lock().unwrap().append(b"old ");
+        s.screen_pending.store(true, Ordering::Relaxed);
+        s.record_output(b"new");
+        let text: String = s
+            .screen
+            .lock()
+            .unwrap()
+            .styled_tail(24)
+            .concat()
+            .iter()
+            .map(|g| g.text.as_str())
+            .collect();
+        assert!(
+            text.contains("old new") && !text.contains("newnew"),
+            "{text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A re-seen artifact (TUI redraw) does not rewrite extracted.json within the minute.
+    #[test]
+    fn re_seen_artifacts_wait_for_the_counters_flush() {
+        assert!(!flush_due(false, Duration::from_secs(30)));
+        assert!(flush_due(true, Duration::ZERO));
+        assert!(flush_due(false, COUNTERS_FLUSH + Duration::from_secs(1)));
+    }
+
+    /// The saved log is scanned on the first start only; a restart leaves it to live output.
+    #[test]
+    fn history_is_scanned_on_the_first_start_only() {
+        let home = temp("history");
+        let path = home.join("s.extracted.json");
+        let cfg = protoagent_core::profiles::ExtractCfg {
+            enabled: true,
+            patterns: vec![protoagent_core::profiles::ExtractPattern {
+                regex: r"TICKET-\d+".into(),
+                label: "ticket".into(),
+            }],
+        };
+        let log = std::sync::Mutex::new(crate::log::RotatingLog::new(home.join("s"), home.clone()));
+        log.lock().unwrap().append(b"see TICKET-1\r\n");
+        let mut ex = Extractor::load(path.clone(), &cfg).unwrap();
+        scan_history(&mut ex, &log);
+        assert_eq!(ex.artifacts().len(), 1);
+        log.lock().unwrap().append(b"see TICKET-2\r\n");
+        let mut ex = Extractor::load(path, &cfg).unwrap();
+        scan_history(&mut ex, &log);
+        assert_eq!(ex.artifacts().len(), 1, "second start rescanned the log");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -249,6 +249,20 @@ mod tests {
     }
 
     #[test]
+    fn home_loaded_carries_the_stale_daemon_flag() {
+        let mut app = App::default();
+        let home = |stale| crate::data::HomeData {
+            daemon_ok: true,
+            stale,
+            ..Default::default()
+        };
+        let _ = app.handle_daemon(DaemonMsg::HomeLoaded(NodeId::local(), home(true)));
+        assert!(app.local().stale);
+        let _ = app.handle_daemon(DaemonMsg::HomeLoaded(NodeId::local(), home(false)));
+        assert!(!app.local().stale);
+    }
+
+    #[test]
     fn projects_reload_on_push_and_slowly_otherwise() {
         let mut app = App::default();
         // an old daemon (up, no generation): every tick reloads, as before

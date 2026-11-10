@@ -1383,13 +1383,17 @@ mod tests {
     }
 
     /// A device, its queue and a pipeline for the GPU tests; `None` and a "skipped" line
-    /// without a wgpu adapter.
+    /// without a wgpu adapter, a panic instead when `PROTOAGENT_REQUIRE_GPU` is set.
     fn gpu() -> Option<(wgpu::Device, wgpu::Queue, Pipeline)> {
         use shader::Pipeline as _;
         let instance = wgpu::Instance::default();
         let Ok(adapter) = iced::futures::executor::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         ) else {
+            assert!(
+                std::env::var_os("PROTOAGENT_REQUIRE_GPU").is_none(),
+                "no wgpu adapter, but PROTOAGENT_REQUIRE_GPU is set"
+            );
             eprintln!("no wgpu adapter, skipped");
             return None;
         };
