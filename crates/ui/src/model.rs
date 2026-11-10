@@ -36,7 +36,7 @@ impl SessionState {
 pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionState {
     use SessionState::*;
     let Some(i) = info else {
-        return if in_review { Ready } else { Done };
+        return Done;
     };
     let alive = matches!(i.status, Status::Running | Status::Restarting);
     match i.status {
@@ -44,8 +44,9 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionStat
         // a question outranks an open PR
         _ if alive && !i.waiting_since.is_empty() => Waiting,
         _ if alive && !i.idle => Running,
-        // an agent that stopped work with a PR open waits for the review rather than for us
-        _ if in_review => Ready,
+        // an alive agent that stopped work with a PR open waits for the review; an exited one
+        // is over, whatever its PR
+        _ if alive && in_review => Ready,
         _ => Done,
     }
 }
@@ -186,7 +187,7 @@ mod tests {
             (Some(info(Status::Running, w)), true, Waiting),
             (Some(info(Status::Running, "")), true, Running),
             (Some(info(Status::Stopped, "")), false, Done),
-            (Some(info(Status::Stopped, "")), true, Ready),
+            (Some(info(Status::Stopped, "")), true, Done),
             // the daemon keeps a user stop (SIGTERM) Stopped: not an error
             (
                 Some(SessionInfo {
@@ -199,7 +200,7 @@ mod tests {
             (Some(info(Status::Failed, "")), false, Error),
             (Some(info(Status::Failed, w)), true, Error),
             (None, false, Done),
-            (None, true, Ready),
+            (None, true, Done),
             (Some(idle.clone()), false, Done),
             (Some(idle.clone()), true, Ready),
             (
