@@ -862,6 +862,18 @@ mod tests {
     }
 
     #[test]
+    fn a_function_key_is_captured() {
+        let mut app = editor();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        let _ = press(&mut app, "Ctrl+Shift+F5");
+        assert_eq!(app.rebinding, None);
+        assert_eq!(
+            app.prefs.keys.bind.get("search").and_then(|b| b.last()),
+            Some(&"Ctrl+Shift+F5".to_string())
+        );
+    }
+
+    #[test]
     fn a_new_capture_drops_the_take_over() {
         let mut app = editor();
         let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));

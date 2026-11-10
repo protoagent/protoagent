@@ -272,6 +272,22 @@ const NAMED: &[(&str, Named, &str)] = &[
     ("Tab", Named::Tab, "Tab"),
     ("PageUp", Named::PageUp, "PgUp"),
     ("PageDown", Named::PageDown, "PgDn"),
+    ("Home", Named::Home, "Home"),
+    ("End", Named::End, "End"),
+    ("Delete", Named::Delete, "Del"),
+    ("Insert", Named::Insert, "Ins"),
+    ("F1", Named::F1, "F1"),
+    ("F2", Named::F2, "F2"),
+    ("F3", Named::F3, "F3"),
+    ("F4", Named::F4, "F4"),
+    ("F5", Named::F5, "F5"),
+    ("F6", Named::F6, "F6"),
+    ("F7", Named::F7, "F7"),
+    ("F8", Named::F8, "F8"),
+    ("F9", Named::F9, "F9"),
+    ("F10", Named::F10, "F10"),
+    ("F11", Named::F11, "F11"),
+    ("F12", Named::F12, "F12"),
 ];
 
 /// Modifiers of the config form, in label order; `Cmd` is the Logo key (Super on Linux).
@@ -445,16 +461,17 @@ impl Chord {
     pub fn label(self, g: Glyphs) -> String {
         let mods = mods_label(self.mods, g);
         match g {
-            _ if mods.is_empty() => self.key_label(),
-            Glyphs::Words => format!("{mods} {}", self.key_label()),
-            Glyphs::Mac => format!("{mods}{}", self.key_label()),
+            _ if mods.is_empty() => self.key_label(g),
+            Glyphs::Words => format!("{mods} {}", self.key_label(g)),
+            Glyphs::Mac => format!("{mods}{}", self.key_label(g)),
         }
     }
 
-    fn key_label(self) -> String {
+    fn key_label(self, g: Glyphs) -> String {
         match self.key {
             KeyName::Char(c) => c.to_ascii_uppercase().to_string(),
             KeyName::Digit => "1–0".into(),
+            KeyName::Named(Named::Delete) if g == Glyphs::Mac => "⌦".into(),
             KeyName::Named(n) => NAMED
                 .iter()
                 .find(|x| x.1 == n)
@@ -856,7 +873,7 @@ impl Keymap {
     pub fn pair_label(&self, a: Action, b: Action) -> String {
         match (self.chords(a).first(), self.chords(b).first()) {
             (Some(x), Some(y)) if x.mods == y.mods => {
-                format!("{}{}", x.label(self.glyphs), y.key_label())
+                format!("{}{}", x.label(self.glyphs), y.key_label(self.glyphs))
             }
             _ => [self.label(a), self.label(b)].join(" / "),
         }
@@ -1056,6 +1073,42 @@ mod tests {
         }
     }
 
+    /// Every `NAMED` key parses, round-trips its config form and comes back from a press.
+    #[test]
+    fn every_named_key_roundtrips() {
+        for (name, n, _) in NAMED {
+            let c = Chord::parse(&format!("Ctrl+{name}")).unwrap();
+            assert_eq!(Chord::parse(&c.to_config()), Ok(c), "{name}");
+            let key = Key::Named(*n);
+            assert_eq!(
+                Chord::from_press(&key, &key, None, Modifiers::CTRL),
+                Ok(Some(c)),
+                "{name}"
+            );
+        }
+        let del = Chord::parse("Ctrl+Delete").unwrap();
+        assert_eq!(del.label(Glyphs::Words), "Ctrl Del");
+        assert_eq!(del.label(Glyphs::Mac), "⌃⌦");
+    }
+
+    /// A function key fires in the terminal only with Ctrl, Alt or Cmd; plain, it is the
+    /// agent's and the editor warns.
+    #[test]
+    fn function_keys_in_the_terminal() {
+        let mut k = Keymap::linux();
+        let f5 = Key::Named(Named::F5);
+        k.set(NewTerminal, vec![Chord::parse("Ctrl+F5").unwrap()]);
+        let hit = k.hit(&f5, &f5, Modifiers::CTRL, Ctx::Terminal);
+        assert_eq!(hit.map(|h| h.action), Some(NewTerminal));
+        let plain = Chord::parse("F5").unwrap();
+        k.set(NewTerminal, vec![plain]);
+        assert_eq!(k.hit(&f5, &f5, Modifiers::empty(), Ctx::Terminal), None);
+        assert!(k
+            .warnings(NewTerminal, plain)
+            .iter()
+            .any(|w| w.contains("never fires in a terminal")));
+    }
+
     /// Every preset chord of both presets comes back from a press of its keys.
     #[test]
     fn from_press_rebuilds_every_preset_chord() {
@@ -1104,8 +1157,8 @@ mod tests {
             ),
             Ok(None)
         );
-        let f5 = Key::Named(Named::F5);
-        assert!(Chord::from_press(&f5, &f5, None, Modifiers::empty()).is_err());
+        let f13 = Key::Named(Named::F13);
+        assert!(Chord::from_press(&f13, &f13, None, Modifiers::empty()).is_err());
         // Shift / gives ? without Shift, as the preset writes it
         let got = Chord::from_press(&ch("/"), &ch("?"), None, Modifiers::SHIFT);
         assert_eq!(got, Ok(Some(Chord::parse("?").unwrap())));
