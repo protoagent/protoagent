@@ -39,6 +39,8 @@ pub struct RebindNote {
     pub action: Action,
     pub text: String,
     pub refused: bool,
+    /// the refused chords, offered to "Take over" from the actions they conflict with
+    pub pending: Option<Vec<Chord>>,
 }
 
 /// The key editor of Settings → Keyboard shortcuts. Not a `PrefMsg`: `Prefs::update` sees only
@@ -56,6 +58,8 @@ pub enum KeysMsg {
     ResetAll,
     /// "" (this OS), "linux", "macos"
     Preset(String),
+    /// apply the refused chords of the note, removing them from the actions they conflict with
+    TakeOver,
 }
 
 impl App {
@@ -65,7 +69,10 @@ impl App {
                 self.rebinding = Some(Rebind { action, slot });
                 self.rebind_note = None;
             }
-            KeysMsg::CancelCapture => self.rebinding = None,
+            KeysMsg::CancelCapture => {
+                self.rebinding = None;
+                self.rebind_note = None;
+            }
             KeysMsg::Remove(a, i) => {
                 let mut chords = self.keys.chords(a).to_vec();
                 if i < chords.len() {
@@ -87,8 +94,75 @@ impl App {
                 self.rebind_note = None;
                 self.reload_keys();
             }
+            KeysMsg::TakeOver => self.take_over(),
         }
         Task::none()
+    }
+
+    /// Applies the note's pending chords: every chord of another action that conflicts with
+    /// them is dropped (its other chords stay). Checked on the candidate first: all or nothing.
+    fn take_over(&mut self) {
+        let Some(RebindNote {
+            action: a,
+            pending: Some(chords),
+            ..
+        }) = self.rebind_note.take()
+        else {
+            return;
+        };
+        let mut candidate = self.keys.clone();
+        candidate.set(a, chords.clone());
+        let mut removed = Vec::new();
+        for c in candidate.conflicts() {
+            let other = if c.a == a { c.b } else { c.a };
+            let mut left = candidate.chords(other).to_vec();
+            left.retain(|y| {
+                let hit = y.overlaps(c.chord);
+                if hit {
+                    removed.push((other, *y));
+                }
+                !hit
+            });
+            candidate.set(other, left);
+        }
+        if candidate.conflicts().iter().any(|c| c.a == a || c.b == a) {
+            self.rebind_note = Some(RebindNote {
+                action: a,
+                text: "cannot take over: the chord still overlaps another action".into(),
+                refused: true,
+                pending: None,
+            });
+            return;
+        }
+        let mut changed: Vec<Action> = removed.iter().map(|r| r.0).collect();
+        changed.dedup();
+        for o in changed {
+            self.store(o, candidate.chords(o));
+        }
+        self.store(a, &chords);
+        self.reload_keys();
+        self.rebinding = None;
+        let text = removed
+            .iter()
+            .map(|(o, y)| format!("{} removed from «{}»", self.keys.chord_label(*y), o.what()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.rebind_note = Some(RebindNote {
+            action: a,
+            text,
+            refused: false,
+            pending: None,
+        });
+    }
+
+    /// Writes `a`'s chords to `bind`, which keeps only what differs from the preset.
+    fn store(&mut self, a: Action, chords: &[Chord]) {
+        if Keymap::preset_of(&self.prefs.keys).chords(a) == chords {
+            self.prefs.keys.bind.remove(a.id());
+        } else {
+            let cfg = chords.iter().map(|c| c.to_config()).collect();
+            self.prefs.keys.bind.insert(a.id().into(), cfg);
+        }
     }
 
     /// The key table from `prefs.keys`, the single source of truth.
@@ -116,15 +190,11 @@ impl App {
                     other.what()
                 ),
                 refused: true,
+                pending: Some(chords),
             });
             return false;
         }
-        if Keymap::preset_of(&self.prefs.keys).chords(a) == chords.as_slice() {
-            self.prefs.keys.bind.remove(a.id());
-        } else {
-            let cfg = chords.iter().map(|c| c.to_config()).collect();
-            self.prefs.keys.bind.insert(a.id().into(), cfg);
-        }
+        self.store(a, &chords);
         self.reload_keys();
         let warnings: Vec<String> = chords
             .iter()
@@ -134,6 +204,7 @@ impl App {
             action: a,
             text: warnings.join("; "),
             refused: false,
+            pending: None,
         });
         true
     }
@@ -162,6 +233,7 @@ impl App {
                     action: a,
                     text,
                     refused: true,
+                    pending: None,
                 };
                 let mut c = match Chord::from_press(key, typed, latin, m) {
                     Ok(None) => return Task::none(),
@@ -759,6 +831,50 @@ mod tests {
             "{note:?}"
         );
         assert!(app.rebinding.is_some(), "still capturing");
+    }
+
+    #[test]
+    fn take_over_moves_a_taken_chord() {
+        let mut app = editor();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
+        let _ = press(&mut app, "Ctrl+B");
+        let _ = app.handle_keys(KeysMsg::TakeOver);
+        let ctrl_b = keys_table::Chord::parse("Ctrl+B").expect("chord");
+        assert_eq!(app.keys.chords(Action::NewTerminal), &[ctrl_b]);
+        assert!(app.keys.chords(Action::ToggleRail).is_empty());
+        assert_eq!(app.prefs.keys.bind.get("toggle_rail"), Some(&vec![]));
+        assert!(app.keys.conflicts().is_empty());
+        assert_eq!(app.rebinding, None);
+        let note = app.rebind_note.clone().expect("note");
+        assert!(
+            !note.refused
+                && note
+                    .text
+                    .contains("removed from «show / hide sessions rail»"),
+            "{note:?}"
+        );
+        // an action with two chords loses only the taken one
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        let _ = press(&mut app, "Ctrl+Tab");
+        let _ = app.handle_keys(KeysMsg::TakeOver);
+        assert_eq!(app.keys.labels(Action::TabNext), "Ctrl PgDn");
+        assert!(app.keys.conflicts().is_empty());
+    }
+
+    #[test]
+    fn a_new_capture_drops_the_take_over() {
+        let mut app = editor();
+        let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
+        let _ = press(&mut app, "Ctrl+B");
+        assert!(app
+            .rebind_note
+            .as_ref()
+            .is_some_and(|n| n.pending.is_some()));
+        let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
+        let before = app.keys.clone();
+        let _ = app.handle_keys(KeysMsg::TakeOver);
+        assert_eq!(app.keys, before);
+        assert!(app.prefs.keys.bind.is_empty());
     }
 
     #[test]
