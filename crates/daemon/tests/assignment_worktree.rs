@@ -95,6 +95,9 @@ fn worktree_per_assignment() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    // the session reports the worktree as its cwd: the watchdog and detection key on it (#213)
+    let info = manager.reg.get(&a.id).unwrap().snapshot();
+    assert_eq!(info.cwd(), a.worktree);
 
     // delete clean: the worktree goes, the branch stays
     let gone = delete_assignment(&mut conn, &wd, &a.id).unwrap();
