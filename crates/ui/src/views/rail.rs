@@ -148,8 +148,8 @@ pub(super) fn rail(app: &App) -> El<'_> {
             on,
             Msg::Fleet(crate::FleetMsg::Open(id.clone())),
         );
-        let body = container(Column::with_children(projects).spacing(SP2))
-            .padding(Padding::ZERO.left(SP2));
+        // project cards sit flush under the node header: the card frame is the indent
+        let body = Column::with_children(projects).spacing(SP2);
         tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
         tree = tree.push(components::hline());
     }
@@ -183,7 +183,8 @@ pub(super) fn rail(app: &App) -> El<'_> {
     container(column![
         head,
         container(components::scroll(
-            container(tree).padding(Padding::from([0.0, SP2]).bottom(SP2))
+            // right: SP_S plus the scrollbar's 2 px margin match the SP2 on the left
+            container(tree).padding(Padding::from([0.0, SP2]).right(theme::SP_S).bottom(SP2))
         ))
         .height(Length::Fill),
         components::hline(),
@@ -227,9 +228,9 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
         c.name.clone()
     };
     let r = row![
-        glyph(
-            if open { "▾" } else { "▸" },
-            true,
+        area(
+            container(components::chevron(open)).center_x(12),
+            false,
             Msg::Session(SessionMsg::ToggleProject(key.clone()))
         ),
         fit(

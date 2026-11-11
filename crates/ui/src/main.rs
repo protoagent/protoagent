@@ -1472,6 +1472,33 @@ mod snapshots {
         check("rail-select", &app);
     }
 
+    /// Two nodes with the recorded projects each: the rail overflows, so the scrollbar shows
+    /// beside the project cards, and node headers sit above them.
+    #[test]
+    fn rail_fleet() {
+        use protoagent_core::client::nodes::{Node, NodeState};
+        let mut app = live(Screen::Home);
+        let gpu = NodeId::new("gpu");
+        app.fl.fleet.nodes.push(fleet::Remote {
+            node: Node {
+                id: "gpu".into(),
+                host: "192.168.31.63".into(),
+                socket: "/s".into(),
+            },
+            state: NodeState::Connected,
+            latency_ms: 0,
+            machine: None,
+            seen: 0,
+            busy: false,
+        });
+        let mut cards = app.nodes[&NodeId::local()].home.cards.clone();
+        for c in &mut cards {
+            c.node = gpu.clone();
+        }
+        app.nodes.entry(gpu).or_default().home.cards = cards;
+        check("rail-fleet", &app);
+    }
+
     #[test]
     fn prs_screen() {
         let mut app = live(Screen::Home);

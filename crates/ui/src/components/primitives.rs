@@ -402,8 +402,9 @@ fn scroll_in<'a, M: 'a>(content: impl Into<Element<'a, M>>, x: bool) -> Element<
     iced::widget::scrollable(content)
         .direction({
             let bar = Scrollbar::new().width(6).scroller_width(6).margin(2);
-            // sideways the bar gets its own band under the content instead of covering it
-            let bar = if x { bar.spacing(SP2) } else { bar };
+            // sideways the bar gets an SP2 gap under the content; upright, a band of its own
+            // beside it, so it never covers a card's border
+            let bar = bar.spacing(if x { SP2 } else { 0.0 });
             if x {
                 Direction::Horizontal(bar)
             } else {

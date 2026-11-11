@@ -92,6 +92,8 @@ pub const ICON_S: f32 = 16.0;
 pub const ICON_M: f32 = 18.0;
 pub const ICON_L: f32 = 20.0;
 pub const ICON_BTN: f32 = 22.0;
+/// Disclosure chevron ▼ ▶ of the rail's node and project headers (`.chev`)
+pub const ICON_CHEV: f32 = 9.0;
 
 // ——— B4: space (`--s1..--s5`), with the half steps the mockup uses inside controls ———
 pub const SP1: f32 = 4.0;

@@ -27,7 +27,7 @@ pub fn node_header<'a, M: Clone + 'a>(
         t(why, T_META, FG_3).into()
     };
     let r = row![
-        container(t("▾", T_META, FG_3)).center_x(12),
+        container(super::text::chevron(true)).center_x(12),
         node_mark(tone),
         fit(host.to_string(), T_META, FG, MONO_SEMI),
         why,
