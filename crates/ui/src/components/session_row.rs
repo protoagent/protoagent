@@ -83,7 +83,7 @@ fn action_label(s: SessionState) -> Option<&'static str> {
         SessionState::Waiting => Some("Answer"),
         SessionState::Error => Some("Restart"),
         SessionState::Ready => Some("Review"),
-        SessionState::Running | SessionState::Done => None,
+        SessionState::Running | SessionState::Done | SessionState::Stopped => None,
     }
 }
 
