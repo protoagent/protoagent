@@ -77,9 +77,13 @@ pub const POS: Color = color(0x6c, 0xc5, 0x96);
 pub const NEG: Color = color(0xd9, 0x9a, 0x9a);
 
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
+/// the caption under a session header's name (state, age, why)
+pub const T_CAP: f32 = 11.0;
 pub const T_META: f32 = 13.0;
 pub const T_BODY: f32 = 14.0;
 pub const T_TITLE: f32 = 16.0;
+/// a session header's name
+pub const T_HEAD: f32 = 18.0;
 pub const T_PAGE: f32 = 20.0;
 /// StateMark size
 pub const MARK: f32 = 12.0;

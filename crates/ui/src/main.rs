@@ -1376,6 +1376,10 @@ mod snapshots {
     }
 
     fn check(name: &str, app: &App) {
+        check_el(name, (1440.0, 900.0), app.view());
+    }
+
+    fn check_el(name: &str, size: (f32, f32), el: iced::Element<'_, Msg>) {
         std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
         let settings = iced::Settings {
             fonts: vec![
@@ -1388,7 +1392,7 @@ mod snapshots {
             default_font: theme::SANS,
             ..Default::default()
         };
-        let mut ui = iced_test::Simulator::with_size(settings, (1440.0, 900.0), app.view());
+        let mut ui = iced_test::Simulator::with_size(settings, size, el);
         let shot = ui.snapshot(&iced::Theme::Dark).expect("snapshot renders");
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         // always write the current render for review; matches_image creates a missing file
@@ -1416,6 +1420,21 @@ mod snapshots {
             .max_by_key(|(st, a)| (prs(st, &a.id), a.id.clone()))
             .expect("the fixture has a session");
         (st.key(), SessionKey::local(a.id.clone()))
+    }
+
+    /// The terminal pane's header alone: the grid is a wgpu shader the snapshots cannot draw.
+    #[test]
+    fn pane_head() {
+        let mut app = live(Screen::Terminal);
+        let (p, s) = busiest(&app);
+        let mut t = workspace::TermScreen::new(p, s.clone());
+        t.conn = termworker::Conn::Connected;
+        app.ws.terms.insert(s.clone(), t);
+        check_el(
+            "pane-head",
+            (1000.0, 44.0),
+            views::terminal::pane_head(&app, &s),
+        );
     }
 
     #[test]

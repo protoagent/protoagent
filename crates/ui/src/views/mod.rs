@@ -27,7 +27,7 @@ mod queue;
 mod rail;
 mod run;
 mod settings;
-mod terminal;
+pub(crate) mod terminal;
 
 pub use fleet::{dialog, toast};
 use header::header;

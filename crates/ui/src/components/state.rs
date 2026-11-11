@@ -85,6 +85,11 @@ pub fn state_word<'a>(s: SessionState) -> Text<'a> {
 
 /// StateWord in the hue of `s` with another word: a run is `paused`, `failed`, `aborted`
 pub fn state_word_as<'a>(s: SessionState, word: &str) -> Text<'a> {
+    state_word_at(s, word, T_META)
+}
+
+/// StateWord at `size`: the small caption under a header's name
+pub fn state_word_at<'a>(s: SessionState, word: &str, size: f32) -> Text<'a> {
     let c = match s {
         SessionState::Running => RUN_T,
         SessionState::Waiting => WAIT_T,
@@ -92,7 +97,7 @@ pub fn state_word_as<'a>(s: SessionState, word: &str) -> Text<'a> {
         SessionState::Error => ERR_T,
         SessionState::Done | SessionState::Stopped => FG_3,
     };
-    semi(word.to_string(), T_META, c)
+    semi(word.to_string(), size, c)
 }
 
 /// The ring of a terminal pane whose session waits for my answer (SYSTEM.md §1, the
