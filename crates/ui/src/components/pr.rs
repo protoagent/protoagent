@@ -142,7 +142,6 @@ pub struct PrOpt {
     /// inspector: the author is always you, the review state goes first
     pub narrow: bool,
     pub diff: bool,
-    pub kbd: bool,
     /// keyboard cursor is on this row
     pub selected: bool,
     /// the action button is unavailable (Merge without `mergeable: MERGEABLE`)
@@ -301,8 +300,8 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     if !p.reviewer.is_empty() && !o.narrow {
         right = right.push(avatar(&p.reviewer));
     }
-    if let Some((a, k)) = p.state().action().filter(|_| !o.no_action) {
-        let b = btn(a, Kind::Normal, true, o.kbd.then_some(k), action);
+    if let Some((a, _)) = p.state().action().filter(|_| !o.no_action) {
+        let b = btn(a, Kind::Normal, true, None, action);
         right = right.push(if o.action_off {
             b.on_press_maybe(None)
         } else {

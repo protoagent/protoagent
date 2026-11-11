@@ -1,7 +1,6 @@
-//! Pull requests of a session (B4 `prs`): Open / Merged header, search, wide rows, key hints.
+//! Pull requests of a session (B4 `prs`): Open / Merged header, search, wide rows.
 
 use super::*;
-use crate::keys_table::Action;
 use iced::widget::{column, text_input};
 use protoagent_ui_lib::components::*;
 use protoagent_ui_lib::theme::*;
@@ -32,7 +31,6 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         .map(|(i, (v, st))| {
             let o = PrOpt {
                 diff: true,
-                kbd: true,
                 selected: i == app.prs.sel,
                 action_off: adapt::action_off(v, st),
                 ..Default::default()
@@ -53,12 +51,6 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         })
     } else {
         scroll(gh_box(Some(head.into()), rows))
-    };
-    let hint = |a: Action, what: &'static str| -> El<'a> {
-        row![kbd(&app.keys.label(a)), t(what, T_META, FG_3)]
-            .spacing(theme::SP_S)
-            .align_y(Alignment::Center)
-            .into()
     };
     let name = app
         .states
@@ -88,13 +80,6 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         .spacing(SP3)
         .align_y(Alignment::Center),
         container(body).height(Length::Fill),
-        row![
-            hint(Action::Merge, "merge"),
-            hint(Action::Review, "review"),
-            hint(Action::SendCiLog, "send CI log to agent"),
-            hint(Action::OpenPr, "open"),
-        ]
-        .spacing(SP4)
     ]
     .spacing(SP3)
     .padding(SP4)

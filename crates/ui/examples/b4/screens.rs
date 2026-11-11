@@ -608,7 +608,6 @@ impl App {
                     &p.view(),
                     PrOpt {
                         diff: true,
-                        kbd: true,
                         ..Default::default()
                     },
                     Msg::Noop,
@@ -1369,7 +1368,6 @@ impl App {
                                 &p.view(),
                                 PrOpt {
                                     diff: true,
-                                    kbd: true,
                                     ..Default::default()
                                 },
                                 Msg::Noop,
