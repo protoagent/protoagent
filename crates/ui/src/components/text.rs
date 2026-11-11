@@ -9,6 +9,12 @@ use std::collections::HashMap;
 /// Single line by default: B4 has no wrapped text outside prompts and terminal output, and
 /// iced wraps by default, which squeezes rows into two lines at narrow widths. Long text goes
 /// through `fit` (ellipsis).
+/// Disclosure chevron of the rail's node and project headers.
+pub fn chevron<'a>(open: bool) -> Text<'a> {
+    let s = if open { "▼" } else { "▶" };
+    t(s, crate::theme::ICON_CHEV, crate::theme::FG_3)
+}
+
 pub fn t<'a>(s: impl Into<String>, size: f32, color: Color) -> Text<'a> {
     let s = s.into();
     let shaping = if s.is_ascii() {
