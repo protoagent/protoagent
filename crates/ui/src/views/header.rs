@@ -1,8 +1,7 @@
 use super::rail::{needs_me, tally};
 use super::*;
 use crate::data::SessionState;
-use crate::keys_table::Action;
-use components::{boxed, btn, edge, kbd, mark, semi, state_mark, surface, t, Kind, MarkKind};
+use components::{boxed, btn, edge, glyph_btn, mark, semi, state_mark, surface, t, Kind, MarkKind};
 use iced::widget::{button, mouse_area};
 use iced::{Background, Color};
 use theme::{
@@ -14,13 +13,7 @@ use theme::{
 
 pub(super) fn header(app: &App) -> El<'_> {
     let toggle = |glyph: &str, on: bool, m: Msg| {
-        btn(
-            glyph,
-            if on { Kind::Normal } else { Kind::Quiet },
-            false,
-            None,
-            m,
-        )
+        glyph_btn(glyph, if on { Kind::Normal } else { Kind::Quiet }, m)
     };
     let brand = row![
         container(semi("p", T_META, CANVAS).font(MONO_SEMI))
@@ -33,19 +26,15 @@ pub(super) fn header(app: &App) -> El<'_> {
 
     let search = mouse_area(
         boxed(
-            row![
-                t(
-                    if app.has_fleet() {
-                        "⌕  Search sessions, projects, nodes, commands"
-                    } else {
-                        "⌕  Search sessions, projects, commands"
-                    },
-                    T_BODY,
-                    FG_3
-                ),
-                space::horizontal(),
-                kbd(&app.keys.label(Action::Search))
-            ]
+            row![t(
+                if app.has_fleet() {
+                    "⌕  Search sessions, projects, nodes, commands"
+                } else {
+                    "⌕  Search sessions, projects, commands"
+                },
+                T_BODY,
+                FG_3
+            ),]
             .align_y(Alignment::Center),
             Color::TRANSPARENT,
             LINE,
@@ -88,20 +77,8 @@ pub(super) fn header(app: &App) -> El<'_> {
                     app.new_terminal_msg()
                 }
             ),
-            btn(
-                "↻",
-                Kind::Quiet,
-                false,
-                None,
-                Msg::Window(WindowMsg::RestartUi)
-            ),
-            btn(
-                "⚙",
-                Kind::Quiet,
-                false,
-                None,
-                Msg::Modal(ModalMsg::OpenSettings)
-            ),
+            glyph_btn("↻", Kind::Quiet, Msg::Window(WindowMsg::RestartUi)),
+            glyph_btn("⚙", Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)),
             toggle(
                 "◨",
                 app.layout.inspector_open,
@@ -117,7 +94,7 @@ pub(super) fn header(app: &App) -> El<'_> {
     .into()
 }
 
-/// "◯ 3 waiting ◆ 1 error ■ 1 ready" + the next-needs-me key; a click opens the queue.
+/// "◯ 3 waiting ◆ 1 error ■ 1 ready"; a click opens the queue.
 /// Neutral: the colour is in the marks only.
 fn attention(app: &App) -> El<'_> {
     let nm = needs_me(app, &app.rail_cards());
@@ -136,7 +113,6 @@ fn attention(app: &App) -> El<'_> {
             .align_y(Alignment::Center),
         );
     }
-    r = r.push(kbd(&app.keys.label(Action::NextNeedsMe)));
     button(container(r).height(Length::Fill).align_y(Alignment::Center))
         .height(H_CTL)
         .padding(Padding::from([0.0, SP2]).left(SP3))
