@@ -19,8 +19,6 @@ use theme::{
 
 // ═══ project ═══
 
-/// launch settings glyph (mockup `#ls-btn`)
-
 pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let path_shown = if p.path == data::general_path() {
         "~".to_string()
@@ -667,6 +665,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
                 a,
                 &a.effective_status(&p.daemon_status),
                 app.tab_color(&session),
+                true,
             )
         }),
         Msg::View(ViewMsg::RowMenu(None)),
@@ -693,6 +692,8 @@ pub(super) fn row_menu<'a>(
     a: &Assignment,
     status: &str,
     color: Option<u8>,
+    // false on the pane header: Close and Delete are its own buttons there
+    full: bool,
 ) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
     let item = |l: &str, m: Msg| -> El<'a> {
@@ -715,13 +716,17 @@ pub(super) fn row_menu<'a>(
         )
     };
     // `restarting` is alive too: the rail marks it running/waiting
-    let lifecycle = if matches!(status, "running" | "restarting") {
-        column![close()]
+    let mut lifecycle = if matches!(status, "running" | "restarting") {
+        column![]
     } else if theme::is_failed(status) {
-        column![item("Restart (resume)", restart), close()].spacing(1)
+        column![item("Restart (resume)", restart)]
     } else {
-        column![item("Start", restart), close()].spacing(1)
-    };
+        column![item("Start", restart)]
+    }
+    .spacing(1);
+    if full {
+        lifecycle = lifecycle.push(close());
+    }
     let mut c = column![
         lifecycle,
         item(
@@ -752,16 +757,19 @@ pub(super) fn row_menu<'a>(
             }),
         ))
         .push(container(components::hline()).padding([SP1, 0.0]))
-        .push(color_dots(&session, color))
-        .push(container(components::hline()).padding([SP1, 0.0]))
-        .push(item(
-            "Delete…",
-            Msg::Modal(ModalMsg::Delete {
-                project,
-                session,
-                name: a.name.clone(),
-            }),
-        ));
+        .push(color_dots(&session, color));
+    if full {
+        c = c
+            .push(container(components::hline()).padding([SP1, 0.0]))
+            .push(item(
+                "Delete…",
+                Msg::Modal(ModalMsg::Delete {
+                    project,
+                    session,
+                    name: a.name.clone(),
+                }),
+            ));
+    }
     boxed(c, RAISED, LINE, R_L).padding(SP1).into()
 }
 

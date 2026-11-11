@@ -334,6 +334,18 @@ pub const ICON_TERM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 /// "more" (horizontal kebab) glyph for `icon_btn`
 pub const ICON_MORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/></svg>"##;
 
+/// close (cross) glyph for `icon_btn`
+pub const ICON_CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>"##;
+
+/// delete (trash can) glyph for `icon_btn`
+pub const ICON_TRASH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5"/></svg>"##;
+
+/// CPU (chip) glyph next to a CPU share
+pub const ICON_CPU: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round"><rect x="4" y="4" width="8" height="8" rx="1.2"/><rect x="6.5" y="6.5" width="3" height="3"/><path d="M6 1.5V4M10 1.5V4M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5"/></svg>"##;
+
+/// RAM (memory module) glyph next to a memory size
+pub const ICON_RAM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="6.5" rx="1"/><path d="M4.5 6.5v1.5M8 6.5v1.5M11.5 6.5v1.5M3.5 10.5V13M6 10.5V13M10 10.5V13M12.5 10.5V13"/></svg>"##;
+
 /// gear (settings) glyph for `icon_btn`
 pub const ICON_GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff"><circle cx="8" cy="8" r="4" stroke-width="1.6"/><circle cx="8" cy="8" r="1.6" stroke-width="1.4"/><path stroke-width="2.4" d="M8 1.3v2.4M8 12.3v2.4M14.7 8h-2.4M3.7 8H1.3M12.7 3.3L11 5M5 11l-1.7 1.7M12.7 12.7L11 11M5 5L3.3 3.3"/></svg>"##;
 

@@ -1,12 +1,12 @@
 //! SessionRow (SYSTEM.md §4): one component, four variants.
 
 use super::primitives::{ag, area, btn, icon_btn, kbd, surface, Kind, ICON_TERM};
-use super::state::{state_mark, state_word};
+use super::state::{state_mark, state_word, state_word_at};
 use super::text::{fit, id, t};
 use crate::model::SessionState;
 use crate::theme::{
     FG, FG_2, FG_3, H_ROW, H_ROW_C, ICON_S, LINE, MONO, SANS, SANS_SEMI, SP1, SP2, SP3, T_BODY,
-    T_META, T_TITLE,
+    T_META,
 };
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Color, Element, Length, Padding};
@@ -135,7 +135,15 @@ pub fn session_row<'a, M: Clone + 'a>(
                 .into()
         }
         Var::Header => {
-            let main = column![fit(s.name.clone(), T_TITLE, FG, SANS_SEMI), line2(s)].spacing(2);
+            let (name, sub) = (crate::theme::T_HEAD, crate::theme::T_CAP);
+            let cap = row![
+                state_word_at(s.state, s.state.label(), sub),
+                t(s.age.clone(), sub, FG_3),
+                fit(s.why.clone(), sub, FG_2, SANS)
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center);
+            let main = column![fit(s.name.clone(), name, FG, SANS_SEMI), cap];
             let mut r = row![m, container(main).width(Length::Fill)]
                 .spacing(SP3)
                 .align_y(Alignment::Center)

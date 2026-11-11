@@ -2,10 +2,12 @@ use super::*;
 use components::{
     btn, cpu_label, edge, fit, icon_btn, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
-use theme::{CANVAS, FG, FG_3, LINE, R_L, SANS, SP2, SP3, TERM_BG, T_BODY, T_META};
+use theme::{CANVAS, FG, FG_3, LINE, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META};
 
 /// Pane header height (b4.html `.phd .sr.h`).
 const HEAD_H: f32 = 44.0;
+/// Side inset of the pane header: the name and the buttons keep off the pane's edges.
+const HEAD_PAD: f32 = SP3;
 
 // ═══ terminal ═══
 
@@ -87,7 +89,7 @@ fn exit_note(status: &str, code: i32) -> String {
 
 /// Pane header: the session's Header row; right: resources, or the connection when not live.
 /// Restart, split, close, pin and copy id live in the palette; split and close also on keys.
-fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
+pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     let id = key.id.as_str();
     let conn = match app.ws.terms.get(key).map(|t| &t.conn) {
         Some(Conn::Connected) => None,
@@ -106,15 +108,14 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             let right = match super::fleet::where_text(app, &key.node) {
                 Some(w) if !exited => Some(Err(w)),
                 _ => conn
-                    .or_else(|| {
-                        (!v.ram.is_empty())
-                            .then(|| format!("CPU {} · RAM {}", cpu_label(v.cpu), v.ram))
-                    })
-                    .map(Ok),
+                    .map(Ok)
+                    .or_else(|| (!v.ram.is_empty()).then(|| Ok(String::new()))),
             };
             let right = right.map(|s| -> El {
                 let note: El = match s {
                     Err(w) => components::where_pill(w),
+                    // empty: connected, the resources show
+                    Ok(s) if s.is_empty() => resources(v.cpu, &v.ram),
                     Ok(s) => t(s, T_BODY, FG_3).into(),
                 };
                 match app.ws.terms.get(key) {
@@ -159,7 +160,7 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     let open = app.row_menu == at;
     let menu = open.then(|| app.find(key)).flatten().map(|(p, a)| {
         let status = a.effective_status(&p.daemon_status);
-        super::project::row_menu(p, a, &status, app.tab_color(key))
+        super::project::row_menu(p, a, &status, app.tab_color(key), false)
     });
     let more = crate::w::popover(
         icon_btn(
@@ -170,15 +171,56 @@ fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         menu,
         Msg::View(ViewMsg::RowMenu(None)),
     );
-    let head = row![container(head).width(Length::Fill), more]
+    // Close and Delete sit on the header; the rest stays in the menu
+    let acts = app.find(key).map(|(p, a)| {
+        let (project, session) = (p.key(), p.key().session(&a.id));
+        let close = Msg::Session(SessionMsg::Close {
+            project: project.clone(),
+            session: session.clone(),
+        });
+        let delete = Msg::Modal(ModalMsg::Delete {
+            project,
+            session,
+            name: a.name.clone(),
+        });
+        row![
+            icon_btn(components::ICON_CLOSE, Kind::Normal, close),
+            icon_btn(components::ICON_TRASH, Kind::Normal, delete),
+        ]
+        .spacing(SP1)
+    });
+    let head = row![container(head).width(Length::Fill)]
+        .push(acts)
+        .push(more)
         .spacing(SP2)
         .align_y(Alignment::Center);
     container(head)
         .width(Length::Fill)
         .height(HEAD_H)
+        .padding([0.0, HEAD_PAD])
         .align_y(Alignment::Center)
         .clip(true)
         .into()
+}
+
+/// CPU and RAM of a live session, each behind its glyph.
+fn resources<'a>(cpu: f32, ram: &str) -> El<'a> {
+    let glyph = |src: &'static str| {
+        iced::widget::svg(iced::widget::svg::Handle::from_memory(src.as_bytes()))
+            .width(theme::ICON_S)
+            .height(theme::ICON_S)
+            .style(|_, _| iced::widget::svg::Style { color: Some(FG_3) })
+    };
+    row![
+        glyph(components::ICON_CPU),
+        t(cpu_label(cpu), T_BODY, FG_3),
+        space::horizontal().width(SP2),
+        glyph(components::ICON_RAM),
+        t(ram.to_string(), T_BODY, FG_3),
+    ]
+    .spacing(SP1)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// Терминал панели: ввод идёт прямо в TUI агента.
