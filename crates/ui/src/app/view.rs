@@ -52,6 +52,16 @@ impl App {
                 if !on {
                     self.rebinding = None;
                 }
+                // another window on the same daemon may have resized these PTYs to its panes;
+                // the focused window sends its sizes again, or its grid and the PTY disagree
+                if on {
+                    for (key, t) in &self.ws.terms {
+                        let mut s = t.shared.lock().unwrap();
+                        s.pending_pty = Some((s.cols() as u16, s.rows() as u16));
+                        drop(s);
+                        crate::term_cmd(key, crate::TermCmd::Wake);
+                    }
+                }
                 // layout changes come from the user, i.e. while focused; unfocused the Tick
                 // slows to 10 s, so a crash or logout then would lose them without this
                 if !on {

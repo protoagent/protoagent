@@ -805,6 +805,21 @@ mod tests {
         assert_eq!(app.saved, app.ui_state(), "the next Tick writes it");
     }
 
+    /// Another window on the daemon may have resized a shared session's PTY: focus sends this
+    /// window's grid size again, even though the grid itself did not change.
+    #[test]
+    fn focus_resends_pane_sizes() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        let t = workspace::TermScreen::new(ProjectKey::local("/p"), s.clone());
+        let shared = std::sync::Arc::clone(&t.shared);
+        app.ws.terms.insert(s, t);
+        let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+        assert_eq!(shared.lock().unwrap().pending_pty, None);
+        let _ = app.update(Msg::View(ViewMsg::WindowFocused(true)));
+        assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
+    }
+
     /// Between Ticks a change is written when the window closes or loses focus (#313).
     /// RestartUi spawns the current executable and Shot needs a real screenshot: not here.
     #[test]
