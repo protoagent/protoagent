@@ -36,5 +36,21 @@
     "mem_max": "",
     "star": false,
     "last_run_at": "2026-11-07T06:40:38+00:00"
+  },
+  {
+    "id": "d7f0b92a",
+    "name": "Designer",
+    "agent": "claude",
+    "prompt": "/ui-design",
+    "args": [
+      "--model",
+      "opus",
+      "--effort",
+      "high"
+    ],
+    "worktree": false,
+    "mem_max": "",
+    "star": false,
+    "last_run_at": ""
   }
 ]
