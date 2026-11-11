@@ -334,6 +334,18 @@ pub const ICON_TERM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 /// "more" (horizontal kebab) glyph for `icon_btn`
 pub const ICON_MORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/></svg>"##;
 
+/// gear (settings) glyph for `icon_btn`
+pub const ICON_GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff"><circle cx="8" cy="8" r="4" stroke-width="1.6"/><circle cx="8" cy="8" r="1.6" stroke-width="1.4"/><path stroke-width="2.4" d="M8 1.3v2.4M8 12.3v2.4M14.7 8h-2.4M3.7 8H1.3M12.7 3.3L11 5M5 11l-1.7 1.7M12.7 12.7L11 11M5 5L3.3 3.3"/></svg>"##;
+
+/// restart (clockwise arrow) glyph for `icon_btn`
+pub const ICON_RESTART: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.6-3.7"/><path d="M11.8 1.8v2.8H9"/></svg>"##;
+
+/// left panel (rail) toggle glyph for `icon_btn`
+pub const ICON_PANEL_L: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>"##;
+
+/// right panel (inspector) toggle glyph for `icon_btn`
+pub const ICON_PANEL_R: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg>"##;
+
 /// Square `H_CTL` button with an `ICON_BTN` SVG glyph centred in it, themed by `kind` like `btn`.
 /// Use it for every icon-only button: a text glyph ("⋯") sits on the baseline, off centre.
 pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) -> Button<'a, M> {
@@ -346,25 +358,6 @@ pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) ->
                 .style(move |_, _| svg::Style { color: Some(fg) }),
         )
         .center(H_CTL),
-    )
-    .padding(0)
-    .style(move |_, s| btn_style(kind, s))
-    .on_press(msg)
-}
-
-/// Square `H_CTL` button with a text glyph ("⚙", "↻", "◧") at `ICON_BTN`, themed like `btn`.
-pub fn glyph_btn<'a, M: Clone + 'a>(glyph: &str, kind: Kind, msg: M) -> Button<'a, M> {
-    let fg = btn_style(kind, button::Status::Active).text_color;
-    // the glyphs come from fonts with different metrics: ⚙ draws low and ↻ high in the box
-    let pad = match glyph {
-        "⚙" => iced::Padding::ZERO.bottom(6.0),
-        "↻" => iced::Padding::ZERO.top(2.0),
-        _ => iced::Padding::ZERO,
-    };
-    button(
-        container(semi(glyph.to_string(), ICON_BTN, fg).line_height(1.0))
-            .center(H_CTL)
-            .padding(pad),
     )
     .padding(0)
     .style(move |_, s| btn_style(kind, s))

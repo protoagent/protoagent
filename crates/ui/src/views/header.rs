@@ -1,7 +1,10 @@
 use super::rail::{needs_me, tally};
 use super::*;
 use crate::data::SessionState;
-use components::{boxed, btn, edge, glyph_btn, mark, semi, state_mark, surface, t, Kind, MarkKind};
+use components::{
+    boxed, btn, edge, icon_btn, mark, semi, state_mark, surface, t, Kind, MarkKind, ICON_GEAR,
+    ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART,
+};
 use iced::widget::{button, mouse_area};
 use iced::{Background, Color};
 use theme::{
@@ -12,8 +15,8 @@ use theme::{
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header(app: &App) -> El<'_> {
-    let toggle = |glyph: &str, on: bool, m: Msg| {
-        glyph_btn(glyph, if on { Kind::Normal } else { Kind::Quiet }, m)
+    let toggle = |glyph: &'static str, on: bool, m: Msg| {
+        icon_btn(glyph, if on { Kind::Normal } else { Kind::Quiet }, m)
     };
     let brand = row![
         container(semi("p", T_META, CANVAS).font(MONO_SEMI))
@@ -51,7 +54,7 @@ pub(super) fn header(app: &App) -> El<'_> {
     container(
         row![
             toggle(
-                "◧",
+                ICON_PANEL_L,
                 app.layout.rail_open,
                 Msg::Layout(LayoutMsg::ToggleRail)
             ),
@@ -77,10 +80,10 @@ pub(super) fn header(app: &App) -> El<'_> {
                     app.new_terminal_msg()
                 }
             ),
-            glyph_btn("↻", Kind::Quiet, Msg::Window(WindowMsg::RestartUi)),
-            glyph_btn("⚙", Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)),
+            icon_btn(ICON_RESTART, Kind::Quiet, Msg::Window(WindowMsg::RestartUi)),
+            icon_btn(ICON_GEAR, Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)),
             toggle(
-                "◨",
+                ICON_PANEL_R,
                 app.layout.inspector_open,
                 Msg::Layout(LayoutMsg::ToggleInspector)
             ),

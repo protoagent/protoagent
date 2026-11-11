@@ -20,7 +20,6 @@ use theme::{
 // ═══ project ═══
 
 /// launch settings glyph (mockup `#ls-btn`)
-const GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.8M8 12.7v1.8M14.5 8h-1.8M3.3 8H1.5M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3M12.6 12.6l-1.3-1.3M4.7 4.7L3.4 3.4"/></svg>"##;
 
 pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let path_shown = if p.path == data::general_path() {
@@ -296,7 +295,11 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         row![
             t("New session", T_BODY, FG_2),
             agent,
-            icon_btn(GEAR, Kind::Normal, Msg::View(ViewMsg::OpenLaunch)),
+            icon_btn(
+                components::ICON_GEAR,
+                Kind::Normal,
+                Msg::View(ViewMsg::OpenLaunch)
+            ),
             lsum,
             space::horizontal(),
             btn(
