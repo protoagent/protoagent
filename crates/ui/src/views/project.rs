@@ -4,7 +4,7 @@ use crate::data::SessionState;
 use crate::persist;
 use crate::ProjectTab;
 use components::{
-    boxed, btn, icon_btn, id, label, semi, session_row, state_block, t, tab, Block, Kind, RowCtx,
+    boxed, btn, icon_btn_s, id, label, semi, session_row, state_block, t, tab, Block, Kind, RowCtx,
     Var,
 };
 use iced::widget::{column, text_input};
@@ -293,9 +293,9 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         row![
             t("New session", T_BODY, FG_2),
             agent,
-            icon_btn(
+            icon_btn_s(
                 components::ICON_GEAR,
-                Kind::Normal,
+                Kind::Quiet,
                 Msg::View(ViewMsg::OpenLaunch)
             ),
             lsum,
@@ -650,15 +650,11 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
     let at = Some((session.clone(), crate::app::MenuAt::Row));
     let menu_open = app.row_menu == at;
     let more = crate::w::popover(
-        btn(
-            "⋯",
+        icon_btn_s(
+            components::ICON_MORE,
             Kind::Quiet,
-            false,
-            None,
             Msg::View(ViewMsg::RowMenu(if menu_open { None } else { at })),
-        )
-        .width(H_CTL)
-        .padding(0),
+        ),
         menu_open.then(|| {
             row_menu(
                 p,
