@@ -105,8 +105,12 @@ pub(super) fn rail(app: &App) -> El<'_> {
             let key = c.key();
             let open = !app.collapsed.contains(&key);
             let sessions = data::ordered(&c.assignments, app.order.get(&key));
-            let mut group =
-                Column::new().push(project_header(app, c, open, current.as_ref() == Some(&key)));
+            let mut group = Column::new().spacing(ROW_GAP).push(project_header(
+                app,
+                c,
+                open,
+                current.as_ref() == Some(&key),
+            ));
             for a in sessions {
                 if open {
                     let s = key.session(&a.id);
@@ -121,7 +125,13 @@ pub(super) fn rail(app: &App) -> El<'_> {
                         .padding(Padding::from([SP1, SP3]).left(SP4 + SP4)),
                 );
             }
-            projects.push(group.into());
+            // a project is a card: projects stay apart
+            projects.push(
+                container(group)
+                    .padding(SP1)
+                    .style(|_| components::surface(theme::RAISED, theme::LINE, theme::R_L))
+                    .into(),
+            );
         }
         let Some(id) = node else {
             // no fleet: the B4 rail as it was, projects straight in the tree
@@ -222,7 +232,12 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
             true,
             Msg::Session(SessionMsg::ToggleProject(key.clone()))
         ),
-        fit(name, T_BODY, if current { FG } else { FG_2 }, SANS_SEMI),
+        fit(
+            name,
+            theme::T_TITLE,
+            if current { FG } else { FG_2 },
+            SANS_SEMI
+        ),
         badge,
         glyph(
             if pinned { "★" } else { "☆" },
@@ -276,6 +291,11 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
     .into()
 }
 
+/// Space between rail rows: a tinted row never touches its neighbour.
+const ROW_GAP: f32 = 4.0;
+/// Frame of the selected rail row.
+const SEL_LINE: Color = FG_3;
+
 /// Compact session row; a press-drag reorders, a click opens its terminal.
 fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: bool) -> El<'a> {
     let (key, live) = (c.key(), &app.node(&c.key().node).live);
@@ -290,7 +310,8 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         &v,
         Var::Compact,
         RowCtx {
-            on,
+            // the selection is drawn below, on top of a colour tag
+            on: false,
             num: (n < 10).then_some(n),
             show_num: app.digit_mods_held,
             right: None,
@@ -332,13 +353,18 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
                 app.tab_color(&session),
             )
         });
+    // a colour tag keeps its tint when selected; the selection is a frame around the row
     let tint = app.tab_color(&session).and_then(theme::tag_tint);
-    let row: El<'a> = match tint {
-        Some(c) => container(row)
-            .style(move |_| components::surface(c, c, theme::R_M))
-            .into(),
-        None => row,
+    let bg = match (tint, on) {
+        (Some(c), _) => c,
+        // the project card is RAISED: a step above it
+        (None, true) => theme::OVERLAY,
+        (None, false) => Color::TRANSPARENT,
     };
+    let line = if on { SEL_LINE } else { Color::TRANSPARENT };
+    let row: El<'a> = container(row)
+        .style(move |_| components::surface(bg, line, theme::R_M))
+        .into();
     crate::w::popover(
         Stack::with_children([row, drag.into()]),
         menu,

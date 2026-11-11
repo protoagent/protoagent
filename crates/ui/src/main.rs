@@ -1432,6 +1432,27 @@ mod snapshots {
         check("project", &app);
     }
 
+    /// Colour tags on neighbouring rail rows, the selected one among them: rows must stay
+    /// apart and the selection must read on a tinted row.
+    #[test]
+    fn rail_tags() {
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        let ids: Vec<String> = (app.states[&p].assignments.iter())
+            .map(|a| a.id.clone())
+            .collect();
+        // rail order may differ from the snapshot's: tag the first four, select the second
+        for (id, tag) in ids.iter().zip([0u8, 0, 1, 1]) {
+            app.tab_colors.insert(id.clone(), tag);
+        }
+        app.selected = Some((p.clone(), SessionKey::local(ids[1].clone())));
+        app.screen = Screen::Project(p.clone());
+        check("rail-tags", &app);
+        // an untagged selected row sits on the project card
+        app.selected = Some((p, SessionKey::local(ids[4].clone())));
+        check("rail-select", &app);
+    }
+
     #[test]
     fn prs_screen() {
         let mut app = live(Screen::Home);
