@@ -165,7 +165,8 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     let more = crate::w::popover(
         icon_btn(
             components::ICON_MORE,
-            Kind::Normal,
+            // like the header toggles: an open menu shows as a raised button
+            if open { Kind::Normal } else { Kind::Quiet },
             Msg::View(ViewMsg::RowMenu(if open { None } else { at })),
         ),
         menu,
@@ -184,8 +185,8 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             name: a.name.clone(),
         });
         row![
-            icon_btn(components::ICON_CLOSE, Kind::Normal, close),
-            icon_btn(components::ICON_TRASH, Kind::Normal, delete),
+            icon_btn(components::ICON_CLOSE, Kind::Quiet, close),
+            icon_btn(components::ICON_TRASH, Kind::Quiet, delete),
         ]
         .spacing(SP1)
     });
