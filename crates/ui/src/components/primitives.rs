@@ -355,10 +355,20 @@ pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) ->
 /// Square `H_CTL` button with a text glyph ("⚙", "↻", "◧") at `ICON_BTN`, themed like `btn`.
 pub fn glyph_btn<'a, M: Clone + 'a>(glyph: &str, kind: Kind, msg: M) -> Button<'a, M> {
     let fg = btn_style(kind, button::Status::Active).text_color;
-    button(container(semi(glyph.to_string(), ICON_BTN, fg)).center(H_CTL))
-        .padding(0)
-        .style(move |_, s| btn_style(kind, s))
-        .on_press(msg)
+    // the glyphs come from fonts with different metrics: ⚙ draws low and ↻ high in the box
+    let pad = match glyph {
+        "⚙" => iced::Padding::ZERO.bottom(6.0),
+        "↻" => iced::Padding::ZERO.top(2.0),
+        _ => iced::Padding::ZERO,
+    };
+    button(
+        container(semi(glyph.to_string(), ICON_BTN, fg).line_height(1.0))
+            .center(H_CTL)
+            .padding(pad),
+    )
+    .padding(0)
+    .style(move |_, s| btn_style(kind, s))
+    .on_press(msg)
 }
 
 /// thin neutral scrollbar (iced's default one takes the theme accent, a hue the system forbids)
