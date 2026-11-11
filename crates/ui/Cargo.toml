@@ -32,5 +32,8 @@ tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread"
 
 # NSOpenPanel for "Open folder": a Mac has no zenity. Linux keeps zenity until it can be
 # tested there (components/macos.md, stage 4).
+[dev-dependencies]
+iced_test = "0.14"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 rfd = { version = "0.17", default-features = false }

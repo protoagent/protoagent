@@ -1260,3 +1260,419 @@ mod view_bench {
         }
     }
 }
+
+/// Golden screenshots of real screens: no daemon, no window. Renders on tiny-skia so the
+/// image does not depend on the GPU. A changed screen fails; the fresh render is left in
+/// `target/ui-snapshots/` to look at. To accept it, delete the baseline in
+/// `tests/snapshots/` and rerun.
+///
+/// Data: `tests/fixtures/live.json`, a recording of a real daemon's answers, fed through the
+/// same handlers the app uses. Re-record with
+/// `cargo test -p protoagent-ui --bin protoagent-ui record_live -- --ignored`.
+#[cfg(test)]
+mod snapshots {
+    use super::*;
+    use protoagent_core::client::daemon as client;
+    use protoagent_protocol::{GithubHead, Request};
+    use std::path::{Path, PathBuf};
+
+    /// What the UI got from the daemon, as the wire carried it.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Live {
+        /// unix seconds of the recording: the tests' "now", so ages do not drift
+        now: i64,
+        health: Option<protoagent_protocol::Health>,
+        projects: Vec<protoagent_core::project::ProjectSummary>,
+        snapshots: Vec<protoagent_core::project::ProjectSnapshot>,
+        sessions: Vec<protoagent_protocol::SessionInfo>,
+        github: protoagent_core::github::View,
+    }
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/live.json")
+    }
+
+    fn data<T: serde::de::DeserializeOwned>(
+        c: &mut protoagent_protocol::client::Connection,
+        r: &Request,
+    ) -> Option<T> {
+        (c.call(r).ok())
+            .and_then(|r| r.data)
+            .and_then(|d| serde_json::from_value(d).ok())
+    }
+
+    #[test]
+    #[ignore = "records the live daemon into tests/fixtures/live.json"]
+    fn record_live() {
+        let mut c = Daemon::local().connect().expect("the local daemon is up");
+        let health = data(&mut c, &Request::Health);
+        let sessions = data(&mut c, &Request::List).unwrap_or_default();
+        let projects = client::projects(&mut c).expect("projects");
+        let snapshots: Vec<_> = (projects.iter())
+            .map(|p| client::project(&mut c, &p.path, false).expect("project"))
+            .collect();
+        let heads: Vec<GithubHead> = (snapshots.iter())
+            .flat_map(|s| &s.assignments)
+            .filter(|a| !a.branch.is_empty())
+            .map(|a| GithubHead {
+                cwd: a.cwd().to_string(),
+                branch: a.branch.clone(),
+            })
+            .collect();
+        let urls: Vec<String> = (snapshots.iter())
+            .flat_map(|s| &s.artifacts)
+            .filter(|x| x.kind == "pr" || x.kind == "issue")
+            .map(|x| x.url.clone())
+            .collect();
+        // the daemon fetches in the background: ask until the answer stops growing
+        let mut github = protoagent_core::github::View::default();
+        for _ in 0..10 {
+            let v = client::github(&mut c, urls.clone(), heads.clone(), true).expect("github");
+            let done = !github.entries.is_empty() && v.entries.len() == github.entries.len();
+            github = v;
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        let live = Live {
+            now: crate::data::now_secs(),
+            health,
+            projects,
+            snapshots,
+            sessions,
+            github,
+        };
+        let mut value = serde_json::to_value(&live).expect("fixture serializes");
+        anonymize(&mut value);
+        let json = serde_json::to_string_pretty(&value).expect("fixture serializes");
+        std::fs::create_dir_all(fixture().parent().expect("has a parent")).expect("mkdir");
+        std::fs::write(fixture(), json).expect("fixture is written");
+    }
+
+    /// Replaces what identifies people and projects with stable placeholders, so the fixture
+    /// and the screenshots can be committed. Free text (titles, names, prompts) is replaced
+    /// field by field; identifiers (GitHub owners and repos, logins, branches, project
+    /// paths, the home directory) are replaced as substrings everywhere, map keys included,
+    /// so URLs, cache keys and paths still match each other. Panics if an original stays.
+    fn anonymize(v: &mut serde_json::Value) {
+        use serde_json::Value;
+        #[derive(Default)]
+        struct Names {
+            /// substring replacements, applied longest first
+            tokens: Vec<(String, String)>,
+            /// exact replacements of free-text fields
+            text: HashMap<String, String>,
+            repos: HashMap<String, String>,
+            /// originals that must not survive, lowercased
+            secret: Vec<String>,
+        }
+        impl Names {
+            fn token(&mut self, from: &str, label: &str) -> String {
+                if let Some((_, to)) = self.tokens.iter().find(|(f, _)| f == from) {
+                    return to.clone();
+                }
+                let n = self
+                    .tokens
+                    .iter()
+                    .filter(|(_, t)| t.starts_with(label))
+                    .count();
+                let to = format!("{label}{}", n + 1);
+                self.tokens.push((from.into(), to.clone()));
+                to
+            }
+            fn text(&mut self, from: &str, label: &str) {
+                let n = self.text.len() + 1;
+                (self.text.entry(from.into())).or_insert_with(|| format!("{label} {n}"));
+            }
+        }
+        fn is_free_text(key: &str, obj: &serde_json::Map<String, Value>) -> Option<&'static str> {
+            match key {
+                "title" => Some("Title"),
+                // a file artifact's path shows the repo's insides
+                "text" | "url"
+                    if obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with("file")) =>
+                {
+                    Some("file")
+                }
+                "description" | "prompt" => Some("Text"),
+                // profiles (launch) and daemon sessions (cmd) keep their names: ids and agents
+                "name" if !obj.contains_key("launch") && !obj.contains_key("cmd") => Some("Name"),
+                _ => None,
+            }
+        }
+        fn collect(v: &Value, key: &str, n: &mut Names) {
+            match v {
+                Value::Object(o) => {
+                    for (k, x) in o {
+                        match (x, is_free_text(k, o)) {
+                            (Value::String(s), Some(label)) if !s.is_empty() => n.text(s, label),
+                            // agent_session_id -> conversation title
+                            _ if key == "titles" => {
+                                if let Value::String(s) = x {
+                                    n.text(s, "Name");
+                                }
+                            }
+                            _ => collect(x, k, n),
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|x| collect(x, key, n)),
+                Value::String(s) => {
+                    if matches!(key, "author" | "login" | "review_requests") && !s.is_empty() {
+                        n.secret.push(s.to_lowercase());
+                        n.token(s, "user");
+                    }
+                    if matches!(key, "branch" | "head_ref") && s.len() >= 6 && s != "master" {
+                        n.token(s, "branch-");
+                    }
+                    // other sites name the company in the host or the path (Slack, Linear)
+                    let web = s.starts_with("http://") || s.starts_with("https://");
+                    if web && !s.contains("://github.com/") {
+                        n.token(s, "https://example.com/link");
+                    }
+                    if let Some(rest) = s.split("github.com/").nth(1) {
+                        let mut parts = rest.split('/');
+                        if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
+                            let repo = repo.split(['#', '?']).next().unwrap_or(repo);
+                            n.secret.push(owner.to_lowercase());
+                            let o = n.token(owner, "org");
+                            let r = format!("repo{}", n.repos.len() + 1);
+                            let r = n.repos.entry(repo.into()).or_insert(r).clone();
+                            n.token(&format!("{owner}/{repo}"), &format!("{o}/{r}#"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn apply(v: &mut Value, key: &str, n: &Names) {
+            let sub = |s: &str| {
+                (n.tokens.iter()).fold(s.to_string(), |s, (from, to)| s.replace(from, to))
+            };
+            match v {
+                Value::Object(o) => {
+                    let old = std::mem::take(o);
+                    for (k, mut x) in old {
+                        let exact = match &x {
+                            Value::String(s)
+                                if is_free_text(&k, o).is_some() || key == "titles" =>
+                            {
+                                n.text.get(s).cloned()
+                            }
+                            _ => None,
+                        };
+                        match exact {
+                            Some(t) => x = Value::String(t),
+                            None => apply(&mut x, &k, n),
+                        }
+                        o.insert(sub(&k), x);
+                    }
+                }
+                // a checkout's GitHub remote: [owner, repo]
+                Value::Array(a) if key.starts_with('/') && a.len() == 2 => {
+                    if let [Value::String(owner), Value::String(repo)] = &mut a[..] {
+                        *repo = n.repos.get(repo.as_str()).cloned().unwrap_or_default();
+                        *owner = sub(owner);
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(|x| apply(x, key, n)),
+                Value::String(s) => *s = sub(s),
+                _ => {}
+            }
+        }
+
+        let mut n = Names::default();
+        collect(v, "", &mut n);
+        // `owner/repo#` labels above only reserved a number; make them plain `orgN/repoM`
+        for (_, to) in &mut n.tokens {
+            if let Some(t) = to.strip_suffix(|c: char| c.is_ascii_digit()) {
+                if let Some(t) = t.strip_suffix('#') {
+                    *to = t.to_string();
+                }
+            }
+        }
+        let home = std::env::var("HOME").expect("HOME is set");
+        let user = home.rsplit('/').next().unwrap_or_default().to_string();
+        let projects: Vec<String> = (v["projects"].as_array().into_iter().flatten())
+            .filter_map(|p| p["path"].as_str().map(String::from))
+            .collect();
+        // the General project is the home directory itself: the home token covers it
+        let projects = projects.iter().filter(|p| **p != home);
+        for (i, p) in projects.enumerate() {
+            let to = format!("/home/user/projects/project{}", i + 1);
+            n.tokens.push((p.replace('/', "-"), to.replace('/', "-")));
+            n.tokens.push((p.clone(), to));
+            let parts = p.strip_prefix(&home).unwrap_or(p).split('/');
+            n.secret.extend(
+                parts
+                    .filter(|c| c.len() >= 5 && *c != "projects")
+                    .map(str::to_lowercase),
+            );
+        }
+        n.tokens.push((home.replace('/', "-"), "-home-user".into()));
+        n.tokens.push((home.clone(), "/home/user".into()));
+        n.secret.push(user.to_lowercase());
+        let repos = n.repos.keys().filter(|r| r.len() >= 4);
+        n.secret.extend(repos.map(|r| r.to_lowercase()));
+        // the product's own name is on every screen
+        n.secret.retain(|s| s != "protoagent");
+        n.tokens
+            .sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        apply(v, "", &n);
+
+        let out = v.to_string().to_lowercase();
+        let mut left: Vec<&String> = n
+            .secret
+            .iter()
+            .filter(|s| out.contains(s.as_str()))
+            .collect();
+        left.sort();
+        left.dedup();
+        let at = |s: &str| {
+            let i = out.find(s).unwrap_or(0);
+            out.chars()
+                .skip(out[..i].chars().count().saturating_sub(60))
+                .take(140)
+                .collect::<String>()
+        };
+        let seen: Vec<String> = left.iter().map(|s| at(s)).collect();
+        assert!(
+            left.is_empty(),
+            "the fixture still names {left:?}: {seen:#?}"
+        );
+    }
+
+    /// The app as it was when the fixture was recorded, on `screen`.
+    fn live(screen: Screen) -> App {
+        let text = std::fs::read_to_string(fixture()).expect("tests/fixtures/live.json exists");
+        let live: Live = serde_json::from_str(&text).expect("fixture parses");
+        data::NOW.with(|n| n.set(Some(live.now)));
+        let node = NodeId::local();
+        let mut app = App::default();
+        let cards = (live.projects.into_iter())
+            .map(|p| data::card(&node, p, &live.sessions))
+            .collect();
+        let home = data::HomeData {
+            cards,
+            daemon_ok: true,
+            health: live.health,
+            ..Default::default()
+        };
+        let _ = app.handle_daemon(app::DaemonMsg::HomeLoaded(node.clone(), home));
+        for snap in live.snapshots {
+            let st = data::state_from(&node, snap, false);
+            app.states.insert(st.key(), st);
+        }
+        let _ = app.handle_daemon(app::DaemonMsg::Sessions(node.clone(), Some(live.sessions)));
+        let _ = app.handle_gh(node, Ok(live.github));
+        app.screen = screen;
+        app
+    }
+
+    fn check(name: &str, app: &App) {
+        std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+        let settings = iced::Settings {
+            fonts: vec![
+                theme::FONT_REGULAR.into(),
+                theme::FONT_MONO_BOLD.into(),
+                theme::FONT_ITALIC.into(),
+                theme::FONTS_SANS[0].into(),
+                theme::FONTS_SANS[1].into(),
+            ],
+            default_font: theme::SANS,
+            ..Default::default()
+        };
+        let mut ui = iced_test::Simulator::with_size(settings, (1440.0, 900.0), app.view());
+        let shot = ui.snapshot(&iced::Theme::Dark).expect("snapshot renders");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // always write the current render for review; matches_image creates a missing file
+        let fresh = root.join("../../target/ui-snapshots").join(name);
+        let _ = std::fs::remove_file(fresh.with_file_name(format!("{name}-tiny-skia.png")));
+        shot.matches_image(&fresh).expect("fresh render is written");
+        let ok = shot
+            .matches_image(root.join("tests/snapshots").join(name))
+            .expect("baseline is readable");
+        assert!(
+            ok,
+            "{name} changed: see target/ui-snapshots/{name}-tiny-skia.png"
+        );
+    }
+
+    /// The recorded session with the most PR artifacts, and its project.
+    fn busiest(app: &App) -> (ProjectKey, SessionKey) {
+        let prs = |st: &ProjectState, id: &str| {
+            (st.artifacts_by_assign.get(id).into_iter().flatten())
+                .filter(|&&i| st.artifacts[i].kind == "pr")
+                .count()
+        };
+        let (st, a) = (app.states.values())
+            .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+            .max_by_key(|(st, a)| (prs(st, &a.id), a.id.clone()))
+            .expect("the fixture has a session");
+        (st.key(), SessionKey::local(a.id.clone()))
+    }
+
+    #[test]
+    fn home_screen() {
+        check("home", &live(Screen::Home));
+    }
+
+    #[test]
+    fn project_screen() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        app.selected = Some((p.clone(), s));
+        app.screen = Screen::Project(p);
+        check("project", &app);
+    }
+
+    #[test]
+    fn prs_screen() {
+        let mut app = live(Screen::Home);
+        let node = NodeId::local();
+        let (st, a) = (app.states.values())
+            .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+            .find(|(_, a)| app.own_pr(&node, a).is_some())
+            .expect("the fixture has a session with its own PR");
+        let (p, s) = (st.key(), SessionKey::local(a.id.clone()));
+        app.selected = Some((p.clone(), s.clone()));
+        app.screen = Screen::Prs(p, s);
+        check("prs", &app);
+    }
+
+    #[test]
+    fn settings_screens() {
+        check(
+            "settings-general",
+            &live(Screen::Settings(SettingsPage::General)),
+        );
+        check(
+            "settings-shortcuts",
+            &live(Screen::Settings(SettingsPage::Shortcuts)),
+        );
+    }
+
+    #[test]
+    fn node_screen() {
+        check("node", &live(Screen::Node(NodeId::local())));
+    }
+
+    #[test]
+    fn queue_overlay() {
+        let mut app = live(Screen::Home);
+        app.queue.overlay = Overlay::Queue;
+        check("queue", &app);
+    }
+
+    #[test]
+    fn palette_overlay() {
+        let mut app = live(Screen::Home);
+        let items = app.palette_items();
+        app.palette.open(&items);
+        check("palette", &app);
+    }
+}
