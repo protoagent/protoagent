@@ -75,7 +75,7 @@ pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>)
                 super::inspector::first_lower(p.state().label())
             )
         }),
-        SessionState::Running | SessionState::Done => String::new(),
+        SessionState::Running | SessionState::Done | SessionState::Stopped => String::new(),
     }
 }
 

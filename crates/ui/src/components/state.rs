@@ -53,6 +53,11 @@ impl<M> canvas::Program<M> for Mark {
                 f.fill(&p, ERR);
             }
             MarkKind::State(Done) => f.fill(&Path::circle(c, 2.4), DONE),
+            // a hollow "stop" square: the process is gone, a key resumes it
+            MarkKind::State(Stopped) => f.stroke(
+                &Path::rectangle(Point::new(c.x - 2.5, c.y - 2.5), iced::Size::new(5.0, 5.0)),
+                Stroke::default().with_color(DONE).with_width(1.2),
+            ),
         }
         vec![f.into_geometry()]
     }
@@ -78,7 +83,7 @@ pub fn state_word_as<'a>(s: SessionState, word: &str) -> Text<'a> {
         SessionState::Waiting => WAIT_T,
         SessionState::Ready => READY_T,
         SessionState::Error => ERR_T,
-        SessionState::Done => FG_3,
+        SessionState::Done | SessionState::Stopped => FG_3,
     };
     semi(word.to_string(), T_META, c)
 }

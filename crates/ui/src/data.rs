@@ -581,7 +581,8 @@ mod tests {
         let list = [a("busy"), a("between-turns"), a("gone")];
         let daemon = [info("busy", false), info("between-turns", true)];
         assert_eq!(count_state(&list, &daemon, SessionState::Running), 1);
-        assert_eq!(count_state(&list, &daemon, SessionState::Done), 2);
+        assert_eq!(count_state(&list, &daemon, SessionState::Done), 1);
+        assert_eq!(count_state(&list, &daemon, SessionState::Stopped), 1);
     }
 
     #[test]

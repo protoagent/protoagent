@@ -127,7 +127,7 @@ needs_me = waiting ∪ error ∪ (ready и не просмотрена)
 
 Все названия берутся из одной таблицы (в макете `SESSION`, `PR`, `PR_ACT`; в коде — `label()` у enum).
 
-- Сессия: running · waiting · ready · error · done.
+- Сессия: running · waiting · ready · error · done · stopped.
 - PR (слова GitHub): Draft · CI failing · Changes requested · Review required · Approved · Merged.
 - Действия: Answer · Review · Merge · Send log · Open · Restart · Fork.
 - Ревьюер: reviewed · viewed · re-review.
