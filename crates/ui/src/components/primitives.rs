@@ -2,8 +2,8 @@
 
 use super::text::{label, semi, t};
 use crate::theme::{
-    CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, LINE, LINE_2, MONO,
-    MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
+    CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, ICON_BTN, LINE, LINE_2,
+    MONO, MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
 };
 use iced::widget::{
     button, container, pick_list, row, space, svg, text_input, Button, Container, Text,
@@ -334,15 +334,15 @@ pub const ICON_TERM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 /// "more" (horizontal kebab) glyph for `icon_btn`
 pub const ICON_MORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff"><circle cx="3" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="13" cy="8" r="1.5"/></svg>"##;
 
-/// Square `H_CTL` button with a 18 px SVG glyph centred in it, themed by `kind` like `btn`.
+/// Square `H_CTL` button with an `ICON_BTN` SVG glyph centred in it, themed by `kind` like `btn`.
 /// Use it for every icon-only button: a text glyph ("⋯") sits on the baseline, off centre.
 pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) -> Button<'a, M> {
     let fg = btn_style(kind, button::Status::Active).text_color;
     button(
         container(
             svg(svg::Handle::from_memory(svg_src.as_bytes()))
-                .width(18)
-                .height(18)
+                .width(ICON_BTN)
+                .height(ICON_BTN)
                 .style(move |_, _| svg::Style { color: Some(fg) }),
         )
         .center(H_CTL),
@@ -350,6 +350,15 @@ pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) ->
     .padding(0)
     .style(move |_, s| btn_style(kind, s))
     .on_press(msg)
+}
+
+/// Square `H_CTL` button with a text glyph ("⚙", "↻", "◧") at `ICON_BTN`, themed like `btn`.
+pub fn glyph_btn<'a, M: Clone + 'a>(glyph: &str, kind: Kind, msg: M) -> Button<'a, M> {
+    let fg = btn_style(kind, button::Status::Active).text_color;
+    button(container(semi(glyph.to_string(), ICON_BTN, fg)).center(H_CTL))
+        .padding(0)
+        .style(move |_, s| btn_style(kind, s))
+        .on_press(msg)
 }
 
 /// thin neutral scrollbar (iced's default one takes the theme accent, a hue the system forbids)

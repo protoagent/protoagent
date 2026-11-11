@@ -183,11 +183,11 @@ pub fn default_ctrl_scroll() -> u32 {
 }
 
 fn default_insp_w() -> f32 {
-    280.0
+    310.0
 }
 
 fn default_rail_w() -> f32 {
-    272.0
+    300.0
 }
 
 /// Настройки запуска claude (кнопка ⚙ у «New session»).

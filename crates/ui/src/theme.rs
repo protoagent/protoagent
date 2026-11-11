@@ -77,10 +77,17 @@ pub const POS: Color = color(0x6c, 0xc5, 0x96);
 pub const NEG: Color = color(0xd9, 0x9a, 0x9a);
 
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
-pub const T_META: f32 = 12.0;
-pub const T_BODY: f32 = 13.0;
-pub const T_TITLE: f32 = 15.0;
+pub const T_META: f32 = 13.0;
+pub const T_BODY: f32 = 14.0;
+pub const T_TITLE: f32 = 16.0;
 pub const T_PAGE: f32 = 20.0;
+/// StateMark size
+pub const MARK: f32 = 12.0;
+/// Icon sizes: octicons in rows (S, M), PR/issue state glyphs (L), icon-only buttons (BTN)
+pub const ICON_S: f32 = 16.0;
+pub const ICON_M: f32 = 18.0;
+pub const ICON_L: f32 = 20.0;
+pub const ICON_BTN: f32 = 22.0;
 
 // ——— B4: space (`--s1..--s5`), with the half steps the mockup uses inside controls ———
 pub const SP1: f32 = 4.0;
@@ -98,7 +105,7 @@ pub const R_L: f32 = 10.0;
 pub const R_PILL: f32 = 999.0;
 pub const H_CTL: f32 = 28.0;
 pub const H_CTL_S: f32 = 24.0;
-pub const H_ROW_C: f32 = 32.0;
+pub const H_ROW_C: f32 = 34.0;
 pub const H_ROW: f32 = 52.0;
 pub const H_HEADER: f32 = 48.0;
 

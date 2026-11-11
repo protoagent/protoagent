@@ -57,7 +57,7 @@
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
-│ header: p protoagent · [⌕ Search Ctrl P] · ◯2 waiting ◆1 error · [+ New session] · ↻ · ⚙ · daemon
+│ header: p protoagent · [⌕ Search] · ◯2 waiting ◆1 error · [+ New session] · ↻ · ⚙ · daemon
 ├────────┬──────────────────────────────────────────────┬────────────┤
 │ rail   │ центр: Today | Project | Terminal | Run |    │ инспектор  │
 │ (ноды) │        PR | Node | Settings                  │ artifacts  │

@@ -255,7 +255,7 @@ pub fn load_home(d: &crate::Daemon, daemon: &[SessionInfo]) -> HomeData {
     }
 }
 
-fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
+pub(crate) fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
     let list: Vec<Assignment> = p.assignments.into_iter().filter(|a| !a.closed).collect();
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
     let in_state = |s| count_state(&list, daemon, s);
@@ -317,8 +317,18 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
     let snap = d
         .connect()
         .and_then(|mut c| protoagent_core::client::daemon::project(&mut c, path, open))?;
+    Ok(state_from(d.node(), snap, d.node().is_local()))
+}
+
+/// The state of a project the daemon sent. `local_files`: also read this machine's agent
+/// history and run files (false for a node, and for a recorded snapshot).
+pub(crate) fn state_from(
+    node: &NodeId,
+    snap: protoagent_core::project::ProjectSnapshot,
+    local_files: bool,
+) -> ProjectState {
     // agent stores are files of this machine: a node's history is not read from here
-    let history = if d.node().is_local() {
+    let history = if local_files {
         agent_history(&snap.profiles, &snap.path, &snap.assignments)
     } else {
         Default::default()
@@ -340,7 +350,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         .collect();
     let (closed, assignments) = snap.assignments.into_iter().partition(|a| a.closed);
     let mut state = ProjectState {
-        node: d.node().clone(),
+        node: node.clone(),
         path: snap.path,
         info: snap.info,
         assignments,
@@ -356,7 +366,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         roles: snap.roles,
         branches: snap.branches,
         git: snap.git,
-        run_files: if d.node().is_local() {
+        run_files: if local_files {
             run_files(&snap.runs)
         } else {
             Default::default()
@@ -366,7 +376,7 @@ fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<Proje
         ..Default::default()
     };
     state.set_artifacts(snap.artifacts);
-    Ok(state)
+    state
 }
 
 /// Разговоры агентов в этой папке, которых нет среди заданий (свежие первыми).
@@ -399,7 +409,17 @@ fn agent_history(
 
 // ——— время ———
 
+#[cfg(test)]
+thread_local! {
+    /// A fixed "now" for snapshot tests: relative times stay the same between runs.
+    pub static NOW: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn now_secs() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = NOW.with(|n| n.get()) {
+        return t;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

@@ -3,7 +3,9 @@
 
 use super::text::semi;
 use crate::model::SessionState;
-use crate::theme::{DONE, ERR, ERR_T, FG_3, OK, READY, READY_T, RUN, RUN_T, T_META, WAIT, WAIT_T};
+use crate::theme::{
+    DONE, ERR, ERR_T, FG_3, MARK, OK, READY, READY_T, RUN, RUN_T, T_META, WAIT, WAIT_T,
+};
 use iced::widget::{canvas, Text};
 use iced::{mouse, Element, Point, Rectangle};
 
@@ -31,15 +33,17 @@ impl<M> canvas::Program<M> for Mark {
         use SessionState::*;
         let mut f = canvas::Frame::new(renderer, b.size());
         let c = f.center();
+        // shapes are drawn for 8 px; a bigger MARK scales them
+        let k = b.width / 8.0;
         match self.0 {
-            MarkKind::Ok => f.fill(&Path::circle(c, 4.0), OK),
-            MarkKind::State(Running) => f.fill(&Path::circle(c, 4.0), RUN),
+            MarkKind::Ok => f.fill(&Path::circle(c, 4.0 * k), OK),
+            MarkKind::State(Running) => f.fill(&Path::circle(c, 4.0 * k), RUN),
             MarkKind::State(Waiting) => f.stroke(
-                &Path::circle(c, 3.0),
-                Stroke::default().with_color(WAIT).with_width(2.0),
+                &Path::circle(c, 3.0 * k),
+                Stroke::default().with_color(WAIT).with_width(2.0 * k),
             ),
             MarkKind::State(Ready) => f.fill(
-                &Path::rounded_rectangle(Point::ORIGIN, b.size(), 2.0.into()),
+                &Path::rounded_rectangle(Point::ORIGIN, b.size(), (2.0 * k).into()),
                 READY,
             ),
             MarkKind::State(Error) => {
@@ -52,20 +56,23 @@ impl<M> canvas::Program<M> for Mark {
                 });
                 f.fill(&p, ERR);
             }
-            MarkKind::State(Done) => f.fill(&Path::circle(c, 2.4), DONE),
+            MarkKind::State(Done) => f.fill(&Path::circle(c, 2.4 * k), DONE),
             // a hollow "stop" square: the process is gone, a key resumes it
             MarkKind::State(Stopped) => f.stroke(
-                &Path::rectangle(Point::new(c.x - 2.5, c.y - 2.5), iced::Size::new(5.0, 5.0)),
-                Stroke::default().with_color(DONE).with_width(1.2),
+                &Path::rectangle(
+                    Point::new(c.x - 2.5 * k, c.y - 2.5 * k),
+                    iced::Size::new(5.0 * k, 5.0 * k),
+                ),
+                Stroke::default().with_color(DONE).with_width(1.2 * k),
             ),
         }
         vec![f.into_geometry()]
     }
 }
 
-/// 8 px mark
+/// `MARK` px mark
 pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
-    canvas(Mark(kind)).width(8).height(8).into()
+    canvas(Mark(kind)).width(MARK).height(MARK).into()
 }
 
 pub fn state_mark<'a, M: 'a>(s: SessionState) -> Element<'a, M> {
