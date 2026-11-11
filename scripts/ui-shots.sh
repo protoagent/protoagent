@@ -102,7 +102,7 @@ screens=(
     "launch|launch"
     "queue|queue"
     "resources|resources"
-    "events|events"
+    "activity|activity"
     "project|project:$root/p1"
     "session|project:$root/p1#$id"
     "roles|roles:$root/p1"

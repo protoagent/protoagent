@@ -52,8 +52,8 @@ impl App {
                     Ok("resources") => {
                         Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Resources)))
                     }
-                    Ok("events") => {
-                        Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Events)))
+                    Ok("activity") => {
+                        Task::done(Msg::View(ViewMsg::InspectorTab(InspectorTab::Activity)))
                     }
                     Ok("compact") => Task::done(Msg::Pref(PrefMsg::ToggleDensity)),
                     Ok("settings") => Task::done(Msg::Modal(ModalMsg::OpenSettings)),

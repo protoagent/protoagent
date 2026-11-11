@@ -30,6 +30,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `store.rs` — файлы заданий, индекс, recents; `project.rs` — снимок проектов для клиентов
 - `profiles.rs` — профили агентов (TOML, слои); `roles.rs` — роли проекта (`roles.json`)
 - `detect.rs` — детект agent session id; `extract.rs` — артефакты из вывода (ANSI-strip + regex)
+- `activity.rs` — transcript Claude ходами и заметными шагами (вкладка Activity)
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — учёт ресурсов; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (TOML конвейера), `run.rs` (`run.json`), `next.rs` (чистая функция
   перехода), `trust.rs` (доверие командам), `metrics.rs`

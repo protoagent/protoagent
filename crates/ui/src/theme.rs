@@ -418,8 +418,8 @@ mod tests {
                 include_str!("views/inspector/error.rs"),
             ),
             (
-                "inspector/events.rs",
-                include_str!("views/inspector/events.rs"),
+                "inspector/activity.rs",
+                include_str!("views/inspector/activity.rs"),
             ),
             ("inspector/mod.rs", include_str!("views/inspector/mod.rs")),
             ("inspector/prs.rs", include_str!("views/inspector/prs.rs")),

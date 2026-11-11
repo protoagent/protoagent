@@ -53,6 +53,7 @@ run_delete {workdir, run}
 handoff {name, blocked?}             // `protoagent handoff` from a step session
 notify {name, kind, message?}        // хук агента: kind wait|stop|clear (daemon.md, «Ожидание пользователя»)
 screen {name, lines}                 // последние строки экрана сессии: [ScreenLine], сегменты {text, fg?, bold?…}
+activity {workdir, key}              // transcript задания ходами: [core::activity::Turn] | null
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода
 ```

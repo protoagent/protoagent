@@ -364,6 +364,19 @@ pub enum Request {
         name: String,
         lines: u16,
     },
+    /// The assignment's agent transcript as turns of notable steps (`core::activity::Turn`
+    /// list; null while it has none), for the inspector's Activity tab. An old daemon
+    /// rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::Activity { workdir: "/p".into(), key: "a1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "activity", "workdir": "/p", "key": "a1"}));
+    /// ```
+    Activity {
+        workdir: String,
+        key: String,
+    },
     /// Pipelines of the project with their parse errors (`core::pipeline` list). An old
     /// daemon rejects it, as it does every pipeline request below.
     ///

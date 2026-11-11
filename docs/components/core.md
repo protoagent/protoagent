@@ -114,6 +114,16 @@ WebFetch targets, PR/issue URLs from tool results (`gh` output), and files chang
 Write/Edit/MultiEdit/NotebookEdit (`file`). The UI merges them with `extracted.json` and
 re-parses a transcript only when its mtime changes.
 
+## Activity (`activity.rs`)
+
+`turns(text)` reads a Claude transcript into turns: who started it (person, slash command,
+background task), the steps that matter — edits with `+N −N` from `toolUseResult.structuredPatch`,
+commands with duration and failure, AskUserQuestion with the answer and wait, subagents, PRs
+from `toolUseResult.gitOperation` — and the last answer. Runs of reads (Read/Grep/Glob and
+shell reads by a word list) fold into one `Explore` step; subagent lines are skipped.
+`project::activity(home, workdir, key)` serves the `activity` request: the assignment's
+transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
+
 ## Ресурсы и бюджеты (`stats.rs`, `budgets.rs`)
 
 - `usage_by_session(sids)`: один проход по pid — `live_sid` у каждого, полный `proc_info`

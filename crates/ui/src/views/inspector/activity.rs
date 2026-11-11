@@ -1,0 +1,368 @@
+//! Activity tab: the session's transcript as turns of notable steps (`core::activity`).
+
+use super::*;
+use iced::widget::column;
+use protoagent_core::activity::{Origin, Step, Turn};
+use protoagent_ui_lib::pipeline_view::dur;
+
+/// A command this long is where the turn's time went: its duration is shown.
+const LONG_SECS: u64 = 10;
+
+pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
+    let mut col = column![].spacing(SP1);
+    // this session's events plus the window-wide ones, newest first
+    let events: Vec<_> = (app.events.iter().rev())
+        .filter(|e| e.session.as_ref().is_none_or(|s| s == session))
+        .collect();
+    if !events.is_empty() {
+        col = col.push(lhead("Events", None));
+        for e in events {
+            col = col.push(line(
+                "·",
+                fit(e.text.clone(), T_META, FG_2, SANS),
+                Some(t(e.time.clone(), T_META, FG_3).into()),
+            ));
+        }
+    }
+    let Some(turns) = app.activity.get(session).filter(|t| !t.is_empty()) else {
+        return col
+            .push(t("No transcript for this session yet", T_BODY, FG_3))
+            .into();
+    };
+    // a background task that only woke the agent to say "waiting for the others" is chatter
+    let turns: Vec<&Turn> = turns
+        .iter()
+        .filter(|t| t.from != Origin::Task || !t.steps.is_empty())
+        .collect();
+    col.push(summary(&turns))
+        .push(lhead(format!("Turns {}", turns.len()), None))
+        .push(digest(&turns))
+        .into()
+}
+
+fn n(k: usize, one: &str, many: &str) -> String {
+    format!("{k} {}", if k == 1 { one } else { many })
+}
+
+/// Per turn, newest first: only what changed, failed, asked or shipped; the rest as counts.
+fn digest<'a>(turns: &[&'a Turn]) -> El<'a> {
+    let mut col = column![].spacing(SP3);
+    for turn in turns.iter().rev() {
+        let mut c = column![head(turn)].spacing(SP1);
+        let mut facts = column![].spacing(SP_XS);
+        let (mut cmds, mut reads, mut longest): (usize, usize, Option<(&str, u64)>) = (0, 0, None);
+        for s in &turn.steps {
+            match s {
+                Step::Explore { calls, .. } => reads += calls,
+                // a running command stays a row: it is what the agent does now
+                Step::Command {
+                    text,
+                    secs: Some(secs),
+                    failed: false,
+                } => {
+                    cmds += 1;
+                    let secs = *secs;
+                    if secs >= LONG_SECS && longest.is_none_or(|(_, l)| secs > l) {
+                        longest = Some((text, secs));
+                    }
+                }
+                _ => facts = facts.push(step_row(s)),
+            }
+        }
+        if let Some((text, secs)) = longest {
+            facts = facts.push(line(
+                "⧗",
+                fit(text.to_string(), T_META, FG_2, SANS),
+                Some(t(dur(secs as i64), T_META, FG_2).into()),
+            ));
+        }
+        c = c.push(facts);
+        let mut counts = vec![];
+        if cmds > 0 {
+            counts.push(n(cmds, "command", "commands"));
+        }
+        if reads > 0 {
+            counts.push(n(reads, "read", "reads"));
+        }
+        if !counts.is_empty() {
+            c = c.push(t(counts.join(" · "), T_META, FG_3));
+        }
+        if let Some(a) = &turn.answer {
+            c = c.push(answer(a));
+        }
+        col = col.push(c).push(hline());
+    }
+    col.into()
+}
+
+/// The whole session: questions, failures and PRs, then the changed files.
+fn summary<'a>(turns: &[&'a Turn]) -> El<'a> {
+    let all = || turns.iter().flat_map(|t| &t.steps);
+    // file → (added, removed, created), in first-edit order
+    let mut files: Vec<(&str, usize, usize, bool)> = vec![];
+    for s in all() {
+        if let Step::Edit {
+            file,
+            added,
+            removed,
+            created,
+        } = s
+        {
+            match files.iter_mut().find(|f| f.0 == file) {
+                Some(f) => (f.1, f.2) = (f.1 + added, f.2 + removed),
+                None => files.push((file, *added, *removed, *created)),
+            }
+        }
+    }
+    let mut col = column![].spacing(SP1);
+    let shipped: Vec<&Step> = all()
+        .filter(|s| matches!(s, Step::Pr { .. } | Step::Ask { .. }) || failed(s))
+        .collect();
+    if !shipped.is_empty() {
+        col = col.push(lhead("Asked, failed, shipped", None));
+        for s in shipped {
+            col = col.push(step_row(s));
+        }
+    }
+    if !files.is_empty() {
+        let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.1, r + f.2));
+        col = col.push(lhead(
+            format!("Changed {}", n(files.len(), "file", "files")),
+            Some(diff(a, r, false)),
+        ));
+        for (file, a, r, created) in files {
+            col = col.push(line(
+                "✎",
+                fit(base(file), T_META, FG, MONO),
+                Some(diff(a, r, created)),
+            ));
+        }
+    }
+    col.into()
+}
+
+// ── pieces ──
+
+/// The prompt (one line) over `HH:MM · took`.
+fn head(turn: &Turn) -> El<'_> {
+    let at = crate::data::clock(&turn.at);
+    let title: El = match turn.from {
+        Origin::Task => fit(prompt_text(turn), T_BODY, FG_3, SANS),
+        f => row![
+            t(from_glyph(f), T_BODY, FG_3),
+            container(fit(prompt_text(turn), T_BODY, FG, prompt_font(f))).width(Length::Fill)
+        ]
+        .spacing(SP_S)
+        .into(),
+    };
+    column![
+        title,
+        t(format!("{at} · {}", dur(turn.secs as i64)), T_META, FG_3)
+    ]
+    .spacing(SP_XS)
+    .into()
+}
+
+fn from_glyph(f: Origin) -> &'static str {
+    match f {
+        Origin::Person => "›",
+        Origin::Command => "/",
+        Origin::Task => "⟲",
+    }
+}
+
+fn prompt_font(f: Origin) -> iced::Font {
+    if f == Origin::Command {
+        MONO
+    } else {
+        SANS
+    }
+}
+
+fn prompt_text(turn: &Turn) -> String {
+    let text = turn.text.trim().lines().next().unwrap_or_default();
+    match turn.from {
+        Origin::Command => text.trim_start_matches('/').to_string(),
+        Origin::Task if text.is_empty() => "Background task finished".into(),
+        _ => text.to_string(),
+    }
+}
+
+fn answer(a: &str) -> El<'_> {
+    let first = a.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+    line(
+        "→",
+        fit(
+            first.trim_start_matches('#').trim().to_string(),
+            T_META,
+            FG_2,
+            SANS,
+        ),
+        None,
+    )
+}
+
+fn failed(s: &Step) -> bool {
+    matches!(s, Step::Command { failed: true, .. })
+}
+
+fn step_row(s: &Step) -> El<'_> {
+    match s {
+        Step::Explore { calls, files } => {
+            let what = match files.len() {
+                0 => format!("Looked around · {calls}"),
+                1 => format!("Read {}", base(&files[0])),
+                n => format!("Read {n} files"),
+            };
+            line("⋯", fit(what, T_META, FG_3, SANS), None)
+        }
+        Step::Edit {
+            file,
+            added,
+            removed,
+            created,
+        } => line(
+            "✎",
+            fit(base(file), T_META, FG, MONO),
+            Some(diff(*added, *removed, *created)),
+        ),
+        Step::Command {
+            text,
+            secs,
+            failed: true,
+        } => line(
+            "✗",
+            fit(text.clone(), T_META, FG, SANS_SEMI),
+            Some(
+                t(
+                    secs.map_or("failed".into(), |s| format!("failed · {}", dur(s as i64))),
+                    T_META,
+                    FG,
+                )
+                .into(),
+            ),
+        ),
+        Step::Command { text, secs, .. } => {
+            let right: Option<El> = match secs {
+                None => Some(t("running", T_META, FG_2).into()),
+                Some(s) if *s >= LONG_SECS => Some(t(dur(*s as i64), T_META, FG_2).into()),
+                _ => None,
+            };
+            line("$", fit(text.clone(), T_META, FG_2, SANS), right)
+        }
+        Step::Ask {
+            question,
+            answer,
+            secs,
+        } => {
+            let icon: El = match answer {
+                None => state_mark(SessionState::Waiting),
+                Some(_) => t("?", T_META, FG_2).into(),
+            };
+            let mut c = column![fit(question.clone(), T_META, FG, SANS)].spacing(SP_XS);
+            if let Some(a) = answer {
+                c = c.push(fit(answer_text(a), T_META, FG_3, SANS));
+            }
+            row![
+                container(icon).width(SP4).center_x(SP4),
+                container(c).width(Length::Fill),
+                t(
+                    secs.map_or("waiting".into(), |s| dur(s as i64)),
+                    T_META,
+                    FG_2
+                )
+            ]
+            .spacing(SP_S)
+            .into()
+        }
+        Step::Agent { text } => line(
+            "↳",
+            fit(format!("Agent · {text}"), T_META, FG_2, SANS),
+            None,
+        ),
+        Step::Pr { number, action, .. } => line(
+            "⌥",
+            row![
+                t(format!("#{number}"), T_META, FG).font(MONO),
+                t(format!("PR {action}"), T_META, FG)
+            ]
+            .spacing(SP_S)
+            .into(),
+            None,
+        ),
+    }
+}
+
+/// `"Q"="A"` pairs of an AskUserQuestion result → the answers only.
+fn answer_text(a: &str) -> String {
+    let picks: Vec<&str> = a
+        .split("\"=\"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .collect();
+    if picks.is_empty() {
+        a.lines().next().unwrap_or_default().to_string()
+    } else {
+        format!("→ {}", picks.join(" · "))
+    }
+}
+
+/// glyph · body · right, on one `T_META` line
+fn line<'a>(glyph: &str, body: El<'a>, right: Option<El<'a>>) -> El<'a> {
+    let mut r = row![
+        container(t(glyph.to_string(), T_META, FG_3))
+            .width(SP4)
+            .center_x(SP4),
+        container(body).width(Length::Fill)
+    ]
+    .spacing(SP_S)
+    .align_y(Alignment::Center);
+    if let Some(x) = right {
+        r = r.push(x);
+    }
+    r.into()
+}
+
+fn diff<'a>(added: usize, removed: usize, created: bool) -> El<'a> {
+    let mut r = row![].spacing(SP_S);
+    if created {
+        r = r.push(t("new", T_META, FG_3));
+    }
+    r = r.push(t(format!("+{added}"), T_META, POS));
+    if removed > 0 {
+        r = r.push(t(format!("−{removed}"), T_META, NEG));
+    }
+    r.into()
+}
+
+fn base(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+impl App {
+    /// Called on every tick while the Activity tab is shown: the inspected session's turns
+    /// from its node's daemon, which re-reads the transcript only when it changed.
+    pub(crate) fn activity_poll(&mut self) -> Task<Msg> {
+        if !self.layout.inspector_open || self.inspector_tab != InspectorTab::Activity {
+            return Task::none();
+        }
+        let Some((p, a)) = self.inspected() else {
+            return Task::none();
+        };
+        let session = p.key().session(&a.id);
+        let (workdir, key, d) = (
+            a.workdir.clone(),
+            a.id.clone(),
+            crate::Daemon::for_node(&p.key().node),
+        );
+        crate::perform(
+            move || {
+                let v = d.connect().and_then(|mut c| c.activity(&workdir, &key));
+                // an old daemon, an unknown session or no transcript yet: nothing to show
+                v.ok()
+                    .and_then(|v| serde_json::from_value::<Option<Vec<Turn>>>(v).ok()?)
+            },
+            move |turns| Msg::View(ViewMsg::Activity(session, turns)),
+        )
+    }
+}

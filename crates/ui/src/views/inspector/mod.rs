@@ -1,12 +1,12 @@
 //! Inspector (B4, docs/ui/mockup/b4.html `#insp`): the selected session's header, then
-//! Artifacts (PR summary and groups, or the reviewer layout), Resources and Events.
+//! Artifacts (PR summary and groups, or the reviewer layout), Resources and Activity.
 //! Used next to the Sessions table and, by Ctrl I, next to the terminal.
 
 use super::*;
 
+mod activity;
 mod artifacts;
 pub(super) mod error;
-mod events;
 pub(super) mod prs;
 pub(super) mod resources;
 
@@ -18,8 +18,8 @@ use protoagent_ui_lib::components::*;
 use protoagent_ui_lib::model::PrState;
 use protoagent_ui_lib::theme::*;
 
+use activity::activity;
 use artifacts::{artifacts, kind_rank};
-use events::events;
 use resources::resources;
 
 pub(super) fn inspector(app: &App) -> El<'_> {
@@ -102,11 +102,6 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     // as in the mockup: links under the PRs, not mixed by age
     others.sort_by_key(|x| kind_rank(&x.kind));
     let n_arts = prs.len() + others.len();
-    let ev_count = app
-        .events
-        .iter()
-        .filter(|e| (e.session.as_ref()).is_none_or(|s| *s == p.key().session(&a.id)))
-        .count();
     let tab_of = |label: &str, n: Option<usize>, k: InspectorTab| {
         tab(
             label,
@@ -119,7 +114,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         row![
             tab_of("Artifacts", Some(n_arts), InspectorTab::Artifacts),
             tab_of("Resources", None, InspectorTab::Resources),
-            tab_of("Events", Some(ev_count), InspectorTab::Events),
+            tab_of("Activity", None, InspectorTab::Activity),
         ]
         .padding([0.0, SP2]),
         hline()
@@ -127,7 +122,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let pane: El = match app.inspector_tab {
         InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
         InspectorTab::Resources => resources(p, a),
-        InspectorTab::Events => events(app, &p.key().session(&a.id)),
+        InspectorTab::Activity => activity(app, &p.key().session(&a.id)),
     };
     column![head, hline(), tabs, scroll(container(pane).padding(SP3))].into()
 }

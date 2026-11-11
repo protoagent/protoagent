@@ -495,7 +495,7 @@ fn link_ok(url: &str) -> bool {
 
 /// Commands of a shell line: heredoc bodies dropped, split at unquoted `; & | ( ) newline`, so
 /// a `gh pr create` inside `--body "…"`, a heredoc or a `grep` pattern is not a command.
-fn shell_commands(cmd: &str) -> Vec<String> {
+pub(crate) fn shell_commands(cmd: &str) -> Vec<String> {
     static HEREDOC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let hd = HEREDOC.get_or_init(|| {
         regex::Regex::new(r#"<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)"#).expect("static regex")
