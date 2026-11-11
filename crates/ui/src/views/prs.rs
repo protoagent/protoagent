@@ -11,7 +11,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
     let tab = |icon: &'static str, n: usize, l: &str, on: bool| -> El<'a> {
         let c = if on { FG } else { FG_3 };
         area(
-            row![oi(icon, c, 16.0), semi(format!("{n} {l}"), T_BODY, c)]
+            row![oi(icon, c, ICON_L), semi(format!("{n} {l}"), T_BODY, c)]
                 .spacing(theme::SP_S)
                 .align_y(Alignment::Center),
             false,

@@ -1,8 +1,7 @@
 use super::*;
 use crate::data::SessionState;
-use crate::keys_table::Action;
 use crate::{DragMsg, NodeId};
-use components::{area, btn, fit, kbd, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
+use components::{area, btn, fit, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
 use protoagent_ui_lib::model::{needs_me as attention, state_since, Need};
@@ -74,7 +73,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
     // open Settings is a tab of the rail, like in Warp
     if matches!(app.screen, Screen::Settings(_)) {
         let head = row![
-            t("⚙", T_BODY, FG_2),
+            t("⚙", theme::ICON_M, FG_2),
             semi("Settings", T_BODY, FG),
             space::horizontal(),
             btn(
@@ -166,17 +165,10 @@ pub(super) fn rail(app: &App) -> El<'_> {
         left: SP4,
     });
     let running: usize = app.nodes.values().map(|n| n.home.running()).sum();
-    let foot = row![
-        t(format!("{} running", running), T_META, FG_3),
-        space::horizontal(),
-        kbd(&app
-            .keys
-            .pair_label(Action::SessionPrev, Action::SessionNext)),
-        kbd(&app.keys.label(Action::SessionByNumber)),
-    ]
-    .spacing(SP1)
-    .align_y(Alignment::Center)
-    .padding([SP2, SP4]);
+    let foot = row![t(format!("{} running", running), T_META, FG_3)]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .padding([SP2, SP4]);
 
     container(column![
         head,

@@ -4,8 +4,9 @@ use super::primitives::{area, avatar, boxed, btn, hline, surface, Kind};
 use super::text::{fit, t};
 use crate::model::PrState;
 use crate::theme::{
-    CANVAS, FG, FG_2, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, LINE, LINE_2,
-    MONO, NEG, POS, RAISED, R_M, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_META,
+    CANVAS, FG, FG_2, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, ICON_L, ICON_M,
+    ICON_S, LINE, LINE_2, MONO, NEG, POS, RAISED, R_M, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY,
+    T_META,
 };
 use iced::widget::{column, container, row, space, svg};
 use iced::{Alignment, Background, Color, Element, Length, Padding};
@@ -152,17 +153,17 @@ pub struct PrOpt {
 
 pub fn pr_icon<'a, M: 'a>(review: PrState) -> Element<'a, M> {
     match review {
-        PrState::Merged => oi("merged", GH_MERGED, 16.0),
-        PrState::Draft => oi("draft", GH_DRAFT, 16.0),
-        _ => oi("pr", GH_OPEN, 16.0),
+        PrState::Merged => oi("merged", GH_MERGED, ICON_L),
+        PrState::Draft => oi("draft", GH_DRAFT, ICON_L),
+        _ => oi("pr", GH_OPEN, ICON_L),
     }
 }
 
 fn ci_icon<'a, M: 'a>(ci: Ci) -> Option<Element<'a, M>> {
     match ci {
-        Ci::Ok => Some(oi("check", GH_OPEN, 14.0)),
-        Ci::Fail => Some(oi("x", GH_CLOSED, 14.0)),
-        Ci::Run => Some(oi("dot", GH_PENDING, 14.0)),
+        Ci::Ok => Some(oi("check", GH_OPEN, ICON_M)),
+        Ci::Fail => Some(oi("x", GH_CLOSED, ICON_M)),
+        Ci::Run => Some(oi("dot", GH_PENDING, ICON_M)),
         Ci::None => None,
     }
 }
@@ -178,13 +179,13 @@ fn review<'a, M: 'a>(s: PrState) -> Option<Element<'a, M>> {
     };
     let mut r = row![].spacing(SP1).align_y(Alignment::Center);
     if let Some(ic) = ic {
-        r = r.push(oi(ic, c, 12.0));
+        r = r.push(oi(ic, c, ICON_S));
     }
     Some(r.push(t(tx, T_META, c)).into())
 }
 
 fn comments<'a, M: 'a>(n: u32) -> Element<'a, M> {
-    row![oi("comment", FG_3, 14.0), t(n.to_string(), T_META, FG_3)]
+    row![oi("comment", FG_3, ICON_M), t(n.to_string(), T_META, FG_3)]
         .spacing(SP1)
         .align_y(Alignment::Center)
         .into()
@@ -229,9 +230,9 @@ pub fn issue_meta(v: &IssueView) -> String {
 /// An issue as a list row, with GitHub's state icon and comment count.
 pub fn issue_row<'a, M: Clone + 'a>(v: &IssueView, press: M) -> Element<'a, M> {
     let icon = match v.state {
-        IssueState::Open => oi("issue-opened", GH_OPEN, 16.0),
-        IssueState::Done => oi("issue-closed", GH_MERGED, 16.0),
-        IssueState::NotPlanned => oi("skip", GH_DRAFT, 16.0),
+        IssueState::Open => oi("issue-opened", GH_OPEN, ICON_L),
+        IssueState::Done => oi("issue-closed", GH_MERGED, ICON_L),
+        IssueState::NotPlanned => oi("skip", GH_DRAFT, ICON_L),
     };
     let right = match v.comments {
         0 => space::horizontal().width(0).into(),
@@ -450,7 +451,7 @@ pub fn verdict<'a, M: 'a>(v: Verdict, text: String) -> Element<'a, M> {
     };
     let mut r = row![].spacing(SP1).align_y(Alignment::Center);
     if let Some(ic) = ic {
-        r = r.push(oi(ic, c, 12.0));
+        r = r.push(oi(ic, c, ICON_S));
     }
     r.push(t(text, T_META, c)).into()
 }

@@ -5,8 +5,8 @@ use super::state::{state_mark, state_word};
 use super::text::{fit, id, t};
 use crate::model::SessionState;
 use crate::theme::{
-    FG, FG_2, FG_3, H_ROW, H_ROW_C, LINE, MONO, SANS, SANS_SEMI, SP1, SP2, SP3, T_BODY, T_META,
-    T_TITLE,
+    FG, FG_2, FG_3, H_ROW, H_ROW_C, ICON_S, LINE, MONO, SANS, SANS_SEMI, SP1, SP2, SP3, T_BODY,
+    T_META, T_TITLE,
 };
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Color, Element, Length, Padding};
@@ -246,10 +246,10 @@ fn sel_bar<'a, M: 'a>(content: Element<'a, M>, on: bool) -> Element<'a, M> {
 fn badges<'a, M: 'a>(s: &SessionView) -> Element<'a, M> {
     let mut r = row![].spacing(SP1).align_y(Alignment::Center);
     if s.role {
-        r = r.push(super::oi("person", FG_3, 12.0));
+        r = r.push(super::oi("person", FG_3, ICON_S));
     }
     if s.looping {
-        r = r.push(super::oi("sync", FG_2, 12.0));
+        r = r.push(super::oi("sync", FG_2, ICON_S));
     }
     r.into()
 }

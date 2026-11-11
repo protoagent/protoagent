@@ -44,8 +44,8 @@ pub(crate) use queue::{QueueMsg, QueueUi};
 use rail::rail;
 use terminal::terminals;
 
-pub const RAIL_W: f32 = 272.0;
-pub const INSPECTOR_W: f32 = 280.0;
+pub const RAIL_W: f32 = 300.0;
+pub const INSPECTOR_W: f32 = 310.0;
 
 type El<'a> = Element<'a, Msg>;
 
