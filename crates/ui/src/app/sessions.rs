@@ -34,10 +34,6 @@ pub enum SessionMsg {
         /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
         fork: bool,
     },
-    Stop {
-        project: ProjectKey,
-        session: SessionKey,
-    },
     Restart {
         project: ProjectKey,
         session: SessionKey,
@@ -198,23 +194,6 @@ impl App {
                 let ids = place_after(ids, &session.id, after.as_deref());
                 self.order.insert(project.clone(), ids);
                 self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
-            }
-            SessionMsg::Stop { project, session } => {
-                let name = self.name_of(&session);
-                self.push_event(
-                    &format!("stop {name}: SIGTERM group → 5s → SIGKILL"),
-                    Some(session.clone()),
-                );
-                let refresh = self.refresh_unpushed(&project);
-                let (i2, d) = (session.id.clone(), Daemon::for_node(&session.node));
-                perform(
-                    move || {
-                        d.connect_or_start()?.call_stop(&i2)?;
-                        Ok(format!("{i2} stopped"))
-                    },
-                    move |r| done(r.map(|_| "stopped".into()), Some(session)),
-                )
-                .chain(refresh)
             }
             SessionMsg::Restart { project, session } => {
                 let name = self.name_of(&session);

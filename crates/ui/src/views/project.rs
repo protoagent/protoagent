@@ -701,23 +701,23 @@ pub(super) fn row_menu<'a>(
         project: project.clone(),
         session: session.clone(),
     });
-    let stop = || {
+    // Close stops a live session and hides it; History reopens it
+    let close = || {
         item(
-            "Stop",
-            Msg::Session(SessionMsg::Stop {
+            "Close",
+            Msg::Session(SessionMsg::Close {
                 project: project.clone(),
                 session: session.clone(),
             }),
         )
     };
-    // a failed session's Stop clears the error: the daemon marks it stopped
-    // `restarting` is alive too: the rail marks it running/waiting, so it gets Stop
+    // `restarting` is alive too: the rail marks it running/waiting
     let lifecycle = if matches!(status, "running" | "restarting") {
-        column![stop()]
+        column![close()]
     } else if theme::is_failed(status) {
-        column![item("Restart (resume)", restart), stop()].spacing(1)
+        column![item("Restart (resume)", restart), close()].spacing(1)
     } else {
-        column![item("Start", restart)]
+        column![item("Start", restart), close()].spacing(1)
     };
     let mut c = column![
         lifecycle,
@@ -751,13 +751,6 @@ pub(super) fn row_menu<'a>(
         .push(container(components::hline()).padding([SP1, 0.0]))
         .push(color_dots(&session, color))
         .push(container(components::hline()).padding([SP1, 0.0]))
-        .push(item(
-            "Close",
-            Msg::Session(SessionMsg::Close {
-                project: project.clone(),
-                session: session.clone(),
-            }),
-        ))
         .push(item(
             "Delete…",
             Msg::Modal(ModalMsg::Delete {
