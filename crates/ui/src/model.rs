@@ -6,7 +6,7 @@ use protoagent_core::pipeline::{Run, RunState, StepState};
 use protoagent_protocol::{SessionInfo, Status};
 use std::collections::BTreeMap;
 
-/// The five session states. Order = attention rank (`needs_me` puts lower first).
+/// The six session states. Order = attention rank (`needs_me` puts lower first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SessionState {
     Waiting,
@@ -14,6 +14,7 @@ pub enum SessionState {
     Ready,
     Running,
     Done,
+    Stopped,
 }
 
 impl SessionState {
@@ -25,6 +26,7 @@ impl SessionState {
             SessionState::Ready => "ready",
             SessionState::Error => "error",
             SessionState::Done => "done",
+            SessionState::Stopped => "stopped",
         }
     }
 }
@@ -36,7 +38,7 @@ impl SessionState {
 pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionState {
     use SessionState::*;
     let Some(i) = info else {
-        return Done;
+        return Stopped;
     };
     let alive = matches!(i.status, Status::Running | Status::Restarting);
     match i.status {
@@ -47,7 +49,8 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionStat
         // an alive agent that stopped work with a PR open waits for the review; an exited one
         // is over, whatever its PR
         _ if alive && in_review => Ready,
-        _ => Done,
+        _ if alive => Done,
+        _ => Stopped,
     }
 }
 
@@ -95,7 +98,7 @@ pub fn needs_me<'a>(
         .filter(|(id, st, since)| match st {
             SessionState::Waiting | SessionState::Error => true,
             SessionState::Ready => seen.get(*id).map(String::as_str) != Some(*since),
-            SessionState::Running | SessionState::Done => false,
+            SessionState::Running | SessionState::Done | SessionState::Stopped => false,
         })
         .map(|&(id, st, since)| (Need::Session(id), st, since))
         .collect();
@@ -186,8 +189,8 @@ mod tests {
             // a question stays a question with a PR open
             (Some(info(Status::Running, w)), true, Waiting),
             (Some(info(Status::Running, "")), true, Running),
-            (Some(info(Status::Stopped, "")), false, Done),
-            (Some(info(Status::Stopped, "")), true, Done),
+            (Some(info(Status::Stopped, "")), false, Stopped),
+            (Some(info(Status::Stopped, "")), true, Stopped),
             // the daemon keeps a user stop (SIGTERM) Stopped: not an error
             (
                 Some(SessionInfo {
@@ -195,12 +198,12 @@ mod tests {
                     ..info(Status::Stopped, "")
                 }),
                 false,
-                Done,
+                Stopped,
             ),
             (Some(info(Status::Failed, "")), false, Error),
             (Some(info(Status::Failed, w)), true, Error),
-            (None, false, Done),
-            (None, true, Done),
+            (None, false, Stopped),
+            (None, true, Stopped),
             (Some(idle.clone()), false, Done),
             (Some(idle.clone()), true, Ready),
             (
