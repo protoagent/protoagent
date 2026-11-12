@@ -310,6 +310,54 @@ fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifa
     Some(arts.clone())
 }
 
+/// The Activity feed of assignment `key` of the project at `path` (`activity::read`);
+/// None while it has no transcript.
+pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::activity::Activity>> {
+    let (abs, _) = open_project(home, path)?;
+    let store = Store::open_in(home, &abs)?;
+    let a = store.get(key)?;
+    let profiles = crate::profiles::load_all(home, Some(&store.workdir)).0;
+    let detect_dir = profiles
+        .iter()
+        .find(|p| p.name == a.agent)
+        .map_or("", |p| p.detect.dir.as_str());
+    Ok(transcript_path(&a, detect_dir).and_then(|p| cached_activity(&p)))
+}
+
+/// `activity::read` of the transcript at `path`, re-read when its (mtime, size) changes.
+/// ponytail: a change re-parses the whole file (15 MB ≈ 50 ms in release), polled only while
+/// a client shows the tab; read past an offset like `extract::Transcript` if that shows up.
+fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> {
+    use crate::activity::Activity;
+    use std::time::Instant;
+    // (mtime, size) of the main file and each subagent's: a subagent writes only its own
+    type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
+    type Cache = HashMap<std::path::PathBuf, (Stamps, Activity, Instant)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    let files = crate::extract::transcript_files(path);
+    let stamps: Stamps = files
+        .iter()
+        .map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        })
+        .collect();
+    stamps[0]?; // the main transcript comes first and is always there
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((seen, feed, used)) = cache.get_mut(path) {
+        if *seen == stamps {
+            *used = Instant::now();
+            return Some(feed.clone());
+        }
+    }
+    cache.retain(|_, e| e.2.elapsed() < TRANSCRIPT_IDLE);
+    let mut feed = crate::activity::read(&std::fs::read_to_string(path).ok()?);
+    feed.subagents = crate::activity::subagents(path);
+    cache.insert(path.to_path_buf(), (stamps, feed.clone(), Instant::now()));
+    Some(feed)
+}
+
 type Extras = (
     Vec<ProjectArtifact>,
     HashMap<String, u64>,
@@ -501,6 +549,70 @@ mod tests {
         std::fs::rename(&tmp, &path).expect("rename");
         assert_eq!(files(&path), ["/c", "/d", "/e", "/sub"], "a longer rewrite");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// `activity` finds the transcript through the assignment's profile and cwd, and sees an
+    /// append within the same mtime.
+    #[test]
+    fn activity_reads_the_assignments_transcript() {
+        use std::io::Write;
+        let home = std::env::temp_dir().join(format!("pa-activity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("repo")).expect("mkdir");
+        std::fs::create_dir_all(home.join("agents.d")).expect("mkdir");
+        let wd = std::fs::canonicalize(home.join("repo"))
+            .expect("canonical")
+            .to_string_lossy()
+            .to_string();
+        crate::store::project_init(&wd, "repo", "").expect("init");
+        let template = format!("{}/t/{{dir_dash}}", home.display());
+        let profile = format!(
+            "name = \"fake\"\nlaunch = \"sh\"\n[detect]\nkind = \"file-glob\"\ndir = \"{template}\"\n"
+        );
+        std::fs::write(home.join("agents.d/fake.toml"), profile).expect("profile");
+        let a = Assignment {
+            id: "a1".into(),
+            agent: "fake".into(),
+            workdir: wd.clone(),
+            agent_session_id: "sid".into(),
+            ..Default::default()
+        };
+        Store::open_in(&home, &wd)
+            .expect("store")
+            .save(&a)
+            .expect("save");
+        assert_eq!(
+            activity(&home, &wd, "a1").expect("read"),
+            None,
+            "no transcript yet"
+        );
+
+        let prompt = |t: &str| {
+            let v = serde_json::json!({"type": "user", "timestamp": "2026-11-11T10:00:00Z",
+                "message": {"content": t}});
+            format!("{v}\n")
+        };
+        let texts = || -> Vec<String> {
+            let feed = activity(&home, &wd, "a1").expect("read").expect("feed");
+            feed.turns.into_iter().map(|t| t.text).collect()
+        };
+        let path = crate::detect::claude_transcript(&template, &wd, "sid");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&path, prompt("one")).expect("write");
+        assert_eq!(texts(), ["one"]);
+
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        f.write_all(prompt("two").as_bytes()).expect("append");
+        f.set_modified(mtime).expect("same mtime");
+        drop(f);
+        assert_eq!(texts(), ["one", "two"], "an append in the same mtime");
+        std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
     #[test]

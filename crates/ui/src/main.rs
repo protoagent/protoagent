@@ -67,12 +67,20 @@ pub enum SettingsPage {
     Shortcuts,
 }
 
+/// What the inspector's Activity tab has for a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActivityFeed {
+    Turns(Box<protoagent_core::activity::Activity>),
+    /// the node's daemon predates the `activity` request
+    OldDaemon,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
     #[default]
     Artifacts,
     Resources,
-    Events,
+    Activity,
 }
 
 /// Project screen tabs (B4)
@@ -209,6 +217,8 @@ pub struct App {
     /// Ticks seen while unfocused: only every `BG_TICKS`-th runs (#224).
     pub bg_ticks: u32,
     pub inspector_tab: InspectorTab,
+    /// transcript turns by session, for the inspector's Activity tab
+    pub activity: HashMap<SessionKey, ActivityFeed>,
     pub art_filter: Option<String>,
     /// inspector PR groups shown in full
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
@@ -270,6 +280,7 @@ impl Default for App {
             ticks: 0,
             bg_ticks: 0,
             inspector_tab: InspectorTab::default(),
+            activity: HashMap::new(),
             art_filter: None,
             insp_open: Vec::new(),
             prs: app::PrsUi::default(),
@@ -492,6 +503,7 @@ impl App {
                 self.gh_poll(),
                 self.fleet_tick(),
                 self.insp_tail_poll(),
+                self.activity_poll(),
                 self.run_tail_poll(),
                 self.peek_poll(),
             ]);
@@ -933,10 +945,10 @@ mod tests {
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleInspector));
         let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
-        let _ = app.update(Msg::View(ViewMsg::InspectorTab(InspectorTab::Events)));
+        let _ = app.update(Msg::View(ViewMsg::InspectorTab(InspectorTab::Activity)));
         assert!(!app.layout.rail_open && !app.layout.inspector_open);
         assert_eq!(app.prefs.density, theme::Density::Compact);
-        assert_eq!(app.inspector_tab, InspectorTab::Events);
+        assert_eq!(app.inspector_tab, InspectorTab::Activity);
     }
 
     /// Each `PrefMsg` writes its own `Prefs` field and no other saved App state.
@@ -1464,6 +1476,33 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.screen = Screen::Project(p);
         check("project", &app);
+    }
+
+    /// The inspector's Activity tab on a real transcript (`tests/fixtures/transcript.jsonl`).
+    #[test]
+    fn inspector_activity() {
+        // turn times are local: render them in UTC on every machine
+        std::env::set_var("TZ", "UTC");
+        extern "C" {
+            fn tzset();
+        }
+        // SAFETY: POSIX tzset takes no arguments and only re-reads TZ; no other snapshot test
+        // formats a local time.
+        unsafe { tzset() };
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let text = std::fs::read_to_string(fixture().with_file_name("transcript.jsonl"))
+            .expect("tests/fixtures/transcript.jsonl exists");
+        let mut feed = protoagent_core::activity::read(&text);
+        // the subagents' transcripts sit beside it, as Claude keeps them
+        let path = fixture().with_file_name("transcript.jsonl");
+        feed.subagents = protoagent_core::activity::subagents(&path);
+        app.activity
+            .insert(s.clone(), ActivityFeed::Turns(Box::new(feed)));
+        app.selected = Some((p.clone(), s));
+        app.inspector_tab = InspectorTab::Activity;
+        app.screen = Screen::Project(p);
+        check("inspector-activity", &app);
     }
 
     /// Colour tags on neighbouring rail rows, the selected one among them: rows must stay

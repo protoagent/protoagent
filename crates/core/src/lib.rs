@@ -14,6 +14,7 @@
 //! Rule: node-side modules must not depend on `client`. The client side may use node-side
 //! types (the wire carries `store::Assignment`, `project::ProjectSnapshot`, ...).
 
+pub mod activity;
 pub mod budgets;
 pub mod client;
 pub mod detect;

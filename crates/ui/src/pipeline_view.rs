@@ -356,7 +356,7 @@ fn growing(s: i64) -> String {
 }
 
 /// `14s`, `2m 40s`, `12m`, `4h`, `1h 04m`.
-fn dur(s: i64) -> String {
+pub fn dur(s: i64) -> String {
     let s = s.max(0);
     match s {
         0..60 => format!("{s}s"),

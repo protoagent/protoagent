@@ -282,6 +282,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             &workdir,
             open,
         )),
+        Request::Activity { workdir, key } => answer(protoagent_core::project::activity(
+            &manager.reg.home,
+            &workdir,
+            &key,
+        )),
         Request::Assignments { workdir } => answer(protoagent_core::project::assignments(
             &manager.reg.home,
             &workdir,

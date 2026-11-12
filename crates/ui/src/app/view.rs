@@ -26,6 +26,8 @@ pub enum ViewMsg {
     InspectorExpand(protoagent_ui_lib::model::PrState),
     /// screen tail of an errored session for the inspector: (run key, lines)
     InspectorTail(String, Vec<(String, bool)>),
+    /// the session's Activity turns from its daemon; None: nothing to show
+    Activity(SessionKey, Option<crate::ActivityFeed>),
     /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
     ShowLimits {
         project: ProjectKey,
@@ -86,7 +88,8 @@ impl App {
             }
             ViewMsg::InspectorTab(t) => {
                 self.inspector_tab = t;
-                Task::none()
+                // the tab fills now, not on the next tick
+                self.activity_poll()
             }
             ViewMsg::ArtFilter(k) => {
                 self.art_filter = k;
@@ -111,6 +114,13 @@ impl App {
                 if self.insp_tail.0 == key {
                     self.insp_tail.1 = lines;
                 }
+                Task::none()
+            }
+            ViewMsg::Activity(session, feed) => {
+                match feed {
+                    Some(f) => self.activity.insert(session, f),
+                    None => self.activity.remove(&session),
+                };
                 Task::none()
             }
             ViewMsg::RowMenu(id) => {

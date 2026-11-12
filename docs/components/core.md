@@ -114,6 +114,24 @@ WebFetch targets, PR/issue URLs from tool results (`gh` output), and files chang
 Write/Edit/MultiEdit/NotebookEdit (`file`). The UI merges them with `extracted.json` and
 re-parses a transcript only when its mtime changes.
 
+## Activity (`activity.rs`)
+
+`read(text)` reads a Claude transcript into `Activity`: turns, and the session's `Usage` (cost,
+input / output / cache tokens) summed from the last `cost-state` of each Claude process (a
+resume keeps the process start and its totals, a fresh process starts from zero). A turn: who
+started it (person, slash command, background task), the steps that matter — edits with
+`+N −N` from `toolUseResult.structuredPatch`, commands with duration and failure,
+AskUserQuestion with the answer and wait, subagents, PRs from `toolUseResult.gitOperation` —
+the last answer, and its duration (Claude's `system/turn_duration` when present). Runs of reads
+(Read/Grep/Glob and shell reads by a word list) fold into one `Explore` step; subagent lines are
+skipped. Also read: interruptions, refusals (`permissionDecision`), skills, WebFetch, edits made by
+shell commands (`bashEditDiff`), per-turn tokens (usage once per `message.id`), and Claude's
+session lines — `system/away_summary` (recap), `permission-mode`, `pr-link`, `queue-operation`,
+per-model cost and API / tool time from `cost-state`, the context of the latest call.
+`subagents(path)` sums each `<session>/subagents/*.jsonl` with its `.meta.json`.
+`project::activity(home, workdir, key)` serves the `activity` request: the assignment's
+transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
+
 ## Ресурсы и бюджеты (`stats.rs`, `budgets.rs`)
 
 - `usage_by_session(sids)`: один проход по pid — `live_sid` у каждого, полный `proc_info`
