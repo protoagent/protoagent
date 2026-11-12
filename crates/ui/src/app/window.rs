@@ -171,11 +171,11 @@ impl App {
                             }))
                         }))
                     }
-                    // `project:<path>[#<assignment id>]`: open a project (and select a session)
-                    Ok(d) if d.starts_with("project:") => {
-                        let (path, id) = d["project:".len()..]
-                            .split_once('#')
-                            .unwrap_or((&d["project:".len()..], ""));
+                    // `project:<path>[#<assignment id>]`: open a project (and select a session);
+                    // `activity:<path>#<id>`: the same on the inspector's Activity tab
+                    Ok(d) if d.starts_with("project:") || d.starts_with("activity:") => {
+                        let (kind, spec) = d.split_once(':').unwrap_or((d, ""));
+                        let (path, id) = spec.split_once('#').unwrap_or((spec, ""));
                         let project = shot_key(path);
                         let open = Task::done(Msg::Nav(NavMsg::OpenProject(project.clone())));
                         if id.is_empty() {
@@ -189,6 +189,12 @@ impl App {
                                 },
                                 move |_| Msg::Session(SessionMsg::Select { project, session }),
                             ))
+                            .chain(match kind {
+                                "activity" => Task::done(Msg::View(ViewMsg::InspectorTab(
+                                    InspectorTab::Activity,
+                                ))),
+                                _ => Task::none(),
+                            })
                         }
                     }
                     _ => Task::none(),

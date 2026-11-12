@@ -12,12 +12,12 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub from: Origin,
-    /// the prompt's text, first line for a notification
+    /// the prompt's first line (`clip`); a notification's summary
     pub text: String,
     /// RFC 3339 of the prompt
     pub at: String,
     pub steps: Vec<Step>,
-    /// the agent's last text with no tool call after it
+    /// the first line of the agent's last text with no tool call after it
     pub answer: Option<String>,
     /// prompt to the turn's last line
     pub secs: u64,
@@ -90,7 +90,7 @@ pub fn turns(data: &str) -> Vec<Turn> {
             open.clear();
             out.push(Turn {
                 from,
-                text,
+                text: clip(&text),
                 at: ts.into(),
                 steps: Vec::new(),
                 answer: None,
@@ -108,7 +108,7 @@ pub fn turns(data: &str) -> Vec<Turn> {
         for b in blocks {
             match b["type"].as_str() {
                 Some("text") if role == "assistant" => {
-                    turn.answer = b["text"].as_str().map(str::to_string);
+                    turn.answer = b["text"].as_str().map(clip);
                 }
                 Some("tool_use") => {
                     turn.answer = None;
@@ -183,7 +183,7 @@ fn call(steps: &mut Vec<Step>, b: &Value) -> Option<usize> {
         "Bash" => {
             let desc = s("description");
             let text = if desc.is_empty() {
-                s("command").lines().next().unwrap_or_default().to_string()
+                clip(&s("command"))
             } else {
                 desc
             };
@@ -204,15 +204,16 @@ fn call(steps: &mut Vec<Step>, b: &Value) -> Option<usize> {
             created: false,
         },
         "AskUserQuestion" => Step::Ask {
-            question: input["questions"][0]["question"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            question: clip(
+                input["questions"][0]["question"]
+                    .as_str()
+                    .unwrap_or_default(),
+            ),
             answer: None,
             secs: None,
         },
         "Agent" | "Task" => Step::Agent {
-            text: s("description"),
+            text: clip(&s("description")),
         },
         _ => return None,
     };
@@ -284,7 +285,7 @@ fn result(steps: &mut Vec<Step>, i: usize, b: &Value, tur: &Value, start: &str, 
                 Value::String(s) => s.clone(),
                 c => c[0]["text"].as_str().unwrap_or_default().to_string(),
             };
-            *answer = Some(text);
+            *answer = Some(clip(&picks(&text)));
         }
         Step::Edit {
             added,
@@ -306,8 +307,9 @@ fn result(steps: &mut Vec<Step>, i: usize, b: &Value, tur: &Value, start: &str, 
                     }
                 }
             }
+            // a created file has no patch: its lines are the content
             if *created && *added == 0 {
-                *added = tur["lines"].as_u64().unwrap_or_default() as usize;
+                *added = tur["content"].as_str().map_or(0, |c| c.lines().count());
             }
             if i > 0 && i + 1 == steps.len() {
                 if let (
@@ -336,6 +338,36 @@ fn result(steps: &mut Vec<Step>, i: usize, b: &Value, tur: &Value, start: &str, 
             }
         }
         _ => {}
+    }
+}
+
+/// Longest text kept: the feed shows one line, and the answer to `Request::Activity` must stay
+/// far below the frame limit for a session of hundreds of turns.
+const CLIP: usize = 200;
+
+/// The first non-empty line, at most `CLIP` chars.
+fn clip(s: &str) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    match line.char_indices().nth(CLIP) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_string(),
+    }
+}
+
+/// An AskUserQuestion result (`… "Q"="A", "Q2"="A2". You can now …`) → `A · A2`; other text
+/// as is.
+fn picks(res: &str) -> String {
+    let p: Vec<&str> = (res.split("\"=\"").skip(1))
+        .filter_map(|s| s.split('"').next())
+        .collect();
+    if p.is_empty() {
+        res.to_string()
+    } else {
+        p.join(" · ")
     }
 }
 
@@ -387,6 +419,8 @@ mod tests {
             res(&format!("{t}4Z"), "d", false, serde_json::json!({"structuredPatch": [{"lines": ["+"]}]})),
             tool(&format!("{t}4Z"), "e", "Bash", serde_json::json!({"command": "cargo test", "description": "Run tests"})),
             res(&format!("{t}9Z"), "e", true, Value::Null),
+            tool(&format!("{t}9Z"), "w", "Write", serde_json::json!({"file_path": "/r/new.md"})),
+            res(&format!("{t}9Z"), "w", false, serde_json::json!({"type": "create", "content": "a\nb\nc\n", "structuredPatch": []})),
             tool(&format!("{t}9Z"), "f", "Bash", serde_json::json!({"command": "gh pr create"})),
             res(&format!("{t}9Z"), "f", false, serde_json::json!({"gitOperation": {"pr": {"number": 7, "url": "u", "action": "created"}}})),
             tool(&format!("{t}9Z"), "g", "Bash", serde_json::json!({"command": "cargo build"})),
@@ -412,6 +446,12 @@ mod tests {
                     text: "Run tests".into(),
                     secs: Some(5),
                     failed: true
+                },
+                Step::Edit {
+                    file: "/r/new.md".into(),
+                    added: 3,
+                    removed: 0,
+                    created: true
                 },
                 Step::Pr {
                     number: 7,
@@ -462,6 +502,20 @@ mod tests {
         assert_eq!(serde_json::from_value::<Step>(v).expect("parses"), s);
         let o = serde_json::to_value(Origin::Task).expect("serializes");
         assert_eq!(o, serde_json::json!("task"));
+    }
+
+    #[test]
+    fn texts_are_clipped_to_one_line_and_answers_to_the_picks() {
+        assert_eq!(clip("\n  # Title  \nbody"), "# Title");
+        let long = "я".repeat(CLIP + 5);
+        assert_eq!(
+            clip(&long).chars().count(),
+            CLIP + 1,
+            "CLIP chars and an ellipsis"
+        );
+        let res = "User has answered your questions: \"Где?\"=\"В ui.json\", \"Как?\"=\"Разделить\". You can now continue.";
+        assert_eq!(picks(res), "В ui.json · Разделить");
+        assert_eq!(picks("plain"), "plain");
     }
 
     #[test]

@@ -189,11 +189,10 @@ fn prompt_text(turn: &Turn) -> String {
 }
 
 fn answer(a: &str) -> El<'_> {
-    let first = a.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
     line(
         "→",
         fit(
-            first.trim_start_matches('#').trim().to_string(),
+            a.trim_start_matches('#').trim().to_string(),
             T_META,
             FG_2,
             SANS,
@@ -261,7 +260,7 @@ fn step_row(s: &Step) -> El<'_> {
             };
             let mut c = column![fit(question.clone(), T_META, FG, SANS)].spacing(SP_XS);
             if let Some(a) = answer {
-                c = c.push(fit(answer_text(a), T_META, FG_3, SANS));
+                c = c.push(fit(format!("→ {a}"), T_META, FG_3, SANS));
             }
             row![
                 container(icon).width(SP4).center_x(SP4),
@@ -290,20 +289,6 @@ fn step_row(s: &Step) -> El<'_> {
             .into(),
             None,
         ),
-    }
-}
-
-/// `"Q"="A"` pairs of an AskUserQuestion result → the answers only.
-fn answer_text(a: &str) -> String {
-    let picks: Vec<&str> = a
-        .split("\"=\"")
-        .skip(1)
-        .filter_map(|s| s.split('"').next())
-        .collect();
-    if picks.is_empty() {
-        a.lines().next().unwrap_or_default().to_string()
-    } else {
-        format!("→ {}", picks.join(" · "))
     }
 }
 
