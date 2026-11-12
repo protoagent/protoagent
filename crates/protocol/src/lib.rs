@@ -299,6 +299,12 @@ pub enum Request {
         workdir: String,
         key: String,
     },
+    /// The manual order of a project's sessions; `Projects`, `Project` and `Assignments` list
+    /// them in it from then on, ids not in it first. An old daemon rejects it.
+    AssignmentOrder {
+        workdir: String,
+        ids: Vec<String>,
+    },
     /// General and the recent projects with their assignments, as the daemon reads them
     /// (`core::project::ProjectSummary` list). An old daemon rejects it.
     Projects,

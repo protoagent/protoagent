@@ -38,6 +38,7 @@ assignment_new    {workdir, spec: NewAssignment, start, fork_from?}
 assignment_open   {workdir, key}
 assignment_update {workdir, key, patch: AssignmentPatch}
 assignment_delete {workdir, key}
+assignment_order  {workdir, ids}    // ручной порядок сессий (`assignments/.order.json`); списки проекта идут в нём, новые сверху
 projects                             // General + недавние проекты с заданиями
 assignments {workdir}                // задания одного проекта как записаны (то, что нужно CLI)
 project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли, ветки сессий; open → в recents

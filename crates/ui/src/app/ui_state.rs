@@ -121,6 +121,10 @@ impl App {
         let opened = self.ws.restore(&tabs, ui.active_tab, |path, id| {
             project_exists(path) && Store::open_in(home(), path).and_then(|s| s.get(id)).is_ok()
         });
+        // the order ui.json kept before the nodes did moves to the local node
+        for (project, ids) in &self.order {
+            tasks.push(self.send_order(project.clone(), ids.clone()));
+        }
         let mut projects: Vec<ProjectKey> = Vec::new();
         for (project, session) in opened {
             let (path, id, d) = (

@@ -211,6 +211,15 @@ pub fn delete_assignment(conn: &mut Connection, workdir: &str, key: &str) -> Res
     )
 }
 
+/// Sets the manual order of the sessions of `workdir`, for every client of this node.
+pub fn order_assignments(conn: &mut Connection, workdir: &str, ids: Vec<String>) -> Result<()> {
+    conn.call(&Request::AssignmentOrder {
+        workdir: workdir.into(),
+        ids,
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

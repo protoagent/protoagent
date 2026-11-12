@@ -178,6 +178,19 @@ fn project_read_requests_wire_shape() {
 }
 
 #[test]
+fn assignment_order_wire_shape() {
+    let v = serde_json::to_value(Request::AssignmentOrder {
+        workdir: "/w".into(),
+        ids: vec!["b".into(), "a".into()],
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "assignment_order", "workdir": "/w", "ids": ["b", "a"]})
+    );
+}
+
+#[test]
 fn machine_wire_shape() {
     let v = serde_json::to_value(Request::Machine).unwrap();
     assert_eq!(v, serde_json::json!({"action": "machine"}));

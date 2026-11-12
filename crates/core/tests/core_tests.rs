@@ -191,6 +191,41 @@ fn assignment_crud_and_index() {
     assert!(store.get("t1").is_err());
 }
 
+/// The manual order is the store's: every client of the node lists the same order.
+#[test]
+fn list_follows_the_manual_order_new_ones_first() {
+    let home = temp_home("order");
+    let proj = home.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Store::open_in(&home, &proj.to_string_lossy()).unwrap();
+    for (id, t) in [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")] {
+        let a = Assignment {
+            id: id.into(),
+            name: id.into(),
+            created_at: t.into(),
+            ..Default::default()
+        };
+        store.save(&a).unwrap();
+    }
+    let ids = |s: &Store| {
+        s.list()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&store),
+        ["d", "c", "b", "a"],
+        "newest first without an order"
+    );
+    store
+        .set_order(&["a".into(), "gone".into(), "c".into(), "b".into()])
+        .unwrap();
+    assert_eq!(ids(&store), ["d", "a", "c", "b"]);
+    assert_eq!(store.order().len(), 4);
+}
+
 #[test]
 fn profile_layers_override_builtin() {
     let home = temp_home("profiles");

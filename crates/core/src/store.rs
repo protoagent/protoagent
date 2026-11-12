@@ -4,6 +4,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const ASSIGNMENTS_DIR: &str = ".protoagent/assignments";
+/// The manual order of a project's sessions, in `ASSIGNMENTS_DIR`: machine-local like them;
+/// its dotted stem keeps `Store::list` from reading it as an assignment.
+const ORDER_FILE: &str = ".order.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Assignment {
@@ -215,7 +218,27 @@ impl Store {
         }
         // по созданию, не по обновлению — иначе список прыгает при каждой активности
         out.sort_by(|x, y| (&y.created_at, &y.id).cmp(&(&x.created_at, &x.id)));
+        // then the manual order; ids not in it (new ones) go first, newest first
+        let order = self.order();
+        out.sort_by_key(|a| order.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
         Ok(out)
+    }
+
+    fn order_path(&self) -> PathBuf {
+        self.dir.join(ORDER_FILE)
+    }
+
+    /// The manual order of the assignments, as every client shows it; empty when never set.
+    pub fn order(&self) -> Vec<String> {
+        std::fs::read(self.order_path())
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default()
+    }
+
+    /// Only the daemon writes it (`Request::AssignmentOrder`), like the assignments.
+    pub fn set_order(&self, ids: &[String]) -> Result<()> {
+        crate::paths::atomic_write(&self.order_path(), &serde_json::to_vec(ids)?)
     }
 
     pub fn get(&self, key: &str) -> Result<Assignment> {
