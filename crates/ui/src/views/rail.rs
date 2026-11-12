@@ -101,6 +101,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
             .filter(|c| node.as_ref().is_none_or(|id| c.node == *id))
         {
             let key = c.key();
+            // Settings: projects without sessions leave the rail; the open and pinned ones stay
+            let kept = current.as_ref() == Some(&key) || app.pinned.contains(&key);
+            if app.prefs.hide_empty && c.assignments.is_empty() && !kept {
+                continue;
+            }
             let open = !app.collapsed.contains(&key);
             let sessions = data::ordered(&c.assignments, app.order.get(&key));
             let mut group = Column::new().spacing(ROW_GAP).push(project_header(

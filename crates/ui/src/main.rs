@@ -1469,6 +1469,21 @@ mod snapshots {
         check("home", &live(Screen::Home));
     }
 
+    /// Remove… confirmed over Today, with the rail hiding projects without sessions.
+    #[test]
+    fn home_forget() {
+        let mut app = live(Screen::Home);
+        app.prefs.hide_empty = true;
+        let c = (app.rail_cards().into_iter())
+            .find(|c| !c.general)
+            .expect("the fixture has a project");
+        app.modal = Some(modal::Kind::Forget {
+            project: c.key(),
+            name: c.name.clone(),
+        });
+        check("home-forget", &app);
+    }
+
     #[test]
     fn project_screen() {
         let mut app = live(Screen::Home);

@@ -451,6 +451,22 @@ pub fn recent_load(home: &Path) -> Recent {
         .unwrap_or_default()
 }
 
+/// Drops `workdir` from the recents; the folder and its `.protoagent` stay. Opening the
+/// project again brings it back. `false`: it was not there.
+pub fn recent_remove(home: &Path, workdir: &str) -> Result<bool> {
+    let mut r = recent_load(home);
+    let n = r.projects.len();
+    r.projects.retain(|e| e.path != workdir);
+    if r.projects.len() == n {
+        return Ok(false);
+    }
+    crate::paths::atomic_write(
+        &home.join("recent.json"),
+        serde_json::to_vec_pretty(&r)?.as_slice(),
+    )?;
+    Ok(true)
+}
+
 pub fn recent_add(home: &Path, workdir: &str, info: &ProjectInfo) -> Result<()> {
     let mut r = recent_load(home);
     r.projects.retain(|e| e.path != workdir);

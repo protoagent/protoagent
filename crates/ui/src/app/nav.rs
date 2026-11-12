@@ -19,6 +19,10 @@ pub enum NavMsg {
         name: String,
         desc: String,
     },
+    /// Remove… on a project row: confirm first
+    ForgetOpen(ProjectKey, String),
+    /// drop the project from its node's recents
+    Forget(ProjectKey),
 }
 
 impl App {
@@ -27,6 +31,31 @@ impl App {
             NavMsg::Home => {
                 self.screen = Screen::Home;
                 Task::none()
+            }
+            NavMsg::ForgetOpen(project, name) => {
+                self.modal = Some(modal::Kind::Forget { project, name });
+                Task::none()
+            }
+            NavMsg::Forget(project) => {
+                self.modal = None;
+                // the inspector would keep showing a session of a project no longer listed
+                if self.selected.as_ref().is_some_and(|(p, _)| *p == project) {
+                    self.selected = None;
+                }
+                let d = Daemon::for_node(&project.node);
+                perform(
+                    move || {
+                        match d.connect()?.project_forget(&project.path) {
+                            Ok(()) => Ok(format!("removed {} from the projects", project.path)),
+                            // no older request does it: the node needs a newer daemon
+                            Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                anyhow::bail!("this daemon cannot remove projects yet: restart it")
+                            }
+                            Err(e) => Err(e),
+                        }
+                    },
+                    |r| done(r, None),
+                )
             }
             NavMsg::General => Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(
                 data::general_path(),

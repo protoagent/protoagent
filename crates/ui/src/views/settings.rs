@@ -152,6 +152,10 @@ fn general(app: &App) -> El<'_> {
             "Desktop notifications (experimental)",
             toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify))
         ),
+        line(
+            "Hide projects without sessions in the rail",
+            toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty))
+        ),
     ]
     .spacing(SP3);
     // the Option key exists on a Mac only
