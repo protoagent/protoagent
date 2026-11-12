@@ -344,15 +344,11 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
     let retry = Msg::Fleet(FleetMsg::Retry(id.clone()));
     let menu = app.fl.menu.then(|| node_menu(app, id));
     let more = crate::w::popover(
-        btn(
-            "⋯",
-            Kind::Normal,
-            false,
-            None,
+        components::icon_btn_s(
+            components::ICON_MORE,
+            Kind::Quiet,
             Msg::Fleet(FleetMsg::Menu(!app.fl.menu)),
-        )
-        .width(H_CTL)
-        .padding(0),
+        ),
         menu,
         Msg::Fleet(FleetMsg::Menu(false)),
     );

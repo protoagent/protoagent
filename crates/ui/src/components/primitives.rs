@@ -2,8 +2,8 @@
 
 use super::text::{label, semi, t};
 use crate::theme::{
-    CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, ICON_BTN, LINE, LINE_2,
-    MONO, MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
+    CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, ICON_BTN, ICON_BTN_S, LINE,
+    LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
 };
 use iced::widget::{
     button, container, pick_list, row, space, svg, text_input, Button, Container, Text,
@@ -328,6 +328,15 @@ pub fn avatar<'a, M: 'a>(who: &str) -> Element<'a, M> {
         .into()
 }
 
+/// plus (add) glyph for `icon_btn`
+pub const ICON_PLUS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>"##;
+
+/// star outline (pin) glyph for `icon_btn`
+pub const ICON_STAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.3" stroke-linejoin="round"><path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z"/></svg>"##;
+
+/// filled star (pinned) glyph for `icon_btn`
+pub const ICON_STAR_ON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#fff" stroke="#fff" stroke-width="1.3" stroke-linejoin="round"><path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z"/></svg>"##;
+
 /// terminal glyph for `icon_btn`
 pub const ICON_TERM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2 1.5-2 1.5M8.5 10h3"/></svg>"##;
 
@@ -359,17 +368,32 @@ pub const ICON_PANEL_L: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewB
 pub const ICON_PANEL_R: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg>"##;
 
 /// Square `H_CTL` button with an `ICON_BTN` SVG glyph centred in it, themed by `kind` like `btn`.
-/// Use it for every icon-only button: a text glyph ("⋯") sits on the baseline, off centre.
+/// Use it for every icon-only button in the header: a text glyph ("⋯") sits on the baseline, off centre.
 pub fn icon_btn<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) -> Button<'a, M> {
+    icon_btn_in(svg_src, kind, msg, ICON_BTN, H_CTL)
+}
+
+/// [`icon_btn`] below the header: an `ICON_BTN_S` glyph in an `H_CTL_S` box.
+pub fn icon_btn_s<'a, M: Clone + 'a>(svg_src: &'static str, kind: Kind, msg: M) -> Button<'a, M> {
+    icon_btn_in(svg_src, kind, msg, ICON_BTN_S, H_CTL_S)
+}
+
+fn icon_btn_in<'a, M: Clone + 'a>(
+    svg_src: &'static str,
+    kind: Kind,
+    msg: M,
+    glyph: f32,
+    side: f32,
+) -> Button<'a, M> {
     let fg = btn_style(kind, button::Status::Active).text_color;
     button(
         container(
             svg(svg::Handle::from_memory(svg_src.as_bytes()))
-                .width(ICON_BTN)
-                .height(ICON_BTN)
+                .width(glyph)
+                .height(glyph)
                 .style(move |_, _| svg::Style { color: Some(fg) }),
         )
-        .center(H_CTL),
+        .center(side),
     )
     .padding(0)
     .style(move |_, s| btn_style(kind, s))

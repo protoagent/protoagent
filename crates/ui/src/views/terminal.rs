@@ -1,6 +1,6 @@
 use super::*;
 use components::{
-    btn, cpu_label, edge, fit, icon_btn, session_row, surface, t, Kind, RowCtx, SessionView, Var,
+    btn, cpu_label, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
 use theme::{CANVAS, FG, FG_3, LINE, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META};
 
@@ -163,9 +163,9 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         super::project::row_menu(p, a, &status, app.tab_color(key), false)
     });
     let more = crate::w::popover(
-        icon_btn(
+        icon_btn_s(
             components::ICON_MORE,
-            Kind::Normal,
+            Kind::Quiet,
             Msg::View(ViewMsg::RowMenu(if open { None } else { at })),
         ),
         menu,
@@ -184,8 +184,8 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             name: a.name.clone(),
         });
         row![
-            icon_btn(components::ICON_CLOSE, Kind::Normal, close),
-            icon_btn(components::ICON_TRASH, Kind::Normal, delete),
+            icon_btn_s(components::ICON_CLOSE, Kind::Quiet, close),
+            icon_btn_s(components::ICON_TRASH, Kind::Quiet, delete),
         ]
         .spacing(SP1)
     });

@@ -8,8 +8,8 @@ use crate::data::SessionState;
 use crate::keys_table::{self, Action};
 use crate::Overlay;
 use components::{
-    btn, chip, edge, gh_box, hline, icon_btn, id as mono, kbd, pr_row, semi, session_row, t, Kind,
-    PrOpt, RowCtx, Var, ICON_TERM,
+    btn, chip, edge, gh_box, hline, icon_btn_s, id as mono, kbd, pr_row, semi, session_row, t,
+    Kind, PrOpt, RowCtx, Var, ICON_TERM,
 };
 use iced::widget::text::{Rich, Span};
 use iced::widget::{button, column, mouse_area, opaque, span, stack, text_input};
@@ -252,7 +252,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
     };
     let right = row![
         mono(c.name.clone(), FG_3),
-        icon_btn(ICON_TERM, Kind::Normal, terminal.clone())
+        icon_btn_s(ICON_TERM, Kind::Quiet, terminal.clone())
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
