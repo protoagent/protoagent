@@ -15,9 +15,6 @@ use theme::{
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header(app: &App) -> El<'_> {
-    let toggle = |glyph: &'static str, on: bool, m: Msg| {
-        icon_btn(glyph, if on { Kind::Normal } else { Kind::Quiet }, m)
-    };
     let brand = row![
         container(semi("p", T_META, CANVAS).font(MONO_SEMI))
             .center(20)
@@ -53,9 +50,10 @@ pub(super) fn header(app: &App) -> El<'_> {
 
     container(
         row![
-            toggle(
+            // the panel itself shows whether it is open: the toggle stays borderless
+            icon_btn(
                 ICON_PANEL_L,
-                app.layout.rail_open,
+                Kind::Quiet,
                 Msg::Layout(LayoutMsg::ToggleRail)
             ),
             brand,
@@ -82,9 +80,9 @@ pub(super) fn header(app: &App) -> El<'_> {
             ),
             icon_btn(ICON_RESTART, Kind::Quiet, Msg::Window(WindowMsg::RestartUi)),
             icon_btn(ICON_GEAR, Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)),
-            toggle(
+            icon_btn(
                 ICON_PANEL_R,
-                app.layout.inspector_open,
+                Kind::Quiet,
                 Msg::Layout(LayoutMsg::ToggleInspector)
             ),
         ]

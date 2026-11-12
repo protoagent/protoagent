@@ -1,6 +1,6 @@
 //! SessionRow (SYSTEM.md §4): one component, four variants.
 
-use super::primitives::{ag, area, btn, icon_btn, kbd, surface, Kind, ICON_TERM};
+use super::primitives::{ag, area, btn, icon_btn_s, kbd, surface, Kind, ICON_TERM};
 use super::state::{state_mark, state_word, state_word_at};
 use super::text::{fit, id, t};
 use crate::model::SessionState;
@@ -209,7 +209,7 @@ pub fn session_row<'a, M: Clone + 'a>(
             if let Some(l) = action_label(s.state) {
                 acts = acts.push(btn(l, Kind::Normal, true, None, cx.action));
             }
-            acts = acts.push(icon_btn(ICON_TERM, Kind::Normal, cx.terminal));
+            acts = acts.push(icon_btn_s(ICON_TERM, Kind::Quiet, cx.terminal));
             let r = row![
                 m,
                 container(main).width(Length::Fill),

@@ -1483,8 +1483,11 @@ mod snapshots {
         app.screen = Screen::Project(p.clone());
         check("rail-tags", &app);
         // an untagged selected row sits on the project card
-        app.selected = Some((p, SessionKey::local(ids[4].clone())));
+        app.selected = Some((p.clone(), SessionKey::local(ids[4].clone())));
         check("rail-select", &app);
+        // a hovered project header shows its pin and add buttons
+        app.drag.proj_hover = Some(p);
+        check("rail-hover", &app);
     }
 
     /// Two nodes with the recorded projects each: the rail overflows, so the scrollbar shows

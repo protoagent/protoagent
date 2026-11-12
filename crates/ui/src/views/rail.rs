@@ -1,7 +1,7 @@
 use super::*;
 use crate::data::SessionState;
 use crate::{DragMsg, NodeId};
-use components::{area, btn, fit, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
+use components::{area, fit, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
 use protoagent_ui_lib::model::{needs_me as attention, state_since, Need};
@@ -76,11 +76,9 @@ pub(super) fn rail(app: &App) -> El<'_> {
             t("⚙", theme::ICON_M, FG_2),
             semi("Settings", T_BODY, FG),
             space::horizontal(),
-            btn(
-                "×",
+            components::icon_btn_s(
+                components::ICON_CLOSE,
                 Kind::Quiet,
-                true,
-                None,
                 Msg::Modal(ModalMsg::CloseSettings)
             ),
         ]
@@ -165,7 +163,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
     let head = row![
         label("Workspace"),
         space::horizontal(),
-        btn("+", Kind::Quiet, true, None, Msg::Nav(NavMsg::PickFolder)),
+        components::icon_btn_s(
+            components::ICON_PLUS,
+            Kind::Quiet,
+            Msg::Nav(NavMsg::PickFolder)
+        ),
     ]
     .align_y(Alignment::Center)
     .padding(Padding {
@@ -196,15 +198,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
 }
 
 /// A bare glyph button for header controls; `shown` false keeps its width but hides it.
-fn glyph<'a>(s: &str, shown: bool, m: Msg) -> El<'a> {
+fn glyph<'a>(svg: &'static str, shown: bool, m: Msg) -> El<'a> {
     if !shown {
-        return container(t(s.to_string(), T_META, Color::TRANSPARENT))
-            .padding([0.0, SP1])
-            .into();
+        return space::horizontal().width(theme::H_CTL_S).into();
     }
-    area(t(s.to_string(), T_META, FG_3), false, m)
-        .padding([0.0, SP1])
-        .into()
+    components::icon_btn_s(svg, Kind::Quiet, m).into()
 }
 
 /// Project header: chevron, ★ name, needs-me badge (or the count when folded),
@@ -241,12 +239,16 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
         ),
         badge,
         glyph(
-            if pinned { "★" } else { "☆" },
+            if pinned {
+                components::ICON_STAR_ON
+            } else {
+                components::ICON_STAR
+            },
             hover,
             Msg::Session(SessionMsg::PinProject(key.clone()))
         ),
         glyph(
-            "+",
+            components::ICON_PLUS,
             hover,
             Msg::Session(SessionMsg::NewAdhoc {
                 project: key.clone(),

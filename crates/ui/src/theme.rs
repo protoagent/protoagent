@@ -91,7 +91,10 @@ pub const MARK: f32 = 12.0;
 pub const ICON_S: f32 = 16.0;
 pub const ICON_M: f32 = 18.0;
 pub const ICON_L: f32 = 20.0;
-pub const ICON_BTN: f32 = 22.0;
+/// glyph of a header icon button (`H_CTL` box)
+pub const ICON_BTN: f32 = 20.0;
+/// glyph of an icon button below the header (`H_CTL_S` box)
+pub const ICON_BTN_S: f32 = 16.0;
 /// Disclosure chevron ▼ ▶ of the rail's node and project headers (`.chev`)
 pub const ICON_CHEV: f32 = 9.0;
 
