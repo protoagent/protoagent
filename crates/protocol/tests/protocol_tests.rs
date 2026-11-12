@@ -191,6 +191,18 @@ fn assignment_order_wire_shape() {
 }
 
 #[test]
+fn project_forget_wire_shape() {
+    let v = serde_json::to_value(Request::ProjectForget {
+        workdir: "/w".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "project_forget", "workdir": "/w"})
+    );
+}
+
+#[test]
 fn machine_wire_shape() {
     let v = serde_json::to_value(Request::Machine).unwrap();
     assert_eq!(v, serde_json::json!({"action": "machine"}));

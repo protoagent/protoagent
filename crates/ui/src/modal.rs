@@ -78,6 +78,11 @@ pub enum Kind {
         project: ProjectKey,
         run: String,
     },
+    /// Remove… on a project row
+    Forget {
+        project: ProjectKey,
+        name: String,
+    },
     /// Delete run…
     RunDelete {
         project: ProjectKey,
@@ -191,6 +196,7 @@ pub fn view<'a>(
         } => trust_body(project, pipeline, commands),
         Kind::Reject { project, run } => reject_body(project, run, f),
         Kind::RunDelete { project, run } => run_delete_body(project, run),
+        Kind::Forget { project, name } => forget_body(project, name),
         Kind::Init { project } => init_body(project, f),
     };
 
@@ -413,6 +419,33 @@ fn reject_body<'a>(project: &ProjectKey, run: &str, f: &Fields) -> Element<'a, M
         buttons(
             "Cancel",
             btn("Reject", B::Primary, false, None, submit).into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn forget_body<'a>(project: &ProjectKey, name: &str) -> Element<'a, Msg> {
+    column![
+        semi("Remove project?", T_TITLE, FG),
+        para(vec![
+            (name.to_string(), FG),
+            (
+                " leaves the project list. Its folder, sessions and history stay on disk; open the folder again to bring it back."
+                    .into(),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn(
+                "Remove",
+                B::Danger,
+                false,
+                None,
+                Msg::Nav(NavMsg::Forget(project.clone()))
+            )
+            .into()
         ),
     ]
     .spacing(SP3)

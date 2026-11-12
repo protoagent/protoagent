@@ -68,12 +68,13 @@
 
 Экраны — `Screen` в `crates/ui/src/main.rs`.
 
-- **Header** (`views/header.rs`): логотип; поле поиска-палитры (`Ctrl+P`); счётчик внимания
+- **Header** (`views/header.rs`): логотип (клик — Today); поле поиска-палитры (`Ctrl+P`); счётчик внимания
   `◯ N waiting ◆ N error ■ N ready` (needs-me, `SYSTEM.md` §5), клик — очередь;
   `+ New session` (агент, терминал открывается сразу); `↻` — перезапуск UI; `⚙` — настройки;
   статус демона (`Start`, если остановлен; `Restart (sessions resume)` на старой сборке).
 - **Рельс** (сворачиваемый): дерево проект → сессии с StateMark, бейдж проекта — число
-  needs-me. С fleet верхний уровень — ноды (`docs/ui/FLEET-DESIGN.md`), без удалённых нод
+  needs-me. Settings → «Hide projects without sessions in the rail» прячет пустые проекты
+  (открытый и закреплённые остаются). С fleet верхний уровень — ноды (`docs/ui/FLEET-DESIGN.md`), без удалённых нод
   уровня нод нет.
 - **Инспектор** справа: контекст выбранной сессии; виден на вкладке Sessions, в терминале — по `Ctrl+I`.
 - Ширины рельса и инспектора тянутся мышью; вид окна сохраняется в `~/.protoagent/ui.json`.
@@ -87,7 +88,8 @@
 - **Needs you** — needs-me по всем проектам: сессии и прогоны (гейт, пауза).
 - **Pull requests for you** — PR сессий, которые ждут меня (CI failing первым).
 - **Projects** — General (★ `default`, workdir `~`) и проекты: счётчики состояний, `Open`;
-  `Add project` — системный диалог папки. Папка без `.protoagent/` → модалка инициализации.
+  корзина (у проекта без живых сессий, не у General) — модалка «Remove project?»: проект уходит
+  из recents ноды, папка и данные остаются; `Add project` — системный диалог папки. Папка без `.protoagent/` → модалка инициализации.
 - Пустые состояния: «No sessions yet» / «All clear».
 
 ### 4.2 Project

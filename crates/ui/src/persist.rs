@@ -113,6 +113,9 @@ pub struct Prefs {
     /// a Mac: Option + key reaches the agent as Meta (ESC b), not as the character it types
     #[serde(default = "yes")]
     pub option_as_meta: bool,
+    /// the rail leaves out projects without sessions (the open and pinned ones stay)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_empty: bool,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
@@ -127,6 +130,7 @@ impl Default for Prefs {
             density: Default::default(),
             notify: false,
             option_as_meta: true,
+            hide_empty: false,
             keys: Default::default(),
         }
     }
@@ -159,6 +163,7 @@ impl Prefs {
             PrefMsg::ToggleDensity => self.density = self.density.toggle(),
             PrefMsg::ToggleNotify => self.notify = !self.notify,
             PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
+            PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
         }
     }
 }
@@ -172,6 +177,7 @@ pub enum PrefMsg {
     ToggleDensity,
     ToggleNotify,
     ToggleOptionMeta,
+    ToggleHideEmpty,
 }
 
 fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
@@ -466,6 +472,7 @@ mod tests {
             density: protoagent_ui_lib::theme::Density::Compact,
             notify: true,
             option_as_meta: false,
+            hide_empty: false,
             keys: crate::keys_table::KeysConfig {
                 preset: "linux".into(),
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),

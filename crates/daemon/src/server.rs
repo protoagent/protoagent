@@ -283,6 +283,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         }
         Request::Machine => json_ok(machine(manager)),
         Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
+        Request::ProjectForget { workdir } => {
+            let r = protoagent_core::store::recent_remove(&manager.reg.home, &workdir);
+            manager.reg.projects_changed();
+            wrap_ok(r.map(drop))
+        }
         Request::Project { workdir, open } => answer(protoagent_core::project::snapshot(
             &manager.reg.home,
             &workdir,

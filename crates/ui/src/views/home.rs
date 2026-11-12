@@ -223,6 +223,11 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         };
         marks = marks.push(t(l, T_META, FG_3));
     }
+    let mut end = row![marks].spacing(SP3).align_y(Alignment::Center);
+    if removable(live, c) {
+        let forget = Msg::Nav(NavMsg::ForgetOpen(c.key(), c.name.clone()));
+        end = end.push(icon_btn_s(ICON_TRASH, Kind::Quiet, forget));
+    }
     list_row(
         area(
             t(if pinned { "★" } else { "☆" }, T_BODY, FG_2),
@@ -232,12 +237,24 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         .into(),
         fit(c.name.clone(), T_BODY, FG, SANS_SEMI),
         Some(fit(tilde(&c.path), T_META, FG_3, MONO)),
-        row![marks, btn("Open", Kind::Normal, true, None, open.clone())]
-            .spacing(SP3)
-            .align_y(Alignment::Center)
+        end.push(btn("Open", Kind::Normal, true, None, open.clone()))
             .into(),
         open,
     )
+}
+
+/// Remove… is offered for a project other than General with no alive agent ("done" is one
+/// between turns): removing it would hide the agent from the rail.
+fn removable(live: &ProjectState, c: &HomeCard) -> bool {
+    let alive = |a: &Assignment| {
+        live.info_of(&a.id).is_some_and(|i| {
+            matches!(
+                i.status,
+                protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
+            )
+        })
+    };
+    !c.general && !c.assignments.iter().any(alive)
 }
 
 /// PRs for you: authored by you or asking your review, open and waiting on an action;
@@ -287,6 +304,41 @@ mod tests {
             mergeable: String::new(),
             state_reason: String::new(),
         }
+    }
+
+    #[test]
+    fn removable_only_without_an_alive_agent() {
+        use protoagent_protocol::{SessionInfo, Status};
+        let card = HomeCard {
+            assignments: vec![Assignment {
+                id: "a1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let live = |status, idle| ProjectState {
+            daemon_status: vec![SessionInfo {
+                name: "a1".into(),
+                status,
+                idle,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        // idle between turns reads "done", yet the agent is alive
+        assert!(!removable(&live(Status::Running, true), &card));
+        assert!(!removable(&live(Status::Restarting, false), &card));
+        assert!(removable(&live(Status::Failed, false), &card));
+        assert!(
+            removable(&ProjectState::default(), &card),
+            "not in the daemon: exited"
+        );
+        let general = HomeCard {
+            general: true,
+            ..Default::default()
+        };
+        assert!(!removable(&ProjectState::default(), &general));
     }
 
     #[test]

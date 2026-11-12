@@ -23,6 +23,10 @@ pub(super) fn header(app: &App) -> El<'_> {
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
+    // the logo leads to Today, where the projects are
+    let brand = mouse_area(brand)
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_press(Msg::Nav(NavMsg::Home));
 
     let search = mouse_area(
         boxed(

@@ -460,6 +460,14 @@ impl Connection {
         Ok(())
     }
 
+    /// Drops a project from the node's recents; see `Request::ProjectForget`.
+    pub fn project_forget(&mut self, workdir: &str) -> Result<()> {
+        self.call(&Request::ProjectForget {
+            workdir: workdir.into(),
+        })?;
+        Ok(())
+    }
+
     /// Deletes a run with its step assignments.
     pub fn run_delete(&mut self, workdir: &str, run: &str) -> Result<()> {
         self.call(&Request::RunDelete {

@@ -1051,3 +1051,20 @@ fn run_list_follows_writes_and_removals() {
     assert_eq!(ids, ["a"]);
     let _ = std::fs::remove_dir_all(&wd);
 }
+
+#[test]
+fn recent_remove_drops_only_that_project() {
+    use protoagent_core::store::{recent_add, recent_load, recent_remove, ProjectInfo};
+    let home = temp_home("recent-remove");
+    let info = ProjectInfo::default();
+    recent_add(&home, "/p/a", &info).unwrap();
+    recent_add(&home, "/p/b", &info).unwrap();
+    assert!(recent_remove(&home, "/p/a").unwrap());
+    assert!(!recent_remove(&home, "/p/a").unwrap(), "already gone");
+    let left: Vec<String> = recent_load(&home)
+        .projects
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(left, ["/p/b"]);
+}

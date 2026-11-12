@@ -40,6 +40,7 @@ assignment_update {workdir, key, patch: AssignmentPatch}
 assignment_delete {workdir, key}
 assignment_order  {workdir, ids}    // ручной порядок сессий (`assignments/.order.json`); списки проекта идут в нём, новые сверху
 projects                             // General + недавние проекты с заданиями
+project_forget {workdir}             // убрать проект из recents; папка и данные остаются
 assignments {workdir}                // задания одного проекта как записаны (то, что нужно CLI)
 project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли, ветки сессий; open → в recents
 github {urls?, heads?: [{cwd, branch}], focused?}  // статус PR/issue, считает нода своим токеном
