@@ -299,6 +299,8 @@ impl Worker {
         };
         let _ = stream.send_resize(c, r);
         let mut fed = 0usize;
+        // past TailEnd: a replayed OSC 52 is an old copy and must not overwrite the clipboard
+        let mut live = false;
         let mut dirty = false;
         let mut last_sent = std::time::Instant::now() - FRAME;
         let mut out = Vec::new();
@@ -328,9 +330,14 @@ impl Worker {
                 fed += out.len();
                 termw::feed_chunks(shared, &out);
                 dirty = true;
+                let clip = shared.lock().unwrap().take_clipboard();
+                if let (true, Some(text)) = (live, clip) {
+                    let _ = tx.send(Msg::Term(TermMsg::Clipboard(text)));
+                }
             }
             match r {
                 Ok(Some(AttachEvent::TailEnd { offset })) => {
+                    live = true;
                     if termw::prof::on() {
                         eprintln!(
                             "[restore] {}: tail_end {:.0}ms after start, attach→tail {:.0}ms, {}KB",

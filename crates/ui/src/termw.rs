@@ -10,7 +10,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use iced::event::Status;
 use iced::mouse::{self, Button, Cursor};
@@ -86,9 +86,20 @@ pub const SCROLLBACK: usize = 10_000;
 const BG: Color = crate::theme::TERM_BG;
 const FG: Color = crate::theme::TERM_FG;
 
-#[derive(Default)]
-pub struct NoListener;
-impl EventListener for NoListener {}
+/// Keeps the last OSC 52 clipboard write (a TUI that owns the mouse, e.g. Claude Code,
+/// copies its selection this way); the worker takes it after each feed.
+#[derive(Clone, Default)]
+pub struct Clip(Arc<Mutex<Option<String>>>);
+
+impl EventListener for Clip {
+    fn send_event(&self, event: alacritty_terminal::event::Event) {
+        if let alacritty_terminal::event::Event::ClipboardStore(ClipboardType::Clipboard, text) =
+            event
+        {
+            *self.0.lock().unwrap() = Some(text);
+        }
+    }
+}
 
 /// Synchronized output (DEC mode 2026): while a deadline is set the parser buffers the
 /// update and applies it whole at ESU. A stub that always said "no timeout" made the parser
@@ -135,7 +146,8 @@ pub struct Link {
 
 /// Общее состояние терминала (UI-поток и view через Arc<Mutex>).
 pub struct TermShared {
-    pub term: Term<NoListener>,
+    pub term: Term<Clip>,
+    clip: Clip,
     parser: Processor<SyncTimer>,
     pub dim: Dim,
     /// размер, который view насчитал по границам виджета; воркер отправляет его в PTY
@@ -150,20 +162,22 @@ pub struct TermShared {
 }
 
 impl TermShared {
-    fn fresh_term(dim: &Dim) -> Term<NoListener> {
+    fn fresh_term(dim: &Dim, clip: &Clip) -> Term<Clip> {
         let config = TermConfig {
             scrolling_history: SCROLLBACK,
             // off by default in alacritty: `CSI > flags u` would be ignored, keys stay legacy
             kitty_keyboard: true,
             ..TermConfig::default()
         };
-        Term::new(config, dim, NoListener)
+        Term::new(config, dim, clip.clone())
     }
 
     pub fn new(cols: usize, rows: usize) -> Self {
         let dim = Dim { cols, rows };
+        let clip = Clip::default();
         Self {
-            term: Self::fresh_term(&dim),
+            term: Self::fresh_term(&dim, &clip),
+            clip,
             parser: Processor::new(),
             dim,
             pending_pty: None,
@@ -181,7 +195,7 @@ impl TermShared {
     /// Drops the content (a Gap: the full tail follows) but keeps the pane: focus, visibility,
     /// a resize not yet sent, and a `gen` that moves on so no cached frame matches.
     pub fn reset(&mut self) {
-        self.term = Self::fresh_term(&self.dim);
+        self.term = Self::fresh_term(&self.dim, &self.clip);
         self.parser = Processor::new();
         self.hover_link = None;
         self.touch();
@@ -219,6 +233,11 @@ impl TermShared {
             return true;
         }
         false
+    }
+
+    /// Text the program asked to put on the clipboard (OSC 52) since the last call.
+    pub fn take_clipboard(&self) -> Option<String> {
+        self.clip.0.lock().unwrap().take()
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -1374,5 +1393,21 @@ pub mod prof {
             last_changed: w.last_changed,
             busy_us: Vec::new(),
         };
+    }
+
+    #[test]
+    fn osc52_write_reaches_take_clipboard() {
+        let mut s = crate::termw::TermShared::new(20, 3);
+        // OSC 52, clipboard "c", base64 of "hello", BEL-terminated
+        s.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(s.take_clipboard().as_deref(), Some("hello"));
+        assert_eq!(s.take_clipboard(), None, "taken once");
+        s.reset();
+        s.feed(b"\x1b]52;c;aGk=\x07");
+        assert_eq!(
+            s.take_clipboard().as_deref(),
+            Some("hi"),
+            "survives a reset"
+        );
     }
 }
