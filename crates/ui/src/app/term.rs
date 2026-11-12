@@ -5,6 +5,8 @@ use crate::*;
 /// Terminal messages, `Msg::Term`; worker and widget events carry the session id.
 #[derive(Debug, Clone)]
 pub enum TermMsg {
+    /// a program in the terminal wrote the clipboard (OSC 52), live output only
+    Clipboard(String),
     /// воркер дописал вывод в TermShared — перерисовка
     Output(SessionKey),
     TailEnd(SessionKey),
@@ -126,6 +128,15 @@ impl App {
                     None => {
                         self.push_event("nothing selected — drag over the terminal to select", None)
                     }
+                }
+                Task::none()
+            }
+            TermMsg::Clipboard(text) => {
+                if arboard::Clipboard::new()
+                    .and_then(|mut c| c.set_text(text))
+                    .is_err()
+                {
+                    self.push_event("clipboard unavailable", None);
                 }
                 Task::none()
             }
