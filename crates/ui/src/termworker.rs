@@ -299,7 +299,7 @@ impl Worker {
         };
         let _ = stream.send_resize(c, r);
         let mut fed = 0usize;
-        // past TailEnd: a replayed OSC 52 is an old copy and must not overwrite the clipboard
+        // past TailEnd (and no Gap since): a replayed OSC 52 is an old copy and must not overwrite the clipboard
         let mut live = false;
         let mut dirty = false;
         let mut last_sent = std::time::Instant::now() - FRAME;
@@ -356,7 +356,11 @@ impl Worker {
                         let _ = tx.send(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
                     }
                 }
-                Ok(Some(AttachEvent::Gap { .. })) => on_gap(&mut self.restoring, shared),
+                Ok(Some(AttachEvent::Gap { .. })) => {
+                    // the tail is replayed again: its OSC 52 writes are old copies
+                    live = false;
+                    on_gap(&mut self.restoring, shared);
+                }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
                     let _ = tx.send(Msg::Term(TermMsg::Conn(
                         key.clone(),
