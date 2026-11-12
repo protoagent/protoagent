@@ -288,7 +288,9 @@ impl App {
             }
             FleetMsg::AddHost(h) => {
                 if let Some(Dialog::Add(a)) = &mut self.fl.dialog {
-                    a.host = h.trim().to_string();
+                    // a pasted `ssh user@host` would reach ssh as the user `ssh user`
+                    let h = h.trim();
+                    a.host = h.strip_prefix("ssh ").unwrap_or(h).trim_start().to_string();
                     a.sel = a.suggestions.iter().position(|(x, _)| *x == a.host);
                     a.result = None;
                     a.steps.clear();
@@ -534,6 +536,17 @@ mod tests {
             name: name.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn add_host_drops_a_pasted_ssh_prefix() {
+        let mut app = App::default();
+        app.fl.dialog = Some(Dialog::Add(AddNode::default()));
+        let _ = app.handle_fleet(FleetMsg::AddHost(" ssh  mike@10.0.0.1 ".into()));
+        let Some(Dialog::Add(a)) = &app.fl.dialog else {
+            panic!("dialog closed");
+        };
+        assert_eq!(a.host, "mike@10.0.0.1");
     }
 
     /// A node with no tunnel in this window reads as unreachable: its rows stay, inactive,

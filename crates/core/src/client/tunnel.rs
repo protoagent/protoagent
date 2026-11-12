@@ -29,6 +29,12 @@ use std::time::{Duration, Instant};
 const FAST_TRIES: u32 = 5;
 const SLOW_RETRY: u64 = 60;
 const UP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a new `ssh -N` gets to answer: [`UP_TIMEOUT`], or three times what the probe's
+/// login took, so a slow link (seconds per round trip) still comes up.
+pub(crate) fn up_timeout(probe: Duration) -> Duration {
+    UP_TIMEOUT.max(probe * 3)
+}
 /// A tunnel's local end accepts even when ssh or the node's daemon is stuck: every handshake
 /// through it is bounded.
 const HANDSHAKE: Duration = Duration::from_secs(5);
@@ -60,6 +66,17 @@ impl Tunnel {
     /// is removed from there; false for the add-node check. `home` holds `nodes.json` and
     /// the local end of the tunnel.
     pub fn start(home: &Path, node: Node, saved: bool) -> Tunnel {
+        Self::start_probed(home, node, saved, None)
+    }
+
+    /// [`Tunnel::start`] whose first connect skips `node-info`: `probed` is its answer and
+    /// how long it took, from a probe the caller just ran.
+    pub(crate) fn start_probed(
+        home: &Path,
+        node: Node,
+        saved: bool,
+        probed: Option<(NodeInfo, Duration)>,
+    ) -> Tunnel {
         let sock = nodes::local_sock(home, &node.id);
         let state = Arc::new(Mutex::new(NodeState::Connecting));
         let info = Arc::new(Mutex::new(None));
@@ -69,6 +86,7 @@ impl Tunnel {
             saved,
             home: home.to_path_buf(),
             seen: Default::default(),
+            probed: std::cell::Cell::new(probed),
             sock: sock.clone(),
             state: state.clone(),
             info: info.clone(),
@@ -184,6 +202,8 @@ struct Supervisor {
     /// (mtime, size) of `nodes.json` when `removed` last read it; the size catches an edit
     /// within a coarse mtime's resolution
     seen: std::cell::Cell<Option<(std::time::SystemTime, u64)>>,
+    /// a probe the caller already ran, used by the first connect
+    probed: std::cell::Cell<Option<(NodeInfo, Duration)>>,
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
     info: Arc<Mutex<Option<NodeInfo>>>,
@@ -268,18 +288,23 @@ impl Supervisor {
         if answers(&self.sock) {
             return self.follow_shared();
         }
-        let info = match nodes::probe(&self.node.host, &mut |_, _| {}) {
-            Ok(i) => {
-                *self.info.lock().unwrap() = Some(i.clone());
-                i
-            }
-            Err(state) => {
-                return End::Failed {
-                    state,
-                    was_up: false,
+        let (info, took) = match self.probed.take() {
+            Some(p) => p,
+            None => {
+                let t0 = Instant::now();
+                match nodes::probe(&self.node.host, &mut |_, _| {}) {
+                    Ok(i) => (i, t0.elapsed()),
+                    Err(state) => {
+                        return End::Failed {
+                            state,
+                            was_up: false,
+                        }
+                    }
                 }
             }
         };
+        *self.info.lock().unwrap() = Some(info.clone());
+        let up_timeout = up_timeout(took);
         if let Some(dir) = self.sock.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -345,9 +370,9 @@ impl Supervisor {
                 if answers(&self.sock) {
                     up = true;
                     self.set(NodeState::Connected);
-                } else if started.elapsed() > UP_TIMEOUT {
+                } else if started.elapsed() > up_timeout {
                     kill(&mut child);
-                    let error = format!("the tunnel did not answer in {}s", UP_TIMEOUT.as_secs());
+                    let error = format!("the tunnel did not answer in {}s", up_timeout.as_secs());
                     return End::Failed {
                         state: NodeState::offline(error),
                         was_up: false,

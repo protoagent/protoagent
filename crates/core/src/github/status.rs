@@ -34,7 +34,8 @@ pub struct Status {
     /// PR only; None when the repo needs no review
     pub review: Option<Review>,
     pub title: String,
-    /// PR only: reviewers whose latest review approves / requests changes
+    /// PR only: reviewers whose latest review approves / requests changes (and who were not
+    /// asked to review again)
     pub approvals: u32,
     pub changes: u32,
     pub number: u64,
@@ -186,12 +187,6 @@ fn from_node(raw: Node) -> Option<Status> {
         "CLOSED" => State::Closed,
         _ => return None,
     };
-    let review = match raw.review_decision.as_deref() {
-        Some("APPROVED") => Some(Review::Approved),
-        Some("CHANGES_REQUESTED") => Some(Review::ChangesRequested),
-        Some("REVIEW_REQUIRED") => Some(Review::Required),
-        _ => None,
-    };
     let last = items(raw.commits).last().and_then(|c| c.commit);
     let checks = match last
         .as_ref()
@@ -208,14 +203,39 @@ fn from_node(raw: Node) -> Option<Status> {
         (true, State::Closed) => raw.state_reason.unwrap_or_else(|| "COMPLETED".into()),
         _ => raw.state_reason.unwrap_or_default(),
     };
-    let latest: Vec<String> = items(raw.latest_reviews).filter_map(|r| r.state).collect();
-    let count = |st: &str| latest.iter().filter(|s| *s == st).count() as u32;
+    let review_requests: Vec<String> = items(raw.review_requests)
+        .filter_map(|r| r.requested_reviewer)
+        .map(Login::id)
+        .collect();
+    let latest: Vec<(String, String)> = items(raw.latest_reviews)
+        .filter_map(|r| Some((r.state?, r.author.map(Login::id).unwrap_or_default())))
+        .collect();
+    let approvals = latest.iter().filter(|(s, _)| s == "APPROVED").count() as u32;
+    // a reviewer asked to review again no longer blocks on their old "changes requested"
+    let requested: Vec<&String> = latest
+        .iter()
+        .filter(|(s, _)| s == "CHANGES_REQUESTED")
+        .map(|(_, who)| who)
+        .collect();
+    let changes = requested
+        .iter()
+        .filter(|who| !review_requests.contains(who))
+        .count() as u32;
+    let asked_again = !requested.is_empty() && changes == 0;
+    let review = match raw.review_decision.as_deref() {
+        Some("APPROVED") => Some(Review::Approved),
+        Some("CHANGES_REQUESTED") if asked_again && approvals > 0 => Some(Review::Approved),
+        Some("CHANGES_REQUESTED") if asked_again => Some(Review::Required),
+        Some("CHANGES_REQUESTED") => Some(Review::ChangesRequested),
+        Some("REVIEW_REQUIRED") => Some(Review::Required),
+        _ => None,
+    };
     Some(Status {
         state,
         checks,
         review,
-        approvals: count("APPROVED"),
-        changes: count("CHANGES_REQUESTED"),
+        approvals,
+        changes,
         title: raw.title.unwrap_or_default(),
         number: raw.number.unwrap_or_default(),
         url: raw.url.unwrap_or_default(),
@@ -226,10 +246,7 @@ fn from_node(raw: Node) -> Option<Status> {
         updated_at: raw.updated_at.unwrap_or_default(),
         created_at: raw.created_at.unwrap_or_default(),
         comments: raw.comments.map_or(0, |c| c.total_count),
-        review_requests: items(raw.review_requests)
-            .filter_map(|r| r.requested_reviewer)
-            .map(Login::id)
-            .collect(),
+        review_requests,
         reviews: items(raw.reviews)
             .map(|r| ReviewBy {
                 author: r.author.map(Login::id).unwrap_or_default(),
@@ -409,6 +426,29 @@ pub(super) mod tests {
         let s = parse(j).expect("valid");
         assert_eq!(s.title, "Fix it");
         assert_eq!((s.approvals, s.changes), (2, 1));
+    }
+
+    #[test]
+    fn re_requested_changes_do_not_block() {
+        // #417: two approvals, the reviewers who requested changes were asked again
+        let j = r#"{"state":"OPEN","reviewDecision":"CHANGES_REQUESTED","latestReviews":{"nodes":[
+            {"author":{"login":"a"},"state":"APPROVED"},
+            {"author":{"login":"b"},"state":"APPROVED"},
+            {"author":{"login":"c"},"state":"CHANGES_REQUESTED"}]},
+            "reviewRequests":{"nodes":[{"requestedReviewer":{"login":"c"}}]}}"#;
+        let s = parse(j).expect("valid");
+        assert_eq!(
+            (s.review, s.approvals, s.changes),
+            (Some(Review::Approved), 2, 0)
+        );
+        let no_approvals = j.replace("APPROVED", "COMMENTED");
+        assert_eq!(
+            parse(&no_approvals).expect("valid").review,
+            Some(Review::Required)
+        );
+        let not_asked = j.replace(r#"Reviewer":{"login":"c"}"#, r#"Reviewer":{"login":"d"}"#);
+        let s = parse(&not_asked).expect("valid");
+        assert_eq!((s.review, s.changes), (Some(Review::ChangesRequested), 1));
     }
 
     #[test]
