@@ -298,16 +298,21 @@ pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
 /// the handshake. Returns the node to save; does not save it. `home`: where the tunnel's
 /// local end goes.
 pub fn check(home: &Path, id: &str, host: &str, report: Report) -> Result<Node, NodeState> {
+    use crate::client::tunnel::{up_timeout, Tunnel};
+    let t0 = Instant::now();
     let info = probe(host, report)?;
+    let took = t0.elapsed();
     let node = Node {
         id: id.into(),
         host: host.into(),
-        socket: info.socket,
+        socket: info.socket.clone(),
     };
     let tunnel = validate(&node)
-        .map(|()| crate::client::tunnel::Tunnel::start(home, node.clone(), false))
+        .map(|()| Tunnel::start_probed(home, node.clone(), false, Some((info, took))))
         .map_err(|e| NodeState::offline(format!("{e:#}")));
-    match tunnel.and_then(|t| t.wait_connected(std::time::Duration::from_secs(30))) {
+    // the tunnel's own timeout plus room for its handshake (30 s on a fast link)
+    let wait = up_timeout(took) + std::time::Duration::from_secs(10);
+    match tunnel.and_then(|t| t.wait_connected(wait)) {
         Ok(()) => {
             report(Step::Socket, Ok(node.socket.clone()));
             Ok(node)

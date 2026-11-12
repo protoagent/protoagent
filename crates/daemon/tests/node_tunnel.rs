@@ -214,6 +214,7 @@ esac
             node_proto: Some(1)
         }
     );
+    std::fs::remove_file(bin.join("ssh.args")).unwrap();
     mode("ok");
     let (s, r) = steps(&client, "mike@node");
     let all = [Step::Ssh, Step::Protoagent, Step::Version, Step::Socket];
@@ -227,6 +228,9 @@ esac
             .all(|l| l.contains("BatchMode=yes") && l.contains("-- mike@node")),
         "{args}"
     );
+    // the tunnel reuses the check's probe: one more login is seconds on a slow link
+    let infos = args.lines().filter(|l| l.contains("node-info")).count();
+    assert_eq!(infos, 1, "{args}");
     assert!(
         !args.contains("StrictHostKeyChecking"),
         "host keys are ssh's business"
