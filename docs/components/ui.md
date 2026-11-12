@@ -66,7 +66,7 @@ PR, `PrsUi`), `roles` (вкладка и редактор ролей), `runs` (�
 | Состояние | Сообщение | Обработчик |
 |---|---|---|
 | `App.prefs: persist::Prefs` (настройки, ключи верхнего уровня `ui.json`) | `Msg::Pref(PrefMsg)` | `Prefs::update` — видит только `Prefs`; `ui.json` пишет `App::update` после него |
-| `App.drag: RailDrag` (перенос и hover в рельсе; порядок — `App::order` / `project_order`) | `Msg::Drag(DragMsg)` | `App::handle_drag` (`app/drag.rs`) |
+| `App.drag: RailDrag` (перенос и hover в рельсе; порядок проектов — `project_order`; порядок сессий держит нода (`assignment_order`), `App::order` — копия до её ответа) | `Msg::Drag(DragMsg)` | `App::handle_drag` (`app/drag.rs`) |
 
 Так же сгруппированы `Layout`, `PrsUi`, `RolesUi`, `QueueUi`, `RunsUi`, `FleetUi`; узлы и
 проекты адресуются типизированными ключами `NodeId` / `ProjectKey` / `SessionKey` (`ids.rs`), к

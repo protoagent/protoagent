@@ -275,6 +275,12 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::AssignmentDelete { workdir, key } => {
             wrap_assignment(manager, manager.assignment_delete(&workdir, &key))
         }
+        Request::AssignmentOrder { workdir, ids } => {
+            let r = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)
+                .and_then(|s| s.set_order(&ids));
+            manager.reg.projects_changed();
+            wrap_ok(r)
+        }
         Request::Machine => json_ok(machine(manager)),
         Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
         Request::Project { workdir, open } => answer(protoagent_core::project::snapshot(

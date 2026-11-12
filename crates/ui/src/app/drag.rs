@@ -70,7 +70,8 @@ impl App {
                             ids.iter().position(|x| *x == a.id).map_or(0, |i| i + 1)
                         });
                     }
-                    // in memory at once, so a background project refresh does not undo it; to disk on the next Tick
+                    // in memory at once, so a background project refresh does not undo it;
+                    // to the node on release
                     self.order.insert(project, ids);
                     self.drag.sess_moved = true;
                 }
@@ -82,7 +83,10 @@ impl App {
                     return Task::none();
                 };
                 if self.drag.sess_moved {
-                    return Task::none(); // the order is in memory; the next Tick writes it
+                    return match self.order.get(&project) {
+                        Some(ids) => self.send_order(project.clone(), ids.clone()),
+                        None => Task::none(),
+                    };
                 }
                 if from == session {
                     return self
@@ -181,6 +185,37 @@ mod tests {
         drag(&mut app, enter("/q", "x"));
         assert_eq!(app.order[&p], ["a", "b", "c"]);
         assert!(!app.order.contains_key(&ProjectKey::local("/q")));
+    }
+
+    /// Once the node keeps the order, the window drops its own copy and lists the node's.
+    #[test]
+    fn an_order_the_node_took_leaves_the_window() {
+        let mut app = app(vec![card("/p", &["a", "b", "c"])]);
+        let p = ProjectKey::local("/p");
+        drag(&mut app, DragMsg::SessPress(SessionKey::local("a")));
+        drag(
+            &mut app,
+            DragMsg::SessEnter {
+                project: p.clone(),
+                session: SessionKey::local("c"),
+            },
+        );
+        let ordered = |app: &mut App, ids: &[&str]| {
+            let ids = ids.iter().map(|x| x.to_string()).collect();
+            let _ = app.handle(Msg::Session(SessionMsg::Ordered {
+                project: p.clone(),
+                ids,
+            }));
+        };
+        // the reply to an earlier move does not drop the later one
+        ordered(&mut app, &["b", "a", "c"]);
+        assert_eq!(app.order[&p], ["b", "c", "a"]);
+        ordered(&mut app, &["b", "c", "a"]);
+        assert!(!app.order.contains_key(&p));
+        let ids: Vec<&str> = (app.local_node().home.cards[0].assignments.iter())
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(ids, ["b", "c", "a"]);
     }
 
     #[test]

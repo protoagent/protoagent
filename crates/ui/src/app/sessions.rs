@@ -77,6 +77,11 @@ pub enum SessionMsg {
     SetColor(SessionKey, Option<u8>),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     Step(i32),
+    /// the node keeps this session order of `project` now, for all its clients
+    Ordered {
+        project: ProjectKey,
+        ids: Vec<String>,
+    },
 }
 
 impl App {
@@ -99,6 +104,24 @@ impl App {
             .find(|c| c.key() == *project)?;
         (s.node == project.node && card.assignments.iter().any(|a| a.id == s.id))
             .then(|| s.id.clone())
+    }
+
+    /// Hands the manual order of `project` to its node, so every window of every machine lists
+    /// it so; until the node has it (an old daemon: for good), `self.order` keeps it.
+    pub(crate) fn send_order(&self, project: ProjectKey, ids: Vec<String>) -> Task<Msg> {
+        let d = Daemon::for_node(&project.node);
+        let (path, sent) = (project.path.clone(), ids.clone());
+        perform(
+            move || {
+                let mut c = d.connect()?;
+                protoagent_core::client::daemon::order_assignments(&mut c, &path, sent)
+            },
+            move |r| match r {
+                Ok(()) => Msg::Session(SessionMsg::Ordered { project, ids }),
+                Err(e) if protoagent_protocol::is_unknown_request(&e) => Msg::Noop,
+                Err(e) => done(Err(e), None),
+            },
+        )
     }
 
     pub(crate) fn handle_sessions(&mut self, msg: SessionMsg) -> Task<Msg> {
@@ -192,8 +215,31 @@ impl App {
                     .map(|a| a.id.clone())
                     .collect();
                 let ids = place_after(ids, &session.id, after.as_deref());
-                self.order.insert(project.clone(), ids);
-                self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
+                self.order.insert(project.clone(), ids.clone());
+                let send = self.send_order(project.clone(), ids);
+                Task::batch([
+                    send,
+                    self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session })),
+                ])
+            }
+            SessionMsg::Ordered { project, ids } => {
+                // a later drag is still on its way: its own reply drops it
+                if self.order.get(&project) != Some(&ids) {
+                    return Task::none();
+                }
+                let by_ids = |list: &mut Vec<Assignment>| {
+                    list.sort_by_key(|a| ids.iter().position(|x| *x == a.id).map_or(0, |i| i + 1))
+                };
+                // the lists in hand take the order the node's next answer brings anyway
+                let cards = self.nodes.get_mut(&project.node).map(|n| &mut n.home.cards);
+                if let Some(c) = cards.and_then(|cs| cs.iter_mut().find(|c| c.key() == project)) {
+                    by_ids(&mut c.assignments);
+                }
+                if let Some(p) = self.states.get_mut(&project) {
+                    by_ids(&mut p.assignments);
+                }
+                self.order.remove(&project);
+                Task::none()
             }
             SessionMsg::Restart { project, session } => {
                 let name = self.name_of(&session);
