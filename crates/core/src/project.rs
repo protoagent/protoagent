@@ -330,22 +330,31 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::acti
 fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> {
     use crate::activity::Activity;
     use std::time::Instant;
-    type Stamp = (std::time::SystemTime, u64);
-    type Cache = HashMap<std::path::PathBuf, (Stamp, Activity, Instant)>;
+    // (mtime, size) of the main file and each subagent's: a subagent writes only its own
+    type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
+    type Cache = HashMap<std::path::PathBuf, (Stamps, Activity, Instant)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
-    let m = std::fs::metadata(path).ok()?;
-    let stamp = (m.modified().ok()?, m.len());
+    let files = crate::extract::transcript_files(path);
+    let stamps: Stamps = files
+        .iter()
+        .map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            Some((m.modified().ok()?, m.len()))
+        })
+        .collect();
+    stamps[0]?; // the main transcript comes first and is always there
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
     if let Some((seen, feed, used)) = cache.get_mut(path) {
-        if *seen == stamp {
+        if *seen == stamps {
             *used = Instant::now();
             return Some(feed.clone());
         }
     }
     cache.retain(|_, e| e.2.elapsed() < TRANSCRIPT_IDLE);
-    let feed = crate::activity::read(&std::fs::read_to_string(path).ok()?);
-    cache.insert(path.to_path_buf(), (stamp, feed.clone(), Instant::now()));
+    let mut feed = crate::activity::read(&std::fs::read_to_string(path).ok()?);
+    feed.subagents = crate::activity::subagents(path);
+    cache.insert(path.to_path_buf(), (stamps, feed.clone(), Instant::now()));
     Some(feed)
 }
 

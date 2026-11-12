@@ -1,7 +1,9 @@
 //! Activity: a Claude Code transcript as turns of notable steps, for the inspector's feed.
 //!
 //! Reads the same `user` / `assistant` lines as `extract` (`message.content` blocks) plus the
-//! `toolUseResult` Claude stores next to a tool result (`structuredPatch`, `gitOperation`).
+//! `toolUseResult` Claude stores next to a tool result (`structuredPatch`, `gitOperation`,
+//! `bashEditDiff`), and Claude's own session lines: `cost-state`, `system/turn_duration`,
+//! `system/away_summary`, `pr-link`, `permission-mode`, `queue-operation`.
 //! Reading is folded into one step per run of reads: in real sessions most calls are `sed`,
 //! `grep` and `cat`, and the feed is about what changed, failed, waited or shipped.
 
@@ -21,6 +23,11 @@ pub struct Turn {
     pub answer: Option<String>,
     /// Claude's own `system/turn_duration` of the turn; else prompt to the turn's last line
     pub secs: u64,
+    /// tokens of the turn's model calls: every input token read, and output
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
 }
 
 /// Who started a turn.
@@ -69,14 +76,129 @@ pub enum Step {
         url: String,
         action: String,
     },
+    /// the person stopped the agent (Esc) mid-turn or mid-tool
+    Interrupted,
+    /// a tool call refused without asking: Claude's safety check or a config rule
+    Denied {
+        text: String,
+        reason: String,
+    },
+    Skill {
+        name: String,
+    },
+    Fetch {
+        url: String,
+    },
 }
 
-/// A session's feed: its turns and what the session cost.
+/// A session's feed: its turns, what the session cost and Claude's own facts about it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Activity {
     pub turns: Vec<Turn>,
-    #[serde(default)]
     pub usage: Usage,
+    /// per model, most expensive first
+    pub models: Vec<ModelUsage>,
+    /// Claude's latest `system/away_summary`: what happened while the person was away
+    pub recap: Option<Recap>,
+    /// input tokens of the latest model call: how full the context is now
+    pub context: u64,
+    /// the model of the latest call
+    pub model: String,
+    /// the latest `permission-mode` (`bypassPermissions`, `plan`, `default`, …)
+    pub permission_mode: String,
+    /// PRs Claude linked to the session (`pr-link`), oldest first
+    pub prs: Vec<LinkedPr>,
+    /// messages the person sent while the agent was busy (`queue-operation` enqueue)
+    pub queued: usize,
+    /// the session's subagents, from their own transcripts (`project::activity` fills it)
+    pub subagents: Vec<Subagent>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub name: String,
+    pub cost_usd: f64,
+    /// every input token read
+    pub input: u64,
+    pub output: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recap {
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkedPr {
+    pub number: u64,
+    pub url: String,
+}
+
+/// One subagent run, summed from its transcript.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Subagent {
+    /// its description from `<agent>.meta.json`, else the first line of its prompt
+    pub text: String,
+    /// `general-purpose`, `Explore`, … from the meta file
+    pub kind: String,
+    /// the meta file says it finished; false also when there is no meta file
+    pub finished: bool,
+    pub at: String,
+    pub secs: u64,
+    pub commands: usize,
+    pub failed: usize,
+    /// files it edited, and the lines added / removed in them
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub output: u64,
+}
+
+impl Subagent {
+    /// The run of a subagent transcript's text, its turns summed; `meta`: its
+    /// `<agent>.meta.json` (description, agentType, finished).
+    pub fn of(data: &str, meta: &Value) -> Self {
+        let a = read_lines(data, true);
+        let mut s = Subagent::default();
+        let mut files: Vec<&str> = vec![];
+        if let Some(t) = a.turns.first() {
+            (s.text, s.at) = (t.text.clone(), t.at.clone());
+        }
+        for t in &a.turns {
+            s.secs += t.secs;
+            s.output += t.output;
+            for st in &t.steps {
+                match st {
+                    Step::Command { failed, .. } => {
+                        s.commands += 1;
+                        s.failed += usize::from(*failed);
+                    }
+                    Step::Edit {
+                        file,
+                        added,
+                        removed,
+                        ..
+                    } => {
+                        if !files.contains(&file.as_str()) {
+                            files.push(file);
+                        }
+                        s.added += added;
+                        s.removed += removed;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        s.files = files.len();
+        if let Some(d) = meta["description"].as_str().filter(|d| !d.is_empty()) {
+            s.text = clip(d);
+        }
+        s.kind = meta["agentType"].as_str().unwrap_or_default().into();
+        s.finished = meta["finished"] == true;
+        s
+    }
 }
 
 /// Cost and tokens of a session from Claude's own `cost-state` lines, all models summed.
@@ -88,6 +210,11 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// time spent waiting for the model, and running tools
+    #[serde(default)]
+    pub api_secs: u64,
+    #[serde(default)]
+    pub tool_secs: u64,
 }
 
 impl Usage {
@@ -101,6 +228,8 @@ impl Usage {
         let n = |m: &Value, k: &str| m[k].as_u64().unwrap_or_default();
         let mut u = Usage {
             cost_usd: v["totalCostUSD"].as_f64().unwrap_or_default(),
+            api_secs: v["totalAPIDuration"].as_u64().unwrap_or_default() / 1000,
+            tool_secs: v["totalToolDuration"].as_u64().unwrap_or_default() / 1000,
             ..Default::default()
         };
         for m in v["modelUsage"]
@@ -122,16 +251,58 @@ impl Usage {
         self.output += o.output;
         self.cache_read += o.cache_read;
         self.cache_write += o.cache_write;
+        self.api_secs += o.api_secs;
+        self.tool_secs += o.tool_secs;
     }
+}
+
+/// One `cost-state` line's per-model totals.
+fn models_of(v: &Value) -> Vec<ModelUsage> {
+    let n = |m: &Value, k: &str| m[k].as_u64().unwrap_or_default();
+    (v["modelUsage"].as_object().into_iter().flatten())
+        .map(|(name, m)| ModelUsage {
+            name: name.clone(),
+            cost_usd: m["costUSD"].as_f64().unwrap_or_default(),
+            input: n(m, "inputTokens")
+                + n(m, "cacheReadInputTokens")
+                + n(m, "cacheCreationInputTokens"),
+            output: n(m, "outputTokens"),
+        })
+        .collect()
+}
+
+/// The subagents of the session whose transcript is `path` (`<session>/subagents/*.jsonl`,
+/// each with its `.meta.json`), oldest first.
+pub fn subagents(path: &std::path::Path) -> Vec<Subagent> {
+    let files = crate::extract::transcript_files(path);
+    let mut out: Vec<Subagent> = (files.iter().skip(1))
+        .filter_map(|p| {
+            let meta = std::fs::read(p.with_extension("meta.json")).ok();
+            let meta = meta.and_then(|m| serde_json::from_slice(&m).ok());
+            let data = std::fs::read_to_string(p).ok()?;
+            Some(Subagent::of(&data, &meta.unwrap_or_default()))
+        })
+        .filter(|s| !s.at.is_empty())
+        .collect();
+    out.sort_by(|a, b| a.at.cmp(&b.at));
+    out
 }
 
 /// The feed of a transcript's text, turns oldest first. Subagent lines (`isSidechain`) are
 /// left out of the turns; their cost is in the main file's `cost-state`.
 pub fn read(data: &str) -> Activity {
+    read_lines(data, false)
+}
+
+/// `sidechain`: the text is a subagent's own transcript, whose lines all carry `isSidechain`.
+fn read_lines(data: &str, sidechain: bool) -> Activity {
+    let mut a = Activity::default();
     let mut out: Vec<Turn> = Vec::new();
     // Claude process start → its last `cost-state`: a resume keeps the start and the running
     // totals, a fresh process starts again from zero
-    let mut costs: std::collections::HashMap<u64, Usage> = Default::default();
+    let mut costs: std::collections::HashMap<u64, (Usage, Vec<ModelUsage>)> = Default::default();
+    // a streamed message repeats its usage on each content block's line
+    let mut counted: std::collections::HashSet<String> = Default::default();
     // tool_use id → (index in the current turn's steps, start)
     let mut open: std::collections::HashMap<String, (usize, String)> = Default::default();
     // the current turn got its `turn_duration`: lines after it do not stretch it
@@ -141,19 +312,51 @@ pub fn read(data: &str) -> Activity {
             continue;
         };
         let role = v["type"].as_str().unwrap_or_default();
-        if role == "cost-state" {
-            costs.insert(v["startTime"].as_u64().unwrap_or_default(), Usage::of(&v));
-            continue;
+        let side = v["isSidechain"] == true && !sidechain;
+        match role {
+            "cost-state" => {
+                let start = v["startTime"].as_u64().unwrap_or_default();
+                costs.insert(start, (Usage::of(&v), models_of(&v)));
+                continue;
+            }
+            "permission-mode" => {
+                a.permission_mode = v["permissionMode"].as_str().unwrap_or_default().into();
+                continue;
+            }
+            "pr-link" => {
+                let number = v["prNumber"].as_u64().unwrap_or_default();
+                if !a.prs.iter().any(|p| p.number == number) {
+                    let url = v["prUrl"].as_str().unwrap_or_default().into();
+                    a.prs.push(LinkedPr { number, url });
+                }
+                continue;
+            }
+            "queue-operation" => {
+                let text = v["content"].as_str().unwrap_or_default();
+                if v["operation"] == "enqueue" && !text.starts_with('<') {
+                    a.queued += 1;
+                }
+                continue;
+            }
+            "system" if v["subtype"] == "away_summary" && !side => {
+                let text = v["content"].as_str().unwrap_or_default();
+                let text = text.trim_end_matches("(disable recaps in /config)").trim();
+                a.recap = Some(Recap {
+                    at: v["timestamp"].as_str().unwrap_or_default().into(),
+                    text: text.into(),
+                });
+                continue;
+            }
+            _ => {}
         }
-        if role == "system" && v["subtype"] == "turn_duration" && v["isSidechain"] != true {
+        if role == "system" && v["subtype"] == "turn_duration" && !side {
             if let (Some(t), Some(ms)) = (out.last_mut(), v["durationMs"].as_u64()) {
                 t.secs = ms / 1000;
                 timed = true;
             }
             continue;
         }
-        if !matches!(role, "user" | "assistant") || v["isSidechain"] == true || v["isMeta"] == true
-        {
+        if !matches!(role, "user" | "assistant") || side || v["isMeta"] == true {
             continue;
         }
         let ts = v["timestamp"].as_str().unwrap_or_default();
@@ -167,12 +370,32 @@ pub fn read(data: &str) -> Activity {
                 steps: Vec::new(),
                 answer: None,
                 secs: 0,
+                input: 0,
+                output: 0,
             });
             continue;
         }
         let Some(turn) = out.last_mut() else {
             continue;
         };
+        if interrupted(&v) {
+            turn.steps.push(Step::Interrupted);
+            continue;
+        }
+        let m = &v["message"];
+        if let (Some(id), Some(u)) = (m["id"].as_str(), m["usage"].as_object()) {
+            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or_default();
+            let input =
+                n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+            if counted.insert(id.to_string()) {
+                turn.input += input;
+                turn.output += n("output_tokens");
+            }
+            let model = m["model"].as_str().unwrap_or_default();
+            if !model.starts_with('<') {
+                (a.context, a.model) = (input, model.into());
+            }
+        }
         if !timed {
             turn.secs = secs_between(&turn.at, ts).unwrap_or(turn.secs);
         }
@@ -194,18 +417,63 @@ pub fn read(data: &str) -> Activity {
                 Some("tool_result") => {
                     let id = b["tool_use_id"].as_str().unwrap_or_default();
                     if let Some((i, start)) = open.remove(id) {
-                        result(&mut turn.steps, i, b, &v["toolUseResult"], &start, ts);
+                        let denied = &v["permissionDecision"];
+                        if denied["decision"] == "reject" {
+                            deny(&mut turn.steps, i, denied);
+                        } else {
+                            result(&mut turn.steps, i, b, &v["toolUseResult"], &start, ts);
+                        }
+                        if v["toolUseResult"]["interrupted"] == true {
+                            turn.steps.push(Step::Interrupted);
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
-    let mut usage = Usage::default();
-    for u in costs.values() {
-        usage.add(u);
+    for (u, models) in costs.values() {
+        a.usage.add(u);
+        for m in models {
+            match a.models.iter_mut().find(|x| x.name == m.name) {
+                Some(x) => {
+                    x.cost_usd += m.cost_usd;
+                    x.input += m.input;
+                    x.output += m.output;
+                }
+                None => a.models.push(m.clone()),
+            }
+        }
     }
-    Activity { turns: out, usage }
+    a.models.sort_by(|x, y| y.cost_usd.total_cmp(&x.cost_usd));
+    a.turns = out;
+    a
+}
+
+/// `[Request interrupted by user]` (and `… for tool use`): the person pressed Esc.
+fn interrupted(v: &Value) -> bool {
+    let is = |s: &str| s.starts_with("[Request interrupted by user");
+    v["type"] == "user"
+        && match &v["message"]["content"] {
+            Value::String(s) => is(s),
+            Value::Array(a) => a.iter().any(|b| b["text"].as_str().is_some_and(is)),
+            _ => false,
+        }
+}
+
+/// Step `i` was refused without asking: the step says what, the decision why.
+fn deny(steps: &mut [Step], i: usize, d: &Value) {
+    let text = match &steps[i] {
+        Step::Command { text, .. } => text.clone(),
+        Step::Edit { file, .. } => file.clone(),
+        other => format!("{other:?}"),
+    };
+    let reason = ["circuitBreaker", "reasonType", "source"]
+        .iter()
+        .find_map(|k| d[*k].as_str())
+        .unwrap_or_default()
+        .to_string();
+    steps[i] = Step::Denied { text, reason };
 }
 
 /// A person's prompt, a slash command or a task notification; None for tool results.
@@ -254,9 +522,11 @@ fn call(steps: &mut Vec<Step>, b: &Value) -> Option<usize> {
     let input = &b["input"];
     let s = |k: &str| input[k].as_str().unwrap_or_default().to_string();
     let step = match b["name"].as_str().unwrap_or_default() {
-        "Read" | "Grep" | "Glob" | "ToolSearch" | "WebFetch" | "WebSearch" => {
+        "Read" | "Grep" | "Glob" | "ToolSearch" | "WebSearch" => {
             return explore(steps, input["file_path"].as_str());
         }
+        "WebFetch" => Step::Fetch { url: s("url") },
+        "Skill" => Step::Skill { name: s("skill") },
         "Bash" if read_only(&s("command")) => return explore(steps, None),
         "Bash" => {
             let desc = s("description");
@@ -363,6 +633,7 @@ fn result(steps: &mut Vec<Step>, i: usize, b: &Value, tur: &Value, start: &str, 
         } => {
             *secs = Some(took.unwrap_or_default());
             *f = failed;
+            bash_edits(steps, &tur["bashEditDiff"]);
         }
         Step::Ask { answer, secs, .. } => {
             *secs = took;
@@ -423,6 +694,35 @@ fn result(steps: &mut Vec<Step>, i: usize, b: &Value, tur: &Value, start: &str, 
             }
         }
         _ => {}
+    }
+}
+
+/// Files a shell command changed (`sed -i`, a python rewrite), as edits after it.
+/// ponytail: a branch switch, merge or rebase also shows here with every file it touched;
+/// more than `BASH_EDIT_MAX` files is taken for one and skipped.
+fn bash_edits(steps: &mut Vec<Step>, d: &Value) {
+    const BASH_EDIT_MAX: usize = 10;
+    let files = d["files"].as_array().map_or(&[][..], |f| &f[..]);
+    if files.is_empty() || files.len() > BASH_EDIT_MAX || d["moreFiles"].as_u64().unwrap_or(0) > 0 {
+        return;
+    }
+    for f in files {
+        let (mut added, mut removed) = (0, 0);
+        for h in f["hunks"].as_array().into_iter().flatten() {
+            for l in h["lines"].as_array().into_iter().flatten() {
+                match l.as_str().and_then(|l| l.chars().next()) {
+                    Some('+') => added += 1,
+                    Some('-') => removed += 1,
+                    _ => {}
+                }
+            }
+        }
+        steps.push(Step::Edit {
+            file: f["filePath"].as_str().unwrap_or_default().into(),
+            added,
+            removed,
+            created: false,
+        });
     }
 }
 
@@ -595,6 +895,138 @@ mod tests {
             (69, 22, 200, 10)
         );
         assert_eq!(u.input_total(), 279);
+    }
+
+    /// Claude's session lines and the rarer steps, each read once.
+    #[test]
+    fn reads_claude_session_facts_and_rare_steps() {
+        use serde_json::json as j;
+        let ts = "2026-11-11T10:00:00Z";
+        let msg = |id: &str, model: &str, block: Value| {
+            line(
+                j!({"type": "assistant", "timestamp": ts, "message": {"id": id, "model": model,
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 5, "output_tokens": 7},
+                "content": [block]}}),
+            )
+        };
+        let bash = |n: usize| {
+            let files: Vec<Value> = (0..n)
+                .map(|i| j!({"filePath": format!("/r/f{i}.rs"), "hunks": [{"lines": ["+x", "-y", "+z"]}]}))
+                .collect();
+            j!({"bashEditDiff": {"files": files, "moreFiles": 0}})
+        };
+        let data = [
+            line(j!({"type": "permission-mode", "permissionMode": "bypassPermissions"})),
+            line(j!({"type": "queue-operation", "operation": "enqueue", "content": "and also this"})),
+            line(j!({"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>"})),
+            user(ts, "go".into()),
+            // two blocks of one streamed message: its usage counts once
+            msg("m1", "claude-opus-5-5", j!({"type": "tool_use", "id": "s", "name": "Skill", "input": {"skill": "ui-design"}})),
+            msg("m1", "claude-opus-5-5", j!({"type": "tool_use", "id": "w", "name": "WebFetch", "input": {"url": "https://x.dev"}})),
+            msg("m2", "<synthetic>", j!({"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "sed -i s/y/z/ f0.rs", "description": "Patch"}})),
+            res(ts, "a", false, bash(1)),
+            tool(ts, "b", "Bash", j!({"command": "git switch main", "description": "Switch"})),
+            res(ts, "b", false, bash(11)),
+            tool(ts, "c", "Bash", j!({"command": "rm -rf ~", "description": "Wipe"})),
+            line(j!({"type": "user", "timestamp": ts, "permissionDecision": {"decision": "reject", "circuitBreaker": "dangerousRemoval"},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "c", "is_error": true, "content": "denied"}]}})),
+            user(ts, "[Request interrupted by user]".into()),
+            line(j!({"type": "pr-link", "prNumber": 9, "prUrl": "u9"})),
+            line(j!({"type": "pr-link", "prNumber": 9, "prUrl": "u9"})),
+            line(j!({"type": "system", "subtype": "away_summary", "timestamp": ts, "content": "Did X. (disable recaps in /config)"})),
+            line(j!({"type": "cost-state", "startTime": 1, "totalCostUSD": 3.0, "totalAPIDuration": 4000, "totalToolDuration": 2000,
+                "modelUsage": {"haiku": {"costUSD": 0.5, "inputTokens": 1, "outputTokens": 1}, "opus": {"costUSD": 2.5, "inputTokens": 2, "outputTokens": 2}}})),
+        ]
+        .concat();
+        let a = read(&data);
+        assert_eq!(a.permission_mode, "bypassPermissions");
+        assert_eq!(
+            a.queued, 1,
+            "a task notification is not the person's message"
+        );
+        assert_eq!(
+            a.prs,
+            vec![LinkedPr {
+                number: 9,
+                url: "u9".into()
+            }]
+        );
+        assert_eq!(a.recap.as_ref().map(|r| r.text.as_str()), Some("Did X."));
+        assert_eq!(
+            (a.context, a.model.as_str()),
+            (100, "claude-opus-5-5"),
+            "a synthetic message is no model call"
+        );
+        assert_eq!(
+            (a.turns[0].input, a.turns[0].output),
+            (200, 14),
+            "m1 once, m2 once"
+        );
+        assert_eq!((a.usage.api_secs, a.usage.tool_secs), (4, 2));
+        let names: Vec<&str> = a.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["opus", "haiku"], "most expensive first");
+        assert_eq!(
+            a.turns[0].steps,
+            vec![
+                Step::Skill {
+                    name: "ui-design".into()
+                },
+                Step::Fetch {
+                    url: "https://x.dev".into()
+                },
+                Step::Command {
+                    text: "Patch".into(),
+                    secs: Some(0),
+                    failed: false
+                },
+                Step::Edit {
+                    file: "/r/f0.rs".into(),
+                    added: 2,
+                    removed: 1,
+                    created: false
+                },
+                Step::Command {
+                    text: "Switch".into(),
+                    secs: Some(0),
+                    failed: false
+                },
+                Step::Denied {
+                    text: "Wipe".into(),
+                    reason: "dangerousRemoval".into()
+                },
+                Step::Interrupted,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subagent_run_is_summed_from_its_transcript_and_meta() {
+        use serde_json::json as j;
+        let side = |v: Value| {
+            let mut v = v;
+            v["isSidechain"] = true.into();
+            line(v)
+        };
+        let data = [
+            side(j!({"type": "user", "timestamp": "2026-11-11T10:00:00Z", "message": {"content": "Audit the docs\nlong prompt"}})),
+            side(j!({"type": "assistant", "timestamp": "2026-11-11T10:00:01Z", "message": {"content": [
+                {"type": "tool_use", "id": "e", "name": "Edit", "input": {"file_path": "/r/a.md"}}]}})),
+            side(j!({"type": "user", "timestamp": "2026-11-11T10:00:30Z", "toolUseResult": {"structuredPatch": [{"lines": ["+", "-"]}]},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "e", "content": "ok"}]}})),
+        ]
+        .concat();
+        let s = Subagent::of(&data, &Value::Null);
+        assert_eq!(
+            (s.text.as_str(), s.secs, s.files, s.added, s.removed),
+            ("Audit the docs", 30, 1, 1, 1)
+        );
+        let meta =
+            j!({"description": "Audit UI docs", "agentType": "general-purpose", "finished": true});
+        let s = Subagent::of(&data, &meta);
+        assert_eq!(
+            (s.text.as_str(), s.kind.as_str(), s.finished),
+            ("Audit UI docs", "general-purpose", true)
+        );
     }
 
     #[test]

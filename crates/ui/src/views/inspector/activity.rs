@@ -3,15 +3,15 @@
 use super::*;
 use crate::ActivityFeed;
 use iced::widget::column;
-use protoagent_core::activity::{Activity, Origin, Step, Turn, Usage};
+use protoagent_core::activity::{Activity, Origin, Step, Turn};
 use protoagent_ui_lib::pipeline_view::dur;
 
 /// A command this long is where the turn's time went: its duration is shown.
 const LONG_SECS: u64 = 10;
 
 pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
-    let (all, usage) = match app.activity.get(session) {
-        Some(ActivityFeed::Turns(a)) if !a.turns.is_empty() => (&a.turns, &a.usage),
+    let a = match app.activity.get(session) {
+        Some(ActivityFeed::Turns(a)) if !a.turns.is_empty() => a,
         Some(ActivityFeed::OldDaemon) => {
             let why = "This node's daemon is older than the window: restart it (sessions resume)";
             return fit(why, T_BODY, FG_3, SANS);
@@ -19,54 +19,68 @@ pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
         _ => return t("No transcript for this session yet", T_BODY, FG_3).into(),
     };
     // a background task that only woke the agent to say "waiting for the others" is chatter
-    let turns: Vec<&Turn> = all
-        .iter()
+    let turns: Vec<&Turn> = (a.turns.iter())
         .filter(|t| t.from != Origin::Task || !t.steps.is_empty())
         .collect();
-    column![
-        totals(all, usage),
-        summary(&turns),
-        lhead(format!("Turns {}", turns.len()), None),
-        digest(&turns)
-    ]
-    .spacing(SP1)
-    .into()
+    let mut col = column![].spacing(SP1);
+    if let Some(r) = &a.recap {
+        let when = t(crate::data::clock(&r.at), T_META, FG_3).into();
+        col = col
+            .push(lhead("While you were away", Some(when)))
+            .push(t(r.text.clone(), T_META, FG_2).wrapping(iced::widget::text::Wrapping::Word));
+    }
+    col.push(totals(a))
+        .push(cost(a))
+        .push(summary(a, &turns))
+        .push(subagents(a))
+        .push(sources(&turns))
+        .push(lhead(format!("Turns {}", turns.len()), None))
+        .push(digest(&turns))
+        .into()
 }
 
-/// Time of all turns (quiet task turns too), how much of it went to commands and to waiting
-/// for the person; what the session cost and the tokens behind it.
-fn totals<'a>(turns: &'a [Turn], usage: &Usage) -> El<'a> {
+/// Time of all turns (quiet task turns too): to commands, to waiting for the person, to the
+/// model and to tools; messages the person queued meanwhile.
+fn totals(a: &Activity) -> El<'_> {
     let (mut cmds, mut waited) = (0, 0);
-    for s in turns.iter().flat_map(|t| &t.steps) {
+    for s in a.turns.iter().flat_map(|t| &t.steps) {
         match s {
             Step::Command { secs: Some(s), .. } => cmds += s,
             Step::Ask { secs: Some(s), .. } => waited += s,
             _ => {}
         }
     }
-    let total: u64 = turns.iter().map(|t| t.secs).sum();
-    let time = |s: u64| -> El<'_> { t(dur(s as i64), T_META, FG_2).into() };
+    let total: u64 = a.turns.iter().map(|t| t.secs).sum();
     let mut col = column![lhead("Total time", Some(time(total)))].spacing(SP_XS);
-    if cmds > 0 {
-        col = col.push(line(
-            "$",
-            t("Commands", T_META, FG_2).into(),
-            Some(time(cmds)),
-        ));
+    for (glyph, label, secs) in [
+        ("$", "Commands", cmds),
+        ("?", "Waiting for you", waited),
+        ("◇", "Model", a.usage.api_secs),
+        ("⚙", "Tools", a.usage.tool_secs),
+    ] {
+        if secs > 0 {
+            col = col.push(line(glyph, t(label, T_META, FG_2).into(), Some(time(secs))));
+        }
     }
-    if waited > 0 {
-        let label = t("Waiting for you", T_META, FG_2).into();
-        col = col.push(line("?", label, Some(time(waited))));
+    if a.queued > 0 {
+        let label = t("Messages queued while busy", T_META, FG_2).into();
+        col = col.push(line("≡", label, Some(val(a.queued.to_string()))));
     }
-    // no `cost-state` yet (a session that has not finished a request): nothing to show
-    if usage.cost_usd > 0.0 || usage.output > 0 {
-        let val = |s: String| -> El<'_> { t(s, T_META, FG_2).into() };
-        let cached = (usage.input_total() > 0).then(|| {
-            let pct = usage.cache_read * 100 / usage.input_total();
+    col.into()
+}
+
+/// What the session cost and the tokens behind it, per model; the context now; the mode.
+fn cost(a: &Activity) -> El<'_> {
+    let u = &a.usage;
+    let mut col = column![].spacing(SP_XS);
+    // no `cost-state` yet (a session that has not finished a request): no cost rows
+    if u.cost_usd > 0.0 || u.output > 0 {
+        let cached = (u.input_total() > 0).then(|| {
+            let pct = u.cache_read * 100 / u.input_total();
             format!("{pct}% from cache")
         });
         col = col
-            .push(lhead("Cost", Some(val(format!("${:.2}", usage.cost_usd)))))
+            .push(lhead("Cost", Some(val(format!("${:.2}", u.cost_usd)))))
             .push(line(
                 "↓",
                 row![
@@ -75,15 +89,119 @@ fn totals<'a>(turns: &'a [Turn], usage: &Usage) -> El<'a> {
                 ]
                 .spacing(SP_S)
                 .into(),
-                Some(val(tokens(usage.input_total()))),
+                Some(val(tokens(u.input_total()))),
             ))
             .push(line(
                 "↑",
                 t("Output tokens", T_META, FG_2).into(),
-                Some(val(tokens(usage.output))),
+                Some(val(tokens(u.output))),
             ));
+        for m in &a.models {
+            let what = format!(
+                "${:.2} · {} in · {} out",
+                m.cost_usd,
+                tokens(m.input),
+                tokens(m.output)
+            );
+            col = col.push(line(
+                "·",
+                fit(short_model(&m.name), T_META, FG_2, MONO),
+                Some(t(what, T_META, FG_3).into()),
+            ));
+        }
+    }
+    if a.context > 0 {
+        let label = row![
+            t("Context now", T_META, FG_2),
+            t(short_model(&a.model), T_META, FG_3).font(MONO)
+        ]
+        .spacing(SP_S)
+        .into();
+        col = col.push(line("◐", label, Some(val(tokens(a.context)))));
+    }
+    if !a.permission_mode.is_empty() {
+        let glyph = if a.permission_mode == "bypassPermissions" {
+            "⚠"
+        } else {
+            "·"
+        };
+        let label = t("Permissions", T_META, FG_2).into();
+        let mode = t(a.permission_mode.clone(), T_META, FG_2).font(MONO).into();
+        col = col.push(line(glyph, label, Some(mode)));
     }
     col.into()
+}
+
+/// The session's subagents from their own transcripts, oldest first.
+fn subagents(a: &Activity) -> El<'_> {
+    let mut col = column![].spacing(SP_XS);
+    if a.subagents.is_empty() {
+        return col.into();
+    }
+    col = col.push(lhead(format!("Subagents {}", a.subagents.len()), None));
+    for s in &a.subagents {
+        let mut what = vec![];
+        if s.files > 0 {
+            what.push(format!(
+                "{} +{} −{}",
+                n(s.files, "file", "files"),
+                s.added,
+                s.removed
+            ));
+        }
+        if s.commands > 0 {
+            what.push(n(s.commands, "cmd", "cmds"));
+        }
+        if s.failed > 0 {
+            what.push(format!("{} failed", s.failed));
+        }
+        what.push(if s.finished {
+            dur(s.secs as i64)
+        } else {
+            "running".into()
+        });
+        let mut c = column![fit(s.text.clone(), T_META, FG, SANS)].spacing(SP_XS);
+        c = c.push(fit(
+            format!("{} · {}", s.kind, what.join(" · ")),
+            T_META,
+            FG_3,
+            SANS,
+        ));
+        col = col.push(line("↳", c.into(), None));
+    }
+    col.into()
+}
+
+/// Skills the agent ran and pages it fetched, each once.
+fn sources<'a>(turns: &[&'a Turn]) -> El<'a> {
+    let mut seen: Vec<&Step> = vec![];
+    for s in turns.iter().flat_map(|t| &t.steps) {
+        if matches!(s, Step::Skill { .. } | Step::Fetch { .. }) && !seen.contains(&s) {
+            seen.push(s);
+        }
+    }
+    let mut col = column![].spacing(SP_XS);
+    if seen.is_empty() {
+        return col.into();
+    }
+    col = col.push(lhead("Skills and sources", None));
+    for s in seen {
+        col = col.push(step_row(s));
+    }
+    col.into()
+}
+
+fn time<'a>(s: u64) -> El<'a> {
+    t(dur(s as i64), T_META, FG_2).into()
+}
+
+fn val<'a>(s: String) -> El<'a> {
+    t(s, T_META, FG_2).into()
+}
+
+/// `claude-opus-5-5` → `opus-5-5`
+fn short_model(m: &str) -> String {
+    m.trim_start_matches("claude-").to_string()
 }
 
 /// `950` · `12.4K` · `69.3M`
@@ -150,8 +268,8 @@ fn digest<'a>(turns: &[&'a Turn]) -> El<'a> {
     col.into()
 }
 
-/// The whole session: questions, failures and PRs, then the changed files.
-fn summary<'a>(turns: &[&'a Turn]) -> El<'a> {
+/// The whole session: questions, failures, stops, refusals and PRs, then the changed files.
+fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> El<'a> {
     let all = || turns.iter().flat_map(|t| &t.steps);
     // file → (added, removed, created), in first-edit order
     let mut files: Vec<(&str, usize, usize, bool)> = vec![];
@@ -171,12 +289,34 @@ fn summary<'a>(turns: &[&'a Turn]) -> El<'a> {
     }
     let mut col = column![].spacing(SP1);
     let shipped: Vec<&Step> = all()
-        .filter(|s| matches!(s, Step::Pr { .. } | Step::Ask { .. }) || failed(s))
+        .filter(|s| {
+            matches!(
+                s,
+                Step::Pr { .. } | Step::Ask { .. } | Step::Interrupted | Step::Denied { .. }
+            ) || failed(s)
+        })
         .collect();
-    if !shipped.is_empty() {
+    // PRs Claude linked that no `gh` call in the turns showed
+    let linked: Vec<_> = (a.prs.iter())
+        .filter(|p| {
+            !shipped
+                .iter()
+                .any(|s| matches!(s, Step::Pr { number, .. } if *number == p.number))
+        })
+        .collect();
+    if !shipped.is_empty() || !linked.is_empty() {
         col = col.push(lhead("Asked, failed, shipped", None));
         for s in shipped {
             col = col.push(step_row(s));
+        }
+        for p in linked {
+            let body = row![
+                t(format!("#{}", p.number), T_META, FG).font(MONO),
+                t("PR linked", T_META, FG)
+            ]
+            .spacing(SP_S)
+            .into();
+            col = col.push(line("⌥", body, None));
         }
     }
     if !files.is_empty() {
@@ -210,12 +350,11 @@ fn head(turn: &Turn) -> El<'_> {
         .spacing(SP_S)
         .into(),
     };
-    column![
-        title,
-        t(format!("{at} · {}", dur(turn.secs as i64)), T_META, FG_3)
-    ]
-    .spacing(SP_XS)
-    .into()
+    let mut meta = format!("{at} · {}", dur(turn.secs as i64));
+    if turn.output > 0 {
+        meta += &format!(" · {} out", tokens(turn.output));
+    }
+    column![title, t(meta, T_META, FG_3)].spacing(SP_XS).into()
 }
 
 fn from_glyph(f: Origin) -> &'static str {
@@ -334,6 +473,23 @@ fn step_row(s: &Step) -> El<'_> {
             fit(format!("Agent · {text}"), T_META, FG_2, SANS),
             None,
         ),
+        Step::Interrupted => line("■", t("Stopped by you", T_META, FG).into(), None),
+        Step::Denied { text, reason } => line(
+            "⊘",
+            fit(text.clone(), T_META, FG, SANS_SEMI),
+            Some(t(format!("denied · {reason}"), T_META, FG).into()),
+        ),
+        Step::Skill { name } => line(
+            "✦",
+            row![
+                t("Skill", T_META, FG_2),
+                fit(name.clone(), T_META, FG, MONO)
+            ]
+            .spacing(SP_S)
+            .into(),
+            None,
+        ),
+        Step::Fetch { url } => line("↗", fit(url.clone(), T_META, FG_2, MONO), None),
         Step::Pr { number, action, .. } => line(
             "⌥",
             row![
@@ -409,7 +565,7 @@ fn feed(r: anyhow::Result<serde_json::Value>) -> Option<ActivityFeed> {
         Err(_) => None,
         Ok(v) => serde_json::from_value::<Option<Activity>>(v)
             .ok()?
-            .map(ActivityFeed::Turns),
+            .map(|a| ActivityFeed::Turns(Box::new(a))),
     }
 }
 
@@ -429,7 +585,7 @@ mod tests {
         assert_eq!(feed(Ok(serde_json::Value::Null)), None, "no transcript yet");
         assert_eq!(
             feed(Ok(serde_json::json!({"turns": []}))),
-            Some(ActivityFeed::Turns(Activity::default())),
+            Some(ActivityFeed::Turns(Box::default())),
             "a daemon without usage still parses"
         );
         assert_eq!(tokens(950), "950");

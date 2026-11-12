@@ -70,7 +70,7 @@ pub enum SettingsPage {
 /// What the inspector's Activity tab has for a session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityFeed {
-    Turns(protoagent_core::activity::Activity),
+    Turns(Box<protoagent_core::activity::Activity>),
     /// the node's daemon predates the `activity` request
     OldDaemon,
 }
@@ -1493,8 +1493,12 @@ mod snapshots {
         let (p, s) = busiest(&app);
         let text = std::fs::read_to_string(fixture().with_file_name("transcript.jsonl"))
             .expect("tests/fixtures/transcript.jsonl exists");
-        let feed = protoagent_core::activity::read(&text);
-        app.activity.insert(s.clone(), ActivityFeed::Turns(feed));
+        let mut feed = protoagent_core::activity::read(&text);
+        // the subagents' transcripts sit beside it, as Claude keeps them
+        let path = fixture().with_file_name("transcript.jsonl");
+        feed.subagents = protoagent_core::activity::subagents(&path);
+        app.activity
+            .insert(s.clone(), ActivityFeed::Turns(Box::new(feed)));
         app.selected = Some((p.clone(), s));
         app.inspector_tab = InspectorTab::Activity;
         app.screen = Screen::Project(p);
