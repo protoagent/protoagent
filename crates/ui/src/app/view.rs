@@ -27,7 +27,7 @@ pub enum ViewMsg {
     /// screen tail of an errored session for the inspector: (run key, lines)
     InspectorTail(String, Vec<(String, bool)>),
     /// the session's Activity turns from its daemon; None: nothing to show
-    Activity(SessionKey, Option<Vec<protoagent_core::activity::Turn>>),
+    Activity(SessionKey, Option<crate::ActivityFeed>),
     /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
     ShowLimits {
         project: ProjectKey,
@@ -116,9 +116,9 @@ impl App {
                 }
                 Task::none()
             }
-            ViewMsg::Activity(session, turns) => {
-                match turns {
-                    Some(t) => self.activity.insert(session, t),
+            ViewMsg::Activity(session, feed) => {
+                match feed {
+                    Some(f) => self.activity.insert(session, f),
                     None => self.activity.remove(&session),
                 };
                 Task::none()

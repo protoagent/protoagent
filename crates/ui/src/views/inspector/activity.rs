@@ -1,6 +1,7 @@
 //! Activity tab: the session's transcript as turns of notable steps (`core::activity`).
 
 use super::*;
+use crate::ActivityFeed;
 use iced::widget::column;
 use protoagent_core::activity::{Origin, Step, Turn};
 use protoagent_ui_lib::pipeline_view::dur;
@@ -24,10 +25,17 @@ pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
             ));
         }
     }
-    let Some(turns) = app.activity.get(session).filter(|t| !t.is_empty()) else {
-        return col
-            .push(t("No transcript for this session yet", T_BODY, FG_3))
-            .into();
+    let turns = match app.activity.get(session) {
+        Some(ActivityFeed::Turns(t)) if !t.is_empty() => t,
+        Some(ActivityFeed::OldDaemon) => {
+            let why = "This node's daemon is older than the window: restart it (sessions resume)";
+            return col.push(fit(why, T_BODY, FG_3, SANS)).into();
+        }
+        _ => {
+            return col
+                .push(t("No transcript for this session yet", T_BODY, FG_3))
+                .into()
+        }
     };
     // a background task that only woke the agent to say "waiting for the others" is chatter
     let turns: Vec<&Turn> = turns
@@ -341,13 +349,40 @@ impl App {
             crate::Daemon::for_node(&p.key().node),
         );
         crate::perform(
-            move || {
-                let v = d.connect().and_then(|mut c| c.activity(&workdir, &key));
-                // an old daemon, an unknown session or no transcript yet: nothing to show
-                v.ok()
-                    .and_then(|v| serde_json::from_value::<Option<Vec<Turn>>>(v).ok()?)
-            },
-            move |turns| Msg::View(ViewMsg::Activity(session, turns)),
+            move || feed(d.connect().and_then(|mut c| c.activity(&workdir, &key))),
+            move |f| Msg::View(ViewMsg::Activity(session, f)),
         )
+    }
+}
+
+/// The daemon's answer → what the tab shows; None: an unknown session or no transcript yet.
+fn feed(r: anyhow::Result<serde_json::Value>) -> Option<ActivityFeed> {
+    match r {
+        Err(e) if protoagent_protocol::is_unknown_request(&e) => Some(ActivityFeed::OldDaemon),
+        Err(_) => None,
+        Ok(v) => serde_json::from_value::<Option<Vec<Turn>>>(v)
+            .ok()?
+            .map(ActivityFeed::Turns),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_protocol::DaemonError;
+
+    #[test]
+    fn an_old_daemon_is_told_apart_from_no_transcript() {
+        let old = DaemonError {
+            code: None,
+            message: "unknown variant `activity`, expected one of `list`".into(),
+        };
+        assert_eq!(feed(Err(old.into())), Some(ActivityFeed::OldDaemon));
+        assert_eq!(feed(Err(anyhow::anyhow!("connection refused"))), None);
+        assert_eq!(feed(Ok(serde_json::Value::Null)), None, "no transcript yet");
+        assert_eq!(
+            feed(Ok(serde_json::json!([]))),
+            Some(ActivityFeed::Turns(vec![]))
+        );
     }
 }

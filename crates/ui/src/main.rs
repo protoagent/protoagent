@@ -67,6 +67,14 @@ pub enum SettingsPage {
     Shortcuts,
 }
 
+/// What the inspector's Activity tab has for a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActivityFeed {
+    Turns(Vec<protoagent_core::activity::Turn>),
+    /// the node's daemon predates the `activity` request
+    OldDaemon,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
     #[default]
@@ -210,7 +218,7 @@ pub struct App {
     pub bg_ticks: u32,
     pub inspector_tab: InspectorTab,
     /// transcript turns by session, for the inspector's Activity tab
-    pub activity: HashMap<SessionKey, Vec<protoagent_core::activity::Turn>>,
+    pub activity: HashMap<SessionKey, ActivityFeed>,
     pub art_filter: Option<String>,
     /// inspector PR groups shown in full
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
@@ -1485,8 +1493,8 @@ mod snapshots {
         let (p, s) = busiest(&app);
         let text = std::fs::read_to_string(fixture().with_file_name("transcript.jsonl"))
             .expect("tests/fixtures/transcript.jsonl exists");
-        app.activity
-            .insert(s.clone(), protoagent_core::activity::turns(&text));
+        let turns = protoagent_core::activity::turns(&text);
+        app.activity.insert(s.clone(), ActivityFeed::Turns(turns));
         app.selected = Some((p.clone(), s));
         app.inspector_tab = InspectorTab::Activity;
         app.screen = Screen::Project(p);
