@@ -3,49 +3,96 @@
 use super::*;
 use crate::ActivityFeed;
 use iced::widget::column;
-use protoagent_core::activity::{Origin, Step, Turn};
+use protoagent_core::activity::{Activity, Origin, Step, Turn, Usage};
 use protoagent_ui_lib::pipeline_view::dur;
 
 /// A command this long is where the turn's time went: its duration is shown.
 const LONG_SECS: u64 = 10;
 
 pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
-    let mut col = column![].spacing(SP1);
-    // this session's events plus the window-wide ones, newest first
-    let events: Vec<_> = (app.events.iter().rev())
-        .filter(|e| e.session.as_ref().is_none_or(|s| s == session))
-        .collect();
-    if !events.is_empty() {
-        col = col.push(lhead("Events", None));
-        for e in events {
-            col = col.push(line(
-                "·",
-                fit(e.text.clone(), T_META, FG_2, SANS),
-                Some(t(e.time.clone(), T_META, FG_3).into()),
-            ));
-        }
-    }
-    let turns = match app.activity.get(session) {
-        Some(ActivityFeed::Turns(t)) if !t.is_empty() => t,
+    let (all, usage) = match app.activity.get(session) {
+        Some(ActivityFeed::Turns(a)) if !a.turns.is_empty() => (&a.turns, &a.usage),
         Some(ActivityFeed::OldDaemon) => {
             let why = "This node's daemon is older than the window: restart it (sessions resume)";
-            return col.push(fit(why, T_BODY, FG_3, SANS)).into();
+            return fit(why, T_BODY, FG_3, SANS);
         }
-        _ => {
-            return col
-                .push(t("No transcript for this session yet", T_BODY, FG_3))
-                .into()
-        }
+        _ => return t("No transcript for this session yet", T_BODY, FG_3).into(),
     };
     // a background task that only woke the agent to say "waiting for the others" is chatter
-    let turns: Vec<&Turn> = turns
+    let turns: Vec<&Turn> = all
         .iter()
         .filter(|t| t.from != Origin::Task || !t.steps.is_empty())
         .collect();
-    col.push(summary(&turns))
-        .push(lhead(format!("Turns {}", turns.len()), None))
-        .push(digest(&turns))
-        .into()
+    column![
+        totals(all, usage),
+        summary(&turns),
+        lhead(format!("Turns {}", turns.len()), None),
+        digest(&turns)
+    ]
+    .spacing(SP1)
+    .into()
+}
+
+/// Time of all turns (quiet task turns too), how much of it went to commands and to waiting
+/// for the person; what the session cost and the tokens behind it.
+fn totals<'a>(turns: &'a [Turn], usage: &Usage) -> El<'a> {
+    let (mut cmds, mut waited) = (0, 0);
+    for s in turns.iter().flat_map(|t| &t.steps) {
+        match s {
+            Step::Command { secs: Some(s), .. } => cmds += s,
+            Step::Ask { secs: Some(s), .. } => waited += s,
+            _ => {}
+        }
+    }
+    let total: u64 = turns.iter().map(|t| t.secs).sum();
+    let time = |s: u64| -> El<'_> { t(dur(s as i64), T_META, FG_2).into() };
+    let mut col = column![lhead("Total time", Some(time(total)))].spacing(SP_XS);
+    if cmds > 0 {
+        col = col.push(line(
+            "$",
+            t("Commands", T_META, FG_2).into(),
+            Some(time(cmds)),
+        ));
+    }
+    if waited > 0 {
+        let label = t("Waiting for you", T_META, FG_2).into();
+        col = col.push(line("?", label, Some(time(waited))));
+    }
+    // no `cost-state` yet (a session that has not finished a request): nothing to show
+    if usage.cost_usd > 0.0 || usage.output > 0 {
+        let val = |s: String| -> El<'_> { t(s, T_META, FG_2).into() };
+        let cached = (usage.input_total() > 0).then(|| {
+            let pct = usage.cache_read * 100 / usage.input_total();
+            format!("{pct}% from cache")
+        });
+        col = col
+            .push(lhead("Cost", Some(val(format!("${:.2}", usage.cost_usd)))))
+            .push(line(
+                "↓",
+                row![
+                    t("Input tokens", T_META, FG_2),
+                    t(cached.unwrap_or_default(), T_META, FG_3)
+                ]
+                .spacing(SP_S)
+                .into(),
+                Some(val(tokens(usage.input_total()))),
+            ))
+            .push(line(
+                "↑",
+                t("Output tokens", T_META, FG_2).into(),
+                Some(val(tokens(usage.output))),
+            ));
+    }
+    col.into()
+}
+
+/// `950` · `12.4K` · `69.3M`
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}K", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
 }
 
 fn n(k: usize, one: &str, many: &str) -> String {
@@ -360,7 +407,7 @@ fn feed(r: anyhow::Result<serde_json::Value>) -> Option<ActivityFeed> {
     match r {
         Err(e) if protoagent_protocol::is_unknown_request(&e) => Some(ActivityFeed::OldDaemon),
         Err(_) => None,
-        Ok(v) => serde_json::from_value::<Option<Vec<Turn>>>(v)
+        Ok(v) => serde_json::from_value::<Option<Activity>>(v)
             .ok()?
             .map(ActivityFeed::Turns),
     }
@@ -381,8 +428,12 @@ mod tests {
         assert_eq!(feed(Err(anyhow::anyhow!("connection refused"))), None);
         assert_eq!(feed(Ok(serde_json::Value::Null)), None, "no transcript yet");
         assert_eq!(
-            feed(Ok(serde_json::json!([]))),
-            Some(ActivityFeed::Turns(vec![]))
+            feed(Ok(serde_json::json!({"turns": []}))),
+            Some(ActivityFeed::Turns(Activity::default())),
+            "a daemon without usage still parses"
         );
+        assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(12_400), "12.4K");
+        assert_eq!(tokens(69_300_000), "69.3M");
     }
 }

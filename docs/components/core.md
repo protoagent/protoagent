@@ -116,11 +116,15 @@ re-parses a transcript only when its mtime changes.
 
 ## Activity (`activity.rs`)
 
-`turns(text)` reads a Claude transcript into turns: who started it (person, slash command,
-background task), the steps that matter — edits with `+N −N` from `toolUseResult.structuredPatch`,
-commands with duration and failure, AskUserQuestion with the answer and wait, subagents, PRs
-from `toolUseResult.gitOperation` — and the last answer. Runs of reads (Read/Grep/Glob and
-shell reads by a word list) fold into one `Explore` step; subagent lines are skipped.
+`read(text)` reads a Claude transcript into `Activity`: turns, and the session's `Usage` (cost,
+input / output / cache tokens) summed from the last `cost-state` of each Claude process (a
+resume keeps the process start and its totals, a fresh process starts from zero). A turn: who
+started it (person, slash command, background task), the steps that matter — edits with
+`+N −N` from `toolUseResult.structuredPatch`, commands with duration and failure,
+AskUserQuestion with the answer and wait, subagents, PRs from `toolUseResult.gitOperation` —
+the last answer, and its duration (Claude's `system/turn_duration` when present). Runs of reads
+(Read/Grep/Glob and shell reads by a word list) fold into one `Explore` step; subagent lines are
+skipped.
 `project::activity(home, workdir, key)` serves the `activity` request: the assignment's
 transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
 

@@ -310,9 +310,9 @@ fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifa
     Some(arts.clone())
 }
 
-/// The Activity feed of assignment `key` of the project at `path` (`activity::turns`);
+/// The Activity feed of assignment `key` of the project at `path` (`activity::read`);
 /// None while it has no transcript.
-pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<Vec<crate::activity::Turn>>> {
+pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::activity::Activity>> {
     let (abs, _) = open_project(home, path)?;
     let store = Store::open_in(home, &abs)?;
     let a = store.get(key)?;
@@ -321,32 +321,32 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<Vec<crate::
         .iter()
         .find(|p| p.name == a.agent)
         .map_or("", |p| p.detect.dir.as_str());
-    Ok(transcript_path(&a, detect_dir).and_then(|p| cached_turns(&p)))
+    Ok(transcript_path(&a, detect_dir).and_then(|p| cached_activity(&p)))
 }
 
-/// `activity::turns` of the transcript at `path`, re-read when its (mtime, size) changes.
+/// `activity::read` of the transcript at `path`, re-read when its (mtime, size) changes.
 /// ponytail: a change re-parses the whole file (15 MB ≈ 50 ms in release), polled only while
 /// a client shows the tab; read past an offset like `extract::Transcript` if that shows up.
-fn cached_turns(path: &std::path::Path) -> Option<Vec<crate::activity::Turn>> {
-    use crate::activity::Turn;
+fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> {
+    use crate::activity::Activity;
     use std::time::Instant;
     type Stamp = (std::time::SystemTime, u64);
-    type Cache = HashMap<std::path::PathBuf, (Stamp, Vec<Turn>, Instant)>;
+    type Cache = HashMap<std::path::PathBuf, (Stamp, Activity, Instant)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let m = std::fs::metadata(path).ok()?;
     let stamp = (m.modified().ok()?, m.len());
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some((seen, turns, used)) = cache.get_mut(path) {
+    if let Some((seen, feed, used)) = cache.get_mut(path) {
         if *seen == stamp {
             *used = Instant::now();
-            return Some(turns.clone());
+            return Some(feed.clone());
         }
     }
     cache.retain(|_, e| e.2.elapsed() < TRANSCRIPT_IDLE);
-    let turns = crate::activity::turns(&std::fs::read_to_string(path).ok()?);
-    cache.insert(path.to_path_buf(), (stamp, turns.clone(), Instant::now()));
-    Some(turns)
+    let feed = crate::activity::read(&std::fs::read_to_string(path).ok()?);
+    cache.insert(path.to_path_buf(), (stamp, feed.clone(), Instant::now()));
+    Some(feed)
 }
 
 type Extras = (
@@ -584,8 +584,8 @@ mod tests {
             format!("{v}\n")
         };
         let texts = || -> Vec<String> {
-            let turns = activity(&home, &wd, "a1").expect("read").expect("turns");
-            turns.into_iter().map(|t| t.text).collect()
+            let feed = activity(&home, &wd, "a1").expect("read").expect("feed");
+            feed.turns.into_iter().map(|t| t.text).collect()
         };
         let path = crate::detect::claude_transcript(&template, &wd, "sid");
         std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");

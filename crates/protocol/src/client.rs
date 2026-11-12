@@ -400,7 +400,7 @@ impl Connection {
         })
     }
 
-    /// The assignment's Activity turns as JSON (`core` types them); null while it has no
+    /// The assignment's Activity (turns and usage) as JSON (`core` types it); null while it has no
     /// transcript. An old daemon answers with an error (`is_unknown_request`).
     pub fn activity(&mut self, workdir: &str, key: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Activity {

@@ -19,7 +19,7 @@ pub struct Turn {
     pub steps: Vec<Step>,
     /// the first line of the agent's last text with no tool call after it
     pub answer: Option<String>,
-    /// prompt to the turn's last line
+    /// Claude's own `system/turn_duration` of the turn; else prompt to the turn's last line
     pub secs: u64,
 }
 
@@ -71,16 +71,87 @@ pub enum Step {
     },
 }
 
-/// Turns of a transcript's text, oldest first. Subagent lines (`isSidechain`) are left out.
-pub fn turns(data: &str) -> Vec<Turn> {
+/// A session's feed: its turns and what the session cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Activity {
+    pub turns: Vec<Turn>,
+    #[serde(default)]
+    pub usage: Usage,
+}
+
+/// Cost and tokens of a session from Claude's own `cost-state` lines, all models summed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub cost_usd: f64,
+    /// uncached input tokens
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl Usage {
+    /// Every input token the model read: uncached, from cache and written to cache.
+    pub fn input_total(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    /// One `cost-state` line: the running totals of one Claude process.
+    fn of(v: &Value) -> Self {
+        let n = |m: &Value, k: &str| m[k].as_u64().unwrap_or_default();
+        let mut u = Usage {
+            cost_usd: v["totalCostUSD"].as_f64().unwrap_or_default(),
+            ..Default::default()
+        };
+        for m in v["modelUsage"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.values())
+        {
+            u.input += n(m, "inputTokens");
+            u.output += n(m, "outputTokens");
+            u.cache_read += n(m, "cacheReadInputTokens");
+            u.cache_write += n(m, "cacheCreationInputTokens");
+        }
+        u
+    }
+
+    fn add(&mut self, o: &Usage) {
+        self.cost_usd += o.cost_usd;
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cache_write += o.cache_write;
+    }
+}
+
+/// The feed of a transcript's text, turns oldest first. Subagent lines (`isSidechain`) are
+/// left out of the turns; their cost is in the main file's `cost-state`.
+pub fn read(data: &str) -> Activity {
     let mut out: Vec<Turn> = Vec::new();
+    // Claude process start → its last `cost-state`: a resume keeps the start and the running
+    // totals, a fresh process starts again from zero
+    let mut costs: std::collections::HashMap<u64, Usage> = Default::default();
     // tool_use id → (index in the current turn's steps, start)
     let mut open: std::collections::HashMap<String, (usize, String)> = Default::default();
+    // the current turn got its `turn_duration`: lines after it do not stretch it
+    let mut timed = false;
     for line in data.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let role = v["type"].as_str().unwrap_or_default();
+        if role == "cost-state" {
+            costs.insert(v["startTime"].as_u64().unwrap_or_default(), Usage::of(&v));
+            continue;
+        }
+        if role == "system" && v["subtype"] == "turn_duration" && v["isSidechain"] != true {
+            if let (Some(t), Some(ms)) = (out.last_mut(), v["durationMs"].as_u64()) {
+                t.secs = ms / 1000;
+                timed = true;
+            }
+            continue;
+        }
         if !matches!(role, "user" | "assistant") || v["isSidechain"] == true || v["isMeta"] == true
         {
             continue;
@@ -88,6 +159,7 @@ pub fn turns(data: &str) -> Vec<Turn> {
         let ts = v["timestamp"].as_str().unwrap_or_default();
         if let Some((from, text)) = prompt(&v) {
             open.clear();
+            timed = false;
             out.push(Turn {
                 from,
                 text: clip(&text),
@@ -101,7 +173,9 @@ pub fn turns(data: &str) -> Vec<Turn> {
         let Some(turn) = out.last_mut() else {
             continue;
         };
-        turn.secs = secs_between(&turn.at, ts).unwrap_or(turn.secs);
+        if !timed {
+            turn.secs = secs_between(&turn.at, ts).unwrap_or(turn.secs);
+        }
         let Some(blocks) = v["message"]["content"].as_array() else {
             continue;
         };
@@ -127,7 +201,11 @@ pub fn turns(data: &str) -> Vec<Turn> {
             }
         }
     }
-    out
+    let mut usage = Usage::default();
+    for u in costs.values() {
+        usage.add(u);
+    }
+    Activity { turns: out, usage }
 }
 
 /// A person's prompt, a slash command or a task notification; None for tool results.
@@ -182,8 +260,15 @@ fn call(steps: &mut Vec<Step>, b: &Value) -> Option<usize> {
         "Bash" if read_only(&s("command")) => return explore(steps, None),
         "Bash" => {
             let desc = s("description");
+            // `cd <dir> && cargo test` reads as its command, not as the cd
             let text = if desc.is_empty() {
-                clip(&s("command"))
+                let cmd = s("command");
+                let parts = crate::extract::shell_commands(&cmd);
+                let first = parts
+                    .iter()
+                    .map(|c| c.trim())
+                    .find(|c| !c.starts_with("cd "));
+                clip(first.unwrap_or(&cmd))
             } else {
                 desc
             };
@@ -426,7 +511,7 @@ mod tests {
             tool(&format!("{t}9Z"), "g", "Bash", serde_json::json!({"command": "cargo build"})),
         ]
         .concat();
-        let turns = turns(&data);
+        let turns = read(&data).turns;
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].from, Origin::Person);
         assert_eq!(
@@ -468,6 +553,51 @@ mod tests {
     }
 
     #[test]
+    fn turn_duration_wins_and_a_cd_is_not_the_command() {
+        let data = [
+            user("2026-11-11T10:00:00Z", "go".into()),
+            tool("2026-11-11T10:00:01Z", "a", "Bash", serde_json::json!({"command": "cd /r && cargo test"})),
+            res("2026-11-11T10:00:30Z", "a", false, Value::Null),
+            line(serde_json::json!({"type": "system", "subtype": "turn_duration", "durationMs": 31_500, "timestamp": "2026-11-11T10:00:31Z"})),
+            // a late line of the same turn (a hook, a notification) does not stretch it
+            line(serde_json::json!({"type": "assistant", "timestamp": "2026-11-11T11:00:00Z", "message": {"content": [{"type": "text", "text": "done"}]}})),
+        ]
+        .concat();
+        let t = read(&data).turns;
+        assert_eq!(t[0].secs, 31);
+        assert_eq!(
+            t[0].steps,
+            vec![Step::Command {
+                text: "cargo test".into(),
+                secs: Some(29),
+                failed: false
+            }]
+        );
+    }
+
+    /// A resume keeps the process start and its running totals; a fresh process starts at zero.
+    #[test]
+    fn usage_sums_the_last_state_of_each_process() {
+        let state = |start: u64, usd: f64, input: u64| {
+            line(
+                serde_json::json!({"type": "cost-state", "startTime": start, "totalCostUSD": usd,
+                "modelUsage": {
+                    "opus": {"inputTokens": input, "outputTokens": 10, "cacheReadInputTokens": 100, "cacheCreationInputTokens": 5},
+                    "haiku": {"inputTokens": 1, "outputTokens": 1}
+                }}),
+            )
+        };
+        let data = [state(1, 6.0, 50), state(1, 6.18, 60), state(2, 1.85, 7)].concat();
+        let u = read(&data).usage;
+        assert!((u.cost_usd - 8.03).abs() < 1e-9, "{}", u.cost_usd);
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cache_write),
+            (69, 22, 200, 10)
+        );
+        assert_eq!(u.input_total(), 279);
+    }
+
+    #[test]
     fn tells_commands_and_tasks_from_people() {
         let data = [
             user("2026-11-11T10:00:00Z", "<command-message>x</command-message>\n<command-name>/design</command-name>\n<command-args>pane</command-args>".into()),
@@ -475,7 +605,7 @@ mod tests {
             user("2026-11-11T10:02:00Z", "[Request interrupted by user]".into()),
         ]
         .concat();
-        let t = turns(&data);
+        let t = read(&data).turns;
         let got: Vec<_> = t.iter().map(|t| (t.from, t.text.as_str())).collect();
         assert_eq!(
             got,
