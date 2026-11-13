@@ -495,6 +495,11 @@ pub struct WidgetState {
     /// the cell whose link was looked up at the last move with the link modifier held
     link_cell: Option<(usize, usize)>,
     mods: keyboard::Modifiers,
+    /// the pointer during a selection (window coordinates): above or below the pane it
+    /// scrolls the history
+    drag_pos: Option<Point>,
+    /// the next autoscroll step during a selection
+    next_autoscroll: Option<Instant>,
 }
 
 impl Default for WidgetState {
@@ -507,6 +512,8 @@ impl Default for WidgetState {
             sel_end: None,
             link_cell: None,
             mods: keyboard::Modifiers::empty(),
+            drag_pos: None,
+            next_autoscroll: None,
         }
     }
 }
@@ -559,7 +566,15 @@ impl TerminalWidget {
         // in the window reached every pane and waited for its lock behind a parse chunk
         let ends_drag = matches!(ev, mouse::Event::ButtonReleased(_))
             && (st.reporting.is_some() || st.selecting);
-        if inside.is_none() && !ends_drag {
+        // a selection follows the pointer outside the pane too: its edge row, then autoscroll
+        let mut at = inside;
+        if let (true, mouse::Event::CursorMoved { .. }, Some(p)) =
+            (st.selecting, ev, cursor.position())
+        {
+            st.drag_pos = Some(p);
+            at = Some(Point::new(p.x - bounds.x, p.y - bounds.y));
+        }
+        if at.is_none() && !ends_drag {
             return (Status::Ignored, None);
         }
         let mut s = self.shared.lock().unwrap();
@@ -571,7 +586,7 @@ impl TerminalWidget {
             mouse::Event::ButtonPressed(btn) => {
                 self.press(st, &mut s, btn, inside, mode, app_mouse)
             }
-            mouse::Event::CursorMoved { .. } => self.moved(st, &mut s, inside, mode),
+            mouse::Event::CursorMoved { .. } => self.moved(st, &mut s, at, mode),
             mouse::Event::ButtonReleased(btn) => {
                 release(st, &mut s, btn, cursor.position_in(bounds), mode)
             }
@@ -581,6 +596,35 @@ impl TerminalWidget {
             _ => (Status::Ignored, None),
         };
         (status, m.map(M::from))
+    }
+
+    /// A selection dragged above or below the pane scrolls the history, faster the farther
+    /// the pointer is, and grows the selection to the edge row. Runs on redraws: a step
+    /// publishes `Changed` (a redraw), a wait asks for a redraw at the next step.
+    fn autoscroll<M: From<TermWidgetMsg>>(
+        &self,
+        st: &mut WidgetState,
+        now: Instant,
+        bounds: Rectangle,
+    ) -> Option<canvas::Action<M>> {
+        let (p, dist) = drag_outside(st, bounds)?;
+        if let Some(next) = st.next_autoscroll.filter(|t| *t > now) {
+            return Some(canvas::Action::request_redraw_at(next));
+        }
+        st.next_autoscroll = Some(now + Duration::from_millis(50));
+        let lines = (dist / cell_h()) as i32 + dist.signum() as i32;
+        let mut s = self.shared.lock().unwrap();
+        if !s.scroll_display(lines) {
+            return None;
+        }
+        let (col, row, side) = cell_at(Point::new(p.x - bounds.x, p.y - bounds.y), &s);
+        let point = grid_point(&s, col, row);
+        st.sel_end = Some((point, side));
+        if let Some(sel) = s.term.selection.as_mut() {
+            sel.update(point, side);
+        }
+        s.touch();
+        Some(canvas::Action::publish(M::from(TermWidgetMsg::Changed)))
     }
 
     /// A button press: a link with Ctrl, a report to a TUI that takes the mouse, or a selection.
@@ -745,6 +789,19 @@ impl TerminalWidget {
     }
 }
 
+/// A selection's pointer above (positive distance) or below (negative) the pane.
+fn drag_outside(st: &WidgetState, bounds: Rectangle) -> Option<(Point, f32)> {
+    let p = st.drag_pos.filter(|_| st.selecting)?;
+    let dist = if p.y < bounds.y {
+        bounds.y - p.y
+    } else if p.y > bounds.y + bounds.height {
+        bounds.y + bounds.height - p.y
+    } else {
+        return None;
+    };
+    Some((p, dist))
+}
+
 /// What one input event does: captured or not, and the message it sends.
 type Reply = (Status, Option<TermWidgetMsg>);
 
@@ -786,8 +843,15 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Option<canvas::Action<M>> {
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            return self.autoscroll(st, *now, bounds);
+        }
         match self.handle(st, event.clone(), bounds, cursor) {
             (Status::Captured, Some(m)) => Some(canvas::Action::publish(m).and_capture()),
+            // a drag out of the pane that kept the edge cell still starts the autoscroll
+            (Status::Captured, None) if drag_outside(st, bounds).is_some() => {
+                Some(canvas::Action::request_redraw().and_capture())
+            }
             (Status::Captured, None) => Some(canvas::Action::capture()),
             (Status::Ignored, Some(m)) => Some(canvas::Action::publish(m)),
             (Status::Ignored, None) => None,
@@ -936,6 +1000,60 @@ mod tests {
             Some(TermWidgetMsg::Selected(text)) => assert_eq!(text, "https"),
             m => panic!("expected Selected, got {m:?}"),
         }
+    }
+
+    /// A selection dragged above the pane scrolls the history and grows to the edge row;
+    /// back inside, the scroll stops.
+    #[test]
+    fn selection_dragged_out_autoscrolls() {
+        let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+        shared
+            .lock()
+            .unwrap()
+            .feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj");
+        let w = TerminalWidget {
+            shared: shared.clone(),
+            ctrl_scroll: 3,
+            mouse_mods: keyboard::Modifiers::CTRL,
+        };
+        let mut st = WidgetState::default();
+        let bounds = Rectangle::new(Point::new(0.0, 100.0), Size::new(1000.0, 3.0 * cell_h()));
+        let mut send = |ev: Event, y: f32| {
+            let at = Cursor::Available(Point::new(0.1 * cell_w(), y));
+            canvas::Program::<TermWidgetMsg>::update(&w, &mut st, &ev, bounds, at)
+        };
+        let moved = Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        });
+        let redraw = |t: Instant| Event::Window(iced::window::Event::RedrawRequested(t));
+        let offset = || shared.lock().unwrap().term.grid().display_offset();
+
+        // press on the last row, drag above the pane
+        let bottom = 100.0 + 2.5 * cell_h();
+        send(
+            Event::Mouse(mouse::Event::ButtonPressed(Button::Left)),
+            bottom,
+        );
+        send(moved.clone(), 50.0);
+        let t = Instant::now();
+        assert!(send(redraw(t), 50.0).is_some());
+        assert!(offset() > 0, "scrolled into the history");
+        // the next step waits for its time
+        let before = offset();
+        send(redraw(t + Duration::from_millis(10)), 50.0);
+        assert_eq!(offset(), before);
+        send(redraw(t + Duration::from_millis(60)), 50.0);
+        assert!(offset() > before);
+        // back inside: no scroll
+        send(moved.clone(), 110.0);
+        let before = offset();
+        assert!(send(redraw(t + Duration::from_millis(200)), 110.0).is_none());
+        assert_eq!(offset(), before);
+        send(moved, 50.0);
+        send(redraw(t + Duration::from_millis(300)), 50.0);
+        let text = shared.lock().unwrap().selection_text().unwrap();
+        // from the top of the history to the pressed cell's left side
+        assert_eq!(text, "a\nb\nc\nd\ne\nf\ng\nh\ni");
     }
 
     /// Moves within one cell and link-hover changes do not rebuild the grid frame (`gen`).
