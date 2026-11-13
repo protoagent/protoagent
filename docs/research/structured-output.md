@@ -54,32 +54,111 @@ echo "Run 'echo hi' with Bash, then reply 'done'." \
 - Claude Agent SDK (TS/Python) — обёртка над этим же протоколом; управляющие сообщения
   (interrupt, callback разрешений) документированы хуже потока событий. Rust SDK нет. **[гипотеза]**
 
-Где применить: неинтерактивные шаги конвейера. Сейчас шаг агента — полноценная сессия демона
-(`daemon/src/pipelines.rs`); headless-шаг — новый вид шага в движке, `run.json` и UI прогона.
-Минус: в такой шаг нельзя войти терминалом. Самый крупный по объёму путь.
+### Интерактивность и контекст
+
+- Интерфейса Claude нет: ни slash-команд, ни пикеров, ни plan mode, ни вопросов о разрешениях в
+  терминале. Разрешения — заранее флагами (`--permission-mode`, `--allowedTools`) или своим
+  обработчиком (`--permission-prompt-tool`, `--permission-prompts host`). Attach терминалом нет.
+- Писать по ходу можно: с `--input-format stream-json` процесс живёт долго, сообщения идут
+  JSON-строками в stdin. Поле ввода, разрешения и отмену тогда делает клиент. **[гипотеза]**
+- Контекст сам не меняется: в одном долгом процессе разговор копится как обычно (с
+  автосжатием); отдельные вызовы с `--resume <id>` продолжают тот же разговор; только вызов
+  `-p` без `--resume` начинает с чистого листа.
+
+### Как читать и извлекать артефакты
+
+- **Transcript — основной источник.** Headless-сессия пишет обычный `<session>.jsonl`
+  **[проверено]**, поэтому `extract::Transcript::update` (PR, issue, ссылки, файлы) и
+  `activity::read` (ходы, стоимость, субагенты) работают без изменений; нужен только
+  `agent_session_id` задания.
+- **stdout — живые сигналы.** `system/init` сразу даёт `session_id` (детект по новым файлам в
+  `detect.rs` не нужен); `result` — шаг закончен: `subtype`, `is_error`, `total_cost_usd`,
+  `num_turns`, `permission_denials`, `stop_reason` — готовое «шаг завершён / упал» для движка
+  без хуков и разбора экрана. `assistant`/`user` несут те же блоки `message.content`.
+- Есть ли в событиях `user` из потока поля `toolUseResult` (`structuredPatch`, `gitOperation`,
+  `bashEditDiff`), как в transcript, — не смотрели. **[гипотеза]** На план не влияет: артефакты
+  и ленту берём из transcript.
+- В демоне: второй режим запуска рядом с PTY (`manager/reader.rs` сейчас ведёт лог, зеркало
+  экрана и рассылку) — процесс с pipe и разбор NDJSON из stdout. Зеркала экрана у шага нет; в
+  UI вместо терминала — вкладка Activity.
+
+Где применить: неинтерактивные шаги конвейера — шаг получает задачу, работает сам и сдаёт
+результат. Сейчас шаг агента — полноценная сессия демона (`daemon/src/pipelines.rs`);
+headless-шаг — новый вид шага в движке, `run.json` и UI прогона.
 
 ## 3. ACP (Agent Client Protocol, Zed)
 
-JSON-RPC 2.0 по stdio: сессии, стрим сообщений, tool calls, запросы разрешений, диффы. Один
-клиент на разных агентов.
+Протокол Zed, чтобы редактор говорил с любым агентом одинаково: JSON-RPC 2.0 по stdio, клиент
+(у нас — UI или демон) запускает агента дочерним процессом. Отложено; к этому разделу
+собирались вернуться.
 
-- opencode: встроен, `opencode acp`. Ответ на `initialize` (`protocolVersion: 1`):
-  `loadSession`, `promptCapabilities` (image, embeddedContext), `mcpCapabilities.http`,
-  `sessionCapabilities` — `list`, `resume`, `fork`, `close`, `delete`, `additionalDirectories`;
-  `authMethods` — `opencode auth login`. **[проверено]**
+### Сообщения
 
-  ```sh
-  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}}' \
-    | opencode acp
-  ```
+По спецификации; гоняли только `initialize`. **[гипотеза]** для остального.
 
-- Claude Code: только через адаптер `claude-code-acp` (Node, поверх Agent SDK); на машине не
-  установлен. **[гипотеза]**
-- Codex: `codex exec --json`, `codex app-server` (JSON-RPC); не установлен. **[гипотеза]**
-- У opencode есть и свои каналы: `opencode run --format json`, `opencode serve` (HTTP API). **[проверено по `--help`]**
+- `initialize` — версия и возможности сторон;
+- `session/new`, `session/load` — новая сессия или продолжение; `list`, `fork`, `close` — как
+  расширения (`sessionCapabilities`), у агентов разные;
+- `session/prompt` — сообщение пользователя; `session/cancel` — остановить ход;
+- `session/update` — поток от агента: куски текста, план, вызовы инструментов с видом (чтение,
+  правка, команда), файлами, диффом и статусом;
+- `session/request_permission` — агент спрашивает разрешения, клиент отвечает выбранным
+  вариантом;
+- обратные вызовы к клиенту, если он их объявил: `fs/read_text_file`, `fs/write_text_file`,
+  `terminal/*` — агент читает, правит и запускает через клиента, а не сам.
 
-Плюсы: один рендер для claude и opencode. Минусы: свой ввод, разрешения и диффы целиком; для Claude
-лишний Node-процесс. Отложено.
+### Кто поддерживает
+
+| Агент | Как | Статус |
+|---|---|---|
+| opencode | встроен, `opencode acp` | **[проверено]** — ответ на `initialize` ниже |
+| Claude Code | адаптер `claude-code-acp` (Node, поверх Agent SDK) | **[гипотеза]**, не установлен |
+| Gemini CLI | встроен | **[гипотеза]** |
+| Codex | `codex exec --json`, `codex app-server` (свой JSON-RPC) | **[гипотеза]**, не установлен |
+
+opencode 2.2.5 на `initialize` (`protocolVersion: 1`): `loadSession`, `promptCapabilities`
+(image, embeddedContext), `mcpCapabilities.http`, `sessionCapabilities` — `list`, `resume`,
+`fork`, `close`, `delete`, `additionalDirectories`; `authMethods` — `opencode auth login`.
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}}' \
+  | opencode acp
+```
+
+У opencode есть и свои каналы: `opencode run --format json`, `opencode serve` (HTTP API).
+**[проверено по `--help`]**
+
+### Чем отличается от пути 2
+
+ACP сделан для интерактивной работы (так устроена панель агента в Zed): писать по ходу,
+отвечать на вопросы разрешений, останавливать ход; контекст живёт в сессии и продолжается
+через `session/load`. Но интерфейс целиком свой: ввод, кнопки разрешений, рендер диффов и плана,
+отмена. Родного интерфейса Claude нет — что-то адаптер прокидывает, что-то нет.
+
+### Плюсы
+
+- Один рендер на claude и opencode (Activity сейчас только для Claude: читает его transcript).
+- Артефакты из самого протокола: вызовы инструментов уже размечены (вид, файлы, дифф), без
+  догадок по командам, как в `extract.rs`.
+- Разрешения кнопками в UI, а не через терминал или режим bypass.
+- Файлы и команды через клиента: демон видит каждую правку и команду и может применять к ним
+  свою песочницу.
+
+### Минусы
+
+- Свой интерфейс целиком — самый большой объём из трёх путей.
+- Claude через адаптер: лишний Node-процесс, зависимость от Agent SDK, новые возможности Claude
+  появляются в адаптере с задержкой. Пишет ли такая сессия обычный transcript — не проверяли
+  **[гипотеза]**; если пишет, Activity и Artifacts работают как есть.
+- Нет attach терминалом, как и в пути 2.
+- Протокол молодой: версия 1, часть возможностей — расширения (`_meta`,
+  `sessionCapabilities`), у агентов разные.
+
+### Когда вернуться
+
+Третий режим сессии рядом с PTY и headless — для работы в окне protoagent, а не в терминале,
+одинаково с claude и opencode. Повод: понадобилась Activity для opencode или разрешения
+кнопками.
 
 ## Что теряем без PTY (пути 2 и 3)
 
@@ -91,5 +170,6 @@ JSON-RPC 2.0 по stdio: сессии, стрим сообщений, tool calls
 
 1. Лента из transcript рядом с PTY — первой: дёшево, обратимо, база уже в `extract.rs`.
    Сделано: вкладка Activity инспектора (`core/src/activity.rs`, запрос `activity`, `ui/SPEC.md` §4.5).
-2. Headless stream-json — для неинтерактивных шагов конвейера, когда дойдут руки до движка.
-3. ACP — когда понадобится полностью свой рендер для нескольких агентов.
+2. Headless stream-json — для неинтерактивных шагов конвейера. Следующий: пробуем (2026-11-12).
+3. ACP — когда понадобится полностью свой рендер для нескольких агентов или Activity для
+   opencode; подробности в §3.
