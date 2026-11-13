@@ -255,8 +255,13 @@ pub fn load_home(d: &crate::Daemon, daemon: &[SessionInfo]) -> HomeData {
     }
 }
 
+/// Out of the lists, in History: closed by the user, or moved to another node.
+fn shelved(a: &Assignment) -> bool {
+    a.closed || !a.moved_to.is_empty()
+}
+
 pub(crate) fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
-    let list: Vec<Assignment> = p.assignments.into_iter().filter(|a| !a.closed).collect();
+    let list: Vec<Assignment> = p.assignments.into_iter().filter(|a| !shelved(a)).collect();
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
     let in_state = |s| count_state(&list, daemon, s);
     HomeCard {
@@ -348,7 +353,7 @@ pub(crate) fn state_from(
             name: p.name,
         })
         .collect();
-    let (closed, assignments) = snap.assignments.into_iter().partition(|a| a.closed);
+    let (closed, assignments) = snap.assignments.into_iter().partition(shelved);
     let mut state = ProjectState {
         node: node.clone(),
         path: snap.path,
@@ -648,13 +653,21 @@ mod tests {
             closed,
             ..Default::default()
         };
+        let moved = Assignment {
+            moved_to: "mac".into(),
+            ..a("moved", false)
+        };
         let p = ProjectSummary {
-            assignments: vec![a("open", false), a("shut", true)],
+            assignments: vec![a("open", false), a("shut", true), moved],
             ..Default::default()
         };
         let c = super::card(&NodeId::local(), p, &[]);
         let ids: Vec<&str> = c.assignments.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!((ids, c.total), (vec!["open"], 1));
+        assert_eq!(
+            (ids, c.total),
+            (vec!["open"], 1),
+            "a moved session leaves it too"
+        );
     }
 
     fn card(path: &str, ids: &[&str]) -> HomeCard {

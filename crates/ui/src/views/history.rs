@@ -18,7 +18,11 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
             None,
             row![
                 container(t(
-                    format!("closed {}", data::rel_time(&a.updated_at)),
+                    if a.moved_to.is_empty() {
+                        format!("closed {}", data::rel_time(&a.updated_at))
+                    } else {
+                        format!("moved to {}", a.moved_to)
+                    },
                     T_META,
                     FG_3
                 ))

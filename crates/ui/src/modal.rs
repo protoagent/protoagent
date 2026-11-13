@@ -88,7 +88,26 @@ pub enum Kind {
         project: ProjectKey,
         run: String,
     },
+    /// Move to this machine… on a remote session; the local path is `Fields::name`
+    Move {
+        project: ProjectKey,
+        session: SessionKey,
+        name: String,
+        /// what the move carries; None while the source answers
+        plan: Option<protoagent_protocol::MovePlan>,
+        /// None: not started; Some((i, detail)): `MOVE_STEPS[i]` is running
+        step: Option<(usize, String)>,
+        /// the plan or the move failed: why
+        error: Option<String>,
+    },
 }
+
+/// What a move does, in order; the dialog shows the running one.
+pub const MOVE_STEPS: [&str; 3] = [
+    "Stop and pack on {node}",
+    "Copy to this machine",
+    "Start here",
+];
 
 /// Поля ввода модалки: имя (Pin/Init) и описание (Init).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -198,6 +217,14 @@ pub fn view<'a>(
         Kind::RunDelete { project, run } => run_delete_body(project, run),
         Kind::Forget { project, name } => forget_body(project, name),
         Kind::Init { project } => init_body(project, f),
+        Kind::Move {
+            project,
+            session,
+            name,
+            plan,
+            step,
+            error,
+        } => move_body(project, session, name, plan.as_ref(), step, error, f),
     };
 
     let card = boxed(body, OVERLAY, LINE, R_L)
@@ -353,6 +380,108 @@ fn delete_body<'a>(project: &ProjectKey, session: &SessionKey, name: &str) -> El
         ),
     ]
     .spacing(SP3)
+    .into()
+}
+
+fn move_body<'a>(
+    project: &ProjectKey,
+    session: &SessionKey,
+    name: &str,
+    plan: Option<&protoagent_protocol::MovePlan>,
+    step: &Option<(usize, String)>,
+    error: &Option<String>,
+    f: &Fields,
+) -> Element<'a, Msg> {
+    let node = project.node.to_string();
+    // progress replaces the form: the steps, the running one in FG
+    if let Some((cur, detail)) = step {
+        let steps = column(MOVE_STEPS.iter().enumerate().map(|(i, s)| {
+            let (mark, c) = match i.cmp(cur) {
+                std::cmp::Ordering::Less => ("✓", FG_3),
+                std::cmp::Ordering::Equal => ("●", FG),
+                std::cmp::Ordering::Greater => ("·", FG_3),
+            };
+            let mut line = s.replace("{node}", &node);
+            if i == *cur && !detail.is_empty() {
+                line = format!("{line} · {detail}");
+            }
+            row![container(t(mark, T_BODY, c)).width(SP5), t(line, T_BODY, c)].into()
+        }))
+        .spacing(SP2);
+        return column![
+            semi(format!("Moving {name}"), T_TITLE, FG),
+            steps,
+            para(vec![(
+                "You can close this; the move goes on and the session opens here when it starts."
+                    .into(),
+                FG_3
+            )]),
+            buttons("Hide", space::horizontal().width(0).into()),
+        ]
+        .spacing(SP3)
+        .into();
+    }
+    let mut what = vec![
+        (name.to_string(), FG),
+        (format!(" stops on {node} and continues here. "), FG_2),
+    ];
+    match plan {
+        None => what.push(("Checking what it carries…".into(), FG_3)),
+        Some(p) if p.branch.is_empty() => what.push((
+            format!("Its conversation comes along; its code stays on {node}: the session has no worktree. "),
+            FG_2,
+        )),
+        Some(p) => {
+            what.push(("Its conversation and ".into(), FG_2));
+            what.push((p.branch.clone(), FG));
+            what.push((
+                if p.dirty {
+                    " come along; uncommitted changes as a WIP commit. "
+                } else {
+                    " come along. "
+                }
+                .into(),
+                FG_2,
+            ));
+        }
+    }
+    if plan.is_some() {
+        what.push((format!("The session on {node} goes to its History."), FG_2));
+    }
+    let remote = plan.map_or("", |p| p.remote.as_str());
+    let repo = protoagent_core::github::parse_remote(remote)
+        .map_or_else(|| remote.to_string(), |(o, r)| format!("{o}/{r}"));
+    let submit = Msg::Session(SessionMsg::Move {
+        project: project.clone(),
+        session: session.clone(),
+        dest: f.name.trim().to_string(),
+    });
+    let ok = plan.is_some() && !f.name.trim().is_empty();
+    let mut c = column![
+        semi("Move to this machine?", T_TITLE, FG),
+        para(what),
+        column![
+            label(&if repo.is_empty() {
+                "Local folder to continue in".to_string()
+            } else {
+                format!("Local clone of {repo}")
+            }),
+            input("/path/to/repo", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
+                .id(INPUT_ID)
+                .on_submit_maybe(ok.then(|| submit.clone())),
+        ]
+        .spacing(SP1),
+    ]
+    .spacing(SP3);
+    if let Some(e) = error {
+        c = c.push(para(vec![(format!("Move failed: {e}"), FG)]));
+    }
+    c.push(buttons(
+        "Cancel",
+        btn("Move", B::Primary, false, None, Msg::Noop)
+            .on_press_maybe(ok.then_some(submit))
+            .into(),
+    ))
     .into()
 }
 

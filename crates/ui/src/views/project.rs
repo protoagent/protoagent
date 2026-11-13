@@ -735,6 +735,15 @@ pub(super) fn row_menu<'a>(
     ]
     .width(180)
     .spacing(1);
+    if !project.node.is_local() {
+        c = c.push(item(
+            "Move to this machine…",
+            Msg::Modal(ModalMsg::Move {
+                project: project.clone(),
+                session: session.clone(),
+            }),
+        ));
+    }
     if a.adhoc {
         c = c.push(item(
             "Pin as role…",

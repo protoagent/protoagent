@@ -1616,4 +1616,55 @@ mod snapshots {
         app.palette.open(&items);
         check("palette", &app);
     }
+
+    /// The busiest project's sessions as if they ran on node gpu: a session with a branch.
+    fn on_gpu(app: &mut App) -> (ProjectKey, SessionKey) {
+        let (lp, _) = busiest(app);
+        let text = std::fs::read_to_string(fixture()).expect("fixture");
+        let rec: Live = serde_json::from_str(&text).expect("fixture parses");
+        let snap = (rec.snapshots.into_iter())
+            .find(|s| s.path == lp.path)
+            .expect("the busiest project has a snapshot");
+        let st = data::state_from(&NodeId::new("gpu"), snap, false);
+        let gp = st.key();
+        let a = (st.assignments.iter())
+            .find(|a| !a.branch.is_empty())
+            .or(st.assignments.first())
+            .expect("the project has a session");
+        let s = gp.session(&a.id);
+        app.states.insert(gp.clone(), st);
+        (gp, s)
+    }
+
+    /// Move to this machine…: the dialog with a matched clone, then its progress.
+    #[test]
+    fn move_dialog() {
+        let mut app = live(Screen::Home);
+        let (p, s) = on_gpu(&mut app);
+        app.selected = Some((p.clone(), s.clone()));
+        app.screen = Screen::Project(p.clone());
+        let _ = app.update(Msg::Modal(ModalMsg::Move {
+            project: p.clone(),
+            session: s.clone(),
+        }));
+        let plan = protoagent_protocol::MovePlan {
+            agent_session_id: "sid".into(),
+            remote: "git@github.com:mikeshukshin/cancore-meta.git".into(),
+            branch: "pa/pr-review-loop".into(),
+            dirty: true,
+            bytes: 0,
+        };
+        let dest = Some("/home/mike/projects/cancore/meta".to_string());
+        let _ = app.update(Msg::Session(SessionMsg::MovePlanned(
+            s.clone(),
+            Ok((plan, dest)),
+        )));
+        check("move-dialog", &app);
+        let phase = protoagent_core::client::moves::MovePhase::Copying {
+            done: 12 << 20,
+            total: 40 << 20,
+        };
+        let _ = app.update(Msg::Session(SessionMsg::MoveStep(s, phase)));
+        check("move-progress", &app);
+    }
 }
