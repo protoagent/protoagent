@@ -31,6 +31,7 @@ protoagent run <pipeline> "<task>" | --task-file F [--trust]   # старт run 
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
 protoagent runs                                  # runs проекта (JSON)
 protoagent handoff [--blocked <reason>]          # из шага pipeline: шаг сделан / заблокирован
+protoagent move <name|id> --from <node> [--dest <dir>]   # перенос сессии с ноды сюда (fleet.md, «Перенос сессии»); --workdir — проект на ноде, по умолч. поиск по всем
 protoagent daemon [--restart]                    # protoagentd в foreground / перезапуск с resume
 protoagent node add <id> <ssh-host>              # проверка по шагам (ssh, protoagent, версия, сокет) и запись в nodes.json
 protoagent node rm <id>                          # туннели к ноде во всех процессах закрываются за ~1с
@@ -40,7 +41,7 @@ protoagent node info <id>                        # те же шаги для и�
 protoagent node-info                             # JSON {socket, proto, version}; зовёт `node add` по ssh
 ```
 
-Общие флаги: `--node <id>` (не у `init`, `sync`, `daemon`, `notify`, `node*`) и `--workdir <dir>`.
+Общие флаги: `--node <id>` (не у `init`, `sync`, `daemon`, `notify`, `move`, `node*`) и `--workdir <dir>`.
 С `--node` CLI держит свой процесс `ssh` на время команды и гасит его на выходе.
 
 `new` для claude-профилей добавляет `SKIP_PERMISSIONS` (как UI по умолчанию).

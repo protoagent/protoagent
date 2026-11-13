@@ -472,12 +472,131 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked: Option<String>,
     },
+    /// Move, step 1 on the source node: what moving assignment `key` would carry
+    /// ([`MovePlan`]). Changes nothing. An old daemon rejects it, as it does every move request.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::MovePlan { workdir: "/p".into(), key: "a1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "move_plan", "workdir": "/p", "key": "a1"}));
+    /// ```
+    MovePlan {
+        workdir: String,
+        key: String,
+    },
+    /// Move, step 2 on the source: stops the session, commits a dirty worktree as WIP and packs
+    /// the transcripts and the branch into a package; answers a [`MovePackage`]. `to` names the
+    /// target node in the WIP commit message.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveExport { workdir: "/p".into(), key: "a1".into(), to: "mac".into() };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_export", "workdir": "/p", "key": "a1", "to": "mac"})
+    /// );
+    /// ```
+    MoveExport {
+        workdir: String,
+        key: String,
+        to: String,
+    },
+    /// Up to [`MOVE_CHUNK`] bytes of file `name` of package `token`, from `off`; answers the
+    /// bytes (`Vec<u8>`), empty at the end.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveRead { token: "t1".into(), name: "repo.bundle".into(), off: 0 };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_read", "token": "t1", "name": "repo.bundle", "off": 0})
+    /// );
+    /// ```
+    MoveRead {
+        token: String,
+        name: String,
+        off: u64,
+    },
+    /// Writes `data` at `off` into file `name` of package `token` on the target node.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveWrite { token: "t1".into(), name: "repo.bundle".into(), off: 0, data: vec![1] };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_write", "token": "t1", "name": "repo.bundle", "off": 0, "data": [1]})
+    /// );
+    /// ```
+    MoveWrite {
+        token: String,
+        name: String,
+        off: u64,
+        data: Vec<u8>,
+    },
+    /// Move, last step on the target: unpacks `package` (its files sent with `MoveWrite`) into
+    /// project `workdir` and starts the session; answers the new assignment.
+    ///
+    /// ```
+    /// # use protoagent_protocol::{MovePackage, Request};
+    /// let r = Request::MoveImport { workdir: "/p".into(), package: MovePackage { token: "t1".into(), ..Default::default() } };
+    /// let v = serde_json::to_value(r).unwrap();
+    /// assert_eq!((v["action"].as_str(), v["package"]["token"].as_str()), (Some("move_import"), Some("t1")));
+    /// assert_eq!(v["package"]["plan"]["agent_session_id"], "");
+    /// ```
+    MoveImport {
+        workdir: String,
+        package: MovePackage,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail
         #[serde(default)]
         after_off: u64,
     },
+}
+
+/// Largest [`Request::MoveRead`] answer, in bytes: as a JSON array a byte takes up to 4, so a
+/// chunk stays well under [`MAX_FRAME`].
+pub const MOVE_CHUNK: usize = 512 * 1024;
+
+/// The answer to [`Request::MovePlan`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MovePlan {
+    /// the conversation that moves
+    pub agent_session_id: String,
+    /// `origin` URL of the session's checkout; "" = none
+    #[serde(default)]
+    pub remote: String,
+    /// branch of the session's worktree, carried along; "" = the session runs in the project
+    /// checkout and its code stays on the source
+    #[serde(default)]
+    pub branch: String,
+    /// uncommitted changes: committed as WIP when `branch` is set, otherwise they stay
+    #[serde(default)]
+    pub dirty: bool,
+    /// size of the transcripts, bytes (the branch bundle is not known before it is packed)
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// The answer to [`Request::MoveExport`]: what the target needs besides the files.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MovePackage {
+    pub token: String,
+    /// the source's `core::store::Assignment`, as written
+    pub assignment: serde_json::Value,
+    pub plan: MovePlan,
+    /// commit of `plan.branch` after the WIP commit; "" without a branch
+    #[serde(default)]
+    pub head: String,
+    pub files: Vec<MoveFile>,
+}
+
+/// A file of a [`MovePackage`]; `name` is relative, `/`-separated.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MoveFile {
+    pub name: String,
+    pub size: u64,
 }
 
 /// One row of a [`Request::Screen`] answer: adjacent cells with the same style are one segment.
@@ -635,6 +754,9 @@ pub struct AssignmentPatch {
     /// (false) brings it back
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
+    /// the session moved to this node (the client's name for it); empty clears the mark
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 /// A session branch in [`Request::Github`]: the PRs opened from `branch` of the checkout `cwd`.

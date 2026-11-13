@@ -2,6 +2,7 @@ pub mod assignments;
 pub mod hub;
 pub mod log;
 pub mod manager;
+pub mod moves;
 pub mod pipelines;
 pub mod pty;
 pub mod registry;

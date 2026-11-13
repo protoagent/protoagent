@@ -56,6 +56,11 @@ handoff {name, blocked?}             // `protoagent handoff` from a step session
 notify {name, kind, message?}        // хук агента: kind wait|stop|clear (daemon.md, «Ожидание пользователя»)
 screen {name, lines}                 // последние строки экрана сессии: [ScreenLine], сегменты {text, fg?, bold?…}
 activity {workdir, key}              // transcript задания ходами: [core::activity::Turn] | null
+move_plan {workdir, key}             // перенос, шаг 1 на исходной ноде: MovePlan, ничего не меняет
+move_export {workdir, key, to}       // шаг 2: стоп, WIP-коммит грязного worktree, пакет → MovePackage
+move_read {token, name, off}         // ≤ MOVE_CHUNK (512 КБ) байт файла пакета: Vec<u8>, пусто в конце
+move_write {token, name, off, data}  // запись куска файла пакета на целевой ноде
+move_import {workdir, package}       // последний шаг на целевой: распаковка, старт; новое задание
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода
 ```
@@ -75,6 +80,14 @@ attach  {name, after_off}            // коннект → поток вывод
 "untrusted"` (`run_start` pipeline, чьи команды человек не подтвердил: текст перечисляет команды,
 повтор — с `trust: true`); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
 запрос → ответ с `id: 0`.
+
+Перенос сессии (fleet.md, «Перенос сессии») идёт через клиента: демоны друг к другу не ходят.
+Пакет лежит в `<home>/moves/<token>/`: `repo.bundle` (ветка worktree `--not --remotes=origin`;
+нет файла — всё уже на origin, хватает `head`) и `convo/` (transcript и папка `<sid>/` из папки
+Claude). Файлы идут кусками `move_read` → `move_write`: `Vec<u8>` в JSON — до 4 байт на байт,
+кусок 512 КБ укладывается в `MAX_FRAME` (4 МБ), лимит фрейма не менялся. Имя файла и токен от
+клиента не выходят из папки пакета. Брошенный пакет удаляется через сутки. Старый демон не знает
+`move_*`: клиент пишет «update protoagent on <node>».
 
 ### Watch-коннект
 

@@ -54,6 +54,10 @@ pub struct Assignment {
     /// closed by the user: hidden from the lists, kept on disk; History reopens it
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed: bool,
+    /// the session was moved to this node (the client's name for it) and stopped here;
+    /// opening it here again clears the mark
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub moved_to: String,
 }
 
 impl Assignment {

@@ -347,6 +347,25 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         } => wrap_ok(manager.run_action(&workdir, &run, verb, &reason)),
         Request::RunDelete { workdir, run } => wrap_ok(manager.run_delete(&workdir, &run)),
         Request::Handoff { name, blocked } => wrap_ok(manager.handoff(&name, blocked)),
+        Request::MovePlan { workdir, key } => answer(manager.move_plan(&workdir, &key)),
+        Request::MoveExport { workdir, key, to } => {
+            let r = manager.move_export(&workdir, &key, &to);
+            eprintln!("[daemon] move {key} in {workdir} to {to}: {}", outcome(&r));
+            manager.reg.projects_changed();
+            answer(r)
+        }
+        Request::MoveRead { token, name, off } => answer(manager.move_read(&token, &name, off)),
+        Request::MoveWrite {
+            token,
+            name,
+            off,
+            data,
+        } => wrap_ok(manager.move_write(&token, &name, off, &data)),
+        Request::MoveImport { workdir, package } => {
+            let r = manager.move_import(&workdir, package);
+            eprintln!("[daemon] move into {workdir}: {}", outcome(&r));
+            wrap_assignment(manager, r)
+        }
         _ => err(0, "misplaced action on control connection"),
     }
 }

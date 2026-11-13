@@ -153,6 +153,7 @@ impl Manager {
         }
         a.last_opened_at = now_rfc3339();
         a.status = AssignmentStatus::Running;
+        a.moved_to.clear();
         store.save(&a)?;
         Ok(a)
     }
@@ -192,6 +193,9 @@ impl Manager {
         if let Some(title) = patch.title {
             a.title = title.trim().to_string();
         }
+        if let Some(to) = patch.moved_to {
+            a.moved_to = to;
+        }
         store.save(&a)?;
         Ok(a)
     }
@@ -218,7 +222,7 @@ impl Manager {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = protoagent_sys::output(Command::new("git").arg("-C").arg(dir).args(args))?;
     anyhow::ensure!(
         out.status.success(),
@@ -237,17 +241,7 @@ pub(crate) fn add_worktree(
     name: &str,
     id: &str,
 ) -> anyhow::Result<(String, String)> {
-    let top = git(workdir, &["rev-parse", "--show-toplevel"]).map_err(|e| {
-        anyhow::anyhow!(
-            "worktree: {} is not in a git repository ({e:#})",
-            workdir.display()
-        )
-    })?;
-    let top = PathBuf::from(top);
-    // a project in a subfolder of the repo runs in the same subfolder of the worktree
-    let prefix = git(workdir, &["rev-parse", "--show-prefix"])?;
-    let repo = top.file_name().unwrap_or_default().to_string_lossy();
-    let base = top.parent().unwrap_or(&top).join(format!("{repo}-wt"));
+    let (base, prefix) = worktree_base(workdir)?;
     let mut slug: String = name
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '-' })
@@ -274,13 +268,35 @@ pub(crate) fn add_worktree(
         workdir,
         &["worktree", "add", "-b", &branch, &path.to_string_lossy()],
     )?;
+    Ok((worktree_cwd(path, &prefix), branch))
+}
+
+/// Where worktrees of the repo holding `workdir` go (`<repo>/../<repo>-wt`), and the
+/// project's subfolder in the repo ("" or `sub/`).
+pub(crate) fn worktree_base(workdir: &Path) -> anyhow::Result<(PathBuf, String)> {
+    let top = git(workdir, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+        anyhow::anyhow!(
+            "worktree: {} is not in a git repository ({e:#})",
+            workdir.display()
+        )
+    })?;
+    let top = PathBuf::from(top);
+    // a project in a subfolder of the repo runs in the same subfolder of the worktree
+    let prefix = git(workdir, &["rev-parse", "--show-prefix"])?;
+    let repo = top.file_name().unwrap_or_default().to_string_lossy();
+    let base = top.parent().unwrap_or(&top).join(format!("{repo}-wt"));
+    Ok((base, prefix))
+}
+
+/// The agent's cwd in the worktree at `path`: the project's subfolder `prefix` of it.
+pub(crate) fn worktree_cwd(path: PathBuf, prefix: &str) -> String {
     let prefix = prefix.trim_end_matches('/');
     let cwd = if prefix.is_empty() {
         path
     } else {
         path.join(prefix)
     };
-    Ok((cwd.to_string_lossy().to_string(), branch))
+    cwd.to_string_lossy().to_string()
 }
 
 /// Removes the worktree only if nothing in it can be lost: plain `git worktree remove` refuses
