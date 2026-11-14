@@ -121,6 +121,8 @@ pub enum Msg {
     ),
     /// a node's answer to `github`, handled by `App::handle_gh`; Err = no daemon
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
+    /// a node's answer to `linear`, handled by `App::handle_linear`; Err = no daemon
+    LinearNode(NodeId, Box<Result<protoagent_core::linear::View, String>>),
     /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
     Daemon(DaemonMsg),
     /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
@@ -554,6 +556,7 @@ impl App {
                 self.handle_key(key, typed, modifiers, latin)
             }
             Msg::GhNode(node, r) => self.handle_gh(node, *r),
+            Msg::LinearNode(node, r) => self.handle_linear(node, *r),
             Msg::Daemon(m) => self.handle_daemon(m),
             Msg::Nav(m) => self.handle_nav(m),
             Msg::Session(m) => self.handle_sessions(m),
@@ -1313,6 +1316,8 @@ mod snapshots {
         snapshots: Vec<protoagent_core::project::ProjectSnapshot>,
         sessions: Vec<protoagent_protocol::SessionInfo>,
         github: protoagent_core::github::View,
+        #[serde(default)]
+        linear: protoagent_core::linear::View,
     }
 
     fn fixture() -> PathBuf {
@@ -1362,6 +1367,16 @@ mod snapshots {
             }
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
+        let items: Vec<protoagent_protocol::LinearItem> = (snapshots.iter())
+            .flat_map(|s| s.artifacts.iter().map(move |x| (&s.path, x)))
+            .filter(|(_, x)| protoagent_core::linear::issue_id(&x.url).is_some())
+            .map(|(dir, x)| protoagent_protocol::LinearItem {
+                dir: dir.clone(),
+                url: x.url.clone(),
+            })
+            .collect();
+        // the node fetches what is due before it answers
+        let linear = client::linear(&mut c, items).expect("linear");
         let live = Live {
             now: crate::data::now_secs(),
             health,
@@ -1369,6 +1384,7 @@ mod snapshots {
             snapshots,
             sessions,
             github,
+            linear,
         };
         let json = serde_json::to_string_pretty(&live).expect("fixture serializes");
         std::fs::create_dir_all(fixture().parent().expect("has a parent")).expect("mkdir");
@@ -1397,7 +1413,8 @@ mod snapshots {
             app.states.insert(st.key(), st);
         }
         let _ = app.handle_daemon(app::DaemonMsg::Sessions(node.clone(), Some(live.sessions)));
-        let _ = app.handle_gh(node, Ok(live.github));
+        let _ = app.handle_gh(node.clone(), Ok(live.github));
+        let _ = app.handle_linear(node, Ok(live.linear));
         app.screen = screen;
         app
     }
@@ -1491,6 +1508,27 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.screen = Screen::Project(p);
         check("project", &app);
+    }
+
+    /// Linear issue links as rows with state and counters: the session with the most of them,
+    /// its Links filter.
+    #[test]
+    fn inspector_linear() {
+        let mut app = live(Screen::Home);
+        let linear = |st: &ProjectState, id: &str| {
+            (st.artifacts_of(id))
+                .filter(|x| protoagent_core::linear::issue_id(&x.url).is_some())
+                .count()
+        };
+        let (p, id) = (app.states.values())
+            .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+            .max_by_key(|(st, a)| (linear(st, &a.id), a.id.clone()))
+            .map(|(st, a)| (st.key(), a.id.clone()))
+            .expect("the fixture has a session");
+        app.selected = Some((p.clone(), SessionKey::local(id)));
+        app.art_filter = Some("link".into());
+        app.screen = Screen::Project(p);
+        check("inspector-linear", &app);
     }
 
     /// The inspector's Activity tab on a real transcript (`tests/fixtures/transcript.jsonl`).

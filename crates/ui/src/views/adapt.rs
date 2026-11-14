@@ -6,7 +6,7 @@ use crate::{Msg, PrMsg, SessionKey, WindowMsg};
 use protoagent_core::github::{Checks, Review, State, Status};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
-use protoagent_ui_lib::components::{Ci, IssueState, IssueView, PrView, SessionView};
+use protoagent_ui_lib::components::{Ci, IssueState, IssueView, LinearView, PrView, SessionView};
 use protoagent_ui_lib::model::{state_since, PrState};
 use std::sync::OnceLock;
 
@@ -97,6 +97,20 @@ pub fn issue_view(s: &Status) -> Option<IssueView> {
         age: data::ago(&s.updated_at),
         comments: s.comments as u32,
     })
+}
+
+/// The row of a Linear issue.
+pub fn linear_view(i: &protoagent_core::linear::Issue) -> LinearView {
+    LinearView {
+        identifier: i.identifier.clone(),
+        title: i.title.clone(),
+        state: i.state.clone(),
+        state_type: i.state_type.clone(),
+        comments: i.comments,
+        children: i.children,
+        children_done: i.children_done,
+        attachments: i.attachments,
+    }
 }
 
 /// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in

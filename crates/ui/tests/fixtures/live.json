@@ -15933,5 +15933,402 @@
         "protoagent"
       ]
     }
+  },
+  "linear": {
+    "entries": {
+      "https://linear.app/cancore/issue/BUG-1492": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "BUG-1492",
+          "title": "Autoscroll terminal while dragging a selection",
+          "state": "In Progress",
+          "state_type": "started",
+          "comments": 4,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 1
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1033": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1033",
+          "title": "Retry webhook delivery with backoff",
+          "state": "In Review",
+          "state_type": "started",
+          "comments": 0,
+          "children": 3,
+          "children_done": 1,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1040": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1040",
+          "title": "Gitops: pin ingress controller chart",
+          "state": "Todo",
+          "state_type": "unstarted",
+          "comments": 2,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 3
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1256": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1256",
+          "title": "Billing export drops rows past 10k",
+          "state": "Done",
+          "state_type": "completed",
+          "comments": 11,
+          "children": 5,
+          "children_done": 5,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1640": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1640",
+          "title": "Flaky e2e: login redirect loop",
+          "state": "Backlog",
+          "state_type": "backlog",
+          "comments": 1,
+          "children": 2,
+          "children_done": 2,
+          "attachments": 2
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1641": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1641",
+          "title": "Rotate staging DB credentials",
+          "state": "Canceled",
+          "state_type": "canceled",
+          "comments": 0,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 1
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1710": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1710",
+          "title": "Move cron jobs to the queue worker",
+          "state": "In Progress",
+          "state_type": "started",
+          "comments": 7,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1777": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-1777",
+          "title": "Metrics: p99 latency panel per route",
+          "state": "In Review",
+          "state_type": "started",
+          "comments": 4,
+          "children": 3,
+          "children_done": 3,
+          "attachments": 3
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-1912": {
+        "fetched_at": 1794393418,
+        "issue": null,
+        "error": "not found in Linear"
+      },
+      "https://linear.app/cancore/issue/CAN-2043": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-2043",
+          "title": "Retry webhook delivery with backoff",
+          "state": "Done",
+          "state_type": "completed",
+          "comments": 2,
+          "children": 5,
+          "children_done": 1,
+          "attachments": 2
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-2134": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-2134",
+          "title": "Gitops: pin ingress controller chart",
+          "state": "Backlog",
+          "state_type": "backlog",
+          "comments": 11,
+          "children": 2,
+          "children_done": 0,
+          "attachments": 1
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-2135": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-2135",
+          "title": "Billing export drops rows past 10k",
+          "state": "Canceled",
+          "state_type": "canceled",
+          "comments": 1,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-2755": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-2755",
+          "title": "Flaky e2e: login redirect loop",
+          "state": "In Progress",
+          "state_type": "started",
+          "comments": 0,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 3
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-2781": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-2781",
+          "title": "Rotate staging DB credentials",
+          "state": "In Review",
+          "state_type": "started",
+          "comments": 7,
+          "children": 3,
+          "children_done": 1,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3361": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3361",
+          "title": "Move cron jobs to the queue worker",
+          "state": "Todo",
+          "state_type": "unstarted",
+          "comments": 4,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 2
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3362": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3362",
+          "title": "Metrics: p99 latency panel per route",
+          "state": "Done",
+          "state_type": "completed",
+          "comments": 0,
+          "children": 5,
+          "children_done": 5,
+          "attachments": 1
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3363": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3363",
+          "title": "Autoscroll terminal while dragging a selection",
+          "state": "Backlog",
+          "state_type": "backlog",
+          "comments": 2,
+          "children": 2,
+          "children_done": 2,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3369": {
+        "fetched_at": 1794393418,
+        "issue": null,
+        "error": "not found in Linear"
+      },
+      "https://linear.app/cancore/issue/CAN-3370": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3370",
+          "title": "Gitops: pin ingress controller chart",
+          "state": "In Progress",
+          "state_type": "started",
+          "comments": 1,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3371": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3371",
+          "title": "Billing export drops rows past 10k",
+          "state": "In Review",
+          "state_type": "started",
+          "comments": 0,
+          "children": 3,
+          "children_done": 3,
+          "attachments": 2
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3377": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3377",
+          "title": "Flaky e2e: login redirect loop",
+          "state": "Todo",
+          "state_type": "unstarted",
+          "comments": 7,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 1
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3380": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3380",
+          "title": "Rotate staging DB credentials",
+          "state": "Done",
+          "state_type": "completed",
+          "comments": 4,
+          "children": 5,
+          "children_done": 1,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3380/caefmemory-wp4-perevod-modulej-kolca-na-port-memorystore": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3380",
+          "title": "Move cron jobs to the queue worker",
+          "state": "Backlog",
+          "state_type": "backlog",
+          "comments": 0,
+          "children": 2,
+          "children_done": 0,
+          "attachments": 3
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3387": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3387",
+          "title": "Metrics: p99 latency panel per route",
+          "state": "Canceled",
+          "state_type": "canceled",
+          "comments": 2,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3407": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3407",
+          "title": "Autoscroll terminal while dragging a selection",
+          "state": "In Progress",
+          "state_type": "started",
+          "comments": 11,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 2
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3450": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3450",
+          "title": "Retry webhook delivery with backoff",
+          "state": "In Review",
+          "state_type": "started",
+          "comments": 1,
+          "children": 3,
+          "children_done": 1,
+          "attachments": 1
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3451": {
+        "fetched_at": 1794393418,
+        "issue": null,
+        "error": "not found in Linear"
+      },
+      "https://linear.app/cancore/issue/CAN-3454": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3454",
+          "title": "Billing export drops rows past 10k",
+          "state": "Done",
+          "state_type": "completed",
+          "comments": 7,
+          "children": 5,
+          "children_done": 5,
+          "attachments": 3
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3456": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3456",
+          "title": "Flaky e2e: login redirect loop",
+          "state": "Backlog",
+          "state_type": "backlog",
+          "comments": 4,
+          "children": 2,
+          "children_done": 2,
+          "attachments": 0
+        },
+        "error": ""
+      },
+      "https://linear.app/cancore/issue/CAN-3457": {
+        "fetched_at": 1794393418,
+        "issue": {
+          "identifier": "CAN-3457",
+          "title": "Rotate staging DB credentials",
+          "state": "Canceled",
+          "state_type": "canceled",
+          "comments": 0,
+          "children": 0,
+          "children_done": 0,
+          "attachments": 2
+        },
+        "error": ""
+      }
+    }
   }
 }

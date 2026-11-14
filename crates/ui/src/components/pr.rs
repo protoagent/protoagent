@@ -29,6 +29,8 @@ pub fn oct_path(name: &str) -> &'static str {
         "skip" => "M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm9.78-2.22-5.5 5.5a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l5.5-5.5a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042Z",
         "person" => "M10.561 8.073a6.005 6.005 0 0 1 3.432 5.142.75.75 0 1 1-1.498.07 4.5 4.5 0 0 0-8.99 0 .75.75 0 0 1-1.498-.07 6.004 6.004 0 0 1 3.431-5.142 3.999 3.999 0 1 1 5.123 0ZM10.5 5a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z",
         "sync" => "M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25v3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z",
+        "paperclip" => "M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 .795.315 1.551.88 2.116.567.567 1.333.89 2.126.89.79 0 1.548-.321 2.116-.89l5.48-5.48a.75.75 0 0 1 1.061 1.06l-5.48 5.48a4.492 4.492 0 0 1-3.177 1.33c-1.2 0-2.345-.487-3.187-1.33a4.483 4.483 0 0 1-1.32-3.177c0-1.195.475-2.341 1.32-3.186l5.83-5.83a3.25 3.25 0 0 1 5.553 2.297c0 .863-.343 1.691-.953 2.301L7.439 12.39c-.375.377-.884.59-1.416.593a1.998 1.998 0 0 1-1.412-.593 1.992 1.992 0 0 1 0-2.828l5.48-5.48a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-5.48 5.48a.492.492 0 0 0 0 .707.499.499 0 0 0 .352.154.51.51 0 0 0 .356-.154l5.833-5.827a1.755 1.755 0 0 0 0-2.481Z",
+        "issue-tracks" => "M1.5 8a6.5 6.5 0 0 1 13 0A.75.75 0 0 0 16 8a8 8 0 1 0-8 8 .75.75 0 0 0 0-1.5A6.5 6.5 0 0 1 1.5 8Z M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm1.5 1.75a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1-.75-.75Zm2.75 2.25a.75.75 0 0 0 0 1.5h3a.75.75 0 0 0 0-1.5h-3Z",
         _ => "",
     }
 }
@@ -184,7 +186,12 @@ fn review<'a, M: 'a>(s: PrState) -> Option<Element<'a, M>> {
 }
 
 fn comments<'a, M: 'a>(n: u32) -> Element<'a, M> {
-    row![oi("comment", FG_3, ICON_M), t(n.to_string(), T_META, FG_3)]
+    counter("comment", n.to_string())
+}
+
+/// A muted octicon and its number: the counters on the right of a row.
+fn counter<'a, M: 'a>(icon: &'static str, n: String) -> Element<'a, M> {
+    row![oi(icon, FG_3, ICON_M), t(n, T_META, FG_3)]
         .spacing(SP1)
         .align_y(Alignment::Center)
         .into()
@@ -242,6 +249,63 @@ pub fn issue_row<'a, M: Clone + 'a>(v: &IssueView, press: M) -> Element<'a, M> {
         fit(v.title.clone(), T_BODY, FG, SANS),
         Some(fit(issue_meta(v), T_META, FG_3, MONO)),
         right,
+        press,
+    )
+}
+
+// ── LinearRow ──
+
+/// What a Linear issue row shows (`core::linear::Issue`).
+#[derive(Debug, Clone)]
+pub struct LinearView {
+    /// "CAN-3361"
+    pub identifier: String,
+    pub title: String,
+    /// workflow state name: "In Progress"
+    pub state: String,
+    /// triage | backlog | unstarted | started | completed | canceled
+    pub state_type: String,
+    pub comments: u32,
+    pub children: u32,
+    pub children_done: u32,
+    pub attachments: u32,
+}
+
+/// A Linear issue as a list row: state icon, title, then "CAN-3361 · In Progress" with the
+/// sub-issue, attachment and comment counters that are not zero. Drawn in the issue row's
+/// icons and colours, so both trackers read the same.
+pub fn linear_row<'a, M: Clone + 'a>(v: &LinearView, press: M) -> Element<'a, M> {
+    let icon = match v.state_type.as_str() {
+        "started" => oi("issue-opened", GH_OPEN, ICON_L),
+        "completed" => oi("issue-closed", GH_MERGED, ICON_L),
+        "canceled" => oi("skip", GH_DRAFT, ICON_L),
+        _ => oi("issue-opened", GH_DRAFT, ICON_L),
+    };
+    let meta = match v.state.is_empty() {
+        true => v.identifier.clone(),
+        false => format!("{} · {}", v.identifier, v.state),
+    };
+    // counters on the meta line: the title keeps the whole width of a narrow inspector
+    let mut sub = row![fit(meta, T_META, FG_3, MONO)]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
+    if v.children > 0 {
+        sub = sub.push(counter(
+            "issue-tracks",
+            format!("{}/{}", v.children_done, v.children),
+        ));
+    }
+    if v.attachments > 0 {
+        sub = sub.push(counter("paperclip", v.attachments.to_string()));
+    }
+    if v.comments > 0 {
+        sub = sub.push(comments(v.comments));
+    }
+    super::blocks::list_row(
+        icon,
+        fit(v.title.clone(), T_BODY, FG, SANS),
+        Some(sub.into()),
+        space::horizontal().width(0).into(),
         press,
     )
 }

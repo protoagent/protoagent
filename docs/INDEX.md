@@ -35,6 +35,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `pipeline/` — `spec.rs` (TOML конвейера), `run.rs` (`run.json`), `next.rs` (чистая функция
   перехода), `trust.rs` (доверие командам), `metrics.rs`
 - `github/` — `auth`, `query` (пакетный GraphQL + кэш), `status`, `poller`, `actions` (merge, лог CI), `target`
+- `linear.rs` — статус задач Linear по ссылкам-артефактам (ключ — `LINEAR_API_KEY` в `<проект>/.env.proto`)
 - `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель)
 
 **daemon** (`crates/daemon/src/`)

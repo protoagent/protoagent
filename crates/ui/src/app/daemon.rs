@@ -42,6 +42,8 @@ pub struct NodeView {
     pub notify_seen: HashMap<String, notify::Seen>,
     /// GitHub as the node sees it, with its own token (`app/gh.rs`)
     pub gh: Gh,
+    /// Linear issues as the node sees them, with each project's key (`app/gh.rs`)
+    pub linear: super::gh::Linear,
     /// the last project generation the watch pushed; None — the daemon is down or too old to
     /// push it, so its projects are polled every tick
     pub projects_gen: Option<u64>,
