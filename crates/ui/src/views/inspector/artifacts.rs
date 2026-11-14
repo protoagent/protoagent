@@ -1,6 +1,7 @@
 //! Artifacts tab: kind filter chips, the PR block and the other artifacts as rows.
 
 use super::error::{error_block, tail_key};
+use super::preview;
 use super::prs::{pr_area, pr_section, reviewer};
 use super::*;
 use iced::widget::column;
@@ -144,8 +145,9 @@ pub(super) fn artifacts<'a>(
         col = pr_section(col, "Closed", &list, &session);
     }
     let node = &p.key().node;
+    let project = p.key().path.clone();
     for x in others.iter().filter(|x| show(&x.kind)) {
-        col = col.push(art_row(app, node, x));
+        col = col.push(art_row(app, node, x, &project));
     }
     // the PR block already names the problem when there is nothing else to show
     let gh = app.gh(node);
@@ -156,7 +158,7 @@ pub(super) fn artifacts<'a>(
 }
 
 /// A non-PR artifact (or a PR / issue that is not a session PR) as a row.
-fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact) -> El<'a> {
+fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact, project: &str) -> El<'a> {
     let icon = ART_KINDS
         .iter()
         .find(|(k, ..)| *k == x.kind)
@@ -190,11 +192,9 @@ fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact) -> El<'a> 
         };
         return link_row(icon, id.to_string(), Some(sub), &x.url);
     }
-    if x.url.starts_with("http") {
-        let rest = x.url.split_once("://").map_or(x.url.as_str(), |(_, r)| r);
-        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let sub = (!path.is_empty()).then(|| format!("/{path}"));
-        return link_row(icon, host.to_string(), sub, &x.url);
+    if let Some(pv) = preview::describe(&x.url, project) {
+        let fav = crate::app::favicon_host(&x.url).and_then(|h| app.favicons.get(h)?.as_ref());
+        return preview::row(&pv, fav, &x.url);
     }
     list_row(
         t(icon, T_BODY, FG_2).into(),

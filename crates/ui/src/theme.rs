@@ -91,6 +91,8 @@ pub const MARK: f32 = 12.0;
 pub const ICON_S: f32 = 16.0;
 pub const ICON_M: f32 = 18.0;
 pub const ICON_L: f32 = 20.0;
+/// tile of a link or file row: a site icon (`ICON_S`), a host initial or a file extension
+pub const BADGE: f32 = 26.0;
 /// glyph of a header icon button (`H_CTL` box)
 pub const ICON_BTN: f32 = 20.0;
 /// glyph of an icon button below the header (`H_CTL_S` box)
