@@ -179,6 +179,17 @@ fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact) -> El<'a> 
         };
         return link_row(icon, r, Some(sub), &x.url);
     }
+    if let Some(id) = protoagent_core::linear::issue_id(&x.url) {
+        let open = Msg::Window(WindowMsg::OpenUrl(x.url.clone()));
+        let sub = match app.node(node).linear.entries.get(&x.url) {
+            Some(e) => match &e.issue {
+                Some(i) => return linear_row(&adapt::linear_view(i), open),
+                None => e.error.clone(),
+            },
+            None => "loading…".into(),
+        };
+        return link_row(icon, id.to_string(), Some(sub), &x.url);
+    }
     if x.url.starts_with("http") {
         let rest = x.url.split_once("://").map_or(x.url.as_str(), |(_, r)| r);
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));

@@ -342,6 +342,13 @@ pub enum Request {
         #[serde(default)]
         focused: bool,
     },
+    /// Linear issue status computed by the node (`core::linear::View`): each item's URL with the
+    /// `LINEAR_API_KEY` of its project's `.env.proto`. No key ever crosses the protocol.
+    /// An old daemon rejects it.
+    Linear {
+        #[serde(default)]
+        items: Vec<LinearItem>,
+    },
     /// What a PR action needs, read fresh by the node (`core::github::PrDetail`).
     GithubPr {
         url: String,
@@ -642,6 +649,13 @@ pub struct AssignmentPatch {
 pub struct GithubHead {
     pub cwd: String,
     pub branch: String,
+}
+
+/// A Linear issue link in [`Request::Linear`] and the project directory whose key reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearItem {
+    pub dir: String,
+    pub url: String,
 }
 
 /// A frame on a [`Request::Watch`] connection: the full session list, not a diff.

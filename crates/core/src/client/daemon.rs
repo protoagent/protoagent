@@ -117,6 +117,18 @@ pub fn github(
     )
 }
 
+/// Linear issue status computed by the node; see `Request::Linear`. A daemon older than that
+/// request answers with no entries: the links stay plain.
+pub fn linear(
+    conn: &mut Connection,
+    items: Vec<protoagent_protocol::LinearItem>,
+) -> Result<crate::linear::View> {
+    match call_as(conn, &Request::Linear { items }) {
+        Err(e) if protoagent_protocol::is_unknown_request(&e) => Ok(Default::default()),
+        r => r,
+    }
+}
+
 /// The PR's merge / CI details, read fresh by the node.
 pub fn github_pr(conn: &mut Connection, url: &str) -> Result<crate::github::PrDetail> {
     call_as(conn, &Request::GithubPr { url: url.into() })

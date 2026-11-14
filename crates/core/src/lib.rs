@@ -20,6 +20,7 @@ pub mod client;
 pub mod detect;
 pub mod extract;
 pub mod github;
+pub mod linear;
 pub mod menu;
 pub mod paths;
 pub mod pipeline;

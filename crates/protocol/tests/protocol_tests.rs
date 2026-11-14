@@ -232,6 +232,24 @@ fn machine_wire_shape() {
 }
 
 #[test]
+fn linear_request_wire_shape() {
+    let v = serde_json::to_value(Request::Linear {
+        items: vec![protoagent_protocol::LinearItem {
+            dir: "/p".into(),
+            url: "https://linear.app/w/issue/CAN-1".into(),
+        }],
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "linear",
+            "items": [{"dir": "/p", "url": "https://linear.app/w/issue/CAN-1"}]})
+    );
+    let w: WireRequest = serde_json::from_str(r#"{"id":5,"action":"linear"}"#).unwrap();
+    assert!(matches!(w.action, Request::Linear { ref items } if items.is_empty()));
+}
+
+#[test]
 fn github_requests_wire_shape() {
     let v = serde_json::to_value(Request::Github {
         urls: vec!["https://github.com/o/r/pull/1".into()],
