@@ -17,6 +17,10 @@ impl Manager {
         start: bool,
         fork_from: Option<String>,
     ) -> anyhow::Result<Assignment> {
+        // before the file and worktree exist: a refused start would leave them behind
+        if start || fork_from.is_some() {
+            self.refuse_if_halted()?;
+        }
         let a = self.assignment_create(workdir, spec, None)?;
         match (start, fork_from) {
             // the fork gets its own id later — discovery writes it into the assignment

@@ -262,6 +262,14 @@ impl Manager {
         Ok(())
     }
 
+    /// An error while all work is halted (`halt`).
+    pub(crate) fn refuse_if_halted(&self) -> anyhow::Result<()> {
+        if protoagent_core::paths::halted_file(&self.reg.home).exists() {
+            anyhow::bail!("all work is halted: resume it to start sessions");
+        }
+        Ok(())
+    }
+
     /// Halt on: no session starts until it is off (the `halted` file, so it outlives the
     /// daemon) and every running one is stopped, all at once. Off: sessions start again.
     pub fn halt(&self, on: bool) -> anyhow::Result<()> {

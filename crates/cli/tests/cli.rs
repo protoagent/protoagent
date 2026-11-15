@@ -228,6 +228,38 @@ fn new_ls_rm_round_trip() {
 }
 
 #[test]
+fn halt_blocks_new_until_off() {
+    let mut t = Cleanup::new("halt");
+    t.init_project();
+    t.start_daemon();
+    let proj = t.proj();
+
+    let out = t.run(&proj, &["halt", "on"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).starts_with("halted:"),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = t.run(&proj, &["new", "-a", "fake", "-n", "job", "--no-attach"]);
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("halted"),
+        "{}",
+        text(&out.stderr)
+    );
+    // refused before the assignment is written
+    let out = t.run(&proj, &["ls", "--json"]);
+    assert_eq!(text(&out.stdout).trim(), "[]");
+
+    let out = t.run(&proj, &["halt", "off"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "running: sessions can start\n");
+    let out = t.run(&proj, &["halt"]);
+    assert_eq!(text(&out.stdout), "running: sessions can start\n");
+}
+
+#[test]
 fn new_outside_a_project_fails() {
     let t = Cleanup::new("noproj");
     let proj = t.proj();

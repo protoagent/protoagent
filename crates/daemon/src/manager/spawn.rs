@@ -13,9 +13,7 @@ impl Manager {
         fork_from: Option<&str>,
     ) -> anyhow::Result<SessionInfo> {
         // every caller holds `spawn_lock`, as `halt` does while it writes the file
-        if protoagent_core::paths::halted_file(&self.reg.home).exists() {
-            anyhow::bail!("all work is halted: resume it to start sessions");
-        }
+        self.refuse_if_halted()?;
         if let Ok(s) = self.reg.get(name) {
             if s.status() == Status::Running {
                 anyhow::bail!("session \"{name}\" already running");
