@@ -65,6 +65,8 @@ pub struct Session {
     pub scope: Mutex<Option<(i32, PathBuf)>>,
     /// the loop scan of the transcript and the `(mtime, len)` it was read at (watchdog)
     pub loop_scan: Mutex<Option<(LoopKey, protoagent_core::stats::LoopScan)>>,
+    /// a hash of the transcript's artifacts as the watchdog last saw them; 0 = not seen yet
+    pub arts_sig: AtomicU64,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
     /// the profile's `detect.dir` template: where Claude keeps this session's transcript
@@ -111,6 +113,7 @@ impl Session {
             disk_write: AtomicU64::default(),
             scope: Mutex::new(None),
             loop_scan: Mutex::new(None),
+            arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),

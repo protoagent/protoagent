@@ -83,7 +83,8 @@ attach  {name, after_off}            // коннект → поток вывод
 раз в секунду); одинаковый список не повторяется, кроме heartbeat через 5с после последней записи.
 
 `SessionsUpdate.projects_gen` (optional, since #146): a counter the daemon bumps on every
-assignment request, discovery write, new artifact and session-registry change. The UI reloads
+assignment request, discovery write, new artifact (PTY output, or a change in a live
+session's transcript artifacts, checked by the watchdog every 2 s) and session-registry change. The UI reloads
 projects only when it moves, plus a 30 s safety reload while focused. Backward compatible: an
 old client ignores the field; a new client of an old daemon sees no field and polls every 2 s.
 The counter restarts with the daemon; the client compares per watch connection.
