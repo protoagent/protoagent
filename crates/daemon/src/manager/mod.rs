@@ -29,6 +29,7 @@ pub struct Manager {
     pub(crate) assign_lock: Arc<Mutex<std::collections::HashSet<(PathBuf, String)>>>,
     /// GitHub poller: this node's token, cache and intervals (`Request::Github`)
     pub github: Mutex<protoagent_core::github::Poller>,
+    pub linear: Mutex<protoagent_core::linear::Poller>,
     /// queue of the pipeline engine thread (`pipelines.rs`)
     pub(crate) engine: crate::pipelines::Queue,
     /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
@@ -46,6 +47,7 @@ impl Manager {
             spawn_lock: Mutex::new(()),
             assign_lock: Arc::default(),
             github: Mutex::default(),
+            linear: Mutex::default(),
             engine: Default::default(),
             watch_cache: Mutex::default(),
         }

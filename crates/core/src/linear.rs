@@ -1,0 +1,390 @@
+//! Live status of Linear issues linked from sessions: title, workflow state, comments,
+//! sub-issues and attachments, fetched by the node with one batched GraphQL query per
+//! project key. The key is `LINEAR_API_KEY` in `<project>/.env.proto`; it stays in this
+//! process: never logged, never sent to clients. Blocking: call off the UI thread.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// The file a project keeps protoagent's own secrets in, apart from the project's `.env`.
+pub const ENV_FILE: &str = ".env.proto";
+pub const KEY_VAR: &str = "LINEAR_API_KEY";
+/// An entry is fetched again after this many seconds.
+/// ponytail: one fixed interval; GitHub's `plan` if the API budget gets tight.
+const TTL: u64 = 60;
+/// Cache entries not refreshed for this long are dropped: no client shows them.
+const IDLE: u64 = 3600;
+/// Aliases per query: each issue lists up to 100 comments, children and attachments, and
+/// Linear caps a query's complexity.
+const MAX_ALIASES: usize = 20;
+
+/// One issue as Linear reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    /// "CAN-3361"
+    pub identifier: String,
+    pub title: String,
+    /// workflow state name: "In Progress"
+    pub state: String,
+    /// triage | backlog | unstarted | started | completed | canceled
+    pub state_type: String,
+    pub comments: u32,
+    pub children: u32,
+    /// sub-issues completed or canceled
+    pub children_done: u32,
+    pub attachments: u32,
+}
+
+/// The status of one issue URL: the issue, or why there is none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// unix seconds; 0 = never fetched (an error made up without asking Linear)
+    #[serde(default)]
+    pub fetched_at: u64,
+    #[serde(default)]
+    pub issue: Option<Issue>,
+    /// empty = fine
+    #[serde(default)]
+    pub error: String,
+}
+
+/// The answer of `poll`: an entry per asked URL that has one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    #[serde(default)]
+    pub entries: BTreeMap<String, Entry>,
+}
+
+/// The node's cache: one per daemon, in memory (refetched after a restart).
+#[derive(Default)]
+pub struct Poller {
+    cache: BTreeMap<String, Entry>,
+    /// a fetch in flight: other polls answer from the cache
+    busy: bool,
+}
+
+/// The identifier of a Linear issue URL: `https://linear.app/<ws>/issue/CAN-3361[/slug]`.
+pub fn issue_id(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://linear.app/")
+        .or_else(|| url.strip_prefix("http://linear.app/"))?;
+    let mut parts = rest.split(['/', '?', '#']);
+    let (_ws, kind, id) = (parts.next()?, parts.next()?, parts.next()?);
+    let (team, num) = id.split_once('-')?;
+    let ok = kind == "issue"
+        && !team.is_empty()
+        && team.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit());
+    ok.then_some(id)
+}
+
+/// `KEY_VAR` from the text of an env file: `KEY=value`, optional `export `, optional quotes.
+pub fn key_from(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let l = l.trim();
+        let l = l.strip_prefix("export ").unwrap_or(l);
+        let (k, v) = l.split_once('=')?;
+        if k.trim() != KEY_VAR {
+            return None;
+        }
+        let v = v.trim();
+        let v = v
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(v);
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+fn project_key(dir: &str) -> Option<String> {
+    key_from(&std::fs::read_to_string(Path::new(dir).join(ENV_FILE)).ok()?)
+}
+
+/// Answers from the cache after refreshing what is due: `items` are (project dir, issue URL);
+/// each project's URLs are fetched with that project's key. Blocks for the network; the lock
+/// is not held meanwhile, and only one refresh runs at a time.
+pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearItem]) -> View {
+    let now = crate::time::unix_now();
+    let mut out = View::default();
+    // URLs due, grouped by key; a project without a key answers right away
+    let mut due: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let start = {
+        let mut g = p.lock().unwrap();
+        for it in items {
+            let Some(id) = issue_id(&it.url) else {
+                continue;
+            };
+            let fresh = g.cache.get(&it.url).filter(|e| now < e.fetched_at + TTL);
+            if fresh.is_some() || g.busy {
+                if let Some(e) = g.cache.get(&it.url) {
+                    out.entries.insert(it.url.clone(), e.clone());
+                }
+                continue;
+            }
+            match project_key(&it.dir) {
+                Some(k) => due
+                    .entry(k)
+                    .or_default()
+                    .push((it.url.clone(), id.to_string())),
+                None => {
+                    let error = format!("no {KEY_VAR} in {}/{ENV_FILE}", it.dir);
+                    out.entries.insert(
+                        it.url.clone(),
+                        Entry {
+                            error,
+                            ..Entry::default()
+                        },
+                    );
+                }
+            }
+        }
+        g.busy = !due.is_empty();
+        g.busy
+    };
+    if !start {
+        return out;
+    }
+    let mut got = Vec::new();
+    for (key, list) in &due {
+        for chunk in list.chunks(MAX_ALIASES) {
+            got.extend(fetch(key, chunk, now));
+        }
+    }
+    let mut g = p.lock().unwrap();
+    g.busy = false;
+    for (url, e) in got {
+        out.entries.insert(url.clone(), e.clone());
+        g.cache.insert(url, e);
+    }
+    // bounded by idle time: an issue no client asked about for an hour is dropped
+    g.cache.retain(|_, e| now < e.fetched_at + IDLE);
+    out
+}
+
+/// The GraphQL query for `(url, identifier)` pairs: alias `iN` for the N-th.
+pub fn query(chunk: &[(String, String)]) -> String {
+    let mut q = String::from("query {");
+    for (i, (_, id)) in chunk.iter().enumerate() {
+        // `id` passed `issue_id`: letters, digits and one '-', safe inside quotes
+        q.push_str(&format!(
+            " i{i}: issue(id: \"{id}\") {{ identifier title state {{ name type }} \
+             comments(first: 100) {{ nodes {{ id }} }} \
+             children(first: 100) {{ nodes {{ state {{ type }} }} }} \
+             attachments(first: 100) {{ nodes {{ id }} }} }}"
+        ));
+    }
+    q.push_str(" }");
+    q
+}
+
+/// One query for `chunk`; every URL gets an entry, a failed request gives each the error.
+fn fetch(key: &str, chunk: &[(String, String)], now: u64) -> Vec<(String, Entry)> {
+    let r = post(key, &query(chunk)).and_then(|body| parse(&body, chunk.len()));
+    chunk
+        .iter()
+        .enumerate()
+        .map(|(i, (url, _))| {
+            let e = match &r {
+                Ok(v) => match &v[i] {
+                    Ok(issue) => Entry {
+                        fetched_at: now,
+                        issue: Some(issue.clone()),
+                        error: String::new(),
+                    },
+                    Err(error) => Entry {
+                        fetched_at: now,
+                        issue: None,
+                        error: error.clone(),
+                    },
+                },
+                Err(error) => Entry {
+                    fetched_at: now,
+                    issue: None,
+                    error: error.clone(),
+                },
+            };
+            (url.clone(), e)
+        })
+        .collect()
+}
+
+fn post(key: &str, query: &str) -> Result<String, String> {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .user_agent("protoagent")
+            .build()
+            .into()
+    });
+    let body = serde_json::json!({ "query": query }).to_string();
+    let mut resp = AGENT
+        .post("https://api.linear.app/graphql")
+        // a personal API key goes as is, without "Bearer"
+        .header("Authorization", key)
+        .content_type("application/json")
+        .send(body)
+        .map_err(|e| format!("Linear is unreachable: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Linear is unreachable: {e}"))?;
+    match status {
+        200 => Ok(text),
+        // Linear answers a bad key with 400 and an "authentication" error
+        400 | 401 if text.to_ascii_lowercase().contains("authentication") => {
+            Err(format!("Linear rejected {KEY_VAR}"))
+        }
+        s => Err(format!("Linear: HTTP {s}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct StateRaw {
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct Child {
+    state: StateRaw,
+}
+
+#[derive(Deserialize)]
+struct IssueRaw {
+    identifier: String,
+    title: String,
+    state: StateRaw,
+    comments: Nodes<serde::de::IgnoredAny>,
+    children: Nodes<Child>,
+    attachments: Nodes<serde::de::IgnoredAny>,
+}
+
+/// The issues of a response to `query` with `n` aliases; an alias with no data is "not found".
+pub fn parse(body: &str, n: usize) -> Result<Vec<Result<Issue, String>>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Linear: bad response: {e}"))?;
+    let data = match v.get("data") {
+        Some(d) if d.is_object() => d,
+        _ => {
+            let msg = v["errors"][0]["message"].as_str().unwrap_or("no data");
+            return Err(format!("Linear: {msg}"));
+        }
+    };
+    Ok((0..n)
+        .map(|i| {
+            let raw = data
+                .get(format!("i{i}"))
+                .filter(|x| !x.is_null())
+                .ok_or_else(|| "not found in Linear".to_string())?;
+            let r: IssueRaw = serde_json::from_value(raw.clone())
+                .map_err(|e| format!("Linear: bad issue: {e}"))?;
+            let done = |c: &&Child| matches!(c.state.kind.as_str(), "completed" | "canceled");
+            Ok(Issue {
+                identifier: r.identifier,
+                title: r.title,
+                state: r.state.name,
+                state_type: r.state.kind,
+                comments: r.comments.nodes.len() as u32,
+                children: r.children.nodes.len() as u32,
+                children_done: r.children.nodes.iter().filter(done).count() as u32,
+                attachments: r.attachments.nodes.len() as u32,
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_id_takes_linear_issue_urls_only() {
+        let id = issue_id;
+        assert_eq!(
+            id("https://linear.app/cancore/issue/CAN-3361"),
+            Some("CAN-3361")
+        );
+        assert_eq!(
+            id("https://linear.app/cancore/issue/CAN-3361/fix-the-thing?x=1"),
+            Some("CAN-3361")
+        );
+        assert_eq!(id("https://linear.app/cancore/project/CAN-1"), None);
+        assert_eq!(id("https://linear.app/cancore/issue/CAN-x"), None);
+        assert_eq!(id("https://linear.app/cancore/issue/C\"N-1"), None);
+        assert_eq!(id("https://github.com/o/r/issues/1"), None);
+    }
+
+    #[test]
+    fn key_from_reads_plain_exported_and_quoted_values() {
+        assert_eq!(
+            key_from("A=1\nLINEAR_API_KEY=lin_x\n").as_deref(),
+            Some("lin_x")
+        );
+        assert_eq!(
+            key_from("export LINEAR_API_KEY=\"lin_y\"").as_deref(),
+            Some("lin_y")
+        );
+        assert_eq!(key_from("LINEAR_API_KEY='lin_z'").as_deref(), Some("lin_z"));
+        assert_eq!(key_from("LINEAR_API_KEY=\nOTHER=1"), None);
+        assert_eq!(key_from("# LINEAR_API_KEY=lin_x"), None);
+    }
+
+    #[test]
+    fn parse_counts_and_reports_missing_aliases() {
+        let body = r#"{"data": {
+            "i0": {"identifier": "CAN-1", "title": "Fix it",
+                   "state": {"name": "In Progress", "type": "started"},
+                   "comments": {"nodes": [{"id": "a"}, {"id": "b"}]},
+                   "children": {"nodes": [{"state": {"type": "completed"}},
+                                          {"state": {"type": "started"}},
+                                          {"state": {"type": "canceled"}}]},
+                   "attachments": {"nodes": [{"id": "c"}]}},
+            "i1": null},
+            "errors": [{"message": "Entity not found", "path": ["i1"]}]}"#;
+        let v = parse(body, 2).unwrap();
+        assert_eq!(
+            v[0],
+            Ok(Issue {
+                identifier: "CAN-1".into(),
+                title: "Fix it".into(),
+                state: "In Progress".into(),
+                state_type: "started".into(),
+                comments: 2,
+                children: 3,
+                children_done: 2,
+                attachments: 1,
+            })
+        );
+        assert_eq!(v[1], Err("not found in Linear".into()));
+        let bad = parse(r#"{"errors": [{"message": "Authentication required"}]}"#, 1);
+        assert_eq!(bad, Err("Linear: Authentication required".into()));
+    }
+
+    #[test]
+    fn a_project_without_a_key_answers_without_asking_linear() {
+        let dir = std::env::temp_dir().join(format!("pa-linear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://linear.app/w/issue/CAN-1".to_string();
+        let items = [protoagent_protocol::LinearItem {
+            dir: dir.to_string_lossy().into(),
+            url: url.clone(),
+        }];
+        let v = poll(&std::sync::Mutex::default(), &items);
+        let e = &v.entries[&url];
+        assert!(e.error.contains(".env.proto"), "{}", e.error);
+        assert_eq!(e.fetched_at, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -313,6 +313,9 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             &heads,
             focused,
         )),
+        Request::Linear { items } => {
+            json_ok(protoagent_core::linear::poll(&manager.linear, &items))
+        }
         Request::GithubPr { url } => {
             gh_answer(with_github(manager, |c| github::pr_detail(c, &url)))
         }

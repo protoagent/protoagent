@@ -121,6 +121,10 @@ pub enum Msg {
     ),
     /// a node's answer to `github`, handled by `App::handle_gh`; Err = no daemon
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
+    /// a site icon fetched or read from its cache, `App::handle_favicon`
+    Favicon(String, Option<app::favicon::Icon>),
+    /// a node's answer to `linear`, handled by `App::handle_linear`; Err = no daemon
+    LinearNode(NodeId, Box<Result<protoagent_core::linear::View, String>>),
     /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
     Daemon(DaemonMsg),
     /// home and projects: open, load, init, pick a folder; handled by `App::handle_nav`
@@ -220,6 +224,8 @@ pub struct App {
     /// transcript turns by session, for the inspector's Activity tab
     pub activity: HashMap<SessionKey, ActivityFeed>,
     pub art_filter: Option<String>,
+    /// site icons of link artifacts by host; None = the site has none (`app/favicon.rs`)
+    pub favicons: HashMap<String, Option<app::favicon::Icon>>,
     /// inspector PR groups shown in full
     pub insp_open: Vec<protoagent_ui_lib::model::PrState>,
     /// screen tail of the inspected errored session: (run key, lines)
@@ -282,6 +288,7 @@ impl Default for App {
             inspector_tab: InspectorTab::default(),
             activity: HashMap::new(),
             art_filter: None,
+            favicons: HashMap::new(),
             insp_open: Vec::new(),
             prs: app::PrsUi::default(),
             insp_tail: Default::default(),
@@ -501,6 +508,7 @@ impl App {
             task = Task::batch([
                 task,
                 self.gh_poll(),
+                self.favicon_poll(),
                 self.fleet_tick(),
                 self.insp_tail_poll(),
                 self.activity_poll(),
@@ -554,6 +562,8 @@ impl App {
                 self.handle_key(key, typed, modifiers, latin)
             }
             Msg::GhNode(node, r) => self.handle_gh(node, *r),
+            Msg::Favicon(host, bytes) => self.handle_favicon(host, bytes),
+            Msg::LinearNode(node, r) => self.handle_linear(node, *r),
             Msg::Daemon(m) => self.handle_daemon(m),
             Msg::Nav(m) => self.handle_nav(m),
             Msg::Session(m) => self.handle_sessions(m),
@@ -1313,6 +1323,8 @@ mod snapshots {
         snapshots: Vec<protoagent_core::project::ProjectSnapshot>,
         sessions: Vec<protoagent_protocol::SessionInfo>,
         github: protoagent_core::github::View,
+        #[serde(default)]
+        linear: protoagent_core::linear::View,
     }
 
     fn fixture() -> PathBuf {
@@ -1362,6 +1374,16 @@ mod snapshots {
             }
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
+        let items: Vec<protoagent_protocol::LinearItem> = (snapshots.iter())
+            .flat_map(|s| s.artifacts.iter().map(move |x| (&s.path, x)))
+            .filter(|(_, x)| protoagent_core::linear::issue_id(&x.url).is_some())
+            .map(|(dir, x)| protoagent_protocol::LinearItem {
+                dir: dir.clone(),
+                url: x.url.clone(),
+            })
+            .collect();
+        // the node fetches what is due before it answers
+        let linear = client::linear(&mut c, items).expect("linear");
         let live = Live {
             now: crate::data::now_secs(),
             health,
@@ -1369,6 +1391,7 @@ mod snapshots {
             snapshots,
             sessions,
             github,
+            linear,
         };
         let json = serde_json::to_string_pretty(&live).expect("fixture serializes");
         std::fs::create_dir_all(fixture().parent().expect("has a parent")).expect("mkdir");
@@ -1397,7 +1420,8 @@ mod snapshots {
             app.states.insert(st.key(), st);
         }
         let _ = app.handle_daemon(app::DaemonMsg::Sessions(node.clone(), Some(live.sessions)));
-        let _ = app.handle_gh(node, Ok(live.github));
+        let _ = app.handle_gh(node.clone(), Ok(live.github));
+        let _ = app.handle_linear(node, Ok(live.linear));
         app.screen = screen;
         app
     }
@@ -1491,6 +1515,97 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.screen = Screen::Project(p);
         check("project", &app);
+    }
+
+    /// A 32 px PNG site icon: an opaque `rgb` disc on transparency.
+    fn icon_png(rgb: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+            let (dx, dy) = (x as i32 - 16, y as i32 - 16);
+            match dx * dx + dy * dy < 14 * 14 {
+                true => image::Rgba([rgb[0], rgb[1], rgb[2], 255]),
+                false => image::Rgba([0, 0, 0, 0]),
+            }
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png)
+            .expect("PNG encodes");
+        out.into_inner()
+    }
+
+    /// Site icons without the network: a dark silhouette for `dark` hosts (a light tile), a
+    /// bright one for the rest of the hosts in `hosts`.
+    fn fake_favicons(app: &mut App, hosts: &[&str], dark: &[&str]) {
+        for h in hosts {
+            let rgb = if dark.contains(h) {
+                [20, 20, 24]
+            } else {
+                [90, 160, 240]
+            };
+            let _ = app.handle_favicon(h.to_string(), app::favicon::decode(&icon_png(rgb)));
+        }
+    }
+
+    /// Link and file artifacts: the session with the most of them, each kind's filter.
+    #[test]
+    fn inspector_links_files() {
+        let mut app = live(Screen::Home);
+        let n = |st: &ProjectState, id: &str| {
+            (st.artifacts_of(id))
+                .filter(|x| x.kind == "link" || x.kind == "file")
+                .count()
+        };
+        let (p, id) = (app.states.values())
+            .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+            .max_by_key(|(st, a)| (n(st, &a.id), a.id.clone()))
+            .map(|(st, a)| (st.key(), a.id.clone()))
+            .expect("the fixture has a session");
+        app.selected = Some((p.clone(), SessionKey::local(id)));
+        app.screen = Screen::Project(p);
+        app.art_filter = Some("file".into());
+        check("inspector-files", &app);
+        // links: the session with the most different sites
+        let hosts = |st: &ProjectState, id: &str| {
+            let mut h: Vec<&str> = (st.artifacts_of(id))
+                .filter(|x| x.kind == "link")
+                .filter_map(|x| app::favicon_host(&x.url))
+                .collect();
+            h.sort();
+            h.dedup();
+            h.len()
+        };
+        let (p, id) = (app.states.values())
+            .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+            .max_by_key(|(st, a)| (hosts(st, &a.id), a.id.clone()))
+            .map(|(st, a)| (st.key(), a.id.clone()))
+            .expect("the fixture has a session");
+        // a dark icon, a bright one, and a host without an icon (its initial)
+        fake_favicons(&mut app, &["upd.dev", "aident.ai"], &["upd.dev"]);
+        app.selected = Some((p.clone(), SessionKey::local(id)));
+        app.screen = Screen::Project(p);
+        app.art_filter = Some("link".into());
+        check("inspector-links", &app);
+    }
+
+    /// Linear issue links as rows with state and counters: the session with the most of them,
+    /// its Links filter.
+    #[test]
+    fn inspector_linear() {
+        let mut app = live(Screen::Home);
+        let linear = |st: &ProjectState, id: &str| {
+            (st.artifacts_of(id))
+                .filter(|x| protoagent_core::linear::issue_id(&x.url).is_some())
+                .count()
+        };
+        let (p, id) = (app.states.values())
+            .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+            .max_by_key(|(st, a)| (linear(st, &a.id), a.id.clone()))
+            .map(|(st, a)| (st.key(), a.id.clone()))
+            .expect("the fixture has a session");
+        fake_favicons(&mut app, &["github.com"], &["github.com"]);
+        app.selected = Some((p.clone(), SessionKey::local(id)));
+        app.art_filter = Some("link".into());
+        app.screen = Screen::Project(p);
+        check("inspector-linear", &app);
     }
 
     /// The inspector's Activity tab on a real transcript (`tests/fixtures/transcript.jsonl`).
