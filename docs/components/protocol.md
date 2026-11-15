@@ -43,7 +43,7 @@ assignment_order  {workdir, ids}    // ручной порядок сессий 
 projects                             // General + недавние проекты с заданиями
 project_forget {workdir}             // убрать проект из recents; папка и данные остаются
 assignments {workdir}                // задания одного проекта как записаны (то, что нужно CLI)
-project {workdir, open?}             // проект: задания, артефакты, статистика, профили, роли, ветки сессий; open → в recents
+project {workdir, open?, summarize?} // проект: задания, артефакты, статистика, профили, роли, ветки сессий, резюме; open → в recents; summarize → нода делает резюме затихших сессий
 github {urls?, heads?: [{cwd, branch}], focused?}  // статус PR/issue, считает нода своим токеном
 github_pr {url}                      // mergeability, метод, упавший Actions job — свежо
 github_merge {url, head_oid}         // merge токеном ноды, только при этом head (необратимо)

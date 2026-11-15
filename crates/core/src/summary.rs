@@ -1,0 +1,321 @@
+//! Session summary: a line or two a small model writes from the session's Activity feed. The
+//! inspector shows it in place of the session header (`ui/SPEC.md` §4.5).
+//!
+//! The daemon makes one when a client asks for it (`Request::Project { summarize }`) and the
+//! session has gone quiet: its transcript changed since the last summary and has not been
+//! written to for `QUIET`. A running agent writes every few seconds, so a quiet transcript is a
+//! finished turn or a question waiting for the person.
+
+use crate::activity::{Activity, Origin, Step};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// The model that writes summaries: cheap and quick; a summary costs about $0.003.
+pub const MODEL: &str = "claude-haiku-5-5";
+
+/// How long a transcript must stay unwritten before its session counts as quiet.
+pub const QUIET: Duration = Duration::from_secs(60);
+
+/// Longest digest sent to the model; a long session keeps its latest turns.
+const DIGEST_MAX: usize = 30_000;
+
+/// Checked on the owner's sessions (`research/context-permissions.md` era): without the last
+/// sentence the model invented PR states the feed does not have.
+const PROMPT: &str = "Ниже лента одной сессии агента-программиста: ходы по порядку, у каждого \
+промпт пользователя, заметные шаги и первая строка ответа агента. Напиши резюме по-русски: \
+одно-два коротких предложения, всего не длиннее 150 символов — о чём сессия и на чём \
+остановились сейчас. Утверждай только то, что прямо есть в ленте: статус PR (слит или нет) \
+называй, только если он там написан. Без вступлений, без markdown, без номеров коммитов.\n\n";
+
+/// A summary as stored in `<id>.summary.json` and sent in the project snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub text: String,
+    /// RFC 3339 of when it was made
+    pub at: String,
+    /// the transcript it was made from
+    #[serde(default)]
+    pub stamp: Stamp,
+}
+
+/// A transcript's (mtime, size): an append in the same mtime tick still changes the size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub mtime_ns: u64,
+    pub size: u64,
+}
+
+/// A session whose summary is due.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Job {
+    pub workdir: PathBuf,
+    pub id: String,
+    pub transcript: PathBuf,
+}
+
+/// `<workdir>/.protoagent/assignments/<id>.summary.json`
+pub fn path(workdir: &Path, id: &str) -> PathBuf {
+    workdir
+        .join(crate::store::ASSIGNMENTS_DIR)
+        .join(format!("{id}.summary.json"))
+}
+
+pub fn load(workdir: &Path, id: &str) -> Option<Summary> {
+    serde_json::from_slice(&std::fs::read(path(workdir, id)).ok()?).ok()
+}
+
+/// The transcript's stamp and mtime; None when it is missing.
+pub fn stamp_of(transcript: &Path) -> Option<(Stamp, SystemTime)> {
+    let m = std::fs::metadata(transcript).ok()?;
+    let modified = m.modified().ok()?;
+    let mtime_ns = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((
+        Stamp {
+            mtime_ns,
+            size: m.len(),
+        },
+        modified,
+    ))
+}
+
+/// A new summary is due: the transcript changed since `prev` was made and has been quiet since.
+pub fn due(prev: Option<&Summary>, stamp: Stamp, modified: SystemTime, now: SystemTime) -> bool {
+    prev.is_none_or(|s| s.stamp != stamp) && now >= modified + QUIET
+}
+
+/// The feed as text for the model: per turn who asked what, the notable steps, the answer.
+pub fn digest(a: &Activity) -> String {
+    let mut out = Vec::new();
+    for t in &a.turns {
+        let who = match t.from {
+            Origin::Person => "Пользователь",
+            Origin::Command => "Команда",
+            Origin::Task => "Фоновая задача",
+        };
+        out.push(format!(
+            "[{}] {who}: {}",
+            t.at.get(5..16).unwrap_or(""),
+            t.text
+        ));
+        let mut files: Vec<&str> = vec![];
+        for s in &t.steps {
+            match s {
+                Step::Edit { file, .. } => {
+                    let f = file.rsplit('/').next().unwrap_or(file);
+                    if !files.contains(&f) {
+                        files.push(f);
+                    }
+                }
+                Step::Pr { number, action, .. } => out.push(format!("  PR #{number} {action}")),
+                Step::Ask {
+                    question, answer, ..
+                } => out.push(format!(
+                    "  Вопрос: {question} → {}",
+                    answer.as_deref().unwrap_or("ждёт ответа")
+                )),
+                Step::Command {
+                    text, failed: true, ..
+                } => out.push(format!("  Упала команда: {text}")),
+                Step::Agent { text } => out.push(format!("  Субагент: {text}")),
+                Step::Denied { text, .. } => out.push(format!("  Отказ: {text}")),
+                Step::Interrupted => out.push("  Остановлено пользователем".into()),
+                _ => {}
+            }
+        }
+        if !files.is_empty() {
+            out.push(format!("  Правки: {}", files.join(", ")));
+        }
+        if let Some(a) = &t.answer {
+            out.push(format!("  Ответ: {a}"));
+        }
+    }
+    let text = out.join("\n");
+    // the latest turns matter most: cut from the front, at a turn's start (`\n[` is ASCII, so
+    // the cut never splits a character)
+    match text.len().checked_sub(DIGEST_MAX) {
+        Some(over) => match text.as_bytes()[over..].windows(2).position(|w| w == b"\n[") {
+            Some(i) => text[over + i + 1..].to_string(),
+            None => String::new(),
+        },
+        None => text,
+    }
+}
+
+/// `claude -p` for one summary: no tools needed, nothing saved as a session of its own.
+pub fn command() -> std::process::Command {
+    let mut c = std::process::Command::new("claude");
+    c.args([
+        "-p",
+        "--model",
+        MODEL,
+        "--output-format",
+        "json",
+        "--max-turns",
+        "1",
+        "--permission-mode",
+        "dontAsk",
+        "--no-session-persistence",
+    ]);
+    c
+}
+
+/// Makes and saves the summary of `job`; it runs `claude`, so it takes seconds.
+pub fn make(job: &Job) -> Result<Summary> {
+    use std::io::Write;
+    let (stamp, _) = stamp_of(&job.transcript).context("no transcript")?;
+    let data = std::fs::read_to_string(&job.transcript)?;
+    let feed = crate::activity::read(&data);
+    if feed.turns.is_empty() {
+        bail!("no turns");
+    }
+    let mut child = command()
+        // a folder of its own: the project's CLAUDE.md and hooks are not the summary's business
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("cannot start claude")?;
+    child
+        .stdin
+        .take()
+        .context("no stdin")?
+        .write_all(format!("{PROMPT}{}", digest(&feed)).as_bytes())?;
+    let out = child.wait_with_output()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).context("claude answer")?;
+    let text = v["result"].as_str().unwrap_or_default().trim();
+    if v["is_error"] == true || text.is_empty() {
+        bail!("claude: {}", v["subtype"].as_str().unwrap_or("no result"));
+    }
+    let s = Summary {
+        text: text.to_string(),
+        at: protoagent_protocol::now_rfc3339(),
+        stamp,
+    };
+    crate::paths::atomic_write(
+        &path(&job.workdir, &job.id),
+        &serde_json::to_vec_pretty(&s)?,
+    )?;
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::Turn;
+
+    fn turn(text: &str, steps: Vec<Step>, answer: &str) -> Turn {
+        Turn {
+            from: Origin::Person,
+            text: text.into(),
+            at: "2026-11-15T10:20:00Z".into(),
+            steps,
+            answer: Some(answer.into()),
+            secs: 1,
+            input: 0,
+            output: 0,
+        }
+    }
+
+    #[test]
+    fn digest_keeps_what_the_model_needs() {
+        let a = Activity {
+            turns: vec![turn(
+                "fix it",
+                vec![
+                    Step::Edit {
+                        file: "/r/a.rs".into(),
+                        added: 1,
+                        removed: 0,
+                        created: false,
+                    },
+                    Step::Edit {
+                        file: "/r/a.rs".into(),
+                        added: 1,
+                        removed: 0,
+                        created: false,
+                    },
+                    Step::Pr {
+                        number: 7,
+                        url: "u".into(),
+                        action: "created".into(),
+                    },
+                    Step::Command {
+                        text: "cargo test".into(),
+                        secs: Some(3),
+                        failed: false,
+                    },
+                ],
+                "done",
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            digest(&a),
+            "[11-15T10:20] Пользователь: fix it\n  PR #7 created\n  Правки: a.rs\n  Ответ: done"
+        );
+    }
+
+    #[test]
+    fn a_long_digest_keeps_the_latest_turns() {
+        let a = Activity {
+            turns: (0..2000)
+                // Cyrillic: a byte-offset cut would land inside a character
+                .map(|i| turn(&format!("промпт {i}"), vec![], "ок"))
+                .collect(),
+            ..Default::default()
+        };
+        let d = digest(&a);
+        assert!(d.len() <= DIGEST_MAX, "{}", d.len());
+        assert!(
+            d.starts_with("[11-15"),
+            "cut at a turn's start: {}",
+            &d[..40]
+        );
+        assert!(d.ends_with("промпт 1999\n  Ответ: ок"));
+    }
+
+    #[test]
+    fn due_after_a_change_and_a_quiet_minute() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let stamp = Stamp {
+            mtime_ns: 1,
+            size: 10,
+        };
+        let made = Summary {
+            stamp,
+            ..Default::default()
+        };
+        assert!(
+            !due(None, stamp, t0, t0 + Duration::from_secs(59)),
+            "still writing"
+        );
+        assert!(due(None, stamp, t0, t0 + QUIET), "quiet, never summarized");
+        assert!(
+            !due(Some(&made), stamp, t0, t0 + QUIET * 10),
+            "nothing changed"
+        );
+        let grown = Stamp { size: 11, ..stamp };
+        assert!(
+            due(Some(&made), grown, t0, t0 + QUIET),
+            "the transcript grew"
+        );
+    }
+
+    #[test]
+    fn the_command_saves_no_session_and_uses_no_tools() {
+        let c = command();
+        let args: Vec<_> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        for a in ["-p", "--no-session-persistence", MODEL, "dontAsk"] {
+            assert!(args.iter().any(|x| x == a), "{a} in {args:?}");
+        }
+    }
+}

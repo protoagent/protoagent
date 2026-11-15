@@ -8,6 +8,7 @@ pub mod pty;
 pub mod registry;
 pub mod screen;
 pub mod server;
+pub mod summarizer;
 
 /// Запуск демона (используется бинарем protoagentd и автостартом клиентов).
 pub fn run_daemon() -> anyhow::Result<()> {

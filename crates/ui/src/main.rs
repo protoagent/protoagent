@@ -457,8 +457,13 @@ impl App {
 
     fn refresh(&self, project: &ProjectKey) -> Task<Msg> {
         let (d, path) = (Daemon::for_node(&project.node), project.path.clone());
+        let summarize = self.prefs.summaries;
         perform(
-            move || termw::prof::timed("refresh_state", || data::refresh_state(&d, &path)),
+            move || {
+                termw::prof::timed("refresh_state", || {
+                    data::refresh_state(&d, &path, summarize)
+                })
+            },
             |r| match r {
                 Ok(s) => Msg::Nav(NavMsg::ProjectLoaded(s, false)),
                 Err(_) => Msg::Noop,
@@ -969,7 +974,7 @@ mod tests {
     fn pref_msgs_touch_only_their_field() {
         type Change = fn(&mut persist::Prefs);
         let font = termw::FONT_DEFAULT + 2.0;
-        let cases: [(PrefMsg, Change); 6] = [
+        let cases: [(PrefMsg, Change); 7] = [
             (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
             (PrefMsg::SetTermFont(font), |p| {
                 p.term_font = termw::FONT_DEFAULT + 2.0
@@ -980,6 +985,7 @@ mod tests {
             (PrefMsg::ToggleOptionMeta, |p| {
                 p.option_as_meta = !p.option_as_meta
             }),
+            (PrefMsg::ToggleSummaries, |p| p.summaries = !p.summaries),
         ];
         for (msg, change) in cases {
             let mut app = App::default();
@@ -1351,7 +1357,7 @@ mod snapshots {
         let sessions = data(&mut c, &Request::List).unwrap_or_default();
         let projects = client::projects(&mut c).expect("projects");
         let snapshots: Vec<_> = (projects.iter())
-            .map(|p| client::project(&mut c, &p.path, false).expect("project"))
+            .map(|p| client::project(&mut c, &p.path, false, false).expect("project"))
             .collect();
         let heads: Vec<GithubHead> = (snapshots.iter())
             .flat_map(|s| &s.assignments)
@@ -1664,6 +1670,29 @@ mod snapshots {
         app.inspector_tab = InspectorTab::Activity;
         app.screen = Screen::Project(p);
         check("inspector-activity", &app);
+    }
+
+    /// A session summary takes the inspector header's place (text a small model wrote for one of
+    /// the owner's sessions).
+    #[test]
+    fn inspector_summary() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let text = "Сессия про перенос сессии между нодами: бэкенд и UI-пробы готовы, открыты два \
+                    PR. Не проверено на настоящей удалённой ноде, только в тестах с двумя \
+                    локальными демонами.";
+        let summary = protoagent_core::summary::Summary {
+            text: text.into(),
+            ..Default::default()
+        };
+        let st = app
+            .states
+            .get_mut(&p)
+            .expect("the busiest project is loaded");
+        st.summaries.insert(s.id.clone(), summary);
+        app.selected = Some((p.clone(), s));
+        app.screen = Screen::Project(p);
+        check("inspector-summary", &app);
     }
 
     /// Colour tags on neighbouring rail rows, the selected one among them: rows must stay

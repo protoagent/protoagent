@@ -34,6 +34,8 @@ pub struct Manager {
     pub(crate) engine: crate::pipelines::Queue,
     /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
     watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
+    /// session summaries asked for by `Request::Project { summarize }`
+    pub summarizer: crate::summarizer::Summarizer,
 }
 
 impl Manager {
@@ -50,6 +52,7 @@ impl Manager {
             linear: Mutex::default(),
             engine: Default::default(),
             watch_cache: Mutex::default(),
+            summarizer: Default::default(),
         }
     }
 

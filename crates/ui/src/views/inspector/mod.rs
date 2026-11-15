@@ -125,7 +125,29 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         InspectorTab::Resources => resources(p, a),
         InspectorTab::Activity => activity(app, &p.key().session(&a.id)),
     };
-    column![head, hline(), tabs, scroll(container(pane).padding(SP3))].into()
+    // the summary takes the header's place: the row in the table and the rail already name the
+    // session and its state
+    let top = match p.summaries.get(&a.id).filter(|_| app.prefs.summaries) {
+        Some(s) => summary(&s.text),
+        None => head.into(),
+    };
+    column![top, hline(), tabs, scroll(container(pane).padding(SP3))].into()
+}
+
+/// Lines of a session summary before it is clipped (`ui/SYSTEM.md` §4, inspector).
+const SUMMARY_LINES: f32 = 4.0;
+
+/// A session summary in the header's place, wrapped.
+fn summary<'a>(text: &str) -> El<'a> {
+    let body = t(text.to_string(), T_META, FG_2).wrapping(iced::widget::text::Wrapping::Word);
+    container(
+        container(body)
+            .width(Length::Fill)
+            .max_height((T_META * 1.38 * SUMMARY_LINES).ceil())
+            .clip(true),
+    )
+    .padding([SP3, SP4])
+    .into()
 }
 
 fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El<'a> {

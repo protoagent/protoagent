@@ -161,9 +161,20 @@ fn project_read_requests_wire_shape() {
     let v = serde_json::to_value(Request::Project {
         workdir: "/w".into(),
         open: false,
+        summarize: false,
     })
     .unwrap();
     assert_eq!(v, serde_json::json!({"action": "project", "workdir": "/w"}));
+    let v = serde_json::to_value(Request::Project {
+        workdir: "/w".into(),
+        open: false,
+        summarize: true,
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "project", "workdir": "/w", "summarize": true})
+    );
     let w: WireRequest =
         serde_json::from_str(r#"{"id":4,"action":"project","workdir":"/w","open":true}"#).unwrap();
     assert!(matches!(w.action, Request::Project { open: true, .. }));

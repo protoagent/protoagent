@@ -51,6 +51,8 @@ pub struct ProjectState {
     pub closed: Vec<Assignment>,
     /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
     pub titles: HashMap<String, String>,
+    /// session summaries by assignment id (`core::summary`)
+    pub summaries: HashMap<String, protoagent_core::summary::Summary>,
     /// assignment ids with an open PR of their own (`App::gh`, all sessions)
     pub review: std::collections::HashSet<String>,
     pub roles: Vec<protoagent_core::roles::Role>,
@@ -294,8 +296,12 @@ fn count_state(list: &[Assignment], daemon: &[SessionInfo], s: SessionState) -> 
 }
 
 /// Opening a project: validates it, moves it to the top of the recents, reads it.
-pub fn open_project(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectState> {
-    load_state(d, path, true)
+pub fn open_project(
+    d: &crate::Daemon,
+    path: &str,
+    summarize: bool,
+) -> anyhow::Result<ProjectState> {
+    load_state(d, path, true, summarize)
 }
 
 impl ProjectState {
@@ -313,15 +319,25 @@ impl ProjectState {
     }
 }
 
-pub fn refresh_state(d: &crate::Daemon, path: &str) -> anyhow::Result<ProjectState> {
-    load_state(d, path, false)
+pub fn refresh_state(
+    d: &crate::Daemon,
+    path: &str,
+    summarize: bool,
+) -> anyhow::Result<ProjectState> {
+    load_state(d, path, false, summarize)
 }
 
 /// The project as the daemon reads it (branches too); agent history is still read here.
-fn load_state(d: &crate::Daemon, path: &str, open: bool) -> anyhow::Result<ProjectState> {
-    let snap = d
-        .connect()
-        .and_then(|mut c| protoagent_core::client::daemon::project(&mut c, path, open))?;
+/// `summarize`: the node may make the due session summaries (`Prefs::summaries`).
+fn load_state(
+    d: &crate::Daemon,
+    path: &str,
+    open: bool,
+    summarize: bool,
+) -> anyhow::Result<ProjectState> {
+    let snap = d.connect().and_then(|mut c| {
+        protoagent_core::client::daemon::project(&mut c, path, open, summarize)
+    })?;
     Ok(state_from(d.node(), snap, d.node().is_local()))
 }
 
@@ -367,6 +383,7 @@ pub(crate) fn state_from(
         profiles,
         history,
         titles: snap.titles,
+        summaries: snap.summaries,
         review: Default::default(),
         roles: snap.roles,
         branches: snap.branches,

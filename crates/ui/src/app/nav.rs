@@ -76,8 +76,9 @@ impl App {
                     return modal_focus();
                 }
                 let d = Daemon::for_node(&project.node);
+                let summarize = self.prefs.summaries;
                 perform(
-                    move || data::open_project(&d, &project.path),
+                    move || data::open_project(&d, &project.path, summarize),
                     |r| match r {
                         Ok(s) => Msg::Nav(NavMsg::ProjectLoaded(s, true)),
                         Err(e) => Msg::Nav(NavMsg::ProjectError(format!("{e:#}"))),

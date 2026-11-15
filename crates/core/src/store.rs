@@ -276,6 +276,7 @@ impl Store {
             self.dir.join(format!("{id}.extracted.json")),
             crate::extract::history_marker(&self.dir.join(format!("{id}.extracted.json"))),
             self.dir.join(format!("{id}.stats.json")),
+            crate::summary::path(&self.workdir, id),
         ];
         v.extend(crate::paths::session_logs(
             &crate::paths::logs_dir(&self.home),

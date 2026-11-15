@@ -75,13 +75,20 @@ pub fn projects(conn: &mut Connection) -> Result<Vec<ProjectSummary>> {
     call_as(conn, &Request::Projects)
 }
 
-/// One project read by the daemon; `open` also moves it to the top of the recents.
-pub fn project(conn: &mut Connection, workdir: &str, open: bool) -> Result<ProjectSnapshot> {
+/// One project read by the daemon; `open` also moves it to the top of the recents;
+/// `summarize` lets the node make the due session summaries.
+pub fn project(
+    conn: &mut Connection,
+    workdir: &str,
+    open: bool,
+    summarize: bool,
+) -> Result<ProjectSnapshot> {
     call_as(
         conn,
         &Request::Project {
             workdir: workdir.into(),
             open,
+            summarize,
         },
     )
 }
@@ -94,7 +101,7 @@ pub fn assignments(conn: &mut Connection, workdir: &str) -> Result<Vec<crate::st
     };
     match call_as(conn, &req) {
         Err(e) if protoagent_protocol::is_unknown_request(&e) => {
-            Ok(project(conn, workdir, false)?.assignments)
+            Ok(project(conn, workdir, false, false)?.assignments)
         }
         r => r,
     }
