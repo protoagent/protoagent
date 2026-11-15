@@ -72,6 +72,11 @@
   `◯ N waiting ◆ N error ■ N ready` (needs-me, `SYSTEM.md` §5), клик — очередь;
   `+ New session` (агент, терминал открывается сразу); `↻` — перезапуск UI; `⚙` — настройки;
   статус демона (`Start`, если остановлен; `Restart (sessions resume)` на старой сборке).
+  Клик по статусу демона (с fleet — по «N of M nodes») открывает поповер halt: сколько сессий
+  работает и `Stop all sessions`, а в режиме остановки — «All sessions stopped» и `Resume work`
+  (команда идёт на все доступные ноды). Пока работа остановлена, статус — `□ daemon · all
+  stopped`, `+ New session` скрыт, над контентом нейтральный баннер `All sessions stopped ·
+  Resume work`; с fleet в поповере первая строка — `Open nodes`.
 - **Рельс** (сворачиваемый): дерево проект → сессии с StateMark, бейдж проекта — число
   needs-me. Settings → «Hide projects without sessions in the rail» прячет пустые проекты
   (открытый и закреплённые остаются). С fleet верхний уровень — ноды (`docs/ui/FLEET-DESIGN.md`), без удалённых нод

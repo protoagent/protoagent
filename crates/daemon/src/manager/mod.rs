@@ -262,6 +262,42 @@ impl Manager {
         Ok(())
     }
 
+    /// Halt on: no session starts until it is off (the `halted` file, so it outlives the
+    /// daemon) and every running one is stopped, all at once. Off: sessions start again.
+    pub fn halt(&self, on: bool) -> anyhow::Result<()> {
+        let path = protoagent_core::paths::halted_file(&self.reg.home);
+        {
+            let _guard = self.spawn_lock.lock().unwrap();
+            match on {
+                true => std::fs::write(&path, b"")?,
+                false => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                },
+            }
+        }
+        if on {
+            let running: Vec<String> = self
+                .list()
+                .into_iter()
+                .filter(|s| s.status == Status::Running)
+                .map(|s| s.name)
+                .collect();
+            std::thread::scope(|scope| {
+                for name in &running {
+                    scope.spawn(move || {
+                        if let Err(e) = self.stop(name) {
+                            eprintln!("[daemon] halt: stop {name}: {e:#}");
+                        }
+                    });
+                }
+            });
+        }
+        // clients read the flag from `Health`, reloaded on a project generation
+        self.reg.projects_changed();
+        Ok(())
+    }
+
     /// The user's Stop: a running session is stopped; a failed one, whose process is already
     /// gone, is marked stopped so it no longer shows as an error.
     pub fn user_stop(&self, name: &str) -> anyhow::Result<()> {

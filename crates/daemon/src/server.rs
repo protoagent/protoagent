@@ -233,6 +233,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             None => manager.ensure(&name, &profile, &workdir, session_id, env),
         }),
         Request::Stop { name } => wrap_ok(manager.user_stop(&name)),
+        Request::Halt { on } => {
+            let r = manager.halt(on);
+            eprintln!("[daemon] halt {on}: {}", outcome(&r));
+            wrap_ok(r)
+        }
         Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
         Request::Notify {
             name,

@@ -456,6 +456,7 @@ impl Registry {
             sessions,
             zombies,
             daemon_rss_kb,
+            halted: protoagent_core::paths::halted_file(&self.home).exists(),
         }
     }
 

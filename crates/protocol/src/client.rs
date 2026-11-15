@@ -375,6 +375,12 @@ impl Connection {
         Ok(())
     }
 
+    /// Halts all work (`on`) or lets sessions start again.
+    pub fn call_halt(&mut self, on: bool) -> Result<()> {
+        self.call(&Request::Halt { on })?;
+        Ok(())
+    }
+
     /// Stops the session (it stays in the list).
     pub fn call_stop(&mut self, name: &str) -> Result<()> {
         self.call(&Request::Stop { name: name.into() })?;

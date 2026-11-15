@@ -16,6 +16,11 @@ pub fn sessions_file(home: &Path) -> PathBuf {
     home.join("sessions.json")
 }
 
+/// Exists while all work is halted (`Request::Halt`): the daemon starts no session.
+pub fn halted_file(home: &Path) -> PathBuf {
+    home.join("halted")
+}
+
 /// Remote nodes known to this machine (`core::client::nodes`).
 pub fn nodes_file(home: &Path) -> PathBuf {
     home.join("nodes.json")
