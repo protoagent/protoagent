@@ -273,8 +273,9 @@ fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::e
 /// count below that would reparse them all on every snapshot.
 const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// `transcript_artifacts` of the transcript at `path`, cached per path.
-fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
+/// `transcript_artifacts` of the transcript at `path`, cached per path. The daemon's watchdog
+/// reads it too, to tell clients when a live session's artifacts change.
+pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
     use std::time::Instant;
     // (mtime, size) per file: an append in the same mtime tick still changes the size

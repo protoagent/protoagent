@@ -7,7 +7,9 @@
 use crate::data::UiArtifact;
 use crate::*;
 use protoagent_core::github::{self, Cache, Problem, Rate, Status, Target};
-use protoagent_protocol::GithubHead;
+use protoagent_core::linear;
+use protoagent_protocol::{GithubHead, LinearItem};
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 /// What the views read: the cache, who we are, and why GitHub may be unavailable.
@@ -25,6 +27,15 @@ pub struct Gh {
     busy: bool,
     /// GitHub (owner, repo) of a session's cwd; None = not a GitHub checkout
     remotes: HashMap<String, Option<(String, String)>>,
+}
+
+/// Linear issue status of a node: what its daemon answered to `linear`.
+#[derive(Default)]
+pub struct Linear {
+    /// by issue URL
+    pub entries: BTreeMap<String, linear::Entry>,
+    /// one request in flight at most
+    busy: bool,
 }
 
 /// Title of the "no PR data" block: a missing token is not a network failure.
@@ -167,7 +178,7 @@ impl App {
         let ids: Vec<NodeId> = self.nodes.keys().cloned().collect();
         Task::batch(
             ids.iter()
-                .map(|id| self.gh_poll_node(id))
+                .flat_map(|id| [self.gh_poll_node(id), self.linear_poll_node(id)])
                 .collect::<Vec<_>>(),
         )
     }
@@ -208,6 +219,52 @@ impl App {
             },
             move |r| Msg::GhNode(node, Box::new(r)),
         )
+    }
+
+    /// Asks `node` for the Linear issues linked from its projects opened in this window, each
+    /// with its project's dir (where the key lives).
+    fn linear_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
+        let items: Vec<LinearItem> = (self.states.iter())
+            .filter(|(k, _)| k.node == *node)
+            .flat_map(|(k, p)| p.artifacts.iter().map(move |x| (k, x)))
+            .filter(|(_, x)| linear::issue_id(&x.url).is_some())
+            .map(|(k, x)| LinearItem {
+                dir: k.path.clone(),
+                url: x.url.clone(),
+            })
+            .collect();
+        let Some(n) = self.nodes.get_mut(node) else {
+            return Task::none();
+        };
+        if items.is_empty() || n.linear.busy {
+            return Task::none();
+        }
+        n.linear.busy = true;
+        let (d, node) = (Daemon::for_node(node), node.clone());
+        perform(
+            move || {
+                d.connect()
+                    .and_then(|mut c| protoagent_core::client::daemon::linear(&mut c, items))
+                    .map_err(|e| format!("{e:#}"))
+            },
+            move |r| Msg::LinearNode(node, Box::new(r)),
+        )
+    }
+
+    /// A node's answer to `linear`, `Msg::LinearNode`. Err: no daemon; the last answer stays.
+    pub(crate) fn handle_linear(
+        &mut self,
+        node: NodeId,
+        r: Result<linear::View, String>,
+    ) -> Task<Msg> {
+        let Some(n) = self.nodes.get_mut(&node) else {
+            return Task::none();
+        };
+        n.linear.busy = false;
+        if let Ok(v) = r {
+            n.linear.entries.extend(v.entries);
+        }
+        Task::none()
     }
 
     /// A node's answer to `github`, `Msg::GhNode`.

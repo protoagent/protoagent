@@ -1,0 +1,205 @@
+//! Link and file artifacts as readable rows: a title from the URL or path, where it comes
+//! from, and a neutral badge (host initial or file extension).
+
+use super::*;
+
+/// What a link or file row shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Preview {
+    pub title: String,
+    /// host, repo or directory
+    pub source: String,
+    /// "G" for a host, "md" for a file
+    pub badge: String,
+    /// the title is an identifier (file name, hash): mono
+    pub mono: bool,
+}
+
+/// A link (`http…`) or a file (`file://…`) artifact; None for anything else.
+pub(super) fn describe(url: &str, project: &str) -> Option<Preview> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return Some(file(path, project));
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let badge = host
+        .chars()
+        .next()
+        .map_or(String::new(), |c| c.to_uppercase().collect());
+    if host == "github.com" && segs.len() >= 2 {
+        let repo = format!("{}/{}", segs[0], segs[1]);
+        let (title, mono) = match segs.get(2..).unwrap_or_default() {
+            ["commit", sha, ..] => (format!("Commit {}", &sha[..sha.len().min(7)]), false),
+            ["actions", "runs", id, ..] => (format!("Actions run {id}"), false),
+            ["blob" | "tree", _, .., last] => (last.to_string(), true),
+            ["compare", spec, ..] => (format!("Compare {spec}"), false),
+            [] => (repo.clone(), true),
+            other => (words(other.last().copied().unwrap_or_default()), false),
+        };
+        return Some(Preview {
+            title,
+            source: repo,
+            badge,
+            mono,
+        });
+    }
+    let title = match segs.as_slice() {
+        [] => host.to_string(),
+        [.., kind, n] if n.bytes().all(|b| b.is_ascii_digit()) => {
+            // "issues" → "Issue"; "status" and "address" stay
+            let one = match kind.strip_suffix('s') {
+                Some(k) if !k.ends_with('s') && !k.ends_with('u') => k,
+                _ => kind,
+            };
+            format!("{} #{n}", words(one))
+        }
+        [.., last] => words(last),
+    };
+    Some(Preview {
+        title,
+        source: host.to_string(),
+        badge,
+        mono: false,
+    })
+}
+
+/// A file: its name, and its directory relative to the project or `~`.
+fn file(path: &str, project: &str) -> Preview {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .filter(|e| !e.is_empty() && e.len() <= 4)
+        .unwrap_or("");
+    let source = place(dir, project);
+    Preview {
+        title: name.to_string(),
+        source,
+        badge: if ext.is_empty() {
+            "—".into()
+        } else {
+            ext.into()
+        },
+        mono: true,
+    }
+}
+
+/// Where a directory is, read by a person: Claude's scratchpad, a worktree by its name, the
+/// project, or `~`.
+fn place(dir: &str, project: &str) -> String {
+    if dir.starts_with("/tmp/claude-") {
+        if let Some(i) = dir.find("/scratchpad") {
+            return dir[i + 1..].to_string();
+        }
+    }
+    for mark in ["/.claude/worktrees/", "/.worktrees/"] {
+        if let Some(i) = dir.find(mark) {
+            let rest = &dir[i + mark.len()..];
+            let (name, inner) = rest.split_once('/').unwrap_or((rest, ""));
+            return match inner {
+                "" => name.to_string(),
+                _ => format!("{name} · {inner}"),
+            };
+        }
+    }
+    match dir.strip_prefix(project) {
+        Some("") => ".".into(),
+        Some(r) if r.starts_with('/') => format!(".{r}"),
+        _ => super::super::tilde(dir),
+    }
+}
+
+/// "22525-memory-leak-idle-sessions" → "Memory leak idle sessions".
+fn words(seg: &str) -> String {
+    let seg = seg.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
+    let s: String = seg
+        .chars()
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect();
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// A link or file as a row: a badge (the site's icon, else the host's initial or the file's
+/// extension), the title, and where it comes from. A site icon sits on a raised tile; a dark
+/// silhouette (GitHub's octocat) gets a light one, or it would not be seen.
+pub(super) fn row<'a>(v: &Preview, icon: Option<&crate::app::favicon::Icon>, url: &str) -> El<'a> {
+    let (inner, bg): (El<'a>, _) = match icon {
+        Some(i) => (
+            iced::widget::image(i.handle.clone())
+                .width(ICON_S)
+                .height(ICON_S)
+                .into(),
+            if i.dark { FG } else { OVERLAY },
+        ),
+        None => {
+            let tx = t(v.badge.clone(), T_CAP, FG_2);
+            (if v.mono { tx.font(MONO) } else { tx }.into(), OVERLAY)
+        }
+    };
+    let badge = boxed(
+        container(inner).center_x(BADGE).center_y(BADGE),
+        bg,
+        LINE_2,
+        R_S,
+    );
+    let font = if v.mono { MONO } else { SANS };
+    list_row_w(
+        BADGE,
+        badge.into(),
+        fit(v.title.clone(), T_BODY, FG, font),
+        Some(fit(v.source.clone(), T_META, FG_3, MONO)),
+        space::horizontal().width(0).into(),
+        Msg::Window(WindowMsg::OpenUrl(url.to_string())),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_reads_links_and_files() {
+        let d = |u: &str| describe(u, "/home/mike/p").map(|p| (p.title, p.source, p.badge));
+        let s = |a: &str, b: &str, c: &str| Some((a.into(), b.into(), c.into()));
+        assert_eq!(
+            d("https://github.com/Cancore-io/CAEF/commit/5278ea83f"),
+            s("Commit 5278ea8", "Cancore-io/CAEF", "G")
+        );
+        assert_eq!(
+            d("https://github.com/o/r/actions/runs/42"),
+            s("Actions run 42", "o/r", "G")
+        );
+        assert_eq!(
+            d("https://claudeissues.com/issue/22525-memory-leak-idle"),
+            s("Memory leak idle", "claudeissues.com", "C")
+        );
+        assert_eq!(
+            d("https://upd.dev/warpdotdev/warp/issues/8569"),
+            s("Issue #8569", "upd.dev", "U")
+        );
+        assert_eq!(
+            d("file:///home/mike/p/.claude/agents/coder.md"),
+            s("coder.md", "./.claude/agents", "md")
+        );
+        assert_eq!(
+            d("file:///tmp/claude-1000/-home-p/0dd5/scratchpad/tl/a.md").map(|x| x.1),
+            Some("scratchpad/tl".into())
+        );
+        assert_eq!(
+            d("file:///home/mike/p/CAEF/.worktrees/can-1/scripts/lib/x.sh").map(|x| x.1),
+            Some("can-1 · scripts/lib".into())
+        );
+        assert_eq!(
+            d("https://x.com/a/status/188").map(|x| x.0),
+            Some("Status #188".into())
+        );
+        assert_eq!(d("todo: x"), None);
+    }
+}

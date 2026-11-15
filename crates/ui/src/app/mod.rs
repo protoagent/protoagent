@@ -2,6 +2,8 @@
 
 mod daemon;
 mod drag;
+pub mod favicon;
+pub use favicon::host as favicon_host;
 mod fleet;
 mod gh;
 pub use gh::gh_problem_title;

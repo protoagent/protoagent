@@ -3,6 +3,7 @@
 use super::*;
 use crate::registry::LoopKey;
 use protoagent_core::stats::LoopScan;
+use std::sync::atomic::AtomicU64;
 
 impl Manager {
     /// Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
@@ -69,6 +70,7 @@ impl Manager {
                     let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
+                    let mut art_jobs = Vec::new();
                     {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
                         // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
@@ -134,6 +136,7 @@ impl Manager {
                                 let t = transcript(&s.detect_dir, &info);
                                 let dir = protoagent_core::paths::claude_subagents_dir(&t);
                                 sub_jobs.push((Arc::clone(s), dir));
+                                art_jobs.push((Arc::clone(s), t.clone()));
                                 if tick % 10 == 0 {
                                     loop_jobs.push((Arc::clone(s), t));
                                 }
@@ -177,6 +180,15 @@ impl Manager {
                         let mut info = s.info.lock().unwrap();
                         info.subagents_total = total;
                         info.subagents_active = active;
+                    }
+                    // links and PRs come from the transcript, which no PTY read announces: the
+                    // clients reload projects when a live session's set changes
+                    let mut changed = false;
+                    for (s, t) in art_jobs {
+                        changed |= artifacts_changed(&s.arts_sig, &t);
+                    }
+                    if changed {
+                        reg.projects_changed();
                     }
                     // fresh stats for watchers (they send only if the list actually changed)
                     reg.notify();
@@ -222,6 +234,21 @@ fn cached_loop_scan(
     scan
 }
 
+/// Whether the artifacts of the transcript at `t` differ from the ones `sig` was taken of;
+/// the first look only records them (a client loading the project reads them anyway).
+fn artifacts_changed(sig: &AtomicU64, t: &std::path::Path) -> bool {
+    use std::hash::{Hash, Hasher};
+    let arts = protoagent_core::project::cached_artifacts(t).unwrap_or_default();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // Artifact has no Hash: its wire form stands in
+    serde_json::to_string(&arts)
+        .unwrap_or_default()
+        .hash(&mut h);
+    let now = h.finish().max(1);
+    let was = sig.swap(now, Ordering::Relaxed);
+    was != 0 && was != now
+}
+
 /// Claude's tmp dir of a session: under its cwd (a worktree), not the assignment workdir.
 fn claude_tmp_dir(info: &SessionInfo) -> PathBuf {
     protoagent_core::stats::claude_tmp_dir(info.cwd(), &info.agent_session_id)
@@ -235,6 +262,27 @@ fn transcript(detect_dir: &str, info: &SessionInfo) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_transcript_artifact_is_a_change_and_a_quiet_transcript_is_not() {
+        let dir = std::env::temp_dir().join(format!("pa-arts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("s.jsonl");
+        let write = |f: &str| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"t","message":{{"content":[{{"type":"tool_use","name":"Write","input":{{"file_path":"{f}"}}}}]}}}}"#
+            ) + "\n"
+        };
+        std::fs::write(&t, write("/w/a.md")).unwrap();
+        let sig = AtomicU64::default();
+        assert!(!artifacts_changed(&sig, &t), "the first look records");
+        assert!(!artifacts_changed(&sig, &t), "nothing new");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+        std::io::Write::write_all(&mut f, write("/w/b.md").as_bytes()).unwrap();
+        assert!(artifacts_changed(&sig, &t), "a new file artifact");
+        assert!(!artifacts_changed(&sig, &t), "said once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn claude_paths_follow_the_session_cwd_and_detect_dir() {

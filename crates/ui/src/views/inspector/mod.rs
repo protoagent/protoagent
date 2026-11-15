@@ -7,6 +7,7 @@ use super::*;
 mod activity;
 mod artifacts;
 pub(super) mod error;
+mod preview;
 pub(super) mod prs;
 pub(super) mod resources;
 

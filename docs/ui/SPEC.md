@@ -136,8 +136,9 @@
 
 ### 4.5 Инспектор (правая панель)
 Шапка — выбранная сессия, вкладки:
-- **Artifacts**: PR (строки как на GitHub, `SYSTEM.md` §1a) и чипы ссылок из
-  `*.extracted.json`; фильтр по виду; клик → `protoagent_sys::open_url` (Linux/macOS).
+- **Artifacts**: PR (строки как на GitHub, `SYSTEM.md` §1a), задачи Linear, ссылки и файлы
+  строками с иконкой сайта или расширением (`SYSTEM.md` § 4, Row); фильтр по виду; клик →
+  `protoagent_sys::open_url` (Linux/macOS).
 - **Resources**: CPU, RAM (RSS дерева процессов), процессы, итоги, лимиты и `Set limits…`.
   oom-счётчик и индикатор приближения к лимиту — план.
 - **Activity** (`views/inspector/activity.rs`): transcript агента (`core::activity`, запрос
