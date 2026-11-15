@@ -43,6 +43,9 @@ cleanup() {
 trap cleanup EXIT
 rm -rf "$root"
 mkdir -p "$root/home" "$root/run" "$root/p1" "$root/p2"
+# the daemon keys projects by canonical path: on macOS /tmp is a link to /private/tmp, and a
+# screen opened by the link's path (`run:`) is not the project the daemon loads
+root=$(cd "$root" && pwd -P)
 chmod 700 "$root/run"
 export PROTOAGENT_HOME=$root/home HOME=$root
 unset PROTOAGENT_SESSION PROTOAGENT_RESUME_ON_START
