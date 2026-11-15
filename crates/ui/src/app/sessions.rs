@@ -42,6 +42,21 @@ pub enum SessionMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// move a remote session into the local clone at `dest`
+    Move {
+        project: ProjectKey,
+        session: SessionKey,
+        dest: String,
+    },
+    /// what moving `session` carries, and the local project of its origin
+    MovePlanned(
+        SessionKey,
+        Result<(protoagent_protocol::MovePlan, Option<String>), String>,
+    ),
+    /// the move of `session` reached a phase
+    MoveStep(SessionKey, protoagent_core::client::moves::MovePhase),
+    /// the move of `session` ended: the new local (project path, assignment id)
+    Moved(SessionKey, Result<(String, String), String>),
     /// stop if running and hide from the lists; data stays, History reopens it
     Close {
         project: ProjectKey,
@@ -306,6 +321,89 @@ impl App {
                     },
                 )
             }
+            SessionMsg::MovePlanned(session, r) => {
+                if let Some(modal::Kind::Move {
+                    session: s,
+                    plan,
+                    error,
+                    ..
+                }) = &mut self.modal
+                {
+                    if *s == session {
+                        match r {
+                            Ok((p, dest)) => {
+                                *plan = Some(p);
+                                if self.fields.name.is_empty() {
+                                    self.fields.name = dest.unwrap_or_default();
+                                }
+                            }
+                            Err(e) => *error = Some(e),
+                        }
+                    }
+                }
+                Task::none()
+            }
+            SessionMsg::Move {
+                project,
+                session,
+                dest,
+            } => {
+                if let Some(modal::Kind::Move { step, error, .. }) = &mut self.modal {
+                    *step = Some((0, String::new()));
+                    *error = None;
+                }
+                move_task(project, session, dest)
+            }
+            SessionMsg::MoveStep(session, phase) => {
+                use protoagent_core::client::moves::MovePhase;
+                if let Some(modal::Kind::Move {
+                    session: s, step, ..
+                }) = &mut self.modal
+                {
+                    if *s == session {
+                        *step = Some(match phase {
+                            MovePhase::Packing => (0, String::new()),
+                            MovePhase::Copying { done, total } => (
+                                1,
+                                format!("{} / {} MB", done >> 20, total.div_ceil(1 << 20)),
+                            ),
+                            MovePhase::Starting => (2, String::new()),
+                        });
+                    }
+                }
+                Task::none()
+            }
+            SessionMsg::Moved(session, r) => {
+                let open = matches!(&self.modal, Some(modal::Kind::Move { session: s, .. }) if *s == session);
+                match r {
+                    Ok((path, id)) => {
+                        if open {
+                            self.modal = None;
+                        }
+                        let name = self.name_of(&session);
+                        self.push_event(&format!("moved {name} to this machine"), None);
+                        let local = ProjectKey::local(path);
+                        Task::batch([
+                            self.refresh_unpushed(&local),
+                            self.handle(Msg::Session(SessionMsg::Created {
+                                session: local.session(id),
+                                project: local,
+                                after: None,
+                            })),
+                        ])
+                    }
+                    Err(e) => {
+                        match &mut self.modal {
+                            Some(modal::Kind::Move { step, error, .. }) if open => {
+                                *step = None;
+                                *error = Some(e);
+                            }
+                            _ => self.push_event(&format!("error: move: {e}"), Some(session)),
+                        }
+                        Task::none()
+                    }
+                }
+            }
             SessionMsg::Delete { project, session } => {
                 self.modal = None;
                 let name = self.name_of(&session);
@@ -539,6 +637,51 @@ pub(crate) fn new_adhoc_session(
 
 /// Задание для существующего разговора агента: имя — из его заголовка.
 /// Тот же session id уже привязан → открываем существующее задание.
+/// Moves a remote session here off the UI thread: each phase is a message, then the result.
+fn move_task(project: ProjectKey, session: SessionKey, dest: String) -> Task<Msg> {
+    Task::run(
+        iced::stream::channel(
+            8,
+            move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+                use iced::futures::SinkExt;
+                use protoagent_core::client::moves;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+                std::thread::spawn(move || {
+                    let s = session.clone();
+                    let tx2 = tx.clone();
+                    let r = (|| -> anyhow::Result<(String, String)> {
+                        let mut src = Daemon::for_node(&s.node).connect()?;
+                        let mut dst = Daemon::local().connect_or_start()?;
+                        let from = s.node.to_string();
+                        let to = moves::this_node_name();
+                        let m = moves::MoveReq {
+                            workdir: &project.path,
+                            key: &s.id,
+                            dest: &dest,
+                            from: &from,
+                            to: &to,
+                        };
+                        let a = moves::move_session(&mut src, &mut dst, &m, |ph| {
+                            let _ = tx2.send(Msg::Session(SessionMsg::MoveStep(s.clone(), ph)));
+                        })?;
+                        Ok((a.workdir, a.id))
+                    })();
+                    let _ = tx.send(Msg::Session(SessionMsg::Moved(
+                        session,
+                        r.map_err(|e| format!("{e:#}")),
+                    )));
+                });
+                while let Some(m) = rx.recv().await {
+                    if out.send(m).await.is_err() {
+                        return;
+                    }
+                }
+            },
+        ),
+        |m| m,
+    )
+}
+
 /// `fork` — разговор живой в другом приложении: новое задание продолжает его
 /// копией (`claude --resume … --fork-session`), оригинал не трогается.
 #[allow(clippy::too_many_arguments)]
@@ -723,5 +866,52 @@ mod tests {
             "opencode-ses_1234"
         );
         assert_eq!(adopt_name("a", "s", &"x".repeat(40), false).len(), 32);
+    }
+
+    /// A failed move shows its reason in the open dialog and gives the form back; a plan
+    /// does not overwrite a path the user already typed.
+    #[test]
+    fn move_dialog_takes_the_plan_and_the_failure() {
+        let mut app = App::default();
+        let (project, session) = (
+            ProjectKey {
+                node: NodeId::new("gpu"),
+                path: "/p".into(),
+            },
+            SessionKey {
+                node: NodeId::new("gpu"),
+                id: "a".into(),
+            },
+        );
+        app.modal = Some(modal::Kind::Move {
+            project,
+            session: session.clone(),
+            name: "a".into(),
+            plan: None,
+            step: Some((1, String::new())),
+            error: None,
+        });
+        app.fields.name = "/typed".into();
+        let plan = protoagent_protocol::MovePlan {
+            agent_session_id: "sid".into(),
+            remote: String::new(),
+            branch: String::new(),
+            dirty: false,
+            bytes: 0,
+        };
+        let _ = app.handle_sessions(SessionMsg::MovePlanned(
+            session.clone(),
+            Ok((plan, Some("/found".into()))),
+        ));
+        assert_eq!(app.fields.name, "/typed");
+        let _ = app.handle_sessions(SessionMsg::Moved(session, Err("busy".into())));
+        let Some(modal::Kind::Move {
+            plan, step, error, ..
+        }) = &app.modal
+        else {
+            panic!("the dialog stays open");
+        };
+        assert!(plan.is_some());
+        assert_eq!((step, error.as_deref()), (&None, Some("busy")));
     }
 }

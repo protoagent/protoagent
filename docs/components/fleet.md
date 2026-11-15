@@ -193,7 +193,7 @@ Backlog: TLS и pairing для нод без SSH (Р2, Р6 и бывший эт�
 ### Перенос сессии
 
 Сессия Claude переезжает с ноды на эту машину: `protoagent move <name> --from <node>`, в UI —
-кнопка у сессии удалённой ноды. Демоны друг к другу не ходят, байты везёт клиент
+«Move to this machine…» в меню `⋯` сессии удалённой ноды (диалог и прогресс — SPEC 4.10). Демоны друг к другу не ходят, байты везёт клиент
 (`core::client::moves::move_session`, запросы `move_*` в protocol.md).
 
 1. `move_plan` на исходной: ветка worktree, `origin`, грязный ли checkout, размер transcript.
@@ -208,7 +208,8 @@ Backlog: TLS и pairing для нод без SSH (Р2, Р6 и бывший эт�
    checked out), новый worktree в `<repo>-wt/<slug>`, transcript — в папку Claude нового cwd,
    задание с новым id (имя, `agent_session_id`, args, role, title сохраняются), старт через resume.
 5. Исходному заданию ставится `moved_to: <имя этой машины>`; оно остаётся остановленным со
-   своим worktree. Start на исходной ноде снимает метку.
+   своим worktree. Start на исходной ноде снимает метку. UI убирает такое задание из списков в
+   History («moved to <имя>»), как закрытое; Open там возобновляет его.
 
 Ограничения: только профили с `detect.kind = "file-glob"` (Claude); сессия без worktree
 переносит только разговор, код и незакоммиченные правки остаются на ноде; шаг конвейера не

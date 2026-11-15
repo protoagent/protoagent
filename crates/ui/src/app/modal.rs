@@ -22,6 +22,11 @@ pub enum ModalMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// Move to this machine… on a remote session
+    Move {
+        project: ProjectKey,
+        session: SessionKey,
+    },
     Name(String),
     Desc(String),
     Close,
@@ -71,6 +76,45 @@ impl App {
                 };
                 self.modal = Some(modal::Kind::Rename { project, session });
                 modal_focus().chain(iced::widget::operation::select_all(modal::INPUT_ID))
+            }
+            ModalMsg::Move { project, session } => {
+                self.row_menu = None;
+                let Some(name) = self
+                    .find(&session)
+                    .map(|(p, a)| crate::views::session_label(p, a).0)
+                else {
+                    return Task::none();
+                };
+                self.fields = modal::Fields::default();
+                self.modal = Some(modal::Kind::Move {
+                    name,
+                    project: project.clone(),
+                    session: session.clone(),
+                    plan: None,
+                    step: None,
+                    error: None,
+                });
+                // what it carries from the source; the local clone of its origin from here
+                let src = Daemon::for_node(&session.node);
+                let (path, id, from) = (project.path, session.id.clone(), session.node.to_string());
+                let plan = perform(
+                    move || -> anyhow::Result<_> {
+                        use protoagent_core::client::moves;
+                        let plan = moves::plan(&mut src.connect()?, &path, &id, &from)?;
+                        let dest = moves::project_for_remote(
+                            &mut Daemon::local().connect_or_start()?,
+                            &plan.remote,
+                        )?;
+                        Ok((plan, dest))
+                    },
+                    move |r| {
+                        Msg::Session(SessionMsg::MovePlanned(
+                            session,
+                            r.map_err(|e| format!("{e:#}")),
+                        ))
+                    },
+                );
+                Task::batch([modal_focus(), plan])
             }
             ModalMsg::Delete {
                 project,
