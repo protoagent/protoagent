@@ -43,6 +43,9 @@ cleanup() {
 trap cleanup EXIT
 rm -rf "$root"
 mkdir -p "$root/home" "$root/run" "$root/p1" "$root/p2"
+# the daemon keys projects by canonical path: on macOS /tmp is a link to /private/tmp, and a
+# screen opened by the link's path (`run:`) is not the project the daemon loads
+root=$(cd "$root" && pwd -P)
 chmod 700 "$root/run"
 export PROTOAGENT_HOME=$root/home HOME=$root
 unset PROTOAGENT_SESSION PROTOAGENT_RESUME_ON_START
@@ -90,6 +93,45 @@ def fix(o):
 for p in sys.argv[1:]:
     d = json.load(open(p)); fix(d); json.dump(d, open(p, "w"), indent=2)
 EOF
+# pipeline runs of p2, written as files: the daemon lists them, the engine never sees them
+# (they are not in runs.json). Core's fixtures, moved to p2 and to "now" with their spacing kept.
+mkdir -p "$root/p2/.protoagent/pipelines"
+cp crates/core/tests/fixtures/pipeline/feature.toml "$root/p2/.protoagent/pipelines/"
+python3 - "$root/p2" crates/core/tests/fixtures/pipeline <<'EOF'
+import calendar, json, os, re, sys, time
+wd, fx = sys.argv[1:]
+ts = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+fmt = "%Y-%m-%dT%H:%M:%SZ"
+epoch = lambda s: calendar.timegm(time.strptime(s, fmt))
+def shift(o, d):
+    if isinstance(o, list): return [shift(x, d) for x in o]
+    if isinstance(o, dict): return {k: shift(v, d) for k, v in o.items()}
+    if isinstance(o, str) and ts.match(o): return time.strftime(fmt, time.gmtime(epoch(o) + d))
+    return o
+def stamps(o):
+    if isinstance(o, list): return [t for x in o for t in stamps(x)]
+    if isinstance(o, dict): return [t for x in o.values() for t in stamps(x)]
+    return [o] if isinstance(o, str) and ts.match(o) else []
+runs = {  # run id: fixture, task, seconds since its last event
+    "20261105-100000-loop": ("run-step-failed.json", "Add a --json flag to runs", 120),
+    "20261105-090000-gate": ("run-step-gate.json", "Add a --json flag to ls", 360),
+    "20261105-080000-paused": ("run-paused.json", "Retry failed step sessions", 600),
+    "20261105-070000-done": ("run-done.json", "Pipeline TOML parse errors", 7200),
+}
+for rid, (name, task, ago) in runs.items():
+    r = json.load(open(os.path.join(fx, name)))
+    # whole seconds: ages read the same for the whole run
+    r = shift(r, int(time.time()) - ago - max(map(epoch, stamps(r))))
+    r.update(id=rid, workdir=wd, worktree="", branch="pa/" + rid.split("-")[-1])
+    d = os.path.join(wd, ".protoagent/runs", rid)
+    os.makedirs(d)
+    json.dump(r, open(os.path.join(d, "run.json"), "w"), indent=2)
+    open(os.path.join(d, "task.md"), "w").write(task + "\n")
+    open(os.path.join(d, "handoff-plan.md"), "w").write(
+        "# Plan\n\n1. Parse `--json` in the CLI.\n2. Print the runs with serde_json.\n3. Test both outputs.\n")
+# the roles the runs snapshot: the Pipelines tab reads feature.toml against roles.json
+json.dump(r["roles"], open(os.path.join(wd, ".protoagent/roles.json"), "w"), indent=2)
+EOF
 id=$(cd "$root/p1" && "$bin/protoagent" ls --json |
     python3 -c 'import json,sys; print(next(s["id"] for s in json.load(sys.stdin) if s["name"]=="alpha"))')
 
@@ -109,6 +151,13 @@ screens=(
     "history|history:$root/p1"
     "peek|peek:$id"
     "term|term:$root/p1#$id"
+    "run-loop|run:$root/p2#20261105-100000-loop"
+    "run-gate|run:$root/p2#20261105-090000-gate"
+    "run-paused|run:$root/p2#20261105-080000-paused"
+    "run-done|run:$root/p2#20261105-070000-done"
+    "pipelines|pipelines:$root/p2#feature"
+    "runs|project:$root/p2"
+    "queue-gate|queue:$root/p2"
 )
 
 shoot() { # name do
