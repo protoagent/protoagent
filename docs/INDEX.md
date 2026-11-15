@@ -37,12 +37,12 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `github/` — `auth`, `query` (пакетный GraphQL + кэш), `status`, `poller`, `actions` (merge, лог CI), `target`
 - `favicon.rs` — иконки сайтов для строк ссылок (кэш `~/.protoagent/favicons/`)
 - `linear.rs` — статус задач Linear по ссылкам-артефактам (ключ — `LINEAR_API_KEY` в `<проект>/.env.proto`)
-- `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель)
+- `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель), `moves.rs` (перенос сессии между нодами)
 
 **daemon** (`crates/daemon/src/`)
 - `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`)
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
-- `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров
+- `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров; `moves.rs` — перенос сессии (пакет, распаковка)
 - `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs`
 
 **ui** (`crates/ui/src/`)

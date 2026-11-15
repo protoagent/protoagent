@@ -2,5 +2,6 @@
 //! Node-side modules must not depend on anything here (see the crate doc).
 
 pub mod daemon;
+pub mod moves;
 pub mod nodes;
 pub mod tunnel;

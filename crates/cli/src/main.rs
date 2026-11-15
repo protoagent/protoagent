@@ -107,6 +107,18 @@ enum Cmd {
         #[arg(long)]
         blocked: Option<String>,
     },
+    /// move a session from node `--from` to this machine: its conversation, and the branch of
+    /// its worktree (a dirty one is committed as WIP); the source stays stopped, marked moved
+    Move {
+        /// the assignment on the node, by id or name (`--workdir`: its project there; default:
+        /// searched in all its projects)
+        name: String,
+        #[arg(long)]
+        from: String,
+        /// project here (default: the one with the same `origin` remote)
+        #[arg(long)]
+        dest: Option<String>,
+    },
     /// remote nodes reached over SSH
     Node {
         #[command(subcommand)]
@@ -329,6 +341,69 @@ fn find_assignment(
         .ok_or_else(|| anyhow::anyhow!("assignment \"{key}\" not found"))
 }
 
+/// `move`: the source is node `from` (its tunnel), the target the local daemon.
+fn move_cmd(
+    home: &Path,
+    workdir: Option<String>,
+    name: &str,
+    from: &str,
+    dest: Option<String>,
+) -> Result<()> {
+    use protoagent_core::client::moves::{self, MovePhase, MoveReq};
+    open_node(home, from)?;
+    let mut src = connect_with_daemon_autostart()?;
+    let mut dst = protoagent_core::client::daemon::connect_fresh()?.0;
+    let (workdir, a) = match workdir {
+        Some(wd) => {
+            let a = find_assignment(&mut src, &wd, name)?;
+            (wd, a)
+        }
+        None => {
+            let mut found: Vec<_> = (protoagent_core::client::daemon::projects(&mut src)?)
+                .into_iter()
+                .flat_map(|p| p.assignments.into_iter().map(move |a| (p.path.clone(), a)))
+                .filter(|(_, a)| a.id == name || a.name == name)
+                .collect();
+            match found.len() {
+                0 => bail!("no assignment \"{name}\" on {from}"),
+                1 => found.remove(0),
+                _ => bail!("\"{name}\" is in several projects on {from}: pass --workdir"),
+            }
+        }
+    };
+    let plan = moves::plan(&mut src, &workdir, &a.id, from)?;
+    let dest = match dest {
+        Some(d) => abs_path(&d)?,
+        None => moves::project_for_remote(&mut dst, &plan.remote)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no project here has origin \"{}\"; pass --dest <path>",
+                plan.remote
+            )
+        })?,
+    };
+    if plan.dirty && plan.branch.is_empty() {
+        eprintln!("note: uncommitted changes in the checkout on {from} stay there");
+    }
+    let to = moves::this_node_name();
+    let m = MoveReq {
+        workdir: &workdir,
+        key: &a.id,
+        dest: &dest,
+        from,
+        to: &to,
+    };
+    let moved = moves::move_session(&mut src, &mut dst, &m, |p| match p {
+        MovePhase::Packing => eprintln!("packing on {from}…"),
+        MovePhase::Copying { done, total } if done == 0 || done == total => {
+            eprintln!("copying {} KB of {} KB", done / 1024, total / 1024)
+        }
+        MovePhase::Copying { .. } => {}
+        MovePhase::Starting => eprintln!("starting in {dest}…"),
+    })?;
+    println!("moved {} from {from} into {dest} as {}", a.name, moved.id);
+    Ok(())
+}
+
 fn print_step(
     step: protoagent_core::client::nodes::Step,
     r: Result<String, &protoagent_core::client::nodes::NodeState>,
@@ -419,6 +494,7 @@ impl Cmd {
             Cmd::Init { .. }
             | Cmd::Notify { .. }
             | Cmd::Handoff { .. }
+            | Cmd::Move { .. }
             | Cmd::Node { .. }
             | Cmd::NodeInfo
             | Cmd::Daemon { .. } => false,
@@ -437,6 +513,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         open_node(&home, id)?;
     }
+    let given_wd = cli.workdir.clone();
     let wd = cli.workdir.unwrap_or_else(cwd);
     let connect = connect_with_daemon_autostart;
     match cli.command {
@@ -475,6 +552,7 @@ fn run(cli: Cli) -> Result<()> {
             task_file,
             trust,
         } => run_cmd(&mut connect()?, &wd, &args, task_file, trust),
+        Cmd::Move { name, from, dest } => move_cmd(&home, given_wd, &name, &from, dest),
         Cmd::Node { cmd } => node_cmd(&home, cmd),
         Cmd::NodeInfo => node_info(),
         Cmd::Daemon { restart } => daemon(restart),
