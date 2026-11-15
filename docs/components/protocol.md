@@ -32,6 +32,7 @@ list | health
 create  {name, profile, workdir, env}
 ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
 stop | delete | artifacts {name}
+halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}
 assignment_new    {workdir, spec: NewAssignment, start, fork_from?}

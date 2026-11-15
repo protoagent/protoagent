@@ -19,6 +19,10 @@ pub enum DaemonMsg {
     Start,
     Restart,
     Ready(Result<String, String>),
+    /// the header's halt popover: open or closed
+    HaltMenu(bool),
+    /// halt all work on every reachable node (true) or resume it
+    Halt(bool),
 }
 
 /// What one node's daemon provides. A node that fails greys out only what it serves: every
@@ -73,6 +77,11 @@ impl App {
     #[cfg(test)]
     pub fn local_node(&mut self) -> &mut NodeView {
         self.nodes.entry(NodeId::local()).or_default()
+    }
+
+    /// Some reachable node has all work halted (`Request::Halt`).
+    pub fn halted(&self) -> bool {
+        (self.nodes.values()).any(|n| n.ok && n.home.health.as_ref().is_some_and(|h| h.halted))
     }
 
     /// Reloads the cards of every node, or of `only`.
@@ -203,6 +212,39 @@ impl App {
                             .map(|_| "daemon updated · sessions resumed".to_string())
                     },
                     |r| Msg::Daemon(DaemonMsg::Ready(r.map_err(|e| format!("{e:#}")))),
+                )
+            }
+            DaemonMsg::HaltMenu(open) => {
+                self.halt_menu = open;
+                Task::none()
+            }
+            DaemonMsg::Halt(on) => {
+                self.halt_menu = false;
+                let nodes: Vec<NodeId> = (self.nodes.iter())
+                    .filter(|(_, n)| n.ok)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                // the daemons bump their project generation: the watch reloads `Health`
+                perform(
+                    move || {
+                        // every node gets it: one old or unreachable daemon does not spare the rest
+                        let failed: Vec<String> = (nodes.iter())
+                            .filter_map(|id| {
+                                let d = Daemon::for_node(id);
+                                let r = d.connect().and_then(|mut c| c.call_halt(on));
+                                r.err().map(|e| format!("node {id}: {e:#}"))
+                            })
+                            .collect();
+                        if !failed.is_empty() {
+                            anyhow::bail!("{}", failed.join("; "));
+                        }
+                        Ok(match on {
+                            true => "all sessions stopped · nothing starts until you resume",
+                            false => "work resumed · sessions can start again",
+                        }
+                        .to_string())
+                    },
+                    |r| done(r, None),
                 )
             }
             DaemonMsg::Ready(r) => {

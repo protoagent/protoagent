@@ -189,6 +189,9 @@ pub struct Health {
     pub sessions: usize,
     pub zombies: usize,
     pub daemon_rss_kb: u64,
+    /// all work is halted (`Request::Halt`); false from a daemon that predates it
+    #[serde(default)]
+    pub halted: bool,
 }
 
 /// The answer to [`Request::Machine`]. A value the OS does not give is 0.
@@ -245,6 +248,18 @@ pub enum Request {
     },
     Stop {
         name: String,
+    },
+    /// `on`: stops every running session and refuses to start any (create, open, restart,
+    /// resume, pipeline steps) until `on: false`. Outlives a daemon restart. An old daemon
+    /// rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::Halt { on: true }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "halt", "on": true}));
+    /// ```
+    Halt {
+        on: bool,
     },
     Artifacts {
         name: String,

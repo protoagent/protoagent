@@ -91,6 +91,13 @@ pub fn shell(app: &App) -> El<'_> {
             "Restart daemon",
             Msg::Daemon(DaemonMsg::Restart),
         )
+    } else if app.halted() {
+        components::banner_quiet(
+            "All sessions stopped",
+            "No session starts or resumes until you resume work.",
+            "Resume work",
+            Msg::Daemon(DaemonMsg::Halt(false)),
+        )
     } else {
         column![].into()
     };

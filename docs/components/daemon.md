@@ -77,6 +77,12 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 
 Статусы: `running | stopped | failed | restarting`.
 
+**Halt** (`Request::Halt`, `Manager::halt`): «остановить всю работу». `on` — файл
+`<home>/halted` пишется под `spawn_lock`, все running-сессии гасятся параллельно; пока файл
+есть, `spawn_session` отказывает любому запуску (create, ensure/open, restart, resume-on-start,
+шаги конвейера, перенос). Файл переживает перезапуск демона. `off` — файл удаляется.
+Клиенты видят флаг в `Health::halted`; смена флага двигает `projects_gen`.
+
 ## Старт и остановка демона
 
 - `ensure_home` (приватный дом) → `flock daemon.lock` (второй демон не стартует)

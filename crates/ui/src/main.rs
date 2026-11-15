@@ -254,6 +254,8 @@ pub struct App {
     pub drag: app::RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, app::MenuAt)>,
+    /// the header's halt popover is open
+    pub halt_menu: bool,
     pub project_tab: ProjectTab,
     /// the screen under Settings: closing returns to it, ui.json saves it
     pub settings_back: Screen,
@@ -308,6 +310,7 @@ impl Default for App {
             tab_colors: Default::default(),
             drag: Default::default(),
             row_menu: None,
+            halt_menu: false,
             project_tab: ProjectTab::default(),
             settings_back: Screen::Home,
             selected: None,
@@ -1491,6 +1494,34 @@ mod snapshots {
     #[test]
     fn home_screen() {
         check("home", &live(Screen::Home));
+    }
+
+    /// The halt popover while sessions run.
+    #[test]
+    fn halt_menu() {
+        let mut app = live(Screen::Home);
+        app.halt_menu = true;
+        check("halt-menu", &app);
+    }
+
+    /// All work halted: the project screen of the busiest session, everything stopped.
+    #[test]
+    fn halted() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        app.selected = Some((p.clone(), s));
+        app.screen = Screen::Project(p);
+        if let Some(h) = &mut app.local_node().home.health {
+            h.halted = true;
+        }
+        let mut list = app.local().sessions.to_vec();
+        for i in &mut list {
+            i.status = protoagent_protocol::Status::Stopped;
+        }
+        let _ = app.handle_daemon(app::DaemonMsg::Sessions(NodeId::local(), Some(list)));
+        check("halted", &app);
+        app.halt_menu = true;
+        check("halted-menu", &app);
     }
 
     /// Remove… confirmed over Today, with the rail hiding projects without sessions.

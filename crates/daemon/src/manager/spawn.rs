@@ -12,6 +12,8 @@ impl Manager {
         env: BTreeMap<String, String>,
         fork_from: Option<&str>,
     ) -> anyhow::Result<SessionInfo> {
+        // every caller holds `spawn_lock`, as `halt` does while it writes the file
+        self.refuse_if_halted()?;
         if let Ok(s) = self.reg.get(name) {
             if s.status() == Status::Running {
                 anyhow::bail!("session \"{name}\" already running");

@@ -52,6 +52,39 @@ pub(super) fn header(app: &App) -> El<'_> {
     .interaction(iced::mouse::Interaction::Pointer)
     .on_press(Msg::Palette(PaletteMsg::Open));
 
+    let halted = app.halted();
+    let toggle = Msg::Daemon(DaemonMsg::HaltMenu(!app.halt_menu));
+    // the daemon state opens the halt popover; with a fleet, one indicator for every machine,
+    // and this one's trouble keeps its own
+    let status: El = if app.local().ok && !app.local().stale {
+        let anchor = if app.has_fleet() {
+            super::fleet::nodes_button(app, toggle)
+        } else {
+            daemon_button(app, toggle)
+        };
+        let menu = app.halt_menu.then(|| halt_menu(app));
+        crate::w::popover(anchor, menu, Msg::Daemon(DaemonMsg::HaltMenu(false)))
+    } else {
+        daemon(app)
+    };
+    let new: El = if halted {
+        space::horizontal().width(0).into()
+    } else {
+        btn(
+            "+ New session",
+            Kind::Primary,
+            false,
+            None,
+            // with nodes, where it runs is a choice (FLEET-DESIGN decision 9)
+            if app.has_fleet() {
+                Msg::Fleet(crate::FleetMsg::NewOpen)
+            } else {
+                app.new_terminal_msg()
+            },
+        )
+        .into()
+    };
+
     container(
         row![
             // the panel itself shows whether it is open: the toggle stays borderless
@@ -64,24 +97,8 @@ pub(super) fn header(app: &App) -> El<'_> {
             container(search).padding(Padding::ZERO.left(SP4)),
             space::horizontal(),
             attention(app),
-            // with a fleet, one indicator for every machine; this one's trouble keeps its own
-            if app.has_fleet() && app.local().ok && !app.local().stale {
-                super::fleet::nodes_button(app)
-            } else {
-                daemon(app)
-            },
-            btn(
-                "+ New session",
-                Kind::Primary,
-                false,
-                None,
-                // with nodes, where it runs is a choice (FLEET-DESIGN decision 9)
-                if app.has_fleet() {
-                    Msg::Fleet(crate::FleetMsg::NewOpen)
-                } else {
-                    app.new_terminal_msg()
-                }
-            ),
+            status,
+            new,
             icon_btn(ICON_RESTART, Kind::Quiet, Msg::Window(WindowMsg::RestartUi)),
             icon_btn(ICON_GEAR, Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)),
             icon_btn(
@@ -169,4 +186,97 @@ fn daemon(app: &App) -> El<'_> {
         r = r.push(mark(MarkKind::Ok)).push(t(s, T_META, FG_2));
     }
     container(r).padding([0.0, SP2]).into()
+}
+
+/// The daemon state as the halt popover's anchor: what `daemon` shows, or that all is stopped.
+fn daemon_button(app: &App, msg: Msg) -> El<'_> {
+    let inner: El = if app.halted() {
+        row![
+            state_mark(SessionState::Stopped),
+            t("daemon · all stopped", T_META, FG_2)
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        daemon(app)
+    };
+    button(
+        container(inner)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .height(H_CTL)
+    .padding(0)
+    .style(|_, s| button::Style {
+        background: matches!(s, button::Status::Hovered).then_some(Background::Color(theme::HOVER)),
+        border: edge(Color::TRANSPARENT, R_M),
+        ..Default::default()
+    })
+    .on_press(msg)
+    .into()
+}
+
+/// The halt popover: whether work runs, and the one switch to the other mode.
+fn halt_menu<'a>(app: &App) -> El<'a> {
+    let running: usize = (app.nodes.values().filter(|n| n.ok))
+        .map(|n| {
+            (n.sessions.iter())
+                .filter(|s| s.status == protoagent_protocol::Status::Running)
+                .count()
+        })
+        .sum();
+    let (title, why, action) = if app.halted() {
+        (
+            "All sessions stopped".to_string(),
+            "Nothing starts or resumes, here or from the CLI, until you resume work.",
+            btn(
+                "Resume work",
+                Kind::Primary,
+                false,
+                None,
+                Msg::Daemon(DaemonMsg::Halt(false)),
+            ),
+        )
+    } else {
+        (
+            format!("{running} sessions running"),
+            "Stop all ends them now. Nothing starts or resumes until you resume work; conversations stay on disk.",
+            btn(
+                "Stop all sessions",
+                Kind::Danger,
+                false,
+                None,
+                Msg::Daemon(DaemonMsg::Halt(true)),
+            ),
+        )
+    };
+    let mut c = iced::widget::column![].spacing(SP3).width(280);
+    if app.has_fleet() {
+        c = c.push(
+            btn(
+                "Open nodes",
+                Kind::Quiet,
+                true,
+                None,
+                Msg::Fleet(crate::FleetMsg::Open(super::fleet::worst_node(app))),
+            )
+            .width(Length::Fill),
+        );
+    }
+    boxed(
+        c.push(semi(title, T_BODY, FG))
+            .push(
+                iced::widget::text(why)
+                    .size(T_META)
+                    .color(FG_2)
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            )
+            .push(action.width(Length::Fill)),
+        RAISED,
+        LINE,
+        theme::R_L,
+    )
+    .padding(SP3)
+    .into()
 }

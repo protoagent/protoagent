@@ -1111,20 +1111,10 @@ pub(super) fn where_text(app: &App, node: &NodeId) -> Option<String> {
     })
 }
 
-/// Header: "● 3 of 4 nodes"; a click opens the worst node.
-pub(super) fn nodes_button(app: &App) -> El<'_> {
-    let looks: Vec<(NodeId, Look)> = (app.node_ids().into_iter())
-        .map(|i| {
-            let l = look(app, &i);
-            (i, l)
-        })
-        .collect();
+/// Header: "● 3 of 4 nodes"; a click sends `msg` (the halt popover, which leads to `worst_node`).
+pub(super) fn nodes_button(app: &App, msg: Msg) -> El<'_> {
+    let looks = looks(app);
     let up = looks.iter().filter(|(_, l)| l.live).count();
-    let worst = looks
-        .iter()
-        .find(|(_, l)| l.tone == NodeTone::Err)
-        .or_else(|| looks.iter().find(|(_, l)| !l.live))
-        .unwrap_or(&looks[0]);
     let tone = if looks.iter().any(|(_, l)| l.tone == NodeTone::Err) {
         NodeTone::Err
     } else if up == looks.len() {
@@ -1135,15 +1125,43 @@ pub(super) fn nodes_button(app: &App) -> El<'_> {
     area(
         row![
             node_mark(tone),
-            t(format!("{up} of {} nodes", looks.len()), T_META, FG_2)
+            t(
+                match app.halted() {
+                    true => format!("{up} of {} nodes · all stopped", looks.len()),
+                    false => format!("{up} of {} nodes", looks.len()),
+                },
+                T_META,
+                FG_2
+            )
         ]
         .spacing(SP2)
         .align_y(Alignment::Center)
         .padding([SP1, SP2]),
         false,
-        Msg::Fleet(FleetMsg::Open(worst.0.clone())),
+        msg,
     )
     .into()
+}
+
+fn looks(app: &App) -> Vec<(NodeId, Look)> {
+    (app.node_ids().into_iter())
+        .map(|i| {
+            let l = look(app, &i);
+            (i, l)
+        })
+        .collect()
+}
+
+/// The node the fleet indicator leads to: the first in trouble, else the first away, else the
+/// first.
+pub(super) fn worst_node(app: &App) -> NodeId {
+    let looks = looks(app);
+    let worst = looks
+        .iter()
+        .find(|(_, l)| l.tone == NodeTone::Err)
+        .or_else(|| looks.iter().find(|(_, l)| !l.live))
+        .unwrap_or(&looks[0]);
+    worst.0.clone()
 }
 
 /// The toast layer, if any.

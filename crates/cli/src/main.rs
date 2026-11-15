@@ -85,6 +85,12 @@ enum Cmd {
         kind: String,
         message: Option<String>,
     },
+    /// `halt on` stops every session of the daemon and blocks all starts until `halt off`;
+    /// without an argument prints whether work is halted
+    Halt {
+        #[arg(value_parser = ["on", "off"])]
+        to: Option<String>,
+    },
     /// pipelines of the project, with parse errors
     Pipelines,
     /// `run <pipeline> "<task>"` (or `--task-file F`) starts a run;
@@ -488,6 +494,7 @@ impl Cmd {
             | Cmd::Id { .. }
             | Cmd::Log { .. }
             | Cmd::Signal { .. }
+            | Cmd::Halt { .. }
             | Cmd::Pipelines
             | Cmd::Run { .. }
             | Cmd::Runs => true,
@@ -544,6 +551,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Id { name } => id(&mut connect()?, &wd, &name),
         Cmd::Log { name } => log(&mut connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
+        Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
         Cmd::Notify { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
@@ -785,6 +793,23 @@ fn signal(conn: &mut Connection, wd: &str, name: &str, sig: i32) -> Result<()> {
 fn node_info() -> Result<()> {
     let info = protoagent_core::client::nodes::NodeInfo::here()?;
     println!("{}", serde_json::to_string(&info)?);
+    Ok(())
+}
+
+/// `halt [on|off]`: switches when asked, then prints the daemon's state.
+fn halt(c: &mut Connection, to: Option<&str>) -> Result<()> {
+    if let Some(to) = to {
+        c.call_halt(to == "on")?;
+    }
+    let data = c.call(&protoagent_protocol::Request::Health)?.data;
+    let h: protoagent_protocol::Health = serde_json::from_value(data.unwrap_or_default())?;
+    println!(
+        "{}",
+        match h.halted {
+            true => "halted: no session starts until `protoagent halt off`",
+            false => "running: sessions can start",
+        }
+    );
     Ok(())
 }
 

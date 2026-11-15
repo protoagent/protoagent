@@ -273,3 +273,27 @@ pub fn banner<'a, M: Clone + 'a>(title: &str, why: &str, action: &str, msg: M) -
     })
     .into()
 }
+
+/// full-width banner of a state the user chose, not a failure ("All sessions stopped"):
+/// no hue, `RAISED` with a `LINE` edge
+pub fn banner_quiet<'a, M: Clone + 'a>(
+    title: &str,
+    why: &str,
+    action: &str,
+    msg: M,
+) -> Element<'a, M> {
+    container(
+        row![
+            semi(title.to_string(), T_BODY, FG),
+            t(why.to_string(), T_BODY, FG_2),
+            space::horizontal(),
+            btn(action, Kind::Primary, false, None, msg)
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP2, SP5])
+    .width(Length::Fill)
+    .style(|_| surface(RAISED, LINE, 0.0))
+    .into()
+}
