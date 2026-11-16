@@ -293,11 +293,20 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             manager.reg.projects_changed();
             wrap_ok(r.map(drop))
         }
-        Request::Project { workdir, open } => answer(protoagent_core::project::snapshot(
-            &manager.reg.home,
-            &workdir,
+        Request::Project {
+            workdir,
             open,
-        )),
+            summarize,
+        } => {
+            let home = &manager.reg.home;
+            if summarize {
+                // a project that cannot be read answers its error below
+                if let Ok(jobs) = protoagent_core::project::summary_jobs(home, &workdir) {
+                    manager.summarizer.offer(jobs);
+                }
+            }
+            answer(protoagent_core::project::snapshot(home, &workdir, open))
+        }
         Request::Activity { workdir, key } => answer(protoagent_core::project::activity(
             &manager.reg.home,
             &workdir,

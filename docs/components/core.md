@@ -114,6 +114,18 @@ WebFetch targets, PR/issue URLs from tool results (`gh` output), and files chang
 Write/Edit/MultiEdit/NotebookEdit (`file`). The UI merges them with `extracted.json` and
 re-parses a transcript only when its mtime changes.
 
+## Резюме сессии (`summary.rs`)
+
+Одно-два предложения от `claude-haiku-5-5` по выжимке ленты Activity (`digest`: промпты, правки,
+PR, вопросы, упавшие команды, первые строки ответов; длинная лента — последние ~30 КБ). Пора
+делать (`due`), когда transcript изменился с прошлого резюме и молчит `QUIET` (60 с): работающий
+агент пишет в transcript каждые несколько секунд. Хранится в `<id>.summary.json` вместе с
+отметкой transcript (mtime, размер), входит в `data_files`. `project::summary_jobs` — задания
+проекта, которым пора; снимок проекта несёт `summaries`. Запуск (`make`) — `claude -p` с
+`--no-session-persistence` (служебные запуски не пишут transcript), `--max-turns 1`,
+`dontAsk`, из временной папки (CLAUDE.md и хуки проекта ни при чём). Промпт запрещает
+утверждать то, чего нет в ленте: без этого модель придумывала статусы PR.
+
 ## Activity (`activity.rs`)
 
 `read(text)` reads a Claude transcript into `Activity`: turns, and the session's `Usage` (cost,

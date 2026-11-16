@@ -137,7 +137,7 @@ fn the_node_computes_git_and_github_with_its_own_token() {
         protoagent_core::client::daemon::new_assignment(&mut conn, &wd, spec, false, None).unwrap();
 
     // git: the session's live branch comes with the project
-    let snap = project(&mut conn, &wd, false).unwrap();
+    let snap = project(&mut conn, &wd, false, false).unwrap();
     assert_eq!(snap.branches.get(&a.id).map(String::as_str), Some("feat/x"));
 
     // GitHub: the node connects, fetches both targets in one query, answers
@@ -200,7 +200,7 @@ fn the_node_computes_git_and_github_with_its_own_token() {
 
     // a bad url is an error answer; the connection survives it
     assert!(github_pr(&mut conn, "https://example.com/x").is_err());
-    assert!(project(&mut conn, &wd, false).is_ok());
+    assert!(project(&mut conn, &wd, false, false).is_ok());
 
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -54,6 +54,7 @@ struct Registry {                   // Clone, Arc внутри
 | `in-<name>` (на attach) | ввод и resize клиента → PTY | — |
 | `engine` (один) | единственный писатель `run.json`: события (handoff, действия, состояние сессий) → `pipeline::next` → действия; pipeline.md | будится сообщением, изменением реестра или тиком 1с |
 | `pipeline-watch` (один) | изменения реестра → `engine` | — |
+| `summarizer` (один, с первого `project {summarize}`) | резюме сессий по одному: `core::summary::make` → `claude -p --model claude-haiku-5-5 --no-session-persistence`; не ставит повторно задание из очереди и провалившееся на том же transcript | очередь 64; ~5 с и ~$0.003 на резюме |
 | сигналы, resume-on-start | SIGTERM/SIGINT → shutdown; подъём сессий после старта | — |
 
 Ротация лога — в `append` при переполнении сегмента, отдельного тика нет.

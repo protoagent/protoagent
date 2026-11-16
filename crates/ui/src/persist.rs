@@ -116,6 +116,10 @@ pub struct Prefs {
     /// the rail leaves out projects without sessions (the open and pinned ones stay)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_empty: bool,
+    /// the inspector shows session summaries a small model writes; the node spends model calls
+    /// on them only while this is on (`Request::Project { summarize }`)
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub summaries: bool,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
@@ -131,6 +135,7 @@ impl Default for Prefs {
             notify: false,
             option_as_meta: true,
             hide_empty: false,
+            summaries: true,
             keys: Default::default(),
         }
     }
@@ -164,6 +169,7 @@ impl Prefs {
             PrefMsg::ToggleNotify => self.notify = !self.notify,
             PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
             PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
+            PrefMsg::ToggleSummaries => self.summaries = !self.summaries,
         }
     }
 }
@@ -178,6 +184,12 @@ pub enum PrefMsg {
     ToggleNotify,
     ToggleOptionMeta,
     ToggleHideEmpty,
+    ToggleSummaries,
+}
+
+/// a default-on setting is written only when turned off: a default file keeps its keys
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
@@ -473,6 +485,8 @@ mod tests {
             notify: true,
             option_as_meta: false,
             hide_empty: false,
+            // a ui.json from before the setting has summaries on
+            summaries: true,
             keys: crate::keys_table::KeysConfig {
                 preset: "linux".into(),
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),

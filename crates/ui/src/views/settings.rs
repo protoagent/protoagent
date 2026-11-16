@@ -156,6 +156,10 @@ fn general(app: &App) -> El<'_> {
             "Hide projects without sessions in the rail",
             toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty))
         ),
+        line(
+            "Session summaries by Claude Haiku (about $0.003 each)",
+            toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries))
+        ),
     ]
     .spacing(SP3);
     // the Option key exists on a Mac only

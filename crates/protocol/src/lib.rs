@@ -338,11 +338,15 @@ pub enum Request {
     Machine,
     /// One project: info, assignments, artifacts, run stats, profiles, roles
     /// (`core::project::ProjectSnapshot`). `open` also moves it to the top of the recents.
+    /// `summarize`: the client shows session summaries, so the node may spend model calls on
+    /// the due ones (`core::summary`); a daemon without summaries ignores the field.
     /// An old daemon rejects it.
     Project {
         workdir: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         open: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        summarize: bool,
     },
     /// GitHub status computed by the node with its own token (`core::github::View`): PR / issue
     /// `urls` and the PRs opened from each session branch in `heads`. The node refreshes what

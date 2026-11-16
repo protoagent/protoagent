@@ -84,6 +84,9 @@ pub struct ProjectSnapshot {
     /// agent stores (a remote client cannot read them)
     #[serde(default)]
     pub titles: HashMap<String, String>,
+    /// the sessions' summaries (`summary.rs`), by assignment id
+    #[serde(default)]
+    pub summaries: HashMap<String, crate::summary::Summary>,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -145,8 +148,12 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
     let roles = crate::roles::load(&abs);
+    let summaries = (assignments.iter())
+        .filter_map(|a| Some((a.id.clone(), crate::summary::load(Path::new(&abs), &a.id)?)))
+        .collect();
     Ok(ProjectSnapshot {
         titles: titles(&profiles, &assignments),
+        summaries,
         profiles,
         runs: shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments),
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
@@ -309,6 +316,36 @@ pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Ar
         *seen = stamps;
     }
     Some(arts.clone())
+}
+
+/// The sessions of the project at `path` whose summary is due (`summary::due`): a Claude
+/// transcript that changed since its summary and has been quiet since.
+pub fn summary_jobs(home: &Path, path: &str) -> Result<Vec<crate::summary::Job>> {
+    let (abs, _) = open_project(home, path)?;
+    let store = Store::open_in(home, &abs)?;
+    let profiles = crate::profiles::load_all(home, Some(&store.workdir)).0;
+    let now = std::time::SystemTime::now();
+    let mut jobs = Vec::new();
+    for a in store.list()? {
+        let detect_dir = (profiles.iter())
+            .find(|p| p.name == a.agent)
+            .map_or("", |p| p.detect.dir.as_str());
+        let Some(transcript) = transcript_path(&a, detect_dir) else {
+            continue;
+        };
+        let Some((stamp, modified)) = crate::summary::stamp_of(&transcript) else {
+            continue;
+        };
+        let prev = crate::summary::load(&store.workdir, &a.id);
+        if crate::summary::due(prev.as_ref(), stamp, modified, now) {
+            jobs.push(crate::summary::Job {
+                workdir: store.workdir.clone(),
+                id: a.id,
+                transcript,
+            });
+        }
+    }
+    Ok(jobs)
 }
 
 /// The Activity feed of assignment `key` of the project at `path` (`activity::read`);
@@ -613,6 +650,70 @@ mod tests {
         f.set_modified(mtime).expect("same mtime");
         drop(f);
         assert_eq!(texts(), ["one", "two"], "an append in the same mtime");
+        std::fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    /// A summary is due for a quiet transcript, not again for the same one, not while written.
+    #[test]
+    fn summary_jobs_pick_quiet_changed_transcripts() {
+        let home = std::env::temp_dir().join(format!("pa-sumjobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("repo")).expect("mkdir");
+        std::fs::create_dir_all(home.join("agents.d")).expect("mkdir");
+        let wd = std::fs::canonicalize(home.join("repo"))
+            .expect("canonical")
+            .to_string_lossy()
+            .to_string();
+        crate::store::project_init(&wd, "repo", "").expect("init");
+        let template = format!("{}/t/{{dir_dash}}", home.display());
+        let profile = format!(
+            "name = \"fake\"\nlaunch = \"sh\"\n[detect]\nkind = \"file-glob\"\ndir = \"{template}\"\n"
+        );
+        std::fs::write(home.join("agents.d/fake.toml"), profile).expect("profile");
+        let a = Assignment {
+            id: "a1".into(),
+            agent: "fake".into(),
+            workdir: wd.clone(),
+            agent_session_id: "sid".into(),
+            ..Default::default()
+        };
+        Store::open_in(&home, &wd)
+            .expect("store")
+            .save(&a)
+            .expect("save");
+        let ids = || -> Vec<String> {
+            let jobs = summary_jobs(&home, &wd).expect("jobs");
+            jobs.into_iter().map(|j| j.id).collect()
+        };
+        assert!(ids().is_empty(), "no transcript yet");
+
+        let path = crate::detect::claude_transcript(&template, &wd, "sid");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&path, "{}\n").expect("write");
+        assert!(
+            ids().is_empty(),
+            "just written: the agent may still be at work"
+        );
+
+        let old = std::time::SystemTime::now() - crate::summary::QUIET * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(old))
+            .expect("backdate");
+        assert_eq!(ids(), ["a1"], "quiet and never summarized");
+
+        let (stamp, _) = crate::summary::stamp_of(&path).expect("stamp");
+        let made = crate::summary::Summary {
+            text: "done".into(),
+            stamp,
+            ..Default::default()
+        };
+        let file = crate::summary::path(Path::new(&wd), "a1");
+        std::fs::write(&file, serde_json::to_vec(&made).expect("json")).expect("save");
+        assert!(ids().is_empty(), "summarized from this very transcript");
+        let snap = snapshot(&home, &wd, false).expect("snapshot");
+        assert_eq!(snap.summaries["a1"].text, "done", "the snapshot carries it");
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 

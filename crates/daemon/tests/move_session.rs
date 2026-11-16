@@ -139,7 +139,7 @@ fn a_session_moves_with_its_conversation_and_branch() {
     // the target finds its project by the same origin, once it is among its recents
     assert_eq!(project_for_remote(&mut dst, &p.remote).unwrap(), None);
     protoagent_core::store::project_init(&dst_wd, "proj", "").unwrap();
-    project(&mut dst, &dst_wd, true).unwrap();
+    project(&mut dst, &dst_wd, true, false).unwrap();
     assert_eq!(
         project_for_remote(&mut dst, &p.remote).unwrap(),
         Some(dst_wd.clone())

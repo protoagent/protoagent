@@ -52,7 +52,7 @@ fn projects_are_read_through_the_daemon() {
     assert!(!list.iter().any(|p| p.path == wd));
 
     // a plain read does not touch the recents, an open does
-    let snap = project(&mut conn, &wd, false).unwrap();
+    let snap = project(&mut conn, &wd, false, false).unwrap();
     assert!(!projects(&mut conn).unwrap().iter().any(|p| p.path == wd));
     assert_eq!(snap.path, wd);
     assert_eq!(snap.info.name, "Proj");
@@ -63,7 +63,7 @@ fn projects_are_read_through_the_daemon() {
     assert_eq!(snap.roles[0].name, "reviewer");
     assert!(snap.profiles.iter().any(|p| p.name == "probe"));
 
-    project(&mut conn, &wd, true).unwrap();
+    project(&mut conn, &wd, true, false).unwrap();
     let list = projects(&mut conn).unwrap();
     let card = list.iter().find(|p| p.path == wd).expect("opened project");
     assert!(!card.general);
@@ -75,7 +75,7 @@ fn projects_are_read_through_the_daemon() {
     // the folder must be a project
     let bare = home.join("bare");
     std::fs::create_dir_all(&bare).unwrap();
-    assert!(project(&mut conn, bare.to_str().unwrap(), false).is_err());
+    assert!(project(&mut conn, bare.to_str().unwrap(), false, false).is_err());
     // the connection survives an error answer
     assert!(projects(&mut conn).is_ok());
 
