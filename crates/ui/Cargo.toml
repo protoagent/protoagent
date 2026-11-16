@@ -36,6 +36,7 @@ tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread"
 # tested there (components/macos.md, stage 4).
 [dev-dependencies]
 iced_test = "0.14"
+ttf-parser = "0.25"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rfd = { version = "0.17", default-features = false }

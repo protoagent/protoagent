@@ -163,7 +163,7 @@ fn general(app: &App) -> El<'_> {
     ]
     .spacing(SP3);
     // the Option key exists on a Mac only
-    if cfg!(target_os = "macos") {
+    if crate::MAC {
         c = c.push(line(
             "Option key as Meta in the terminal",
             toggle(

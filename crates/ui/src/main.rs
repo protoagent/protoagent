@@ -7,6 +7,10 @@ mod daemon;
 mod data;
 mod fleet;
 mod ids;
+/// The UI is on a Mac: its key preset and glyphs, the Option setting. Tests render the Linux UI
+/// on every OS, so snapshots do not depend on the machine.
+const MAC: bool = cfg!(target_os = "macos") && !cfg!(test);
+
 mod keys_table;
 mod modal;
 mod notify;
