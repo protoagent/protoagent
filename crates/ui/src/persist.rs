@@ -120,6 +120,10 @@ pub struct Prefs {
     /// on them only while this is on (`Request::Project { summarize }`)
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub summaries: bool,
+    /// experimental: pipeline steps marked `headless` run without their TUI (`claude -p`);
+    /// sent with each run start (`Request::RunStart { headless }`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless_steps: bool,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
@@ -136,6 +140,7 @@ impl Default for Prefs {
             option_as_meta: true,
             hide_empty: false,
             summaries: true,
+            headless_steps: false,
             keys: Default::default(),
         }
     }
@@ -170,6 +175,7 @@ impl Prefs {
             PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
             PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
             PrefMsg::ToggleSummaries => self.summaries = !self.summaries,
+            PrefMsg::ToggleHeadlessSteps => self.headless_steps = !self.headless_steps,
         }
     }
 }
@@ -185,6 +191,7 @@ pub enum PrefMsg {
     ToggleOptionMeta,
     ToggleHideEmpty,
     ToggleSummaries,
+    ToggleHeadlessSteps,
 }
 
 /// a default-on setting is written only when turned off: a default file keeps its keys
@@ -487,6 +494,7 @@ mod tests {
             hide_empty: false,
             // a ui.json from before the setting has summaries on
             summaries: true,
+            headless_steps: false,
             keys: crate::keys_table::KeysConfig {
                 preset: "linux".into(),
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),

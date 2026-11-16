@@ -53,6 +53,8 @@ pub struct ProjectState {
     pub titles: HashMap<String, String>,
     /// session summaries by assignment id (`core::summary`)
     pub summaries: HashMap<String, protoagent_core::summary::Summary>,
+    /// what headless pipeline steps reported at their end, by assignment id
+    pub step_results: HashMap<String, protoagent_core::pipeline::StepResult>,
     /// assignment ids with an open PR of their own (`App::gh`, all sessions)
     pub review: std::collections::HashSet<String>,
     pub roles: Vec<protoagent_core::roles::Role>,
@@ -384,6 +386,7 @@ pub(crate) fn state_from(
         history,
         titles: snap.titles,
         summaries: snap.summaries,
+        step_results: snap.step_results,
         review: Default::default(),
         roles: snap.roles,
         branches: snap.branches,

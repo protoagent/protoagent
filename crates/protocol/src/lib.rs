@@ -426,15 +426,19 @@ pub enum Request {
         workdir: String,
     },
     /// Starts a run of `pipeline` on `task`; answers with the `core::pipeline::Run`.
-    /// `trust` confirms the pipeline's commands (absent = false).
+    /// `trust` confirms the pipeline's commands (absent = false). `headless`: the client allows
+    /// the steps marked `headless` to run without their TUI (an experimental setting); a daemon
+    /// without them runs those steps in their terminal.
     ///
     /// ```
     /// # use protoagent_protocol::Request;
-    /// let r = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false };
+    /// let r = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false, headless: false };
     /// let v = serde_json::to_value(&r).unwrap();
     /// assert_eq!(v, serde_json::json!({"action": "run_start", "workdir": "/p", "pipeline": "fix", "task": "t", "trust": false}));
     /// let old = serde_json::json!({"action": "run_start", "workdir": "/p", "pipeline": "fix", "task": "t"});
     /// assert_eq!(serde_json::to_value(serde_json::from_value::<Request>(old).unwrap()).unwrap(), v);
+    /// let h = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false, headless: true };
+    /// assert_eq!(serde_json::to_value(&h).unwrap()["headless"], true);
     /// ```
     RunStart {
         workdir: String,
@@ -442,6 +446,8 @@ pub enum Request {
         task: String,
         #[serde(default)]
         trust: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        headless: bool,
     },
     /// The project's runs (`Vec<core::pipeline::Run>`).
     ///

@@ -354,7 +354,8 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             pipeline,
             task,
             trust,
-        } => answer(manager.run_start(&workdir, &pipeline, &task, trust)),
+            headless,
+        } => answer(manager.run_start(&workdir, &pipeline, &task, trust, headless)),
         Request::Runs { workdir } => answer(manager.runs(&workdir)),
         Request::RunAction {
             workdir,

@@ -4,6 +4,7 @@
 use super::spec::Pipeline;
 use crate::roles::Role;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// State of one run (`run.json`, `"v": 1`).
 ///
@@ -56,6 +57,10 @@ pub struct Run {
     /// RFC 3339 start of the current hold; empty while not held
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held_since: String,
+    /// the client that started the run allowed `headless` steps (an experimental setting);
+    /// without it they run in their terminal
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +119,85 @@ pub enum StepState {
     },
 }
 
+impl StepState {
+    /// The step's assignment, while it has one.
+    pub fn assignment(&self) -> Option<&str> {
+        match self {
+            StepState::Starting { assignment } | StepState::Running { assignment, .. } => {
+                Some(assignment)
+            }
+            StepState::Done { assignment, .. } | StepState::Failed { assignment, .. } => {
+                assignment.as_deref()
+            }
+            StepState::Pending | StepState::Gate { .. } => None,
+        }
+    }
+}
+
+/// What a headless step's `claude -p` reported in its final `result` event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepResult {
+    /// `success`, `error_max_turns`, …
+    pub subtype: String,
+    pub is_error: bool,
+    pub cost_usd: f64,
+    pub turns: u64,
+    pub secs: u64,
+    /// tool calls refused without asking: nobody answers a prompt in a headless step
+    pub denials: usize,
+}
+
+/// Bytes of a log's end searched for the `result` event: it is the last line Claude prints.
+const RESULT_TAIL: u64 = 256 * 1024;
+
+/// The last `result` event in a headless step's session log (NDJSON written through a PTY,
+/// lines end in `\r\n`); None while the step runs or for a session that is not headless.
+pub fn step_result(log: &std::path::Path) -> Option<StepResult> {
+    use std::io::{Read, Seek};
+    let mut f = std::fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(std::io::SeekFrom::Start(len.saturating_sub(RESULT_TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail).ok()?;
+    let text = String::from_utf8_lossy(&tail);
+    text.lines().rev().find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l.trim()).ok()?;
+        if v["type"] != "result" {
+            return None;
+        }
+        Some(StepResult {
+            subtype: v["subtype"].as_str().unwrap_or_default().into(),
+            is_error: v["is_error"] == true,
+            cost_usd: v["total_cost_usd"].as_f64().unwrap_or_default(),
+            turns: v["num_turns"].as_u64().unwrap_or_default(),
+            secs: v["duration_ms"].as_u64().unwrap_or_default() / 1000,
+            denials: v["permission_denials"].as_array().map_or(0, Vec::len),
+        })
+    })
+}
+
+/// Results of the headless steps of `runs` that have one, by assignment id.
+pub fn step_results(home: &std::path::Path, runs: &[Run]) -> HashMap<String, StepResult> {
+    let logs = crate::paths::logs_dir(home);
+    let mut out = HashMap::new();
+    for r in runs {
+        for (i, s) in r.steps.iter().enumerate() {
+            let Some(id) = s
+                .state
+                .assignment()
+                .filter(|_| crate::pipeline::headless(r, i))
+            else {
+                continue;
+            };
+            if let Some(res) = step_result(&logs.join(format!("{id}.log"))) {
+                out.insert(id.to_string(), res);
+            }
+        }
+    }
+    out
+}
+
 /// One line of a run's history: what happened to which step, for the inspector and metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryItem {
@@ -168,4 +252,78 @@ pub fn list(workdir: &std::path::Path) -> Vec<Run> {
     cache.retain(|p, _| !p.starts_with(&dir) || seen.contains(p));
     v.sort_by_key(|r| std::cmp::Reverse(crate::time::secs(&r.created_at)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(cost: f64, denied: usize) -> String {
+        let denials: Vec<serde_json::Value> = (0..denied)
+            .map(|_| serde_json::json!({"tool_name": "Bash"}))
+            .collect();
+        serde_json::json!({"type": "result", "subtype": "success", "is_error": false,
+            "total_cost_usd": cost, "num_turns": 7, "duration_ms": 14_074,
+            "permission_denials": denials})
+        .to_string()
+    }
+
+    /// The log is NDJSON through a PTY: `\r\n` line ends; the last `result` wins (a resumed
+    /// step prints one per run).
+    #[test]
+    fn the_last_result_event_of_a_step_log() {
+        let dir = std::env::temp_dir().join(format!("pa-stepres-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let log = dir.join("a1.log");
+        std::fs::write(&log, "{\"type\":\"system\",\"subtype\":\"init\"}\r\n").expect("write");
+        assert_eq!(step_result(&log), None, "still running");
+        let text = format!(
+            "{{\"type\":\"system\",\"subtype\":\"init\"}}\r\n{}\r\nnot json\r\n{}\r\n",
+            result(0.5, 0),
+            result(0.0054, 1)
+        );
+        std::fs::write(&log, text).expect("write");
+        let got = step_result(&log).expect("result");
+        assert_eq!(
+            (got.cost_usd, got.turns, got.secs, got.denials, got.is_error),
+            (0.0054, 7, 14, 1, false)
+        );
+        assert_eq!(step_result(&dir.join("missing.log")), None);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Only headless steps of a run that allowed them are read.
+    #[test]
+    fn step_results_read_headless_steps_of_consenting_runs() {
+        let home = std::env::temp_dir().join(format!("pa-stepres-home-{}", std::process::id()));
+        let logs = crate::paths::logs_dir(&home);
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        for id in ["a1", "a2"] {
+            std::fs::write(logs.join(format!("{id}.log")), result(1.0, 0) + "\r\n").expect("log");
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline/run-done.json");
+        let mut r: Run =
+            serde_json::from_str(&std::fs::read_to_string(fixture).expect("fixture")).expect("run");
+        let agent = (r.steps.iter())
+            .position(|s| s.state.assignment().is_some())
+            .expect("the fixture has a step with a session");
+        r.steps[agent].state = StepState::Done {
+            assignment: Some("a1".into()),
+            ended_at: String::new(),
+        };
+        assert!(
+            step_results(&home, std::slice::from_ref(&r)).is_empty(),
+            "no step is headless"
+        );
+        r.pipeline.steps[agent].headless = true;
+        assert!(
+            step_results(&home, std::slice::from_ref(&r)).is_empty(),
+            "no consent"
+        );
+        r.headless = true;
+        let got = step_results(&home, std::slice::from_ref(&r));
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["a1"]);
+        std::fs::remove_dir_all(&home).expect("cleanup");
+    }
 }

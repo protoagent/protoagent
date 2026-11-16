@@ -199,6 +199,33 @@ resume. Команда или скрипт run-шага обязаны выде�
 повторный push безопасен, деплой сверяет версию. Кодом это не закрывается; так написаны
 `steps/*.sh` фабрики (`pr.sh`, FACTORY §5.2).
 
+### 3.5. Headless-шаги (эксперимент)
+
+`headless = true` у шага `agent`/`role` агента семейства Claude: шаг идёт без TUI —
+к args добавляются `-p --output-format stream-json --verbose` (`HEADLESS_ARGS`), в лог сессии
+пишется NDJSON. PTY, лог, бюджеты, reaper, `--session-id` (transcript известен с запуска) и
+правила завершения (handoff — `Done`, выход без handoff — провал, timeout) те же, что у
+обычного шага. `parse` отклоняет флаг у не-Claude и у `run`/`gate` (`HeadlessNotClaude`).
+
+- **Согласие.** Флаг работает, только если клиент разрешил: `RunStart { headless }` из
+  настройки UI «Headless pipeline steps, no terminal (experimental)» (по умолчанию выкл.) или
+  `protoagent run --headless`. Согласие пишется в `Run.headless` и переживает рестарт демона;
+  без него шаг идёт в терминале, как обычный.
+- **Разрешения.** Спросить некому: всё, что требует разрешения, отклоняется. Роли
+  headless-шага нужен режим, который не спрашивает (`--permission-mode acceptEdits` или
+  `dontAsk` с явным `--allowedTools`), — `research/context-permissions.md`. К договору шага
+  добавляется `HEADLESS_CONTRACT`: одна команда за вызов Bash, без `&&`, `;`, `|` — Claude
+  проверяет части составной команды по отдельности.
+- **Итог шага.** `step_result` читает последнее событие `result` из хвоста лога (стоимость,
+  ходы, длительность, `is_error`, число `permission_denials`); `step_results` собирает их для
+  headless-шагов показанных прогонов, снимок проекта несёт `step_results` по id задания. Итог
+  считается при чтении, а не пишется в `run.json`: `result` приходит после `handoff`, а писатель
+  `run.json` — только движок. Экран прогона дописывает итог к последнему `handoff`/`failed`
+  шага в History: `handoff · $0.0054 · 7 turns · 1 denied`.
+
+Проверено экспериментом (Haiku, конвейер из одного шага): 15 с от старта до `done`, $0.005;
+провал без handoff ставит прогон на паузу; составная команда с неразрешённой частью отклонена.
+
 ---
 
 ## 4. Движок в демоне
@@ -294,7 +321,7 @@ pipeline-watch: reg.wait_change → Wake ────────────┼
 | Запрос | Ответ |
 |---|---|
 | `Pipelines { workdir }` | список конвейеров проекта с ошибками разбора |
-| `RunStart { workdir, pipeline, task, trust }` | `Run`; без доверия — `ERR_UNTRUSTED` (§7) |
+| `RunStart { workdir, pipeline, task, trust, headless? }` | `Run`; без доверия — `ERR_UNTRUSTED` (§7); `headless` — согласие на headless-шаги (§3.5) |
 | `Runs { workdir }` | `Vec<Run>` (CLI; UI берёт прогоны из снимка проекта) |
 | `RunAction { workdir, run, verb, reason }` | `ok`; verb: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort`; `reason` для `reject` |
 | `RunDelete { workdir, run }` | `ok`: удаление заданий шагов (и `prev_assignment`), worktree по правилам `remove_worktree`, папки |
@@ -344,7 +371,7 @@ args ролей из `roles.json` (G11 → A4).
   кнопками Approve / Reject или Retry / Skip / Abort;
 - без анимации: перерисовка, только когда прогон изменился.
 
-Показа метрик `aggregate` в UI нет.
+Показа метрик `aggregate` в UI нет. Итог headless-шага (§3.5) — в History экрана прогона.
 
 ---
 

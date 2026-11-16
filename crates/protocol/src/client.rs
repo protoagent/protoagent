@@ -431,12 +431,14 @@ impl Connection {
         pipeline: &str,
         task: &str,
         trust: bool,
+        headless: bool,
     ) -> Result<serde_json::Value> {
         let resp = self.call(&Request::RunStart {
             workdir: workdir.into(),
             pipeline: pipeline.into(),
             task: task.into(),
             trust,
+            headless,
         })?;
         Ok(resp.data.unwrap_or_default())
     }

@@ -974,7 +974,7 @@ mod tests {
     fn pref_msgs_touch_only_their_field() {
         type Change = fn(&mut persist::Prefs);
         let font = termw::FONT_DEFAULT + 2.0;
-        let cases: [(PrefMsg, Change); 7] = [
+        let cases: [(PrefMsg, Change); 8] = [
             (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
             (PrefMsg::SetTermFont(font), |p| {
                 p.term_font = termw::FONT_DEFAULT + 2.0
@@ -986,6 +986,9 @@ mod tests {
                 p.option_as_meta = !p.option_as_meta
             }),
             (PrefMsg::ToggleSummaries, |p| p.summaries = !p.summaries),
+            (PrefMsg::ToggleHeadlessSteps, |p| {
+                p.headless_steps = !p.headless_steps
+            }),
         ];
         for (msg, change) in cases {
             let mut app = App::default();

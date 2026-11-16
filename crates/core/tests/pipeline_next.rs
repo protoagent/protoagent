@@ -18,6 +18,7 @@ fn step(id: &str, kind: StepKind) -> Step {
         timeout: None,
         on_fail: None,
         max_attempts: None,
+        headless: false,
     }
 }
 
@@ -84,6 +85,7 @@ fn new_run(steps: Vec<Step>) -> Run {
         now: String::new(),
         held_secs: 0,
         held_since: String::new(),
+        headless: false,
     }
 }
 
@@ -920,4 +922,35 @@ fn every_event_is_idempotent() {
             assert_eq!(once, twice, "{ev:?} at {:?}", r.steps[r.cursor].state);
         }
     }
+}
+
+/// A step marked headless runs `claude -p … stream-json` only in a run whose client allowed it;
+/// without that it runs in its terminal, as an ordinary step.
+#[test]
+fn a_headless_step_needs_the_runs_consent() {
+    use protoagent_core::pipeline::{HEADLESS_ARGS, HEADLESS_CONTRACT};
+    let mut s = agent("plan");
+    s.headless = true;
+    let start = |headless: bool| {
+        let mut r = new_run(vec![s.clone()]);
+        r.headless = headless;
+        let (_, acts) = drive(&r, Event::Recover);
+        let Action::CreateStep { spec, .. } = &acts[0] else {
+            panic!("{acts:?}")
+        };
+        spec.clone()
+    };
+    let off = start(false);
+    assert!(!off.args.iter().any(|a| a == "-p"), "{:?}", off.args);
+    assert!(!off.prompt.contains(HEADLESS_CONTRACT));
+
+    let on = start(true);
+    assert!(
+        on.args.ends_with(&HEADLESS_ARGS.map(String::from)),
+        "{:?}",
+        on.args
+    );
+    // the variadic --allowedTools must not swallow the prompt: it stays the first word
+    assert_eq!(on.args[..2], ["--model", "opus"]);
+    assert!(on.prompt.ends_with(HEADLESS_CONTRACT), "{}", on.prompt);
 }

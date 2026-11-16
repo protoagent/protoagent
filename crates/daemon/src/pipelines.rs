@@ -103,6 +103,7 @@ impl Manager {
         name: &str,
         task: &str,
         trust: bool,
+        headless: bool,
     ) -> anyhow::Result<serde_json::Value> {
         anyhow::ensure!(
             !name.is_empty() && !name.contains(['/', '\\']) && name != "..",
@@ -146,6 +147,7 @@ impl Manager {
             now: String::new(),
             held_secs: 0,
             held_since: String::new(),
+            headless,
         };
         // the engine does not know this path yet, so it is not a second writer
         let path = dir.join("run.json");

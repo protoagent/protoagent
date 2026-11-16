@@ -50,7 +50,7 @@ github_merge {url, head_oid}         // merge токеном ноды, толь�
 github_ci_log {url, lines}           // упавший job и хвост его лога, безопасный для терминала
 machine                              // нагрузка машины ноды: Machine (гейджи на карточке)
 pipelines {workdir} | runs {workdir} // pipeline.md §6
-run_start {workdir, pipeline, task, trust?}
+run_start {workdir, pipeline, task, trust?, headless?}
 run_action {workdir, run, verb, reason?}  // verb: approve|reject|retry|skip|pause|resume|abort
 run_delete {workdir, run}
 handoff {name, blocked?}             // `protoagent handoff` from a step session

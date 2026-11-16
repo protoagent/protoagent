@@ -149,11 +149,12 @@ impl App {
                 self.runs.starting = true;
                 let (d, task) = (Daemon::for_node(&project.node), self.runs.task.clone());
                 let (path, name) = (project.path.clone(), pipeline.clone());
+                let headless = self.prefs.headless_steps;
                 perform(
                     move || {
                         let r = d
                             .connect()
-                            .and_then(|mut c| c.run_start(&path, &name, &task, trust));
+                            .and_then(|mut c| c.run_start(&path, &name, &task, trust, headless));
                         match r {
                             Ok(v) => Ok(v["id"].as_str().unwrap_or_default().to_string()),
                             Err(e) => Err((
