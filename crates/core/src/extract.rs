@@ -784,7 +784,8 @@ impl Scan {
     }
 
     /// The agent's answer of a turn: its last text with no tool call after it. A PR named
-    /// there proves nothing (prose quotes PRs); plain links are what it handed over.
+    /// there proves nothing (prose quotes PRs); plain links and existing files are what it handed
+    /// over.
     fn answer(&mut self, text: &str, ts: &str) {
         static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let url = URL.get_or_init(|| {
@@ -798,6 +799,13 @@ impl Scan {
                 && (u.contains("/pull/") || u.contains("/issues/"));
             if !gh_item && link_ok(u) {
                 self.add("link", u.into(), u, ts, false);
+            }
+        }
+        // files it handed over by path (made by a shell command, not Write)
+        for w in text.split(|c: char| c.is_whitespace() || "`\"'()<>[]".contains(c)) {
+            let f = w.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
+            if f.starts_with('/') && std::path::Path::new(f).is_file() {
+                self.add("file", format!("file://{f}"), f, ts, false);
             }
         }
     }
@@ -1022,5 +1030,24 @@ mod transcript_tests {
         t.update(file);
         assert!(t.scan.repos.is_empty(), "expired entry dropped");
         let _ = std::fs::remove_file(file);
+    }
+
+    /// A file named by its path in the answer is an artifact if it exists; a missing one is not.
+    #[test]
+    fn answer_hands_over_existing_files() {
+        let f = std::env::temp_dir().join(format!("pa-answer-{}.csv", std::process::id()));
+        std::fs::write(&f, b"a").unwrap();
+        let f = f.to_str().unwrap();
+        let mut t = Transcript::default();
+        t.scan
+            .answer(&format!("CSV: {f}. Also `/no/such/file.csv`."), "t");
+        let got: Vec<_> = t
+            .scan
+            .out
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str()))
+            .collect();
+        assert_eq!(got, [("file", format!("file://{f}").as_str())]);
+        let _ = std::fs::remove_file(f);
     }
 }

@@ -69,7 +69,8 @@ Russian. The owner decides how it looks: you propose, render and recommend. You 
 
 - Not covered by snapshots: the terminal (wgpu shader), the History tab (local files), pipeline runs
   (none in the fixture unless one was running when it was recorded), narrow windows, macOS. Say so in the PR.
-- The comparison is exact (tiny-skia, bundled fonts). A diff on another machine is not a regression by
-  itself.
+- The comparison is exact and machine-independent: tiny-skia, bundled fonts that carry every UI
+  symbol (`scripts/ui-fonts.sh`, guarded by `ui_glyphs_are_embedded`), and tests pin HOME, the host
+  name and the Linux key preset. A diff on another machine is a real change: find what leaks.
 - zsh: `set -- $v` does not split words, so pass variant values as separate arguments.
   `pkill -f <pattern>` matches your own shell when the pattern is in the command line, so kill by pid.

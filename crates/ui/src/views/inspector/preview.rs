@@ -155,9 +155,25 @@ pub(super) fn row<'a>(v: &Preview, icon: Option<&crate::app::favicon::Icon>, url
         badge.into(),
         fit(v.title.clone(), T_BODY, FG, font),
         Some(fit(v.source.clone(), T_META, FG_3, MONO)),
-        space::horizontal().width(0).into(),
+        folder_btn(url),
         Msg::Window(WindowMsg::OpenUrl(url.to_string())),
     )
+}
+
+/// A file artifact: a button that opens its folder in the file manager.
+fn folder_btn<'a>(url: &str) -> El<'a> {
+    let dir = url
+        .strip_prefix("file://")
+        .and_then(|f| std::path::Path::new(f).parent());
+    match dir {
+        Some(d) => icon_btn_s(
+            ICON_FOLDER,
+            Kind::Quiet,
+            Msg::Window(WindowMsg::OpenUrl(format!("file://{}", d.display()))),
+        )
+        .into(),
+        None => space::horizontal().width(0).into(),
+    }
 }
 
 #[cfg(test)]

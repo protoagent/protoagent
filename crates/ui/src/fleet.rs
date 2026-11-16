@@ -138,7 +138,12 @@ pub fn poll(d: &Daemon) -> anyhow::Result<(u64, Option<Machine>)> {
 /// frame.
 pub fn hostname() -> String {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAME.get_or_init(read_hostname).clone()
+    // tests: a fixed name, so snapshots do not depend on the machine
+    NAME.get_or_init(|| match cfg!(test) {
+        true => "this-host".into(),
+        false => read_hostname(),
+    })
+    .clone()
 }
 
 fn read_hostname() -> String {

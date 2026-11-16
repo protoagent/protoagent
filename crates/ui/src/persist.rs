@@ -314,7 +314,11 @@ impl LaunchOpts {
 }
 
 pub fn default_term_font() -> f32 {
-    protoagent_ui_lib::termw::FONT_DEFAULT
+    match crate::MAC {
+        true => protoagent_ui_lib::termw::FONT_DEFAULT,
+        // `FONT_DEFAULT` is fixed in the lib build, which tests do not rebuild: Linux's value
+        false => 15.0,
+    }
 }
 
 /// UI scale setting (90/100/115/130 %); sizes in code are mockup pixels.

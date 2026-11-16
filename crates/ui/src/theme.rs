@@ -164,10 +164,12 @@ const fn color(r: u8, g: u8, b: u8) -> Color {
 pub const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 pub const FONT_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 pub const FONT_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
-/// iced picks a weight only if that face is loaded: load every one used (B4: 400 and 600)
+/// iced picks a weight only if that face is loaded: load every one used (B4: 400 and 600).
+/// Geist with the UI's symbols added (`scripts/ui-fonts.sh`): no system font fallback, so the
+/// UI looks the same on every OS.
 pub const FONTS_SANS: [&[u8]; 2] = [
-    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
-    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/GeistUi-Regular.ttf"),
+    include_bytes!("../assets/fonts/GeistUi-SemiBold.ttf"),
 ];
 
 pub const SANS: Font = Font::with_name("Geist");
@@ -316,6 +318,36 @@ mod tests {
                 rs_files(&p, out);
             } else if p.extension().is_some_and(|x| x == "rs") {
                 out.push(p);
+            }
+        }
+    }
+
+    /// Every symbol the UI source draws is in the embedded Geist: a missing one would come from
+    /// a system font and look different per OS. Same scan as `scripts/ui-fonts.sh`; rerun it.
+    #[test]
+    fn ui_glyphs_are_embedded() {
+        let mut files = Vec::new();
+        rs_files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        for (i, font) in super::FONTS_SANS.iter().enumerate() {
+            let face = ttf_parser::Face::parse(font, 0).expect("embedded font parses");
+            for f in &files {
+                let src = std::fs::read_to_string(f).expect("source is readable");
+                for line in src.lines() {
+                    let code = line.split("//").next().unwrap_or_default();
+                    for c in code
+                        .chars()
+                        .filter(|c| (0x2000..0x2E80).contains(&(*c as u32)))
+                    {
+                        assert!(
+                            face.glyph_index(c).is_some(),
+                            "FONTS_SANS[{i}] lacks {c:?} ({}): run scripts/ui-fonts.sh",
+                            f.display()
+                        );
+                    }
+                }
             }
         }
     }

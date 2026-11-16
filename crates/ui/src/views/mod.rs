@@ -174,7 +174,11 @@ pub fn short(s: &str, n: usize) -> String {
 fn tilde(path: &str) -> String {
     // called per row per frame; HOME does not change while the UI runs
     static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let h = HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default());
+    // tests: no home, so snapshots of the fixture's paths do not depend on the machine
+    let h = HOME.get_or_init(|| match cfg!(test) {
+        true => String::new(),
+        false => std::env::var("HOME").unwrap_or_default(),
+    });
     match path.strip_prefix(h.as_str()) {
         Some(rest) if !h.is_empty() => format!("~{rest}"),
         _ => path.to_string(),
