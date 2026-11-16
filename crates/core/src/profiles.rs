@@ -234,7 +234,10 @@ pub fn claude_hooks() -> String {
             crate::budgets::shell_quote(&p.to_string_lossy())
         });
     let hook = |kind: &str, matcher: &str| {
-        let command = format!("{bin} notify --kind {kind}");
+        // the baked path can vanish while the session lives (a rebuild of target/): fall back to PATH
+        let command = format!(
+            "{bin} notify --kind {kind} 2>/dev/null || protoagent notify --kind {kind}"
+        );
         serde_json::json!([{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}])
     };
     let settings = serde_json::json!({"hooks": {
