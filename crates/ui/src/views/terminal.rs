@@ -204,23 +204,40 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
 }
 
 /// CPU and RAM of a live session, each behind its glyph.
-fn resources<'a>(cpu: f32, ram: &str) -> El<'a> {
+pub(crate) fn resources<'a>(cpu: f32, ram: &str) -> El<'a> {
     let glyph = |src: &'static str| {
         iced::widget::svg(iced::widget::svg::Handle::from_memory(src.as_bytes()))
             .width(theme::ICON_S)
             .height(theme::ICON_S)
             .style(|_, _| iced::widget::svg::Style { color: Some(FG_3) })
     };
+    // over the warn line: bold amber, over the alarm line: bold red
+    let hot = |s: String, warn: bool, alarm: bool| {
+        let c = if alarm { theme::ERR_T } else { theme::WAIT_T };
+        if warn {
+            t(s, T_BODY, c).font(theme::SANS_SEMI)
+        } else {
+            t(s, T_BODY, FG_3)
+        }
+    };
+    let gb = ram_gb(ram);
     row![
         glyph(components::ICON_CPU),
-        t(cpu_label(cpu), T_BODY, FG_3),
+        hot(cpu_label(cpu), cpu > 25.0, cpu > 50.0),
         space::horizontal().width(SP2),
         glyph(components::ICON_RAM),
-        t(ram.to_string(), T_BODY, FG_3),
+        hot(ram.to_string(), gb > 1.0, gb > 3.0),
     ]
     .spacing(SP1)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// GB in a `mb()` label ("20.1 GB"); MB labels and "—" count as 0.
+fn ram_gb(ram: &str) -> f32 {
+    ram.strip_suffix(" GB")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0.0)
 }
 
 /// Терминал панели: ввод идёт прямо в TUI агента.
@@ -265,7 +282,14 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::exit_note;
+    use super::{exit_note, ram_gb};
+
+    #[test]
+    fn ram_gb_reads_mb_labels() {
+        assert_eq!(ram_gb("20.1 GB"), 20.1);
+        assert_eq!(ram_gb("512 MB"), 0.0);
+        assert_eq!(ram_gb("—"), 0.0);
+    }
 
     #[test]
     fn a_failed_pane_does_not_offer_a_key() {

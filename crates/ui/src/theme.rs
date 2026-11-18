@@ -234,6 +234,16 @@ mod tests {
     /// Justified uses outside the owners: (file, token, why).
     const EXCEPTIONS: &[(&str, &str, &str)] = &[
         (
+            "views/terminal.rs",
+            "WAIT_T",
+            "pane head: CPU over 25% or RAM over 1 GB",
+        ),
+        (
+            "views/terminal.rs",
+            "ERR_T",
+            "pane head: CPU over 50% or RAM over 3 GB",
+        ),
+        (
             "components/primitives.rs",
             "ERR_T",
             "danger button: irreversible merge or delete",
