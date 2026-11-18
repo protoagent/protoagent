@@ -1501,6 +1501,23 @@ mod snapshots {
         );
     }
 
+    /// Resource figures at normal, warn and alarm load.
+    #[test]
+    fn pane_head_heat() {
+        let col = iced::widget::column([(4.0, "410 MB"), (31.0, "1.8 GB"), (61.0, "20.1 GB")].map(
+            |(c, r)| {
+                iced::widget::container(views::terminal::resources(c, r))
+                    .padding(8)
+                    .into()
+            },
+        ));
+        let el = iced::widget::container(col).style(|_| iced::widget::container::Style {
+            background: Some(theme::CANVAS.into()),
+            ..Default::default()
+        });
+        check_el("pane-head-heat", (260.0, 130.0), el.into());
+    }
+
     #[test]
     fn home_screen() {
         check("home", &live(Screen::Home));
