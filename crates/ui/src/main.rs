@@ -978,7 +978,7 @@ mod tests {
     fn pref_msgs_touch_only_their_field() {
         type Change = fn(&mut persist::Prefs);
         let font = termw::FONT_DEFAULT + 2.0;
-        let cases: [(PrefMsg, Change); 7] = [
+        let cases: [(PrefMsg, Change); 10] = [
             (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
             (PrefMsg::SetTermFont(font), |p| {
                 p.term_font = termw::FONT_DEFAULT + 2.0
@@ -990,6 +990,11 @@ mod tests {
                 p.option_as_meta = !p.option_as_meta
             }),
             (PrefMsg::ToggleSummaries, |p| p.summaries = !p.summaries),
+            (PrefMsg::ToggleRailDetails, |p| {
+                p.rail_details = !p.rail_details
+            }),
+            (PrefMsg::SetCpuWarn(50.0), |p| p.cpu_warn = 50.0),
+            (PrefMsg::SetRamWarn(4.0), |p| p.ram_warn = 4.0),
         ];
         for (msg, change) in cases {
             let mut app = App::default();
@@ -1506,9 +1511,13 @@ mod snapshots {
     fn pane_head_heat() {
         let col = iced::widget::column([(4.0, "410 MB"), (31.0, "1.8 GB"), (61.0, "20.1 GB")].map(
             |(c, r)| {
-                iced::widget::container(views::terminal::resources(c, r))
-                    .padding(8)
-                    .into()
+                iced::widget::container(views::terminal::resources(
+                    c,
+                    r,
+                    &persist::Prefs::default(),
+                ))
+                .padding(8)
+                .into()
             },
         ));
         let el = iced::widget::container(col).style(|_| iced::widget::container::Style {
@@ -1718,6 +1727,25 @@ mod snapshots {
 
     /// Colour tags on neighbouring rail rows, the selected one among them: rows must stay
     /// apart and the selection must read on a tinted row.
+    /// The rail's second line: an idle-between-turns session with running subagents reads
+    /// running and shows them; a hot one shows its load.
+    #[test]
+    fn rail_details() {
+        let mut app = live(Screen::Home);
+        let live = &mut app
+            .nodes
+            .get_mut(&NodeId::local())
+            .expect("local node")
+            .live;
+        let busy = (std::sync::Arc::make_mut(&mut live.daemon_status).iter_mut())
+            .find(|i| i.idle && i.status == protoagent_protocol::Status::Running)
+            .expect("an idle live session in the fixture");
+        busy.subagents_active = 3;
+        busy.subagents_total = 340;
+        busy.rss_kb = 2_500_000;
+        check("rail-details", &app);
+    }
+
     #[test]
     fn rail_tags() {
         let mut app = live(Screen::Home);

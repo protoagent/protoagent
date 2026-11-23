@@ -45,7 +45,8 @@ pub fn session_state(info: Option<&SessionInfo>, in_review: bool) -> SessionStat
         Status::Failed => Error,
         // a question outranks an open PR
         _ if alive && !i.waiting_since.is_empty() => Waiting,
-        _ if alive && !i.idle => Running,
+        // subagents still writing their transcripts: the turn ended, the work did not
+        _ if alive && (!i.idle || i.subagents_active > 0) => Running,
         // an alive agent that stopped work with a PR open waits for the review; an exited one
         // is over, whatever its PR
         _ if alive && in_review => Ready,
@@ -182,7 +183,12 @@ mod tests {
             idle: true,
             ..info(Status::Running, "")
         };
+        let busy = SessionInfo {
+            subagents_active: 3,
+            ..idle.clone()
+        };
         let cases = [
+            (Some(busy), false, Running),
             (Some(info(Status::Running, "")), false, Running),
             (Some(info(Status::Restarting, "")), false, Running),
             (Some(info(Status::Running, w)), false, Waiting),

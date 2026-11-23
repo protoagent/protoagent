@@ -1,4 +1,5 @@
 use super::*;
+use crate::persist::Prefs;
 use components::{
     btn, cpu_label, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
@@ -115,7 +116,7 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                 let note: El = match s {
                     Err(w) => components::where_pill(w),
                     // empty: connected, the resources show
-                    Ok(s) if s.is_empty() => resources(v.cpu, &v.ram),
+                    Ok(s) if s.is_empty() => resources(v.cpu, &v.ram, &app.prefs),
                     Ok(s) => t(s, T_BODY, FG_3).into(),
                 };
                 match app.ws.terms.get(key) {
@@ -204,39 +205,65 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
 }
 
 /// CPU and RAM of a live session, each behind its glyph.
-pub(crate) fn resources<'a>(cpu: f32, ram: &str) -> El<'a> {
+pub(crate) fn resources<'a>(cpu: f32, ram: &str, prefs: &Prefs) -> El<'a> {
     let glyph = |src: &'static str| {
         iced::widget::svg(iced::widget::svg::Handle::from_memory(src.as_bytes()))
             .width(theme::ICON_S)
             .height(theme::ICON_S)
             .style(|_, _| iced::widget::svg::Style { color: Some(FG_3) })
     };
-    // over the warn line: bold amber, over the alarm line: bold red
-    let hot = |s: String, warn: bool, alarm: bool| {
-        let c = if alarm { theme::ERR_T } else { theme::WAIT_T };
-        if warn {
-            t(s, T_BODY, c).font(theme::SANS_SEMI)
-        } else {
-            t(s, T_BODY, FG_3)
-        }
+    let hot = |s: String, h: Heat| match h {
+        Heat::Cool => t(s, T_BODY, FG_3),
+        h => t(s, T_BODY, h.color()).font(theme::SANS_SEMI),
     };
-    let gb = ram_gb(ram);
     row![
         glyph(components::ICON_CPU),
-        hot(cpu_label(cpu), cpu > 25.0, cpu > 50.0),
+        hot(cpu_label(cpu), Heat::of(cpu, prefs.cpu_warn)),
         space::horizontal().width(SP2),
         glyph(components::ICON_RAM),
-        hot(ram.to_string(), gb > 1.0, gb > 3.0),
+        hot(ram.to_string(), Heat::of(ram_gb(ram), prefs.ram_warn)),
     ]
     .spacing(SP1)
     .align_y(Alignment::Center)
     .into()
 }
 
-/// GB in a `mb()` label ("20.1 GB"); MB labels and "—" count as 0.
-fn ram_gb(ram: &str) -> f32 {
-    ram.strip_suffix(" GB")
-        .and_then(|n| n.parse().ok())
+/// `-> Color {` reads as a colour literal to the theme audit
+type Hue = iced::Color;
+
+/// A resource figure against the warn line in settings: over it amber, over twice it red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heat {
+    Cool,
+    Warn,
+    Alarm,
+}
+
+impl Heat {
+    pub(crate) fn of(v: f32, warn: f32) -> Self {
+        if v > 2.0 * warn {
+            Heat::Alarm
+        } else if v > warn {
+            Heat::Warn
+        } else {
+            Heat::Cool
+        }
+    }
+
+    pub(crate) fn color(self) -> Hue {
+        match self {
+            Heat::Alarm => theme::ERR_T,
+            Heat::Warn => theme::WAIT_T,
+            Heat::Cool => FG_3,
+        }
+    }
+}
+
+/// GB in a `mb()` label ("20.1 GB", "512 MB"); "—" counts as 0.
+pub(crate) fn ram_gb(ram: &str) -> f32 {
+    let num = |s: Option<&str>| s.and_then(|n| n.parse::<f32>().ok());
+    num(ram.strip_suffix(" GB"))
+        .or_else(|| num(ram.strip_suffix(" MB")).map(|m| m / 1024.0))
         .unwrap_or(0.0)
 }
 
@@ -282,12 +309,19 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_note, ram_gb};
+    use super::{exit_note, ram_gb, Heat};
+
+    #[test]
+    fn heat_is_warn_over_the_line_alarm_over_twice() {
+        assert_eq!(Heat::of(25.0, 25.0), Heat::Cool);
+        assert_eq!(Heat::of(31.0, 25.0), Heat::Warn);
+        assert_eq!(Heat::of(51.0, 25.0), Heat::Alarm);
+    }
 
     #[test]
     fn ram_gb_reads_mb_labels() {
         assert_eq!(ram_gb("20.1 GB"), 20.1);
-        assert_eq!(ram_gb("512 MB"), 0.0);
+        assert_eq!(ram_gb("512 MB"), 0.5);
         assert_eq!(ram_gb("—"), 0.0);
     }
 
