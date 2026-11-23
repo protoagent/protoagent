@@ -81,10 +81,11 @@ impl Manager {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
                             let bell = session.record_output(&buf[..n]);
                             let (added, note) = extractor.feed_notify(&buf[..n]);
-                            // between turns a bell only says the turn ended, the hook knows more
                             if (bell || note.is_some())
-                                && !session.info.lock().unwrap().idle
-                                && session.set_prompt(note.as_deref().unwrap_or(""))
+                                && session.on_turn(Event::Prompt(
+                                    Source::Terminal,
+                                    note.as_deref().unwrap_or(""),
+                                ))
                             {
                                 eprintln!(
                                     "[state] {}: waiting by {}",

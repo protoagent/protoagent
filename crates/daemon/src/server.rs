@@ -243,7 +243,8 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             name,
             kind,
             message,
-        } => wrap_ok(manager.notify(&name, kind, &message)),
+            worker,
+        } => wrap_ok(manager.notify(&name, kind, &message, worker)),
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {

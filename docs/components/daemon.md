@@ -114,8 +114,11 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 ## Ожидание пользователя
 
 «Ждёт» ставят BEL и OSC 9 в выводе агента и хуки (`protoagent notify`, у профиля claude —
-`Notification`, `Stop`, `UserPromptSubmit`) → запрос `notify`; снимают ввод пользователя и
-`notify --kind clear`. Состояние — `SessionInfo.waiting_since` / `waiting_msg` / `idle` /
+`Notification`, `PermissionRequest`, `Stop`, `UserPromptSubmit`) → запрос `notify`; снимают ввод
+пользователя и `notify --kind clear`. Правила — машина состояний `turn.rs`: у каждого источника
+ожидания свой слот. Промпт главного агента закрывает конец его хода (`Stop`); промпт сабагента
+(`agent_id` у `PermissionRequest`), тиммейта (`worker_permission_prompt`) или фонового агента
+(`agent_needs_input`) переживает ход и закрывается только ответом пользователя. Состояние — `SessionInfo.waiting_since` / `waiting_msg` / `idle` /
 `idle_since`. Сессии демон кладёт `PROTOAGENT_SESSION=<name>` в окружение: по нему `notify` и
 `handoff` находят свою сессию. Экран сессии без attach — запрос `screen` (последние строки
 стилизованным текстом, размер сетки не меняется).

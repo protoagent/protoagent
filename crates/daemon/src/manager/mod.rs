@@ -3,6 +3,7 @@
 
 use crate::pty::PtyChild;
 use crate::registry::{Registry, Session, Status};
+use crate::turn::{Event, Source};
 use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::{NotifyKind, SessionInfo};
@@ -347,14 +348,21 @@ impl Manager {
     }
 
     /// An agent hook says the session waits for the user, or no longer does.
-    pub fn notify(&self, name: &str, kind: NotifyKind, message: &str) -> anyhow::Result<()> {
+    pub fn notify(
+        &self,
+        name: &str,
+        kind: NotifyKind,
+        message: &str,
+        worker: bool,
+    ) -> anyhow::Result<()> {
         let s = self.reg.get(name)?;
-        eprintln!("[state] {name}: hook {kind:?} {message:.80?}");
-        let changed = match kind {
-            NotifyKind::Wait => s.set_prompt(message),
-            NotifyKind::Stop => s.end_turn(message),
-            NotifyKind::Clear => s.set_idle(false) | s.set_waiting(None),
-        };
+        eprintln!("[state] {name}: hook {kind:?} worker={worker} {message:.80?}");
+        let source = if worker { Source::Worker } else { Source::Main };
+        let changed = s.on_turn(match kind {
+            NotifyKind::Wait => Event::Prompt(source, message),
+            NotifyKind::Stop => Event::TurnEnd(message),
+            NotifyKind::Clear => Event::Submit,
+        });
         if changed {
             self.reg.notify();
         }

@@ -1,6 +1,7 @@
 use crate::hub::Hub;
 use crate::log::RotatingLog;
 use crate::pty::PtyChild;
+use crate::turn::{Event, Turn};
 use protoagent_protocol::{Health, SessionInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,16 +24,6 @@ pub fn reports_turns(cmd: &str) -> bool {
     cmd.contains(" notify --kind stop")
 }
 
-/// The question a turn ended on, if any: the reply's last line, ignoring closing markup.
-/// shortcut: a text heuristic, Claude's `Stop` hook has no "asked the user" field; use one if
-/// it appears.
-pub fn closing_question(reply: &str) -> Option<&str> {
-    let line = reply.lines().rfind(|l| !l.trim().is_empty())?.trim();
-    line.trim_end_matches(['*', '_', '`', '"', ')'])
-        .ends_with(['?', '？'])
-        .then_some(line)
-}
-
 /// Сессия демона. name = assignment id.
 pub struct Session {
     pub name: String,
@@ -48,9 +39,8 @@ pub struct Session {
     /// a stopped session loaded at start: its screen is built from the log tail on first use
     /// (`screen_locked`), not for every session before the socket is bound
     pub screen_pending: AtomicBool,
-    /// the wait came from a prompt on screen (a hook or a bell: a permission, a subagent's
-    /// question), not from the question a turn ended on; only an answer closes it
-    pub prompt_open: AtomicBool,
+    /// busy, idle or waiting, by source; projected into `info` (lock order: turn, then info)
+    pub turn: Mutex<Turn>,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
@@ -118,7 +108,7 @@ impl Session {
             loop_scan: Mutex::new(None),
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
-            prompt_open: AtomicBool::new(false),
+            turn: Mutex::new(Turn::default()),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
@@ -152,74 +142,6 @@ impl Session {
         self.info.lock().unwrap().status
     }
 
-    /// Marks the session as waiting for the user (`Some(message)`, "" keeps the last one) or
-    /// not (`None`). True if that changed anything clients see.
-    pub fn set_waiting(&self, message: Option<&str>) -> bool {
-        let mut info = self.info.lock().unwrap();
-        let Some(message) = message else {
-            self.prompt_open.store(false, Ordering::Relaxed);
-            let was = !info.waiting_since.is_empty();
-            info.waiting_since.clear();
-            info.waiting_msg.clear();
-            return was;
-        };
-        // only a running agent can wait for anything
-        if info.status != Status::Running {
-            return false;
-        }
-        // one line, bounded: it rides in every session list
-        let message: String = message
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(200)
-            .collect();
-        let mut changed = false;
-        if info.waiting_since.is_empty() {
-            info.waiting_since = protoagent_protocol::now_rfc3339();
-            changed = true;
-        }
-        if !message.is_empty() && info.waiting_msg != message {
-            info.waiting_msg = message;
-            changed = true;
-        }
-        changed
-    }
-
-    /// A prompt on screen waits for the user: a `Notification` hook, a bell. Unlike a closing
-    /// question, the end of a turn does not close it (`end_turn`).
-    pub fn set_prompt(&self, message: &str) -> bool {
-        let changed = self.set_waiting(Some(message));
-        if !self.info.lock().unwrap().waiting_since.is_empty() {
-            self.prompt_open.store(true, Ordering::Relaxed);
-        }
-        changed
-    }
-
-    /// The `Stop` hook: the turn ended on `reply`. Its closing question waits for the user;
-    /// without one the last turn's question is over, but an open prompt stays (a subagent's
-    /// permission request outlives the main agent's turn).
-    pub fn end_turn(&self, reply: &str) -> bool {
-        let idle = self.set_idle(true);
-        match closing_question(reply) {
-            Some(q) => self.set_waiting(Some(q)) | idle,
-            None if self.prompt_open.load(Ordering::Relaxed) => idle,
-            None => self.set_waiting(None) | idle,
-        }
-    }
-
-    /// The agent finished its turn (`true`) or got a prompt (`false`). True if that changed.
-    pub fn set_idle(&self, idle: bool) -> bool {
-        let mut info = self.info.lock().unwrap();
-        let changed = info.idle != idle || idle;
-        info.idle = idle;
-        if idle {
-            info.idle_since = protoagent_protocol::now_rfc3339();
-        }
-        changed
-    }
-
     /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`)
     /// and SGR mouse wheel/motion reports: the terminal sends those when its pane gains focus
     /// or the pointer scrolls over it, nobody answered anything. Clicks still count.
@@ -232,7 +154,7 @@ impl Session {
         {
             rest = r;
         }
-        let cleared = !rest.is_empty() && self.set_waiting(None);
+        let cleared = !rest.is_empty() && self.on_turn(Event::Input);
         if cleared {
             // which bytes count as an answer: the one thing a log can't reconstruct later
             let head = String::from_utf8_lossy(&rest[..rest.len().min(24)]);
@@ -241,13 +163,53 @@ impl Session {
         cleared
     }
 
+    /// Feeds a signal about the agent's turn and shows the result in `info`. True if that
+    /// changed anything clients see. Only a running agent can wait for anything.
+    pub fn on_turn(&self, ev: Event) -> bool {
+        let mut turn = self.turn.lock().unwrap();
+        let mut info = self.info.lock().unwrap();
+        if info.status != Status::Running || !turn.apply(ev) {
+            return false;
+        }
+        let before = (
+            info.idle,
+            info.waiting_since.clone(),
+            info.waiting_msg.clone(),
+        );
+        info.idle = turn.idle;
+        if !turn.waiting() {
+            info.waiting_since.clear();
+            info.waiting_msg.clear();
+        } else {
+            if info.waiting_since.is_empty() {
+                info.waiting_since = protoagent_protocol::now_rfc3339();
+            }
+            if !turn.message().is_empty() {
+                info.waiting_msg = turn.message().to_string();
+            }
+        }
+        // every turn end restamps idle_since, and clients see it
+        let ended = matches!(ev, Event::TurnEnd(_));
+        if ended {
+            info.idle_since = protoagent_protocol::now_rfc3339();
+        }
+        ended
+            || before
+                != (
+                    info.idle,
+                    info.waiting_since.clone(),
+                    info.waiting_msg.clone(),
+                )
+    }
+
     pub fn set_status(&self, s: Status, exit_code: i32) {
         {
+            let mut turn = self.turn.lock().unwrap();
             let mut info = self.info.lock().unwrap();
             info.status = s;
             info.exit_code = exit_code;
             // a new run or an exit: whatever the agent waited for is gone
-            self.prompt_open.store(false, Ordering::Relaxed);
+            *turn = Turn::new(reports_turns(&self.cmd));
             info.waiting_since.clear();
             info.waiting_msg.clear();
             info.idle_since.clear();
@@ -335,6 +297,7 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 /// - `persist_lock` → `sessions` → `Session::info` (`persist_now` snapshots every session).
 /// - `sessions` → `Session::child` (reaper, `health`), `sessions` → `Session::info`
 ///   (`sid_taken`, `list`, watchdog), `sessions` → `exits` (watchdog prunes it).
+/// - `Session::turn` → `Session::info` (`on_turn`, `set_status`).
 /// - `Session::info` → `Session::child` (`set_status` reads the pid); the watchdog lets go
 ///   of `child` before taking `info` for that reason.
 /// - `Session::log` → `Session::screen` and `Session::log` → `Hub` subscribers: the PTY reader
@@ -519,31 +482,6 @@ fn skip_passive_mouse(data: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A subagent's permission prompt stays waiting through the main agent's `Stop`; a closing
-    /// question is over at the next plain `Stop`; an answer closes either.
-    #[test]
-    fn an_open_prompt_outlives_the_turn() {
-        let dir = std::env::temp_dir().join(format!("pa-prompt-open-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let info = SessionInfo {
-            name: "s".into(),
-            status: Status::Running,
-            ..Default::default()
-        };
-        let s = Session::new("s", "claude", "claude", info, None, &dir);
-        let waiting = |s: &Session| !s.info.lock().unwrap().waiting_since.is_empty();
-        s.set_prompt("Claude needs your permission");
-        s.end_turn("Cron tick, 13:11 UTC. Queue is full.");
-        assert!(waiting(&s), "the prompt is still on screen");
-        assert!(s.user_input(b"1"));
-        assert!(!waiting(&s));
-        s.end_turn("Merge it now?");
-        assert!(waiting(&s), "a closing question waits");
-        s.end_turn("Done.");
-        assert!(!waiting(&s), "the next turn's plain reply ends it");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn a_pending_screen_is_built_from_the_log_once() {

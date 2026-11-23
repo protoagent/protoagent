@@ -396,6 +396,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
             name: code.clone(),
             kind: protoagent_protocol::NotifyKind::Stop,
             message: String::new(),
+            worker: false,
         });
         std::thread::sleep(Duration::from_millis(200));
         s.proj.join("FIXED").exists()

@@ -140,6 +140,7 @@ fn notify_request_wire_shape() {
         name: "ab12".into(),
         kind: NotifyKind::Wait,
         message: String::new(),
+        worker: false,
     })
     .unwrap();
     assert_eq!(
