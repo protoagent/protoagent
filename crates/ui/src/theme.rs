@@ -236,12 +236,12 @@ mod tests {
         (
             "views/terminal.rs",
             "WAIT_T",
-            "pane head: CPU over 25% or RAM over 1 GB",
+            "resource heat: over the warn line in settings",
         ),
         (
             "views/terminal.rs",
             "ERR_T",
-            "pane head: CPU over 50% or RAM over 3 GB",
+            "resource heat: over twice the warn line",
         ),
         (
             "components/primitives.rs",

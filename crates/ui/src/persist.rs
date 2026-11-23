@@ -120,6 +120,15 @@ pub struct Prefs {
     /// on them only while this is on (`Request::Project { summarize }`)
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub summaries: bool,
+    /// the rail shows a second line under a session: subagents and resources over the line
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub rail_details: bool,
+    /// CPU warn line, % of the machine: over it amber, over twice it red
+    #[serde(default = "default_cpu_warn")]
+    pub cpu_warn: f32,
+    /// RAM warn line, GB: over it amber, over twice it red
+    #[serde(default = "default_ram_warn")]
+    pub ram_warn: f32,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
@@ -136,6 +145,9 @@ impl Default for Prefs {
             option_as_meta: true,
             hide_empty: false,
             summaries: true,
+            rail_details: true,
+            cpu_warn: default_cpu_warn(),
+            ram_warn: default_ram_warn(),
             keys: Default::default(),
         }
     }
@@ -170,6 +182,9 @@ impl Prefs {
             PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
             PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
             PrefMsg::ToggleSummaries => self.summaries = !self.summaries,
+            PrefMsg::ToggleRailDetails => self.rail_details = !self.rail_details,
+            PrefMsg::SetCpuWarn(x) => self.cpu_warn = x,
+            PrefMsg::SetRamWarn(x) => self.ram_warn = x,
         }
     }
 }
@@ -185,6 +200,9 @@ pub enum PrefMsg {
     ToggleOptionMeta,
     ToggleHideEmpty,
     ToggleSummaries,
+    ToggleRailDetails,
+    SetCpuWarn(f32),
+    SetRamWarn(f32),
 }
 
 /// a default-on setting is written only when turned off: a default file keeps its keys
@@ -198,6 +216,14 @@ fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
 
 pub fn default_ctrl_scroll() -> u32 {
     10
+}
+
+fn default_cpu_warn() -> f32 {
+    25.0
+}
+
+fn default_ram_warn() -> f32 {
+    1.0
 }
 
 fn default_insp_w() -> f32 {
@@ -491,6 +517,9 @@ mod tests {
             hide_empty: false,
             // a ui.json from before the setting has summaries on
             summaries: true,
+            rail_details: true,
+            cpu_warn: 25.0,
+            ram_warn: 1.0,
             keys: crate::keys_table::KeysConfig {
                 preset: "linux".into(),
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
