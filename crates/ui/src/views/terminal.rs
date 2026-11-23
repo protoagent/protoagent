@@ -228,7 +228,7 @@ pub(crate) fn resources<'a>(cpu: f32, ram: &str, prefs: &Prefs) -> El<'a> {
     .into()
 }
 
-/// `-> Color {` reads as a colour literal to the theme audit
+/// the theme audit reads a `Color` return type followed by a brace as a colour literal
 type Hue = iced::Color;
 
 /// A resource figure against the warn line in settings: over it amber, over twice it red.

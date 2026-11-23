@@ -351,10 +351,8 @@ impl Manager {
         let s = self.reg.get(name)?;
         eprintln!("[state] {name}: hook {kind:?} {message:.80?}");
         let changed = match kind {
-            NotifyKind::Wait => s.set_waiting(Some(message)),
-            NotifyKind::Stop => {
-                s.set_idle(true) | s.set_waiting(crate::registry::closing_question(message))
-            }
+            NotifyKind::Wait => s.set_prompt(message),
+            NotifyKind::Stop => s.end_turn(message),
             NotifyKind::Clear => s.set_idle(false) | s.set_waiting(None),
         };
         if changed {

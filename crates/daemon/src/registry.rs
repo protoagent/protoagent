@@ -48,6 +48,9 @@ pub struct Session {
     /// a stopped session loaded at start: its screen is built from the log tail on first use
     /// (`screen_locked`), not for every session before the socket is bound
     pub screen_pending: AtomicBool,
+    /// the wait came from a prompt on screen (a hook or a bell: a permission, a subagent's
+    /// question), not from the question a turn ended on; only an answer closes it
+    pub prompt_open: AtomicBool,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
@@ -115,6 +118,7 @@ impl Session {
             loop_scan: Mutex::new(None),
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
+            prompt_open: AtomicBool::new(false),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
@@ -153,6 +157,7 @@ impl Session {
     pub fn set_waiting(&self, message: Option<&str>) -> bool {
         let mut info = self.info.lock().unwrap();
         let Some(message) = message else {
+            self.prompt_open.store(false, Ordering::Relaxed);
             let was = !info.waiting_since.is_empty();
             info.waiting_since.clear();
             info.waiting_msg.clear();
@@ -180,6 +185,28 @@ impl Session {
             changed = true;
         }
         changed
+    }
+
+    /// A prompt on screen waits for the user: a `Notification` hook, a bell. Unlike a closing
+    /// question, the end of a turn does not close it (`end_turn`).
+    pub fn set_prompt(&self, message: &str) -> bool {
+        let changed = self.set_waiting(Some(message));
+        if !self.info.lock().unwrap().waiting_since.is_empty() {
+            self.prompt_open.store(true, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// The `Stop` hook: the turn ended on `reply`. Its closing question waits for the user;
+    /// without one the last turn's question is over, but an open prompt stays (a subagent's
+    /// permission request outlives the main agent's turn).
+    pub fn end_turn(&self, reply: &str) -> bool {
+        let idle = self.set_idle(true);
+        match closing_question(reply) {
+            Some(q) => self.set_waiting(Some(q)) | idle,
+            None if self.prompt_open.load(Ordering::Relaxed) => idle,
+            None => self.set_waiting(None) | idle,
+        }
     }
 
     /// The agent finished its turn (`true`) or got a prompt (`false`). True if that changed.
@@ -220,6 +247,7 @@ impl Session {
             info.status = s;
             info.exit_code = exit_code;
             // a new run or an exit: whatever the agent waited for is gone
+            self.prompt_open.store(false, Ordering::Relaxed);
             info.waiting_since.clear();
             info.waiting_msg.clear();
             info.idle_since.clear();
@@ -491,6 +519,31 @@ fn skip_passive_mouse(data: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A subagent's permission prompt stays waiting through the main agent's `Stop`; a closing
+    /// question is over at the next plain `Stop`; an answer closes either.
+    #[test]
+    fn an_open_prompt_outlives_the_turn() {
+        let dir = std::env::temp_dir().join(format!("pa-prompt-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "s".into(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let s = Session::new("s", "claude", "claude", info, None, &dir);
+        let waiting = |s: &Session| !s.info.lock().unwrap().waiting_since.is_empty();
+        s.set_prompt("Claude needs your permission");
+        s.end_turn("Cron tick, 13:11 UTC. Queue is full.");
+        assert!(waiting(&s), "the prompt is still on screen");
+        assert!(s.user_input(b"1"));
+        assert!(!waiting(&s));
+        s.end_turn("Merge it now?");
+        assert!(waiting(&s), "a closing question waits");
+        s.end_turn("Done.");
+        assert!(!waiting(&s), "the next turn's plain reply ends it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_pending_screen_is_built_from_the_log_once() {

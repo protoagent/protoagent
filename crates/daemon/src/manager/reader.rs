@@ -84,7 +84,7 @@ impl Manager {
                             // between turns a bell only says the turn ended, the hook knows more
                             if (bell || note.is_some())
                                 && !session.info.lock().unwrap().idle
-                                && session.set_waiting(Some(note.as_deref().unwrap_or("")))
+                                && session.set_prompt(note.as_deref().unwrap_or(""))
                             {
                                 eprintln!(
                                     "[state] {}: waiting by {}",
