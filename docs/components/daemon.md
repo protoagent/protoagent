@@ -113,13 +113,17 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 
 ## Ожидание пользователя
 
-«Ждёт» ставят BEL и OSC 9 в выводе агента и хуки (`protoagent notify`, у профиля claude —
-`Notification`, `PermissionRequest`, `Stop`, `UserPromptSubmit`) → запрос `notify`; снимают ввод
-пользователя и `notify --kind clear`. Правила — машина состояний `turn.rs`: у каждого источника
-ожидания свой слот. Промпт главного агента закрывает конец его хода (`Stop`); промпт сабагента
-(`agent_id` у `PermissionRequest`), тиммейта (`worker_permission_prompt`) или фонового агента
-(`agent_needs_input`) переживает ход и закрывается только ответом пользователя. Состояние — `SessionInfo.waiting_since` / `waiting_msg` / `idle` /
-`idle_since`. Сессии демон кладёт `PROTOAGENT_SESSION=<name>` в окружение: по нему `notify` и
+«Ждёт» ставят BEL и OSC 9 в выводе агента и хуки агента; снимают ввод пользователя, конец хода
+и хуки. Единственный владелец состояния — `Turn` (`turn.rs`): сигналы приходят в него событиями
+(`Session::on_turn`), а поля `SessionInfo.idle` / `idle_since` / `waiting_since` / `waiting_msg`
+нигде не хранятся — их заполняет проекция `Turn::project` в каждом `snapshot()`. Ожидания лежат по
+спрашивающему: промпт главного агента закрывает конец его хода (`Stop`); промпт сабагента
+(`agent_id`) — его `SubagentStop`, `PermissionDenied` или ответ пользователя; тиммейт
+(`worker_permission_prompt`) и фоновый агент (`agent_needs_input`) — только ответ. Хуки Claude
+вызывают `protoagent hook`: CLI пересылает JSON хука как есть (`Request::Hook`), смысл читает
+адаптер `hooks.rs`; демону без `Hook` CLI шлёт старый `Notify`. Журнал событий — строки `[turn]`
+в логе демона.
+Сессии демон кладёт `PROTOAGENT_SESSION=<name>` в окружение: по нему `notify` и
 `handoff` находят свою сессию. Экран сессии без attach — запрос `screen` (последние строки
 стилизованным текстом, размер сетки не меняется).
 

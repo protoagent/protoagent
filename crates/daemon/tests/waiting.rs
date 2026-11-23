@@ -1,5 +1,5 @@
 //! The "waiting for the user" signal: BEL and OSC 9 from the agent and `Notify` set it, typed
-//! input and `Notify clear` clear it, focus reports do not.
+//! input and `Notify clear` clear it, focus reports do not; `Hook` sorts prompts by asker.
 
 mod common;
 
@@ -121,6 +121,34 @@ kind = "none"
     // a menu between turns still counts
     notify(&mut c, NotifyKind::Wait, "Claude needs your permission");
     wait("Notify wait while idle", &|s| waiting(s) && s.idle);
+    c.input("w", b"\x15\r").unwrap();
+    wait("menu answered", &|s| !waiting(s));
+
+    // a hook's raw JSON: the daemon tells a subagent's prompt from the main agent's
+    let hook = |c: &mut Connection, raw: &str| {
+        c.call(&Request::Hook {
+            name: "w".into(),
+            raw: raw.into(),
+        })
+        .unwrap();
+    };
+    hook(
+        &mut c,
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","agent_id":"a1"}"#,
+    );
+    let s = wait("a subagent asks", &waiting);
+    assert_eq!(s.waiting_msg, "Claude needs your permission to use Bash");
+    hook(
+        &mut c,
+        r#"{"hook_event_name":"Stop","last_assistant_message":"Queue is full."}"#,
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    wait("the main turn's end keeps it", &|s| waiting(s) && s.idle);
+    hook(
+        &mut c,
+        r#"{"hook_event_name":"SubagentStop","agent_id":"a1"}"#,
+    );
+    wait("the subagent's end takes it", &|s| !waiting(s) && s.idle);
 
     manager.delete("w").unwrap();
 }

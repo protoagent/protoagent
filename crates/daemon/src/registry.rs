@@ -19,9 +19,10 @@ pub use protoagent_protocol::Status;
 pub struct SessionNotFound(pub String);
 
 /// With Claude hooks (`{hooks}`) the agent reports its turns, so a fresh run starts idle:
-/// nothing to do until the first prompt.
+/// nothing to do until the first prompt. Sessions started by an older build call
+/// `notify --kind stop`.
 pub fn reports_turns(cmd: &str) -> bool {
-    cmd.contains(" notify --kind stop")
+    cmd.contains("protoagent hook") || cmd.contains(" notify --kind stop")
 }
 
 /// Сессия демона. name = assignment id.
@@ -39,7 +40,8 @@ pub struct Session {
     /// a stopped session loaded at start: its screen is built from the log tail on first use
     /// (`screen_locked`), not for every session before the socket is bound
     pub screen_pending: AtomicBool,
-    /// busy, idle or waiting, by source; projected into `info` (lock order: turn, then info)
+    /// busy, idle or waiting, by asker: the only owner of `info`'s turn fields, projected
+    /// into each snapshot (lock order: turn, then info)
     pub turn: Mutex<Turn>,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
@@ -80,6 +82,7 @@ impl Session {
     ) -> Self {
         let workdir = PathBuf::from(&info.workdir);
         let data = workdir.join(protoagent_core::store::ASSIGNMENTS_DIR);
+        let running = info.status == Status::Running;
         Self {
             name: name.to_string(),
             profile_name: profile_name.to_string(),
@@ -108,7 +111,18 @@ impl Session {
             loop_scan: Mutex::new(None),
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
-            turn: Mutex::new(Turn::default()),
+            turn: Mutex::new({
+                let mut t = Turn::default();
+                if running {
+                    t.apply(
+                        &Event::Start {
+                            idle: reports_turns(cmd),
+                        },
+                        "",
+                    );
+                }
+                t
+            }),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
@@ -163,43 +177,26 @@ impl Session {
         cleared
     }
 
-    /// Feeds a signal about the agent's turn and shows the result in `info`. True if that
-    /// changed anything clients see. Only a running agent can wait for anything.
+    /// Feeds a signal about the agent's turn. True if that changed anything clients see.
+    /// Only a running agent can wait for anything; a run's start and end come from
+    /// `set_status`.
     pub fn on_turn(&self, ev: Event) -> bool {
         let mut turn = self.turn.lock().unwrap();
-        let mut info = self.info.lock().unwrap();
-        if info.status != Status::Running || !turn.apply(ev) {
+        if self.info.lock().unwrap().status != Status::Running {
             return false;
         }
-        let before = (
-            info.idle,
-            info.waiting_since.clone(),
-            info.waiting_msg.clone(),
-        );
-        info.idle = turn.idle;
-        if !turn.waiting() {
-            info.waiting_since.clear();
-            info.waiting_msg.clear();
-        } else {
-            if info.waiting_since.is_empty() {
-                info.waiting_since = protoagent_protocol::now_rfc3339();
-            }
-            if !turn.message().is_empty() {
-                info.waiting_msg = turn.message().to_string();
-            }
+        let changed = turn.apply(&ev, &protoagent_protocol::now_rfc3339());
+        // the journal of turn events; keystrokes and bells only when they changed something
+        if changed || !matches!(ev, Event::Input | Event::Bell(_)) {
+            eprintln!("[turn] {}: {ev:?} changed={changed}", self.name);
         }
-        // every turn end restamps idle_since, and clients see it
-        let ended = matches!(ev, Event::TurnEnd(_));
-        if ended {
-            info.idle_since = protoagent_protocol::now_rfc3339();
-        }
-        ended
-            || before
-                != (
-                    info.idle,
-                    info.waiting_since.clone(),
-                    info.waiting_msg.clone(),
-                )
+        changed
+    }
+
+    /// `(idle, waiting)` without a snapshot: `info` never holds them (`Turn::project`).
+    pub fn idle_waiting(&self) -> (bool, bool) {
+        let t = self.turn.lock().unwrap();
+        (t.idle(), t.waiting())
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {
@@ -209,12 +206,15 @@ impl Session {
             info.status = s;
             info.exit_code = exit_code;
             // a new run or an exit: whatever the agent waited for is gone
-            *turn = Turn::new(reports_turns(&self.cmd));
-            info.waiting_since.clear();
-            info.waiting_msg.clear();
-            info.idle_since.clear();
+            let ev = if s == Status::Running {
+                Event::Start {
+                    idle: reports_turns(&self.cmd),
+                }
+            } else {
+                Event::Exit
+            };
+            turn.apply(&ev, "");
             if s == Status::Running {
-                info.idle = reports_turns(&self.cmd);
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
                 info.pid = self
@@ -236,6 +236,8 @@ impl Session {
     /// Снимок + живые метрики (у остановленной сессии rss/pids = 0).
     pub fn snapshot(&self) -> SessionInfo {
         let mut info = self.info.lock().unwrap().clone();
+        // the turn fields are never stored in `info`: they are always this projection
+        self.turn.lock().unwrap().project(&mut info);
         let running = info.status == Status::Running;
         info.rss_kb = if running {
             self.rss_kb.load(Ordering::Relaxed)

@@ -1,95 +1,149 @@
-//! Whether a session's agent is busy, idle or waiting for the user: one state machine fed by
-//! every signal (hooks, terminal bells, user input). Each source of a wait is kept apart, so
-//! one signal ends only the waits it can end. A new signal is a [`Event`] variant and its arm
-//! in [`Turn::apply`].
+//! Whether a session's agent is busy, idle or waiting for the user. [`Turn`] is the only
+//! owner of that state: signals (hooks, terminal bells, user input, runs) go in as
+//! [`Event`]s, and `SessionInfo`'s `idle` / `waiting_*` fields are a projection of it
+//! ([`Turn::project`]), filled when a snapshot is taken. Each asker's wait is kept apart, so
+//! one signal ends only the waits it can end. A new signal is an [`Event`] variant and its
+//! arm in [`Turn::apply`]; a new agent CLI is an adapter that makes events (`hooks.rs`).
+
+use protoagent_protocol::SessionInfo;
+use std::collections::BTreeMap;
 
 /// Who asks the user for something.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    /// the main agent's own prompt (`Notification` hook): it blocks its turn, so the turn's
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Asker {
+    /// the main agent, or the terminal while its turn runs: it blocks the turn, so the turn's
     /// end means it was answered or denied
     Main,
-    /// someone else's prompt: a subagent (`agent_id`), a teammate (`worker_permission_prompt`),
-    /// a background agent (`agent_needs_input`); it outlives the main agent's turn
-    Worker,
-    /// a bell or an OSC notification on screen; between turns it only says the turn ended
-    Terminal,
+    /// a subagent by its `agent_id`; "" is one the hook does not name (a teammate, a
+    /// background agent). It outlives the main agent's turn.
+    Agent(String),
 }
 
 /// A signal about the agent's turn.
-#[derive(Debug, Clone, Copy)]
-pub enum Event<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// a run started; `idle`: the agent reports its turns, so it waits for the first prompt
+    Start { idle: bool },
+    /// the run ended: nothing waits any more; `idle` keeps its last value
+    Exit,
     /// someone asks the user; "" keeps the message already shown
-    Prompt(Source, &'a str),
-    /// the main agent's turn ended on this reply (`Stop` hook)
-    TurnEnd(&'a str),
-    /// the user submitted a prompt (`UserPromptSubmit` hook)
+    Prompt(Asker, String),
+    /// a bell or an OSC notification on screen; between turns it only says the turn ended
+    Bell(String),
+    /// the asker's request was denied without the user (`PermissionDenied`)
+    Denied(Asker),
+    /// a subagent finished (`SubagentStop`): its prompt is gone
+    AgentDone(String),
+    /// the main agent's turn ended on this reply (`Stop`)
+    TurnEnd(String),
+    /// the user submitted a prompt (`UserPromptSubmit`)
     Submit,
     /// the user typed or clicked into the terminal (focus and passive mouse reports excluded)
     Input,
 }
 
-/// The waits still open, by source.
+/// The state, by asker; timestamps are RFC 3339 as `SessionInfo` carries them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Turn {
-    pub idle: bool,
-    main: Option<String>,
-    worker: Option<String>,
+    idle: bool,
+    idle_since: String,
+    waits: BTreeMap<Asker, String>,
     /// the question the last turn ended on
     question: Option<String>,
+    waiting_since: String,
 }
 
+/// What clients see: the projected fields, compared to tell whether an event changed them.
+type View = (bool, String, String, String);
+
 impl Turn {
-    /// A fresh run: idle when the agent reports its turns, nothing asked.
-    pub fn new(idle: bool) -> Self {
-        Self {
-            idle,
-            ..Self::default()
-        }
+    pub fn idle(&self) -> bool {
+        self.idle
     }
 
     pub fn waiting(&self) -> bool {
-        self.main.is_some() || self.worker.is_some() || self.question.is_some()
+        !self.waits.is_empty() || self.question.is_some()
     }
 
-    /// What the user is asked: a prompt on screen first, then the closing question.
+    /// What the user is asked: a prompt on screen first (the main agent's, then subagents'),
+    /// then the closing question.
     pub fn message(&self) -> &str {
-        [&self.main, &self.worker, &self.question]
-            .into_iter()
-            .flatten()
+        self.waits
+            .values()
+            .chain(&self.question)
             .find(|m| !m.is_empty())
             .map_or("", |m| m.as_str())
     }
 
-    /// Applies one signal. Returns false when the signal was ignored.
-    pub fn apply(&mut self, ev: Event) -> bool {
+    /// Fills `info`'s turn fields from this state.
+    pub fn project(&self, info: &mut SessionInfo) {
+        info.idle = self.idle;
+        info.idle_since.clone_from(&self.idle_since);
+        info.waiting_since.clone_from(&self.waiting_since);
+        info.waiting_msg = self.message().to_string();
+    }
+
+    fn view(&self) -> View {
+        let mut i = SessionInfo::default();
+        self.project(&mut i);
+        (i.idle, i.idle_since, i.waiting_since, i.waiting_msg)
+    }
+
+    /// Applies one signal at time `now`. True if that changed anything clients see.
+    pub fn apply(&mut self, ev: &Event, now: &str) -> bool {
+        let before = self.view();
         match ev {
-            Event::Prompt(Source::Terminal, _) if self.idle => return false,
-            Event::Prompt(source, msg) => {
-                let slot = match source {
-                    Source::Main | Source::Terminal => &mut self.main,
-                    Source::Worker => &mut self.worker,
-                };
-                if slot.is_none() || !msg.is_empty() {
-                    *slot = Some(one_line(msg));
+            Event::Start { idle } => {
+                *self = Self::default();
+                self.idle = *idle;
+            }
+            // `idle` stays: the UI notifies on an idle edge, and a restart is not a turn's end
+            Event::Exit => {
+                *self = Self {
+                    idle: self.idle,
+                    ..Self::default()
                 }
+            }
+            Event::Bell(_) if self.idle => {}
+            Event::Prompt(asker, msg) => self.ask(asker.clone(), msg),
+            Event::Bell(msg) => self.ask(Asker::Main, msg),
+            Event::Denied(asker) => {
+                self.waits.remove(asker);
+            }
+            Event::AgentDone(id) => {
+                self.waits.remove(&Asker::Agent(id.clone()));
             }
             Event::TurnEnd(reply) => {
                 self.idle = true;
-                self.main = None;
+                self.idle_since = now.to_string();
+                self.waits.remove(&Asker::Main);
                 self.question = closing_question(reply).map(one_line);
             }
+            // shortcut: a submit or a keystroke cannot say which prompt it answers, so it ends
+            // them all; narrow it when a hook reports the answered prompt
             Event::Submit => {
-                // shortcut: a submit or a keystroke cannot say which prompt it answers, so it
-                // ends them all; split when a hook reports the answered prompt
-                *self = Self::new(false);
+                self.idle = false;
+                self.waits.clear();
+                self.question = None;
             }
             Event::Input => {
-                let idle = self.idle;
-                *self = Self::new(idle);
+                self.waits.clear();
+                self.question = None;
             }
         }
-        true
+        if !self.waiting() {
+            self.waiting_since.clear();
+        } else if self.waiting_since.is_empty() {
+            self.waiting_since = now.to_string();
+        }
+        self.view() != before
+    }
+
+    fn ask(&mut self, asker: Asker, msg: &str) {
+        let slot = self.waits.entry(asker).or_default();
+        if !msg.is_empty() {
+            *slot = one_line(msg);
+        }
     }
 }
 
@@ -111,70 +165,80 @@ pub fn closing_question(reply: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn run(evs: &[Event]) -> Turn {
-        let mut t = Turn::new(false);
-        for &e in evs {
-            t.apply(e);
-        }
-        t
-    }
+    use Event::*;
 
     const PERM: &str = "Claude needs your permission";
 
-    #[test]
-    fn the_main_agents_prompt_ends_with_its_turn() {
-        let t = run(&[Event::Prompt(Source::Main, PERM), Event::TurnEnd("Merged.")]);
-        assert!(!t.waiting() && t.idle);
+    fn run(evs: &[Event]) -> Turn {
+        let mut t = Turn::default();
+        t.apply(&Start { idle: false }, "t0");
+        for (i, e) in evs.iter().enumerate() {
+            t.apply(e, &format!("t{}", i + 1));
+        }
+        t
+    }
+    fn main(m: &str) -> Event {
+        Prompt(Asker::Main, m.into())
+    }
+    fn agent(id: &str) -> Event {
+        Prompt(Asker::Agent(id.into()), PERM.into())
     }
 
     #[test]
-    fn a_subagents_prompt_outlives_the_main_turn() {
-        let t = run(&[
-            Event::Prompt(Source::Worker, PERM),
-            Event::TurnEnd("Queue is full."),
-        ]);
-        assert!(t.waiting());
-        assert_eq!(t.message(), PERM);
-        let mut t = t;
-        t.apply(Event::Input);
+    fn the_main_agents_prompt_ends_with_its_turn() {
+        let t = run(&[main(PERM), TurnEnd("Merged.".into())]);
+        assert!(!t.waiting());
+        assert_eq!(t.view(), (true, "t2".into(), "".into(), "".into()));
+    }
+
+    #[test]
+    fn a_subagents_prompt_outlives_the_main_turn_until_it_is_answered() {
+        let mut t = run(&[agent("a1"), TurnEnd("Queue is full.".into())]);
+        assert_eq!(t.view(), (true, "t2".into(), "t1".into(), PERM.into()));
+        assert!(t.apply(&Input, "t3"));
         assert!(!t.waiting() && t.idle, "an answer keeps the turn idle");
     }
 
     #[test]
-    fn a_closing_question_lasts_until_the_next_plain_turn_end() {
-        let mut t = run(&[Event::TurnEnd("Merge it now?")]);
-        assert_eq!(t.message(), "Merge it now?");
-        t.apply(Event::TurnEnd("Done."));
+    fn a_finished_or_denied_agent_takes_only_its_own_wait() {
+        let mut t = run(&[agent("a1"), agent("a2"), agent("")]);
+        t.apply(&AgentDone("a1".into()), "t4");
+        t.apply(&Denied(Asker::Agent("a2".into())), "t5");
+        assert!(t.waiting(), "the unnamed agent still asks");
+        assert_eq!(t.waiting_since, "t1", "the wait did not restart");
+        t.apply(&Input, "t6");
         assert!(!t.waiting());
     }
 
     #[test]
-    fn a_bell_between_turns_is_not_a_prompt() {
-        let mut t = run(&[Event::TurnEnd("Done.")]);
-        assert!(!t.apply(Event::Prompt(Source::Terminal, "")));
+    fn a_closing_question_lasts_until_the_next_plain_turn_end() {
+        let mut t = run(&[TurnEnd("Merge it now?".into())]);
+        assert_eq!(t.message(), "Merge it now?");
+        t.apply(&TurnEnd("Done.".into()), "t2");
         assert!(!t.waiting());
-        t.apply(Event::Submit);
-        t.apply(Event::Prompt(Source::Terminal, ""));
+    }
+
+    #[test]
+    fn a_bell_counts_only_while_the_turn_runs() {
+        let mut t = run(&[TurnEnd("Done.".into())]);
+        assert!(!t.apply(&Bell(String::new()), "t2"));
+        t.apply(&Submit, "t3");
+        t.apply(&Bell(String::new()), "t4");
         assert!(t.waiting() && !t.idle);
     }
 
     #[test]
-    fn an_empty_message_keeps_the_shown_one() {
-        let t = run(&[
-            Event::Prompt(Source::Main, PERM),
-            Event::Prompt(Source::Terminal, ""),
-        ]);
-        assert_eq!(t.message(), PERM);
+    fn the_main_prompt_is_shown_first_and_an_empty_message_keeps_it() {
+        let t = run(&[agent("a1"), main("Allow Bash?"), Bell(String::new())]);
+        assert_eq!(t.message(), "Allow Bash?");
     }
 
     #[test]
-    fn a_submit_ends_every_wait() {
-        let t = run(&[
-            Event::Prompt(Source::Worker, PERM),
-            Event::TurnEnd("Ok?"),
-            Event::Submit,
-        ]);
-        assert!(!t.waiting() && !t.idle);
+    fn a_run_starts_and_ends_clean() {
+        let mut t = run(&[agent("a1"), TurnEnd("Ok?".into())]);
+        t.apply(&Exit, "t3");
+        assert_eq!(t.view(), (true, "".into(), "".into(), "".into()));
+        t.apply(&Start { idle: true }, "t4");
+        assert!(t.idle && !t.waiting());
     }
 }

@@ -156,6 +156,19 @@ fn notify_request_wire_shape() {
 }
 
 #[test]
+fn hook_request_wire_shape() {
+    let v = serde_json::to_value(Request::Hook {
+        name: "ab12".into(),
+        raw: "{}".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "hook", "name": "ab12", "raw": "{}"})
+    );
+}
+
+#[test]
 fn project_read_requests_wire_shape() {
     let v = serde_json::to_value(Request::Projects).unwrap();
     assert_eq!(v, serde_json::json!({"action": "projects"}));

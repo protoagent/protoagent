@@ -3,7 +3,7 @@
 
 use crate::pty::PtyChild;
 use crate::registry::{Registry, Session, Status};
-use crate::turn::{Event, Source};
+use crate::turn::{Asker, Event};
 use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::{NotifyKind, SessionInfo};
@@ -347,7 +347,7 @@ impl Manager {
         Ok(())
     }
 
-    /// An agent hook says the session waits for the user, or no longer does.
+    /// `protoagent notify`: a hook of an older CLI, or a manual report, already sorted by kind.
     pub fn notify(
         &self,
         name: &str,
@@ -355,15 +355,31 @@ impl Manager {
         message: &str,
         worker: bool,
     ) -> anyhow::Result<()> {
+        let asker = if worker {
+            Asker::Agent(String::new())
+        } else {
+            Asker::Main
+        };
+        self.turn_event(
+            name,
+            Some(match kind {
+                NotifyKind::Wait => Event::Prompt(asker, message.to_string()),
+                NotifyKind::Stop => Event::TurnEnd(message.to_string()),
+                NotifyKind::Clear => Event::Submit,
+            }),
+        )
+    }
+
+    /// `protoagent hook`: an agent hook's JSON as the agent sent it.
+    /// shortcut: always read as Claude's, the only profile with hooks; pick the adapter by
+    /// the session's profile when a second one gets hooks.
+    pub fn hook(&self, name: &str, raw: &str) -> anyhow::Result<()> {
+        self.turn_event(name, crate::hooks::claude(raw))
+    }
+
+    fn turn_event(&self, name: &str, ev: Option<Event>) -> anyhow::Result<()> {
         let s = self.reg.get(name)?;
-        eprintln!("[state] {name}: hook {kind:?} worker={worker} {message:.80?}");
-        let source = if worker { Source::Worker } else { Source::Main };
-        let changed = s.on_turn(match kind {
-            NotifyKind::Wait => Event::Prompt(source, message),
-            NotifyKind::Stop => Event::TurnEnd(message),
-            NotifyKind::Clear => Event::Submit,
-        });
-        if changed {
+        if ev.is_some_and(|ev| s.on_turn(ev)) {
             self.reg.notify();
         }
         Ok(())
