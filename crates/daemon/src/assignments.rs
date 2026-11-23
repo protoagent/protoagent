@@ -94,24 +94,24 @@ impl Manager {
                 unique = format!("{name} ({n})");
                 n += 1;
             }
-            if add_worktree_for {
-                // reserved: the worktree is added without the lock (git checkout can take long)
-                creating.insert((store.workdir.clone(), unique.clone()));
-            }
+            // reserved until saved: the lock is let go in between (a worktree's git checkout
+            // can take long), and an unsaved name is not on disk for `name_taken` to see
+            creating.insert((store.workdir.clone(), unique.clone()));
             unique
         };
         // the slug comes from the unique name; nothing is saved on failure
         let added = add_worktree_for.then(|| add_worktree(&store.workdir, &unique, &id));
         let mut creating = self.assign_lock.lock().unwrap();
-        if add_worktree_for {
-            creating.remove(&(store.workdir.clone(), unique.clone()));
-        }
+        let reserved = (store.workdir.clone(), unique.clone());
         let (run, worktree, branch) = match (step, added) {
             (Some((run, wt, br)), _) => (run.to_string(), wt.to_string(), br.to_string()),
-            (None, Some(added)) => {
-                let (wt, br) = added?;
-                (String::new(), wt, br)
-            }
+            (None, Some(added)) => match added {
+                Ok((wt, br)) => (String::new(), wt, br),
+                Err(e) => {
+                    creating.remove(&reserved);
+                    return Err(e);
+                }
+            },
             (None, None) => Default::default(),
         };
         let now = now_rfc3339();
@@ -134,8 +134,10 @@ impl Manager {
             role: spec.role,
             ..Default::default()
         };
-        store.save(&a)?;
-        drop(creating);
+        let saved = store.save(&a);
+        // saved: `name_taken` sees it on disk; failed: the name is free again
+        creating.remove(&reserved);
+        saved?;
         Ok(a)
     }
 

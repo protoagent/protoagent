@@ -124,10 +124,16 @@ pub struct Prefs {
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub rail_details: bool,
     /// CPU warn line, % of the machine: over it amber, over twice it red
-    #[serde(default = "default_cpu_warn")]
+    #[serde(
+        default = "default_cpu_warn",
+        skip_serializing_if = "is_default_cpu_warn"
+    )]
     pub cpu_warn: f32,
     /// RAM warn line, GB: over it amber, over twice it red
-    #[serde(default = "default_ram_warn")]
+    #[serde(
+        default = "default_ram_warn",
+        skip_serializing_if = "is_default_ram_warn"
+    )]
     pub ram_warn: f32,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
@@ -224,6 +230,14 @@ fn default_cpu_warn() -> f32 {
 
 fn default_ram_warn() -> f32 {
     1.0
+}
+
+fn is_default_cpu_warn(x: &f32) -> bool {
+    *x == default_cpu_warn()
+}
+
+fn is_default_ram_warn(x: &f32) -> bool {
+    *x == default_ram_warn()
 }
 
 fn default_insp_w() -> f32 {
