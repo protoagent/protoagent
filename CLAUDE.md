@@ -52,6 +52,13 @@ Learned by the issue-loop role; each one cost a review round.
   `crates/ui/tests/snapshots/` (delete them, rerun) and you look at them before committing. Two UI
   PRs in flight always conflict on these PNGs: merge `origin/main`, delete the conflicted baselines,
   re-record, look at the result, commit the merge. Never pick "ours" or "theirs" for a PNG.
+- **State.** A derived status (busy / idle / waiting) has one owner model fed by events, and the
+  wire struct is its projection: `daemon/src/turn.rs`, filled in `snapshot()`. A stored copy or a
+  setter per signal drifts. #479→#482 was a chain of regressions, and `pipelines.rs` reading
+  `info.idle` directly broke `pipeline_e2e`. Before changing one, grep every writer and every
+  reader, including direct `info.lock()` reads. Check hook fields in the Claude binary, not by
+  guess: `Notification` has no `agent_id`. A reset that changes a field fires edge-triggered UI
+  (`ui/src/notify.rs`).
 - **Messages.** Reusing a message for a new meaning: check its handler in every phase; prefer a
   new variant. Send on the edge (a change), not on the level (a flag still set); a thread that
   ends on a failed send then needs another exit (`tx.is_closed()`) while it sends nothing.
