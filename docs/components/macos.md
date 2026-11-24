@@ -147,7 +147,8 @@ macOS-реализация:
   tearing проверить глазами.
 - **Окружение из Finder.** Приложение из Finder/Dock получает окружение launchd: урезанный
   PATH, нет `LANG` и ключей из `.zshrc`. При старте UI один раз `$SHELL -lic 'env -0'`
-  (`ui/src/shell_env.rs`: таймаут, вывод после маркера) импортирует PATH, LANG/LC_* и
+  (`ui/src/shell_env.rs`: таймаут 10 с — без ответа к PATH добавляются `~/.local/bin`,
+  `/opt/homebrew/bin`, `/usr/local/bin`; вывод после маркера) импортирует PATH, LANG/LC_* и
   недостающие переменные — до первого `spawn_daemon` (демон наследует окружение).
 - **`host_of`:** Terminal, iTerm2, Ghostty, Warp, VS Code, Cursor, Zed — по `.app` в пути бинаря
   предка (`sys::exe_path`), а не по `comm` (обрезан до 16 байт).
