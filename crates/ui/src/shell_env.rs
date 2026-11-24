@@ -17,8 +17,12 @@ pub fn import() {
         return;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let Some(out) = run_with_timeout(&shell, std::time::Duration::from_secs(3)) else {
-        eprintln!("[env] {shell} -lic did not answer in 3 s: keeping launchd's environment");
+    // a login-item start right after boot finds a cold disk: 3 s was not enough there
+    let Some(out) = run_with_timeout(&shell, std::time::Duration::from_secs(10)) else {
+        eprintln!("[env] {shell} -lic did not answer in 10 s: launchd's PATH + usual dirs");
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", fallback_path(&path, &home));
         return;
     };
     let vars = to_import(&out, |k| std::env::var_os(k).is_some());
@@ -56,6 +60,26 @@ fn run_with_timeout(shell: &str, timeout: std::time::Duration) -> Option<String>
     got.map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// `path` plus the dirs agents are usually installed in (the claude installer, Homebrew).
+fn fallback_path(path: &str, home: &str) -> String {
+    let extra = [
+        format!("{home}/.local/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+    ];
+    let mut dirs: Vec<String> = path
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .collect();
+    for d in extra {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(":")
+}
+
 /// What to take from the shell's output: PATH and the locale always (launchd's are wrong),
 /// anything else only if this process lacks it.
 fn to_import(out: &str, have: impl Fn(&str) -> bool) -> Vec<(String, String)> {
@@ -90,6 +114,14 @@ mod tests {
         );
         assert_eq!(got[0].1, "/opt/homebrew/bin:/usr/bin");
         assert_eq!(got[4].1, "a\nb");
+    }
+
+    #[test]
+    fn fallback_adds_usual_dirs_once() {
+        assert_eq!(
+            fallback_path("/usr/bin:/usr/local/bin", "/Users/x"),
+            "/usr/bin:/usr/local/bin:/Users/x/.local/bin:/opt/homebrew/bin"
+        );
     }
 
     #[test]
