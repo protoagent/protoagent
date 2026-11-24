@@ -64,7 +64,6 @@ impl Manager {
                 cwd.clone()
             },
             status: Status::Running,
-            idle: crate::registry::reports_turns(&cmdline),
             exit_code: 0,
             pid: child.pid,
             started_at: protoagent_protocol::now_rfc3339(),

@@ -82,10 +82,7 @@ impl Manager {
                             let bell = session.record_output(&buf[..n]);
                             let (added, note) = extractor.feed_notify(&buf[..n]);
                             if (bell || note.is_some())
-                                && session.on_turn(Event::Prompt(
-                                    Source::Terminal,
-                                    note.as_deref().unwrap_or(""),
-                                ))
+                                && session.on_turn(Event::Bell(note.clone().unwrap_or_default()))
                             {
                                 eprintln!(
                                     "[state] {}: waiting by {}",

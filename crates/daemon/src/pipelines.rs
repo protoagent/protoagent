@@ -361,10 +361,11 @@ impl Engine {
             let StepState::Running { assignment, .. } = &run.steps[run.cursor].state else {
                 continue;
             };
-            // four fields under the info lock, not a clone of the whole `SessionInfo`
+            // a few fields, not a clone of the whole `SessionInfo`
             let state = self.m.reg.get(assignment).map(|s| {
+                let (idle, waiting) = s.idle_waiting();
                 let i = s.info.lock().unwrap();
-                (i.status, i.idle, !i.waiting_since.is_empty(), i.exit_code)
+                (i.status, idle, waiting, i.exit_code)
             });
             let ev = match state {
                 Ok((status, idle, waiting, exit_code)) => Event::Session {
