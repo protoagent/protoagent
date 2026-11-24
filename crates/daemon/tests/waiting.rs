@@ -86,6 +86,7 @@ kind = "none"
             name: "w".into(),
             kind,
             message: message.into(),
+            worker: false,
         })
         .unwrap();
     };

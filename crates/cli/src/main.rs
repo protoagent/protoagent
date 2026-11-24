@@ -199,14 +199,14 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
     let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
         return Ok(()); // not started by protoagent
     };
-    let message = match message {
-        Some(m) => m,
+    let (message, worker) = match message {
+        Some(m) => (m, false),
         None if !std::io::stdin().is_terminal() => {
             let mut raw = String::new();
             std::io::stdin().read_to_string(&mut raw)?;
             hook_message(&raw)
         }
-        None => String::new(),
+        None => (String::new(), false),
     };
     let kind = serde_json::from_value(serde_json::json!(kind))?;
     // an old daemon rejects the request: nothing to do about it
@@ -214,6 +214,7 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
         name,
         kind,
         message,
+        worker,
     })?;
     Ok(())
 }
@@ -279,15 +280,48 @@ fn print_json(v: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// The text of a Claude hook's JSON: `message` (Notification) or the reply that ended the
-/// turn (Stop).
-fn hook_message(raw: &str) -> String {
+/// The text of a Claude hook's JSON: `message` (Notification), the reply that ended the turn
+/// (Stop) or the tool asked for (PermissionRequest); and whether someone other than the main
+/// agent asks: a subagent (`agent_id`), a teammate or a background agent.
+fn hook_message(raw: &str) -> (String, bool) {
     let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
-    v["message"]
-        .as_str()
-        .or(v["last_assistant_message"].as_str())
-        .unwrap_or_default()
-        .to_string()
+    let message = match (v["message"].as_str(), v["tool_name"].as_str()) {
+        (Some(m), _) => m.to_string(),
+        (None, Some(tool)) => format!("Claude needs your permission to use {tool}"),
+        (None, None) => v["last_assistant_message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let worker = v["agent_id"].as_str().is_some_and(|a| !a.is_empty())
+        || ["worker_permission_prompt", "agent_needs_input"]
+            .contains(&v["notification_type"].as_str().unwrap_or_default());
+    (message, worker)
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::hook_message;
+
+    #[test]
+    fn a_hook_says_who_asks() {
+        let main = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#;
+        assert_eq!(
+            hook_message(main),
+            ("Claude needs your permission to use Bash".into(), false)
+        );
+        let sub = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","agent_id":"a1"}"#;
+        assert_eq!(
+            hook_message(sub),
+            ("Claude needs your permission to use Bash".into(), true)
+        );
+        let own = r#"{"hook_event_name":"PermissionRequest","tool_name":"Edit"}"#;
+        assert!(!hook_message(own).1);
+        let bg = r#"{"message":"x needs your input","notification_type":"agent_needs_input"}"#;
+        assert!(hook_message(bg).1);
+        let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"Done?"}"#;
+        assert_eq!(hook_message(stop), ("Done?".into(), false));
+    }
 }
 
 fn new_short() -> String {

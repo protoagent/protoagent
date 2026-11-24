@@ -246,6 +246,9 @@ pub fn claude_hooks() -> String {
             "wait",
             "permission_prompt|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input"
         ),
+        // shown permission dialogs, with `agent_id` when a subagent asks: `Notification` has no
+        // agent field, so it cannot tell a subagent's prompt from the main agent's
+        "PermissionRequest": hook("wait", ""),
         "Stop": hook("stop", ""),
         "UserPromptSubmit": hook("clear", ""),
     }});

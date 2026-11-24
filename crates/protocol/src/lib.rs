@@ -394,6 +394,10 @@ pub enum Request {
         kind: NotifyKind,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
+        /// a `Wait` not from the main agent (a subagent, a teammate, a background agent): it
+        /// outlives the main agent's turn. An old daemon ignores the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        worker: bool,
     },
     /// The last `lines` rows of the session's screen as styled text ([`ScreenLine`]s), read
     /// from the daemon's grid without resizing it. An old daemon rejects it.
