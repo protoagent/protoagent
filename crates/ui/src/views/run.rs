@@ -124,7 +124,7 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     });
     let now_row = row![
         container(panel(app, p, r, &nodes, app.runs.sel, false)).width(Length::Fill),
-        container(history(r)).width(SIDE_W),
+        container(history(p, r)).width(SIDE_W),
     ]
     .spacing(SP5);
     components::scroll(
@@ -362,14 +362,26 @@ pub(super) fn panel<'a>(
     c.into()
 }
 
-/// `.hist`: what happened, oldest first: time, step (`run` for the run itself), event.
-fn history<'a>(r: &Run) -> El<'a> {
-    let rows = r.history.iter().map(|h| -> El<'a> {
-        let what = if h.detail.is_empty() {
+/// `.hist`: what happened, oldest first: time, step (`run` for the run itself), event. A
+/// headless step's last handoff or failure also says what its `claude -p` reported.
+fn history<'a>(p: &ProjectState, r: &Run) -> El<'a> {
+    let reported = |step: &str| {
+        let i = r.pipeline.steps.iter().position(|s| s.id == step)?;
+        p.step_results.get(r.steps[i].state.assignment()?)
+    };
+    let last_end = |step: &str| {
+        (r.history.iter())
+            .rposition(|h| h.step == step && matches!(h.event.as_str(), "handoff" | "failed"))
+    };
+    let rows = r.history.iter().enumerate().map(|(n, h)| -> El<'a> {
+        let mut what = if h.detail.is_empty() {
             h.event.clone()
         } else {
             format!("{} · {}", h.event, h.detail)
         };
+        if let Some(res) = reported(&h.step).filter(|_| last_end(&h.step) == Some(n)) {
+            what = format!("{what} · {}", step_result_text(res));
+        }
         let step: El = if h.step.is_empty() {
             t("run", T_META, FG_2).into()
         } else {
@@ -385,6 +397,18 @@ fn history<'a>(r: &Run) -> El<'a> {
         .into()
     });
     column![label("History"), column(rows)].spacing(SP2).into()
+}
+
+/// `$0.0054 · 7 turns · 1 denied`
+fn step_result_text(r: &protoagent_core::pipeline::StepResult) -> String {
+    let mut parts = vec![format!("${:.4}", r.cost_usd), format!("{} turns", r.turns)];
+    if r.denials > 0 {
+        parts.push(format!("{} denied", r.denials));
+    }
+    if r.is_error {
+        parts.push(r.subtype.clone());
+    }
+    parts.join(" · ")
 }
 
 // ═══ Pipelines tab ═══
@@ -549,4 +573,26 @@ fn pipeline<'a>(
     ]
     .spacing(SP4)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::pipeline::StepResult;
+
+    #[test]
+    fn step_result_text_names_cost_turns_and_what_went_wrong() {
+        let mut r = StepResult {
+            subtype: "success".into(),
+            cost_usd: 0.00536,
+            turns: 7,
+            ..Default::default()
+        };
+        assert_eq!(step_result_text(&r), "$0.0054 · 7 turns");
+        (r.denials, r.is_error, r.subtype) = (1, true, "error_max_turns".into());
+        assert_eq!(
+            step_result_text(&r),
+            "$0.0054 · 7 turns · 1 denied · error_max_turns"
+        );
+    }
 }

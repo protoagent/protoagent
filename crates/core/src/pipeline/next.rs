@@ -21,6 +21,19 @@ to `{run_dir}/handoff-{step}.md` and run `protoagent handoff`. If you cannot com
 /// Lets an agent step run `protoagent handoff` without a permission prompt.
 pub const HANDOFF_ALLOW: &str = "Bash(protoagent handoff:*)";
 
+/// Args of a headless agent step: no TUI, one NDJSON event per line in the session log.
+pub const HEADLESS_ARGS: [&str; 4] = ["-p", "--output-format", "stream-json", "--verbose"];
+
+/// Added to the contract of a headless step: nobody answers a permission prompt there, and
+/// Claude checks each part of `a && b | c` on its own, so a compound command is denied when
+/// any part is not allowed (seen in the experiment, `research/context-permissions.md`).
+pub const HEADLESS_CONTRACT: &str = "No one can answer permission prompts in this session: run one command per Bash call, without `&&`, `;` or `|`.";
+
+/// Step `step` runs headless: marked so, in a run whose client allowed it.
+pub fn headless(run: &Run, step: usize) -> bool {
+    run.headless && run.pipeline.steps[step].headless
+}
+
 const HISTORY_CAP: usize = 500;
 
 /// `<workdir>/.protoagent/runs/<run_id>`
@@ -65,9 +78,12 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
         .replace("{handoff}", &handoff)
         .replace("{feedback}", &feedback)
         .replace("{run_dir}", &dir);
-    let contract = STEP_CONTRACT
+    let mut contract = STEP_CONTRACT
         .replace("{run_dir}", &dir)
         .replace("{step}", id);
+    if headless(run, step) {
+        contract = format!("{contract} {HEADLESS_CONTRACT}");
+    }
     if body.is_empty() {
         contract
     } else {
@@ -443,6 +459,9 @@ impl Step {
                 "--allowedTools".into(),
                 HANDOFF_ALLOW.into(),
             ]);
+            if headless(&self.r, i) {
+                spec.args.extend(HEADLESS_ARGS.map(String::from));
+            }
         }
         Some(spec)
     }

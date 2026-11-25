@@ -183,6 +183,13 @@ fn general(app: &App) -> El<'_> {
             "Session summaries by Claude Haiku (about $0.003 each)",
             toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries))
         ),
+        line(
+            "Headless pipeline steps, no terminal (experimental)",
+            toggle(
+                app.prefs.headless_steps,
+                Msg::Pref(PrefMsg::ToggleHeadlessSteps)
+            )
+        ),
     ]
     .spacing(SP3);
     // the Option key exists on a Mac only

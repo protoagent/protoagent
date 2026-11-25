@@ -107,6 +107,9 @@ enum Cmd {
         /// confirm the pipeline's commands
         #[arg(long)]
         trust: bool,
+        /// experimental: steps marked `headless` run without their TUI (`claude -p`)
+        #[arg(long)]
+        headless: bool,
     },
     /// runs of the project
     Runs,
@@ -274,6 +277,7 @@ fn run_cmd(
     args: &[String],
     task_file: Option<String>,
     trust: bool,
+    headless: bool,
 ) -> Result<()> {
     let verb = args[0].as_str();
     if RUN_VERBS.contains(&verb) {
@@ -295,7 +299,7 @@ fn run_cmd(
         _ => bail!("usage: protoagent run <pipeline> \"<task>\" | --task-file F"),
     };
     let r = conn
-        .run_start(wd, verb, &task, trust)
+        .run_start(wd, verb, &task, trust, headless)
         .map_err(pipeline_err)?;
     print_json(&r)
 }
@@ -625,7 +629,8 @@ fn run(cli: Cli) -> Result<()> {
             args,
             task_file,
             trust,
-        } => run_cmd(&mut connect()?, &wd, &args, task_file, trust),
+            headless,
+        } => run_cmd(&mut connect()?, &wd, &args, task_file, trust, headless),
         Cmd::Move { name, from, dest } => move_cmd(&home, given_wd, &name, &from, dest),
         Cmd::Node { cmd } => node_cmd(&home, cmd),
         Cmd::NodeInfo => node_info(),

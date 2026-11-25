@@ -28,7 +28,7 @@ protoagent signal <name|id> [sig=15]             # сигнал группе п�
 protoagent halt [on|off]                         # остановить все сессии и запретить запуск / снять; без аргумента — состояние
 protoagent notify [--kind wait|stop|clear] [message]   # из хука агента: сессия ждёт пользователя / нет
 protoagent pipelines                             # pipelines проекта с ошибками разбора (JSON)
-protoagent run <pipeline> "<task>" | --task-file F [--trust]   # старт run (JSON)
+protoagent run <pipeline> "<task>" | --task-file F [--trust] [--headless]   # старт run (JSON); --headless — шаги headless без TUI (эксперимент)
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
 protoagent runs                                  # runs проекта (JSON)
 protoagent handoff [--blocked <reason>]          # из шага pipeline: шаг сделан / заблокирован

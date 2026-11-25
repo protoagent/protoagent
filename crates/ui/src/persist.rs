@@ -120,6 +120,10 @@ pub struct Prefs {
     /// on them only while this is on (`Request::Project { summarize }`)
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub summaries: bool,
+    /// experimental: pipeline steps marked `headless` run without their TUI (`claude -p`);
+    /// sent with each run start (`Request::RunStart { headless }`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless_steps: bool,
     /// the rail shows a second line under a session: subagents and resources over the line
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub rail_details: bool,
@@ -151,6 +155,7 @@ impl Default for Prefs {
             option_as_meta: true,
             hide_empty: false,
             summaries: true,
+            headless_steps: false,
             rail_details: true,
             cpu_warn: default_cpu_warn(),
             ram_warn: default_ram_warn(),
@@ -188,6 +193,7 @@ impl Prefs {
             PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
             PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
             PrefMsg::ToggleSummaries => self.summaries = !self.summaries,
+            PrefMsg::ToggleHeadlessSteps => self.headless_steps = !self.headless_steps,
             PrefMsg::ToggleRailDetails => self.rail_details = !self.rail_details,
             PrefMsg::SetCpuWarn(x) => self.cpu_warn = x,
             PrefMsg::SetRamWarn(x) => self.ram_warn = x,
@@ -206,6 +212,7 @@ pub enum PrefMsg {
     ToggleOptionMeta,
     ToggleHideEmpty,
     ToggleSummaries,
+    ToggleHeadlessSteps,
     ToggleRailDetails,
     SetCpuWarn(f32),
     SetRamWarn(f32),
@@ -531,6 +538,7 @@ mod tests {
             hide_empty: false,
             // a ui.json from before the setting has summaries on
             summaries: true,
+            headless_steps: false,
             rail_details: true,
             cpu_warn: 25.0,
             ram_warn: 1.0,

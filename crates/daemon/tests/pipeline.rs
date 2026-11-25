@@ -148,7 +148,7 @@ fn pipeline_flow() {
     assert_eq!(list[0]["pipeline"]["step"].as_array().unwrap().len(), 5);
 
     let e = conn(&s)
-        .run_start(&s.wd, "flow", "do it", false)
+        .run_start(&s.wd, "flow", "do it", false, false)
         .unwrap_err();
     let d = e.downcast_ref::<DaemonError>().expect("a daemon answer");
     assert_eq!(d.code.as_deref(), Some(ERR_UNTRUSTED), "{e:#}");
@@ -161,7 +161,9 @@ fn pipeline_flow() {
     }
     assert!(conn(&s).runs(&s.wd).unwrap().as_array().unwrap().is_empty());
 
-    let r = conn(&s).run_start(&s.wd, "flow", "do it", true).unwrap();
+    let r = conn(&s)
+        .run_start(&s.wd, "flow", "do it", true, false)
+        .unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     let dir = s.proj.join(".protoagent/runs").join(&id);
     assert_eq!(
@@ -217,7 +219,9 @@ fn pipeline_flow() {
     });
 
     // trusted now; blocked → paused, abort, delete
-    let r2 = conn(&s).run_start(&s.wd, "flow", "again", false).unwrap();
+    let r2 = conn(&s)
+        .run_start(&s.wd, "flow", "again", false, false)
+        .unwrap();
     let id2 = r2["id"].as_str().unwrap().to_string();
     let r2 = wait_run(&s, &id2, "plan running", |r| step_state(r, 0) == "running");
     let plan2 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
@@ -257,7 +261,7 @@ run = "echo b >> log"
 "#;
     let s = setup("pa-pipe-kill9", "slow", toml);
     let mut d = start(&s);
-    let r = conn(&s).run_start(&s.wd, "slow", "t", true).unwrap();
+    let r = conn(&s).run_start(&s.wd, "slow", "t", true, false).unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     wait_run(&s, &id, "a running", |r| step_state(r, 0) == "running");
     d.kill9();
@@ -362,7 +366,9 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
             crash(s, d, id);
         }
     };
-    let r = conn(s).run_start(&s.wd, "e2e", "task", true).unwrap();
+    let r = conn(s)
+        .run_start(&s.wd, "e2e", "task", true, false)
+        .unwrap();
     let id = r["id"].as_str().unwrap().to_string();
 
     wait_run(s, &id, "plan running", |r| step_state(r, 0) == "running");
@@ -449,7 +455,7 @@ fn inv_pipeline_kill9_every_stage() {
 fn inv_pipeline_kill9_starting() {
     let s = setup("pa-pipe-k9st", "flow", FLOW);
     let mut d = start(&s);
-    let r = conn(&s).run_start(&s.wd, "flow", "t", true).unwrap();
+    let r = conn(&s).run_start(&s.wd, "flow", "t", true, false).unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     let r = wait_run(&s, &id, "plan running", |r| step_state(r, 0) == "running");
     let plan = r["steps"][0]["assignment"].as_str().unwrap().to_string();
@@ -482,7 +488,9 @@ fn inv_pipeline_kill9_between_writes() {
     }
     let s = setup("pa-pipe-k9w", "quick", &toml);
     let mut d = start(&s);
-    let r = conn(&s).run_start(&s.wd, "quick", "t", true).unwrap();
+    let r = conn(&s)
+        .run_start(&s.wd, "quick", "t", true, false)
+        .unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     let mut delay = 37u64;
     for _ in 0..8 {
@@ -512,7 +520,7 @@ fn step_timeout() {
     let toml = "name = \"slow\"\n\n[[step]]\nid = \"a\"\nrun = \"sleep 100\"\ntimeout = \"2s\"\n";
     let s = setup("pa-pipe-tmo", "slow", toml);
     let _d = start(&s);
-    let r = conn(&s).run_start(&s.wd, "slow", "t", true).unwrap();
+    let r = conn(&s).run_start(&s.wd, "slow", "t", true, false).unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     let r = wait_run(&s, &id, "paused", |r| r["state"] == "paused");
     assert_eq!(step_state(&r, 0), "failed");
@@ -542,7 +550,7 @@ fn pipeline_worktree() {
         assert!(ok, "git {args:?}");
     }
     let _d = start(&s);
-    let r = conn(&s).run_start(&s.wd, "wt", "t", true).unwrap();
+    let r = conn(&s).run_start(&s.wd, "wt", "t", true, false).unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     let r = wait_run(&s, &id, "done", |r| r["state"] == "done");
     let wt = PathBuf::from(r["worktree"].as_str().unwrap());
@@ -562,7 +570,7 @@ fn inv_pipeline_queue_flood() {
     let toml = "name = \"q\"\n\n[[step]]\nid = \"a\"\nrun = \"sleep 3\"\n";
     let s = setup("pa-pipe-q", "q", toml);
     let _d = start(&s);
-    let r = conn(&s).run_start(&s.wd, "q", "t", true).unwrap();
+    let r = conn(&s).run_start(&s.wd, "q", "t", true, false).unwrap();
     let id = r["id"].as_str().unwrap().to_string();
     let busy = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {

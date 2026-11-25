@@ -87,6 +87,9 @@ pub struct ProjectSnapshot {
     /// the sessions' summaries (`summary.rs`), by assignment id
     #[serde(default)]
     pub summaries: HashMap<String, crate::summary::Summary>,
+    /// what the headless steps of `runs` reported at their end, by assignment id
+    #[serde(default)]
+    pub step_results: HashMap<String, crate::pipeline::StepResult>,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -151,11 +154,13 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     let summaries = (assignments.iter())
         .filter_map(|a| Some((a.id.clone(), crate::summary::load(Path::new(&abs), &a.id)?)))
         .collect();
+    let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
     Ok(ProjectSnapshot {
         titles: titles(&profiles, &assignments),
         summaries,
         profiles,
-        runs: shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments),
+        step_results: crate::pipeline::step_results(home, &runs),
+        runs,
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
             .into_iter()
             .map(|(name, p)| (name, p.map_err(|e| e.to_string())))

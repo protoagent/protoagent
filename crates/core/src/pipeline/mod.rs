@@ -10,8 +10,12 @@ pub mod run;
 pub mod spec;
 pub mod trust;
 
-pub use next::{next, render_prompt, run_dir, STEP_CONTRACT};
-pub use run::{HistoryItem, Run, RunState, StepRun, StepState};
+pub use next::{
+    headless, next, render_prompt, run_dir, HEADLESS_ARGS, HEADLESS_CONTRACT, STEP_CONTRACT,
+};
+pub use run::{
+    step_result, step_results, HistoryItem, Run, RunState, StepResult, StepRun, StepState,
+};
 pub use spec::{duration_opt, list, parse, resolve_roles, Pipeline, SpecError, Step, StepKind};
 
 use protoagent_protocol::NewAssignment;
