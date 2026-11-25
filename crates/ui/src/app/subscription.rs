@@ -86,6 +86,9 @@ impl App {
                 iced::Event::Window(iced::window::Event::Unfocused) => {
                     Some(Msg::View(ViewMsg::WindowFocused(false)))
                 }
+                iced::Event::Window(iced::window::Event::FileDropped(p)) => {
+                    Some(Msg::Term(TermMsg::FileDropped(p)))
+                }
                 _ => None,
             }),
         ];
