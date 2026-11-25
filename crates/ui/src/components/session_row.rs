@@ -51,7 +51,7 @@ pub struct RowCtx<'a, M> {
     /// position in rail order: Ctrl 1–0 shows `(num + 1) % 10`
     pub num: Option<usize>,
     pub show_num: bool,
-    /// Header: the right slot
+    /// Header: the right slot. Compact: a second line under the name, inside the row's hover area
     pub right: Option<Element<'a, M>>,
     /// Queue: project name on the right
     pub project: &'a str,
@@ -130,7 +130,12 @@ pub fn session_row<'a, M: Clone + 'a>(
                 ..Padding::ZERO
             })
             .height(H_ROW_C);
-            area(sel_bar(r.into(), cx.on), cx.on, cx.press)
+            let body: Element<'a, M> = match cx.right {
+                // the name line gives up its lower air: the two lines read as one row
+                Some(sub) => column![r.height(H_ROW_C - SP2), sub].into(),
+                None => r.into(),
+            };
+            area(sel_bar(body, cx.on), cx.on, cx.press)
                 .width(Length::Fill)
                 .into()
         }

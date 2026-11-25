@@ -18,6 +18,8 @@ pub enum TermMsg {
     CtrlV,
     /// a clipboard image saved where the session's agent can read it: its path, or why not
     PastePath(SessionKey, Result<String, String>),
+    /// a file dropped on the window: its path goes into the focused session as typed text
+    FileDropped(std::path::PathBuf),
     Copy,
     /// второй шаг отправки из редактора: Enter отдельной записью
     SendRaw(SessionKey, Vec<u8>),
@@ -106,6 +108,20 @@ impl App {
                 }
                 Task::none()
             }
+            TermMsg::FileDropped(path) => {
+                let Some(t) = self.ws.focused() else {
+                    return Task::none();
+                };
+                if !t.session.node.is_local() {
+                    self.push_event("drop works for local sessions only", None);
+                    return Task::none();
+                }
+                let bracketed = t.shared.lock().unwrap().bracketed_paste();
+                // trailing space separates several dropped files
+                let text = format!("{} ", quote_path(&path.display().to_string()));
+                term_cmd(&t.session, TermCmd::Input(paste_bytes(&text, bracketed)));
+                Task::none()
+            }
             TermMsg::Copy => {
                 let text = self
                     .ws
@@ -177,6 +193,15 @@ impl App {
 
 /// Saves a clipboard image as a PNG where the session's agent can read it (on its node),
 /// then pastes the path: agents attach a pasted image path as the image.
+/// Single-quotes a path that has a space or a quote, so the agent reads it as one path.
+fn quote_path(p: &str) -> String {
+    if p.contains([' ', '\'', '"']) {
+        format!("'{}'", p.replace('\'', "'\\''"))
+    } else {
+        p.to_string()
+    }
+}
+
 fn paste_image(session: SessionKey, img: arboard::ImageData<'static>) -> Task<Msg> {
     let node = session.node.clone();
     perform(
@@ -206,4 +231,16 @@ fn save_png(node: &NodeId, img: &arboard::ImageData) -> anyhow::Result<String> {
     let tunnel = crate::daemon::tunnel(node)
         .ok_or_else(|| anyhow::anyhow!("node {node} is not connected"))?;
     protoagent_core::client::nodes::upload(tunnel.host(), &file, &data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_path;
+
+    #[test]
+    fn quote_path_wraps_only_when_needed() {
+        assert_eq!(quote_path("/a/b.png"), "/a/b.png");
+        assert_eq!(quote_path("/a b/c.png"), "'/a b/c.png'");
+        assert_eq!(quote_path("/it's"), "'/it'\\''s'");
+    }
 }

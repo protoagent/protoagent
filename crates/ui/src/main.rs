@@ -1746,7 +1746,18 @@ mod snapshots {
         busy.subagents_active = 3;
         busy.subagents_total = 340;
         busy.rss_kb = 2_500_000;
+        let id = busy
+            .assignment_id
+            .clone()
+            .expect("the busy session has an assignment");
         check("rail-details", &app);
+        // a selected two-line row: the frame spans the whole row, not just the name line
+        let p = (app.rail_cards().into_iter())
+            .find(|c| c.assignments.iter().any(|a| a.id == id))
+            .map(|c| c.key())
+            .expect("the busy session's rail card");
+        app.selected = Some((p, SessionKey::local(id)));
+        check("rail-details-select", &app);
     }
 
     #[test]
