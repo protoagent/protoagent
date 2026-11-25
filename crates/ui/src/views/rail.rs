@@ -322,7 +322,11 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             on: false,
             num: (n < 10).then_some(n),
             show_num: app.digit_mods_held,
-            right: None,
+            right: app
+                .prefs
+                .rail_details
+                .then(|| details(&v, &app.prefs))
+                .flatten(),
             project: &c.name,
             // the row's own button never sees the press: the drag layer above takes it
             press: Msg::Noop,
@@ -330,16 +334,6 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             terminal: Msg::Noop,
         },
     );
-    let row: El<'a> = match app
-        .prefs
-        .rail_details
-        .then(|| details(&v, &app.prefs))
-        .flatten()
-    {
-        // the name line gives up its lower air: the two lines read as one row
-        Some(d) => column![container(row).height(H_ROW_C - SP2), d].into(),
-        None => row,
-    };
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
     let (project, session) = (c.key(), c.key().session(&a.id));
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
