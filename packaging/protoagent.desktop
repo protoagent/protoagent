@@ -3,7 +3,8 @@ Type=Application
 Name=protoagent
 GenericName=Agent session manager
 Comment=Run and supervise Claude Code and opencode sessions
-Exec=protoagent-ui
+# XWayland: winit 0.30 drops no files on Wayland (drag a file in to paste its path)
+Exec=env -u WAYLAND_DISPLAY protoagent-ui
 Icon=protoagent
 Terminal=false
 Categories=Development;
