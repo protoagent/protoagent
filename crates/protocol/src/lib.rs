@@ -394,6 +394,17 @@ pub enum Request {
         kind: NotifyKind,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
+        /// a `Wait` not from the main agent (a subagent, a teammate, a background agent): it
+        /// outlives the main agent's turn. An old daemon ignores the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        worker: bool,
+    },
+    /// An agent hook (`protoagent hook`) as the agent sent it (`raw`: its JSON); the daemon
+    /// reads what it means for the session's turn. An old daemon rejects it: the CLI falls
+    /// back to [`Request::Notify`].
+    Hook {
+        name: String,
+        raw: String,
     },
     /// The last `lines` rows of the session's screen as styled text ([`ScreenLine`]s), read
     /// from the daemon's grid without resizing it. An old daemon rejects it.

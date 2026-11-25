@@ -85,6 +85,9 @@ enum Cmd {
         kind: String,
         message: Option<String>,
     },
+    /// an agent hook's JSON from stdin, forwarded to the daemon as is; the session comes from
+    /// PROTOAGENT_SESSION. Always exits 0: a hook must never break the agent.
+    Hook,
     /// `halt on` stops every session of the daemon and blocks all starts until `halt off`;
     /// without an argument prints whether work is halted
     Halt {
@@ -174,6 +177,7 @@ fn main() {
             let (kind, message) = (kind.clone(), message.clone());
             Some(("notify", Box::new(move || notify(&kind, message))))
         }
+        Cmd::Hook => Some(("hook", Box::new(|| notify("wait", None)))),
         Cmd::Handoff { blocked } => {
             let blocked = blocked.clone();
             Some(("handoff", Box::new(move || handoff(blocked))))
@@ -202,23 +206,46 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
     let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
         return Ok(()); // not started by protoagent
     };
-    let message = match message {
-        Some(m) => m,
+    let mut conn = Connection::connect()?;
+    let request = match message {
+        Some(message) => notify_request(name, kind, message, false),
         None if !std::io::stdin().is_terminal() => {
+            // a hook's JSON (also from `notify --kind` of a session started by an older
+            // build): the daemon reads it
             let mut raw = String::new();
             std::io::stdin().read_to_string(&mut raw)?;
-            hook_message(&raw)
+            let hook = protoagent_protocol::Request::Hook {
+                name: name.clone(),
+                raw: raw.clone(),
+            };
+            match conn.call(&hook) {
+                Err(e) if protoagent_protocol::is_unknown_request(&e) => {}
+                r => return r.map(drop),
+            }
+            match hook_fallback(&raw) {
+                Some((kind, message, worker)) => notify_request(name, kind, message, worker),
+                None => return Ok(()),
+            }
         }
-        None => String::new(),
+        None => notify_request(name, kind, String::new(), false),
     };
-    let kind = serde_json::from_value(serde_json::json!(kind))?;
-    // an old daemon rejects the request: nothing to do about it
-    Connection::connect()?.call(&protoagent_protocol::Request::Notify {
-        name,
-        kind,
-        message,
-    })?;
+    // a daemon older than Notify rejects it: nothing to do about it
+    conn.call(&request?)?;
     Ok(())
+}
+
+fn notify_request(
+    name: String,
+    kind: &str,
+    message: String,
+    worker: bool,
+) -> Result<protoagent_protocol::Request> {
+    Ok(protoagent_protocol::Request::Notify {
+        name,
+        kind: serde_json::from_value(serde_json::json!(kind))?,
+        message,
+        worker,
+    })
 }
 
 fn handoff(blocked: Option<String>) -> Result<()> {
@@ -283,15 +310,53 @@ fn print_json(v: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// The text of a Claude hook's JSON: `message` (Notification) or the reply that ended the
-/// turn (Stop).
-fn hook_message(raw: &str) -> String {
-    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
-    v["message"]
-        .as_str()
-        .or(v["last_assistant_message"].as_str())
-        .unwrap_or_default()
-        .to_string()
+/// For a daemon without `Request::Hook`: the hook as an old `Notify` (kind, message, someone
+/// other than the main agent asks), or `None` for a hook an old daemon cannot express.
+fn hook_fallback(raw: &str) -> Option<(&'static str, String, bool)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let worker = v["agent_id"].as_str().is_some_and(|a| !a.is_empty())
+        || ["worker_permission_prompt", "agent_needs_input"]
+            .contains(&v["notification_type"].as_str().unwrap_or_default());
+    Some(match v["hook_event_name"].as_str()? {
+        "Notification" => ("wait", text("message"), worker),
+        "PermissionRequest" => (
+            "wait",
+            format!("Claude needs your permission to use {}", text("tool_name")),
+            worker,
+        ),
+        "Stop" => ("stop", text("last_assistant_message"), false),
+        "UserPromptSubmit" => ("clear", String::new(), false),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::hook_fallback;
+
+    #[test]
+    fn an_old_daemon_gets_what_notify_can_say() {
+        let sub = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","agent_id":"a1"}"#;
+        assert_eq!(
+            hook_fallback(sub),
+            Some((
+                "wait",
+                "Claude needs your permission to use Bash".into(),
+                true
+            ))
+        );
+        let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"Done?"}"#;
+        assert_eq!(hook_fallback(stop), Some(("stop", "Done?".into(), false)));
+        let bg = r#"{"hook_event_name":"Notification","message":"m","notification_type":"agent_needs_input"}"#;
+        assert_eq!(hook_fallback(bg), Some(("wait", "m".into(), true)));
+        let done = r#"{"hook_event_name":"SubagentStop","agent_id":"a1"}"#;
+        assert_eq!(
+            hook_fallback(done),
+            None,
+            "an old daemon would end the main turn"
+        );
+    }
 }
 
 fn new_short() -> String {
@@ -504,6 +569,7 @@ impl Cmd {
             | Cmd::Runs => true,
             Cmd::Init { .. }
             | Cmd::Notify { .. }
+            | Cmd::Hook
             | Cmd::Handoff { .. }
             | Cmd::Move { .. }
             | Cmd::Node { .. }
@@ -556,7 +622,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Log { name } => log(&mut connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
-        Cmd::Notify { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Notify { .. } | Cmd::Hook | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
         Cmd::Run {

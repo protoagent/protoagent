@@ -1,6 +1,7 @@
 use crate::hub::Hub;
 use crate::log::RotatingLog;
 use crate::pty::PtyChild;
+use crate::turn::{Event, Turn};
 use protoagent_protocol::{Health, SessionInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,19 +19,10 @@ pub use protoagent_protocol::Status;
 pub struct SessionNotFound(pub String);
 
 /// With Claude hooks (`{hooks}`) the agent reports its turns, so a fresh run starts idle:
-/// nothing to do until the first prompt.
+/// nothing to do until the first prompt. Sessions started by an older build call
+/// `notify --kind stop`.
 pub fn reports_turns(cmd: &str) -> bool {
-    cmd.contains(" notify --kind stop")
-}
-
-/// The question a turn ended on, if any: the reply's last line, ignoring closing markup.
-/// shortcut: a text heuristic, Claude's `Stop` hook has no "asked the user" field; use one if
-/// it appears.
-pub fn closing_question(reply: &str) -> Option<&str> {
-    let line = reply.lines().rfind(|l| !l.trim().is_empty())?.trim();
-    line.trim_end_matches(['*', '_', '`', '"', ')'])
-        .ends_with(['?', '？'])
-        .then_some(line)
+    cmd.contains("protoagent hook") || cmd.contains(" notify --kind stop")
 }
 
 /// Сессия демона. name = assignment id.
@@ -48,6 +40,9 @@ pub struct Session {
     /// a stopped session loaded at start: its screen is built from the log tail on first use
     /// (`screen_locked`), not for every session before the socket is bound
     pub screen_pending: AtomicBool,
+    /// busy, idle or waiting, by asker: the only owner of `info`'s turn fields, projected
+    /// into each snapshot (lock order: turn, then info)
+    pub turn: Mutex<Turn>,
     pub child: Mutex<Option<Arc<PtyChild>>>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
@@ -87,6 +82,7 @@ impl Session {
     ) -> Self {
         let workdir = PathBuf::from(&info.workdir);
         let data = workdir.join(protoagent_core::store::ASSIGNMENTS_DIR);
+        let running = info.status == Status::Running;
         Self {
             name: name.to_string(),
             profile_name: profile_name.to_string(),
@@ -115,6 +111,18 @@ impl Session {
             loop_scan: Mutex::new(None),
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
+            turn: Mutex::new({
+                let mut t = Turn::default();
+                if running {
+                    t.apply(
+                        &Event::Start {
+                            idle: reports_turns(cmd),
+                        },
+                        "",
+                    );
+                }
+                t
+            }),
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
@@ -148,51 +156,6 @@ impl Session {
         self.info.lock().unwrap().status
     }
 
-    /// Marks the session as waiting for the user (`Some(message)`, "" keeps the last one) or
-    /// not (`None`). True if that changed anything clients see.
-    pub fn set_waiting(&self, message: Option<&str>) -> bool {
-        let mut info = self.info.lock().unwrap();
-        let Some(message) = message else {
-            let was = !info.waiting_since.is_empty();
-            info.waiting_since.clear();
-            info.waiting_msg.clear();
-            return was;
-        };
-        // only a running agent can wait for anything
-        if info.status != Status::Running {
-            return false;
-        }
-        // one line, bounded: it rides in every session list
-        let message: String = message
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(200)
-            .collect();
-        let mut changed = false;
-        if info.waiting_since.is_empty() {
-            info.waiting_since = protoagent_protocol::now_rfc3339();
-            changed = true;
-        }
-        if !message.is_empty() && info.waiting_msg != message {
-            info.waiting_msg = message;
-            changed = true;
-        }
-        changed
-    }
-
-    /// The agent finished its turn (`true`) or got a prompt (`false`). True if that changed.
-    pub fn set_idle(&self, idle: bool) -> bool {
-        let mut info = self.info.lock().unwrap();
-        let changed = info.idle != idle || idle;
-        info.idle = idle;
-        if idle {
-            info.idle_since = protoagent_protocol::now_rfc3339();
-        }
-        changed
-    }
-
     /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`)
     /// and SGR mouse wheel/motion reports: the terminal sends those when its pane gains focus
     /// or the pointer scrolls over it, nobody answered anything. Clicks still count.
@@ -205,7 +168,7 @@ impl Session {
         {
             rest = r;
         }
-        let cleared = !rest.is_empty() && self.set_waiting(None);
+        let cleared = !rest.is_empty() && self.on_turn(Event::Input);
         if cleared {
             // which bytes count as an answer: the one thing a log can't reconstruct later
             let head = String::from_utf8_lossy(&rest[..rest.len().min(24)]);
@@ -214,17 +177,44 @@ impl Session {
         cleared
     }
 
+    /// Feeds a signal about the agent's turn. True if that changed anything clients see.
+    /// Only a running agent can wait for anything; a run's start and end come from
+    /// `set_status`.
+    pub fn on_turn(&self, ev: Event) -> bool {
+        let mut turn = self.turn.lock().unwrap();
+        if self.info.lock().unwrap().status != Status::Running {
+            return false;
+        }
+        let changed = turn.apply(&ev, &protoagent_protocol::now_rfc3339());
+        // the journal of turn events; keystrokes and bells only when they changed something
+        if changed || !matches!(ev, Event::Input | Event::Bell(_)) {
+            eprintln!("[turn] {}: {ev:?} changed={changed}", self.name);
+        }
+        changed
+    }
+
+    /// `(idle, waiting)` without a snapshot: `info` never holds them (`Turn::project`).
+    pub fn idle_waiting(&self) -> (bool, bool) {
+        let t = self.turn.lock().unwrap();
+        (t.idle(), t.waiting())
+    }
+
     pub fn set_status(&self, s: Status, exit_code: i32) {
         {
+            let mut turn = self.turn.lock().unwrap();
             let mut info = self.info.lock().unwrap();
             info.status = s;
             info.exit_code = exit_code;
             // a new run or an exit: whatever the agent waited for is gone
-            info.waiting_since.clear();
-            info.waiting_msg.clear();
-            info.idle_since.clear();
+            let ev = if s == Status::Running {
+                Event::Start {
+                    idle: reports_turns(&self.cmd),
+                }
+            } else {
+                Event::Exit
+            };
+            turn.apply(&ev, "");
             if s == Status::Running {
-                info.idle = reports_turns(&self.cmd);
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
                 info.pid = self
@@ -246,6 +236,8 @@ impl Session {
     /// Снимок + живые метрики (у остановленной сессии rss/pids = 0).
     pub fn snapshot(&self) -> SessionInfo {
         let mut info = self.info.lock().unwrap().clone();
+        // the turn fields are never stored in `info`: they are always this projection
+        self.turn.lock().unwrap().project(&mut info);
         let running = info.status == Status::Running;
         info.rss_kb = if running {
             self.rss_kb.load(Ordering::Relaxed)
@@ -307,6 +299,7 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 /// - `persist_lock` → `sessions` → `Session::info` (`persist_now` snapshots every session).
 /// - `sessions` → `Session::child` (reaper, `health`), `sessions` → `Session::info`
 ///   (`sid_taken`, `list`, watchdog), `sessions` → `exits` (watchdog prunes it).
+/// - `Session::turn` → `Session::info` (`on_turn`, `set_status`).
 /// - `Session::info` → `Session::child` (`set_status` reads the pid); the watchdog lets go
 ///   of `child` before taking `info` for that reason.
 /// - `Session::log` → `Session::screen` and `Session::log` → `Hub` subscribers: the PTY reader

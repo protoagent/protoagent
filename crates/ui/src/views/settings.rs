@@ -157,6 +157,29 @@ fn general(app: &App) -> El<'_> {
             toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty))
         ),
         line(
+            "Rail: second line with subagents and load",
+            toggle(
+                app.prefs.rail_details,
+                Msg::Pref(PrefMsg::ToggleRailDetails)
+            )
+        ),
+        line(
+            "CPU warning above",
+            choice(
+                app.prefs.cpu_warn,
+                &[(10.0, "10%"), (25.0, "25%"), (50.0, "50%"), (75.0, "75%")],
+                |x| Msg::Pref(PrefMsg::SetCpuWarn(x))
+            )
+        ),
+        line(
+            "RAM warning above",
+            choice(
+                app.prefs.ram_warn,
+                &[(0.5, "0.5 GB"), (1.0, "1 GB"), (2.0, "2 GB"), (4.0, "4 GB")],
+                |x| Msg::Pref(PrefMsg::SetRamWarn(x))
+            )
+        ),
+        line(
             "Session summaries by Claude Haiku (about $0.003 each)",
             toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries))
         ),
@@ -170,7 +193,7 @@ fn general(app: &App) -> El<'_> {
     ]
     .spacing(SP3);
     // the Option key exists on a Mac only
-    if cfg!(target_os = "macos") {
+    if crate::MAC {
         c = c.push(line(
             "Option key as Meta in the terminal",
             toggle(

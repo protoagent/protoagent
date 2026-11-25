@@ -140,6 +140,7 @@ fn notify_request_wire_shape() {
         name: "ab12".into(),
         kind: NotifyKind::Wait,
         message: String::new(),
+        worker: false,
     })
     .unwrap();
     assert_eq!(
@@ -152,6 +153,19 @@ fn notify_request_wire_shape() {
         w.action,
         Request::Notify { kind: NotifyKind::Clear, ref message, .. } if message.is_empty()
     ));
+}
+
+#[test]
+fn hook_request_wire_shape() {
+    let v = serde_json::to_value(Request::Hook {
+        name: "ab12".into(),
+        raw: "{}".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "hook", "name": "ab12", "raw": "{}"})
+    );
 }
 
 #[test]

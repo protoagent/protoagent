@@ -330,6 +330,16 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             terminal: Msg::Noop,
         },
     );
+    let row: El<'a> = match app
+        .prefs
+        .rail_details
+        .then(|| details(&v, &app.prefs))
+        .flatten()
+    {
+        // the name line gives up its lower air: the two lines read as one row
+        Some(d) => column![container(row).height(H_ROW_C - SP2), d].into(),
+        None => row,
+    };
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
     let (project, session) = (c.key(), c.key().session(&a.id));
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
@@ -379,6 +389,38 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         menu,
         Msg::View(ViewMsg::RowMenu(None)),
     )
+}
+
+/// The rail row's second line, under the name: running subagents, and CPU / RAM only over the warn
+/// line in settings. `None` when there is nothing to say: the row stays one line.
+fn details<'a>(v: &components::SessionView, prefs: &crate::persist::Prefs) -> Option<El<'a>> {
+    use super::terminal::{ram_gb, Heat};
+    let mut parts: Vec<El<'a>> = Vec::new();
+    // only the running ones: finished transcripts pile up into hundreds
+    if let Some((a, _)) = v.sub.filter(|(a, _)| *a > 0) {
+        parts.push(t(format!("↳ {a} agents"), T_META, FG_3).into());
+    }
+    let hot = |label: String, h: Heat| -> Option<El<'a>> {
+        (h != Heat::Cool).then(|| t(label, T_META, h.color()).font(SANS_SEMI).into())
+    };
+    parts.extend(hot(
+        format!("CPU {}", components::cpu_label(v.cpu)),
+        Heat::of(v.cpu, prefs.cpu_warn),
+    ));
+    parts.extend(hot(v.ram.clone(), Heat::of(ram_gb(&v.ram), prefs.ram_warn)));
+    if parts.is_empty() {
+        return None;
+    }
+    // under the name: row padding + mark + gap
+    let r = iced::widget::Row::with_children(parts)
+        .spacing(SP2)
+        .align_y(iced::Alignment::Center)
+        .padding(iced::Padding {
+            left: SP3 + theme::MARK + SP2,
+            bottom: SP1,
+            ..iced::Padding::ZERO
+        });
+    Some(r.into())
 }
 
 #[cfg(test)]

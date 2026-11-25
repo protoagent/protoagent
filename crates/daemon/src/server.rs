@@ -243,7 +243,9 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             name,
             kind,
             message,
-        } => wrap_ok(manager.notify(&name, kind, &message)),
+            worker,
+        } => wrap_ok(manager.notify(&name, kind, &message, worker)),
+        Request::Hook { name, raw } => wrap_ok(manager.hook(&name, &raw)),
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
@@ -522,16 +524,16 @@ fn attach_stream(
 
     // Хвост, позиция и подписка — под локом лога: ридер сессии пишет лог и
     // делает broadcast под ним же, поэтому между хвостом и live нет дыр/дублей.
-    // a finished session shows no old output: its log was drawn for sizes the pane no longer
-    // has, and replayed at another width the redraws overlap. A failed one keeps it: the error.
+    // a stopped session shows the daemon's screen, not the raw log: the log was drawn for sizes
+    // the pane no longer has, and replayed at another width its redraws overlap
     let stopped = session.status() == Status::Stopped;
     let (tail, replay, total, (sub_id, rx)) = {
         let log = session.log.lock().unwrap();
         let total = log.total_len();
         let replay = replay_from(after_off, total);
         let tail = match replay {
-            _ if stopped => Vec::new(),
             Replay::Missed(n) => log.tail(n as usize),
+            _ if stopped => session.screen_locked(&log).snapshot(),
             // a screen still pending would be built at 80×24, not the width the log was drawn
             // for; the client parses the raw tail at its own size instead.
             // shortcut: a peek that built the screen first brings the 80×24 snapshot back;

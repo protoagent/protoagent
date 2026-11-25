@@ -233,21 +233,25 @@ pub fn claude_hooks() -> String {
         .map_or("protoagent".into(), |p| {
             crate::budgets::shell_quote(&p.to_string_lossy())
         });
-    let hook = |kind: &str, matcher: &str| {
+    let hook = |matcher: &str| {
         // the baked path can vanish while the session lives (a rebuild of target/): fall back to PATH
-        let command =
-            format!("{bin} notify --kind {kind} 2>/dev/null || protoagent notify --kind {kind}");
+        let command = format!("{bin} hook 2>/dev/null || protoagent hook");
         serde_json::json!([{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}])
     };
+    // the daemon reads each hook's JSON (`hooks.rs`); `protoagent hook` only forwards it
     let settings = serde_json::json!({"hooks": {
         // every "answer me" type (Claude 2.1.311); not idle_prompt: it fires after 60 s at the
         // prompt, a fresh resume included
         "Notification": hook(
-            "wait",
             "permission_prompt|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input"
         ),
-        "Stop": hook("stop", ""),
-        "UserPromptSubmit": hook("clear", ""),
+        // shown permission dialogs, with `agent_id` when a subagent asks: `Notification` has no
+        // agent field, so it cannot tell a subagent's prompt from the main agent's
+        "PermissionRequest": hook(""),
+        "PermissionDenied": hook(""),
+        "SubagentStop": hook(""),
+        "Stop": hook(""),
+        "UserPromptSubmit": hook(""),
     }});
     format!(
         "--settings {}",

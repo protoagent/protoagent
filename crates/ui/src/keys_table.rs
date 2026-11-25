@@ -308,7 +308,7 @@ pub enum Glyphs {
 impl Glyphs {
     /// The style of this OS: it follows the keyboard, not the preset (a Mac shows Ctrl as ⌃).
     pub fn native() -> Glyphs {
-        if cfg!(target_os = "macos") {
+        if crate::MAC {
             Glyphs::Mac
         } else {
             Glyphs::Words
@@ -647,7 +647,7 @@ const LINUX_RESERVED: &[Modifiers] = &[Modifiers::CTRL.union(Modifiers::SHIFT), 
 /// The preset of this OS.
 impl Default for Keymap {
     fn default() -> Self {
-        if cfg!(target_os = "macos") {
+        if crate::MAC {
             Keymap::macos()
         } else {
             Keymap::linux()

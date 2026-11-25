@@ -355,6 +355,9 @@ pub const ICON_CPU: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 /// RAM (memory module) glyph next to a memory size
 pub const ICON_RAM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="4" width="13" height="6.5" rx="1"/><path d="M4.5 6.5v1.5M8 6.5v1.5M11.5 6.5v1.5M3.5 10.5V13M6 10.5V13M10 10.5V13M12.5 10.5V13"/></svg>"##;
 
+/// folder glyph for `icon_btn`
+pub const ICON_FOLDER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"><path d="M1.5 4a1 1 0 0 1 1-1h3.5l1.5 1.5h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>"##;
+
 /// gear (settings) glyph for `icon_btn`
 pub const ICON_GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff"><circle cx="8" cy="8" r="4" stroke-width="1.6"/><circle cx="8" cy="8" r="1.6" stroke-width="1.4"/><path stroke-width="2.4" d="M8 1.3v2.4M8 12.3v2.4M14.7 8h-2.4M3.7 8H1.3M12.7 3.3L11 5M5 11l-1.7 1.7M12.7 12.7L11 11M5 5L3.3 3.3"/></svg>"##;
 
