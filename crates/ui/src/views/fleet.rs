@@ -331,7 +331,7 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
     let node = app.node(id);
     let host = app.node_host(id);
     let version = if id.is_local() {
-        Some(env!("CARGO_PKG_VERSION").to_string())
+        Some(protoagent_protocol::VERSION.to_string())
     } else {
         crate::daemon::tunnel(id)
             .and_then(|t| t.info())

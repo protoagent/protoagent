@@ -7,7 +7,7 @@ use std::path::Path;
 #[derive(Parser)]
 #[command(
     name = "protoagent",
-    version,
+    version = protoagent_protocol::VERSION,
     about = "менеджер сессий агентной разработки"
 )]
 struct Cli {

@@ -32,6 +32,10 @@ pub mod client;
 /// Protocol version exchanged in [`Hello`] / [`HelloAck`]; a mismatch ends the connection.
 pub const PROTO_VERSION: u16 = 2;
 
+/// Build version: Cargo semver, plus `+<commits since tag>.g<hash>` off a release tag
+/// (set by `build.rs`).
+pub const VERSION: &str = env!("PROTOAGENT_VERSION");
+
 /// Frame flag: the payload is raw PTY bytes rather than JSON.
 pub const FLAG_BINARY: u8 = 0b0000_0001;
 /// Largest accepted payload, in bytes; bigger frames fail with [`FrameError::TooLarge`].
