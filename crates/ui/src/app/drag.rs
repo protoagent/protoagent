@@ -89,8 +89,8 @@ impl App {
                     };
                 }
                 if from == session {
-                    return self
-                        .handle(Msg::Session(SessionMsg::OpenTerminal { project, session }));
+                    let open = self.open_click(project, session);
+                    return self.handle(open);
                 }
                 Task::none()
             }
@@ -185,6 +185,34 @@ mod tests {
         drag(&mut app, enter("/q", "x"));
         assert_eq!(app.order[&p], ["a", "b", "c"]);
         assert!(!app.order.contains_key(&ProjectKey::local("/q")));
+    }
+
+    /// A click opens a tab; with Shift held it opens beside the focused pane.
+    #[test]
+    fn a_shift_click_opens_the_session_beside() {
+        let mut app = app(vec![card("/p", &["a", "b", "c"])]);
+        let p = ProjectKey::local("/p");
+        let click = |app: &mut App, id: &str| {
+            let s = SessionKey::local(id);
+            drag(app, DragMsg::SessPress(s.clone()));
+            drag(
+                app,
+                DragMsg::SessRelease {
+                    project: p.clone(),
+                    session: s,
+                },
+            );
+        };
+        click(&mut app, "a");
+        click(&mut app, "b");
+        assert_eq!(app.ws.tabs.len(), 2, "a plain click opens a new tab");
+        let _ = app.handle(Msg::View(ViewMsg::ModifiersChanged(
+            iced::keyboard::Modifiers::SHIFT,
+        )));
+        click(&mut app, "c");
+        assert_eq!(app.ws.tabs.len(), 2, "a shift click splits the focused tab");
+        assert_eq!(app.ws.tabs[1].grid.len(), 2);
+        assert_eq!(app.ws.focused_key(), Some(&SessionKey::local("c")));
     }
 
     /// Once the node keeps the order, the window drops its own copy and lists the node's.
