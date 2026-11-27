@@ -29,6 +29,12 @@ pub enum Kind {
         session: SessionKey,
         name: String,
     },
+    DeleteConversation {
+        project: ProjectKey,
+        agent: String,
+        conversation: String,
+        title: String,
+    },
     Rename {
         project: ProjectKey,
         session: SessionKey,
@@ -198,6 +204,12 @@ pub fn view<'a>(
             session,
             name,
         } => delete_body(project, session, name),
+        Kind::DeleteConversation {
+            project,
+            agent,
+            conversation,
+            title,
+        } => delete_conversation_body(project, agent, conversation, title),
         Kind::Budget {
             project,
             agent,
@@ -377,6 +389,44 @@ fn delete_body<'a>(project: &ProjectKey, session: &SessionKey, name: &str) -> El
                     session: session.clone(),
                 }))
                 .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+fn delete_conversation_body<'a>(
+    project: &ProjectKey,
+    agent: &str,
+    conversation: &str,
+    title: &str,
+) -> Element<'a, Msg> {
+    column![
+        semi("Delete conversation?", T_TITLE, FG),
+        para(vec![
+            (title.to_string(), FG),
+            (
+                format!(
+                    " will be removed from {agent}'s own store. It cannot be resumed after that."
+                ),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn(
+                "Delete",
+                B::Danger,
+                false,
+                None,
+                Msg::Session(SessionMsg::DeleteConversation {
+                    project: project.clone(),
+                    agent: agent.to_string(),
+                    conversation: conversation.to_string(),
+                    title: title.to_string(),
+                })
+            )
+            .into()
         ),
     ]
     .spacing(SP3)

@@ -1,6 +1,6 @@
 use super::*;
 use crate::data::SessionState;
-use components::{ag, btn, fit, list_row, state_mark, t, Kind};
+use components::{ag, btn, fit, icon_btn_s, list_row, state_mark, t, Kind, ICON_TRASH};
 use theme::{FG, FG_3, SANS, SP2, T_BODY, T_META};
 
 /// Closed sessions first (Open brings the same session back), then agent conversations not
@@ -27,6 +27,15 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
                     FG_3
                 ))
                 .width(120),
+                icon_btn_s(
+                    ICON_TRASH,
+                    Kind::Quiet,
+                    Msg::Modal(ModalMsg::Delete {
+                        project: p.key(),
+                        session: p.key().session(&a.id),
+                        name: super::project::session_label(p, a).0,
+                    })
+                ),
                 btn("Open", Kind::Normal, true, None, open.clone())
             ]
             .spacing(SP2)
@@ -73,11 +82,26 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
         } else {
             s.title.clone()
         };
+        // a live conversation is not deleted under its process
+        let delete = (!s.busy).then(|| {
+            icon_btn_s(
+                ICON_TRASH,
+                Kind::Quiet,
+                Msg::Modal(ModalMsg::DeleteConversation {
+                    project: p.key(),
+                    agent: agent.clone(),
+                    conversation: s.id.clone(),
+                    title: title.clone(),
+                }),
+            )
+        });
         list_row(
             ag(agent),
             fit(title, T_BODY, FG, SANS),
             None,
-            row![container(when).width(120), act]
+            row![container(when).width(120)]
+                .push(delete)
+                .push(act)
                 .spacing(SP2)
                 .align_y(Alignment::Center)
                 .into(),

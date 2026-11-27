@@ -14,6 +14,13 @@ pub enum ModalMsg {
         session: SessionKey,
         name: String,
     },
+    /// Delete… on an agent conversation in History
+    DeleteConversation {
+        project: ProjectKey,
+        agent: String,
+        conversation: String,
+        title: String,
+    },
     Rename {
         project: ProjectKey,
         session: SessionKey,
@@ -125,6 +132,20 @@ impl App {
                     project,
                     session,
                     name,
+                });
+                Task::none()
+            }
+            ModalMsg::DeleteConversation {
+                project,
+                agent,
+                conversation,
+                title,
+            } => {
+                self.modal = Some(modal::Kind::DeleteConversation {
+                    project,
+                    agent,
+                    conversation,
+                    title,
                 });
                 Task::none()
             }

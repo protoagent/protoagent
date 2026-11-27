@@ -42,6 +42,13 @@ pub enum SessionMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// remove an agent conversation shown in History from the agent's store
+    DeleteConversation {
+        project: ProjectKey,
+        agent: String,
+        conversation: String,
+        title: String,
+    },
     /// move a remote session into the local clone at `dest`
     Move {
         project: ProjectKey,
@@ -403,6 +410,28 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            SessionMsg::DeleteConversation {
+                project,
+                agent,
+                conversation,
+                title,
+            } => {
+                self.modal = None;
+                // History is read from this machine's files only, so the delete is local too
+                let path = std::path::PathBuf::from(&project.path);
+                let profiles = protoagent_core::profiles::load_all(crate::home(), Some(&path)).0;
+                let r = protoagent_core::profiles::resolve(&profiles, &agent).and_then(|p| {
+                    protoagent_core::detect::delete_session(&p, &project.path, &conversation)
+                });
+                self.push_event(
+                    &match r {
+                        Ok(()) => format!("deleted {agent} conversation: {title}"),
+                        Err(e) => format!("error: {e:#}"),
+                    },
+                    None,
+                );
+                self.refresh(&project)
             }
             SessionMsg::Delete { project, session } => {
                 self.modal = None;
