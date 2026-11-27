@@ -32,6 +32,7 @@ impl App {
             project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
             pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
             collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
+            folded_nodes: ui.folded_nodes.iter().map(|s| NodeId::new(s)).collect(),
             tab_colors: ui.tab_colors.clone(),
             nodes,
             prefs,
@@ -85,6 +86,11 @@ impl App {
             project_order: paths(&mut self.project_order.iter()),
             pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
             collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
+            folded_nodes: self
+                .folded_nodes
+                .iter()
+                .map(|n| n.as_str().to_string())
+                .collect(),
             seen_ready: self.local().seen_ready.clone(),
             tab_colors: self.tab_colors.clone(),
             prefs: self.prefs.clone(),

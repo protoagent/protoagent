@@ -150,10 +150,16 @@ pub(super) fn rail(app: &App) -> El<'_> {
             !lk.live,
             on,
             Msg::Fleet(crate::FleetMsg::Open(id.clone())),
+            !app.folded_nodes.contains(&id),
+            Msg::Fleet(crate::FleetMsg::Fold(id.clone())),
         );
         // project cards sit flush under the node header: the card frame is the indent
-        let body = Column::with_children(projects).spacing(SP2);
-        tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
+        if app.folded_nodes.contains(&id) {
+            tree = tree.push(head);
+        } else {
+            let body = Column::with_children(projects).spacing(SP2);
+            tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
+        }
         tree = tree.push(components::hline());
     }
     if app.has_fleet() {

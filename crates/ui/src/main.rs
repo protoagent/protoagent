@@ -253,6 +253,8 @@ pub struct App {
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
+    /// rail tree: nodes folded to their header (`UiState::folded_nodes`)
+    pub folded_nodes: std::collections::BTreeSet<NodeId>,
     /// session id → colour tag (`UiState::tab_colors`)
     pub tab_colors: std::collections::BTreeMap<String, u8>,
     pub drag: app::RailDrag,
@@ -311,6 +313,7 @@ impl Default for App {
             project_order: Vec::new(),
             pinned: Default::default(),
             collapsed: Default::default(),
+            folded_nodes: Default::default(),
             tab_colors: Default::default(),
             drag: Default::default(),
             row_menu: None,

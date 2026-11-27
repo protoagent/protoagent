@@ -80,6 +80,9 @@ pub struct UiState {
     /// projects collapsed in the rail
     #[serde(default)]
     pub collapsed: BTreeSet<String>,
+    /// fleet nodes folded to their header in the rail
+    #[serde(default)]
+    pub folded_nodes: BTreeSet<String>,
     /// session id → the ready time (`model::state_since`) last seen; `model::needs_me` skips it
     #[serde(default)]
     pub seen_ready: BTreeMap<String, String>,
@@ -389,6 +392,7 @@ impl Default for UiState {
             project_order: Vec::new(),
             pinned: BTreeSet::new(),
             collapsed: BTreeSet::new(),
+            folded_nodes: BTreeSet::new(),
             seen_ready: BTreeMap::new(),
             tab_colors: BTreeMap::new(),
             prefs: Prefs::default(),
@@ -586,6 +590,7 @@ mod tests {
                 "ctrl_scroll",
                 "density",
                 "desktop_notify",
+                "folded_nodes",
                 "insp_w",
                 "inspector_open",
                 "launch",

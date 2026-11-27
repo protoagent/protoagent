@@ -14,6 +14,8 @@ pub enum FleetMsg {
     Polled(NodeId, Result<(u64, Option<Machine>), String>),
     /// the node screen
     Open(NodeId),
+    /// fold or unfold a node's projects in the rail
+    Fold(NodeId),
     /// Retry now / Test again / Reconnect tunnel
     Retry(NodeId),
     Menu(bool),
@@ -222,6 +224,11 @@ impl App {
                         v.machine = m;
                         v.seen = data::now_secs();
                     }
+                }
+            }
+            FleetMsg::Fold(id) => {
+                if !self.folded_nodes.remove(&id) {
+                    self.folded_nodes.insert(id);
                 }
             }
             FleetMsg::Open(id) => {

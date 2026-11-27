@@ -13,6 +13,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 
 /// `.nh`: the rail row of a machine, one level above the project header. `why` is the
 /// state word when the node is not fine (or "this machine"), `word` true colours it by tone.
+#[allow(clippy::too_many_arguments)] // the fold chevron needs its own message
 pub fn node_header<'a, M: Clone + 'a>(
     host: &str,
     tone: NodeTone,
@@ -20,6 +21,8 @@ pub fn node_header<'a, M: Clone + 'a>(
     word: bool,
     on: bool,
     press: M,
+    open: bool,
+    fold: M,
 ) -> Element<'a, M> {
     let why: Element<'a, M> = if word {
         node_word(why, tone).into()
@@ -27,7 +30,11 @@ pub fn node_header<'a, M: Clone + 'a>(
         t(why, T_META, FG_3).into()
     };
     let r = row![
-        container(super::text::chevron(true)).center_x(12),
+        area(
+            container(super::text::chevron(open)).center_x(12),
+            false,
+            fold
+        ),
         node_mark(tone),
         fit(host.to_string(), T_META, FG, MONO_SEMI),
         why,
