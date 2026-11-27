@@ -1,6 +1,6 @@
 use super::*;
 use crate::data::SessionState;
-use components::{ag, btn, fit, list_row, state_mark, t, Kind};
+use components::{ag, btn, fit, icon_btn_s, list_row, state_mark, t, Kind, ICON_TRASH};
 use theme::{FG, FG_3, SANS, SP2, T_BODY, T_META};
 
 /// Closed sessions first (Open brings the same session back), then agent conversations not
@@ -27,11 +27,9 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
                     FG_3
                 ))
                 .width(120),
-                btn(
-                    "Delete…",
+                icon_btn_s(
+                    ICON_TRASH,
                     Kind::Quiet,
-                    true,
-                    None,
                     Msg::Modal(ModalMsg::Delete {
                         project: p.key(),
                         session: p.key().session(&a.id),
@@ -86,11 +84,9 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
         };
         // a live conversation is not deleted under its process
         let delete = (!s.busy).then(|| {
-            btn(
-                "Delete…",
+            icon_btn_s(
+                ICON_TRASH,
                 Kind::Quiet,
-                true,
-                None,
                 Msg::Modal(ModalMsg::DeleteConversation {
                     project: p.key(),
                     agent: agent.clone(),
