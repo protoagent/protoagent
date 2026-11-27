@@ -230,7 +230,7 @@ impl Connection {
         let mut conn = Connection { stream, next: 0 };
         let hello = Hello {
             proto: PROTO_VERSION,
-            client: format!("cli/{}", env!("CARGO_PKG_VERSION")),
+            client: format!("cli/{}", crate::VERSION),
             auth: None,
         };
         write_json(&mut conn.stream, &hello)?;

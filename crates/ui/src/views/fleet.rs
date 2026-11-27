@@ -331,7 +331,13 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
     let node = app.node(id);
     let host = app.node_host(id);
     let version = if id.is_local() {
-        Some(env!("CARGO_PKG_VERSION").to_string())
+        // snapshots pin the screen: the git suffix would change it on every commit
+        let v = if cfg!(test) {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            protoagent_protocol::VERSION
+        };
+        Some(v.to_string())
     } else {
         crate::daemon::tunnel(id)
             .and_then(|t| t.info())

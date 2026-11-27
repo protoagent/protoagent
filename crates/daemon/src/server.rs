@@ -75,7 +75,7 @@ pub fn run() -> anyhow::Result<()> {
     }
     eprintln!(
         "protoagentd {} listening on {}",
-        env!("CARGO_PKG_VERSION"),
+        protoagent_protocol::VERSION,
         sock.display()
     );
     let _ = protoagent_protocol::client::write_daemon_pid(daemon_pid);
@@ -144,7 +144,7 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
         &mut w,
         &HelloAck {
             proto: PROTO_VERSION,
-            server: format!("protoagentd/{}", env!("CARGO_PKG_VERSION")),
+            server: format!("protoagentd/{}", protoagent_protocol::VERSION),
         },
     )
     .is_err()

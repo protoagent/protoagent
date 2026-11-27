@@ -44,7 +44,7 @@ impl NodeInfo {
                 .to_string_lossy()
                 .into_owned(),
             proto: protoagent_protocol::PROTO_VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: protoagent_protocol::VERSION.into(),
         })
     }
 }
@@ -143,7 +143,7 @@ impl NodeState {
                     node_version
                 },
                 node_proto.map_or("?".into(), |p| p.to_string()),
-                env!("CARGO_PKG_VERSION"),
+                protoagent_protocol::VERSION,
                 protoagent_protocol::PROTO_VERSION
             ),
         }
