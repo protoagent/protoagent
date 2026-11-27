@@ -27,6 +27,17 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
                     FG_3
                 ))
                 .width(120),
+                btn(
+                    "Delete…",
+                    Kind::Quiet,
+                    true,
+                    None,
+                    Msg::Modal(ModalMsg::Delete {
+                        project: p.key(),
+                        session: p.key().session(&a.id),
+                        name: super::project::session_label(p, a).0,
+                    })
+                ),
                 btn("Open", Kind::Normal, true, None, open.clone())
             ]
             .spacing(SP2)
@@ -73,11 +84,28 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
         } else {
             s.title.clone()
         };
+        // a live conversation is not deleted under its process
+        let delete = (!s.busy).then(|| {
+            btn(
+                "Delete…",
+                Kind::Quiet,
+                true,
+                None,
+                Msg::Modal(ModalMsg::DeleteConversation {
+                    project: p.key(),
+                    agent: agent.clone(),
+                    conversation: s.id.clone(),
+                    title: title.clone(),
+                }),
+            )
+        });
         list_row(
             ag(agent),
             fit(title, T_BODY, FG, SANS),
             None,
-            row![container(when).width(120), act]
+            row![container(when).width(120)]
+                .push(delete)
+                .push(act)
                 .spacing(SP2)
                 .align_y(Alignment::Center)
                 .into(),

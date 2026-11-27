@@ -1587,6 +1587,40 @@ mod snapshots {
         check("project", &app);
     }
 
+    /// History: a closed session and found conversations, idle ones with Delete…,
+    /// a live one without it. The real tab reads local files, so its rows are set here.
+    #[test]
+    fn project_history() {
+        use protoagent_core::detect::AgentSession;
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        let st = app.states.get_mut(&p).expect("busiest project has a state");
+        let mut a = st.assignments[0].clone();
+        a.closed = true;
+        st.closed = vec![a];
+        let conv = |id: &str, title: &str, ago: i64, live: bool| AgentSession {
+            id: id.into(),
+            title: title.into(),
+            updated: data::NOW.with(|n| n.get()).unwrap_or(0) - ago,
+            busy: live,
+            live_in: live.then(|| "Warp".into()),
+        };
+        st.history = vec![
+            (
+                "claude".into(),
+                conv("c1", "Fix the pipeline graph", 120, true),
+            ),
+            (
+                "claude".into(),
+                conv("c2", "Rail tags review", 86_400, false),
+            ),
+            ("claude".into(), conv("c3", "", 3 * 86_400, false)),
+        ];
+        app.project_tab = ProjectTab::History;
+        app.screen = Screen::Project(p);
+        check("project-history", &app);
+    }
+
     /// A 32 px PNG site icon: an opaque `rgb` disc on transparency.
     fn icon_png(rgb: [u8; 3]) -> Vec<u8> {
         let img = image::RgbaImage::from_fn(32, 32, |x, y| {

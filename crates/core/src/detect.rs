@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 
 use crate::paths;
@@ -260,6 +260,39 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     // живые — первыми, затем свежие
     out.sort_by_key(|a| std::cmp::Reverse((a.live_in.is_some(), a.updated)));
     out
+}
+
+/// Removes conversation `id` of `workdir` from the agent's store: Claude's transcript and its
+/// sidecar folder (subagents, tool results); an opencode session is archived, which hides it
+/// from opencode and from `list_sessions`.
+pub fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && !id.contains(['/', '\\']) && id != "." && id != "..",
+        "bad conversation id {id:?}"
+    );
+    match profile.detect.kind {
+        DetectKind::FileGlob => {
+            let file = claude_transcript(&profile.detect.dir, workdir, id);
+            std::fs::remove_file(&file).with_context(|| format!("removing {}", file.display()))?;
+            let side = file.with_extension("");
+            if side.is_dir() {
+                std::fs::remove_dir_all(&side)
+                    .with_context(|| format!("removing {}", side.display()))?;
+            }
+            Ok(())
+        }
+        DetectKind::Sqlite => {
+            let conn = rusqlite::Connection::open(&profile.detect.db)?;
+            conn.execute_batch("PRAGMA busy_timeout=2000")?;
+            let n = conn.execute(
+                "UPDATE session SET time_archived = ?1 WHERE id = ?2 AND directory = ?3",
+                rusqlite::params![crate::time::unix_now() as i64 * 1000, id, workdir],
+            )?;
+            anyhow::ensure!(n == 1, "no opencode session {id} in {workdir}");
+            Ok(())
+        }
+        _ => anyhow::bail!("{} keeps no conversation store", profile.name),
+    }
 }
 
 /// Titles of the given conversations, each `(cwd, session id)`, as `(session id, title)`:
@@ -598,6 +631,26 @@ mod tests {
         let m = snapshot(&profile, "/w");
         assert!(!m.path.is_empty(), "{m:?}");
         assert!(m.known.contains(&a.to_string_lossy().into_owned()), "{m:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Deleting a Claude conversation removes the transcript and its sidecar folder, leaves
+    /// the neighbours, and refuses an id that would leave the folder.
+    #[test]
+    fn delete_session_removes_transcript_and_sidecar() {
+        let dir = std::env::temp_dir().join(format!("pa-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/subagents")).expect("mkdir");
+        std::fs::write(dir.join("a.jsonl"), "{}\n").expect("write");
+        std::fs::write(dir.join("b.jsonl"), "{}\n").expect("write");
+        let mut profile = Profile::default();
+        profile.detect.kind = DetectKind::FileGlob;
+        profile.detect.dir = dir.to_string_lossy().into_owned();
+        delete_session(&profile, "/w", "a").expect("delete");
+        assert!(!dir.join("a.jsonl").exists() && !dir.join("a").exists());
+        assert!(dir.join("b.jsonl").exists());
+        assert!(delete_session(&profile, "/w", "../b").is_err());
+        assert!(delete_session(&profile, "/w", "a").is_err(), "already gone");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
