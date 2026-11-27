@@ -258,6 +258,11 @@ impl Manager {
         let (s, child) = self.running_child(name)?;
         s.user_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // a headless agent exits on end of input after flushing its transcript; SIGTERM only
+        // if it does not
+        if child.close_input() && child.wait_done(Duration::from_secs(5)) {
+            return Ok(());
+        }
         child.terminate();
         if !child.wait_done(Duration::from_secs(5)) {
             child.kill();
@@ -440,9 +445,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Not implemented yet: a headless assignment is refused before its file exists.
+    /// Headless is for Claude agents (refused before the file exists) and is kept in the file.
     #[test]
-    fn headless_assignment_is_refused() {
+    fn headless_assignment_is_claude_only_and_kept() {
         let home = std::env::temp_dir().join(format!("pa-headless-{}", std::process::id()));
         let dir = home.join("proj");
         std::fs::create_dir_all(&dir).unwrap();
@@ -454,11 +459,14 @@ mod tests {
             headless: true,
             ..Default::default()
         };
-        let err = |agent| m.assignment_new(wd, spec(agent), true, None).unwrap_err();
-        assert!(err("claude").to_string().contains("not implemented"));
-        assert!(err("opencode").to_string().contains("Claude agents only"));
+        let err = m
+            .assignment_new(wd, spec("opencode"), false, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("Claude agents only"), "{err}");
         let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
         assert!(store.list().unwrap().is_empty());
+        let a = m.assignment_new(wd, spec("claude"), false, None).unwrap();
+        assert!(store.get(&a.id).unwrap().headless);
         let _ = std::fs::remove_dir_all(&home);
     }
 

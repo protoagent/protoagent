@@ -26,10 +26,11 @@ impl Manager {
         let cwd = assignment
             .as_ref()
             .map_or(workdir.to_string(), |a| a.cwd().to_string());
-        let (session_id, cmdline) =
+        let (session_id, cmdline, first_input) =
             build_command(profile, session_id, fork_from, assignment.as_ref(), |sid| {
                 protoagent_core::detect::session_exists(profile, &cwd, sid)
             })?;
+        let headless = assignment.as_ref().is_some_and(|a| a.headless);
 
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in &profile.env {
@@ -51,7 +52,17 @@ impl Manager {
             .is_empty()
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
-        let child = PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?;
+        let child = if headless {
+            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env)?
+        } else {
+            PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?
+        };
+        if let Some(line) = &first_input {
+            if let Err(e) = child.write(line.as_bytes()) {
+                child.kill();
+                return Err(e.into());
+            }
+        }
 
         let info = SessionInfo {
             id: protoagent_core::store::new_id(),
@@ -173,16 +184,43 @@ impl Manager {
     }
 }
 
-/// The command line of a session start and the agent session id it runs under (empty: not
-/// known yet, discovery finds it). Pure: `session_exists` answers whether the agent has saved
-/// that session, so no PTY or agent files are needed to test it.
+/// Claude without its TUI: NDJSON in and out over pipes. `--verbose` is required with
+/// stream-json output (checked on 2.1.332). No `--permission-prompt-tool stdio` yet: nothing
+/// answers its requests, and without it `-p` denies what would prompt (`permission_denials`
+/// in `result`) instead of hanging, also checked on 2.1.332.
+const HEADLESS_ARGS: [&str; 8] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--replay-user-messages",
+];
+
+/// A stream-json user message: one NDJSON line on the agent's stdin.
+fn user_message(text: &str) -> String {
+    let msg = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": text},
+        "parent_tool_use_id": null,
+        "session_id": "",
+    });
+    format!("{msg}\n")
+}
+
+/// The command line of a session start, the agent session id it runs under (empty: not
+/// known yet, discovery finds it) and what to write to its stdin first (a headless agent
+/// takes its first message there, not as an argument). Pure: `session_exists` answers whether
+/// the agent has saved that session, so no PTY or agent files are needed to test it.
 fn build_command(
     profile: &Profile,
     session_id: &str,
     fork_from: Option<&str>,
     assignment: Option<&Assignment>,
     session_exists: impl Fn(&str) -> bool,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, Option<String>)> {
     let (session_id, mut cmdline, fresh) = match fork_from {
         // форк: новый id даст агент, его найдёт discovery
         Some(from) => (
@@ -208,14 +246,22 @@ fn build_command(
             (sid, cmd, !resume)
         }
     };
+    let headless = assignment.filter(|a| a.headless);
+    for arg in headless.map(|_| HEADLESS_ARGS).into_iter().flatten() {
+        cmdline += " ";
+        cmdline += arg;
+    }
     // настройки запуска из задания (модель, effort, prompt) — до обёртки бюджетов
     if let Some(a) = assignment {
-        cmdline += &a.cmd_suffix(fresh);
+        cmdline += &a.cmd_suffix(fresh && headless.is_none());
     }
+    let first_input = headless
+        .filter(|a| fresh && !a.prompt.trim().is_empty())
+        .map(|a| user_message(&a.prompt));
     // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
     cmdline =
         protoagent_core::budgets::wrap_command(&cmdline, &session_budgets(profile, assignment));
-    Ok((session_id, cmdline))
+    Ok((session_id, cmdline, first_input))
 }
 
 /// The profile's budgets with the session's own memory limit, if it has one. The profile's
@@ -255,6 +301,36 @@ mod tests {
         wrap_command(cmd, &p.budgets)
     }
 
+    /// A headless start adds the stream-json flags and takes its prompt on stdin, not as an
+    /// argument; a resume sends nothing.
+    #[test]
+    fn a_headless_start_sends_its_prompt_on_stdin() {
+        let p = claude();
+        let a = Assignment {
+            headless: true,
+            ..assignment()
+        };
+        let (_, cmd, first) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
+        let flags = HEADLESS_ARGS.join(" ");
+        assert_eq!(
+            cmd,
+            wrapped(
+                &p,
+                &format!(
+                    "claude --session-id 'abc' {} {flags} '--model' 'opus'",
+                    claude_hooks()
+                )
+            )
+        );
+        let line = first.expect("the prompt goes to stdin");
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["content"], "do it");
+        assert!(line.ends_with('\n'));
+        let (_, _, resumed) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
+        assert_eq!(resumed, None);
+    }
+
     #[test]
     fn the_session_memory_limit_replaces_the_profile_one() {
         let mut p = claude();
@@ -273,7 +349,7 @@ mod tests {
     #[test]
     fn resumes_an_existing_session() {
         let p = claude();
-        let (sid, cmd) = build_command(&p, "abc", None, None, |s| s == "abc").unwrap();
+        let (sid, cmd, _) = build_command(&p, "abc", None, None, |s| s == "abc").unwrap();
         assert_eq!(sid, "abc");
         assert_eq!(
             cmd,
@@ -284,7 +360,7 @@ mod tests {
     #[test]
     fn launches_with_the_given_id_when_not_saved_yet() {
         let p = claude();
-        let (sid, cmd) = build_command(&p, "abc", None, None, |_| false).unwrap();
+        let (sid, cmd, _) = build_command(&p, "abc", None, None, |_| false).unwrap();
         assert_eq!(sid, "abc");
         assert_eq!(
             cmd,
@@ -295,7 +371,7 @@ mod tests {
     #[test]
     fn launches_with_an_assigned_id() {
         let p = claude();
-        let (sid, cmd) = build_command(&p, "", None, None, |_| false).unwrap();
+        let (sid, cmd, _) = build_command(&p, "", None, None, |_| false).unwrap();
         assert!(!sid.is_empty(), "the profile assigns the id");
         assert_eq!(
             cmd,
@@ -310,7 +386,7 @@ mod tests {
     fn prompt_only_on_a_fresh_start() {
         let p = claude();
         let a = assignment();
-        let (_, fresh) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
+        let (_, fresh, _) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
         assert_eq!(
             fresh,
             wrapped(
@@ -321,7 +397,7 @@ mod tests {
                 )
             )
         );
-        let (_, resumed) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
+        let (_, resumed, _) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
         assert_eq!(
             resumed,
             wrapped(
@@ -329,7 +405,7 @@ mod tests {
                 &format!("claude --resume 'abc' {} '--model' 'opus'", claude_hooks())
             )
         );
-        let (sid, forked) = build_command(&p, "", Some("src"), Some(&a), |_| true).unwrap();
+        let (sid, forked, _) = build_command(&p, "", Some("src"), Some(&a), |_| true).unwrap();
         assert_eq!(sid, "");
         assert_eq!(
             forked,

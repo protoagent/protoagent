@@ -43,7 +43,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
 - `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров; `moves.rs` — перенос сессии (пакет, распаковка); `summarizer.rs` — очередь резюме сессий
-- `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs`
+- `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
 
 **ui** (`crates/ui/src/`)
 - `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet`, `keys`, `panes`, `term`, `subscription`, `ui_state` …)

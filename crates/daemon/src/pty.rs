@@ -3,15 +3,45 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+/// A signal sender of the session's processes.
+type Signal = Box<dyn Fn() + Send + Sync>;
+
 /// Живой PTY-процесс сессии.
 pub struct PtyChild {
     pub pid: i32,
-    terminate: Box<dyn Fn() + Send + Sync>,
-    force_kill: Box<dyn Fn() + Send + Sync>,
+    terminate: Signal,
+    force_kill: Signal,
     /// the reader saw EOF and the session is finalized (`set_done`, `wait_done`)
     done: (Mutex<bool>, std::sync::Condvar),
-    writer: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// None once `close_input` dropped a pipe stdin
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    io: Io,
+}
+
+/// Where the output comes from: a PTY, or the stdout pipe of a headless (stream-json) agent.
+enum Io {
+    Pty(Mutex<Box<dyn MasterPty + Send>>),
+    /// taken by the one reader
+    Pipe(Mutex<Option<std::process::ChildStdout>>),
+}
+
+/// The process signals of a session leader that runs in its own session (`setsid`).
+fn signals(pid: i32) -> (Signal, Signal) {
+    // the group first, then the rest of the session: descendants that moved to their own
+    // process group (shell job control) or launchd-orphaned ones (no subreaper on macOS)
+    // keep the session id of the leader
+    let signal = move |sig: nix::sys::signal::Signal| {
+        if pid > 0 {
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
+            for m in protoagent_sys::session_members(pid) {
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(m), sig);
+            }
+        }
+    };
+    (
+        Box::new(move || signal(nix::sys::signal::SIGTERM)),
+        Box::new(move || signal(nix::sys::signal::SIGKILL)),
+    )
 }
 
 impl PtyChild {
@@ -53,29 +83,75 @@ impl PtyChild {
         drop(pair.slave);
 
         let writer = pair.master.take_writer()?;
-
-        // the group first, then the rest of the session: descendants that moved to their own
-        // process group (shell job control) or launchd-orphaned ones (no subreaper on macOS)
-        // keep the session id of the leader
-        let signal = move |sig: nix::sys::signal::Signal| {
-            if pid > 0 {
-                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
-                for m in protoagent_sys::session_members(pid) {
-                    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(m), sig);
-                }
-            }
-        };
-        let terminate = Box::new(move || signal(nix::sys::signal::SIGTERM));
-        let force_kill = Box::new(move || signal(nix::sys::signal::SIGKILL));
-
+        let (terminate, force_kill) = signals(pid);
         Ok(Arc::new(Self {
             pid,
             terminate,
             force_kill,
             done: Default::default(),
-            writer: Mutex::new(writer),
-            master: Mutex::new(pair.master),
+            writer: Mutex::new(Some(writer)),
+            io: Io::Pty(Mutex::new(pair.master)),
         }))
+    }
+
+    /// `sh -c <cmd_line>` with stdin/stdout pipes: a headless agent speaks NDJSON, and a PTY
+    /// would echo its input and turn `\n` into `\r\n`. Its own session, like a PTY child.
+    /// shortcut: stderr goes to the daemon's log, not the session's; split it when the feed
+    /// needs to show agent errors.
+    pub fn spawn_pipes(
+        cmd_line: &str,
+        workdir: &str,
+        env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Arc<Self>> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(cmd_line)
+            .current_dir(workdir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit());
+        for k in protoagent_protocol::foreign_session_vars() {
+            cmd.env_remove(k);
+        }
+        cmd.envs(env);
+        // SAFETY: setsid is async-signal-safe and the closure touches no other state; it runs
+        // in the forked child before exec. Without it the child shares the daemon's session
+        // and `session_members` in `signals` would reach the daemon.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let pid = child.id() as i32;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        // the registry reaps the pid (`wait_exit`); dropping `child` does not wait on it
+        drop(child);
+        let (terminate, force_kill) = signals(pid);
+        Ok(Arc::new(Self {
+            pid,
+            terminate,
+            force_kill,
+            done: Default::default(),
+            writer: Mutex::new(Some(Box::new(stdin))),
+            io: Io::Pipe(Mutex::new(Some(stdout))),
+        }))
+    }
+
+    /// Closes a pipe stdin: end of input is how a headless agent exits cleanly (it flushes
+    /// its transcript first). False for a PTY, which keeps its input.
+    pub fn close_input(&self) -> bool {
+        match self.io {
+            Io::Pty(_) => false,
+            Io::Pipe(_) => {
+                self.writer.lock().unwrap().take();
+                true
+            }
+        }
     }
 
     pub fn set_done(&self) {
@@ -95,24 +171,38 @@ impl PtyChild {
     }
 
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
-        self.writer.lock().unwrap().write_all(data)
+        match self.writer.lock().unwrap().as_mut() {
+            Some(w) => w.write_all(data),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
     }
 
+    /// A pipe has no window size: a no-op there.
     pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
-        self.master.lock().unwrap().resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
+        match &self.io {
+            Io::Pty(m) => m.lock().unwrap().resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            Io::Pipe(_) => Ok(()),
+        }
     }
 
+    /// The output stream; a pipe's is given out once.
     pub fn take_reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
-        self.master
-            .lock()
-            .unwrap()
-            .try_clone_reader()
-            .map_err(std::io::Error::other)
+        match &self.io {
+            Io::Pty(m) => m
+                .lock()
+                .unwrap()
+                .try_clone_reader()
+                .map_err(std::io::Error::other),
+            Io::Pipe(p) => match p.lock().unwrap().take() {
+                Some(out) => Ok(Box::new(out)),
+                None => Err(std::io::Error::other("the stdout pipe is already taken")),
+            },
+        }
     }
 
     pub fn terminate(&self) {
@@ -146,6 +236,23 @@ mod tests {
             out.push_str(&String::from_utf8_lossy(&buf[..n]));
         }
         out
+    }
+
+    /// A pipe child reads what is written, its output is plain `\n`, and closing the input
+    /// ends it (how a headless agent stops cleanly).
+    #[test]
+    fn a_pipe_child_ends_when_its_input_closes() {
+        let child = PtyChild::spawn_pipes("cat", "/", &BTreeMap::new()).expect("spawn cat");
+        let sid = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(child.pid))).unwrap();
+        assert_eq!(sid.as_raw(), child.pid, "its own session");
+        let mut r = child.take_reader().expect("stdout");
+        assert!(child.take_reader().is_err(), "one reader only");
+        child.write(b"{\"type\":\"user\"}\n").unwrap();
+        assert!(child.close_input());
+        assert!(child.write(b"x").is_err());
+        let mut out = String::new();
+        r.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "{\"type\":\"user\"}\n");
     }
 
     #[test]

@@ -17,13 +17,10 @@ impl Manager {
         start: bool,
         fork_from: Option<String>,
     ) -> anyhow::Result<Assignment> {
-        if spec.headless {
-            anyhow::ensure!(
-                protoagent_core::roles::claude_only(&spec.agent),
-                "headless mode is for Claude agents only"
-            );
-            anyhow::bail!("headless sessions are not implemented yet");
-        }
+        anyhow::ensure!(
+            !spec.headless || protoagent_core::roles::claude_only(&spec.agent),
+            "headless mode is for Claude agents only"
+        );
         // before the file and worktree exist: a refused start would leave them behind
         if start || fork_from.is_some() {
             self.refuse_if_halted()?;
@@ -139,6 +136,7 @@ impl Manager {
             prompt: spec.prompt,
             mem_max: spec.mem_max.trim().to_string(),
             role: spec.role,
+            headless: spec.headless,
             ..Default::default()
         };
         let saved = store.save(&a);
