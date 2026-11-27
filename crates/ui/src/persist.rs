@@ -278,6 +278,9 @@ pub struct LaunchOpts {
     /// shortcut: split on whitespace, no quoting; use shell-like parsing if someone needs spaces
     #[serde(default)]
     pub extra_args: String,
+    /// experimental: claude without its TUI, shown as a message feed
+    #[serde(default)]
+    pub headless: bool,
 }
 
 /// What claude may do without asking.

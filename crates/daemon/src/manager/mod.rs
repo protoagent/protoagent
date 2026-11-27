@@ -440,6 +440,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Not implemented yet: a headless assignment is refused before its file exists.
+    #[test]
+    fn headless_assignment_is_refused() {
+        let home = std::env::temp_dir().join(format!("pa-headless-{}", std::process::id()));
+        let dir = home.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let wd = dir.to_str().unwrap();
+        let spec = |agent: &str| protoagent_protocol::NewAssignment {
+            name: "feed".into(),
+            agent: agent.into(),
+            headless: true,
+            ..Default::default()
+        };
+        let err = |agent| m.assignment_new(wd, spec(agent), true, None).unwrap_err();
+        assert!(err("claude").to_string().contains("not implemented"));
+        assert!(err("opencode").to_string().contains("Claude agents only"));
+        let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn rename_sees_a_reserved_name() {
         let home = std::env::temp_dir().join(format!("pa-reserve-{}", std::process::id()));

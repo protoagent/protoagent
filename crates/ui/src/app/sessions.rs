@@ -651,6 +651,7 @@ pub(crate) fn new_adhoc_session(
         },
         worktree: opts.worktree,
         mem_max: opts.mem_max,
+        headless: opts.headless && persist::claude_only(agent),
         ..Default::default()
     };
     // OpenTerminal starts it right after (ensure + the id the daemon assigns)

@@ -1034,6 +1034,16 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
             |o, v| o.worktree = v == "worktree",
         ),
     ));
+    if crate::persist::claude_only(agent) {
+        c = c.push(field(
+            "View",
+            chips(
+                &[("pty", "Terminal"), ("headless", "Feed (experimental)")],
+                if launch.headless { "headless" } else { "pty" },
+                |o, v| o.headless = v == "headless",
+            ),
+        ));
+    }
     let mem = launch.mem_max.trim();
     let mut limit = column![entry("no limit", &launch.mem_max, |o, v| o.mem_max = v)].spacing(SP1);
     if !mem.is_empty() && !protoagent_core::budgets::parse_size(mem).is_some_and(|b| b > 0) {
