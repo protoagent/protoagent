@@ -28,6 +28,9 @@ pub enum SavedNode {
     Pane {
         path: String,
         id: String,
+        /// the pane's node; empty (and absent in ui.json) for the local one
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        node: String,
     },
     Split {
         vertical: bool,
@@ -43,6 +46,9 @@ pub struct SavedTab {
     /// сессия активной панели
     #[serde(default)]
     pub focus: String,
+    /// the node of `focus`; empty for the local one
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub focus_node: String,
 }
 
 /// `~/.protoagent/ui.json`: где был пользователь и вид окна.

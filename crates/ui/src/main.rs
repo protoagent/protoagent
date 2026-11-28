@@ -210,6 +210,8 @@ pub struct App {
     pub layout: app::Layout,
     /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
     pub digit_mods_held: bool,
+    /// Shift is held: a click on a session opens it beside the focused pane
+    pub shift_held: bool,
     /// The effective key table
     pub keys: keys_table::Keymap,
     /// What `prefs.keys` had that could not apply; shown in Settings
@@ -286,6 +288,7 @@ impl Default for App {
             prefs: persist::Prefs::default(),
             layout: app::Layout::default(),
             digit_mods_held: false,
+            shift_held: false,
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
             rebinding: None,
@@ -1510,6 +1513,39 @@ mod snapshots {
             (1000.0, 44.0),
             views::terminal::pane_head(&app, &s),
         );
+    }
+
+    /// The rail's session menu: Open to the right / below on top.
+    #[test]
+    fn rail_menu() {
+        let mut app = live(Screen::Home);
+        let (_, s) = busiest(&app);
+        app.row_menu = Some((s, app::MenuAt::Rail));
+        check("rail-menu", &app);
+    }
+
+    /// Two sessions side by side: the second opened beside the first.
+    #[test]
+    fn terminal_split() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let other = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .find(|k| *k != s)
+            .expect("the busiest project has two sessions");
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: s,
+        }));
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p,
+            session: other,
+            axis: pane_grid::Axis::Vertical,
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        check("terminal-split", &app);
     }
 
     /// Resource figures at normal, warn and alarm load.

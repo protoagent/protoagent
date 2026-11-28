@@ -3,7 +3,7 @@
 //! только отсоединиться: агент продолжает работать в демоне.
 
 use crate::persist::{SavedNode, SavedTab};
-use crate::{Conn, ProjectKey, SessionKey};
+use crate::{Conn, NodeId, ProjectKey, SessionKey};
 use iced::widget::pane_grid::{self, Axis, Configuration, Pane};
 use protoagent_ui_lib::termw::TermShared;
 use std::collections::HashMap;
@@ -182,18 +182,17 @@ impl Workspace {
     }
 
     // ——— сохранение раскладки (ui.json) ———
-    // ui.json keeps its (path, id) format: every pane is on the local node, the only one yet.
 
     pub fn save(&self) -> Vec<SavedTab> {
         self.tabs
             .iter()
-            .map(|t| SavedTab {
-                layout: self.save_node(&t.grid, t.grid.layout()),
-                focus: t
-                    .grid
-                    .get(t.focus)
-                    .map(|k| k.id.clone())
-                    .unwrap_or_default(),
+            .map(|t| {
+                let focus = t.grid.get(t.focus);
+                SavedTab {
+                    layout: self.save_node(&t.grid, t.grid.layout()),
+                    focus: focus.map(|k| k.id.clone()).unwrap_or_default(),
+                    focus_node: focus.map(|k| saved_node(&k.node)).unwrap_or_default(),
+                }
             })
             .collect()
     }
@@ -201,12 +200,11 @@ impl Workspace {
     fn save_node(&self, grid: &pane_grid::State<SessionKey>, node: &pane_grid::Node) -> SavedNode {
         match node {
             pane_grid::Node::Pane(p) => {
-                // a node's pane saves empty (ui.json holds local paths) and is not restored
-                let t = (grid.get(*p).and_then(|key| self.terms.get(key)))
-                    .filter(|t| t.session.node.is_local());
+                let t = grid.get(*p).and_then(|key| self.terms.get(key));
                 SavedNode::Pane {
                     path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
                     id: t.map(|t| t.session.id.clone()).unwrap_or_default(),
+                    node: t.map(|t| saved_node(&t.session.node)).unwrap_or_default(),
                 }
             }
             pane_grid::Node::Split {
@@ -220,13 +218,13 @@ impl Workspace {
         }
     }
 
-    /// Восстановить вкладки; `valid(path, id)` отсекает удалённые задания.
+    /// Восстановить вкладки; `valid(node, path, id)` отсекает удалённые задания.
     /// Возвращает открытые сессии — для ensure.
     pub fn restore(
         &mut self,
         saved: &[SavedTab],
         active: usize,
-        valid: impl Fn(&str, &str) -> bool,
+        valid: impl Fn(&NodeId, &str, &str) -> bool,
     ) -> Vec<(ProjectKey, SessionKey)> {
         let mut opened = Vec::new();
         for tab in saved {
@@ -236,7 +234,7 @@ impl Workspace {
             let grid = pane_grid::State::with_configuration(cfg);
             let focus = grid
                 .iter()
-                .find(|(_, v)| v.id == tab.focus)
+                .find(|(_, v)| v.id == tab.focus && saved_node(&v.node) == tab.focus_node)
                 .or_else(|| grid.iter().next())
                 .map(|(p, _)| *p);
             if let Some(focus) = focus {
@@ -251,13 +249,25 @@ impl Workspace {
     fn config(
         &mut self,
         node: &SavedNode,
-        valid: &impl Fn(&str, &str) -> bool,
+        valid: &impl Fn(&NodeId, &str, &str) -> bool,
         opened: &mut Vec<(ProjectKey, SessionKey)>,
     ) -> Option<Configuration<SessionKey>> {
         match node {
-            SavedNode::Pane { path, id } => {
-                let (project, session) = (ProjectKey::local(path), SessionKey::local(id));
-                if !valid(path, id) || self.terms.contains_key(&session) {
+            SavedNode::Pane { path, id, node } => {
+                let node = if node.is_empty() {
+                    NodeId::local()
+                } else {
+                    NodeId::new(node)
+                };
+                if !valid(&node, path, id) {
+                    return None;
+                }
+                let project = ProjectKey {
+                    node,
+                    path: path.clone(),
+                };
+                let session = project.session(id);
+                if self.terms.contains_key(&session) {
                     return None;
                 }
                 self.terms.insert(
@@ -293,6 +303,15 @@ impl Workspace {
     }
 }
 
+/// A node as ui.json keeps it: empty for the local one.
+fn saved_node(node: &NodeId) -> String {
+    if node.is_local() {
+        String::new()
+    } else {
+        node.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,11 +343,33 @@ mod tests {
             serde_json::json!({"layout": {"kind": "pane", "path": "/p", "id": "c"}, "focus": "c"})
         );
         let mut back = Workspace::default();
-        let opened = back.restore(&saved, 0, |_, id| id != "c");
+        let opened = back.restore(&saved, 0, |_, _, id| id != "c");
         assert_eq!(opened, [(p.clone(), a.clone()), (p.clone(), b.clone())]);
         assert_eq!(back.tabs.len(), 1, "c удалено — вкладка пропала");
         assert_eq!(back.focused_key(), Some(&a));
         assert_eq!(back.save(), saved[..1]);
+
+        // a node's pane keeps its node; the local one writes none (the format of before)
+        let gpu = ProjectKey {
+            node: NodeId::new("gpu"),
+            path: "/r".into(),
+        };
+        let r = gpu.session("r");
+        assert!(!ws.open(&p, &c, None), "back to c's tab");
+        assert!(ws.open(&gpu, &r, Some(Axis::Horizontal)));
+        let saved = ws.save();
+        assert_eq!(
+            serde_json::to_value(&saved[1]).unwrap(),
+            serde_json::json!({"layout": {"kind": "split", "vertical": false, "ratio": 0.5,
+                "a": {"kind": "pane", "path": "/p", "id": "c"},
+                "b": {"kind": "pane", "path": "/r", "id": "r", "node": "gpu"}},
+                "focus": "r", "focus_node": "gpu"})
+        );
+        let mut back = Workspace::default();
+        let opened = back.restore(&saved, 1, |_, _, _| true);
+        assert!(opened.contains(&(gpu.clone(), r.clone())));
+        assert_eq!(back.focused_key(), Some(&r));
+        ws.close_session(&r);
 
         // закрыть все панели → вкладок нет
         let (t, pane) = ws.locate(&c).unwrap();

@@ -643,10 +643,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
                 session: p.key().session(&a.id),
             }),
             action: action(state, p.key(), p.key().session(&a.id), gh),
-            terminal: Msg::Session(SessionMsg::OpenTerminal {
-                project: p.key(),
-                session: p.key().session(&a.id),
-            }),
+            terminal: app.open_click(p.key(), p.key().session(&a.id)),
         },
     );
     let session = p.key().session(&a.id);
@@ -726,18 +723,40 @@ pub(super) fn row_menu<'a>(
     if full {
         lifecycle = lifecycle.push(close());
     }
-    let mut c = column![
-        lifecycle,
-        item(
-            "Rename…",
-            Msg::Modal(ModalMsg::Rename {
+    let mut c = column![].width(180).spacing(1);
+    // the pane header's session is in a pane already: its own `⋯` splits
+    if full {
+        let beside = |axis| {
+            Msg::Session(SessionMsg::OpenBeside {
                 project: project.clone(),
                 session: session.clone(),
-            }),
-        )
-    ]
-    .width(180)
-    .spacing(1);
+                axis,
+            })
+        };
+        c = c
+            .push(item(
+                "Open to the right",
+                beside(iced::widget::pane_grid::Axis::Vertical),
+            ))
+            .push(item(
+                "Open below",
+                beside(iced::widget::pane_grid::Axis::Horizontal),
+            ))
+            .push(container(components::hline()).padding([SP1, 0.0]));
+    }
+    c = c.push(
+        column![
+            lifecycle,
+            item(
+                "Rename…",
+                Msg::Modal(ModalMsg::Rename {
+                    project: project.clone(),
+                    session: session.clone(),
+                }),
+            )
+        ]
+        .spacing(1),
+    );
     if !project.node.is_local() {
         c = c.push(item(
             "Move to this machine…",

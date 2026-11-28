@@ -14,6 +14,12 @@ pub enum SessionMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// open a session in a split beside the focused pane (a new tab when no tab is open)
+    OpenBeside {
+        project: ProjectKey,
+        session: SessionKey,
+        axis: pane_grid::Axis,
+    },
     NewAdhoc {
         project: ProjectKey,
         agent: String,
@@ -107,6 +113,19 @@ pub enum SessionMsg {
 }
 
 impl App {
+    /// A click on a session: its terminal, or beside the focused pane while Shift is held.
+    pub(crate) fn open_click(&self, project: ProjectKey, session: SessionKey) -> Msg {
+        Msg::Session(if self.shift_held {
+            SessionMsg::OpenBeside {
+                project,
+                session,
+                axis: pane_grid::Axis::Vertical,
+            }
+        } else {
+            SessionMsg::OpenTerminal { project, session }
+        })
+    }
+
     /// The session's colour tag, if the user set one.
     pub(crate) fn tab_color(&self, session: &SessionKey) -> Option<u8> {
         self.tab_colors.get(&session.id).copied()
@@ -154,6 +173,14 @@ impl App {
                 self.selected = Some((project, session));
                 self.layout.inspector_open = true;
                 Task::none()
+            }
+            SessionMsg::OpenBeside {
+                project,
+                session,
+                axis,
+            } => {
+                self.pending_split = Some(axis);
+                self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
             }
             SessionMsg::OpenTerminal { project, session } => {
                 self.set_overlay(Overlay::Closed);

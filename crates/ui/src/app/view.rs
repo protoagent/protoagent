@@ -46,6 +46,7 @@ impl App {
         match msg {
             ViewMsg::ModifiersChanged(m) => {
                 self.digit_mods_held = self.keys.digit_mods() == Some(m);
+                self.shift_held = m.shift();
                 Task::none()
             }
             ViewMsg::WindowFocused(on) => {
