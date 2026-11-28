@@ -72,6 +72,20 @@ create/ensure/fork ──► build_command (launch|resume|fork + аргумен�
               ▼
         finalize: stopped (код 0 или stop пользователя) | failed; запись run в *.stats.json
 stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
+      headless: сначала закрыть stdin → 5с (CLI сбрасывает transcript и выходит с 0), потом как выше
+```
+
+**Headless (experimental)** — `Assignment.headless`, только для Claude. Тот же путь, но
+`PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout — pipes, stderr — в лог
+демона. К команде добавляются `-p --input-format stream-json --output-format stream-json
+--verbose --include-partial-messages --replay-user-messages` (`spawn.rs::HEADLESS_ARGS`);
+первое сообщение задания уходит в stdin одной строкой stream-json, а не аргументом. Вывод —
+сырой NDJSON в обычном логе сессии; `Request::Input` пишет в stdin. Без
+`--permission-prompt-tool stdio`: ответов на разрешения ещё нет, и `-p` отказывает вместо
+ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как у PTY. Исследование:
+`reports/GUI клиент поверх Claude Code.md`.
+
+```
 ensure: running → как есть; stopped → старт с O_APPEND (лог/история НЕ стирается),
         resume тем же agent session id, если агент его сохранил
 ```

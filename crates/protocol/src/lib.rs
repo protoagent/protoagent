@@ -778,8 +778,8 @@ pub struct NewAssignment {
     /// id of the role this session is started from
     #[serde(default)]
     pub role: String,
-    /// experimental: run the Claude agent without its TUI (stream-json) and show it as a
-    /// message feed. Not implemented yet: the daemon refuses it.
+    /// experimental: run the Claude agent without its TUI, over stream-json pipes; its output
+    /// is the raw NDJSON (the feed view is not there yet)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
 }
