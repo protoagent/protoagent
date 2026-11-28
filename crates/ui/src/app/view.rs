@@ -11,6 +11,19 @@ pub enum MenuAt {
     Head,
 }
 
+/// Inspector pane state: active tab, artifact filter, expanded PR groups, and error tail.
+#[derive(Debug, Default)]
+pub struct InspectorUi {
+    pub tab: InspectorTab,
+    pub art_filter: Option<String>,
+    /// inspector PR groups shown in full
+    pub open: Vec<protoagent_ui_lib::model::PrState>,
+    /// screen tail of the inspected errored session: (run key, lines)
+    pub tail: (String, Vec<(String, bool)>),
+    /// reads of `tail`'s key so far (an empty answer is retried a few times)
+    pub tail_tries: u8,
+}
+
 /// View state messages, `Msg::View`.
 #[derive(Debug, Clone)]
 pub enum ViewMsg {
@@ -88,32 +101,32 @@ impl App {
                 Task::none()
             }
             ViewMsg::InspectorTab(t) => {
-                self.inspector_tab = t;
+                self.insp.tab = t;
                 // the tab fills now, not on the next tick
                 self.activity_poll()
             }
             ViewMsg::ArtFilter(k) => {
-                self.art_filter = k;
+                self.insp.art_filter = k;
                 Task::none()
             }
             ViewMsg::ShowLimits { project, session } => {
                 self.selected = Some((project, session));
                 self.layout.inspector_open = true;
-                self.inspector_tab = InspectorTab::Resources;
+                self.insp.tab = InspectorTab::Resources;
                 Task::none()
             }
             ViewMsg::InspectorExpand(k) => {
-                match self.insp_open.iter().position(|x| *x == k) {
+                match self.insp.open.iter().position(|x| *x == k) {
                     Some(i) => {
-                        self.insp_open.remove(i);
+                        self.insp.open.remove(i);
                     }
-                    None => self.insp_open.push(k),
+                    None => self.insp.open.push(k),
                 }
                 Task::none()
             }
             ViewMsg::InspectorTail(key, lines) => {
-                if self.insp_tail.0 == key {
-                    self.insp_tail.1 = lines;
+                if self.insp.tail.0 == key {
+                    self.insp.tail.1 = lines;
                 }
                 Task::none()
             }
@@ -125,7 +138,7 @@ impl App {
                 Task::none()
             }
             ViewMsg::RowMenu(id) => {
-                self.row_menu = id;
+                self.rail.row_menu = id;
                 Task::none()
             }
             ViewMsg::ProjectTab(t) => {

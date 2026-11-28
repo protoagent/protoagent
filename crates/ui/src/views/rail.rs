@@ -102,12 +102,12 @@ pub(super) fn rail(app: &App) -> El<'_> {
         {
             let key = c.key();
             // Settings: projects without sessions leave the rail; the open and pinned ones stay
-            let kept = current.as_ref() == Some(&key) || app.pinned.contains(&key);
+            let kept = current.as_ref() == Some(&key) || app.rail.pinned.contains(&key);
             if app.prefs.hide_empty && c.assignments.is_empty() && !kept {
                 continue;
             }
-            let open = !app.collapsed.contains(&key);
-            let sessions = data::ordered(&c.assignments, app.order.get(&key));
+            let open = !app.rail.collapsed.contains(&key);
+            let sessions = data::ordered(&c.assignments, app.rail.order.get(&key));
             let mut group = Column::new().spacing(ROW_GAP).push(project_header(
                 app,
                 c,
@@ -117,7 +117,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
             for a in sessions {
                 if open {
                     let s = key.session(&a.id);
-                    let on = active == Some(&s) || app.drag.sess.as_ref() == Some(&s);
+                    let on = active == Some(&s) || app.rail.drag.sess.as_ref() == Some(&s);
                     group = group.push(rail_row(app, c, a, n, on));
                 }
                 n += 1;
@@ -150,11 +150,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
             !lk.live,
             on,
             Msg::Fleet(crate::FleetMsg::Open(id.clone())),
-            !app.folded_nodes.contains(&id),
+            !app.rail.folded_nodes.contains(&id),
             Msg::Fleet(crate::FleetMsg::Fold(id.clone())),
         );
         // project cards sit flush under the node header: the card frame is the indent
-        if app.folded_nodes.contains(&id) {
+        if app.rail.folded_nodes.contains(&id) {
             tree = tree.push(head);
         } else {
             let body = Column::with_children(projects).spacing(SP2);
@@ -220,8 +220,8 @@ fn glyph<'a>(svg: &'static str, shown: bool, m: Msg) -> El<'a> {
 /// ☆ and + on hover; press-drag reorders, a click opens the project.
 fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) -> El<'a> {
     let key = c.key();
-    let hover = app.drag.proj_hover.as_ref() == Some(&key);
-    let pinned = app.pinned.contains(&c.key());
+    let hover = app.rail.drag.proj_hover.as_ref() == Some(&key);
+    let pinned = app.rail.pinned.contains(&c.key());
     let nm = needs_me(app, &[c]);
     let badge: El = match nm.first() {
         Some((_, top)) => row![state_mark(*top), semi(nm.len().to_string(), T_META, FG)]
@@ -281,7 +281,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
                 ..Default::default()
             }),
     )
-    .interaction(if app.drag.proj.is_some() {
+    .interaction(if app.rail.drag.proj.is_some() {
         iced::mouse::Interaction::Grabbing
     } else {
         iced::mouse::Interaction::Pointer
@@ -291,7 +291,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
     .on_enter(Msg::Drag(DragMsg::ProjEnter(key.clone())))
     .on_exit(Msg::Drag(DragMsg::ProjExit(key.clone())));
     // insertion line: the dragged project lands before this one
-    let drop = app.drag.proj_drop.as_ref() == Some(&key);
+    let drop = app.rail.drag.proj_drop.as_ref() == Some(&key);
     column![
         container(space::horizontal())
             .height(theme::SP_XS)
@@ -345,7 +345,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
         .on_press(Msg::Drag(DragMsg::SessPress(session.clone())));
     // enter only while dragging: on every row the pointer crossed it ran an update and a view
-    if app.drag.sess.is_some() {
+    if app.rail.drag.sess.is_some() {
         drag = drag
             .on_enter(Msg::Drag(DragMsg::SessEnter {
                 project: project.clone(),
@@ -360,7 +360,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     let at = (session.clone(), crate::app::MenuAt::Rail);
     drag = drag.on_right_press(Msg::View(ViewMsg::RowMenu(Some(at.clone()))));
     // the menu needs the loaded project; the rail's copy of a remote one has no state yet
-    let menu = (app.row_menu.as_ref() == Some(&at))
+    let menu = (app.rail.row_menu.as_ref() == Some(&at))
         .then(|| app.find(&session))
         .flatten()
         .map(|(p, a)| {

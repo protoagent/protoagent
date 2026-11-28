@@ -94,7 +94,7 @@ pub(super) fn pr_area<'a>(
 
     for (k, g) in groups.iter().filter(|(k, _)| *k != PrState::Merged) {
         let k = *k;
-        let open = app.insp_open.contains(&k);
+        let open = app.insp.open.contains(&k);
         col = col
             .push(lhead(
                 k.label(),
@@ -266,7 +266,7 @@ fn merged_group<'a>(
     merged: &[&(PrView, &Status)],
     session: &SessionKey,
 ) -> Column<'a, Msg> {
-    let open = app.insp_open.contains(&PrState::Merged);
+    let open = app.insp.open.contains(&PrState::Merged);
     let list = if open {
         pr_rows(merged, usize::MAX, session)
     } else {

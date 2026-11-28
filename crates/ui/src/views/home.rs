@@ -191,7 +191,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     } else {
         Msg::Nav(NavMsg::OpenProject(c.key()))
     };
-    let pinned = app.pinned.contains(&c.key());
+    let pinned = app.rail.pinned.contains(&c.key());
     let live = &app.node(&c.key().node).live;
     let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
     let mut any = false;

@@ -539,7 +539,7 @@ impl App {
     /// Called on every tick while the Activity tab is shown: the inspected session's turns
     /// from its node's daemon, which re-reads the transcript only when it changed.
     pub(crate) fn activity_poll(&mut self) -> Task<Msg> {
-        if !self.layout.inspector_open || self.inspector_tab != InspectorTab::Activity {
+        if !self.layout.inspector_open || self.insp.tab != InspectorTab::Activity {
             return Task::none();
         }
         let Some((p, a)) = self.inspected() else {

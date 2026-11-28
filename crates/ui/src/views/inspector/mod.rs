@@ -107,7 +107,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         tab(
             label,
             n,
-            app.inspector_tab == k,
+            app.insp.tab == k,
             Msg::View(ViewMsg::InspectorTab(k)),
         )
     };
@@ -120,7 +120,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         .padding([0.0, SP2]),
         hline()
     ];
-    let pane: El = match app.inspector_tab {
+    let pane: El = match app.insp.tab {
         InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
         InspectorTab::Resources => resources(p, a),
         InspectorTab::Activity => activity(app, &p.key().session(&a.id)),

@@ -227,8 +227,8 @@ impl App {
                 }
             }
             FleetMsg::Fold(id) => {
-                if !self.folded_nodes.remove(&id) {
-                    self.folded_nodes.insert(id);
+                if !self.rail.folded_nodes.remove(&id) {
+                    self.rail.folded_nodes.insert(id);
                 }
             }
             FleetMsg::Open(id) => {
