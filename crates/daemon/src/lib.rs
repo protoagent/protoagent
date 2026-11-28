@@ -1,3 +1,5 @@
+#[macro_use]
+pub mod dlog;
 pub mod assignments;
 pub mod hooks;
 pub mod hub;

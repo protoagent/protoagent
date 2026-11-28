@@ -68,10 +68,10 @@ fn run(rx: Receiver<Job>, state: Arc<Mutex<State>>) {
         let mut st = state.lock().unwrap();
         match (failed, stamp) {
             (Some(e), Some(s)) => {
-                eprintln!("[daemon] summary of {}: {e:#}", job.id);
+                dwarn!("daemon", "summary of {}: {e:#}", job.id);
                 st.failed.insert(job.clone(), s);
             }
-            (Some(e), None) => eprintln!("[daemon] summary of {}: {e:#}", job.id),
+            (Some(e), None) => dwarn!("daemon", "summary of {}: {e:#}", job.id),
             (None, _) => {
                 st.failed.remove(&job);
             }

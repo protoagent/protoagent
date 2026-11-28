@@ -175,7 +175,7 @@ impl Session {
         if cleared {
             // which bytes count as an answer: the one thing a log can't reconstruct later
             let head = String::from_utf8_lossy(&rest[..rest.len().min(24)]);
-            eprintln!("[state] {}: waiting cleared by input {head:?}", self.name);
+            ddebug!("state", "{}: waiting cleared by input {head:?}", self.name);
         }
         cleared
     }
@@ -191,7 +191,7 @@ impl Session {
         let changed = turn.apply(&ev, &protoagent_protocol::now_rfc3339());
         // the journal of turn events; keystrokes and bells only when they changed something
         if changed || !matches!(ev, Event::Input | Event::Bell(_)) {
-            eprintln!("[turn] {}: {ev:?} changed={changed}", self.name);
+            ddebug!("turn", "{}: {ev:?} changed={changed}", self.name);
         }
         changed
     }

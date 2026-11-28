@@ -70,7 +70,7 @@ impl Manager {
         let pd = PathBuf::from(workdir);
         let (profiles, warnings) = load_all(&self.reg.home, Some(&pd));
         for w in warnings {
-            eprintln!("[daemon] profile warning: {w}");
+            dwarn!("daemon", "profile warning: {w}");
         }
         profiles
             .into_iter()
@@ -125,7 +125,7 @@ impl Manager {
             // если демон его не знал (sessions.json от старых версий)
             let workdir = std::path::Path::new(&info.workdir);
             let Some(a) = protoagent_core::store::read_assignment(workdir, name) else {
-                eprintln!("[daemon] resume {name}: assignment file gone, skipped");
+                dwarn!("daemon", "resume {name}: assignment file gone, skipped");
                 continue;
             };
             if !a.run.is_empty() {
@@ -136,8 +136,8 @@ impl Manager {
                 .unwrap_or(a.agent_session_id);
             let profile = info.profile.clone().unwrap_or(a.agent);
             match self.ensure(name, &profile, &info.workdir, Some(sid), BTreeMap::new()) {
-                Ok(_) => eprintln!("[daemon] resumed {name} ({profile})"),
-                Err(e) => eprintln!("[daemon] resume {name}: {e:#}"),
+                Ok(_) => dinfo!("daemon", "resumed {name} ({profile})"),
+                Err(e) => dwarn!("daemon", "resume {name}: {e:#}"),
             }
         }
     }
@@ -304,7 +304,7 @@ impl Manager {
                 for name in &running {
                     scope.spawn(move || {
                         if let Err(e) = self.stop(name) {
-                            eprintln!("[daemon] halt: stop {name}: {e:#}");
+                            dwarn!("daemon", "halt: stop {name}: {e:#}");
                         }
                     });
                 }
