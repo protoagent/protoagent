@@ -600,8 +600,7 @@ impl App {
         let (name, d) = (session.id.clone(), crate::Daemon::for_node(&session.node));
         crate::perform(
             move || {
-                d.connect()
-                    .and_then(|mut c| c.screen(&name, SCREEN_ROWS))
+                d.with_conn_retry(|c| c.screen(&name, SCREEN_ROWS))
                     // an old daemon or a session it no longer holds: no screen
                     .unwrap_or_default()
             },
@@ -622,14 +621,15 @@ impl App {
         let (i, d) = (session.id.clone(), crate::Daemon::for_node(&session.node));
         crate::perform(
             move || {
-                let mut c = d.connect()?;
-                c.input(&i, &data)?;
-                if enter {
-                    // in one read a TUI takes the Enter for a newline of pasted text
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    c.input(&i, b"\r")?;
-                }
-                Ok(String::new())
+                d.with_conn(|c| {
+                    c.input(&i, &data)?;
+                    if enter {
+                        // in one read a TUI takes the Enter for a newline of pasted text
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        c.input(&i, b"\r")?;
+                    }
+                    Ok(String::new())
+                })
             },
             move |r| match r {
                 Err(e) if !keep.is_empty() => {

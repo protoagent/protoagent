@@ -552,7 +552,7 @@ impl App {
             crate::Daemon::for_node(&p.key().node),
         );
         crate::perform(
-            move || feed(d.connect().and_then(|mut c| c.activity(&workdir, &key))),
+            move || feed(d.with_conn_retry(|c| c.activity(&workdir, &key))),
             move |f| Msg::View(ViewMsg::Activity(session, f)),
         )
     }

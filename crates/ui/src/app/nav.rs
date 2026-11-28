@@ -45,7 +45,7 @@ impl App {
                 let d = Daemon::for_node(&project.node);
                 perform(
                     move || {
-                        match d.connect()?.project_forget(&project.path) {
+                        match d.with_conn(|c| c.project_forget(&project.path)) {
                             Ok(()) => Ok(format!("removed {} from the projects", project.path)),
                             // no older request does it: the node needs a newer daemon
                             Err(e) if protoagent_protocol::is_unknown_request(&e) => {

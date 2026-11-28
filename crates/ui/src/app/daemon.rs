@@ -231,7 +231,7 @@ impl App {
                         let failed: Vec<String> = (nodes.iter())
                             .filter_map(|id| {
                                 let d = Daemon::for_node(id);
-                                let r = d.connect().and_then(|mut c| c.call_halt(on));
+                                let r = d.with_conn(|c| c.call_halt(on));
                                 r.err().map(|e| format!("node {id}: {e:#}"))
                             })
                             .collect();

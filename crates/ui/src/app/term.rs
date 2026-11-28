@@ -41,11 +41,11 @@ impl App {
                 // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
                 perform(
                     move || {
-                        if let Ok(mut conn) = d.connect() {
-                            let _ = conn.resize(&id, c, r.saturating_sub(1));
+                        let _ = d.with_conn(|conn| {
+                            conn.resize(&id, c, r.saturating_sub(1))?;
                             std::thread::sleep(std::time::Duration::from_millis(120));
-                            let _ = conn.resize(&id, c, r);
-                        }
+                            conn.resize(&id, c, r)
+                        });
                     },
                     |_| Msg::Noop,
                 )

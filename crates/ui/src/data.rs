@@ -230,23 +230,20 @@ pub fn general_path() -> String {
 /// General + recent projects with status counters, read by the daemon.
 /// `daemon` — the last session list pushed by the daemon watch.
 pub fn load_home(d: &crate::Daemon, daemon: &[SessionInfo]) -> HomeData {
-    let mut conn = d.connect();
-    let health = match conn.as_mut() {
-        Ok(c) => c.call(&protoagent_protocol::Request::Health),
-        Err(e) => Err(anyhow::anyhow!("{e}")),
-    };
-    let daemon_ok = health.is_ok();
-    let health = health
-        .ok()
-        .and_then(|r| r.data)
-        .and_then(|d| serde_json::from_value(d).ok());
+    let mut daemon_ok = false;
+    let mut health: Option<protoagent_protocol::Health> = None;
+    let res = d.with_conn_retry(|c| {
+        let h = c.call(&protoagent_protocol::Request::Health)?;
+        daemon_ok = true;
+        health = h.data.and_then(|d| serde_json::from_value(d).ok());
+        protoagent_core::client::daemon::projects(c)
+    });
     // the daemon is the one reader: down, the list stays empty and `daemon_ok` says why; up
     // but too old to know `projects`, `projects_error` does
-    let (projects, projects_error) =
-        match conn.and_then(|mut c| protoagent_core::client::daemon::projects(&mut c)) {
-            Ok(p) => (p, None),
-            Err(e) => (Vec::new(), daemon_ok.then(|| format!("{e:#}"))),
-        };
+    let (projects, projects_error) = match res {
+        Ok(p) => (p, None),
+        Err(e) => (Vec::new(), daemon_ok.then(|| format!("{e:#}"))),
+    };
     HomeData {
         cards: projects
             .into_iter()
@@ -337,9 +334,8 @@ fn load_state(
     open: bool,
     summarize: bool,
 ) -> anyhow::Result<ProjectState> {
-    let snap = d.connect().and_then(|mut c| {
-        protoagent_core::client::daemon::project(&mut c, path, open, summarize)
-    })?;
+    let snap =
+        d.with_conn_retry(|c| protoagent_core::client::daemon::project(c, path, open, summarize))?;
     Ok(state_from(d.node(), snap, d.node().is_local()))
 }
 
