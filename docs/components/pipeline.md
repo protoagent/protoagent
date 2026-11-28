@@ -233,17 +233,29 @@ resume. Команда или скрипт run-шага обязаны выде�
 ```
 conn thread: Event (RunStart→Recover, RunAction) ──┐
 conn thread: Durable(Handoff, ack) ────────────────┤
-conn thread: Delete(reply) ────────────────────────┤  sync_channel(256)
+conn thread: Delete(reply) ────────────────────────┤  bounded(256)
 pipeline-watch: reg.wait_change → Wake ────────────┼────────────────────▶ engine thread
                                                    │                       │ next(run, event) (core, pure)
-1 s recv_timeout ──────────────────────────────────┘                       │ write run.json if changed
-                                                                           └ execute Actions
+worker completions (Done, internal) ───────────────┼───────────────────────▶ write run.json if changed
+1 s select timeout ────────────────────────────────┘                       ├─ inline: Notify, Input, WriteFeedback
+                                                                           ├─ step pool (4): CreateWorktree, CreateStep, OpenStep
+                                                                           └─ cleanup pool (2): Stop, Delete
 ```
 
-- **Один поток движка** обрабатывает все прогоны. `run.json` пишет только он, своя блокировка не
-  нужна. Задания он создаёт через `assignment_new_step` / `assignment_open`, которые сами берут
-  `assign_lock` и `spawn_lock`. Очередь создаётся в `Manager::new`, поэтому запросы, пришедшие до
-  старта потока, ждут в ней.
+- **Один поток движка — единственный писатель `run.json` и `runs.json`**, своя блокировка для них
+  не нужна. Блокирующие действия вынесены в два ленивых пула воркеров с ограниченными очередями
+  (`bounded(256)`): `engine-step-*` (4 потока: `CreateWorktree`, `CreateStep`, `OpenStep`) и
+  `engine-clean-*` (2 потока: `Stop`, `Delete`). Воркеры не пишут `run.json` — они возвращают
+  результат движку по внутреннему каналу `Done`, так что медленный `git worktree add`, `Stop`
+  (до 5–13 с) или `RunDelete` одного прогона не блокируют тики и `handoff` других прогонов.
+  Задания создаются через `assignment_new_step` / `assignment_open`, которые сами берут
+  `assign_lock` и `spawn_lock`. Внешняя очередь создаётся в `Manager::new`, поэтому запросы,
+  пришедшие до старта потока, ждут в ней.
+- **Сериализация внутри прогона:** для одного `run.json` одновременно исполняется не более одного
+  шагового действия (`in_flight`); последующие действия цепочки (`CreateWorktree` → `CreateStep` →
+  `OpenStep`) и отложенный `RunDelete` ждут его завершения, а дубликаты (`Recover`) отбрасываются.
+  Если прогон был прерван (`Abort`) или шаг пропущен пока шёл `OpenStep`, движок сразу отправляет
+  `Stop` открытой сессии по приходу `Done::StepOpened`.
 - **Очередь полна** → `try_send` возвращает ошибку «pipeline engine is busy» (тест
   `inv_pipeline_queue_flood`). Watcher при полной очереди пробуждение пропускает: движок и так
   посмотрит на сессии.

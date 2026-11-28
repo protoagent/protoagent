@@ -589,3 +589,65 @@ fn inv_pipeline_queue_flood() {
     eprintln!("busy answers: {}", busy.into_inner());
     wait_run(&s, &id, "done", |r| r["state"] == "done");
 }
+
+/// Deleting or stopping a run whose step ignores SIGTERM (so `stop` waits 5 s for SIGKILL)
+/// must not block another run's `handoff` or progression on the engine thread.
+#[test]
+fn slow_delete_does_not_block_other_run_handoff() {
+    let toml = r#"
+name = "conc"
+
+[[step]]
+id = "work"
+agent = "stubborn"
+"#;
+    let s = setup("pa-pipe-conc", "conc", toml);
+    // ignores SIGTERM, so stopping it waits the full 5 s SIGTERM grace period before SIGKILL
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/stubborn.toml"),
+        "name = \"stubborn\"\nlaunch = \"sh -c 'trap \\\"\\\" TERM; exec sleep 100'\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    let r1 = conn(&s)
+        .run_start(&s.wd, "conc", "run 1", true, false)
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap().to_string();
+    let r2 = conn(&s)
+        .run_start(&s.wd, "conc", "run 2", false, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+
+    wait_run(&s, &id1, "run 1 running", |r| step_state(r, 0) == "running");
+    let r2 = wait_run(&s, &id2, "run 2 running", |r| step_state(r, 0) == "running");
+    let a2 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
+
+    // start deleting run 1 in the background: it takes ~5 s because stubborn ignores SIGTERM
+    let sock = s.sock.clone();
+    let wd = s.wd.clone();
+    let id1_del = id1.clone();
+    let del = std::thread::spawn(move || {
+        Connection::connect_to(&sock)
+            .unwrap()
+            .run_delete(&wd, &id1_del)
+    });
+
+    // give the delete request a moment to enter the cleanup worker
+    std::thread::sleep(Duration::from_millis(200));
+
+    // run 2's handoff must acknowledge well under the 1 s CLI hook budget while run 1 deletes
+    let t0 = std::time::Instant::now();
+    conn(&s).handoff(&a2, None).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "handoff blocked behind another run's delete: {elapsed:?}"
+    );
+    wait_run(&s, &id2, "run 2 done while run 1 still deleting", |r| {
+        r["state"] == "done"
+    });
+
+    del.join().unwrap().unwrap();
+    assert!(!s.proj.join(".protoagent/runs").join(&id1).exists());
+}
