@@ -321,7 +321,8 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 /// - `Manager::watch_cache` → `sessions` (`watch_update` lists under it, one build per
 ///   generation).
 /// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).
-/// - `exits`, `changes`, `PtyChild::done` and the `PtyChild` writer/master locks are leaves.
+/// - `exits`, `changes`, `PersistWorker::state`, `PtyChild::done` and the `PtyChild`
+///   writer/master locks are leaves.
 #[derive(Clone)]
 pub struct Registry {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
@@ -337,10 +338,68 @@ pub struct Registry {
     pub shutdown: Arc<AtomicBool>,
     /// снимок+запись sessions.json по одному — поздний снимок не затирается ранним.
     persist_lock: Arc<Mutex<()>>,
+    persist_worker: Arc<PersistWorker>,
     /// generation of the session list; watchers wait on it (`notify`, `wait_change`)
     changes: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// generation of project data clients cache (`SessionsUpdate::projects_gen`)
     projects_gen: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct PersistQueue {
+    dirty: bool,
+    stopped: bool,
+    writes: u64,
+}
+
+struct PersistWorker {
+    state: Mutex<PersistQueue>,
+    cv: std::sync::Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PersistWorker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PersistQueue::default()),
+            cv: std::sync::Condvar::new(),
+            thread: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for PersistWorker {
+    fn drop(&mut self) {
+        {
+            let mut q = self.state.lock().unwrap();
+            q.stopped = true;
+            self.cv.notify_all();
+        }
+        if let Some(h) = self.thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn write_sessions_snapshot(
+    sessions: &Mutex<HashMap<String, Arc<Session>>>,
+    persist_lock: &Mutex<()>,
+    home: &std::path::Path,
+    worker: &PersistWorker,
+) {
+    let _guard = persist_lock.lock().unwrap();
+    let mut infos: Vec<SessionInfo> = {
+        let reg = sessions.lock().unwrap();
+        reg.values().map(|s| s.snapshot()).collect()
+    };
+    infos.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Ok(data) = serde_json::to_vec_pretty(&infos) {
+        let _ = protoagent_core::paths::atomic_write(
+            &protoagent_core::paths::sessions_file(home),
+            &data,
+        );
+        worker.state.lock().unwrap().writes += 1;
+    }
 }
 
 impl Registry {
@@ -352,6 +411,7 @@ impl Registry {
             home,
             shutdown: Arc::new(AtomicBool::new(false)),
             persist_lock: Arc::new(Mutex::new(())),
+            persist_worker: Arc::new(PersistWorker::new()),
             changes: Arc::default(),
             projects_gen: Arc::default(),
         }
@@ -402,28 +462,74 @@ impl Registry {
     }
 
     /// sessions.json (формат v1). Во время shutdown не пишется (см. `shutdown`).
+    /// Coalesces burst updates onto a lazy background writer thread; use `persist_now()`
+    /// when a synchronous flush is required (e.g. shutdown).
     pub fn persist(&self) {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        self.persist_now();
+        // every change to the registry ends in a persist: watchers learn about it here
+        self.projects_changed();
+        self.ensure_persist_worker();
+        let mut q = self.persist_worker.state.lock().unwrap();
+        q.dirty = true;
+        self.persist_worker.cv.notify_one();
     }
 
     pub fn persist_now(&self) {
-        // every change to the registry ends in a persist: watchers learn about it here
         self.projects_changed();
-        let _guard = self.persist_lock.lock().unwrap();
-        let mut infos: Vec<SessionInfo> = {
-            let reg = self.sessions.lock().unwrap();
-            reg.values().map(|s| s.snapshot()).collect()
-        };
-        infos.sort_by(|a, b| a.name.cmp(&b.name));
-        if let Ok(data) = serde_json::to_vec_pretty(&infos) {
-            let _ = protoagent_core::paths::atomic_write(
-                &protoagent_core::paths::sessions_file(&self.home),
-                &data,
-            );
+        {
+            let mut q = self.persist_worker.state.lock().unwrap();
+            q.dirty = false;
         }
+        self.write_snapshot();
+    }
+
+    fn write_snapshot(&self) {
+        write_sessions_snapshot(
+            &self.sessions,
+            &self.persist_lock,
+            &self.home,
+            &self.persist_worker,
+        );
+    }
+
+    fn ensure_persist_worker(&self) {
+        let mut slot = self.persist_worker.thread.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        let worker = Arc::downgrade(&self.persist_worker);
+        let sessions = Arc::downgrade(&self.sessions);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let home = self.home.clone();
+        let handle = std::thread::Builder::new()
+            .name("registry-persist".into())
+            .spawn(move || loop {
+                let Some(w) = worker.upgrade() else {
+                    break;
+                };
+                let should_write = {
+                    let mut q = w.state.lock().unwrap();
+                    while !q.dirty && !q.stopped {
+                        q = w.cv.wait(q).unwrap();
+                    }
+                    if q.stopped && !q.dirty {
+                        break;
+                    }
+                    q.dirty = false;
+                    true
+                };
+                if !should_write {
+                    continue;
+                }
+                let Some(sess_arc) = sessions.upgrade() else {
+                    break;
+                };
+                write_sessions_snapshot(&sess_arc, &persist_lock, &home, &w);
+            })
+            .expect("spawn registry-persist");
+        *slot = Some(handle);
     }
 
     /// Sessions whose agent is running now.
@@ -559,5 +665,50 @@ mod tests {
         assert_eq!(super::skip_passive_mouse(b"\x1b[<35;5;3M"), Some(&b""[..]));
         assert_eq!(super::skip_passive_mouse(b"\x1b[<0;5;3M"), None);
         assert_eq!(super::skip_passive_mouse(b"1"), None);
+    }
+
+    #[test]
+    fn persist_coalesces_bursts_and_flushes_on_persist_now() {
+        let dir = std::env::temp_dir().join(format!("pa-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(dir.clone());
+        let gen0 = reg.projects_gen();
+
+        for _ in 0..25 {
+            reg.persist();
+        }
+        assert_eq!(reg.projects_gen(), gen0 + 25);
+
+        // Wait up to 1s for the coalesced background write to land.
+        let file = protoagent_core::paths::sessions_file(&dir);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            file.exists(),
+            "coalesced persist should write sessions.json"
+        );
+        let writes = reg.persist_worker.state.lock().unwrap().writes;
+        assert!(
+            writes <= 3,
+            "expected burst of 25 persist() calls to coalesce, got {writes} writes"
+        );
+
+        // Synchronous flush works immediately even during shutdown.
+        reg.shutdown.store(true, Ordering::SeqCst);
+        let before = reg.persist_worker.state.lock().unwrap().writes;
+        reg.persist();
+        assert_eq!(
+            reg.persist_worker.state.lock().unwrap().writes,
+            before,
+            "persist() is a no-op during shutdown"
+        );
+        reg.persist_now();
+        assert_eq!(reg.persist_worker.state.lock().unwrap().writes, before + 1);
+
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
