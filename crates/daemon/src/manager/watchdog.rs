@@ -65,12 +65,15 @@ impl Manager {
         std::thread::Builder::new()
             .name("watchdog".into())
             .spawn(move || {
+                let mut last_metrics_push = std::time::Instant::now();
                 for tick in 0u64..=u64::MAX {
                     let mut tmp_jobs = Vec::new();
                     let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
                     let mut art_jobs = Vec::new();
+                    let mut any_running = false;
+                    let mut badge_changed = false;
                     {
                         // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
                         // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
@@ -83,6 +86,7 @@ impl Manager {
                             if s.status() != Status::Running {
                                 continue;
                             }
+                            any_running = true;
                             // child отпускаем до info: set_status берёт их в обратном порядке
                             let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) else {
                                 continue;
@@ -172,14 +176,21 @@ impl Manager {
                                 .unwrap_or_default()
                         })
                         .active(idle);
-                        s.info.lock().unwrap().loop_active = on;
+                        let mut info = s.info.lock().unwrap();
+                        if info.loop_active != on {
+                            info.loop_active = on;
+                            badge_changed = true;
+                        }
                     }
                     for (s, dir) in sub_jobs {
                         let (total, active) =
                             protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
                         let mut info = s.info.lock().unwrap();
-                        info.subagents_total = total;
-                        info.subagents_active = active;
+                        if info.subagents_total != total || info.subagents_active != active {
+                            info.subagents_total = total;
+                            info.subagents_active = active;
+                            badge_changed = true;
+                        }
                     }
                     // links and PRs come from the transcript, which no PTY read announces: the
                     // clients reload projects when a live session's set changes
@@ -189,14 +200,31 @@ impl Manager {
                     }
                     if changed {
                         reg.projects_changed();
+                        last_metrics_push = std::time::Instant::now();
+                    } else if should_notify_watch(
+                        any_running,
+                        badge_changed,
+                        last_metrics_push.elapsed(),
+                    ) {
+                        // lifecycle/turn/badge changes push immediately; pure counter ticks
+                        // (rss_kb, cpu_ms, out_bytes) are coalesced to avoid 1 Hz full-list
+                        // broadcasts over SSH tunnels, and an idle daemon stays quiet
+                        reg.notify();
+                        last_metrics_push = std::time::Instant::now();
                     }
-                    // fresh stats for watchers (they send only if the list actually changed)
-                    reg.notify();
                     std::thread::sleep(Duration::from_secs(1));
                 }
             })
             .ok();
     }
+}
+
+/// Coalesces metrics-only watch notifications to every 3 s while keeping badge/lifecycle
+/// updates immediate and idle daemons silent.
+const METRICS_PUSH_INTERVAL: Duration = Duration::from_secs(3);
+
+fn should_notify_watch(any_running: bool, badge_changed: bool, since_push: Duration) -> bool {
+    badge_changed || (any_running && since_push >= METRICS_PUSH_INTERVAL)
 }
 
 /// The scope of the child `pid`, looked up once per process: only a found scope is kept, since
@@ -335,5 +363,14 @@ mod tests {
             None,
             "a restart is a new process"
         );
+    }
+
+    #[test]
+    fn watch_notify_coalesces_metrics_and_stays_quiet_when_idle() {
+        assert!(!should_notify_watch(false, false, Duration::from_secs(60)));
+        assert!(should_notify_watch(false, true, Duration::ZERO));
+        assert!(!should_notify_watch(true, false, Duration::from_secs(1)));
+        assert!(should_notify_watch(true, false, METRICS_PUSH_INTERVAL));
+        assert!(should_notify_watch(true, true, Duration::from_millis(10)));
     }
 }

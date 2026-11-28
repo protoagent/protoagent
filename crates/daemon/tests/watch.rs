@@ -144,3 +144,19 @@ fn watch_heartbeat_on_an_idle_daemon() {
     let beat = rx.recv_timeout(Duration::from_secs(8));
     assert_eq!(beat, Ok(Some(0)), "no heartbeat within 8 s");
 }
+
+/// An idle daemon's watchdog does not bump the registry generation every second.
+#[test]
+fn idle_daemon_does_not_churn_registry_generation() {
+    let home = common::temp_home("pa-watch-idle-gen");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    let gen0 = manager.reg.generation();
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(
+        manager.reg.generation(),
+        gen0,
+        "idle watchdog must not wake watchers every second"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
