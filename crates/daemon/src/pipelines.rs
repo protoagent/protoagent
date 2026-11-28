@@ -1,23 +1,28 @@
 //! Pipeline requests (docs/components/pipeline.md §4, §6) and the engine thread that runs them.
 //!
 //! One engine thread owns every `run.json` it knows: it feeds events to the pure
-//! [`pipeline::next`], writes the result atomically and executes the actions. Connection
-//! threads only check a request and queue an event (`try_send`), so a `handoff` hook never
-//! waits on a transition's actions (it waits only for the new `run.json`). Time (`Event::Now`) and session state (`Event::Session`) are fed on
-//! every wake-up: a message, a registry change (watcher thread) or a 1 s tick.
+//! [`pipeline::next`], writes the result atomically and dispatches blocking actions
+//! (`CreateWorktree`, `CreateStep`, `OpenStep`, `Stop`, `Delete`) to bounded background worker
+//! pools so one slow run never stalls other runs' ticks or `handoff` acknowledgements.
+//! Workers never write `run.json` or `runs.json`: they send completions back to the engine.
 
 use crate::manager::Manager;
 use crate::registry::Status;
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 use protoagent_core::pipeline::{
     self, next, trust, Action, Event, Run, RunState, StepKind, StepRun, StepState,
 };
 use protoagent_core::store::{new_id, Assignment, Store};
 use protoagent_protocol::{now_rfc3339, RunVerb};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const ENGINE_QUEUE: usize = 256;
+const WORKER_QUEUE: usize = 256;
+const STEP_WORKERS: usize = 4;
+const CLEANUP_WORKERS: usize = 2;
 
 /// `RunStart` of a pipeline whose commands the human has not confirmed; sent as `ERR_UNTRUSTED`.
 #[derive(Debug, thiserror::Error)]
@@ -28,9 +33,9 @@ pub(crate) enum Msg {
     Event(PathBuf, Event),
     /// an event acknowledged once it is on disk: a handoff the agent was told is done must
     /// survive a `kill -9` right after
-    Durable(PathBuf, Event, SyncSender<()>),
+    Durable(PathBuf, Event, Sender<()>),
     /// stop and delete a run; the answer goes back on the channel
-    Delete(PathBuf, SyncSender<anyhow::Result<()>>),
+    Delete(PathBuf, Sender<anyhow::Result<()>>),
     /// the registry changed
     Wake,
 }
@@ -38,13 +43,13 @@ pub(crate) enum Msg {
 /// The engine's queue. It exists from `Manager::new`, so requests that arrive before the engine
 /// thread starts (right after `resume_on_start`) wait in it instead of failing.
 pub(crate) struct Queue {
-    tx: SyncSender<Msg>,
+    tx: Sender<Msg>,
     rx: Mutex<Option<Receiver<Msg>>>,
 }
 
 impl Default for Queue {
     fn default() -> Self {
-        let (tx, rx) = sync_channel(256);
+        let (tx, rx) = bounded(ENGINE_QUEUE);
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
@@ -195,7 +200,7 @@ impl Manager {
 
     pub fn run_delete(&self, workdir: &str, run: &str) -> anyhow::Result<()> {
         let path = run_file(&canonical(&self.reg.home, workdir)?, run)?;
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = bounded(1);
         self.engine.send(Msg::Delete(path, tx))?;
         rx.recv_timeout(Duration::from_secs(120))
             .map_err(|_| anyhow::anyhow!("run delete timed out"))?
@@ -218,7 +223,7 @@ impl Manager {
             Some(reason) => Event::Blocked { assignment, reason },
             None => Event::Handoff { assignment },
         };
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = bounded(1);
         self.engine.send(Msg::Durable(path, ev, tx))?;
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))
@@ -270,38 +275,353 @@ fn untrusted_text(name: &str, p: &pipeline::Pipeline, t: &trust::Trusted) -> Str
     s
 }
 
+struct CreateStepJob {
+    path: PathBuf,
+    gen: u64,
+    step: usize,
+    workdir: String,
+    run_id: String,
+    worktree: String,
+    branch: String,
+    spec: protoagent_protocol::NewAssignment,
+}
+
+/// Blocking step-lifecycle work executed off the engine thread.
+enum StepJob {
+    CreateWorktree {
+        path: PathBuf,
+        gen: u64,
+        workdir: PathBuf,
+        name: String,
+        id: String,
+    },
+    CreateStep(Box<CreateStepJob>),
+    OpenStep {
+        path: PathBuf,
+        gen: u64,
+        step: usize,
+        workdir: String,
+        assignment: String,
+    },
+}
+
+struct DeleteJob {
+    path: PathBuf,
+    run: Run,
+    extra_assignment: Option<String>,
+    extra_worktree: Option<(String, String)>,
+    reply: Sender<anyhow::Result<()>>,
+}
+
+/// Slow stop/delete work executed on its own pool so deletes never starve step starts.
+enum CleanupJob {
+    Stop { assignment: String },
+    Delete(Box<DeleteJob>),
+}
+
+/// Completion sent by a worker back to the engine thread (the sole writer of `run.json`).
+enum Done {
+    Worktree {
+        path: PathBuf,
+        gen: u64,
+        result: anyhow::Result<(String, String)>,
+    },
+    StepCreated {
+        path: PathBuf,
+        gen: u64,
+        step: usize,
+        result: anyhow::Result<String>,
+    },
+    StepOpened {
+        path: PathBuf,
+        gen: u64,
+        step: usize,
+        assignment: String,
+        result: anyhow::Result<()>,
+    },
+    Deleted(PathBuf),
+}
+
+/// Lazy fixed-size pool for step lifecycle jobs (`CreateWorktree`, `CreateStep`, `OpenStep`).
+struct StepPool {
+    tx: Option<Sender<StepJob>>,
+    m: Arc<Manager>,
+    done: Sender<Done>,
+}
+
+impl StepPool {
+    fn new(m: Arc<Manager>, done: Sender<Done>) -> Self {
+        Self { tx: None, m, done }
+    }
+
+    fn send(&mut self, job: StepJob) -> Result<(), TrySendError<StepJob>> {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, rx) = bounded::<StepJob>(WORKER_QUEUE);
+            for i in 0..STEP_WORKERS {
+                let rx = rx.clone();
+                let m = Arc::clone(&self.m);
+                let done = self.done.clone();
+                std::thread::Builder::new()
+                    .name(format!("engine-step-{i}"))
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            let ev = run_step_job(&m, job);
+                            let _ = done.send(ev);
+                        }
+                    })
+                    .expect("spawn engine step worker");
+            }
+            tx
+        });
+        tx.try_send(job)
+    }
+}
+
+/// Lazy fixed-size pool for `Stop` and `Delete` jobs.
+struct CleanupPool {
+    tx: Option<Sender<CleanupJob>>,
+    m: Arc<Manager>,
+    done: Sender<Done>,
+}
+
+impl CleanupPool {
+    fn new(m: Arc<Manager>, done: Sender<Done>) -> Self {
+        Self { tx: None, m, done }
+    }
+
+    fn send(&mut self, job: CleanupJob) -> Result<(), TrySendError<CleanupJob>> {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, rx) = bounded::<CleanupJob>(WORKER_QUEUE);
+            for i in 0..CLEANUP_WORKERS {
+                let rx = rx.clone();
+                let m = Arc::clone(&self.m);
+                let done = self.done.clone();
+                std::thread::Builder::new()
+                    .name(format!("engine-clean-{i}"))
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            run_cleanup_job(&m, &done, job);
+                        }
+                    })
+                    .expect("spawn engine cleanup worker");
+            }
+            tx
+        });
+        tx.try_send(job)
+    }
+}
+
+fn run_step_job(m: &Manager, job: StepJob) -> Done {
+    match job {
+        StepJob::CreateWorktree {
+            path,
+            gen,
+            workdir,
+            name,
+            id,
+        } => Done::Worktree {
+            path,
+            gen,
+            result: crate::assignments::add_worktree(&workdir, &name, &id),
+        },
+        StepJob::CreateStep(job) => Done::StepCreated {
+            path: job.path,
+            gen: job.gen,
+            step: job.step,
+            result: m
+                .assignment_new_step(
+                    &job.workdir,
+                    job.spec,
+                    &job.run_id,
+                    &job.worktree,
+                    &job.branch,
+                )
+                .map(|a| a.id),
+        },
+        StepJob::OpenStep {
+            path,
+            gen,
+            step,
+            workdir,
+            assignment,
+        } => {
+            let result = m.assignment_open(&workdir, &assignment).map(|_| ());
+            Done::StepOpened {
+                path,
+                gen,
+                step,
+                assignment,
+                result,
+            }
+        }
+    }
+}
+
+fn run_cleanup_job(m: &Manager, done: &Sender<Done>, job: CleanupJob) {
+    match job {
+        CleanupJob::Stop { assignment } => {
+            let _ = m.stop(&assignment);
+        }
+        CleanupJob::Delete(job) => {
+            let res = delete_run_files(
+                m,
+                &job.path,
+                &job.run,
+                job.extra_assignment,
+                job.extra_worktree,
+            );
+            let _ = done.send(Done::Deleted(job.path));
+            let _ = job.reply.send(res);
+        }
+    }
+}
+
+/// Stops and deletes a run's step assignments, its worktree when nothing in it can be lost,
+/// and its folder. Runs on a cleanup worker thread.
+fn delete_run_files(
+    m: &Manager,
+    path: &Path,
+    run: &Run,
+    extra_assignment: Option<String>,
+    extra_worktree: Option<(String, String)>,
+) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    for s in &run.steps {
+        for a in [step_assignment(s), s.prev_assignment.clone()]
+            .into_iter()
+            .flatten()
+        {
+            if seen.insert(a.clone()) {
+                if let Err(e) = m.assignment_delete(&run.workdir, &a) {
+                    eprintln!("[engine] delete step {a}: {e:#}");
+                }
+            }
+        }
+    }
+    if let Some(a) = extra_assignment.filter(|a| seen.insert(a.clone())) {
+        if let Err(e) = m.assignment_delete(&run.workdir, &a) {
+            eprintln!("[engine] delete step {a}: {e:#}");
+        }
+    }
+    let (worktree, branch) = if !run.worktree.is_empty() {
+        (run.worktree.clone(), run.branch.clone())
+    } else if let Some((wt, br)) = extra_worktree {
+        (wt, br)
+    } else {
+        (String::new(), String::new())
+    };
+    if !worktree.is_empty() {
+        let a = Assignment {
+            workdir: run.workdir.clone(),
+            worktree: worktree.clone(),
+            branch,
+            ..Default::default()
+        };
+        if let Err(e) = crate::assignments::remove_worktree(&a) {
+            eprintln!("[engine] run {}: worktree {worktree} kept: {e:#}", run.id);
+        }
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("bad run path"))?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// Identifies the blocking step action currently executing for a run, for deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlightKind {
+    CreateWorktree,
+    CreateStep(usize),
+    OpenStep(usize, String),
+}
+
+impl FlightKind {
+    fn of(act: &Action) -> Option<Self> {
+        match act {
+            Action::CreateWorktree => Some(Self::CreateWorktree),
+            Action::CreateStep { step, .. } => Some(Self::CreateStep(*step)),
+            Action::OpenStep { step, assignment } => {
+                Some(Self::OpenStep(*step, assignment.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+enum StartOutcome {
+    Started,
+    Skipped,
+    Failed,
+}
+
+/// Per-run in-flight async action and actions waiting behind it.
+struct Flight {
+    gen: u64,
+    kind: FlightKind,
+    queued: VecDeque<Action>,
+    delete_after: Option<Sender<anyhow::Result<()>>>,
+}
+
 struct Engine {
     m: Arc<Manager>,
     /// run.json path → state of every run that is not over
     active: HashMap<PathBuf, Run>,
+    /// run.json path → currently executing blocking step action + queued follow-ups
+    in_flight: HashMap<PathBuf, Flight>,
+    /// run.json paths currently being deleted on a cleanup worker
+    deleting: HashSet<PathBuf>,
+    next_gen: u64,
     runs_json: PathBuf,
+    /// internal completion channel (unbounded: bounded by `active` + `deleting` workers)
+    done_rx: Receiver<Done>,
+    steps: StepPool,
+    cleanup: CleanupPool,
 }
 
 impl Engine {
     fn new(m: Arc<Manager>) -> Self {
         let runs_json = m.reg.home.join("runs.json");
+        let (done_tx, done_rx) = unbounded();
+        let steps = StepPool::new(Arc::clone(&m), done_tx.clone());
+        let cleanup = CleanupPool::new(Arc::clone(&m), done_tx);
         Self {
             m,
             active: HashMap::new(),
+            in_flight: HashMap::new(),
+            deleting: HashSet::new(),
+            next_gen: 1,
             runs_json,
+            done_rx,
+            steps,
+            cleanup,
         }
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
         self.recover();
         loop {
-            match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Msg::Event(path, ev)) => self.feed(&path, ev),
-                Ok(Msg::Durable(path, ev, ack)) => {
-                    self.feed_ack(&path, ev, Some(&ack));
-                    // an event for a run that is over changes nothing: still answered
-                    let _ = ack.try_send(());
-                }
-                Ok(Msg::Delete(path, reply)) => {
-                    let _ = reply.send(self.delete(&path));
-                }
-                Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+            // drain worker completions first so state transitions land before ticks/events
+            while let Ok(done) = self.done_rx.try_recv() {
+                self.on_done(done);
+            }
+            crossbeam_channel::select! {
+                recv(self.done_rx) -> msg => match msg {
+                    Ok(done) => self.on_done(done),
+                    Err(_) => return,
+                },
+                recv(rx) -> msg => match msg {
+                    Ok(Msg::Event(path, ev)) => self.feed(&path, ev),
+                    Ok(Msg::Durable(path, ev, ack)) => {
+                        self.feed_ack(&path, ev, Some(&ack));
+                        // an event for a run that is over changes nothing: still answered
+                        let _ = ack.try_send(());
+                    }
+                    Ok(Msg::Delete(path, reply)) => self.begin_delete(path, reply),
+                    Ok(Msg::Wake) => {}
+                    Err(_) => return,
+                },
+                default(Duration::from_secs(1)) => {}
             }
             self.tick();
         }
@@ -336,8 +656,16 @@ impl Engine {
         self.save_index();
     }
 
-    /// Makes a run from disk active unless it is over; true when it is active.
+    /// Makes a run from disk active unless it is over or being deleted; true when active.
     fn load(&mut self, path: &Path) -> bool {
+        if self.deleting.contains(path)
+            || self
+                .in_flight
+                .get(path)
+                .is_some_and(|f| f.delete_after.is_some())
+        {
+            return false;
+        }
         if self.active.contains_key(path) {
             return true;
         }
@@ -356,6 +684,13 @@ impl Engine {
         let now = now_rfc3339();
         let paths: Vec<PathBuf> = self.active.keys().cloned().collect();
         for path in paths {
+            if self
+                .in_flight
+                .get(&path)
+                .is_some_and(|f| f.delete_after.is_some())
+            {
+                continue;
+            }
             self.feed(&path, Event::Now(now.clone()));
             let Some(run) = self.active.get(&path) else {
                 continue;
@@ -391,7 +726,7 @@ impl Engine {
     }
 
     /// `feed`; `ack` is answered right after the new state is written, before the actions run.
-    fn feed_ack(&mut self, path: &Path, ev: Event, ack: Option<&SyncSender<()>>) {
+    fn feed_ack(&mut self, path: &Path, ev: Event, ack: Option<&Sender<()>>) {
         if !self.load(path) {
             return;
         }
@@ -403,14 +738,7 @@ impl Engine {
         if let Some(ack) = ack {
             let _ = ack.try_send(());
         }
-        for act in acts {
-            if let Err((assignment, e)) = self.exec(path, act) {
-                eprintln!("[engine] {}: {e:#}", path.display());
-                // the remaining actions depended on this one
-                let reason = format!("{e:#}");
-                return self.feed(path, Event::Blocked { assignment, reason });
-            }
-        }
+        self.dispatch_actions(path, acts);
         if self.active.get(path).is_some_and(over) {
             self.active.remove(path);
             self.save_index();
@@ -461,143 +789,456 @@ impl Engine {
         }
     }
 
-    /// Executes one action; an error carries the assignment it concerns ("" before one exists).
-    fn exec(&mut self, path: &Path, act: Action) -> Result<(), (String, anyhow::Error)> {
+    /// Runs fast actions inline and offloads blocking ones to worker pools, keeping per-run
+    /// ordering across sequential actions (`CreateWorktree` → `CreateStep` → `OpenStep`).
+    fn dispatch_actions(&mut self, path: &Path, acts: Vec<Action>) {
+        let mut iter = acts.into_iter();
+        while let Some(act) = iter.next() {
+            match act {
+                Action::Notify(text) => {
+                    if let Some(run) = self.active.get(path) {
+                        eprintln!("[engine] {}: {text}", run.id);
+                    }
+                }
+                Action::Stop { assignment } => self.dispatch_stop(assignment),
+                Action::Input { assignment, text } => self.exec_input(path, assignment, text),
+                Action::WriteFeedback { .. } if !self.in_flight.contains_key(path) => {
+                    if let Err(e) = self.exec_write_feedback(path, act) {
+                        eprintln!("[engine] {}: {e:#}", path.display());
+                        let reason = format!("{e:#}");
+                        self.feed(
+                            path,
+                            Event::Blocked {
+                                assignment: String::new(),
+                                reason,
+                            },
+                        );
+                        return;
+                    }
+                }
+                act => {
+                    if self.in_flight.contains_key(path) {
+                        let mut stops = Vec::new();
+                        if let Some(flight) = self.in_flight.get_mut(path) {
+                            if flight.delete_after.is_some() {
+                                return;
+                            }
+                            Self::queue_action(flight, act);
+                            for rest in iter {
+                                match rest {
+                                    Action::Notify(text) => {
+                                        if let Some(run) = self.active.get(path) {
+                                            eprintln!("[engine] {}: {text}", run.id);
+                                        }
+                                    }
+                                    Action::Stop { assignment } => stops.push(assignment),
+                                    other => Self::queue_action(flight, other),
+                                }
+                            }
+                        }
+                        for a in stops {
+                            self.dispatch_stop(a);
+                        }
+                        return;
+                    }
+                    let mut rest: VecDeque<Action> = iter.collect();
+                    match self.start_step_action(path, act, rest.clone()) {
+                        StartOutcome::Started | StartOutcome::Failed => return,
+                        StartOutcome::Skipped => {
+                            while let Some(next_act) = rest.pop_front() {
+                                self.dispatch_actions(path, vec![next_act]);
+                                if self.in_flight.contains_key(path) {
+                                    if let Some(f) = self.in_flight.get_mut(path) {
+                                        for a in rest {
+                                            Self::queue_action(f, a);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn queue_action(flight: &mut Flight, act: Action) {
+        if let Some(kind) = FlightKind::of(&act) {
+            if flight.kind == kind
+                || flight
+                    .queued
+                    .iter()
+                    .any(|q| FlightKind::of(q).as_ref() == Some(&kind))
+            {
+                return;
+            }
+        }
+        flight.queued.push_back(act);
+    }
+
+    fn dispatch_stop(&mut self, assignment: String) {
+        if let Err(e) = self.cleanup.send(CleanupJob::Stop {
+            assignment: assignment.clone(),
+        }) {
+            // never drop a Stop silently if the cleanup queue is saturated
+            eprintln!("[engine] cleanup queue full for stop {assignment}: {e}");
+            let m = Arc::clone(&self.m);
+            let _ = std::thread::Builder::new()
+                .name(format!("engine-stop-{assignment}"))
+                .spawn(move || {
+                    let _ = m.stop(&assignment);
+                });
+        }
+    }
+
+    fn exec_input(&mut self, path: &Path, assignment: String, text: String) {
+        let ready = self.m.reg.get(&assignment).is_ok_and(|s| {
+            let i = s.snapshot();
+            i.status == Status::Running && i.idle && i.waiting_since.is_empty()
+        });
+        let sent = ready
+            && self.m.session_write(&assignment, text.as_bytes()).is_ok()
+            && self.m.session_write(&assignment, b"\r").is_ok();
+        if !sent {
+            // not idle any more: keep it for the next idle Session
+            self.update(path, |r| {
+                let i = r.cursor;
+                r.steps[i].pending_input = Some(text);
+            });
+        }
+    }
+
+    fn exec_write_feedback(&self, path: &Path, act: Action) -> anyhow::Result<()> {
+        let Action::WriteFeedback {
+            step,
+            attempt,
+            from,
+            reason,
+        } = act
+        else {
+            return Ok(());
+        };
         let Some(run) = self.active.get(path) else {
             return Ok(());
         };
-        let m = Arc::clone(&self.m);
-        match act {
-            Action::CreateWorktree => {
-                let (name, workdir, id) = (
-                    format!("{}-{}", run.pipeline.name, run.id),
-                    run.workdir.clone(),
-                    run.id.clone(),
-                );
-                let (wt, br) = crate::assignments::add_worktree(Path::new(&workdir), &name, &id)
-                    .map_err(|e| (String::new(), e))?;
-                self.update(path, |r| (r.worktree, r.branch) = (wt, br));
-            }
-            Action::CreateStep { step, spec } => {
-                let (wd, id) = (run.workdir.clone(), run.id.clone());
-                let (wt, br) = (run.worktree.clone(), run.branch.clone());
-                let a = m
-                    .assignment_new_step(&wd, spec, &id, &wt, &br)
-                    .map_err(|e| (String::new(), e))?;
-                let assignment = a.id.clone();
-                self.update(path, |r| {
-                    r.steps[step].state = StepState::Starting {
-                        assignment: a.id.clone(),
-                    }
-                });
-                self.exec(path, Action::OpenStep { step, assignment })?;
-            }
-            Action::OpenStep { step, assignment } => {
-                let starting = matches!(&run.steps[step].state,
-                    StepState::Starting { assignment: a } if *a == assignment);
-                if starting {
-                    let wd = run.workdir.clone();
-                    m.assignment_open(&wd, &assignment)
-                        .map_err(|e| (assignment.clone(), e))?;
-                    self.update(path, |r| {
-                        r.steps[step].state = StepState::Running {
-                            assignment,
-                            since: now_rfc3339(),
-                        }
-                    });
-                }
-            }
-            Action::Input { assignment, text } => {
-                let ready = m.reg.get(&assignment).is_ok_and(|s| {
-                    let i = s.snapshot();
-                    i.status == Status::Running && i.idle && i.waiting_since.is_empty()
-                });
-                let sent = ready
-                    && m.session_write(&assignment, text.as_bytes()).is_ok()
-                    && m.session_write(&assignment, b"\r").is_ok();
-                if !sent {
-                    // not idle any more: keep it for the next idle Session
-                    self.update(path, |r| {
-                        let i = r.cursor;
-                        r.steps[i].pending_input = Some(text);
-                    });
-                }
-            }
-            Action::Stop { assignment } => {
-                let _ = m.stop(&assignment);
-            }
-            Action::WriteFeedback {
-                step,
-                attempt,
-                from,
-                reason,
-            } => {
-                let tail = run
-                    .pipeline
-                    .steps
-                    .iter()
-                    .position(|s| s.id == from)
-                    .and_then(|i| step_assignment(&run.steps[i]))
-                    .and_then(|a| m.reg.get(&a).ok())
-                    .map(|s| {
-                        let raw = s.log.lock().unwrap().tail(256 * 1024);
-                        let text = protoagent_core::extract::strip_ansi(&raw);
-                        let lines: Vec<&str> = text.lines().collect();
-                        lines[lines.len().saturating_sub(200)..].join("\n")
-                    })
-                    .unwrap_or_default();
-                let file = Path::new(&pipeline::run_dir(run)).join(format!(
-                    "feedback-{}-{attempt}.md",
-                    run.pipeline.steps[step].id
-                ));
-                let body = format!(
-                    "# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n"
-                );
-                protoagent_core::paths::atomic_write(&file, body.as_bytes())
-                    .map_err(|e| (String::new(), e))?;
-            }
-            // needs-me reads gates and pauses from the run in the project snapshot; an attention
-            // item per node is planned (orchestration.md §7.1, O4)
-            Action::Notify(text) => eprintln!("[engine] {}: {text}", run.id),
-        }
-        Ok(())
+        let tail = run
+            .pipeline
+            .steps
+            .iter()
+            .position(|s| s.id == from)
+            .and_then(|i| step_assignment(&run.steps[i]))
+            .and_then(|a| self.m.reg.get(&a).ok())
+            .map(|s| {
+                let raw = s.log.lock().unwrap().tail(256 * 1024);
+                let text = protoagent_core::extract::strip_ansi(&raw);
+                let lines: Vec<&str> = text.lines().collect();
+                lines[lines.len().saturating_sub(200)..].join("\n")
+            })
+            .unwrap_or_default();
+        let file = Path::new(&pipeline::run_dir(run)).join(format!(
+            "feedback-{}-{attempt}.md",
+            run.pipeline.steps[step].id
+        ));
+        let body =
+            format!("# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n");
+        protoagent_core::paths::atomic_write(&file, body.as_bytes())
     }
 
-    /// Stops and deletes the run's step assignments, its worktree when nothing in it can be
-    /// lost, and its folder.
-    fn delete(&mut self, path: &Path) -> anyhow::Result<()> {
-        let run = match self.active.remove(path) {
-            Some(r) => r,
-            None => read_run(path).ok_or_else(|| anyhow::anyhow!("run.json unreadable"))?,
+    /// Starts one blocking step action on the step worker pool.
+    fn start_step_action(
+        &mut self,
+        path: &Path,
+        act: Action,
+        queued: VecDeque<Action>,
+    ) -> StartOutcome {
+        let Some(run) = self.active.get(path) else {
+            return StartOutcome::Skipped;
         };
-        self.save_index();
-        for s in &run.steps {
-            let ids = [step_assignment(s), s.prev_assignment.clone()];
-            for a in ids.into_iter().flatten() {
-                if let Err(e) = self.m.assignment_delete(&run.workdir, &a) {
-                    eprintln!("[engine] delete step {a}: {e:#}");
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        let (kind, job, err_assignment) = match act {
+            Action::CreateWorktree => (
+                FlightKind::CreateWorktree,
+                StepJob::CreateWorktree {
+                    path: path.to_path_buf(),
+                    gen,
+                    workdir: PathBuf::from(&run.workdir),
+                    name: format!("{}-{}", run.pipeline.name, run.id),
+                    id: run.id.clone(),
+                },
+                String::new(),
+            ),
+            Action::CreateStep { step, spec } => (
+                FlightKind::CreateStep(step),
+                StepJob::CreateStep(Box::new(CreateStepJob {
+                    path: path.to_path_buf(),
+                    gen,
+                    step,
+                    workdir: run.workdir.clone(),
+                    run_id: run.id.clone(),
+                    worktree: run.worktree.clone(),
+                    branch: run.branch.clone(),
+                    spec,
+                })),
+                String::new(),
+            ),
+            Action::OpenStep { step, assignment } => {
+                let starting = matches!(
+                    &run.steps[step].state,
+                    StepState::Starting { assignment: a } if *a == assignment
+                );
+                if !starting {
+                    return StartOutcome::Skipped;
+                }
+                (
+                    FlightKind::OpenStep(step, assignment.clone()),
+                    StepJob::OpenStep {
+                        path: path.to_path_buf(),
+                        gen,
+                        step,
+                        workdir: run.workdir.clone(),
+                        assignment: assignment.clone(),
+                    },
+                    assignment,
+                )
+            }
+            _ => return StartOutcome::Skipped,
+        };
+        if let Err(e) = self.steps.send(job) {
+            eprintln!("[engine] {}: step worker queue: {e}", path.display());
+            self.feed(
+                path,
+                Event::Blocked {
+                    assignment: err_assignment,
+                    reason: format!("pipeline worker busy: {e}"),
+                },
+            );
+            return StartOutcome::Failed;
+        }
+        self.in_flight.insert(
+            path.to_path_buf(),
+            Flight {
+                gen,
+                kind,
+                queued,
+                delete_after: None,
+            },
+        );
+        StartOutcome::Started
+    }
+
+    fn on_done(&mut self, done: Done) {
+        match done {
+            Done::Deleted(path) => {
+                self.deleting.remove(&path);
+            }
+            Done::Worktree { path, gen, result } => {
+                let Some(mut flight) = self.take_flight(&path, gen) else {
+                    return;
+                };
+                match result {
+                    Ok((wt, br)) => {
+                        if let Some(reply) = flight.delete_after.take() {
+                            self.dispatch_delete(path, reply, None, Some((wt, br)));
+                            return;
+                        }
+                        self.update(&path, |r| (r.worktree, r.branch) = (wt, br));
+                        self.continue_flight(&path, flight.queued);
+                    }
+                    Err(e) => {
+                        if let Some(reply) = flight.delete_after.take() {
+                            self.dispatch_delete(path, reply, None, None);
+                            return;
+                        }
+                        eprintln!("[engine] {}: {e:#}", path.display());
+                        self.feed(
+                            &path,
+                            Event::Blocked {
+                                assignment: String::new(),
+                                reason: format!("{e:#}"),
+                            },
+                        );
+                    }
+                }
+            }
+            Done::StepCreated {
+                path,
+                gen,
+                step,
+                result,
+            } => {
+                let Some(mut flight) = self.take_flight(&path, gen) else {
+                    return;
+                };
+                match result {
+                    Ok(assignment) => {
+                        if let Some(reply) = flight.delete_after.take() {
+                            self.dispatch_delete(path, reply, Some(assignment), None);
+                            return;
+                        }
+                        if self.active.contains_key(&path) {
+                            self.update(&path, |r| {
+                                r.steps[step].state = StepState::Starting {
+                                    assignment: assignment.clone(),
+                                }
+                            });
+                            flight
+                                .queued
+                                .push_front(Action::OpenStep { step, assignment });
+                            self.continue_flight(&path, flight.queued);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(reply) = flight.delete_after.take() {
+                            self.dispatch_delete(path, reply, None, None);
+                            return;
+                        }
+                        eprintln!("[engine] {}: {e:#}", path.display());
+                        self.feed(
+                            &path,
+                            Event::Blocked {
+                                assignment: String::new(),
+                                reason: format!("{e:#}"),
+                            },
+                        );
+                    }
+                }
+            }
+            Done::StepOpened {
+                path,
+                gen,
+                step,
+                assignment,
+                result,
+            } => {
+                let Some(mut flight) = self.take_flight(&path, gen) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(reply) = flight.delete_after.take() {
+                            self.dispatch_delete(path, reply, Some(assignment), None);
+                            return;
+                        }
+                        let still_starting = self.active.get(&path).is_some_and(|r| {
+                            matches!(
+                                &r.steps[step].state,
+                                StepState::Starting { assignment: a } if *a == assignment
+                            )
+                        });
+                        if still_starting {
+                            self.update(&path, |r| {
+                                r.steps[step].state = StepState::Running {
+                                    assignment,
+                                    since: now_rfc3339(),
+                                }
+                            });
+                            self.continue_flight(&path, flight.queued);
+                        } else {
+                            // the run aborted or moved past this step while OpenStep ran
+                            self.dispatch_stop(assignment);
+                            if self.active.contains_key(&path) {
+                                self.continue_flight(&path, flight.queued);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(reply) = flight.delete_after.take() {
+                            self.dispatch_delete(path, reply, Some(assignment), None);
+                            return;
+                        }
+                        eprintln!("[engine] {}: {e:#}", path.display());
+                        self.feed(
+                            &path,
+                            Event::Blocked {
+                                assignment,
+                                reason: format!("{e:#}"),
+                            },
+                        );
+                    }
                 }
             }
         }
-        if !run.worktree.is_empty() {
-            let a = Assignment {
-                workdir: run.workdir.clone(),
-                worktree: run.worktree.clone(),
-                branch: run.branch.clone(),
-                ..Default::default()
-            };
-            if let Err(e) = crate::assignments::remove_worktree(&a) {
-                eprintln!(
-                    "[engine] run {}: worktree {} kept: {e:#}",
-                    run.id, run.worktree
-                );
+    }
+
+    fn take_flight(&mut self, path: &Path, gen: u64) -> Option<Flight> {
+        if self.in_flight.get(path).is_some_and(|f| f.gen == gen) {
+            self.in_flight.remove(path)
+        } else {
+            None
+        }
+    }
+
+    fn continue_flight(&mut self, path: &Path, queued: VecDeque<Action>) {
+        if queued.is_empty() {
+            return;
+        }
+        // a run paused while an action was in flight holds; Resume will re-issue via Recover
+        let running = self
+            .active
+            .get(path)
+            .is_some_and(|r| r.state == RunState::Running);
+        if !running {
+            return;
+        }
+        self.dispatch_actions(path, queued.into_iter().collect());
+    }
+
+    fn begin_delete(&mut self, path: PathBuf, reply: Sender<anyhow::Result<()>>) {
+        if self.deleting.contains(&path) {
+            let _ = reply.send(Err(anyhow::anyhow!("run is already being deleted")));
+            return;
+        }
+        if let Some(flight) = self.in_flight.get_mut(&path) {
+            if flight.delete_after.is_some() {
+                let _ = reply.send(Err(anyhow::anyhow!("run is already being deleted")));
+                return;
+            }
+            // wait for this run's in-flight worktree/step job so delete cleans it up too
+            flight.queued.clear();
+            flight.delete_after = Some(reply);
+            return;
+        }
+        self.dispatch_delete(path, reply, None, None);
+    }
+
+    fn dispatch_delete(
+        &mut self,
+        path: PathBuf,
+        reply: Sender<anyhow::Result<()>>,
+        extra_assignment: Option<String>,
+        extra_worktree: Option<(String, String)>,
+    ) {
+        let run = match self.active.remove(&path) {
+            Some(r) => r,
+            None => match read_run(&path) {
+                Some(r) => r,
+                None => {
+                    let _ = reply.send(Err(anyhow::anyhow!("run.json unreadable")));
+                    return;
+                }
+            },
+        };
+        self.save_index();
+        self.deleting.insert(path.clone());
+        if let Err(e) = self.cleanup.send(CleanupJob::Delete(Box::new(DeleteJob {
+            path: path.clone(),
+            run,
+            extra_assignment,
+            extra_worktree,
+            reply,
+        }))) {
+            self.deleting.remove(&path);
+            if let TrySendError::Full(CleanupJob::Delete(job))
+            | TrySendError::Disconnected(CleanupJob::Delete(job)) = e
+            {
+                let _ = job
+                    .reply
+                    .send(Err(anyhow::anyhow!("pipeline engine is busy, try again")));
             }
         }
-        let dir = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("bad run path"))?;
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
     }
 }
 
@@ -654,5 +1295,40 @@ mod tests {
         e.save(&path, run);
         assert!(path.exists(), "a real change is written");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn duplicate_step_actions_are_not_queued_twice() {
+        let mut flight = Flight {
+            gen: 1,
+            kind: FlightKind::CreateWorktree,
+            queued: VecDeque::new(),
+            delete_after: None,
+        };
+        Engine::queue_action(&mut flight, Action::CreateWorktree);
+        assert!(flight.queued.is_empty(), "same in-flight kind skipped");
+        Engine::queue_action(
+            &mut flight,
+            Action::OpenStep {
+                step: 0,
+                assignment: "a1".into(),
+            },
+        );
+        Engine::queue_action(
+            &mut flight,
+            Action::OpenStep {
+                step: 0,
+                assignment: "a1".into(),
+            },
+        );
+        assert_eq!(flight.queued.len(), 1, "duplicate queued action skipped");
+        Engine::queue_action(
+            &mut flight,
+            Action::OpenStep {
+                step: 1,
+                assignment: "a2".into(),
+            },
+        );
+        assert_eq!(flight.queued.len(), 2, "distinct step action is queued");
     }
 }
