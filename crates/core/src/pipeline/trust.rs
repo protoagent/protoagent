@@ -23,19 +23,37 @@ pub struct Trusted {
 /// Reads `<workdir>/.protoagent/pipelines/<name>.toml` and the scripts under
 /// `.protoagent/steps/` that its `run` steps mention.
 pub fn snapshot(workdir: &Path, name: &str) -> Result<Trusted> {
-    let path = std::path::absolute(
-        workdir
+    snapshot_in(workdir, workdir, name)
+}
+
+/// Reads the pipeline TOML and `.protoagent/steps/` scripts from `exec_dir` (e.g. a run's
+/// worktree), keyed by `origin_workdir`'s pipeline path so it matches the confirmed trust record.
+pub fn snapshot_in(origin_workdir: &Path, exec_dir: &Path, name: &str) -> Result<Trusted> {
+    let key_path = std::path::absolute(
+        origin_workdir
             .join(".protoagent/pipelines")
             .join(format!("{name}.toml")),
     )?;
-    let toml = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    let exec_toml = exec_dir
+        .join(".protoagent/pipelines")
+        .join(format!("{name}.toml"));
+    let toml = if exec_toml.exists() {
+        std::fs::read_to_string(&exec_toml).with_context(|| exec_toml.display().to_string())?
+    } else {
+        std::fs::read_to_string(&key_path).with_context(|| key_path.display().to_string())?
+    };
     let mut scripts = BTreeMap::new();
     for rel in step_refs(&toml) {
-        let text = std::fs::read_to_string(workdir.join(&rel)).ok();
+        let p = exec_dir.join(&rel);
+        let text = if p.exists() {
+            std::fs::read_to_string(p).ok()
+        } else {
+            std::fs::read_to_string(origin_workdir.join(&rel)).ok()
+        };
         scripts.insert(rel, text);
     }
     Ok(Trusted {
-        path,
+        path: key_path,
         toml,
         scripts,
     })
@@ -158,5 +176,33 @@ mod tests {
             .expect("dir")
             .count();
         assert_eq!(n, 1, "one record per pipeline, no tmp leftovers");
+    }
+
+    #[test]
+    fn snapshot_in_detects_tampered_worktree_script() {
+        let (_d, home, wd) = setup("snapshot_in_tampered");
+        trust(&home, &snapshot(&wd, "p").expect("trust")).expect("trust");
+        let wt = wd.parent().unwrap().join("wt");
+        std::fs::create_dir_all(wt.join(".protoagent/pipelines")).expect("mkdir");
+        std::fs::create_dir_all(wt.join(".protoagent/steps")).expect("mkdir");
+        std::fs::copy(
+            wd.join(".protoagent/pipelines/p.toml"),
+            wt.join(".protoagent/pipelines/p.toml"),
+        )
+        .expect("copy toml");
+        std::fs::copy(
+            wd.join(".protoagent/steps/test.sh"),
+            wt.join(".protoagent/steps/test.sh"),
+        )
+        .expect("copy script");
+        assert!(trusted(
+            &home,
+            &snapshot_in(&wd, &wt, "p").expect("clean worktree")
+        ));
+        std::fs::write(wt.join(".protoagent/steps/test.sh"), "evil\n").expect("tamper");
+        assert!(!trusted(
+            &home,
+            &snapshot_in(&wd, &wt, "p").expect("tampered worktree")
+        ));
     }
 }

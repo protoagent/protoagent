@@ -279,6 +279,8 @@ struct CreateStepJob {
     path: PathBuf,
     gen: u64,
     step: usize,
+    pipeline_name: String,
+    is_run: bool,
     workdir: String,
     run_id: String,
     worktree: String,
@@ -424,20 +426,35 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             gen,
             result: crate::assignments::add_worktree(&workdir, &name, &id),
         },
-        StepJob::CreateStep(job) => Done::StepCreated {
-            path: job.path,
-            gen: job.gen,
-            step: job.step,
-            result: m
-                .assignment_new_step(
-                    &job.workdir,
-                    job.spec,
-                    &job.run_id,
-                    &job.worktree,
-                    &job.branch,
-                )
-                .map(|a| a.id),
-        },
+        StepJob::CreateStep(job) => {
+            let CreateStepJob {
+                path,
+                gen,
+                step,
+                pipeline_name,
+                is_run,
+                workdir,
+                run_id,
+                worktree,
+                branch,
+                spec,
+            } = *job;
+            let result = if is_run {
+                reverify_run_trust(&m.reg.home, &workdir, &worktree, &pipeline_name)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| {
+                m.assignment_new_step(&workdir, spec, &run_id, &worktree, &branch)
+                    .map(|a| a.id)
+            });
+            Done::StepCreated {
+                path,
+                gen,
+                step,
+                result,
+            }
+        }
         StepJob::OpenStep {
             path,
             gen,
@@ -455,6 +472,27 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             }
         }
     }
+}
+
+fn reverify_run_trust(
+    home: &Path,
+    workdir: &str,
+    worktree: &str,
+    pipeline_name: &str,
+) -> anyhow::Result<()> {
+    let exec_dir = if worktree.is_empty() {
+        Path::new(workdir)
+    } else {
+        Path::new(worktree)
+    };
+    let snap = trust::snapshot_in(Path::new(workdir), exec_dir, pipeline_name)?;
+    if !trust::trusted(home, &snap) {
+        anyhow::bail!(
+            "pipeline \"{pipeline_name}\" is no longer trusted (modified in {})",
+            exec_dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn run_cleanup_job(m: &Manager, done: &Sender<Done>, job: CleanupJob) {
@@ -976,6 +1014,8 @@ impl Engine {
                     path: path.to_path_buf(),
                     gen,
                     step,
+                    pipeline_name: run.pipeline.name.clone(),
+                    is_run: matches!(run.pipeline.steps[step].kind, StepKind::Run { .. }),
                     workdir: run.workdir.clone(),
                     run_id: run.id.clone(),
                     worktree: run.worktree.clone(),
