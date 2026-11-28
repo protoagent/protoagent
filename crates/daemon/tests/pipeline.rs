@@ -651,3 +651,56 @@ agent = "stubborn"
     del.join().unwrap().unwrap();
     assert!(!s.proj.join(".protoagent/runs").join(&id1).exists());
 }
+
+/// A `run` step must re-verify `.protoagent/steps/*` trust right before starting,
+/// blocking the run if an earlier step modified the script after `RunStart`.
+#[test]
+fn run_step_rechecks_trust_before_executing() {
+    let toml = r#"
+name = "tamper"
+
+[[step]]
+id = "prep"
+agent = "fake"
+
+[[step]]
+id = "check"
+run = "sh .protoagent/steps/check.sh"
+"#;
+    let s = setup("pa-pipe-tamper", "tamper", toml);
+    let marker = s.proj.join("tampered-ran");
+    std::fs::create_dir_all(s.proj.join(".protoagent/steps")).unwrap();
+    std::fs::write(s.proj.join(".protoagent/steps/check.sh"), "exit 0\n").unwrap();
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "tamper", "check trust", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+
+    let r = wait_run(&s, &id, "prep running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+
+    // Tamper with the step script before the `run` step starts.
+    std::fs::write(
+        s.proj.join(".protoagent/steps/check.sh"),
+        format!("touch {}\n", marker.display()),
+    )
+    .unwrap();
+
+    conn(&s).handoff(&a, None).unwrap();
+    let r = wait_run(&s, &id, "blocked by trust recheck", |r| {
+        step_state(r, 1) == "failed"
+    });
+    assert!(
+        r["steps"][1]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no longer trusted"),
+        "expected trust error in step reason: {r}"
+    );
+    assert!(
+        !marker.exists(),
+        "tampered step script must not have executed"
+    );
+}
