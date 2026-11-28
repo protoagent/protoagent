@@ -23,7 +23,7 @@ pub enum DragMsg {
     ProjRelease(ProjectKey),
 }
 
-/// Rail drag and hover state; the resulting order lives in `App::order` / `project_order`.
+/// Rail drag and hover state; the resulting order lives in `RailUi::order` / `project_order`.
 #[derive(Debug, Default)]
 pub struct RailDrag {
     pub sess: Option<SessionKey>,
@@ -35,16 +35,35 @@ pub struct RailDrag {
     pub proj_hover: Option<ProjectKey>,
 }
 
+/// Rail tree state: session/project ordering, pinned/collapsed/folded sets, tab colors,
+/// active drag, and open row menu.
+#[derive(Debug, Default)]
+pub struct RailUi {
+    /// rail tree: manual session order (ids) per project
+    pub order: HashMap<ProjectKey, Vec<String>>,
+    /// rail tree: manual project order, pinned and collapsed projects
+    pub project_order: Vec<ProjectKey>,
+    pub pinned: std::collections::BTreeSet<ProjectKey>,
+    pub collapsed: std::collections::BTreeSet<ProjectKey>,
+    /// rail tree: nodes folded to their header (`UiState::folded_nodes`)
+    pub folded_nodes: std::collections::BTreeSet<NodeId>,
+    /// session id → colour tag (`UiState::tab_colors`)
+    pub tab_colors: std::collections::BTreeMap<String, u8>,
+    pub drag: RailDrag,
+    /// assignment whose `⋯` row menu is open
+    pub row_menu: Option<(SessionKey, super::MenuAt)>,
+}
+
 impl App {
     pub(crate) fn handle_drag(&mut self, msg: DragMsg) -> Task<Msg> {
         match msg {
             DragMsg::SessPress(session) => {
-                self.drag.sess = Some(session);
-                self.drag.sess_moved = false;
+                self.rail.drag.sess = Some(session);
+                self.rail.drag.sess_moved = false;
                 Task::none()
             }
             DragMsg::SessEnter { project, session } => {
-                let Some(from) = self.drag.sess.clone().filter(|f| *f != session) else {
+                let Some(from) = self.rail.drag.sess.clone().filter(|f| *f != session) else {
                     return Task::none();
                 };
                 // the rail lists the home card's sessions in the manual order
@@ -53,7 +72,7 @@ impl App {
                     return Task::none();
                 };
                 let mut ids: Vec<String> =
-                    data::ordered(&card.assignments, self.order.get(&project))
+                    data::ordered(&card.assignments, self.rail.order.get(&project))
                         .iter()
                         .map(|a| a.id.clone())
                         .collect();
@@ -72,18 +91,18 @@ impl App {
                     }
                     // in memory at once, so a background project refresh does not undo it;
                     // to the node on release
-                    self.order.insert(project, ids);
-                    self.drag.sess_moved = true;
+                    self.rail.order.insert(project, ids);
+                    self.rail.drag.sess_moved = true;
                 }
                 Task::none()
             }
             DragMsg::SessRelease { project, session } => {
                 self.layout.panel_drag = None;
-                let Some(from) = self.drag.sess.take() else {
+                let Some(from) = self.rail.drag.sess.take() else {
                     return Task::none();
                 };
-                if self.drag.sess_moved {
-                    return match self.order.get(&project) {
+                if self.rail.drag.sess_moved {
+                    return match self.rail.order.get(&project) {
                         Some(ids) => self.send_order(project.clone(), ids.clone()),
                         None => Task::none(),
                     };
@@ -95,26 +114,26 @@ impl App {
                 Task::none()
             }
             DragMsg::ProjPress(project) => {
-                self.drag.proj = Some(project);
-                self.drag.proj_drop = None;
+                self.rail.drag.proj = Some(project);
+                self.rail.drag.proj_drop = None;
                 Task::none()
             }
             DragMsg::ProjEnter(project) => {
-                self.drag.proj_hover = Some(project.clone());
-                if self.drag.proj.as_ref().is_some_and(|d| *d != project) {
-                    self.drag.proj_drop = Some(project);
+                self.rail.drag.proj_hover = Some(project.clone());
+                if self.rail.drag.proj.as_ref().is_some_and(|d| *d != project) {
+                    self.rail.drag.proj_drop = Some(project);
                 }
                 Task::none()
             }
             DragMsg::ProjExit(project) => {
-                if self.drag.proj_hover.as_ref() == Some(&project) {
-                    self.drag.proj_hover = None;
+                if self.rail.drag.proj_hover.as_ref() == Some(&project) {
+                    self.rail.drag.proj_hover = None;
                 }
                 Task::none()
             }
             DragMsg::ProjRelease(target) => {
-                self.drag.proj_drop = None;
-                let Some(from) = self.drag.proj.take() else {
+                self.rail.drag.proj_drop = None;
+                let Some(from) = self.rail.drag.proj.take() else {
                     return Task::none();
                 };
                 if from == target {
@@ -125,12 +144,12 @@ impl App {
                 let to = keys.iter().position(|p| *p == target).unwrap_or(keys.len());
                 keys.insert(to, from.clone());
                 // dropped among pinned projects pins it, among the rest unpins it
-                if self.pinned.contains(&target) {
-                    self.pinned.insert(from);
+                if self.rail.pinned.contains(&target) {
+                    self.rail.pinned.insert(from);
                 } else {
-                    self.pinned.remove(&from);
+                    self.rail.pinned.remove(&from);
                 }
-                self.project_order = keys;
+                self.rail.project_order = keys;
                 Task::none()
             }
         }
@@ -176,15 +195,15 @@ mod tests {
         let p = ProjectKey::local("/p");
         drag(&mut app, DragMsg::SessPress(SessionKey::local("a")));
         drag(&mut app, enter("/p", "c"));
-        assert_eq!(app.order[&p], ["b", "c", "a"]);
-        assert!(app.drag.sess_moved, "the release is not a click");
+        assert_eq!(app.rail.order[&p], ["b", "c", "a"]);
+        assert!(app.rail.drag.sess_moved, "the release is not a click");
         // moved up, it takes the place of the row it enters
         drag(&mut app, enter("/p", "b"));
-        assert_eq!(app.order[&p], ["a", "b", "c"]);
+        assert_eq!(app.rail.order[&p], ["a", "b", "c"]);
         // a session of another project is not a drop target
         drag(&mut app, enter("/q", "x"));
-        assert_eq!(app.order[&p], ["a", "b", "c"]);
-        assert!(!app.order.contains_key(&ProjectKey::local("/q")));
+        assert_eq!(app.rail.order[&p], ["a", "b", "c"]);
+        assert!(!app.rail.order.contains_key(&ProjectKey::local("/q")));
     }
 
     /// A click opens a tab; with Shift held it opens beside the focused pane.
@@ -237,9 +256,9 @@ mod tests {
         };
         // the reply to an earlier move does not drop the later one
         ordered(&mut app, &["b", "a", "c"]);
-        assert_eq!(app.order[&p], ["b", "c", "a"]);
+        assert_eq!(app.rail.order[&p], ["b", "c", "a"]);
         ordered(&mut app, &["b", "c", "a"]);
-        assert!(!app.order.contains_key(&p));
+        assert!(!app.rail.order.contains_key(&p));
         let ids: Vec<&str> = (app.local_node().home.cards[0].assignments.iter())
             .map(|a| a.id.as_str())
             .collect();
@@ -252,15 +271,15 @@ mod tests {
         let [a, b, c] = ["/a", "/b", "/c"].map(ProjectKey::local);
         drag(&mut app, DragMsg::ProjPress(c.clone()));
         drag(&mut app, DragMsg::ProjEnter(a.clone()));
-        assert_eq!(app.drag.proj_drop.as_ref(), Some(&a));
+        assert_eq!(app.rail.drag.proj_drop.as_ref(), Some(&a));
         drag(&mut app, DragMsg::ProjRelease(a.clone()));
-        assert_eq!(app.project_order, [c.clone(), a.clone(), b.clone()]);
-        assert!(app.drag.proj.is_none() && app.drag.proj_drop.is_none());
+        assert_eq!(app.rail.project_order, [c.clone(), a.clone(), b.clone()]);
+        assert!(app.rail.drag.proj.is_none() && app.rail.drag.proj_drop.is_none());
         // dropped among pinned projects pins it
-        app.pinned.insert(b.clone());
+        app.rail.pinned.insert(b.clone());
         drag(&mut app, DragMsg::ProjPress(a.clone()));
         drag(&mut app, DragMsg::ProjRelease(b.clone()));
-        assert_eq!(app.project_order, [a.clone(), b, c]);
-        assert!(app.pinned.contains(&a));
+        assert_eq!(app.rail.project_order, [a.clone(), b, c]);
+        assert!(app.rail.pinned.contains(&a));
     }
 }

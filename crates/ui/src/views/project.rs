@@ -648,7 +648,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
     );
     let session = p.key().session(&a.id);
     let at = Some((session.clone(), crate::app::MenuAt::Row));
-    let menu_open = app.row_menu == at;
+    let menu_open = app.rail.row_menu == at;
     let more = crate::w::popover(
         icon_btn_s(
             components::ICON_MORE,

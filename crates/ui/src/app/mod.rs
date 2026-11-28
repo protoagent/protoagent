@@ -24,7 +24,7 @@ mod view;
 mod window;
 
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
-pub(crate) use drag::{DragMsg, RailDrag};
+pub(crate) use drag::{DragMsg, RailUi};
 pub(crate) use fleet::{AddNode, Dialog, FleetMsg, FleetUi, ADD_INPUT, NEW_INPUT};
 pub(crate) use gh::Gh;
 pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
@@ -38,5 +38,5 @@ pub(crate) use roles::{RoleMsg, RolesUi};
 pub(crate) use runs::{RunMsg, RunsUi};
 pub(crate) use sessions::{ensure_listed, ensure_unless_failed, step, SessionMsg};
 pub(crate) use term::TermMsg;
-pub(crate) use view::{MenuAt, ViewMsg};
+pub(crate) use view::{InspectorUi, MenuAt, ViewMsg};
 pub(crate) use window::WindowMsg;

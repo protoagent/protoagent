@@ -55,9 +55,9 @@ impl App {
                 l.panel_drag = side;
                 // the shell's mouse release: a project drag released outside any header is
                 // cancelled, a session drag ends (its order is saved on the next Tick)
-                self.drag.proj = None;
-                self.drag.proj_drop = None;
-                self.drag.sess = None;
+                self.rail.drag.proj = None;
+                self.rail.drag.proj_drop = None;
+                self.rail.drag.sess = None;
             }
         }
         Task::none()

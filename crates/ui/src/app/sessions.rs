@@ -128,7 +128,7 @@ impl App {
 
     /// The session's colour tag, if the user set one.
     pub(crate) fn tab_color(&self, session: &SessionKey) -> Option<u8> {
-        self.tab_colors.get(&session.id).copied()
+        self.rail.tab_colors.get(&session.id).copied()
     }
 
     /// Id of the session the rail highlights, if it belongs to `project`.
@@ -148,7 +148,7 @@ impl App {
     }
 
     /// Hands the manual order of `project` to its node, so every window of every machine lists
-    /// it so; until the node has it (an old daemon: for good), `self.order` keeps it.
+    /// it so; until the node has it (an old daemon: for good), `self.rail.order` keeps it.
     pub(crate) fn send_order(&self, project: ProjectKey, ids: Vec<String>) -> Task<Msg> {
         let d = Daemon::for_node(&project.node);
         let (path, sent) = (project.path.clone(), ids.clone());
@@ -258,13 +258,13 @@ impl App {
                     .cards
                     .iter()
                     .find(|c| c.key() == project)
-                    .map(|c| data::ordered(&c.assignments, self.order.get(&project)))
+                    .map(|c| data::ordered(&c.assignments, self.rail.order.get(&project)))
                     .unwrap_or_default()
                     .iter()
                     .map(|a| a.id.clone())
                     .collect();
                 let ids = place_after(ids, &session.id, after.as_deref());
-                self.order.insert(project.clone(), ids.clone());
+                self.rail.order.insert(project.clone(), ids.clone());
                 let send = self.send_order(project.clone(), ids);
                 Task::batch([
                     send,
@@ -273,7 +273,7 @@ impl App {
             }
             SessionMsg::Ordered { project, ids } => {
                 // a later drag is still on its way: its own reply drops it
-                if self.order.get(&project) != Some(&ids) {
+                if self.rail.order.get(&project) != Some(&ids) {
                     return Task::none();
                 }
                 let by_ids = |list: &mut Vec<Assignment>| {
@@ -287,7 +287,7 @@ impl App {
                 if let Some(p) = self.states.get_mut(&project) {
                     by_ids(&mut p.assignments);
                 }
-                self.order.remove(&project);
+                self.rail.order.remove(&project);
                 Task::none()
             }
             SessionMsg::Restart { project, session } => {
@@ -570,24 +570,24 @@ impl App {
                 self.refresh(&project)
             }
             SessionMsg::ToggleProject(project) => {
-                if !self.collapsed.remove(&project) {
-                    self.collapsed.insert(project);
+                if !self.rail.collapsed.remove(&project) {
+                    self.rail.collapsed.insert(project);
                 }
                 Task::none()
             }
             SessionMsg::PinProject(project) => {
-                if !self.pinned.remove(&project) {
-                    self.pinned.insert(project);
+                if !self.rail.pinned.remove(&project) {
+                    self.rail.pinned.insert(project);
                 }
                 Task::none()
             }
             SessionMsg::SetColor(session, c) => {
                 // shortcut: keyed by bare id, so equal ids on two nodes share a colour
                 match c {
-                    Some(c) => self.tab_colors.insert(session.id, c),
-                    None => self.tab_colors.remove(&session.id),
+                    Some(c) => self.rail.tab_colors.insert(session.id, c),
+                    None => self.rail.tab_colors.remove(&session.id),
                 };
-                self.row_menu = None;
+                self.rail.row_menu = None;
                 Task::none()
             }
             SessionMsg::Step(d) => {

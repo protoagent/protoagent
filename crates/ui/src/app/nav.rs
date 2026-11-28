@@ -87,7 +87,7 @@ impl App {
             }
             NavMsg::ProjectLoaded(mut state, navigate) => {
                 let key = state.key();
-                if let Some(ord) = self.order.get(&key) {
+                if let Some(ord) = self.rail.order.get(&key) {
                     // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
                     state
                         .assignments

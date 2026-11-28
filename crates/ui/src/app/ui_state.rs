@@ -26,14 +26,17 @@ impl App {
             },
             new_agent: ui.new_agent.clone(),
             launch: ui.launch.clone(),
-            order: (ui.order.iter())
-                .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
-                .collect(),
-            project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
-            pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
-            collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
-            folded_nodes: ui.folded_nodes.iter().map(|s| NodeId::new(s)).collect(),
-            tab_colors: ui.tab_colors.clone(),
+            rail: app::RailUi {
+                order: (ui.order.iter())
+                    .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
+                    .collect(),
+                project_order: ui.project_order.iter().map(ProjectKey::local).collect(),
+                pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
+                collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
+                folded_nodes: ui.folded_nodes.iter().map(|s| NodeId::new(s)).collect(),
+                tab_colors: ui.tab_colors.clone(),
+                ..Default::default()
+            },
             nodes,
             prefs,
             keys,
@@ -79,20 +82,21 @@ impl App {
             launch: self.launch.clone(),
             rail_w: self.layout.rail_w,
             insp_w: self.layout.insp_w,
-            order: (self.order.iter())
+            order: (self.rail.order.iter())
                 .filter(|(k, _)| k.node.is_local())
                 .map(|(k, ids)| (k.path.clone(), ids.clone()))
                 .collect(),
-            project_order: paths(&mut self.project_order.iter()),
-            pinned: paths(&mut self.pinned.iter()).into_iter().collect(),
-            collapsed: paths(&mut self.collapsed.iter()).into_iter().collect(),
+            project_order: paths(&mut self.rail.project_order.iter()),
+            pinned: paths(&mut self.rail.pinned.iter()).into_iter().collect(),
+            collapsed: paths(&mut self.rail.collapsed.iter()).into_iter().collect(),
             folded_nodes: self
+                .rail
                 .folded_nodes
                 .iter()
                 .map(|n| n.as_str().to_string())
                 .collect(),
             seen_ready: self.local().seen_ready.clone(),
-            tab_colors: self.tab_colors.clone(),
+            tab_colors: self.rail.tab_colors.clone(),
             prefs: self.prefs.clone(),
             ..self.saved.clone()
         };
@@ -132,7 +136,7 @@ impl App {
             !node.is_local() || project_exists(path)
         });
         // the order ui.json kept before the nodes did moves to the local node
-        for (project, ids) in &self.order {
+        for (project, ids) in &self.rail.order {
             tasks.push(self.send_order(project.clone(), ids.clone()));
         }
         let mut projects: Vec<ProjectKey> = Vec::new();

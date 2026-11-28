@@ -71,7 +71,7 @@ impl App {
                 modal_focus().chain(iced::widget::operation::select_all(modal::INPUT_ID))
             }
             ModalMsg::Rename { project, session } => {
-                self.row_menu = None;
+                self.rail.row_menu = None;
                 // the shown title, so editing starts from what the user sees
                 let name = (self.states.get(&project))
                     .and_then(|p| Some((p, p.assignments.iter().find(|a| a.id == session.id)?)))
@@ -85,7 +85,7 @@ impl App {
                 modal_focus().chain(iced::widget::operation::select_all(modal::INPUT_ID))
             }
             ModalMsg::Move { project, session } => {
-                self.row_menu = None;
+                self.rail.row_menu = None;
                 let Some(name) = self
                     .find(&session)
                     .map(|(p, a)| crate::views::session_label(p, a).0)

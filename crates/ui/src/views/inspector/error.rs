@@ -100,12 +100,12 @@ impl App {
             return Task::none();
         }
         let key = tail_key(p, a);
-        if !tail_stale(&self.insp_tail, &key, self.insp_tail_tries) {
+        if !tail_stale(&self.insp.tail, &key, self.insp.tail_tries) {
             return Task::none();
         }
         let (name, d) = (a.id.clone(), crate::Daemon::for_node(&p.key().node));
-        self.insp_tail_tries = next_tries(&self.insp_tail.0, &key, self.insp_tail_tries);
-        self.insp_tail = (key.clone(), Vec::new());
+        self.insp.tail_tries = next_tries(&self.insp.tail.0, &key, self.insp.tail_tries);
+        self.insp.tail = (key.clone(), Vec::new());
         crate::perform(
             move || {
                 d.with_conn_retry(|c| c.screen(&name, TAIL))

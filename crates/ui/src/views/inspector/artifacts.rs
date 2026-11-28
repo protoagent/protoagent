@@ -41,7 +41,7 @@ pub(super) fn artifacts<'a>(
     kinds.sort_by_key(|k| (kind_rank(k), *k));
     kinds.dedup();
     // a filter for a kind this session doesn't have shows everything
-    let filter = app.art_filter.as_deref().filter(|f| kinds.contains(f));
+    let filter = app.insp.art_filter.as_deref().filter(|f| kinds.contains(f));
     let show = |k: &str| filter.is_none_or(|f| f == k);
 
     let mut col = column![].spacing(SP2);
@@ -109,8 +109,8 @@ pub(super) fn artifacts<'a>(
         col = col.push(chips.wrap());
     }
     if state == SessionState::Error {
-        let lines = if app.insp_tail.0 == tail_key(p, a) {
-            app.insp_tail.1.clone()
+        let lines = if app.insp.tail.0 == tail_key(p, a) {
+            app.insp.tail.1.clone()
         } else {
             Vec::new()
         };
