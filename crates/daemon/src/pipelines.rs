@@ -493,14 +493,14 @@ fn delete_run_files(
         {
             if seen.insert(a.clone()) {
                 if let Err(e) = m.assignment_delete(&run.workdir, &a) {
-                    eprintln!("[engine] delete step {a}: {e:#}");
+                    dwarn!("engine", "delete step {a}: {e:#}");
                 }
             }
         }
     }
     if let Some(a) = extra_assignment.filter(|a| seen.insert(a.clone())) {
         if let Err(e) = m.assignment_delete(&run.workdir, &a) {
-            eprintln!("[engine] delete step {a}: {e:#}");
+            dwarn!("engine", "delete step {a}: {e:#}");
         }
     }
     let (worktree, branch) = if !run.worktree.is_empty() {
@@ -518,7 +518,7 @@ fn delete_run_files(
             ..Default::default()
         };
         if let Err(e) = crate::assignments::remove_worktree(&a) {
-            eprintln!("[engine] run {}: worktree {worktree} kept: {e:#}", run.id);
+            dwarn!("engine", "run {}: worktree {worktree} kept: {e:#}", run.id);
         }
     }
     let dir = path
@@ -646,7 +646,7 @@ impl Engine {
                     if info.is_ok_and(|i| i.status == Status::Stopped && i.exit_code == -1) {
                         let (wd, a) = (run.workdir.clone(), assignment.clone());
                         if let Err(e) = self.m.assignment_open(&wd, &a) {
-                            eprintln!("[engine] reopen {a}: {e:#}");
+                            dwarn!("engine", "reopen {a}: {e:#}");
                         }
                     }
                 }
@@ -759,7 +759,7 @@ impl Engine {
                 .map_err(anyhow::Error::from)
                 .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
             if let Err(e) = res {
-                eprintln!("[engine] write {}: {e:#}", path.display());
+                dwarn!("engine", "write {}: {e:#}", path.display());
             }
         }
     }
@@ -771,7 +771,7 @@ impl Engine {
             .map_err(anyhow::Error::from)
             .and_then(|d| protoagent_core::paths::atomic_write(&self.runs_json, &d));
         if let Err(e) = res {
-            eprintln!("[engine] write runs.json: {e:#}");
+            dwarn!("engine", "write runs.json: {e:#}");
         }
     }
 
@@ -785,7 +785,7 @@ impl Engine {
             .map_err(anyhow::Error::from)
             .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
         if let Err(e) = res {
-            eprintln!("[engine] write {}: {e:#}", path.display());
+            dwarn!("engine", "write {}: {e:#}", path.display());
         }
     }
 
@@ -797,14 +797,14 @@ impl Engine {
             match act {
                 Action::Notify(text) => {
                     if let Some(run) = self.active.get(path) {
-                        eprintln!("[engine] {}: {text}", run.id);
+                        dinfo!("engine", "{}: {text}", run.id);
                     }
                 }
                 Action::Stop { assignment } => self.dispatch_stop(assignment),
                 Action::Input { assignment, text } => self.exec_input(path, assignment, text),
                 Action::WriteFeedback { .. } if !self.in_flight.contains_key(path) => {
                     if let Err(e) = self.exec_write_feedback(path, act) {
-                        eprintln!("[engine] {}: {e:#}", path.display());
+                        dwarn!("engine", "{}: {e:#}", path.display());
                         let reason = format!("{e:#}");
                         self.feed(
                             path,
@@ -828,7 +828,7 @@ impl Engine {
                                 match rest {
                                     Action::Notify(text) => {
                                         if let Some(run) = self.active.get(path) {
-                                            eprintln!("[engine] {}: {text}", run.id);
+                                            dinfo!("engine", "{}: {text}", run.id);
                                         }
                                     }
                                     Action::Stop { assignment } => stops.push(assignment),
@@ -883,7 +883,7 @@ impl Engine {
             assignment: assignment.clone(),
         }) {
             // never drop a Stop silently if the cleanup queue is saturated
-            eprintln!("[engine] cleanup queue full for stop {assignment}: {e}");
+            dwarn!("engine", "cleanup queue full for stop {assignment}: {e}");
             let m = Arc::clone(&self.m);
             let _ = std::thread::Builder::new()
                 .name(format!("engine-stop-{assignment}"))
@@ -1007,7 +1007,7 @@ impl Engine {
             _ => return StartOutcome::Skipped,
         };
         if let Err(e) = self.steps.send(job) {
-            eprintln!("[engine] {}: step worker queue: {e}", path.display());
+            dwarn!("engine", "{}: step worker queue: {e}", path.display());
             self.feed(
                 path,
                 Event::Blocked {
@@ -1052,7 +1052,7 @@ impl Engine {
                             self.dispatch_delete(path, reply, None, None);
                             return;
                         }
-                        eprintln!("[engine] {}: {e:#}", path.display());
+                        dwarn!("engine", "{}: {e:#}", path.display());
                         self.feed(
                             &path,
                             Event::Blocked {
@@ -1095,7 +1095,7 @@ impl Engine {
                             self.dispatch_delete(path, reply, None, None);
                             return;
                         }
-                        eprintln!("[engine] {}: {e:#}", path.display());
+                        dwarn!("engine", "{}: {e:#}", path.display());
                         self.feed(
                             &path,
                             Event::Blocked {
@@ -1149,7 +1149,7 @@ impl Engine {
                             self.dispatch_delete(path, reply, Some(assignment), None);
                             return;
                         }
-                        eprintln!("[engine] {}: {e:#}", path.display());
+                        dwarn!("engine", "{}: {e:#}", path.display());
                         self.feed(
                             &path,
                             Event::Blocked {

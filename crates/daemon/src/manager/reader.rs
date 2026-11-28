@@ -99,8 +99,9 @@ impl Manager {
                             if (bell || note.is_some())
                                 && session.on_turn(Event::Bell(note.clone().unwrap_or_default()))
                             {
-                                eprintln!(
-                                    "[state] {}: waiting by {}",
+                                ddebug!(
+                                    "state",
+                                    "{}: waiting by {}",
                                     session.name,
                                     if bell { "BEL" } else { "OSC notification" }
                                 );

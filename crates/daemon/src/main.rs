@@ -4,7 +4,11 @@ fn main() {
         return;
     }
     if let Err(e) = protoagent_daemon::run_daemon() {
-        eprintln!("protoagentd: {e:#}");
+        protoagent_daemon::dlog::emit(
+            protoagent_daemon::dlog::Level::Error,
+            "daemon",
+            format_args!("protoagentd: {e:#}"),
+        );
         std::process::exit(1);
     }
 }

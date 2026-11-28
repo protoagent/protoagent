@@ -67,7 +67,7 @@ impl RotatingLog {
                 Ok(()) => self.open_failed = false,
                 Err(e) => {
                     if !std::mem::replace(&mut self.open_failed, true) {
-                        eprintln!("[daemon] log open {}: {e}", self.base.display());
+                        dwarn!("daemon", "log open {}: {e}", self.base.display());
                     }
                     return;
                 }

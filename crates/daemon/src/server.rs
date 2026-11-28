@@ -73,7 +73,8 @@ pub fn run() -> anyhow::Result<()> {
             manager.start_engine();
         });
     }
-    eprintln!(
+    dinfo!(
+        "daemon",
         "protoagentd {} listening on {}",
         protoagent_protocol::VERSION,
         sock.display()
@@ -89,7 +90,7 @@ pub fn run() -> anyhow::Result<()> {
             ])
             .expect("signals");
             if let Some(sig) = signals.forever().next() {
-                eprintln!("protoagentd: signal {sig}, stopping sessions");
+                dinfo!("daemon", "signal {sig}, stopping sessions");
                 // снимок с running → следующий старт поднимет их (resume-on-start)
                 manager.reg.persist_now();
                 manager.shutdown.store(true, Ordering::SeqCst);
@@ -115,7 +116,7 @@ pub fn run() -> anyhow::Result<()> {
                     .spawn(move || serve(manager, s))
                     .ok();
             }
-            Err(e) => eprintln!("accept: {e}"),
+            Err(e) => dwarn!("daemon", "accept: {e}"),
         }
     }
     Ok(())
@@ -235,7 +236,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Stop { name } => wrap_ok(manager.user_stop(&name)),
         Request::Halt { on } => {
             let r = manager.halt(on);
-            eprintln!("[daemon] halt {on}: {}", outcome(&r));
+            dinfo!("daemon", "halt {on}: {}", outcome(&r));
             wrap_ok(r)
         }
         Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
@@ -259,7 +260,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => {
             let r = manager.restart(&name, profile);
-            eprintln!("[daemon] restart {name}: {}", outcome(&r));
+            dinfo!("daemon", "restart {name}: {}", outcome(&r));
             wrap_ok(r)
         }
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
@@ -275,7 +276,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::AssignmentOpen { workdir, key } => {
             let r = manager.assignment_open(&workdir, &key);
             // a UI Restart arrives here; without this line a lost click is invisible
-            eprintln!("[daemon] open {key} in {workdir}: {}", outcome(&r));
+            dinfo!("daemon", "open {key} in {workdir}: {}", outcome(&r));
             wrap_assignment(manager, r)
         }
         Request::AssignmentUpdate {
@@ -374,7 +375,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::MovePlan { workdir, key } => answer(manager.move_plan(&workdir, &key)),
         Request::MoveExport { workdir, key, to } => {
             let r = manager.move_export(&workdir, &key, &to);
-            eprintln!("[daemon] move {key} in {workdir} to {to}: {}", outcome(&r));
+            dinfo!("daemon", "move {key} in {workdir} to {to}: {}", outcome(&r));
             manager.reg.projects_changed();
             answer(r)
         }
@@ -387,7 +388,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         } => wrap_ok(manager.move_write(&token, &name, off, &data)),
         Request::MoveImport { workdir, package } => {
             let r = manager.move_import(&workdir, package);
-            eprintln!("[daemon] move into {workdir}: {}", outcome(&r));
+            dinfo!("daemon", "move into {workdir}: {}", outcome(&r));
             wrap_assignment(manager, r)
         }
         Request::RoleSave { workdir, role } => {

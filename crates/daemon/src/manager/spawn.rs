@@ -191,7 +191,7 @@ impl Manager {
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("[daemon] {name}: discovery thread did not start: {e}");
+            dwarn!("daemon", "{name}: discovery thread did not start: {e}");
         }
     }
 }

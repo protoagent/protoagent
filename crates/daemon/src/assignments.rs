@@ -222,9 +222,11 @@ impl Manager {
         let _guard = self.assign_lock.lock().unwrap();
         let mut gone = store.delete(&a.id)?;
         match kept {
-            Some(why) => eprintln!(
-                "[daemon] assignment {}: worktree {} kept: {why:#}",
-                a.id, a.worktree
+            Some(why) => dwarn!(
+                "daemon",
+                "assignment {}: worktree {} kept: {why:#}",
+                a.id,
+                a.worktree
             ),
             None if a.run.is_empty() => gone.worktree.clear(),
             None => {}
