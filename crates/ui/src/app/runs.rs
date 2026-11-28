@@ -93,8 +93,7 @@ impl App {
                 let what = format!("{verb:?} run {run}").to_lowercase();
                 perform(
                     move || {
-                        d.connect()?
-                            .run_action(&project.path, &run, verb, &reason)
+                        d.with_conn(|c| c.run_action(&project.path, &run, verb, &reason))
                             .map(|_| what)
                     },
                     |r| done(r, None),
@@ -119,8 +118,7 @@ impl App {
                 let d = Daemon::for_node(&project.node);
                 perform(
                     move || {
-                        d.connect()?
-                            .run_delete(&project.path, &run)
+                        d.with_conn(|c| c.run_delete(&project.path, &run))
                             .map(|_| format!("deleted run {run} with its step sessions"))
                     },
                     |r| done(r, None),
@@ -152,9 +150,7 @@ impl App {
                 let headless = self.prefs.headless_steps;
                 perform(
                     move || {
-                        let r = d
-                            .connect()
-                            .and_then(|mut c| c.run_start(&path, &name, &task, trust, headless));
+                        let r = d.with_conn(|c| c.run_start(&path, &name, &task, trust, headless));
                         match r {
                             Ok(v) => Ok(v["id"].as_str().unwrap_or_default().to_string()),
                             Err(e) => Err((
@@ -291,8 +287,7 @@ impl App {
         perform(
             move || {
                 let lines = d
-                    .connect()
-                    .and_then(|mut c| c.screen(&id, TAIL))
+                    .with_conn_retry(|c| c.screen(&id, TAIL))
                     .map(views::tail_lines)
                     // an old daemon or a session it no longer holds: no tail
                     .unwrap_or_default();

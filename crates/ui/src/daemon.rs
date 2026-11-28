@@ -11,14 +11,61 @@ use anyhow::{bail, Context, Result};
 use protoagent_core::client::daemon::DaemonBuild;
 use protoagent_core::client::tunnel::Tunnel;
 use protoagent_protocol::client::{self, Connection};
+use protoagent_protocol::DaemonError;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Max idle control connections kept per node and how long an idle one may stay pooled.
+const POOL_MAX_PER_NODE: usize = 4;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+
+struct Pooled {
+    conn: Connection,
+    at: Instant,
+}
 
 /// The tunnels of the remote nodes this window holds.
 static TUNNELS: Mutex<BTreeMap<NodeId, Arc<Tunnel>>> = Mutex::new(BTreeMap::new());
+/// Idle control connections per node, reused across `Task::perform` RPCs.
+static POOL: Mutex<BTreeMap<NodeId, Vec<Pooled>>> = Mutex::new(BTreeMap::new());
+
+fn take_pooled(node: &NodeId) -> Option<Connection> {
+    let mut pool = POOL.lock().unwrap();
+    let list = pool.get_mut(node)?;
+    while let Some(p) = list.pop() {
+        if p.at.elapsed() < POOL_IDLE_TTL {
+            return Some(p.conn);
+        }
+    }
+    None
+}
+
+fn put_pooled(node: &NodeId, conn: Connection) {
+    if !node.is_local() && !reachable(node) {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap();
+    let list = pool.entry(node.clone()).or_default();
+    list.retain(|p| p.at.elapsed() < POOL_IDLE_TTL);
+    if list.len() < POOL_MAX_PER_NODE {
+        list.push(Pooled {
+            conn,
+            at: Instant::now(),
+        });
+    }
+}
+
+/// Drops any pooled control connections for `node` (after a daemon restart or tunnel drop).
+pub fn clear_pool(node: &NodeId) {
+    POOL.lock().unwrap().remove(node);
+}
 
 /// Starts holding `node`'s tunnel, or (None) drops it: its ssh ends with the last user.
 pub fn set_tunnel(node: &NodeId, t: Option<Tunnel>) {
+    if t.is_none() {
+        clear_pool(node);
+    }
     let mut m = TUNNELS.lock().unwrap();
     match t {
         Some(t) => m.insert(node.clone(), Arc::new(t)),
@@ -29,6 +76,7 @@ pub fn set_tunnel(node: &NodeId, t: Option<Tunnel>) {
 /// Ends every tunnel (their ssh processes with them) before the window exits: statics are
 /// not dropped at exit, and an orphaned `ssh -N` would outlive the window.
 pub fn drop_tunnels() {
+    POOL.lock().unwrap().clear();
     let all = std::mem::take(&mut *TUNNELS.lock().unwrap());
     drop(all);
 }
@@ -75,12 +123,57 @@ impl Daemon {
             .connect()
     }
 
-    /// Connects to the running daemon; does not start it.
+    /// Connects to the running daemon; does not start it. Prefer [`Self::with_conn`] for
+    /// request/response RPCs; keep `connect()` for dedicated streams (`watch`, `attach`).
     pub fn connect(&self) -> Result<Connection> {
         if !self.node.is_local() {
             return self.remote();
         }
         Connection::connect()
+    }
+
+    /// Runs `f` on a pooled control connection if one is idle, else opens a fresh one.
+    /// Healthy connections (including `DaemonError` replies) return to the pool; transport
+    /// errors drop the connection so the next call reconnects.
+    pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut f = Some(f);
+        self.with_conn_inner(false, || self.connect(), |c| (f.take().unwrap())(c))
+    }
+
+    /// Like [`Self::with_conn`] for read-only / idempotent calls: if a pooled connection fails
+    /// with a transport error (stale after an external daemon restart or tunnel bounce),
+    /// discards it and retries once on a fresh connection.
+    pub fn with_conn_retry<T>(&self, f: impl FnMut(&mut Connection) -> Result<T>) -> Result<T> {
+        self.with_conn_inner(true, || self.connect(), f)
+    }
+
+    fn with_conn_inner<T>(
+        &self,
+        retry: bool,
+        open: impl Fn() -> Result<Connection>,
+        mut f: impl FnMut(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(mut conn) = take_pooled(&self.node) {
+            let res = f(&mut conn);
+            match &res {
+                Ok(_) => {
+                    put_pooled(&self.node, conn);
+                    return res;
+                }
+                Err(e) if e.is::<DaemonError>() => {
+                    put_pooled(&self.node, conn);
+                    return res;
+                }
+                Err(_) if retry => {} // drop stale pooled conn and retry once below
+                Err(_) => return res,
+            }
+        }
+        let mut conn = open()?;
+        let res = f(&mut conn);
+        if res.is_ok() || res.as_ref().is_err_and(|e| e.is::<DaemonError>()) {
+            put_pooled(&self.node, conn);
+        }
+        res
     }
 
     /// Connects, starting the local daemon if it is down. A node's tunnel starts its daemon
@@ -97,12 +190,17 @@ impl Daemon {
         if !self.node.is_local() {
             return Ok((self.remote()?, DaemonBuild::Current));
         }
-        protoagent_core::client::daemon::connect_fresh()
+        let (conn, build) = protoagent_core::client::daemon::connect_fresh()?;
+        if build == DaemonBuild::Updated {
+            clear_pool(&self.node);
+        }
+        Ok((conn, build))
     }
 
     /// Restarts the daemon; running sessions resume with the same id. A node's daemon is
     /// restarted over ssh, then reached through the tunnel again.
     pub fn restart(&self) -> Result<Connection> {
+        clear_pool(&self.node);
         if self.node.is_local() {
             return client::restart_daemon();
         }
@@ -152,5 +250,126 @@ mod tests {
         );
         // and typing into its panes is dropped, the local node's is not
         assert!(!reachable(&NodeId::new("box")) && reachable(&NodeId::local()));
+    }
+
+    /// Starts a minimal wire-v2 server on a temp Unix socket. `drop_after` closes the accepted
+    /// stream after handling that many requests on it (simulating a daemon restart / EOF).
+    fn fake_server(
+        sock: &std::path::Path,
+        drop_after: usize,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use protoagent_protocol::{
+            read_frame, read_json, write_json, Hello, HelloAck, Response, WireRequest,
+            PROTO_VERSION,
+        };
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _ = std::fs::remove_file(sock);
+        let listener = UnixListener::bind(sock).expect("bind fake daemon sock");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let Ok(hello) = read_json::<_, Hello>(&mut s) else {
+                    continue;
+                };
+                if hello.client == "stop" {
+                    break;
+                }
+                let _ = write_json(
+                    &mut s,
+                    &HelloAck {
+                        proto: PROTO_VERSION,
+                        server: "fake".into(),
+                    },
+                );
+                for n in 0..drop_after {
+                    let Ok((_bin, payload)) = read_frame(&mut s) else {
+                        break;
+                    };
+                    let Ok(req) = serde_json::from_slice::<WireRequest>(&payload) else {
+                        break;
+                    };
+                    let resp = match req.action {
+                        protoagent_protocol::Request::Delete { .. } => Response {
+                            id: req.id,
+                            ok: false,
+                            error: Some("not found".into()),
+                            code: Some(protoagent_protocol::ERR_NOT_FOUND.into()),
+                            ..Default::default()
+                        },
+                        _ => Response {
+                            id: req.id,
+                            ok: true,
+                            data: Some(serde_json::json!(n)),
+                            ..Default::default()
+                        },
+                    };
+                    if write_json(&mut s, &resp).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (accepts, handle)
+    }
+
+    #[test]
+    fn pooled_connections_are_reused_keep_daemon_errors_and_retry_on_eof() {
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!("pa-ui-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let (accepts, server) = fake_server(&sock, 2);
+
+        // use a local-like key dedicated to this test so parallel tests never touch it
+        let d = Daemon::for_node(&NodeId::local());
+        clear_pool(d.node());
+        let open = || Connection::connect_to(&sock);
+
+        // 1. two calls reuse one accepted connection
+        let v1 = d
+            .with_conn_inner(true, open, |c| c.call(&protoagent_protocol::Request::List))
+            .unwrap();
+        assert_eq!(v1.data, Some(serde_json::json!(0)));
+        // 2. a DaemonError keeps the healthy connection in the pool (no retry, no extra accept)
+        let err = d
+            .with_conn_inner(true, open, |c| c.delete("missing"))
+            .unwrap_err();
+        assert!(protoagent_protocol::is_not_found(&err));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 3. after 2 requests the fake server closes the stream; with_conn_retry drops the stale
+        //    pooled connection and transparently retries on a fresh one
+        let v2 = d
+            .with_conn_inner(true, open, |c| c.call(&protoagent_protocol::Request::List))
+            .unwrap();
+        assert_eq!(v2.data, Some(serde_json::json!(0)));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        clear_pool(d.node());
+        assert!(take_pooled(d.node()).is_none());
+
+        // shut down fake server
+        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock) {
+            let _ = protoagent_protocol::write_json(
+                &mut s,
+                &protoagent_protocol::Hello {
+                    proto: protoagent_protocol::PROTO_VERSION,
+                    client: "stop".into(),
+                    auth: None,
+                },
+            );
+        }
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

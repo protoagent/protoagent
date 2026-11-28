@@ -127,11 +127,12 @@ pub struct Sync {
 /// One poll of a node for its screen: latency of a Health round trip and the machine gauges
 /// (None from a daemon without `machine`: the screen then shows facts only).
 pub fn poll(d: &Daemon) -> anyhow::Result<(u64, Option<Machine>)> {
-    let mut c = d.connect()?;
-    let t0 = Instant::now();
-    c.call(&protoagent_protocol::Request::Health)?;
-    let ms = t0.elapsed().as_millis() as u64;
-    Ok((ms, protoagent_core::client::daemon::machine(&mut c).ok()))
+    d.with_conn_retry(|c| {
+        let t0 = Instant::now();
+        c.call(&protoagent_protocol::Request::Health)?;
+        let ms = t0.elapsed().as_millis() as u64;
+        Ok((ms, protoagent_core::client::daemon::machine(c).ok()))
+    })
 }
 
 /// This machine's host name for the rail's node header, read once: the rail shows it every

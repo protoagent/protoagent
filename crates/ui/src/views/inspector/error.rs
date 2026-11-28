@@ -108,8 +108,7 @@ impl App {
         self.insp_tail = (key.clone(), Vec::new());
         crate::perform(
             move || {
-                d.connect()
-                    .and_then(|mut c| c.screen(&name, TAIL))
+                d.with_conn_retry(|c| c.screen(&name, TAIL))
                     .map(tail_lines)
                     // an old daemon or a session it no longer holds: no tail
                     .unwrap_or_default()

@@ -225,9 +225,7 @@ impl App {
 
 /// One call to the daemon, its error as text.
 fn call<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
-    d.connect()
-        .and_then(|mut c| f(&mut c))
-        .map_err(|e| format!("{e:#}"))
+    d.with_conn(f).map_err(|e| format!("{e:#}"))
 }
 
 /// The node fetches the failed job's log; its tail is typed into session `id`, then Enter.
@@ -237,13 +235,16 @@ fn send_log(d: &Daemon, url: &str, id: &str) -> Result<String, String> {
     })?;
     let text = format!("CI job {job} failed on {url}. Last lines of its log:\n{tail}\n");
     let e = |x: anyhow::Error| format!("{x:#}");
-    let mut conn = d.connect().map_err(e)?;
-    // shortcut: always bracketed, the session may have no open terminal to ask; without it
-    // every log line would be submitted on its own
-    conn.input(id, &paste_bytes(&text, true)).map_err(e)?;
-    // Enter as its own write, or the TUI takes it as part of the paste
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    conn.input(id, b"\r").map_err(e)?;
+    d.with_conn(|conn| {
+        // shortcut: always bracketed, the session may have no open terminal to ask; without it
+        // every log line would be submitted on its own
+        conn.input(id, &paste_bytes(&text, true))?;
+        // Enter as its own write, or the TUI takes it as part of the paste
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        conn.input(id, b"\r")?;
+        Ok(())
+    })
+    .map_err(e)?;
     Ok(format!("sent CI log of job {job} to the agent"))
 }
 

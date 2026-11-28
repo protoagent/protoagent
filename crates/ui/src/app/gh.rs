@@ -211,10 +211,7 @@ impl App {
         let (d, node) = (Daemon::for_node(node), node.clone());
         perform(
             move || {
-                d.connect()
-                    .and_then(|mut c| {
-                        protoagent_core::client::daemon::github(&mut c, urls, heads, focused)
-                    })
+                d.with_conn(|c| protoagent_core::client::daemon::github(c, urls, heads, focused))
                     .map_err(|e| format!("{e:#}"))
             },
             move |r| Msg::GhNode(node, Box::new(r)),
@@ -243,8 +240,7 @@ impl App {
         let (d, node) = (Daemon::for_node(node), node.clone());
         perform(
             move || {
-                d.connect()
-                    .and_then(|mut c| protoagent_core::client::daemon::linear(&mut c, items))
+                d.with_conn(|c| protoagent_core::client::daemon::linear(c, items))
                     .map_err(|e| format!("{e:#}"))
             },
             move |r| Msg::LinearNode(node, Box::new(r)),
