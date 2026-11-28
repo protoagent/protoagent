@@ -289,11 +289,18 @@ const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600
 /// reads it too, to tell clients when a live session's artifacts change.
 pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
     // (mtime, size) per file: an append in the same mtime tick still changes the size
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
-    type Cache = HashMap<std::path::PathBuf, (Stamps, Transcript, Vec<Artifact>, Instant)>;
-    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    struct Entry {
+        seen: Stamps,
+        transcript: Transcript,
+        arts: Vec<Artifact>,
+        used: Instant,
+    }
+    type Cache = HashMap<std::path::PathBuf, Arc<Mutex<Entry>>>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let stamps: Stamps = crate::extract::transcript_files(path)
         .iter()
         .map(|p| {
@@ -302,25 +309,33 @@ pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Ar
         })
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
-    let mut cache = CACHE.lock().unwrap();
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if !cache.contains_key(path) {
-        cache.retain(|_, e| e.3.elapsed() < TRANSCRIPT_IDLE);
+    let entry = {
+        // hold the global map lock only for lookup/insert/eviction; disk IO and parsing run under
+        // the per-path mutex so different sessions never block each other
+        let mut cache = CACHE.lock().unwrap();
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if !cache.contains_key(path) {
+            cache.retain(|_, e| {
+                e.try_lock()
+                    .map_or(true, |g| g.used.elapsed() < TRANSCRIPT_IDLE)
+            });
+        }
+        Arc::clone(cache.entry(path.to_path_buf()).or_insert_with(|| {
+            Arc::new(Mutex::new(Entry {
+                seen: Stamps::new(),
+                transcript: Transcript::default(),
+                arts: Vec::new(),
+                used: Instant::now(),
+            }))
+        }))
+    };
+    let mut e = entry.lock().unwrap();
+    e.used = Instant::now();
+    if e.seen != stamps {
+        e.arts = e.transcript.update(path);
+        e.seen = stamps;
     }
-    let (seen, t, arts, used) = cache.entry(path.to_path_buf()).or_insert_with(|| {
-        (
-            Stamps::new(),
-            Transcript::default(),
-            Vec::new(),
-            Instant::now(),
-        )
-    });
-    *used = Instant::now();
-    if *seen != stamps {
-        *arts = t.update(path);
-        *seen = stamps;
-    }
-    Some(arts.clone())
+    Some(e.arts.clone())
 }
 
 /// The sessions of the project at `path` whose summary is due (`summary::due`): a Claude
@@ -372,11 +387,17 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::acti
 /// a client shows the tab; read past an offset like `extract::Transcript` if that shows up.
 fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> {
     use crate::activity::Activity;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
     // (mtime, size) of the main file and each subagent's: a subagent writes only its own
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
-    type Cache = HashMap<std::path::PathBuf, (Stamps, Activity, Instant)>;
-    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    struct Entry {
+        seen: Stamps,
+        feed: Option<Activity>,
+        used: Instant,
+    }
+    type Cache = HashMap<std::path::PathBuf, Arc<Mutex<Entry>>>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let files = crate::extract::transcript_files(path);
     let stamps: Stamps = files
         .iter()
@@ -386,18 +407,35 @@ fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> 
         })
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
-    let mut cache = CACHE.lock().unwrap();
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some((seen, feed, used)) = cache.get_mut(path) {
-        if *seen == stamps {
-            *used = Instant::now();
+    let entry = {
+        // release the global map lock before reading/parsing the transcript
+        let mut cache = CACHE.lock().unwrap();
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if !cache.contains_key(path) {
+            cache.retain(|_, e| {
+                e.try_lock()
+                    .map_or(true, |g| g.used.elapsed() < TRANSCRIPT_IDLE)
+            });
+        }
+        Arc::clone(cache.entry(path.to_path_buf()).or_insert_with(|| {
+            Arc::new(Mutex::new(Entry {
+                seen: Stamps::new(),
+                feed: None,
+                used: Instant::now(),
+            }))
+        }))
+    };
+    let mut e = entry.lock().unwrap();
+    e.used = Instant::now();
+    if e.seen == stamps {
+        if let Some(feed) = &e.feed {
             return Some(feed.clone());
         }
     }
-    cache.retain(|_, e| e.2.elapsed() < TRANSCRIPT_IDLE);
     let mut feed = crate::activity::read(&std::fs::read_to_string(path).ok()?);
     feed.subagents = crate::activity::subagents(path);
-    cache.insert(path.to_path_buf(), (stamps, feed.clone(), Instant::now()));
+    e.seen = stamps;
+    e.feed = Some(feed.clone());
     Some(feed)
 }
 

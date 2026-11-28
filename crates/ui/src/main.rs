@@ -331,8 +331,8 @@ impl Default for App {
 }
 
 fn hms() -> String {
-    let tm = data::local_tm(data::now_secs());
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let (h, m, s) = data::local_hms(data::now_secs());
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn perform<T: Send + 'static>(

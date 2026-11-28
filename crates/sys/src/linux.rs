@@ -126,6 +126,30 @@ pub fn become_subreaper() -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Whether this OS exposes `/proc` (used for Linux cgroup scope lookups).
+pub const HAS_PROCFS: bool = true;
+
+/// Opens `ssh -- <host>` in an interactive terminal window (reaped off-thread).
+pub fn open_ssh_terminal(host: &str) -> std::io::Result<()> {
+    let tries: [(&str, &[&str]); 4] = [
+        ("x-terminal-emulator", &["-e", "ssh", "--"]),
+        ("gnome-terminal", &["--", "ssh", "--"]),
+        ("konsole", &["-e", "ssh", "--"]),
+        ("xterm", &["-e", "ssh", "--"]),
+    ];
+    for (bin, args) in tries {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args).arg(host);
+        if crate::spawn_detached(&mut cmd).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("no terminal found: run `ssh {host}` yourself"),
+    ))
+}
+
 pub fn open_url(url: &str) -> std::io::Result<()> {
     crate::spawn_detached(std::process::Command::new("xdg-open").arg(url))
 }

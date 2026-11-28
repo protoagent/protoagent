@@ -364,11 +364,7 @@ impl Engine {
                 continue;
             };
             // a few fields, not a clone of the whole `SessionInfo`
-            let state = self.m.reg.get(assignment).map(|s| {
-                let (idle, waiting) = s.idle_waiting();
-                let i = s.info.lock().unwrap();
-                (i.status, idle, waiting, i.exit_code)
-            });
+            let state = self.m.reg.get(assignment).map(|s| s.step_state());
             let ev = match state {
                 Ok((status, idle, waiting, exit_code)) => Event::Session {
                     assignment: assignment.clone(),

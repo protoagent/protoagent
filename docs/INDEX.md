@@ -88,4 +88,4 @@ scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --comp
 ./scripts/install.sh                 # release-сборка и установка
 ```
 
-GitHub CI не запускается — проверки только локально.
+GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets` и `cargo test --workspace` на Linux и macOS.

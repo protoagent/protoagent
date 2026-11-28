@@ -39,7 +39,7 @@ Unix-сокет (`~/.protoagent/daemon.sock` и тестовые `$TMPDIR/pa-*/d
 
 Весь OS-зависимый код процессов и системных вызовов: `src/linux.rs`, `src/macos.rs`, `src/lib.rs`
 реэкспортирует нужный. `#[cfg(target_os)]` вне `sys` — только UI (`application_id` Wayland и
-`shell_env` в `main.rs`, `rfd` и диалог папки, `fleet::open_shell` через `osascript`) и один тест
+`shell_env` в `main.rs`, `rfd` и диалог папки, клавиши/шрифт) и один тест
 `core_tests.rs`. Отдельный крейт, а не модуль `core`: он нужен и `protocol`,
 который ниже `core` в графе (`protocol` ← `core` ← `daemon`/`cli`/`ui`). Трейта нет — в
 каждой сборке ровно одна реализация, свободные функции с одинаковой сигнатурой.
@@ -59,7 +59,10 @@ pub fn processes() -> Vec<ProcInfo>                // один проход: sta
 pub fn session_members(sid: i32) -> Vec<i32>       // sid-sweep при stop и выходе лидера
 pub fn peek_exited() -> std::io::Result<Option<i32>> // waitid(P_ALL, WEXITED|WNOWAIT), без reap
 pub fn uid() -> u32;  pub fn cores() -> u32;  pub fn disk_usage(path) -> (u64, u64)
+pub fn hostname() -> Option<String>;  pub fn local_hms(unix_secs: i64) -> (i32, i32, i32)
+pub fn send_sigterm(pid: i32) -> bool
 // по ОС (linux.rs / macos.rs)
+pub const HAS_PROCFS: bool                         // Linux: true, macOS: false
 pub fn pids() -> Vec<i32>
 pub fn proc_info(pid: i32) -> Option<ProcInfo>
 pub fn started(pid: i32) -> Option<(u64, String)>  // время старта и comm: ключ кэша detect
@@ -68,6 +71,7 @@ pub fn args(pid: i32) -> Option<Vec<String>>
 pub fn env(pid: i32) -> Option<Vec<String>>
 pub fn exe_path(pid: i32) -> Option<PathBuf>       // host_of по `.app` в пути
 pub fn become_subreaper() -> std::io::Result<bool> // macOS: Ok(false)
+pub fn open_ssh_terminal(host: &str) -> std::io::Result<()> // terminal / Terminal.app
 pub fn open_url(url: &str) -> std::io::Result<()>  // xdg-open / open
 pub fn notify(summary: &str)                       // notify-send / osascript
 pub fn cpu_ticks() -> Option<(u64, u64)>; pub fn memory() -> (u64, u64);

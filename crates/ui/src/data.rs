@@ -451,20 +451,16 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Local time of unix seconds `t`: the offset comes from libc (`localtime_r`).
-pub fn local_tm(t: i64) -> libc::tm {
-    // SAFETY: libc::tm is plain integers (and a nullable pointer), all-zero is a valid value.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live locals; localtime_r is the thread-safe variant.
-    unsafe { libc::localtime_r(&(t as libc::time_t), &mut tm) };
-    tm
+/// Local `(hour, minute, second)` of unix seconds `t`.
+pub fn local_hms(t: i64) -> (i32, i32, i32) {
+    protoagent_sys::local_hms(t)
 }
 
 /// `10:42` local; empty for an unreadable time.
 pub fn clock(rfc: &str) -> String {
     secs(rfc).map_or_else(String::new, |t| {
-        let tm = local_tm(t);
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        let (h, m, _) = local_hms(t);
+        format!("{h:02}:{m:02}")
     })
 }
 

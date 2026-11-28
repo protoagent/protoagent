@@ -10,7 +10,7 @@ echo "== build =="
 cargo build --workspace
 
 echo "== clippy =="
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 
 echo "== test =="
 cargo test --workspace
