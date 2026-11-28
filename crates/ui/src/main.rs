@@ -34,7 +34,7 @@ use iced::{keyboard, Element, Subscription, Task};
 pub use ids::{NodeId, ProjectKey, SessionKey};
 use persist::{PrefMsg, SavedScreen, UiState};
 use protoagent_core::profiles;
-use protoagent_core::store::{project_exists, Assignment, Store};
+use protoagent_core::store::{project_exists, Assignment};
 use protoagent_ui_lib::termw::input::{key_to_input, paste_bytes};
 use protoagent_ui_lib::termw::{self, TermWidgetMsg};
 use protoagent_ui_lib::theme;

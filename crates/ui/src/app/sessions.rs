@@ -554,7 +554,10 @@ impl App {
             } => {
                 self.modal = None;
                 if !project.node.is_local() {
-                    self.push_event(super::roles::REMOTE_FILES, None);
+                    self.push_event(
+                        "budgets of a project on a node are edited on that node (ssh there)",
+                        None,
+                    );
                     return Task::none();
                 }
                 match profiles::write_project_budget(&project.path, &agent, &high, &max) {
@@ -752,15 +755,12 @@ pub(crate) fn adopt_session(
     args: Vec<String>,
     mem_max: String,
 ) -> anyhow::Result<(String, String)> {
-    // a node's store is its daemon's: there a second adoption makes a second session
-    if !fork && d.node().is_local() {
-        let store = Store::open_in(crate::home(), path)?;
-        if let Some(a) = store
-            .list()?
-            .into_iter()
-            .find(|a| a.agent_session_id == sid)
-        {
-            return Ok((a.id, a.workdir));
+    let mut conn = d.connect_or_start()?;
+    if !fork {
+        if let Ok(list) = protoagent_core::client::daemon::assignments(&mut conn, path) {
+            if let Some(a) = list.into_iter().find(|a| a.agent_session_id == sid) {
+                return Ok((a.id, a.workdir));
+            }
         }
     }
     let spec = protoagent_protocol::NewAssignment {
@@ -776,7 +776,7 @@ pub(crate) fn adopt_session(
         ..Default::default()
     };
     let a = protoagent_core::client::daemon::new_assignment(
-        &mut d.connect_or_start()?,
+        &mut conn,
         path,
         spec,
         false,

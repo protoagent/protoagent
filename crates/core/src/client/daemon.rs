@@ -239,6 +239,48 @@ pub fn order_assignments(conn: &mut Connection, workdir: &str, ids: Vec<String>)
     Ok(())
 }
 
+/// Saves (adds or updates) a project role via the daemon; returns the role's id.
+pub fn role_save(
+    conn: &mut Connection,
+    workdir: &str,
+    role: &crate::roles::Role,
+) -> Result<String> {
+    call_as(
+        conn,
+        &Request::RoleSave {
+            workdir: workdir.into(),
+            role: serde_json::to_value(role)?,
+        },
+    )
+}
+
+/// Deletes role `role_id` from `workdir` via the daemon.
+pub fn role_delete(conn: &mut Connection, workdir: &str, role_id: &str) -> Result<()> {
+    conn.call(&Request::RoleDelete {
+        workdir: workdir.into(),
+        role_id: role_id.into(),
+    })?;
+    Ok(())
+}
+
+/// Toggles `star` on role `role_id` in `workdir` via the daemon.
+pub fn role_star(conn: &mut Connection, workdir: &str, role_id: &str) -> Result<()> {
+    conn.call(&Request::RoleStar {
+        workdir: workdir.into(),
+        role_id: role_id.into(),
+    })?;
+    Ok(())
+}
+
+/// Stamps `last_run_at` on role `role_id` in `workdir` via the daemon.
+pub fn role_mark_run(conn: &mut Connection, workdir: &str, role_id: &str) -> Result<()> {
+    conn.call(&Request::RoleMarkRun {
+        workdir: workdir.into(),
+        role_id: role_id.into(),
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

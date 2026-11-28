@@ -390,6 +390,55 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             eprintln!("[daemon] move into {workdir}: {}", outcome(&r));
             wrap_assignment(manager, r)
         }
+        Request::RoleSave { workdir, role } => {
+            let r = (|| -> anyhow::Result<String> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                let role: protoagent_core::roles::Role = serde_json::from_value(role)?;
+                let id = protoagent_core::roles::save(&wd, role)?;
+                manager.reg.projects_changed();
+                Ok(id)
+            })();
+            answer(r)
+        }
+        Request::RoleDelete { workdir, role_id } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::roles::delete(&wd, &role_id)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
+        Request::RoleStar { workdir, role_id } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::roles::toggle_star(&wd, &role_id)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
+        Request::RoleMarkRun { workdir, role_id } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::roles::mark_run(&wd, &role_id)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
         _ => err(0, "misplaced action on control connection"),
     }
 }
