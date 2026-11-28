@@ -344,6 +344,9 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
     if o.worktree {
         v.push(("worktree".into(), false));
     }
+    if claude && o.headless {
+        v.push(("feed".into(), false));
+    }
     if !o.mem_max.trim().is_empty() {
         v.push((format!("RAM {}", o.mem_max.trim()), false));
     }

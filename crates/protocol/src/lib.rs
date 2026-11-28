@@ -746,6 +746,12 @@ pub struct Response {
 ///     ..Default::default()
 /// };
 /// # let _ = spec;
+///
+/// // `headless` is on the wire only when set
+/// let v = serde_json::to_value(&spec).unwrap();
+/// assert!(v.get("headless").is_none());
+/// let on = NewAssignment { headless: true, ..spec };
+/// assert_eq!(serde_json::to_value(&on).unwrap()["headless"], true);
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewAssignment {
@@ -772,6 +778,10 @@ pub struct NewAssignment {
     /// id of the role this session is started from
     #[serde(default)]
     pub role: String,
+    /// experimental: run the Claude agent without its TUI (stream-json) and show it as a
+    /// message feed. Not implemented yet: the daemon refuses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 /// Fields of an assignment a client may change; `None` keeps the current value.
