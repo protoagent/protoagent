@@ -79,8 +79,9 @@
 
 ## 6. Процесс
 
-1. Перед PR: `./scripts/ci.sh` (fmt, clippy `-D warnings`, тесты, тяжёлые инварианты). GitHub CI
-   нет — проверки только локально.
+1. Перед PR: `./scripts/ci.sh` (fmt, clippy `--all-targets -D warnings`, тесты, тяжёлые инварианты).
+   В GitHub Actions (`.github/workflows/ci.yml`) те же `fmt` / `clippy --all-targets` / `test`
+   гоняются на `ubuntu-latest` и `macos-latest`.
 2. Ветка на задачу: `fix/issue-N-…`, `docs/…`, `refactor/…`, `test/…`; мёрж через PR в `main`.
 3. Изменил поведение — поправь профильный документ в `docs/` в том же PR; добавил модуль или
    документ — обнови `INDEX.md`.

@@ -250,7 +250,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
             let log = s.log.lock().unwrap();
-            s.screen_locked(&log).styled_tail(lines as usize)
+            if s.headless {
+                plain_tail(&log.tail(crate::registry::SCREEN_TAIL), lines as usize)
+            } else {
+                s.screen_locked(&log).styled_tail(lines as usize)
+            }
         })),
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
         Request::Restart { name, profile } => {
@@ -533,6 +537,10 @@ fn attach_stream(
         let replay = replay_from(after_off, total);
         let tail = match replay {
             Replay::Missed(n) => log.tail(n as usize),
+            // headless output is raw NDJSON, never a VT100 screen snapshot
+            Replay::Snapshot | Replay::Gap if session.headless => {
+                log.tail(crate::registry::SCREEN_TAIL)
+            }
             _ if stopped => session.screen_locked(&log).snapshot(),
             // a screen still pending would be built at 80×24, not the width the log was drawn
             // for; the client parses the raw tail at its own size instead.
@@ -722,6 +730,25 @@ struct ResizeMsg {
     rows: u16,
 }
 
+/// Last `n` lines of a headless session's log as plain unstyled `ScreenLine`s.
+fn plain_tail(bytes: &[u8], n: usize) -> Vec<protoagent_protocol::ScreenLine> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..]
+        .iter()
+        .map(|l| {
+            vec![protoagent_protocol::Segment {
+                text: (*l).to_string(),
+                ..Default::default()
+            }]
+        })
+        .collect()
+}
+
 /// CPU ticks `(busy, total)` of the previous `machine` call (or of the daemon start, see
 /// `prime_cpu`): cpu_pct averages since then.
 /// and the cpu_pct it gave, answered again while a new interval is too short
@@ -840,5 +867,15 @@ mod tests {
         let st = batch(&mut b, &mut q);
         assert_eq!((b.len(), st), (BATCH + 9, None));
         assert!(q().is_some());
+    }
+
+    #[test]
+    fn plain_tail_takes_last_lines_without_vt_wrapping() {
+        let data = b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n";
+        let got = plain_tail(data, 2);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0][0].text, "{\"b\":2}");
+        assert_eq!(got[1][0].text, "{\"c\":3}");
+        assert!(plain_tail(data, 0).is_empty());
     }
 }

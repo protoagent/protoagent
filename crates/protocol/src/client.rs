@@ -169,8 +169,7 @@ pub fn connect_or_spawn() -> Result<Connection> {
 /// новый демон поднимает их через resume (тот же session id, история в логе).
 pub fn restart_daemon() -> Result<Connection> {
     if let Some(pid) = daemon_pid() {
-        // SAFETY: kill takes plain integers; a stale pid at worst yields ESRCH, ignored here.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let _ = protoagent_sys::send_sigterm(pid);
         // старые версии гасят сессии по одной, до 8с на каждую
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while daemon_pid() == Some(pid) && std::time::Instant::now() < deadline {

@@ -90,6 +90,7 @@ impl Manager {
         };
         let session = Arc::new(Session {
             detect_dir: profile.detect.dir.clone(),
+            headless,
             ..Session::new(
                 name,
                 &profile.name,
@@ -145,8 +146,19 @@ impl Manager {
                 // такой id пропускаем и ищем дальше
                 let sid = loop {
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    let Ok(sid) = protoagent_core::detect::discover(&profile, &cwd, &marker, left)
-                    else {
+                    let Ok(sid) = protoagent_core::detect::discover_until(
+                        &profile,
+                        &cwd,
+                        &marker,
+                        left,
+                        || {
+                            reg.shutdown.load(Ordering::Relaxed)
+                                || session.status() != Status::Running
+                                || !reg
+                                    .get(&session.name)
+                                    .is_ok_and(|cur| Arc::ptr_eq(&cur, &session))
+                        },
+                    ) else {
                         return;
                     };
                     let taken = reg.sid_taken(&sid, &session.name)

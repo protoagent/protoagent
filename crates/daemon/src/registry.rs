@@ -67,6 +67,8 @@ pub struct Session {
     /// the profile's `detect.dir` template: where Claude keeps this session's transcript
     /// ("" = Claude's default folder; set by spawn, the watchdog reads it)
     pub detect_dir: String,
+    /// headless stream-json session over pipes: output is NDJSON, not VT100 terminal bytes
+    pub headless: bool,
 }
 
 impl Session {
@@ -126,6 +128,7 @@ impl Session {
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
+            headless: false,
         }
     }
 
@@ -193,10 +196,11 @@ impl Session {
         changed
     }
 
-    /// `(idle, waiting)` without a snapshot: `info` never holds them (`Turn::project`).
-    pub fn idle_waiting(&self) -> (bool, bool) {
+    /// `(status, idle, waiting, exit_code)` under one `turn → info` hold.
+    pub fn step_state(&self) -> (Status, bool, bool, i32) {
         let t = self.turn.lock().unwrap();
-        (t.idle(), t.waiting())
+        let i = self.info.lock().unwrap();
+        (i.status, t.idle(), t.waiting(), i.exit_code)
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {
@@ -235,9 +239,13 @@ impl Session {
 
     /// Снимок + живые метрики (у остановленной сессии rss/pids = 0).
     pub fn snapshot(&self) -> SessionInfo {
+        // lock order: turn, then info (`Registry` doc comment), so status and turn cannot tear
+        // across a concurrent `set_status`
+        let turn = self.turn.lock().unwrap();
         let mut info = self.info.lock().unwrap().clone();
         // the turn fields are never stored in `info`: they are always this projection
-        self.turn.lock().unwrap().project(&mut info);
+        turn.project(&mut info);
+        drop(turn);
         let running = info.status == Status::Running;
         info.rss_kb = if running {
             self.rss_kb.load(Ordering::Relaxed)
@@ -296,8 +304,8 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 ///
 /// - `Manager::spawn_lock` → everything below: a spawn holds it across registry lookups,
 ///   `persist` and the new session's `child`. Nothing takes it while holding another lock.
-/// - `persist_lock` → `sessions` → `Session::info` (`persist_now` snapshots every session).
-/// - `sessions` → `Session::child` (reaper, `health`), `sessions` → `Session::info`
+/// - `persist_lock` → `sessions` → `Session::turn` → `Session::info` (`persist_now` snapshots every session).
+/// - `sessions` → `Session::child` (reaper, `health`), `sessions` → `Session::turn` → `Session::info`
 ///   (`sid_taken`, `list`, watchdog), `sessions` → `exits` (watchdog prunes it).
 /// - `Session::turn` → `Session::info` (`on_turn`, `set_status`).
 /// - `Session::info` → `Session::child` (`set_status` reads the pid); the watchdog lets go

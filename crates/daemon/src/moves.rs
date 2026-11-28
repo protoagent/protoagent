@@ -21,6 +21,10 @@ const BUNDLE: &str = "repo.bundle";
 const CONVO: &str = "convo";
 /// A package nobody finished with is removed after this long.
 const STALE: Duration = Duration::from_secs(24 * 3600);
+/// Upper bound on one uploaded file in a move package (256 MiB).
+const MAX_MOVE_FILE: u64 = 256 << 20;
+/// Upper bound on total bytes across one move package (512 MiB).
+const MAX_MOVE_TOTAL: u64 = 512 << 20;
 
 impl Manager {
     pub fn move_plan(&self, workdir: &str, key: &str) -> anyhow::Result<MovePlan> {
@@ -98,7 +102,24 @@ impl Manager {
     }
 
     pub fn move_write(&self, token: &str, name: &str, off: u64, data: &[u8]) -> anyhow::Result<()> {
+        let end = off
+            .checked_add(data.len() as u64)
+            .filter(|&n| n <= MAX_MOVE_FILE)
+            .ok_or_else(|| anyhow::anyhow!("move file \"{name}\" exceeds size limit"))?;
+        let dir = self.package_dir(token)?;
         let path = self.package_file(token, name)?;
+        let cur_len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let growth = end.saturating_sub(cur_len);
+        if growth > 0 {
+            let total: u64 = walk(&dir)
+                .into_iter()
+                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            anyhow::ensure!(
+                total.saturating_add(growth) <= MAX_MOVE_TOTAL,
+                "move package exceeds size limit"
+            );
+        }
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -138,6 +159,10 @@ impl Manager {
         };
         let convo = claude_dir(&profile.detect.dir, &cwd);
         let sid = &src.agent_session_id;
+        anyhow::ensure!(
+            valid_session_id(sid),
+            "bad agent session id \"{sid}\" in move package"
+        );
         anyhow::ensure!(
             !convo.join(format!("{sid}.jsonl")).exists(),
             "conversation {sid} already exists on this node"
@@ -270,19 +295,30 @@ fn transcript_files(t: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Files under `dir`, recursively; nothing when it does not exist.
+/// Files under `dir`, recursively (skipping symlinks); nothing when it does not exist.
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = e.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             out.extend(walk(&p));
-        } else {
+        } else if ft.is_file() {
             out.push(p);
         }
     }
     out.sort();
     out
+}
+
+/// An agent session id that names a single file under `convo`, never a path traversal.
+fn valid_session_id(sid: &str) -> bool {
+    !sid.is_empty() && sid != "." && sid != ".." && !sid.contains(['/', '\\', '\0'])
 }
 
 /// Brings `pkg.plan.branch` at `pkg.head` into the repo of `workdir` and checks it out in a
@@ -354,6 +390,16 @@ mod tests {
             m.package_file("t1", "convo/a.jsonl").unwrap(),
             home.join("moves/t1/convo/a.jsonl")
         );
+        // oversized offset is refused before creating or growing the file
+        assert!(m
+            .move_write("t1", "convo/a.jsonl", MAX_MOVE_FILE, b"x")
+            .is_err());
+        assert!(!home.join("moves/t1/convo/a.jsonl").exists());
+        assert!(valid_session_id("abc-123"));
+        assert!(!valid_session_id(""));
+        assert!(!valid_session_id(".."));
+        assert!(!valid_session_id("../escape"));
+        assert!(!valid_session_id("a/b"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

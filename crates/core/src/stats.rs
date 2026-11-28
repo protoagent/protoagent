@@ -92,7 +92,7 @@ pub fn usage_by_session(
 /// без обёртки ребёнок живёт в cgroup демона, и мерить её — мерить всех.
 pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
     // systemd scopes are Linux only: elsewhere the `/proc` reads below fail every call
-    if !cfg!(target_os = "linux") {
+    if !protoagent_sys::HAS_PROCFS {
         return None;
     }
     let cg = |p: &str| {

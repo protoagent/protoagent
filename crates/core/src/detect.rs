@@ -123,6 +123,17 @@ pub fn discover(
     before: &Marker,
     timeout: std::time::Duration,
 ) -> Result<String> {
+    discover_until(profile, workdir, before, timeout, || false)
+}
+
+/// Polls for a new session id until found, `timeout` elapses, or `stop` returns true.
+pub fn discover_until(
+    profile: &Profile,
+    workdir: &str,
+    before: &Marker,
+    timeout: std::time::Duration,
+    mut stop: impl FnMut() -> bool,
+) -> Result<String> {
     let dbg = std::env::var("PROTOAGENT_DEBUG").is_ok();
     if dbg {
         eprintln!(
@@ -132,6 +143,9 @@ pub fn discover(
     }
     let deadline = std::time::Instant::now() + timeout;
     loop {
+        if stop() {
+            anyhow::bail!("discovery cancelled for {}", profile.name);
+        }
         if let Some(id) = probe(profile, workdir, before)? {
             if dbg {
                 eprintln!("[discover] FOUND {id}");
@@ -151,7 +165,17 @@ pub fn discover(
         if std::time::Instant::now() > deadline {
             anyhow::bail!("timed out waiting for {} session id", profile.name);
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // check cancellation at 100 ms steps while keeping the 500 ms probe cadence
+        for _ in 0..5 {
+            if stop() {
+                anyhow::bail!("discovery cancelled for {}", profile.name);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+        }
     }
 }
 
@@ -694,6 +718,36 @@ mod tests {
         assert_eq!(get(&mut cache, 7, 200, "node"), ["s7-200-node"]);
         assert_eq!(get(&mut cache, 8, 100, "node"), ["s8-100-node"]);
         assert_eq!(reads, 4);
+    }
+
+    /// Discovery exits promptly when cancelled instead of waiting out the full timeout.
+    #[test]
+    fn discover_until_stops_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("pa-discover-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut profile = Profile::builtin("claude").expect("claude profile");
+        profile.detect.dir = dir.to_string_lossy().into_owned();
+        let marker = snapshot(&profile, "/w");
+        let t0 = std::time::Instant::now();
+        let mut checks = 0u32;
+        let res = discover_until(
+            &profile,
+            "/w",
+            &marker,
+            std::time::Duration::from_secs(30),
+            || {
+                checks += 1;
+                checks >= 2
+            },
+        );
+        assert!(res.is_err(), "cancelled discovery returns an error");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "cancelled promptly, elapsed {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Cached scan vs the uncached one (argv + env of every process, the previous code) on the

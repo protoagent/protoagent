@@ -147,51 +147,13 @@ pub fn hostname() -> String {
 }
 
 fn read_hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: the pointer and length describe `buf`; gethostname writes at most that many bytes.
-    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-    match std::str::from_utf8(&buf[..end]) {
-        Ok(h) if r == 0 && !h.is_empty() => h.to_string(),
-        _ => "this machine".into(),
-    }
+    protoagent_sys::hostname().unwrap_or_else(|| "this machine".into())
 }
 
 /// Opens `ssh <host>` in a terminal window, for what only the user may answer (a new host
 /// key, a password). protoagent itself never accepts a key.
 pub fn open_shell(host: &str) -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "tell application \"Terminal\" to do script \"ssh {}\"",
-            host.replace(['"', '\\'], "")
-        );
-        std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .spawn()?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // `--` keeps a host from being read as an option (nodes::validate refuses `-` too)
-        let tries: [(&str, &[&str]); 4] = [
-            ("x-terminal-emulator", &["-e", "ssh", "--"]),
-            ("gnome-terminal", &["--", "ssh", "--"]),
-            ("konsole", &["-e", "ssh", "--"]),
-            ("xterm", &["-e", "ssh", "--"]),
-        ];
-        for (bin, args) in tries {
-            if std::process::Command::new(bin)
-                .args(args)
-                .arg(host)
-                .spawn()
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-        anyhow::bail!("no terminal found: run `ssh {host}` yourself")
-    }
+    protoagent_sys::open_ssh_terminal(host).map_err(anyhow::Error::from)
 }
 
 /// Hosts of `~/.ssh/config` (`Host` lines without wildcards) with their `HostName`/`User`/

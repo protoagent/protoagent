@@ -218,6 +218,18 @@ pub fn become_subreaper() -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// Whether this OS exposes `/proc` (false on macOS).
+pub const HAS_PROCFS: bool = false;
+
+/// Opens `ssh <host>` in Terminal.app (reaped off-thread).
+pub fn open_ssh_terminal(host: &str) -> std::io::Result<()> {
+    let script = format!(
+        "tell application \"Terminal\" to do script \"ssh {}\"",
+        host.replace(['"', '\\'], "")
+    );
+    crate::spawn_detached(std::process::Command::new("osascript").args(["-e", &script]))
+}
+
 pub fn open_url(url: &str) -> std::io::Result<()> {
     crate::spawn_detached(std::process::Command::new("open").arg(url))
 }

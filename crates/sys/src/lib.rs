@@ -141,6 +141,35 @@ pub fn disk_usage(path: &std::path::Path) -> (u64, u64) {
     (total.saturating_sub(st.f_bfree as u64 * frsize), total)
 }
 
+/// The host name reported by the OS, or `None` if unavailable or empty.
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is writable for `buf.len()` bytes; gethostname writes at most that many.
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if r != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let s = std::str::from_utf8(&buf[..end]).ok()?;
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Local `(hour, minute, second)` for unix timestamp `unix_secs` via `localtime_r`.
+pub fn local_hms(unix_secs: i64) -> (i32, i32, i32) {
+    // SAFETY: libc::tm is plain integers (and a nullable pointer), all-zero is a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = unix_secs as libc::time_t;
+    // SAFETY: both pointers reference live locals; localtime_r is thread-safe.
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    (tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+/// Sends `SIGTERM` to `pid`; returns true if the signal was delivered.
+pub fn send_sigterm(pid: i32) -> bool {
+    // SAFETY: kill takes plain integers; ESRCH/EPERM simply return -1.
+    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+}
+
 /// Run a helper without waiting for it; reap it off-thread so it does not linger as a zombie.
 fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     let mut child = cmd
@@ -247,5 +276,12 @@ mod tests {
         }
         // not reaped: wait() still gets the status
         assert!(child.wait().expect("child still waitable").success());
+    }
+
+    #[test]
+    fn hostname_and_local_hms_work() {
+        assert!(super::hostname().is_some_and(|h| !h.is_empty()));
+        let (h, m, s) = super::local_hms(0);
+        assert!((0..=23).contains(&h) && (0..=59).contains(&m) && (0..=60).contains(&s));
     }
 }

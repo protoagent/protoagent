@@ -31,10 +31,16 @@ fn scan_history(
 
 impl Session {
     /// PTY output → log, screen and subscribers; true if it rang the bell.
+    /// Headless sessions carry NDJSON, not VT100 escapes, so they skip `Screen`.
     fn record_output(&self, data: &[u8]) -> bool {
         // лог и broadcast под одним локом: attach читает
         // хвост и подписывается атомарно — без дыр и дублей
         let mut log = self.log.lock().unwrap();
+        if self.headless {
+            log.append(data);
+            self.hub.broadcast_output(data);
+            return false;
+        }
         // before the append: a pending screen is built from the tail,
         // which must not hold these bytes yet
         let mut screen = self.screen_locked(&log);
@@ -55,12 +61,18 @@ impl Manager {
     ) -> anyhow::Result<()> {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
-        let mut extractor = match protoagent_core::extract::Extractor::load(
-            session.extracted_path.clone(),
-            &profile.extract,
-        ) {
-            Ok(e) => e,
-            Err(_) => protoagent_core::extract::Extractor::disabled(session.extracted_path.clone()),
+        let mut extractor = if session.headless {
+            protoagent_core::extract::Extractor::disabled(session.extracted_path.clone())
+        } else {
+            match protoagent_core::extract::Extractor::load(
+                session.extracted_path.clone(),
+                &profile.extract,
+            ) {
+                Ok(e) => e,
+                Err(_) => {
+                    protoagent_core::extract::Extractor::disabled(session.extracted_path.clone())
+                }
+            }
         };
         let mut reader = child.take_reader()?;
         let pid = child.pid;
@@ -80,6 +92,9 @@ impl Manager {
                         Ok(n) => {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
                             let bell = session.record_output(&buf[..n]);
+                            if session.headless {
+                                continue;
+                            }
                             let (added, note) = extractor.feed_notify(&buf[..n]);
                             if (bell || note.is_some())
                                 && session.on_turn(Event::Bell(note.clone().unwrap_or_default()))
@@ -195,6 +210,33 @@ mod tests {
         let mut ex = Extractor::load(path, &cfg).unwrap();
         scan_history(&mut ex, &log);
         assert_eq!(ex.artifacts().len(), 1, "second start rescanned the log");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Headless sessions write to the log and hub without touching `Screen` or ringing BEL.
+    #[test]
+    fn headless_record_output_skips_screen_emulation() {
+        let home = temp("headless");
+        let info = SessionInfo {
+            workdir: home.display().to_string(),
+            ..Default::default()
+        };
+        let s = Session {
+            headless: true,
+            ..Session::new("h", "claude", "claude", info, None, &home)
+        };
+        let (_id, rx) = s.hub.subscribe();
+        let line = b"{\"type\":\"system\",\"msg\":\"\x07bell\"}\n";
+        assert!(!s.record_output(line), "headless ignores terminal BEL");
+        assert_eq!(s.log.lock().unwrap().tail(256), line);
+        assert!(
+            s.screen.lock().unwrap().styled_tail(24).is_empty(),
+            "Screen stays untouched"
+        );
+        let Ok(crate::hub::HubEvent::Output(got)) = rx.try_recv() else {
+            panic!("hub still receives headless output");
+        };
+        assert_eq!(&*got, line);
         let _ = std::fs::remove_dir_all(&home);
     }
 }
