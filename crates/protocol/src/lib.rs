@@ -594,6 +594,52 @@ pub enum Request {
         workdir: String,
         package: MovePackage,
     },
+    /// Saves (adds or updates) a project role in `<workdir>/.protoagent/roles.json`; answers
+    /// with the role's id.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::RoleSave { workdir: "/p".into(), role: serde_json::json!({"id": "", "name": "dev", "agent": "claude"}) };
+    /// let v = serde_json::to_value(r).unwrap();
+    /// assert_eq!((v["action"].as_str(), v["role"]["name"].as_str()), (Some("role_save"), Some("dev")));
+    /// ```
+    RoleSave {
+        workdir: String,
+        role: serde_json::Value,
+    },
+    /// Deletes role `role_id` from `<workdir>/.protoagent/roles.json`.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::RoleDelete { workdir: "/p".into(), role_id: "r1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "role_delete", "workdir": "/p", "role_id": "r1"}));
+    /// ```
+    RoleDelete {
+        workdir: String,
+        role_id: String,
+    },
+    /// Toggles the `star` flag on role `role_id` in `<workdir>/.protoagent/roles.json`.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::RoleStar { workdir: "/p".into(), role_id: "r1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "role_star", "workdir": "/p", "role_id": "r1"}));
+    /// ```
+    RoleStar {
+        workdir: String,
+        role_id: String,
+    },
+    /// Stamps `last_run_at` on role `role_id` in `<workdir>/.protoagent/roles.json`.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::RoleMarkRun { workdir: "/p".into(), role_id: "r1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "role_mark_run", "workdir": "/p", "role_id": "r1"}));
+    /// ```
+    RoleMarkRun {
+        workdir: String,
+        role_id: String,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail

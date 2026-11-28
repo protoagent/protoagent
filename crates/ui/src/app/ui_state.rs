@@ -126,12 +126,10 @@ impl App {
                 });
             }
         }
-        // a node's pane is not checked here: its tunnel is not up yet, and `ensure` reports a
-        // session that is gone
-        let opened = self.ws.restore(&tabs, ui.active_tab, |node, path, id| {
-            !node.is_local()
-                || project_exists(path)
-                    && Store::open_in(home(), path).and_then(|s| s.get(id)).is_ok()
+        // a node's pane is not checked here: its tunnel is not up yet, and `ensure_listed`
+        // below closes a session that is gone
+        let opened = self.ws.restore(&tabs, ui.active_tab, |node, path, _id| {
+            !node.is_local() || project_exists(path)
         });
         // the order ui.json kept before the nodes did moves to the local node
         for (project, ids) in &self.order {

@@ -67,14 +67,6 @@ impl App {
     }
 
     pub(crate) fn handle_roles(&mut self, msg: RoleMsg) -> Task<Msg> {
-        // roles are files of the project; a node's files are not reachable from here
-        // (Start is not a write: the node's snapshot has the role, its daemon runs it)
-        if let RoleMsg::Edit { project, .. } | RoleMsg::Star { project, .. } = &msg {
-            if !project.node.is_local() {
-                self.push_event(REMOTE_FILES, None);
-                return Task::none();
-            }
-        }
         match msg {
             RoleMsg::Query(q) => {
                 self.roles.query_project = self.current_project();
@@ -169,10 +161,14 @@ impl App {
                     ..Default::default()
                 };
                 self.modal = None;
-                let (p2, name) = (project.path.clone(), role.name.clone());
+                let (p2, name, d) = (
+                    project.path.clone(),
+                    role.name.clone(),
+                    Daemon::for_node(&project.node),
+                );
                 let refresh = self.refresh(&project);
                 perform(
-                    move || roles::save(&p2, role),
+                    move || role_save(&d, &p2, &role),
                     move |r| match r {
                         Ok(role) if start => Msg::Role(RoleMsg::Start { project, role }),
                         Ok(_) => Msg::Done(Ok(format!("saved role {name}")), None),
@@ -182,9 +178,10 @@ impl App {
                 .chain(refresh)
             }
             RoleMsg::Star { project, role } => {
+                let d = Daemon::for_node(&project.node);
                 let refresh = self.refresh(&project);
                 perform(
-                    move || roles::toggle_star(&project.path, &role).map(|_| String::new()),
+                    move || role_star(&d, &project.path, &role).map(|_| String::new()),
                     |r| done(r, None),
                 )
                 .chain(refresh)
@@ -203,9 +200,12 @@ impl App {
                 else {
                     return Task::none();
                 };
+                let d = Daemon::for_node(&project.node);
                 let refresh = self.refresh(&project);
                 perform(
-                    move || roles::delete(&project.path, &role).map(|_| "role deleted".to_string()),
+                    move || {
+                        role_delete(&d, &project.path, &role).map(|_| "role deleted".to_string())
+                    },
                     |r| done(r, None),
                 )
                 .chain(refresh)
@@ -224,16 +224,10 @@ impl App {
                 if !self.roles.starting.insert(role.clone()) {
                     return Task::none(); // a worktree takes seconds; no second session meanwhile
                 }
-                // a node's role comes from its snapshot: there is no editor for it to be newer
-                let known = (!project.node.is_local())
-                    .then(|| {
-                        self.states
-                            .get(&project)?
-                            .roles
-                            .iter()
-                            .find(|r| r.id == role)
-                    })
-                    .flatten()
+                let known = self
+                    .states
+                    .get(&project)
+                    .and_then(|p| p.roles.iter().find(|r| r.id == role))
                     .cloned();
                 let (p2, r2, d) = (
                     project.path.clone(),
@@ -274,18 +268,49 @@ impl App {
     }
 }
 
-/// shortcut: role and budget files of a node's project are not edited from this window;
-/// add requests for them to the daemon when someone needs it.
-pub(crate) const REMOTE_FILES: &str = "roles and budgets of a project on a node are edited on that node (ssh there): this window does not write them yet";
+fn role_err<T>(
+    d: &Daemon,
+    r: anyhow::Result<T>,
+    local_fallback: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match r {
+        Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+            if d.node().is_local() {
+                local_fallback()
+            } else {
+                anyhow::bail!("this node's daemon cannot edit roles yet: update it")
+            }
+        }
+        other => other,
+    }
+}
 
-/// Starts a session from the role on disk (just saved roles are not in `states` yet),
-/// or from `known`: a node's role, whose file is on the node.
+fn role_save(d: &Daemon, path: &str, role: &Role) -> anyhow::Result<String> {
+    let r = d.with_conn(|c| protoagent_core::client::daemon::role_save(c, path, role));
+    role_err(d, r, || roles::save(path, role.clone()))
+}
+
+fn role_delete(d: &Daemon, path: &str, id: &str) -> anyhow::Result<()> {
+    let r = d.with_conn(|c| protoagent_core::client::daemon::role_delete(c, path, id));
+    role_err(d, r, || roles::delete(path, id))
+}
+
+fn role_star(d: &Daemon, path: &str, id: &str) -> anyhow::Result<()> {
+    let r = d.with_conn(|c| protoagent_core::client::daemon::role_star(c, path, id));
+    role_err(d, r, || roles::toggle_star(path, id))
+}
+
+/// Starts a session from `known` (loaded in `states`), or fetches the project's roles from the
+/// daemon (for example right after `RoleMsg::Save` before `refresh` finishes).
 fn start_role(d: &Daemon, path: &str, id: &str, known: Option<Role>) -> anyhow::Result<String> {
-    let local = d.node().is_local();
     let role = match known {
         Some(r) => Some(r),
-        None if local => roles::load(path).into_iter().find(|r| r.id == id),
-        None => None,
+        None => {
+            let snap = d.with_conn_retry(|c| {
+                protoagent_core::client::daemon::project(c, path, false, false)
+            })?;
+            snap.roles.into_iter().find(|r| r.id == id)
+        }
     }
     .ok_or_else(|| anyhow::anyhow!("the role is gone"))?;
     let a = protoagent_core::client::daemon::new_assignment(
@@ -295,11 +320,9 @@ fn start_role(d: &Daemon, path: &str, id: &str, known: Option<Role>) -> anyhow::
         true,
         None,
     )?;
-    // the session runs either way; a lost "last run" is not worth reporting it as failed.
-    // ponytail: a node's role keeps its old "last run": the file is on the node
-    if local {
-        let _ = roles::mark_run(path, id);
-    }
+    // the session runs either way; a lost "last run" is not worth reporting it as failed
+    let r = d.with_conn(|c| protoagent_core::client::daemon::role_mark_run(c, path, id));
+    let _ = role_err(d, r, || roles::mark_run(path, id));
     Ok(a.id)
 }
 
@@ -311,13 +334,11 @@ pub(crate) fn pin_as_role(
     name: &str,
     a: Option<protoagent_core::store::Assignment>,
 ) -> anyhow::Result<()> {
-    if !d.node().is_local() {
-        anyhow::bail!(REMOTE_FILES);
-    }
     let a = a.ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
-    let role = roles::save(
+    let role = role_save(
+        d,
         path,
-        Role {
+        &Role {
             name: name.into(),
             agent: a.agent,
             prompt: a.prompt,
@@ -340,7 +361,7 @@ pub(crate) fn pin_as_role(
         patch,
     );
     if let Err(e) = pinned {
-        let _ = roles::delete(path, &role); // a taken name: no orphan in the Roles tab
+        let _ = role_delete(d, path, &role); // a taken name: no orphan in the Roles tab
         return Err(e);
     }
     Ok(())

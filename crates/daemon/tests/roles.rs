@@ -107,3 +107,35 @@ fn role_start_link_reuse_restart() {
     let pinned = update_assignment(&mut conn, wd, &q.id, patch).unwrap();
     assert_eq!((pinned.role.as_str(), pinned.adhoc), ("r2", false));
 }
+
+#[test]
+fn roles_are_edited_through_the_daemon() {
+    use protoagent_core::client::daemon::{role_delete, role_mark_run, role_save, role_star};
+    let home = common::temp_home("pa-role-rpc");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    common::listen(&manager, &sock);
+    let proj = home.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let wd = proj.to_str().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
+
+    let id = role_save(
+        &mut conn,
+        wd,
+        &Role {
+            name: "Builder".into(),
+            agent: "claude".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    role_star(&mut conn, wd, &id).unwrap();
+    role_mark_run(&mut conn, wd, &id).unwrap();
+    let saved = roles::load(wd).into_iter().find(|r| r.id == id).unwrap();
+    assert!(saved.star && !saved.last_run_at.is_empty());
+
+    role_delete(&mut conn, wd, &id).unwrap();
+    assert!(roles::load(wd).is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
