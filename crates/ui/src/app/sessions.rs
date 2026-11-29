@@ -553,21 +553,35 @@ impl App {
                 max,
             } => {
                 self.modal = None;
-                if !project.node.is_local() {
-                    self.push_event(
-                        "budgets of a project on a node are edited on that node (ssh there)",
-                        None,
-                    );
-                    return Task::none();
-                }
-                match profiles::write_project_budget(&project.path, &agent, &high, &max) {
-                    Ok(_) => self.push_event(
-                        &format!("budget {agent}: memory.high {high} / memory.max {max} — applies on next start"),
-                        None,
-                    ),
-                    Err(e) => self.push_event(&format!("budget: {e}"), None),
-                }
-                self.refresh(&project)
+                let d = Daemon::for_node(&project.node);
+                let path = project.path.clone();
+                let refresh = self.refresh(&project);
+                perform(
+                    move || {
+                        let r = d.with_conn(|c| {
+                            protoagent_core::client::daemon::budget_set(
+                                c, &path, &agent, &high, &max,
+                            )
+                        });
+                        match r {
+                            Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                if d.node().is_local() {
+                                    profiles::write_project_budget(&path, &agent, &high, &max)?;
+                                } else {
+                                    anyhow::bail!(
+                                        "this node's daemon cannot edit budgets yet: update it"
+                                    );
+                                }
+                            }
+                            other => other?,
+                        }
+                        Ok(format!(
+                            "budget {agent}: memory.high {high} / memory.max {max} — applies on next start"
+                        ))
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
             }
             SessionMsg::ToggleProject(project) => {
                 if !self.rail.collapsed.remove(&project) {

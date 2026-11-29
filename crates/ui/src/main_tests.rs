@@ -420,19 +420,25 @@ mod tests {
     }
 
     #[test]
-    fn budget_apply_writes_project_layer() {
-        let mut app = App::default();
-        let dir = std::env::temp_dir().join(format!("pa-ui-budget-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn budget_apply_closes_modal() {
+        let mut app = App {
+            modal: Some(modal::Kind::Budget {
+                project: ProjectKey::local("/p"),
+                session: SessionKey::local("s1"),
+                agent: "claude".into(),
+                peak_mb: 512,
+                limit: None,
+                high: "1024M".into(),
+                max: "1280M".into(),
+            }),
+            ..Default::default()
+        };
         let _ = app.update(Msg::Session(SessionMsg::BudgetApply {
-            project: ProjectKey::local(dir.to_string_lossy()),
+            project: ProjectKey::local("/p"),
             agent: "claude".into(),
             high: "1024M".into(),
             max: "1280M".into(),
         }));
-        let f =
-            std::fs::read_to_string(dir.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
-        assert!(f.contains("1280M"), "{f}");
         assert!(app.modal.is_none());
     }
 }

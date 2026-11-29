@@ -139,3 +139,21 @@ fn roles_are_edited_through_the_daemon() {
     assert!(roles::load(wd).is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn budget_is_edited_through_the_daemon() {
+    use protoagent_core::client::daemon::budget_set;
+    let home = common::temp_home("pa-budget-rpc");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    common::listen(&manager, &sock);
+    let proj = home.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let wd = proj.to_str().unwrap();
+    let mut conn = Connection::connect_to(&sock).unwrap();
+
+    budget_set(&mut conn, wd, "claude", "1024M", "1280M").unwrap();
+    let f = std::fs::read_to_string(proj.join(".protoagent/agents.d/budget-claude.toml")).unwrap();
+    assert!(f.contains("1024M") && f.contains("1280M"), "{f}");
+    let _ = std::fs::remove_dir_all(&home);
+}
