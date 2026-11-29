@@ -281,6 +281,23 @@ pub fn role_mark_run(conn: &mut Connection, workdir: &str, role_id: &str) -> Res
     Ok(())
 }
 
+/// Writes the project-layer memory budget for `agent` in `workdir` via the daemon.
+pub fn budget_set(
+    conn: &mut Connection,
+    workdir: &str,
+    agent: &str,
+    high: &str,
+    max: &str,
+) -> Result<()> {
+    conn.call(&Request::BudgetSet {
+        workdir: workdir.into(),
+        agent: agent.into(),
+        high: high.into(),
+        max: max.into(),
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

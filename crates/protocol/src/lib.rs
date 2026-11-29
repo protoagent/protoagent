@@ -640,6 +640,27 @@ pub enum Request {
         workdir: String,
         role_id: String,
     },
+    /// Writes `<workdir>/.protoagent/agents.d/budget-<agent>.toml` with `high`/`max` limits.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::BudgetSet {
+    ///     workdir: "/p".into(),
+    ///     agent: "claude".into(),
+    ///     high: "1024M".into(),
+    ///     max: "1280M".into(),
+    /// }).unwrap();
+    /// assert_eq!(
+    ///     v,
+    ///     serde_json::json!({"action": "budget_set", "workdir": "/p", "agent": "claude", "high": "1024M", "max": "1280M"})
+    /// );
+    /// ```
+    BudgetSet {
+        workdir: String,
+        agent: String,
+        high: String,
+        max: String,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail

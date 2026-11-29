@@ -440,6 +440,23 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             })();
             wrap_ok(r)
         }
+        Request::BudgetSet {
+            workdir,
+            agent,
+            high,
+            max,
+        } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::profiles::write_project_budget(&wd, &agent, &high, &max)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
         _ => err(0, "misplaced action on control connection"),
     }
 }
