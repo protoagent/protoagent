@@ -26,7 +26,12 @@ pub struct Palette {
     /// The filtered items as shown, taken on open and on each query: `sel` and `Run(i)` index
     /// this list, so a tick that changes the items cannot shift a click onto another command.
     pub shown: Vec<Item>,
+    /// Matches past `MAX_SHOWN`, not shown: the query narrows them down.
+    pub more: usize,
 }
+
+/// Rows the palette builds at most; the list scrolls in 320 px, typing filters the rest.
+const MAX_SHOWN: usize = 100;
 
 impl Palette {
     pub fn open(&mut self, items: &[Item]) {
@@ -39,8 +44,20 @@ impl Palette {
         self.refresh(items);
     }
     fn refresh(&mut self, items: &[Item]) {
-        self.shown = filtered(items, &self.query).into_iter().cloned().collect();
+        let all = filtered(items, &self.query);
+        self.more = all.len().saturating_sub(MAX_SHOWN);
+        self.shown = all.into_iter().take(MAX_SHOWN).cloned().collect();
         self.sel = 0;
+    }
+    /// Rebuilds the open list from fresh items (sessions come and go), keeping the selected
+    /// row on the same command when it is still there.
+    pub fn update_items(&mut self, items: &[Item]) {
+        let cur = (self.shown.get(self.sel)).map(|i| (i.section, i.label.clone()));
+        self.refresh(items);
+        if let Some((section, label)) = cur {
+            let at = (self.shown.iter()).position(|i| i.section == section && i.label == label);
+            self.sel = at.unwrap_or(0);
+        }
     }
     pub fn close(&mut self) {
         self.open = false;
@@ -108,6 +125,10 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
             });
         list = list.push(stack![entry, bar]);
     }
+    if p.more > 0 {
+        let note = format!("{} more — type to narrow", p.more);
+        list = list.push(container(t(note, T_META, FG_3)).padding([SP2, SP4]));
+    }
 
     let input = text_input("Type a command or a session name…", &p.query)
         .id(INPUT_ID)
@@ -155,4 +176,42 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
     )
     .on_press(Msg::Palette(PaletteMsg::Close))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(labels: &[&str]) -> Vec<Item> {
+        (labels.iter())
+            .map(|l| Item {
+                section: "Sessions",
+                label: l.to_string(),
+                msg: Msg::Noop,
+            })
+            .collect()
+    }
+
+    /// An open palette follows the items and keeps the selected command.
+    #[test]
+    fn update_items_keeps_the_selection_and_drops_gone_rows() {
+        let mut p = Palette::default();
+        p.open(&items(&["a", "b", "c"]));
+        p.sel = 2;
+        p.update_items(&items(&["b", "c"]));
+        assert_eq!(p.shown.len(), 2, "a gone session leaves the list");
+        assert_eq!(p.shown[p.sel].label, "c");
+        p.update_items(&items(&["b"]));
+        assert_eq!(p.sel, 0, "the selected row went: back to the top");
+    }
+
+    #[test]
+    fn the_list_is_capped() {
+        let labels: Vec<String> = (0..MAX_SHOWN + 5).map(|i| i.to_string()).collect();
+        let mut p = Palette::default();
+        p.open(&items(
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        assert_eq!((p.shown.len(), p.more), (MAX_SHOWN, 5));
+    }
 }
