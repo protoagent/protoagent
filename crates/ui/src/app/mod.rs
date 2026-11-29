@@ -39,4 +39,4 @@ pub(crate) use runs::{RunMsg, RunsUi};
 pub(crate) use sessions::{ensure_listed, ensure_unless_failed, step, SessionMsg};
 pub(crate) use term::TermMsg;
 pub(crate) use view::{InspectorUi, MenuAt, ViewMsg};
-pub(crate) use window::WindowMsg;
+pub(crate) use window::{window_settings, WindowMsg};

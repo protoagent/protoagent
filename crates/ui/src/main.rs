@@ -329,7 +329,7 @@ impl App {
         let mut tasks = vec![
             fleet,
             perform(
-                move || bring_up_daemon(&d1),
+                move || daemon::bring_up_daemon(&d1),
                 |r| Msg::Daemon(DaemonMsg::Ready(r)),
             ),
             perform(
@@ -645,19 +645,6 @@ fn modal_focus() -> Task<Msg> {
 
 // ——— helpers ———
 
-/// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
-/// когда никто не работает (рестарт прервал бы агентов на полуслове).
-fn bring_up_daemon(daemon: &Daemon) -> Result<String, String> {
-    use protoagent_core::client::daemon::DaemonBuild;
-    match daemon.connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
-        DaemonBuild::Current => Ok("daemon ready".into()),
-        DaemonBuild::Updated => Ok("daemon updated to the new build".into()),
-        DaemonBuild::Stale => {
-            Ok("daemon runs an old build — restart it from the header (sessions resume)".into())
-        }
-    }
-}
-
 /// The native folder panel (NSOpenPanel); rfd runs it on the main thread for us.
 #[cfg(target_os = "macos")]
 async fn pick_folder() -> Result<String, String> {
@@ -690,16 +677,6 @@ async fn pick_folder() -> Result<String, String> {
         Ok(_) => Err("cancelled".into()),
         Err(e) => Err(format!("folder dialog (zenity): {e}")),
     }
-}
-
-/// RGBA-снимок окна → PPM (P6) без зависимостей; конвертируется в PNG снаружи.
-fn save_ppm(path: &str, s: &iced::window::Screenshot) {
-    let (w, h) = (s.size.width as usize, s.size.height as usize);
-    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for px in s.rgba.as_chunks::<4>().0 {
-        out.extend_from_slice(&px[..3]);
-    }
-    let _ = std::fs::write(path, out);
 }
 
 /// Fifo holds a key's echo back to the next frame (~16 ms). wgpu resolves this mode to
@@ -760,24 +737,9 @@ fn main() -> iced::Result {
         .default_font(theme::SANS)
         // UI scale: a setting (Settings → Interface size)
         .scale_factor(|app: &App| app.prefs.scale as f32)
-        .window(window_settings())
+        .window(app::window_settings())
         .subscription(App::subscription)
         .run()
-}
-
-fn window_settings() -> iced::window::Settings {
-    iced::window::Settings {
-        size: iced::Size::new(1440.0, 900.0),
-        // a close request ends the tunnels before the exit (`WindowMsg::Close`)
-        exit_on_close_request: false,
-        // Wayland app_id = the .desktop file name: the dock shows its name and icon
-        #[cfg(target_os = "linux")]
-        platform_specific: iced::window::settings::PlatformSpecific {
-            application_id: "protoagent".into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
 }
 
 #[cfg(test)]
