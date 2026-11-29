@@ -107,14 +107,27 @@ pub fn run() -> anyhow::Result<()> {
             }
         });
     }
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
+                let Some(slot) = ConnSlot::try_acquire(&active_conns, MAX_CONNS) else {
+                    dwarn!(
+                        "daemon",
+                        "connection limit ({MAX_CONNS}) reached, dropping client"
+                    );
+                    continue;
+                };
                 let manager = Arc::clone(&manager);
-                std::thread::Builder::new()
+                if let Err(e) = std::thread::Builder::new()
                     .name("conn".into())
-                    .spawn(move || serve(manager, s))
-                    .ok();
+                    .spawn(move || {
+                        let _slot = slot;
+                        serve(manager, s);
+                    })
+                {
+                    dwarn!("daemon", "spawn conn thread: {e}");
+                }
             }
             Err(e) => dwarn!("daemon", "accept: {e}"),
         }
@@ -122,9 +135,55 @@ pub fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Upper bound on concurrent daemon client connections to prevent thread exhaustion.
+const MAX_CONNS: usize = 512;
+/// Maximum time a freshly accepted client may take to finish the `Hello` handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct ConnSlot {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ConnSlot {
+    fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    })
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
+    serve_with_timeout(manager, stream, HANDSHAKE_TIMEOUT);
+}
+
+fn serve_with_timeout(
+    manager: Arc<Manager>,
+    stream: UnixStream,
+    handshake_timeout: std::time::Duration,
+) {
     let mut w = stream.try_clone().expect("try_clone");
     let mut r = stream;
+
+    // Bound the pre-handshake read/write so a silent client cannot pin a conn thread forever.
+    let _ = r.set_read_timeout(Some(handshake_timeout));
+    let _ = w.set_write_timeout(Some(handshake_timeout));
 
     // handshake
     let hello: Hello = match read_json(&mut r) {
@@ -152,6 +211,10 @@ pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
     {
         return;
     }
+
+    // Clear handshake timeouts: Watch/Attach connections may legitimately stay idle.
+    let _ = r.set_read_timeout(None);
+    let _ = w.set_write_timeout(None);
 
     // запросы
     loop {
@@ -927,5 +990,34 @@ mod tests {
         assert_eq!(got[0][0].text, "{\"b\":2}");
         assert_eq!(got[1][0].text, "{\"c\":3}");
         assert!(plain_tail(data, 0).is_empty());
+    }
+
+    #[test]
+    fn conn_slot_caps_and_releases() {
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s1 = ConnSlot::try_acquire(&counter, 2).expect("slot 1");
+        let s2 = ConnSlot::try_acquire(&counter, 2).expect("slot 2");
+        assert!(ConnSlot::try_acquire(&counter, 2).is_none());
+        drop(s1);
+        let _s3 = ConnSlot::try_acquire(&counter, 2).expect("slot 3 after release");
+        drop(s2);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn serve_closes_stalled_handshake_after_timeout() {
+        let dir = std::env::temp_dir().join(format!("pa-hs-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = Arc::new(Manager::new(dir.clone(), std::process::id() as i32));
+        let (server_end, _client_end) = UnixStream::pair().expect("pair");
+        let t0 = std::time::Instant::now();
+        serve_with_timeout(manager, server_end, std::time::Duration::from_millis(50));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "stalled handshake did not time out promptly: {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
