@@ -234,6 +234,18 @@ impl Daemon {
     }
 }
 
+/// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
+/// когда никто не работает (рестарт прервал бы агентов на полуслове).
+pub fn bring_up_daemon(daemon: &Daemon) -> Result<String, String> {
+    match daemon.connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
+        DaemonBuild::Current => Ok("daemon ready".into()),
+        DaemonBuild::Updated => Ok("daemon updated to the new build".into()),
+        DaemonBuild::Stale => {
+            Ok("daemon runs an old build — restart it from the header (sessions resume)".into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

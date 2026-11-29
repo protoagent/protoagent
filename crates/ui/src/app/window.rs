@@ -264,6 +264,31 @@ fn installed(exe: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 
+/// RGBA-снимок окна → PPM (P6) без зависимостей; конвертируется в PNG снаружи.
+fn save_ppm(path: &str, s: &iced::window::Screenshot) {
+    let (w, h) = (s.size.width as usize, s.size.height as usize);
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for px in s.rgba.as_chunks::<4>().0 {
+        out.extend_from_slice(&px[..3]);
+    }
+    let _ = std::fs::write(path, out);
+}
+
+pub fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1440.0, 900.0),
+        // a close request ends the tunnels before the exit (`WindowMsg::Close`)
+        exit_on_close_request: false,
+        // Wayland app_id = the .desktop file name: the dock shows its name and icon
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "protoagent".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::installed;
