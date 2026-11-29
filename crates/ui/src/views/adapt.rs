@@ -13,7 +13,11 @@ use std::sync::OnceLock;
 /// Logical cores; `available_parallelism` reads cgroup files, so once per process.
 fn cores() -> f32 {
     static N: OnceLock<f32> = OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()) as f32)
+    // tests: a fixed core count, so snapshots do not depend on the machine
+    *N.get_or_init(|| match cfg!(test) {
+        true => 16.0,
+        false => std::thread::available_parallelism().map_or(1, |n| n.get()) as f32,
+    })
 }
 
 /// The row of session `a`. `p` gives the conversation title (None: the assignment name),
