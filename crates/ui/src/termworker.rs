@@ -9,6 +9,7 @@ use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_protocol::SessionInfo;
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -136,6 +137,27 @@ const RECONNECT: std::time::Duration = std::time::Duration::from_millis(1500);
 // первая порция после тишины (эхо клавиши) уходит сразу
 const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// Idle wait of a worker with nothing to do. A closed pane wakes it at once: the
+/// subscription's `Unregister` guard drops the command sender.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A redraw is queued: set by the first worker that sends `TermMsg::Output`, cleared by the
+/// next `update` (each update is followed by a view, which draws every pane's current state).
+/// Panes printing at once then wake the UI once per frame, not once per pane.
+static REDRAW: AtomicBool = AtomicBool::new(false);
+
+/// Called at the top of `update`: the view after it draws what the workers fed so far.
+pub fn redraw_queued_done() {
+    REDRAW.store(false, Ordering::Relaxed);
+}
+
+/// Sends `Output` unless another pane's is already queued.
+fn send_output(tx: &tokio::sync::mpsc::UnboundedSender<Msg>, key: &SessionKey) {
+    if !REDRAW.swap(true, Ordering::Relaxed) {
+        let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
+    }
+}
+
 /// Phases of a pane's worker. Each phase function returns the next one; `worker_loop`
 /// dispatches them.
 enum Phase {
@@ -170,13 +192,13 @@ fn resumes_after_exit(cmd: &TermCmd, status: &str) -> bool {
     matches!(cmd, TermCmd::Input(_)) && key_resumes(status)
 }
 
-/// How long the stream phase sleeps: until the pending frame is due, else 500 ms to notice
-/// the subscription closing; never past a synchronized-output deadline.
+/// How long the stream phase sleeps: until the pending frame is due, else `IDLE` (a closed
+/// pane disconnects the command channel and wakes it); never past a synchronized-output deadline.
 fn stream_wait(
     frame_left: Option<std::time::Duration>,
     until_sync: Option<std::time::Duration>,
 ) -> std::time::Duration {
-    let wait = frame_left.unwrap_or(std::time::Duration::from_millis(500));
+    let wait = frame_left.unwrap_or(IDLE);
     until_sync.map_or(wait, |t| wait.min(t))
 }
 
@@ -394,7 +416,7 @@ impl Worker {
             if dirty && last_sent.elapsed() >= FRAME {
                 // скрытая панель: содержимое уже в TermShared, нарисуется при показе
                 if visible {
-                    let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
+                    send_output(tx, key);
                 }
                 dirty = false;
                 last_sent = std::time::Instant::now();
@@ -406,7 +428,7 @@ impl Worker {
             stream.wait_ready(&self.cmd_rx, stream_wait(frame_left, until_sync));
         };
         if dirty {
-            let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
+            send_output(tx, key);
         }
         self.cursor = stream.cursor;
         next
@@ -419,12 +441,11 @@ impl Worker {
         if self.running() {
             return Phase::Attach;
         }
-        let mut polled = std::time::Instant::now();
         loop {
             // the app sends Recheck on the node's session push (`newly_running`); the poll
-            // every 30 s is the fallback for a node whose watch is down, the 1 s wait notices
-            // a closed pane
-            match self.cmd_rx.recv_timeout(std::time::Duration::from_secs(1)) {
+            // every `IDLE` is the fallback for a node whose watch is down; a closed pane
+            // disconnects the channel
+            match self.cmd_rx.recv_timeout(IDLE) {
                 Ok(TermCmd::Wake) => {
                     // a resize while exited: the next attach sends the size, and the view stops
                     // waking us on every layout
@@ -447,11 +468,8 @@ impl Worker {
                     if self.tx.is_closed() {
                         return Phase::Done;
                     }
-                    if polled.elapsed() >= std::time::Duration::from_secs(30) {
-                        polled = std::time::Instant::now();
-                        if self.running() {
-                            return Phase::Attach;
-                        }
+                    if self.running() {
+                        return Phase::Attach;
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Phase::Done,
@@ -500,6 +518,9 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
                     .unwrap()
                     .get_or_insert_with(HashMap::new)
                     .insert(key.clone(), (id, ctx));
+                // iced drops this future when the pane closes: the sender goes, the worker's
+                // wait returns Disconnected instead of sleeping out its timeout
+                let _guard = Unregister(key.clone(), id);
                 std::thread::spawn(move || {
                     worker_loop(daemon, key.clone(), path, shared, crx, tx);
                     unregister(&mut CMD_TX.lock().unwrap(), &key, id);
@@ -514,9 +535,49 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
     })
 }
 
+/// Removes worker `id`'s command sender from `CMD_TX` on drop.
+struct Unregister(SessionKey, u64);
+
+impl Drop for Unregister {
+    fn drop(&mut self) {
+        unregister(&mut CMD_TX.lock().unwrap(), &self.0, self.1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropping the subscription's guard disconnects the worker's channel at once.
+    #[test]
+    fn unregister_guard_disconnects_the_worker() {
+        let key = SessionKey::local("guard-test");
+        let (ctx, crx) = crossbeam_channel::unbounded::<TermCmd>();
+        (CMD_TX.lock().unwrap().get_or_insert_with(HashMap::new))
+            .insert(key.clone(), (u64::MAX, ctx));
+        drop(Unregister(key, u64::MAX));
+        assert!(matches!(
+            crx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    /// Two panes printing before the UI updates send one Output.
+    #[test]
+    fn output_is_coalesced_until_the_next_update() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        redraw_queued_done();
+        send_output(&tx, &SessionKey::local("a"));
+        send_output(&tx, &SessionKey::local("b"));
+        assert!(rx.try_recv().is_ok());
+        assert!(
+            rx.try_recv().is_err(),
+            "second pane rides on the queued redraw"
+        );
+        redraw_queued_done();
+        send_output(&tx, &SessionKey::local("b"));
+        assert!(rx.try_recv().is_ok());
+    }
 
     #[test]
     fn cmd_label_shows_an_input_size_not_its_bytes() {
@@ -663,7 +724,7 @@ mod tests {
     #[test]
     fn the_stream_sleeps_until_the_frame_or_the_sync_deadline() {
         let ms = Duration::from_millis;
-        assert_eq!(stream_wait(None, None), ms(500));
+        assert_eq!(stream_wait(None, None), IDLE);
         assert_eq!(stream_wait(Some(ms(3)), None), ms(3));
         assert_eq!(stream_wait(None, Some(ms(40))), ms(40));
         assert_eq!(stream_wait(Some(ms(3)), Some(ms(1))), ms(1));
