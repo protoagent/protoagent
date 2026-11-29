@@ -30,11 +30,13 @@ pub fn logs_dir(home: &Path) -> PathBuf {
     home.join("logs")
 }
 
-/// Все файлы истории вывода сессии: активный лог, ротированные сегменты, старый `.deleted`.
+/// Все файлы истории вывода сессии: активный лог, ротированные сегменты, старый `.deleted`,
+/// the `.dropped` byte count of deleted segments.
 pub fn session_logs(logs: &Path, id: &str) -> Vec<PathBuf> {
     let mut v = vec![
         logs.join(format!("{id}.log")),
         logs.join(format!("{id}.log.deleted")),
+        logs.join(format!("{id}.log.dropped")),
     ];
     v.extend((1..=4).map(|g| logs.join(format!("{id}.log.{g}"))));
     v
