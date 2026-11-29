@@ -155,20 +155,15 @@ fn error_box<'a, M: Clone + 'a>(
     lines: Vec<(String, bool)>,
     actions: Vec<(&'a str, M)>,
 ) -> Element<'a, M> {
-    // a failure with its reason but no output tail (the session is gone): no empty box
-    let tail = !lines.is_empty() || why.is_none();
+    // show the output tail box only when there is actual output
+    let tail = !lines.is_empty();
     let lines = column(
         lines
             .into_iter()
             .map(|(s, bold)| t(s, T_META, if bold { FG } else { FG_2 }).font(MONO).into()),
     );
-    let n = actions.len();
     let buttons = row(actions.into_iter().enumerate().map(|(i, (l, m))| {
-        let kind = match i {
-            0 => Kind::Primary,
-            _ if i + 1 < n || n == 2 => Kind::Normal,
-            _ => Kind::Quiet,
-        };
+        let kind = if i == 0 { Kind::Primary } else { Kind::Normal };
         btn(l, kind, true, None, m).into()
     }))
     .spacing(SP2);

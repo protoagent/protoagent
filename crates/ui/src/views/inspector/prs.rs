@@ -378,7 +378,7 @@ fn todo_lines(prs: &[&Status], classes: &[Class], need: &[usize]) -> Vec<(String
 }
 
 fn todo_line<'a>(what: String, tail: String) -> El<'a> {
-    row![semi(what, T_META, FG), t(tail, T_META, FG_2)]
+    row![semi(what, T_META, FG), fit(tail, T_META, FG_2, SANS)]
         .spacing(SP1)
         .align_y(Alignment::Center)
         .into()
@@ -428,12 +428,11 @@ fn reviewer_card<'a>(
 ) -> Column<'a, Msg> {
     let c = |v: Verdict| rv.iter().filter(|r| r.1 == v).count();
     let mut card = column![
-        row![
+        column![
             semi("Reviewer session", T_TITLE, FG),
-            t("no PRs authored here", T_BODY, FG_3)
+            t("no PRs authored here", T_META, FG_3)
         ]
-        .spacing(SP2)
-        .align_y(Alignment::End),
+        .spacing(theme::SP_XS),
         row![
             verdict(
                 Verdict::Approved,
@@ -463,13 +462,15 @@ fn reviewer_card<'a>(
             next = next.push(
                 row![
                     semi(github::short_ref(&x.st.url).unwrap_or_default(), T_META, FG),
-                    t(
+                    fit(
                         format!("{} pushed after the review", x.st.author),
                         T_META,
-                        FG_2
+                        FG_2,
+                        SANS
                     )
                 ]
-                .spacing(SP1),
+                .spacing(SP1)
+                .align_y(Alignment::Center),
             );
         }
         card = card.push(hline()).push(next);
@@ -484,6 +485,14 @@ fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
         Verdict::ChangesRequested => "You requested changes",
         _ => "You commented",
     };
+    let ref_who = {
+        let r = github::short_ref(&x.st.url).unwrap_or_default();
+        if r.is_empty() {
+            format!("by {}", x.st.author)
+        } else {
+            format!("{r} · by {}", x.st.author)
+        }
+    };
     let meta = row![
         verdict(v, said.into()),
         t(
@@ -493,12 +502,7 @@ fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
             T_META,
             FG_3
         ),
-        t(
-            github::short_ref(&x.st.url).unwrap_or_default(),
-            T_META,
-            FG_2
-        ),
-        t(format!("by {}", x.st.author), T_META, FG_3)
+        fit(ref_who, T_META, FG_2, SANS),
     ]
     .spacing(SP1)
     .align_y(Alignment::Center);
@@ -514,12 +518,9 @@ fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
     area(
         row![
             pr_icon(icon),
-            column![
-                fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI),
-                container(meta).clip(true)
-            ]
-            .spacing(theme::SP_XS)
-            .width(Length::Fill),
+            column![fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI), meta]
+                .spacing(theme::SP_XS)
+                .width(Length::Fill),
             right
         ]
         .spacing(SP2)
