@@ -673,15 +673,18 @@ fn new(
         // the daemon has its own cwd: send an absolute path
         abs_path(&workdir)?
     };
+    let mut conn = connect_with_daemon_autostart()?;
     let role = match role {
-        // shortcut: roles.json is read locally; a node's roles need a daemon request
-        Some(_) if remote => bail!("--role is not supported with --node yet"),
-        Some(key) => Some(
-            protoagent_core::roles::load(&workdir)
-                .into_iter()
-                .find(|r| r.id == key || r.name == key)
-                .ok_or_else(|| anyhow::anyhow!("no role `{key}` in {workdir}"))?,
-        ),
+        Some(key) => {
+            let roles =
+                protoagent_core::client::daemon::project(&mut conn, &workdir, false, false)?.roles;
+            Some(
+                roles
+                    .into_iter()
+                    .find(|r| r.id == key || r.name == key)
+                    .ok_or_else(|| anyhow::anyhow!("no role `{key}` in {workdir}"))?,
+            )
+        }
         None => None,
     };
     let agent = role.as_ref().map_or(agent, |r| r.agent.clone());
@@ -712,13 +715,16 @@ fn new(
             ..Default::default()
         }
     };
-    let mut conn = connect_with_daemon_autostart()?;
     // без назначенного id его найдёт демон (discovery в фоне)
     let a = protoagent_core::client::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
     println!("launched {agent} session \"{}\" ({})", a.name, a.id);
     if let Some(r) = &role {
         // the session runs either way; a lost "last run" is not worth failing for
-        let _ = protoagent_core::roles::mark_run(&workdir, &r.id);
+        if let Err(e) = protoagent_core::client::daemon::role_mark_run(&mut conn, &workdir, &r.id) {
+            if !remote && protoagent_protocol::is_unknown_request(&e) {
+                let _ = protoagent_core::roles::mark_run(&workdir, &r.id);
+            }
+        }
     }
     if !remote {
         let info = protoagent_core::store::project_load(&workdir)?;
