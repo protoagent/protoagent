@@ -308,6 +308,16 @@ impl Supervisor {
         if let Some(dir) = self.sock.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // Serialize concurrent ssh startups across processes: if a peer finishes starting
+        // the tunnel while we wait, reuse its live socket instead of racing on StreamLocalBindUnlink.
+        let mut start_lock = match self.acquire_start_lock() {
+            Ok(guard) => guard,
+            Err(end) => return end,
+        };
+        if answers(&self.sock) {
+            drop(start_lock);
+            return self.follow_shared();
+        }
         let spawned = nodes::ssh()
             .args(["-N", "-o", "ExitOnForwardFailure=yes"])
             .args(["-o", "StreamLocalBindUnlink=yes"])
@@ -369,6 +379,7 @@ impl Supervisor {
                 // the handshake, not just a bound socket: the far end must answer
                 if answers(&self.sock) {
                     up = true;
+                    start_lock.take();
                     self.set(NodeState::Connected);
                 } else if started.elapsed() > up_timeout {
                     kill(&mut child);
@@ -387,10 +398,39 @@ impl Supervisor {
         unreachable!("the tick loop only ends by returning")
     }
 
+    /// Acquires `<sock>.start.lock` before spawning `ssh`, polling so `Cmd::Stop` cancels
+    /// promptly and returning early if the peer's socket comes up while we wait.
+    fn acquire_start_lock(&self) -> Result<Option<std::fs::File>, End> {
+        let lock_path = self.sock.with_extension("start.lock");
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            return Ok(None);
+        };
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if answers(&self.sock) {
+                        return Ok(None);
+                    }
+                    match self.rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                            return Err(End::Stop);
+                        }
+                        Ok(Cmd::Retry) | Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
     /// Another process (the window, another CLI) already keeps this tunnel up: use it while
     /// it lasts.
-    /// shortcut: two processes starting at the same moment both run ssh and the later bind
-    /// wins; a shared tunnel per machine would need a broker process, add one if this bites.
     fn follow_shared(&self) -> End {
         self.set(NodeState::Connected);
         loop {
