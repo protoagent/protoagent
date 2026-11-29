@@ -2,27 +2,26 @@ use super::rail::{needs_me, tally};
 use super::*;
 use crate::data::SessionState;
 use components::{
-    boxed, btn, edge, icon_btn, mark, semi, state_mark, surface, t, Kind, MarkKind, ICON_GEAR,
-    ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART,
+    boxed, btn, edge, icon, icon_btn, mark, semi, state_mark, surface, t, Kind, MarkKind,
+    ICON_BRAND, ICON_GEAR, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
 };
 use iced::widget::{button, mouse_area};
 use iced::{Background, Color};
 use theme::{
-    CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO_SEMI, RAISED, R_M, R_S, SP2, SP3, SP4,
-    T_BODY, T_META,
+    DECOR, FG, FG_2, FG_3, H_CTL, ICON_BTN_S, LINE, LINE_2, RAISED, R_M, SP2, SP3, SP4, T_BODY,
+    T_META,
 };
 
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header(app: &App) -> El<'_> {
-    let brand = row![
-        container(semi("p", T_META, CANVAS).font(MONO_SEMI))
-            .center(20)
-            .style(|_| surface(FG, FG, R_S)),
-        semi("protoagent", T_BODY, FG)
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center);
+    let badge: El = container(icon(ICON_BRAND, ICON_BTN_S, FG))
+        .center(22)
+        .style(|_| surface(RAISED, LINE_2, R_M))
+        .into();
+    let brand = row![badge, semi("protoagent", T_BODY, FG)]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
     // the logo leads to Today, where the projects are
     let brand = mouse_area(brand)
         .interaction(iced::mouse::Interaction::Pointer)
@@ -30,17 +29,21 @@ pub(super) fn header(app: &App) -> El<'_> {
 
     let search = mouse_area(
         boxed(
-            row![t(
-                if app.has_fleet() {
-                    "⌕  Search sessions, projects, nodes, commands"
-                } else {
-                    "⌕  Search sessions, projects, commands"
-                },
-                T_BODY,
-                FG_3
-            ),]
+            row![
+                icon(ICON_SEARCH, ICON_BTN_S, FG_3),
+                t(
+                    if app.has_fleet() {
+                        "Search sessions, projects, nodes, commands"
+                    } else {
+                        "Search sessions, projects, commands"
+                    },
+                    T_BODY,
+                    FG_3
+                ),
+            ]
+            .spacing(SP2)
             .align_y(Alignment::Center),
-            Color::TRANSPARENT,
+            RAISED,
             LINE,
             R_M,
         )

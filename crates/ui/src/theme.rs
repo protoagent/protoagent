@@ -7,14 +7,16 @@ use iced::{font, Color, Font};
 // ——— B4: surfaces ———
 /// behind the app (the gallery strip; mockup `--page`)
 pub const PAGE: Color = color(0x0c, 0x0c, 0x0d);
-pub const CANVAS: Color = color(0x11, 0x11, 0x13);
-pub const RAISED: Color = color(0x18, 0x19, 0x1b);
-pub const OVERLAY: Color = color(0x21, 0x22, 0x25);
-pub const HOVER: Color = white(0.04);
-pub const LINE: Color = color(0x2e, 0x31, 0x35);
-pub const LINE_2: Color = color(0x36, 0x3a, 0x3f);
+pub const CANVAS: Color = color(0x13, 0x13, 0x15);
+pub const RAISED: Color = color(0x1b, 0x1b, 0x1e);
+pub const OVERLAY: Color = color(0x25, 0x25, 0x29);
+pub const HOVER: Color = white(0.045);
+pub const LINE: Color = white(0.06);
+pub const LINE_2: Color = white(0.105);
 /// decoration only, never text
-pub const DECOR: Color = color(0x5a, 0x61, 0x69);
+pub const DECOR: Color = white(0.22);
+/// secondary button resting background
+pub const BTN_BG: Color = white(0.035);
 /// dimming under overlays (mockup `.scrim`)
 pub const SCRIM: Color = Color {
     r: 5.0 / 255.0,
@@ -94,9 +96,9 @@ pub const ICON_L: f32 = 20.0;
 /// tile of a link or file row: a site icon (`ICON_S`), a host initial or a file extension
 pub const BADGE: f32 = 26.0;
 /// glyph of a header icon button (`H_CTL` box)
-pub const ICON_BTN: f32 = 20.0;
+pub const ICON_BTN: f32 = 16.0;
 /// glyph of an icon button below the header (`H_CTL_S` box)
-pub const ICON_BTN_S: f32 = 16.0;
+pub const ICON_BTN_S: f32 = 14.0;
 /// Disclosure chevron ▼ ▶ of the rail's node and project headers (`.chev`)
 pub const ICON_CHEV: f32 = 9.0;
 

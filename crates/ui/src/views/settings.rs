@@ -97,7 +97,7 @@ fn general(app: &App) -> El<'_> {
         .into_iter()
         .find(|x| near(*x, app.prefs.scale))
         .unwrap_or(app.prefs.scale);
-    let font = protoagent_ui_lib::termw::font_size();
+    let font = app.prefs.term_font;
     let font = [13.0, 14.0, 15.0, 16.0, 18.0]
         .into_iter()
         .find(|x| near(f64::from(*x), f64::from(font)))
