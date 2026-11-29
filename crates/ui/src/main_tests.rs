@@ -171,11 +171,11 @@ mod tests {
     #[test]
     fn pref_msgs_touch_only_their_field() {
         type Change = fn(&mut persist::Prefs);
-        let font = termw::FONT_DEFAULT + 2.0;
+        let font = persist::default_term_font() + 2.0;
         let cases: [(PrefMsg, Change); 11] = [
             (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
             (PrefMsg::SetTermFont(font), |p| {
-                p.term_font = termw::FONT_DEFAULT + 2.0
+                p.term_font = persist::default_term_font() + 2.0
             }),
             (PrefMsg::SetCtrlScroll(50), |p| p.ctrl_scroll = 50),
             (PrefMsg::ToggleDensity, |p| p.density = p.density.toggle()),
