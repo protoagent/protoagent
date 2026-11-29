@@ -9,7 +9,7 @@ use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_protocol::SessionInfo;
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -144,16 +144,36 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// A redraw is queued: set by the first worker that sends `TermMsg::Output`, cleared by the
 /// next `update` (each update is followed by a view, which draws every pane's current state).
 /// Panes printing at once then wake the UI once per frame, not once per pane.
-static REDRAW: AtomicBool = AtomicBool::new(false);
+/// Holds when it was raised (ms since `EPOCH`, + 1), 0 = clear.
+static REDRAW: AtomicU64 = AtomicU64::new(0);
+
+/// A queued redraw older than this is taken as lost (its pane closed with the message in
+/// flight): the next pane sends its own instead of waiting for an unrelated message.
+const REDRAW_LOST_MS: u64 = 50;
+
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
 
 /// Called at the top of `update`: the view after it draws what the workers fed so far.
 pub fn redraw_queued_done() {
-    REDRAW.store(false, Ordering::Relaxed);
+    REDRAW.store(0, Ordering::Relaxed);
 }
 
-/// Sends `Output` unless another pane's is already queued.
+/// Sends `Output` unless another pane's is already queued (and not lost).
 fn send_output(tx: &tokio::sync::mpsc::UnboundedSender<Msg>, key: &SessionKey) {
-    if !REDRAW.swap(true, Ordering::Relaxed) {
+    let (now, raised) = (now_ms(), REDRAW.load(Ordering::Relaxed));
+    let free = raised == 0 || now.saturating_sub(raised) > REDRAW_LOST_MS;
+    if free
+        && REDRAW
+            .compare_exchange(raised, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
         let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
     }
 }
@@ -577,6 +597,13 @@ mod tests {
         redraw_queued_done();
         send_output(&tx, &SessionKey::local("b"));
         assert!(rx.try_recv().is_ok());
+        // that Output is lost: no update clears the flag, a later pane sends anyway
+        std::thread::sleep(std::time::Duration::from_millis(REDRAW_LOST_MS + 20));
+        send_output(&tx, &SessionKey::local("a"));
+        assert!(
+            rx.try_recv().is_ok(),
+            "a lost redraw does not block the panes"
+        );
     }
 
     #[test]
