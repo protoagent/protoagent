@@ -202,14 +202,21 @@ pub fn session_row<'a, M: Clone + 'a>(
                     )),
                 space::horizontal().width(Length::FillPortion(((100.0 - share) * 10.0) as u16 + 1)),
             ];
-            let res = column![
-                t(format!("{} · {}", cpu_label(s.cpu), s.ram), T_META, FG_2),
-                container(track)
-                    .width(Length::Fill)
-                    .style(|_| surface(LINE, LINE, 2.0))
-            ]
-            .spacing(SP1)
-            .width(96);
+            // hide empty CPU progress track when idle so inactive rows stay calm
+            let res = if share < 0.5 {
+                column![t(format!("{} · {}", cpu_label(s.cpu), s.ram), T_META, FG_3)]
+                    .spacing(SP1)
+                    .width(96)
+            } else {
+                column![
+                    t(format!("{} · {}", cpu_label(s.cpu), s.ram), T_META, FG_2),
+                    container(track)
+                        .width(Length::Fill)
+                        .style(|_| surface(LINE, LINE, 2.0))
+                ]
+                .spacing(SP1)
+                .width(96)
+            };
             let mut acts = row![].spacing(SP1).align_y(Alignment::Center);
             if let Some(l) = action_label(s.state) {
                 acts = acts.push(btn(l, Kind::Normal, true, None, cx.action));

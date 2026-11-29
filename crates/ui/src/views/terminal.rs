@@ -208,24 +208,28 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
 pub(crate) fn resources<'a>(cpu: f32, ram: &str, prefs: &Prefs) -> El<'a> {
     let glyph = |src: &'static str| {
         iced::widget::svg(iced::widget::svg::Handle::from_memory(src.as_bytes()))
-            .width(theme::ICON_S)
-            .height(theme::ICON_S)
+            .width(theme::ICON_BTN_S)
+            .height(theme::ICON_BTN_S)
             .style(|_, _| iced::widget::svg::Style { color: Some(FG_3) })
     };
     let hot = |s: String, h: Heat| match h {
-        Heat::Cool => t(s, T_BODY, FG_3),
-        h => t(s, T_BODY, h.color()).font(theme::SANS_SEMI),
+        Heat::Cool => t(s, T_META, FG_3),
+        h => t(s, T_META, h.color()).font(theme::SANS_SEMI),
     };
-    row![
-        glyph(components::ICON_CPU),
-        hot(cpu_label(cpu), Heat::of(cpu, prefs.cpu_warn)),
-        space::horizontal().width(SP2),
-        glyph(components::ICON_RAM),
-        hot(ram.to_string(), Heat::of(ram_gb(ram), prefs.ram_warn)),
-    ]
-    .spacing(SP1)
-    .align_y(Alignment::Center)
-    .into()
+    let cpu_heat = Heat::of(cpu, prefs.cpu_warn);
+    let ram_heat = Heat::of(ram_gb(ram), prefs.ram_warn);
+    // hide idle 0.0% CPU so narrow split pane headers keep room for the session name
+    let hide_idle_cpu = cpu < 0.5 && cpu_heat == Heat::Cool;
+    let mut r = row![].spacing(SP1).align_y(Alignment::Center);
+    if !hide_idle_cpu {
+        r = r
+            .push(glyph(components::ICON_CPU))
+            .push(hot(cpu_label(cpu), cpu_heat))
+            .push(space::horizontal().width(SP2));
+    }
+    r.push(glyph(components::ICON_RAM))
+        .push(hot(ram.to_string(), ram_heat))
+        .into()
 }
 
 /// the theme audit reads a `Color` return type followed by a brace as a colour literal

@@ -73,7 +73,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
     // open Settings is a tab of the rail, like in Warp
     if matches!(app.screen, Screen::Settings(_)) {
         let head = row![
-            t("⚙", theme::ICON_M, FG_2),
+            components::icon(components::ICON_GEAR, theme::ICON_BTN_S, FG_2),
             semi("Settings", T_BODY, FG),
             space::horizontal(),
             components::icon_btn_s(
@@ -128,11 +128,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
                         .padding(Padding::from([SP1, SP3]).left(SP4 + SP4)),
                 );
             }
-            // a project is a card: projects stay apart
+            // a project is a borderless raised card: projects stay apart without box-in-box borders
             projects.push(
                 container(group)
                     .padding(SP1)
-                    .style(|_| components::surface(theme::RAISED, theme::LINE, theme::R_L))
+                    .style(|_| components::surface(theme::RAISED, Color::TRANSPARENT, theme::R_L))
                     .into(),
             );
         }
@@ -208,10 +208,10 @@ pub(super) fn rail(app: &App) -> El<'_> {
     .into()
 }
 
-/// A bare glyph button for header controls; `shown` false keeps its width but hides it.
+/// A bare glyph button for header controls; hidden when not hovered so the badge stays flush right.
 fn glyph<'a>(svg: &'static str, shown: bool, m: Msg) -> El<'a> {
     if !shown {
-        return space::horizontal().width(theme::H_CTL_S).into();
+        return space::horizontal().width(0).into();
     }
     components::icon_btn_s(svg, Kind::Quiet, m).into()
 }
@@ -308,7 +308,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
 /// Space between rail rows: a tinted row never touches its neighbour.
 const ROW_GAP: f32 = 4.0;
 /// Frame of the selected rail row.
-const SEL_LINE: Color = FG_3;
+const SEL_LINE: Color = theme::LINE_2;
 
 /// Compact session row; a press-drag reorders, a click opens its terminal.
 fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: bool) -> El<'a> {
