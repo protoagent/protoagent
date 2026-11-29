@@ -691,10 +691,15 @@ impl App {
             }
             QueueMsg::Screen(s, rows) => {
                 if peeked.as_ref() == Some(&s) {
+                    let waiting = (self.session_ref(&s)).is_some_and(|(_, a)| {
+                        self.node(&s.node).live.dot_status(a) == SessionState::Waiting
+                    });
                     self.queue.screen = (Some(s), rows);
                     self.queue.sent = false;
+                    // the reply input shows only while waiting: once the agent works, it is gone
+                    // with its focus, and the next free-text question takes focus again
                     // a free-text question: typing goes to the reply; a menu keeps its digit keys
-                    if !self.peek_options().is_empty() {
+                    if !waiting || !self.peek_options().is_empty() {
                         self.queue.reply_focused = false;
                     } else if !self.queue.reply_focused {
                         self.queue.reply_focused = true;
@@ -875,6 +880,18 @@ mod tests {
             screen(&mut app, free()),
             1,
             "a new question after the menu focuses again"
+        );
+        // answered: the agent works (the input is gone), then asks again
+        let since = std::mem::take(
+            &mut std::sync::Arc::make_mut(&mut app.local_node().live.daemon_status)[0]
+                .waiting_since,
+        );
+        assert_eq!(screen(&mut app, free()), 0, "working: no reply input");
+        std::sync::Arc::make_mut(&mut app.local_node().live.daemon_status)[0].waiting_since = since;
+        assert_eq!(
+            screen(&mut app, free()),
+            1,
+            "a second free-text question in a row focuses again"
         );
         let _ = app.handle_queue(QueueMsg::Close);
         let _ = app.handle_queue(QueueMsg::Peek(a.clone()));

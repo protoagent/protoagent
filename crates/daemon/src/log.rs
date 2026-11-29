@@ -10,7 +10,8 @@ pub struct RotatingLog {
     /// the last open failed and was reported: one line per outage, not one per chunk
     open_failed: bool,
     written: u64,
-    /// bytes gone with deleted segments: keeps the cursor growing across rotations
+    /// bytes gone with deleted segments: keeps the cursor growing across rotations; kept in
+    /// `<id>.log.dropped` so a daemon restart does not move cursors backwards
     dropped: u64,
     /// bytes in the archived segments (`.log.1`…): `total_len` without a stat per segment
     archived: u64,
@@ -35,6 +36,10 @@ impl RotatingLog {
             max_size: 64 * 1024 * 1024,
             keep: 3,
         };
+        log.dropped = std::fs::read_to_string(log.dropped_name())
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
         log.archived = (1..=log.keep as u64)
             .filter_map(|g| std::fs::metadata(log.segment_name(g)).ok())
             .map(|m| m.len())
@@ -48,6 +53,10 @@ impl RotatingLog {
         } else {
             self.base.with_extension(format!("log.{gen}"))
         }
+    }
+
+    fn dropped_name(&self) -> PathBuf {
+        self.base.with_extension("log.dropped")
     }
 
     fn open(&mut self) -> std::io::Result<()> {
@@ -90,6 +99,7 @@ impl RotatingLog {
         if let Ok(md) = std::fs::metadata(self.segment_name(self.keep as u64)) {
             self.dropped += md.len();
             self.archived = self.archived.saturating_sub(md.len());
+            let _ = std::fs::write(self.dropped_name(), self.dropped.to_string());
         }
         // the active segment becomes `.log.1`
         if self.keep > 0 {
@@ -189,8 +199,9 @@ mod tests {
         // a reopened log counts the archive the same way
         let again = RotatingLog::new(dir.join("s"), dir.clone());
         assert_eq!(
-            again.total_len() - again.dropped,
-            log.total_len() - log.dropped
+            again.total_len(),
+            log.total_len(),
+            "a restart keeps the cursor, dropped segments included"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

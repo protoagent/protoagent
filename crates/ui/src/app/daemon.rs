@@ -130,6 +130,10 @@ impl App {
     pub(crate) fn handle_daemon(&mut self, msg: DaemonMsg) -> Task<Msg> {
         match msg {
             DaemonMsg::Tick => {
+                if self.palette.open {
+                    let items = self.palette_items();
+                    self.palette.update_items(&items);
+                }
                 if self.reload_due() {
                     self.reload(None)
                 } else {

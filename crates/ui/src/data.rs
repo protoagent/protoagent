@@ -37,6 +37,9 @@ pub struct ProjectState {
     pub artifacts: Vec<UiArtifact>,
     /// indices into `artifacts` by assignment id: rows ask for their session's PRs every frame
     pub artifacts_by_assign: HashMap<String, Vec<usize>>,
+    /// `artifacts.len()` when `artifacts_by_assign` was built: a different length means
+    /// `artifacts` was written directly and the index is stale
+    pub artifacts_indexed: usize,
     /// пик памяти по заданию (КБ): максимум из stats.json и живого значения демона
     pub peaks: HashMap<String, u64>,
     /// CPU (мс) завершённых запусков задания из stats.json
@@ -122,13 +125,14 @@ impl ProjectState {
                 .or_default()
                 .push(i);
         }
+        self.artifacts_indexed = artifacts.len();
         self.artifacts = artifacts;
     }
 
     /// The artifacts of assignment `id`, without scanning the others.
     pub fn artifacts_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a UiArtifact> {
-        // no index: `artifacts` was set directly; a scan is slow but still right
-        let scan = self.artifacts_by_assign.is_empty() && !self.artifacts.is_empty();
+        // stale index: `artifacts` was set or pushed to directly; a scan is slow but still right
+        let scan = self.artifacts_indexed != self.artifacts.len();
         let indexed = (!scan)
             .then(|| self.artifacts_by_assign.get(id))
             .flatten()
@@ -564,6 +568,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(urls(&direct, "a"), ["1", "3"]);
+        // pushed after set_artifacts: the index is stale, the scan finds it
+        p.artifacts.push(art("a", "4"));
+        assert_eq!(urls(&p, "a"), ["1", "3", "4"]);
         assert!(urls(&ProjectState::default(), "a").is_empty());
     }
 
