@@ -22,20 +22,61 @@ pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
     let turns: Vec<&Turn> = (a.turns.iter())
         .filter(|t| t.from != Origin::Task || !t.steps.is_empty())
         .collect();
-    let mut col = column![].spacing(SP1);
+    let mut sections: Vec<El<'a>> = Vec::new();
     if let Some(r) = &a.recap {
         let when = t(crate::data::clock(&r.at), T_META, FG_3).into();
-        col = col
-            .push(lhead("While you were away", Some(when)))
-            .push(t(r.text.clone(), T_META, FG_2).wrapping(iced::widget::text::Wrapping::Word));
+        sections.push(
+            column![
+                sec_head("While you were away", Some(when)),
+                t(r.text.clone(), T_META, FG_2).wrapping(iced::widget::text::Wrapping::Word),
+            ]
+            .spacing(SP1)
+            .into(),
+        );
     }
-    col.push(totals(a))
-        .push(cost(a))
-        .push(summary(a, &turns))
-        .push(subagents(a))
-        .push(sources(&turns))
-        .push(lhead(format!("Turns {}", turns.len()), None))
-        .push(digest(&turns))
+    sections.push(totals(a));
+    if let Some(c) = cost(a) {
+        sections.push(c);
+    }
+    sections.extend(summary(a, &turns));
+    if let Some(s) = subagents(a) {
+        sections.push(s);
+    }
+    if let Some(s) = sources(&turns) {
+        sections.push(s);
+    }
+    sections.push(
+        column![
+            sec_head(format!("Turns {}", turns.len()), None),
+            digest(&turns)
+        ]
+        .spacing(SP2)
+        .into(),
+    );
+
+    let cards = sections.into_iter().map(|s| {
+        container(s)
+            .padding([SP2, SP2])
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, iced::Color::TRANSPARENT, R_L))
+            .into()
+    });
+    column(cards).spacing(SP2).into()
+}
+
+/// Compact section header without extra top margin (spacing is owned by the section container).
+fn sec_head<'a>(l: impl Into<String>, right: Option<El<'a>>) -> El<'a> {
+    let mut r = row![label(l), space::horizontal()].align_y(Alignment::Center);
+    if let Some(x) = right {
+        r = r.push(x);
+    }
+    container(r)
+        .padding(Padding {
+            top: SP1,
+            right: SP1,
+            bottom: SP1,
+            left: SP1,
+        })
         .into()
 }
 
@@ -51,7 +92,7 @@ fn totals(a: &Activity) -> El<'_> {
         }
     }
     let total: u64 = a.turns.iter().map(|t| t.secs).sum();
-    let mut col = column![lhead("Total time", Some(time(total)))].spacing(SP_XS);
+    let mut col = column![sec_head("Total time", Some(time(total)))].spacing(SP_XS);
     for (glyph, label, secs) in [
         ("$", "Commands", cmds),
         ("?", "Waiting for you", waited),
@@ -70,17 +111,19 @@ fn totals(a: &Activity) -> El<'_> {
 }
 
 /// What the session cost and the tokens behind it, per model; the context now; the mode.
-fn cost(a: &Activity) -> El<'_> {
+fn cost(a: &Activity) -> Option<El<'_>> {
     let u = &a.usage;
     let mut col = column![].spacing(SP_XS);
+    let mut any = false;
     // no `cost-state` yet (a session that has not finished a request): no cost rows
     if u.cost_usd > 0.0 || u.output > 0 {
+        any = true;
         let cached = (u.input_total() > 0).then(|| {
             let pct = u.cache_read * 100 / u.input_total();
             format!("{pct}% from cache")
         });
         col = col
-            .push(lhead("Cost", Some(val(format!("${:.2}", u.cost_usd)))))
+            .push(sec_head("Cost", Some(val(format!("${:.2}", u.cost_usd)))))
             .push(line(
                 "↓",
                 row![
@@ -111,6 +154,7 @@ fn cost(a: &Activity) -> El<'_> {
         }
     }
     if a.context > 0 {
+        any = true;
         let label = row![
             t("Context now", T_META, FG_2),
             t(short_model(&a.model), T_META, FG_3).font(MONO)
@@ -120,6 +164,7 @@ fn cost(a: &Activity) -> El<'_> {
         col = col.push(line("◐", label, Some(val(tokens(a.context)))));
     }
     if !a.permission_mode.is_empty() {
+        any = true;
         let glyph = if a.permission_mode == "bypassPermissions" {
             "⚠"
         } else {
@@ -129,16 +174,16 @@ fn cost(a: &Activity) -> El<'_> {
         let mode = t(a.permission_mode.clone(), T_META, FG_2).font(MONO).into();
         col = col.push(line(glyph, label, Some(mode)));
     }
-    col.into()
+    any.then(|| col.into())
 }
 
 /// The session's subagents from their own transcripts, oldest first.
-fn subagents(a: &Activity) -> El<'_> {
-    let mut col = column![].spacing(SP_XS);
+fn subagents(a: &Activity) -> Option<El<'_>> {
     if a.subagents.is_empty() {
-        return col.into();
+        return None;
     }
-    col = col.push(lhead(format!("Subagents {}", a.subagents.len()), None));
+    let mut col =
+        column![sec_head(format!("Subagents {}", a.subagents.len()), None)].spacing(SP_XS);
     for s in &a.subagents {
         let mut what = vec![];
         if s.files > 0 {
@@ -169,26 +214,25 @@ fn subagents(a: &Activity) -> El<'_> {
         ));
         col = col.push(line("↳", c.into(), None));
     }
-    col.into()
+    Some(col.into())
 }
 
 /// Skills the agent ran and pages it fetched, each once.
-fn sources<'a>(turns: &[&'a Turn]) -> El<'a> {
+fn sources<'a>(turns: &[&'a Turn]) -> Option<El<'a>> {
     let mut seen: Vec<&Step> = vec![];
     for s in turns.iter().flat_map(|t| &t.steps) {
         if matches!(s, Step::Skill { .. } | Step::Fetch { .. }) && !seen.contains(&s) {
             seen.push(s);
         }
     }
-    let mut col = column![].spacing(SP_XS);
     if seen.is_empty() {
-        return col.into();
+        return None;
     }
-    col = col.push(lhead("Skills and sources", None));
+    let mut col = column![sec_head("Skills and sources", None)].spacing(SP_XS);
     for s in seen {
         col = col.push(step_row(s));
     }
-    col.into()
+    Some(col.into())
 }
 
 fn time<'a>(s: u64) -> El<'a> {
@@ -269,7 +313,7 @@ fn digest<'a>(turns: &[&'a Turn]) -> El<'a> {
 }
 
 /// The whole session: questions, failures, stops, refusals and PRs, then the changed files.
-fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> El<'a> {
+fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> Vec<El<'a>> {
     let all = || turns.iter().flat_map(|t| &t.steps);
     // file → (added, removed, created), in first-edit order
     let mut files: Vec<(&str, usize, usize, bool)> = vec![];
@@ -287,7 +331,7 @@ fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> El<'a> {
             }
         }
     }
-    let mut col = column![].spacing(SP1);
+    let mut out: Vec<El<'a>> = Vec::new();
     let shipped: Vec<&Step> = all()
         .filter(|s| {
             matches!(
@@ -305,7 +349,7 @@ fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> El<'a> {
         })
         .collect();
     if !shipped.is_empty() || !linked.is_empty() {
-        col = col.push(lhead("Asked, failed, shipped", None));
+        let mut col = column![sec_head("Asked, failed, shipped", None)].spacing(SP_XS);
         for s in shipped {
             col = col.push(step_row(s));
         }
@@ -318,13 +362,15 @@ fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> El<'a> {
             .into();
             col = col.push(line("⌥", body, None));
         }
+        out.push(col.into());
     }
     if !files.is_empty() {
         let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.1, r + f.2));
-        col = col.push(lhead(
+        let mut col = column![sec_head(
             format!("Changed {}", n(files.len(), "file", "files")),
             Some(diff(a, r, false)),
-        ));
+        )]
+        .spacing(SP_XS);
         for (file, a, r, created) in files {
             col = col.push(line(
                 "✎",
@@ -332,8 +378,9 @@ fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> El<'a> {
                 Some(diff(a, r, created)),
             ));
         }
+        out.push(col.into());
     }
-    col.into()
+    out
 }
 
 // ── pieces ──

@@ -106,9 +106,11 @@ pub fn shell(app: &App) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fill),
     );
-    // Settings takes the whole centre, like a tab of its own; the node screen is wide too:
-    // machine facts have no inspector (mockup `.wide`)
-    let wide = matches!(app.screen, Screen::Settings(_) | Screen::Node(_));
+    // Settings, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6)
+    let wide = matches!(
+        app.screen,
+        Screen::Settings(_) | Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
+    );
     if app.layout.inspector_open && !wide {
         main = main.push(drag_handle(false));
         main = main.push(inspector(app));

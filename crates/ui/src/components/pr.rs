@@ -320,11 +320,9 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     }
     let has_review = review::<M>(p.review).is_some();
     let meta_txt = meta_text(p, o.narrow, has_review);
-    let mut meta = row![].spacing(SP1).align_y(Alignment::Center);
-    let dot = || t(" · ", T_META, FG_3);
+    let mut meta = row![].spacing(SP2).align_y(Alignment::Center);
     if o.narrow {
         // whole tokens, each its own wrap unit: the number never goes past the edge (F-04)
-        meta = meta.spacing(SP2);
         if let Some(r) = review(p.review) {
             meta = meta.push(row![r, t("·", T_META, FG_3)].spacing(SP1));
         }
@@ -346,15 +344,19 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
             meta = meta.push(avatar(&p.reviewer));
         }
     } else {
+        // whole wrap units without leading separators so wrapped lines start cleanly
         meta = meta.push(t(meta_txt, T_META, FG_3));
         if let Some(r) = review(p.review) {
-            meta = meta.push(dot()).push(r);
+            meta = meta.push(r);
         }
         if o.diff {
-            meta = meta
-                .push(dot())
-                .push(t(format!("+{}", p.add), T_META, POS))
-                .push(t(format!("−{}", p.del), T_META, NEG));
+            meta = meta.push(
+                row![
+                    t(format!("+{}", p.add), T_META, POS),
+                    t(format!("−{}", p.del), T_META, NEG)
+                ]
+                .spacing(SP1),
+            );
         }
     }
     let mut right = row![].spacing(SP3).align_y(Alignment::Center);
@@ -383,7 +385,7 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
             .width(Length::Fill);
         row![icon, body]
     } else {
-        let body = column![title, container(meta).clip(true)]
+        let body = column![title, meta.wrap().vertical_spacing(2)]
             .spacing(2)
             .width(Length::Fill);
         row![icon, body, right]
