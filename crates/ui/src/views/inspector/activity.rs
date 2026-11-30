@@ -9,6 +9,76 @@ use protoagent_ui_lib::pipeline_view::dur;
 /// A command this long is where the turn's time went: its duration is shown.
 const LONG_SECS: u64 = 10;
 
+const ACT_CMD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 5 5-5 5"/><path d="M12 17h7"/></svg>"##;
+const ACT_WAIT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.8c0 1.5-2.4 1.8-2.4 3.1"/><circle cx="12" cy="16.8" r="0.9" fill="#fff" stroke="none"/></svg>"##;
+const ACT_MODEL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linejoin="round"><path d="M12 3 14.6 9.4 21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6Z"/></svg>"##;
+const ACT_TOOL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>"##;
+const ACT_QUEUE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round"><path d="M4 7h16M4 12h12M4 17h8"/></svg>"##;
+const ACT_IN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m7 14 5 5 5-5"/></svg>"##;
+const ACT_OUT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m7 10 5-5 5 5"/></svg>"##;
+const ACT_CTX: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="#fff" stroke="none"/></svg>"##;
+const ACT_SHIELD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.6 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="M12 8.5v4"/><circle cx="12" cy="15.6" r="0.8" fill="#fff" stroke="none"/></svg>"##;
+const ACT_EDIT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z"/></svg>"##;
+const ACT_PR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M13 6h2.5A2.5 2.5 0 0 1 18 8.5v7"/><path d="m15 4-2 2 2 2"/></svg>"##;
+const ACT_SUB: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5v7a3 3 0 0 0 3 3h10"/><path d="m15 11 4 4-4 4"/></svg>"##;
+const ACT_SKILL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12Z"/></svg>"##;
+const ACT_LINK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M9 7h8v8"/></svg>"##;
+const ACT_CLOCK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>"##;
+const ACT_ERR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="m9 9 6 6M15 9l-6 6"/></svg>"##;
+const ACT_STOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"##;
+const ACT_BAN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75"><circle cx="12" cy="12" r="8.5"/><path d="m6.5 6.5 11 11"/></svg>"##;
+const ACT_DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.6" fill="#fff"/></svg>"##;
+const ACT_ARROW: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>"##;
+
+fn glyph_svg(glyph: &str) -> Option<&'static str> {
+    match glyph {
+        "$" => Some(ACT_CMD),
+        "?" => Some(ACT_WAIT),
+        "◇" => Some(ACT_MODEL),
+        "⚙" => Some(ACT_TOOL),
+        "≡" => Some(ACT_QUEUE),
+        "↓" => Some(ACT_IN),
+        "↑" => Some(ACT_OUT),
+        "◐" => Some(ACT_CTX),
+        "⚠" => Some(ACT_SHIELD),
+        "✎" => Some(ACT_EDIT),
+        "⌥" => Some(ACT_PR),
+        "↳" => Some(ACT_SUB),
+        "✦" => Some(ACT_SKILL),
+        "↗" => Some(ACT_LINK),
+        "⧗" => Some(ACT_CLOCK),
+        "✗" => Some(ACT_ERR),
+        "■" => Some(ACT_STOP),
+        "⊘" => Some(ACT_BAN),
+        "·" => Some(ACT_DOT),
+        "→" => Some(ACT_ARROW),
+        _ => None,
+    }
+}
+
+fn seg_bar<'a>(segs: &[(u64, iced::Color)], h: f32, gap: f32) -> Option<El<'a>> {
+    let sum: u64 = segs.iter().map(|(v, _)| *v).sum();
+    if sum == 0 {
+        return None;
+    }
+    let mut r = row![].spacing(gap).width(Length::Fill).height(h);
+    for &(v, c) in segs {
+        if v == 0 {
+            continue;
+        }
+        let p = ((v as f64 / sum as f64) * 1000.0).round().max(12.0) as u16;
+        let rad = if gap > 0.0 { 2.0 } else { 0.0 };
+        r = r.push(
+            container(space::horizontal())
+                .width(Length::FillPortion(p))
+                .height(h)
+                .style(move |_| surface(c, iced::Color::TRANSPARENT, rad)),
+        );
+    }
+    let bar = container(r).width(Length::Fill).padding([SP_XS, 0.0]);
+    Some(bar.into())
+}
+
 pub(super) fn activity<'a>(app: &'a App, session: &SessionKey) -> El<'a> {
     let a = match app.activity.get(session) {
         Some(ActivityFeed::Turns(a)) if !a.turns.is_empty() => a,
@@ -93,6 +163,18 @@ fn totals(a: &Activity) -> El<'_> {
     }
     let total: u64 = a.turns.iter().map(|t| t.secs).sum();
     let mut col = column![sec_head("Total time", Some(time(total)))].spacing(SP_XS);
+    if let Some(bar) = seg_bar(
+        &[
+            (a.usage.api_secs, FG_2),
+            (a.usage.tool_secs, FG_3),
+            (cmds, DECOR),
+            (waited, LINE_2),
+        ],
+        5.0,
+        2.0,
+    ) {
+        col = col.push(bar);
+    }
     for (glyph, label, secs) in [
         ("$", "Commands", cmds),
         ("?", "Waiting for you", waited),
@@ -118,27 +200,35 @@ fn cost(a: &Activity) -> Option<El<'_>> {
     // no `cost-state` yet (a session that has not finished a request): no cost rows
     if u.cost_usd > 0.0 || u.output > 0 {
         any = true;
-        let cached = (u.input_total() > 0).then(|| {
-            let pct = u.cache_read * 100 / u.input_total();
-            format!("{pct}% from cache")
-        });
+        let cache_pct = (u.input_total() > 0).then(|| u.cache_read * 100 / u.input_total());
+        let cached_el: El<'_> = match cache_pct {
+            Some(pct) => t(format!("{pct}% from cache"), T_META, FG_3).into(),
+            None => space::horizontal().width(0).into(),
+        };
         col = col
             .push(sec_head("Cost", Some(val(format!("${:.2}", u.cost_usd)))))
             .push(line(
                 "↓",
-                row![
-                    t("Input tokens", T_META, FG_2),
-                    t(cached.unwrap_or_default(), T_META, FG_3)
-                ]
-                .spacing(SP_S)
-                .into(),
+                row![t("Input tokens", T_META, FG_2), cached_el]
+                    .spacing(SP_S)
+                    .align_y(Alignment::Center)
+                    .into(),
                 Some(val(tokens(u.input_total()))),
-            ))
-            .push(line(
-                "↑",
-                t("Output tokens", T_META, FG_2).into(),
-                Some(val(tokens(u.output))),
             ));
+        if let Some(pct) = cache_pct {
+            if let Some(bar) = seg_bar(
+                &[(pct, FG_3), (100u64.saturating_sub(pct), LINE_2)],
+                3.0,
+                2.0,
+            ) {
+                col = col.push(bar);
+            }
+        }
+        col = col.push(line(
+            "↑",
+            t("Output tokens", T_META, FG_2).into(),
+            Some(val(tokens(u.output))),
+        ));
         for m in &a.models {
             let what = format!(
                 "${:.2} · {} in · {} out",
@@ -371,6 +461,9 @@ fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> Vec<El<'a>> {
             Some(diff(a, r, false)),
         )]
         .spacing(SP_XS);
+        if let Some(bar) = seg_bar(&[(a as u64, POS), (r as u64, NEG)], 3.0, 2.0) {
+            col = col.push(bar);
+        }
         for (file, a, r, created) in files {
             col = col.push(line(
                 "✎",
@@ -495,16 +588,16 @@ fn step_row(s: &Step) -> El<'_> {
             answer,
             secs,
         } => {
-            let icon: El = match answer {
+            let icon_el: El = match answer {
                 None => state_mark(SessionState::Waiting),
-                Some(_) => t("?", T_META, FG_2).into(),
+                Some(_) => components::icon(ACT_WAIT, 13.0, FG_3),
             };
             let mut c = column![fit(question.clone(), T_META, FG, SANS)].spacing(SP_XS);
             if let Some(a) = answer {
                 c = c.push(fit(format!("→ {a}"), T_META, FG_3, SANS));
             }
             row![
-                container(icon).width(SP4).center_x(SP4),
+                container(icon_el).width(SP4).center_x(SP4),
                 container(c).width(Length::Fill),
                 t(
                     secs.map_or("waiting".into(), |s| dur(s as i64)),
@@ -552,10 +645,12 @@ fn step_row(s: &Step) -> El<'_> {
 
 /// glyph · body · right, on one `T_META` line
 fn line<'a>(glyph: &str, body: El<'a>, right: Option<El<'a>>) -> El<'a> {
+    let g: El<'a> = match glyph_svg(glyph) {
+        Some(src) => components::icon(src, 13.0, FG_3),
+        None => t(glyph.to_string(), T_META, FG_3).into(),
+    };
     let mut r = row![
-        container(t(glyph.to_string(), T_META, FG_3))
-            .width(SP4)
-            .center_x(SP4),
+        container(g).width(SP4).center_x(SP4),
         container(body).width(Length::Fill)
     ]
     .spacing(SP_S)

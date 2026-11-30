@@ -83,6 +83,15 @@ pub const AGENT_CLAUDE: Color = color(0xe0, 0x84, 0x63);
 pub const AGENT_AGY: Color = color(0x9b, 0x8c, 0xfa);
 pub const AGENT_OPENCODE: Color = color(0x5e, 0xc4, 0xb6);
 
+// ——— Artifact badge accents (SYSTEM.md §4): muted light tile for dark favicons & file kinds ———
+pub const FAVICON_LIGHT: Color = color(0xb4, 0xb9, 0xc4);
+pub const EXT_DOC: Color = color(0x8e, 0x9c, 0xf8);
+pub const EXT_RUST: Color = color(0xe0, 0x84, 0x63);
+pub const EXT_CODE: Color = color(0x6a, 0xb4, 0xf8);
+pub const EXT_DATA: Color = color(0xe0, 0xb8, 0x63);
+pub const EXT_SHELL: Color = color(0x5e, 0xc4, 0xb6);
+pub const EXT_MEDIA: Color = color(0xd6, 0x84, 0xd6);
+
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
 /// the caption under a session header's name (state, age, why)
 pub const T_CAP: f32 = 11.0;
