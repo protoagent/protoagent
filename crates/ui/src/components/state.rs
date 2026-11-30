@@ -1,13 +1,11 @@
-//! StateMark (hue + shape) and StateWord (the only coloured text), SYSTEM.md §4. Marks are
-//! static: §9 forbids endless animation, and any redraw in iced repaints the whole window.
+//! StateMark (hue + shape + semantic glyph) and StateWord (the only coloured text), SYSTEM.md §4.
+//! Marks are static: §9 forbids endless animation, and any redraw in iced repaints the whole window.
 
 use super::text::semi;
 use crate::model::SessionState;
-use crate::theme::{
-    DONE, ERR, ERR_T, FG_3, MARK, OK, READY, READY_T, RUN, RUN_T, T_META, WAIT, WAIT_T,
-};
-use iced::widget::{canvas, Text};
-use iced::{mouse, Element, Point, Rectangle};
+use crate::theme::{ERR_T, FG_3, MARK, READY_T, RUN_T, T_META, WAIT, WAIT_T};
+use iced::widget::{svg, Text};
+use iced::Element;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkKind {
@@ -16,63 +14,31 @@ pub enum MarkKind {
     Ok,
 }
 
-struct Mark(MarkKind);
-
-impl<M> canvas::Program<M> for Mark {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &iced::Theme,
-        b: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        use canvas::{Path, Stroke};
-        use SessionState::*;
-        let mut f = canvas::Frame::new(renderer, b.size());
-        let c = f.center();
-        // shapes are drawn for 8 px; a bigger MARK scales them
-        let k = b.width / 8.0;
-        match self.0 {
-            MarkKind::Ok => f.fill(&Path::circle(c, 4.0 * k), OK),
-            MarkKind::State(Running) => f.fill(&Path::circle(c, 4.0 * k), RUN),
-            MarkKind::State(Waiting) => f.stroke(
-                &Path::circle(c, 3.0 * k),
-                Stroke::default().with_color(WAIT).with_width(2.0 * k),
-            ),
-            MarkKind::State(Ready) => f.fill(
-                &Path::rounded_rectangle(Point::ORIGIN, b.size(), (2.0 * k).into()),
-                READY,
-            ),
-            MarkKind::State(Error) => {
-                let p = Path::new(|p| {
-                    p.move_to(Point::new(c.x, 0.6));
-                    p.line_to(Point::new(b.width - 0.6, c.y));
-                    p.line_to(Point::new(c.x, b.height - 0.6));
-                    p.line_to(Point::new(0.6, c.y));
-                    p.close();
-                });
-                f.fill(&p, ERR);
-            }
-            MarkKind::State(Done) => f.fill(&Path::circle(c, 2.4 * k), DONE),
-            // a hollow "stop" square: the process is gone, a key resumes it
-            MarkKind::State(Stopped) => f.stroke(
-                &Path::rectangle(
-                    Point::new(c.x - 2.5 * k, c.y - 2.5 * k),
-                    iced::Size::new(5.0 * k, 5.0 * k),
-                ),
-                Stroke::default().with_color(DONE).with_width(1.2 * k),
-            ),
-        }
-        vec![f.into_geometry()]
-    }
-}
+const MARK_OK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="#30a46c" fill-opacity="0.20" stroke="#30a46c" stroke-opacity="0.7" stroke-width="1.7"/><circle cx="12" cy="12" r="4.0" fill="#30a46c"/></svg>"##;
+const MARK_RUNNING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="#0090ff" fill-opacity="0.20" stroke="#0090ff" stroke-opacity="0.7" stroke-width="1.7"/><path d="M10.2 8.4 16 12l-5.8 3.6Z" fill="#70b8ff"/></svg>"##;
+const MARK_WAITING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="#ffc53d" fill-opacity="0.20" stroke="#ffc53d" stroke-opacity="0.75" stroke-width="1.7"/><path d="M9.7 9.4a2.4 2.4 0 0 1 4.6.8c0 1.4-2.3 1.7-2.3 3" fill="none" stroke="#ffc53d" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="#ffc53d"/></svg>"##;
+const MARK_READY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3.2" y="3.2" width="17.6" height="17.6" rx="4.5" fill="#f76b15" fill-opacity="0.20" stroke="#f76b15" stroke-opacity="0.75" stroke-width="1.7"/><path d="m8.2 12.2 2.6 2.6 5.2-5.4" fill="none" stroke="#ff801f" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const MARK_ERROR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2.2 21.8 12 12 21.8 2.2 12Z" fill="#e5484d" fill-opacity="0.22" stroke="#e5484d" stroke-opacity="0.8" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 7.8v4.8" stroke="#ff9592" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="15.8" r="1.25" fill="#ff9592"/></svg>"##;
+const MARK_DONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="#696e77" fill-opacity="0.14" stroke="#696e77" stroke-opacity="0.5" stroke-width="1.6"/><path d="m8.6 12.2 2.3 2.3 4.6-4.7" fill="none" stroke="#8b8d98" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const MARK_STOPPED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4.2" y="4.2" width="15.6" height="15.6" rx="3.8" fill="#696e77" fill-opacity="0.14" stroke="#696e77" stroke-opacity="0.5" stroke-width="1.6"/><rect x="9" y="9" width="6" height="6" rx="1.2" fill="#8b8d98"/></svg>"##;
 
 /// `MARK` px mark
 pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
-    canvas(Mark(kind)).width(MARK).height(MARK).into()
+    use SessionState::*;
+    let src = match kind {
+        MarkKind::Ok => MARK_OK,
+        MarkKind::State(Running) => MARK_RUNNING,
+        MarkKind::State(Waiting) => MARK_WAITING,
+        MarkKind::State(Ready) => MARK_READY,
+        MarkKind::State(Error) => MARK_ERROR,
+        MarkKind::State(Done) => MARK_DONE,
+        MarkKind::State(Stopped) => MARK_STOPPED,
+    };
+    svg(svg::Handle::from_memory(src.as_bytes()))
+        .width(MARK)
+        .height(MARK)
+        .style(|_, _| svg::Style { color: None })
+        .into()
 }
 
 pub fn state_mark<'a, M: 'a>(s: SessionState) -> Element<'a, M> {
@@ -115,7 +81,7 @@ pub enum NodeTone {
     Err,
 }
 
-/// The node's StateMark: ● OK, · done, ◆ error.
+/// The node's StateMark: ● OK, ✓ done, ◆! error.
 pub fn node_mark<'a, M: 'a>(tone: NodeTone) -> Element<'a, M> {
     mark(match tone {
         NodeTone::Ok => MarkKind::Ok,
