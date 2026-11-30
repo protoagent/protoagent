@@ -34,6 +34,8 @@ pub enum PromptArg {
 pub struct PermissionFlags {
     /// Pair of tokens for accept-edits mode (e.g. `("--permission-mode", "acceptEdits")`).
     pub accept_edits: (&'static str, &'static str),
+    /// Optional pair of tokens for auto mode (e.g. Agy `("--mode", "auto")`).
+    pub auto_mode: Option<(&'static str, &'static str)>,
     /// Single token for bypass mode (e.g. `"--dangerously-skip-permissions"`).
     pub bypass: &'static str,
 }
@@ -51,6 +53,8 @@ pub struct AgentCaps {
     pub supports_model: bool,
     /// Whether `--effort <v>` is supported.
     pub supports_effort: bool,
+    /// Whether `--sandbox` is supported.
+    pub supports_sandbox: bool,
     /// Whether `protoagent new -a <agent>` defaults to bypass permissions.
     pub default_bypass: bool,
     /// Whether headless (`stream-json`) mode is supported.
@@ -72,10 +76,12 @@ const CLAUDE_CAPS: AgentCaps = AgentCaps {
     user_prompt: true,
     permissions: Some(PermissionFlags {
         accept_edits: ("--permission-mode", "acceptEdits"),
+        auto_mode: None,
         bypass: "--dangerously-skip-permissions",
     }),
     supports_model: true,
     supports_effort: true,
+    supports_sandbox: false,
     default_bypass: true,
     headless: true,
     pipeline_add_dir: true,
@@ -90,10 +96,12 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     user_prompt: true,
     permissions: Some(PermissionFlags {
         accept_edits: ("--mode", "accept-edits"),
+        auto_mode: Some(("--mode", "auto")),
         bypass: "--dangerously-skip-permissions",
     }),
     supports_model: true,
     supports_effort: true,
+    supports_sandbox: true,
     default_bypass: true,
     headless: true,
     pipeline_add_dir: true,
@@ -109,6 +117,7 @@ const OPENCODE_CAPS: AgentCaps = AgentCaps {
     permissions: None,
     supports_model: false,
     supports_effort: false,
+    supports_sandbox: false,
     default_bypass: false,
     headless: false,
     pipeline_add_dir: false,
@@ -124,6 +133,7 @@ const GENERIC_CAPS: AgentCaps = AgentCaps {
     permissions: None,
     supports_model: false,
     supports_effort: false,
+    supports_sandbox: false,
     default_bypass: false,
     headless: false,
     pipeline_add_dir: false,

@@ -70,6 +70,7 @@ impl Manager {
                     let mut tmp_jobs = Vec::new();
                     let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
+                    let mut sub_agy_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
                     let mut art_jobs = Vec::new();
                     let mut any_running = false;
@@ -144,11 +145,16 @@ impl Manager {
                                         let t = protoagent_core::paths::agy_transcript_path(
                                             &info.agent_session_id,
                                         );
+                                        sub_agy_jobs
+                                            .push((Arc::clone(s), info.agent_session_id.clone()));
                                         art_jobs.push((
                                             Arc::clone(s),
-                                            t,
+                                            t.clone(),
                                             protoagent_core::extract::TranscriptFormat::Agy,
                                         ));
+                                        if tick % 10 == 0 {
+                                            loop_jobs.push((Arc::clone(s), t));
+                                        }
                                     }
                                     _ => {
                                         let t = transcript(&s.detect_dir, &info);
@@ -210,6 +216,23 @@ impl Manager {
                             info.subagents_total = total;
                             info.subagents_active = active;
                             badge_changed = true;
+                        }
+                    }
+                    if !sub_agy_jobs.is_empty() {
+                        let db = protoagent_core::paths::agy_summaries_db_path();
+                        let db_str = db.to_string_lossy();
+                        for (s, parent_id) in sub_agy_jobs {
+                            let (total, active) = protoagent_core::detect::agy_subagent_counts(
+                                &db_str,
+                                &parent_id,
+                                Duration::from_secs(10),
+                            );
+                            let mut info = s.info.lock().unwrap();
+                            if info.subagents_total != total || info.subagents_active != active {
+                                info.subagents_total = total;
+                                info.subagents_active = active;
+                                badge_changed = true;
+                            }
                         }
                     }
                     // links and PRs come from the transcript, which no PTY read announces: the

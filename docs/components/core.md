@@ -113,39 +113,47 @@ Enc-правило claude: `path.replace('/', "-")`.
 отбрасываются (и чистятся из старых файлов при загрузке). Вид PR/issue — по URL.
 Компиляция: один `RegexSet`; длина строки ограничена → ReDoS-безопасно.
 
-`transcript_artifacts` collects the whole conversation of a Claude session from its transcript
-(`~/.claude/projects/<dir>/<session>.jsonl`), live or not: URLs from user/assistant text and
-WebFetch targets, PR/issue URLs from tool results (`gh` output), and files changed by
-Write/Edit/MultiEdit/NotebookEdit (`file`). The UI merges them with `extracted.json` and
-re-parses a transcript only when its mtime changes.
+`transcript_artifacts` collects the whole conversation of a Claude or `agy` session from its
+transcript (`~/.claude/projects/<dir>/<session>.jsonl` or
+`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`), live or not:
+URLs from user/assistant text and WebFetch targets, PR/issue URLs from tool results (`gh` output
+via `Bash` or `agy`'s `run_command`), files changed by Write/Edit/MultiEdit/NotebookEdit /
+`write_file`/`edit_file` (`file`), and top-level `brain/<id>/*.md` artifacts for `agy`. The UI
+merges them with `extracted.json` and re-parses a transcript only when its mtime changes.
 
 ## Резюме сессии (`summary.rs`)
 
-Одно-два предложения от `claude-haiku-5-5` по выжимке ленты Activity (`digest`: промпты, правки,
-PR, вопросы, упавшие команды, первые строки ответов; длинная лента — последние ~30 КБ). Пора
-делать (`due`), когда transcript изменился с прошлого резюме и молчит `QUIET` (60 с): работающий
-агент пишет в transcript каждые несколько секунд. Хранится в `<id>.summary.json` вместе с
-отметкой transcript (mtime, размер), входит в `data_files`. `project::summary_jobs` — задания
+Одно-два предложения от `claude-haiku-5-5` (или `agy -p --model "Gemini 3.8 Flash (Low)"` для
+сессий `agy` и как fallback, если `claude` недоступен; при сбое CLI для `agy` — fallback к
+`title`/`preview` из `conversation_summaries.db`) по выжимке ленты Activity (`digest`: промпты,
+правки, PR, вопросы, упавшие команды, первые строки ответов; длинная лента — последние ~30 КБ).
+Пора делать (`due`), когда transcript изменился с прошлого резюме и молчит `QUIET` (60 с):
+работающий агент пишет в transcript каждые несколько секунд. Хранится в `<id>.summary.json` вместе
+с отметкой transcript (mtime, размер), входит в `data_files`. `project::summary_jobs` — задания
 проекта, которым пора; снимок проекта несёт `summaries`. Запуск (`make`) — `claude -p` с
-`--no-session-persistence` (служебные запуски не пишут transcript), `--max-turns 1`,
-`dontAsk`, из временной папки (CLAUDE.md и хуки проекта ни при чём). Промпт запрещает
-утверждать то, чего нет в ленте: без этого модель придумывала статусы PR.
+`--no-session-persistence`, `--max-turns 1`, `dontAsk` (либо `agy -p --output-format json
+--disable-slash-commands --print-timeout 30s` с последующей очисткой служебного `conversation_id`),
+из временной папки (CLAUDE.md и хуки проекта ни при чём). Промпт запрещает утверждать то, чего нет
+в ленте: без этого модель придумывала статусы PR.
 
-## Activity (`activity.rs`)
+## Activity (`activity/`)
 
-`read(text)` reads a Claude transcript into `Activity`: turns, and the session's `Usage` (cost,
-input / output / cache tokens) summed from the last `cost-state` of each Claude process (a
-resume keeps the process start and its totals, a fresh process starts from zero). A turn: who
-started it (person, slash command, background task), the steps that matter — edits with
-`+N −N` from `toolUseResult.structuredPatch`, commands with duration and failure,
-AskUserQuestion with the answer and wait, subagents, PRs from `toolUseResult.gitOperation` —
-the last answer, and its duration (Claude's `system/turn_duration` when present). Runs of reads
-(Read/Grep/Glob and shell reads by a word list) fold into one `Explore` step; subagent lines are
-skipped. Also read: interruptions, refusals (`permissionDecision`), skills, WebFetch, edits made by
-shell commands (`bashEditDiff`), per-turn tokens (usage once per `message.id`), and Claude's
-session lines — `system/away_summary` (recap), `permission-mode`, `pr-link`, `queue-operation`,
-per-model cost and API / tool time from `cost-state`, the context of the latest call.
-`subagents(path)` sums each `<session>/subagents/*.jsonl` with its `.meta.json`.
+`read_for(kind, text)` reads a Claude or `agy` transcript into `Activity`: turns, and the
+session's `Usage` (cost, input / output / cache tokens) summed from the last `cost-state` of each
+Claude process (a resume keeps the process start and its totals, a fresh process starts from zero)
+or from `PLANNER_RESPONSE` token counts for `agy`. A turn: who started it (person, slash command,
+background task), the steps that matter — edits with `+N −N` from `toolUseResult.structuredPatch`,
+commands with duration and failure, AskUserQuestion / `ask_question` with the answer and wait,
+subagents, PRs from `toolUseResult.gitOperation` — the last answer, and its duration (Claude's
+`system/turn_duration` when present). Runs of reads (Read/Grep/Glob and shell reads by a word list)
+fold into one `Explore` step; subagent lines are skipped. Also read: interruptions, refusals
+(`permissionDecision`), skills, WebFetch, edits made by shell commands (`bashEditDiff`), per-turn
+tokens (usage once per `message.id`), and Claude's session lines — `system/away_summary` (recap),
+`permission-mode`, `pr-link`, `queue-operation`, per-model cost and API / tool time from
+`cost-state`, the context of the latest call.
+`subagents_for(kind, path)` sums each `<session>/subagents/*.jsonl` with its `.meta.json` (Claude)
+or child conversations by `parent_conversation_id` from `conversation_summaries.db` and their
+`brain/<child_id>/.system_generated/logs/transcript.jsonl` (`agy`).
 `project::activity(home, workdir, key)` serves the `activity` request: the assignment's
 transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
 

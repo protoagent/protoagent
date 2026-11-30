@@ -1,9 +1,10 @@
 //! Activity parser for Antigravity CLI (`agy`) transcripts
 //! (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`).
 
-use super::{Activity, ModelUsage, Origin, Step, Turn, Usage};
+use super::{Activity, ModelUsage, Origin, Step, Subagent, Turn, Usage};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 
 const CLIP: usize = 140;
 
@@ -42,7 +43,7 @@ fn extract_user_request(content: &str) -> &str {
     content.trim()
 }
 
-fn parse_exit_code(content: &str) -> Option<i32> {
+pub(crate) fn parse_exit_code(content: &str) -> Option<i32> {
     for line in content.lines() {
         if let Some(rest) = line.trim().strip_prefix("Command exited with code ") {
             if let Ok(code) = rest.trim_end_matches('.').parse::<i32>() {
@@ -335,6 +336,114 @@ pub fn read(data: &str) -> Activity {
     }
 }
 
+/// Paths of subagent `transcript.jsonl` files for an `agy` parent transcript, so caches
+/// invalidate when a subagent spawns or writes.
+pub(crate) fn subagent_transcript_paths(transcript_path: &Path) -> Vec<std::path::PathBuf> {
+    let Some(parent_dir) = transcript_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    else {
+        return Vec::new();
+    };
+    let Some(parent_id) = parent_dir.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let Some(data_dir) = parent_dir.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let db = data_dir.join("conversation_summaries.db");
+    crate::detect::agy_subagents(&db.to_string_lossy(), parent_id)
+        .into_iter()
+        .map(|c| {
+            data_dir
+                .join("brain")
+                .join(c.id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl")
+        })
+        .collect()
+}
+
+/// Child (subagent) runs of an `agy` session whose transcript is at
+/// `<data_dir>/brain/<parent_id>/.system_generated/logs/transcript.jsonl`.
+pub fn subagents(transcript_path: &Path) -> Vec<Subagent> {
+    // brain/<parent_id>/.system_generated/logs/transcript.jsonl
+    let Some(parent_dir) = transcript_path
+        .parent() // logs
+        .and_then(Path::parent) // .system_generated
+        .and_then(Path::parent)
+    else {
+        return Vec::new();
+    };
+    let Some(parent_id) = parent_dir.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let Some(data_dir) = parent_dir.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let db = data_dir.join("conversation_summaries.db");
+    let db_str = db.to_string_lossy();
+    let children = crate::detect::agy_subagents(&db_str, parent_id);
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        let child_tr = data_dir
+            .join("brain")
+            .join(&child.id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let mut sub = Subagent {
+            text: clip(&child.title),
+            kind: "subagent".into(),
+            finished: child.status != "CASCADE_RUN_STATUS_RUNNING",
+            ..Default::default()
+        };
+        if let Ok(data) = std::fs::read_to_string(&child_tr) {
+            let a = read(&data);
+            let mut files: Vec<&str> = Vec::new();
+            if let Some(first) = a.turns.first() {
+                sub.at = first.at.clone();
+                if sub.text.is_empty() {
+                    sub.text = first.text.clone();
+                }
+            }
+            for t in &a.turns {
+                sub.secs += t.secs;
+                sub.output += t.output;
+                for st in &t.steps {
+                    match st {
+                        Step::Command { failed, .. } => {
+                            sub.commands += 1;
+                            sub.failed += usize::from(*failed);
+                        }
+                        Step::Edit {
+                            file,
+                            added,
+                            removed,
+                            ..
+                        } => {
+                            if !files.contains(&file.as_str()) {
+                                files.push(file);
+                            }
+                            sub.added += added;
+                            sub.removed += removed;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            sub.files = files.len();
+        }
+        if !sub.text.is_empty() || !sub.at.is_empty() {
+            out.push(sub);
+        }
+    }
+    out.sort_by(|a, b| a.at.cmp(&b.at));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +495,59 @@ mod tests {
                 failed: true
             }
         );
+    }
+
+    #[test]
+    fn lists_agy_subagents_from_conversation_summaries_and_transcript() {
+        let root = std::env::temp_dir().join(format!("pa-agy-sub-act-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent_tr = root.join("brain/parent-1/.system_generated/logs/transcript.jsonl");
+        let child_tr = root.join("brain/child-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(parent_tr.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(child_tr.parent().unwrap()).unwrap();
+        std::fs::write(&parent_tr, b"").unwrap();
+        std::fs::write(
+            &child_tr,
+            concat!(
+                r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-29T05:00:00Z","content":"<USER_REQUEST>\nInspect parser\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:04Z","model":"gemini-4-neon","input_tokens":500,"output_tokens":50,"content":"Looks good"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let db = root.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                killed INTEGER
+            );
+            INSERT INTO conversation_summaries VALUES (
+                'child-1', 'Codebase Researcher', '', '2026-11-29 05:00:04+00:00',
+                '[]', 'CASCADE_RUN_STATUS_IDLE', 'parent-1', 1, 0
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let subs = subagents(&parent_tr);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].text, "Codebase Researcher");
+        assert_eq!(subs[0].kind, "subagent");
+        assert_eq!(subs[0].at, "2026-11-29T05:00:00Z");
+        assert_eq!(subs[0].secs, 4);
+        assert_eq!(subs[0].output, 50);
+        assert!(subs[0].finished);
+        assert_eq!(subagent_transcript_paths(&parent_tr), vec![child_tr]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

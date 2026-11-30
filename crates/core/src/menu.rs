@@ -2,9 +2,9 @@
 
 /// Options of the last menu in `lines` (screen text, top to bottom), as `(key, label)`.
 ///
-/// An option is `1. Yes` / `B) No`, optionally after a selection mark (`❯`, `›`, `>`) and box
-/// borders (`│`). A key `1` or `A` starts a new menu, so a numbered list the agent printed
-/// above the menu is dropped.
+/// An option is `1. Yes` / `B) No` / `[1] Allow`, optionally after a selection mark
+/// (`❯`, `›`, `>`, `▸`, `▶`, `→`) and box borders (`│`, `┃`, `║`). A key `1` or `A` starts a new
+/// menu, so a numbered list the agent printed above the menu is dropped.
 ///
 /// ```
 /// use protoagent_core::menu::menu_options;
@@ -27,16 +27,22 @@ pub fn menu_options(lines: &[String]) -> Vec<(String, String)> {
 }
 
 fn option(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim_matches(|c: char| c.is_whitespace() || c == '│');
+    let line = line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '┃' | '║'));
     let line = line
-        .strip_prefix(['❯', '›', '>'])
+        .strip_prefix(['❯', '›', '>', '▸', '▶', '→'])
         .unwrap_or(line)
         .trim_start();
-    let end = line.find(['.', ')'])?;
-    let (key, rest) = line.split_at(end);
+    let (key, rest) = if let Some(inner) = line.strip_prefix('[') {
+        let end = inner.find(']')?;
+        (&inner[..end], &inner[end + 1..])
+    } else {
+        let end = line.find(['.', ')'])?;
+        let (k, r) = line.split_at(end);
+        (k, &r[1..])
+    };
     let numeric = !key.is_empty() && key.len() <= 2 && key.bytes().all(|b| b.is_ascii_digit());
     let letter = key.len() == 1 && key.bytes().all(|b| b.is_ascii_uppercase());
-    let label = rest[1..].strip_prefix(' ')?.trim();
+    let label = rest.strip_prefix(' ')?.trim();
     ((numeric || letter) && !label.is_empty()).then_some((key, label))
 }
 
@@ -85,6 +91,38 @@ mod tests {
         assert_eq!(
             got,
             pairs(&[("A", "Patch the parser"), ("B", "Rewrite it")])
+        );
+    }
+
+    #[test]
+    fn agy_triangle_and_bracketed_menus() {
+        let got = opts(&[
+            "┃ Run command `git push`?                      ┃",
+            "┃ ▸ 1. Allow once                              ┃",
+            "┃   2. Always allow `git push`                 ┃",
+            "┃   3. Deny                                    ┃",
+        ]);
+        assert_eq!(
+            got,
+            pairs(&[
+                ("1", "Allow once"),
+                ("2", "Always allow `git push`"),
+                ("3", "Deny"),
+            ])
+        );
+        let bracketed = opts(&[
+            "Choose a target:",
+            "▶ [1] Staging (Recommended)",
+            "  [2] Production",
+            "  [3] Other",
+        ]);
+        assert_eq!(
+            bracketed,
+            pairs(&[
+                ("1", "Staging (Recommended)"),
+                ("2", "Production"),
+                ("3", "Other"),
+            ])
         );
     }
 

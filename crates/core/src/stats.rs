@@ -198,6 +198,20 @@ impl LoopScan {
                     .nth(1)
                     .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
                 scan.wake = if stop { None } else { delay.or(Some(3600)) };
+            } else if l.contains(r#""name":"schedule""#) {
+                // Antigravity CLI `schedule` tool calls: recurring CronExpression or one-shot DurationSeconds
+                if l.contains(r#""CronExpression""#) {
+                    scan.crons += 1;
+                } else if let Some(rest) = l.split(r#""DurationSeconds":"#).nth(1) {
+                    let delay = rest
+                        .trim_start_matches(['"', '\\'])
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .and_then(|n| n.parse().ok());
+                    scan.wake = delay.or(Some(3600));
+                }
+            } else if l.contains(r#""name":"manage_task""#) && l.contains(r#"kill"#) {
+                scan.crons = (scan.crons - 1).max(0);
             }
         }
         scan
@@ -262,5 +276,17 @@ mod tests {
             r#"{"text":"\"name\":\"CronCreate\",\"input\""}"#,
             min
         ));
+    }
+
+    #[test]
+    fn loop_from_agy_schedule_and_manage_task() {
+        let min = Duration::from_secs(60);
+        let cron = r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"*/15 * * * *\"","Prompt":"\"check\""}}]}"#;
+        let kill = r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"t1\""}}]}"#;
+        let timer = r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"600","Prompt":"\"ping\""}}]}"#;
+        assert!(loop_active(cron, min));
+        assert!(!loop_active(&format!("{cron}\n{kill}"), min));
+        assert!(loop_active(timer, min));
+        assert!(!loop_active(timer, Duration::from_secs(600 + 601)));
     }
 }
