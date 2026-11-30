@@ -353,6 +353,9 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
     if caps.supports_sandbox && o.sandbox {
         v.push(("sandbox".into(), false));
     }
+    if caps.supports_custom_agent && !o.custom_agent.is_empty() {
+        v.push((format!("@{}", o.custom_agent), false));
+    }
     if o.worktree {
         v.push(("worktree".into(), false));
     }

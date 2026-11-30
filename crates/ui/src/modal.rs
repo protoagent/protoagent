@@ -182,10 +182,14 @@ pub fn view<'a>(
     launch: &crate::persist::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
     keys: &crate::keys_table::Keymap,
+    agy_models: &[(String, String)],
+    custom_agents: &[String],
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
-        Kind::Role { role, agents, .. } => return role_drawer(role.is_some(), agents, f, prompt),
-        Kind::Launch { agent } => launch_body(launch, agent),
+        Kind::Role { role, agents, .. } => {
+            return role_drawer(role.is_some(), agents, f, prompt, agy_models, custom_agents)
+        }
+        Kind::Launch { agent } => launch_body(launch, agent, agy_models, custom_agents),
         Kind::Pin {
             project,
             session,
@@ -761,6 +765,8 @@ fn role_drawer<'a>(
     agents: &[String],
     f: &Fields,
     prompt: &'a iced::widget::text_editor::Content,
+    agy_models: &[(String, String)],
+    custom_agents: &[String],
 ) -> Element<'a, Msg> {
     use components::{chip, Kind as K};
     use iced::widget::text_editor;
@@ -862,7 +868,14 @@ fn role_drawer<'a>(
                     "Memory limit",
                     line("no limit — 4G, 512M", &f.mem, |x| Msg::Role(RoleMsg::Mem(x))).into()
                 ),
-                agent_fields(&f.agent, &f.launch, |x| Msg::Role(RoleMsg::Launch(x)), field),
+                agent_fields(
+                    &f.agent,
+                    &f.launch,
+                    agy_models,
+                    custom_agents,
+                    |x| Msg::Role(RoleMsg::Launch(x)),
+                    field,
+                ),
                 field(
                     "Extra arguments",
                     line("--add-dir ../shared", &f.launch.extra_args, |x| Msg::Role(RoleMsg::Extra(x)))
@@ -900,7 +913,7 @@ fn role_drawer<'a>(
 /// Chips that set one launch option; `on` says where the changed settings go.
 fn launch_chips<'a>(
     launch: &crate::persist::LaunchOpts,
-    opts: &[(&'static str, &'static str)],
+    opts: &[(&str, &str)],
     cur: &str,
     set: fn(&mut crate::persist::LaunchOpts, String),
     on: fn(crate::persist::LaunchOpts) -> Msg,
@@ -908,47 +921,62 @@ fn launch_chips<'a>(
     let mut r = row![].spacing(SP1);
     for (val, title) in opts {
         let mut n = launch.clone();
-        set(&mut n, val.to_string());
+        set(&mut n, (*val).to_string());
         r = r.push(components::chip(title, None, cur == *val, on(n)));
     }
-    r.into()
+    r.wrap().vertical_spacing(SP1).into()
 }
 
 /// Model chips for an agent family (UI-owned labels; domain flags stay in `protoagent_core`).
-fn model_chips(kind: crate::persist::AgentKind) -> &'static [(&'static str, &'static str)] {
+fn model_chips(
+    kind: crate::persist::AgentKind,
+    agy_models: &[(String, String)],
+) -> Vec<(String, String)> {
     use crate::persist::AgentKind;
+    let pairs = |s: &[(&str, &str)]| -> Vec<(String, String)> {
+        s.iter()
+            .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+            .collect()
+    };
     match kind {
-        AgentKind::Claude => &[
+        AgentKind::Claude => pairs(&[
             ("", "Default"),
             ("opus", "Opus"),
             ("sonnet", "Sonnet"),
             ("haiku", "Haiku"),
             ("fable", "Fable"),
-        ],
-        AgentKind::Agy => &[
-            ("", "Default"),
-            ("Gemini 4 Neon", "Neon"),
-            ("Gemini 4 Carbon", "Carbon"),
-            ("Gemini 4 Argon", "Argon"),
-            ("Gemini 3.8 Flash", "Flash"),
-        ],
-        AgentKind::Opencode | AgentKind::Generic => &[],
+        ]),
+        AgentKind::Agy => {
+            let mut out = vec![(String::new(), "Default".into())];
+            if agy_models.is_empty() {
+                out.extend(pairs(&[
+                    ("Gemini 4 Neon", "Neon"),
+                    ("Gemini 4 Carbon", "Carbon"),
+                    ("Gemini 4 Argon", "Argon"),
+                    ("Gemini 3.8 Flash", "Flash"),
+                ]));
+            } else {
+                out.extend(agy_models.iter().cloned());
+            }
+            out
+        }
+        AgentKind::Opencode | AgentKind::Generic => Vec::new(),
     }
 }
 
-/// Model, effort and permissions: the launch popover and the role editor.
+/// Model, effort, permissions, sandbox, and custom `--agent`: the launch popover and role editor.
 fn agent_fields<'a>(
     agent: &str,
     launch: &crate::persist::LaunchOpts,
+    agy_models: &[(String, String)],
+    custom_agents: &[String],
     on: fn(crate::persist::LaunchOpts) -> Msg,
     field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
 ) -> Element<'a, Msg> {
     use crate::persist::{AgentKind, Perm};
     let kind = AgentKind::from_name(agent);
     let caps = kind.caps();
-    let chips = |opts: &[(&'static str, &'static str)], cur: &str, set| {
-        launch_chips(launch, opts, cur, set, on)
-    };
+    let chips = |opts: &[(&str, &str)], cur: &str, set| launch_chips(launch, opts, cur, set, on);
     let perm = match launch.perm {
         Perm::Ask => "ask",
         Perm::AcceptEdits => "edits",
@@ -962,11 +990,15 @@ fn agent_fields<'a>(
         Perm::Bypass => "bypass",
     };
     let mut c = column![].spacing(SP3);
-    let models = model_chips(kind);
+    let models = model_chips(kind, agy_models);
     if caps.supports_model && !models.is_empty() {
+        let refs: Vec<(&str, &str)> = models
+            .iter()
+            .map(|(v, l)| (v.as_str(), l.as_str()))
+            .collect();
         c = c.push(field(
             "Model",
-            chips(models, &launch.model, |o, v| o.model = v),
+            chips(&refs, &launch.model, |o, v| o.model = v),
         ));
     }
     if caps.supports_effort {
@@ -987,7 +1019,7 @@ fn agent_fields<'a>(
         ));
     }
     if let Some(perms) = caps.permissions {
-        let perm_opts: &[(&'static str, &'static str)] = if perms.auto_mode.is_some() {
+        let perm_opts: &[(&str, &str)] = if perms.auto_mode.is_some() {
             &[
                 ("ask", "Ask"),
                 ("edits", "Accept edits"),
@@ -1023,11 +1055,26 @@ fn agent_fields<'a>(
             ),
         ));
     }
+    if caps.supports_custom_agent && !custom_agents.is_empty() {
+        let mut opts: Vec<(&str, &str)> = vec![("", "Default")];
+        for name in custom_agents {
+            opts.push((name.as_str(), name.as_str()));
+        }
+        c = c.push(field(
+            "Agent profile",
+            chips(&opts, &launch.custom_agent, |o, v| o.custom_agent = v),
+        ));
+    }
     c.into()
 }
 
 /// The `.lspop` of the mockup.
-fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<'a, Msg> {
+fn launch_body<'a>(
+    launch: &crate::persist::LaunchOpts,
+    agent: &str,
+    agy_models: &[(String, String)],
+    custom_agents: &[String],
+) -> Element<'a, Msg> {
     use crate::persist::LaunchOpts as O;
     use components::{label, Kind as Btn};
     use iced::widget::Column;
@@ -1035,7 +1082,7 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
     let field = |title: &'static str, body: Element<'a, Msg>| -> Element<'a, Msg> {
         column![label(title), body].spacing(SP1).into()
     };
-    let chips = |opts: &[(&'static str, &'static str)], cur: &str, set: fn(&mut O, String)| {
+    let chips = |opts: &[(&str, &str)], cur: &str, set: fn(&mut O, String)| {
         launch_chips(launch, opts, cur, set, |m| Msg::View(ViewMsg::SetLaunch(m)))
     };
     let entry = |hint: &'static str, value: &str, set: fn(&mut O, String)| {
@@ -1061,6 +1108,8 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
         c = c.push(agent_fields(
             agent,
             launch,
+            agy_models,
+            custom_agents,
             |m| Msg::View(ViewMsg::SetLaunch(m)),
             field,
         ));

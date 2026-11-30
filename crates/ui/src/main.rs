@@ -242,6 +242,10 @@ pub struct App {
     pub runs: app::RunsUi,
     pub new_agent: String,
     pub launch: persist::LaunchOpts,
+    /// dynamically discovered `agy models` pairs `(id, label)`; empty falls back to built-in list
+    pub agy_models: Vec<(String, String)>,
+    /// custom `--agent <name>` definitions available in the current launch/role modal
+    pub agy_custom_agents: Vec<String>,
     pub rail: app::RailUi,
     /// the header's halt popover is open
     pub halt_menu: bool,
@@ -289,6 +293,8 @@ impl Default for App {
             runs: app::RunsUi::default(),
             new_agent: "claude".into(),
             launch: Default::default(),
+            agy_models: Vec::new(),
+            agy_custom_agents: Vec::new(),
             rail: app::RailUi::default(),
             halt_menu: false,
             project_tab: ProjectTab::default(),
@@ -323,6 +329,10 @@ fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let mut app = App::from_ui(persist::load_ui_state());
+        let agy_cache = protoagent_core::paths::home().join("cache/agy-models.json");
+        if let Some(cached) = protoagent_core::detect::load_cached_agy_models(&agy_cache) {
+            app.agy_models = cached.into_iter().map(|m| (m.id, m.label)).collect();
+        }
         let (d1, d2) = (Daemon::local(), Daemon::local());
         // the nodes of nodes.json and their tunnels from the start, not from the first tick
         let fleet = app.fleet_tick();
@@ -337,6 +347,21 @@ impl App {
                 |h| Msg::Daemon(DaemonMsg::HomeLoaded(NodeId::local(), h)),
             ),
         ];
+        if protoagent_core::detect::agy_models_stale(
+            &agy_cache,
+            std::time::Duration::from_secs(6 * 3600),
+        ) {
+            tasks.push(perform(
+                move || {
+                    protoagent_core::detect::refresh_agy_models(&agy_cache)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| (m.id, m.label))
+                        .collect()
+                },
+                |models| Msg::View(ViewMsg::AgyModelsLoaded(models)),
+            ));
+        }
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
             let delay = std::env::var("PROTOAGENT_UI_SHOT_DELAY")
                 .ok()
@@ -632,6 +657,8 @@ impl App {
                 &self.launch,
                 &self.roles.prompt,
                 &self.keys,
+                &self.agy_models,
+                &self.agy_custom_agents,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();

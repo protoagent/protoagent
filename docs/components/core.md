@@ -152,8 +152,13 @@ tokens (usage once per `message.id`), and Claude's session lines — `system/awa
 `permission-mode`, `pr-link`, `queue-operation`, per-model cost and API / tool time from
 `cost-state`, the context of the latest call.
 `subagents_for(kind, path)` sums each `<session>/subagents/*.jsonl` with its `.meta.json` (Claude)
-or child conversations by `parent_conversation_id` from `conversation_summaries.db` and their
+or child conversations by `parent_conversation_id` and `/swarm` sibling workers by `group_id` from
+`conversation_summaries.db` (preserving `agent_name`) and their
 `brain/<child_id>/.system_generated/logs/transcript.jsonl` (`agy`).
+`detect::refresh_agy_models` / `load_cached_agy_models` cache deduplicated model families from
+`agy models` (`~/.protoagent/cache/agy-models.json`), and `detect::agy_custom_agents` discovers
+custom `--agent <name>` profiles from `~/.gemini/antigravity-cli/agents/*.md` and
+`<workdir>/.gemini/agents/*.md`.
 `project::activity(home, workdir, key)` serves the `activity` request: the assignment's
 transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
 
