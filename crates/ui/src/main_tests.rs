@@ -1172,4 +1172,71 @@ mod snapshots {
         let _ = app.update(Msg::Session(SessionMsg::MoveStep(s, phase)));
         check("move-progress", &app);
     }
+
+    /// All six SessionStates and all agent families (claude, agy, opencode, shell, generic)
+    /// visible together in the rail, header, and project table.
+    #[test]
+    fn icons_showcase() {
+        use protoagent_protocol::{SessionInfo, Status};
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        let ids: Vec<String> = (app.states[&p].assignments.iter())
+            .take(6)
+            .map(|a| a.id.clone())
+            .collect();
+        assert!(ids.len() >= 6, "busiest project has at least 6 sessions");
+        let agents = ["claude", "agy", "opencode", "shell", "codex", "claude"];
+        if let Some(st) = app.states.get_mut(&p) {
+            for (a, ag) in st.assignments.iter_mut().zip(agents) {
+                a.agent = ag.into();
+            }
+            st.review.clear();
+            st.review.insert(ids[2].clone());
+        }
+        // Mirror agent names onto the rail card too.
+        if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
+            if let Some(card) = node.home.cards.iter_mut().find(|c| c.path == p.path) {
+                for (a, ag) in card.assignments.iter_mut().zip(agents) {
+                    a.agent = ag.into();
+                }
+            }
+            let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+            ds.retain(|i| !ids.contains(&i.name));
+            let mk = |id: &str, status: Status| SessionInfo {
+                name: id.into(),
+                assignment_id: Some(id.into()),
+                status,
+                rss_kb: 310_000,
+                ..Default::default()
+            };
+            // 0: Waiting (claude)
+            let mut s0 = mk(&ids[0], Status::Running);
+            s0.waiting_since = "2026-11-28T11:55:00Z".into();
+            s0.idle = true;
+            // 1: Running (agy)
+            let mut s1 = mk(&ids[1], Status::Running);
+            s1.idle = false;
+            s1.cpu_pct = 420;
+            // 2: Ready (opencode) — in st.review
+            let mut s2 = mk(&ids[2], Status::Running);
+            s2.idle = true;
+            s2.idle_since = "2026-11-28T11:40:00Z".into();
+            // 3: Error (shell)
+            let mut s3 = mk(&ids[3], Status::Failed);
+            s3.exit_code = 1;
+            s3.finished_at = "2026-11-28T11:30:00Z".into();
+            // 4: Done (codex / generic)
+            let mut s4 = mk(&ids[4], Status::Running);
+            s4.idle = true;
+            // 5: Stopped (claude) — omitted from daemon_status
+            ds.extend([s0, s1, s2, s3, s4]);
+            let synced = std::sync::Arc::clone(&node.live.daemon_status);
+            if let Some(st) = app.states.get_mut(&p) {
+                st.daemon_status = synced;
+            }
+        }
+        app.selected = Some((p.clone(), SessionKey::local(ids[1].clone())));
+        app.screen = Screen::Project(p);
+        check("icons-showcase", &app);
+    }
 }

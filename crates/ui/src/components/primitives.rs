@@ -2,13 +2,11 @@
 
 use super::text::{label, semi, t};
 use crate::theme::{
-    BTN_BG, CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3, HOVER, H_CTL, H_CTL_S, ICON_BTN,
-    ICON_BTN_S, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_M, R_PILL, R_S, SP1, SP2, SP3,
-    T_BODY, T_META,
+    AGENT_AGY, AGENT_CLAUDE, AGENT_OPENCODE, BTN_BG, CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3,
+    HOVER, H_CTL, H_CTL_S, ICON_BTN, ICON_BTN_S, LINE, LINE_2, MONO, OVERLAY, RAISED, R_M, R_PILL,
+    R_S, SP1, SP2, SP3, T_BODY, T_META,
 };
-use iced::widget::{
-    button, container, pick_list, row, space, svg, text_input, Button, Container, Text,
-};
+use iced::widget::{button, container, pick_list, row, space, svg, text_input, Button, Container};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 // ── surfaces ──
@@ -279,18 +277,38 @@ pub fn tab<'a, M: Clone + 'a>(label: &str, n: Option<usize>, on: bool, msg: M) -
     .into()
 }
 
-/// agent glyph: claude ✻, opencode "oc", shell "$" (9 px mono — the one size outside the scale, as in the mockup)
-pub fn ag<'a, M: 'a>(agent: &str) -> Element<'a, M> {
-    let inner: Text<'a> = if agent == "opencode" {
-        t("oc", 9.0, FG).font(MONO_SEMI)
-    } else if agent == "shell" {
-        semi("$", T_META, FG).font(MONO_SEMI)
+/// Bespoke 24x24 SVG agent marks.
+const ICON_AGENT_CLAUDE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 2.8v5M12 16.2v5M2.8 12h5M16.2 12h5M5.8 5.8l3.5 3.5M14.7 14.7l3.5 3.5M18.2 5.8l-3.5 3.5M9.3 14.7l-3.5 3.5" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="12" r="2.2" fill="#fff"/></svg>"##;
+const ICON_AGENT_AGY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 3.2 4.8 19.2c-.3.7.4 1.3 1.1 1l6.1-2.8 6.1 2.8c.7.3 1.4-.3 1.1-1L12 3.2Z" stroke="#fff" stroke-width="2.0" stroke-linejoin="round" fill="#fff" fill-opacity="0.16"/><circle cx="12" cy="11.6" r="1.9" fill="#fff"/></svg>"##;
+const ICON_AGENT_OPENCODE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="3.2" stroke="#fff" stroke-width="2.1"/><rect x="8.8" y="8.8" width="6.4" height="6.4" rx="1.2" fill="#fff"/></svg>"##;
+const ICON_AGENT_SHELL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 7 5.5 5-5.5 5"/><path d="M12.5 17h7"/></svg>"##;
+const ICON_AGENT_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 3 19.8 7.5v9L12 21l-7.8-4.5v-9L12 3Z" stroke="#fff" stroke-width="2.0" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.2" fill="#fff"/></svg>"##;
+
+fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
+    if agent == "shell" || agent == "sh" {
+        (ICON_AGENT_SHELL, FG_2, false)
+    } else if agent.starts_with("claude") {
+        (ICON_AGENT_CLAUDE, AGENT_CLAUDE, true)
+    } else if agent == "agy" || agent.starts_with("agy-") || agent.starts_with("agy_") {
+        (ICON_AGENT_AGY, AGENT_AGY, true)
+    } else if agent.starts_with("opencode") {
+        (ICON_AGENT_OPENCODE, AGENT_OPENCODE, true)
     } else {
-        semi("✻", T_META, FG)
+        (ICON_AGENT_GENERIC, FG_2, false)
+    }
+}
+
+/// Agent emblem (18x18 borderless badge with bespoke SVG glyph and subtle brand tint).
+pub fn ag<'a, M: 'a>(agent: &str) -> Element<'a, M> {
+    let (src, tint, branded) = agent_visual(agent);
+    let bg = if branded {
+        Color { a: 0.11, ..tint }
+    } else {
+        Color::TRANSPARENT
     };
-    container(inner)
+    container(icon(src, 14.0, tint))
         .center(18)
-        .style(|_| surface(LINE_2, LINE_2, R_S))
+        .style(move |_| surface(bg, Color::TRANSPARENT, R_S))
         .into()
 }
 
