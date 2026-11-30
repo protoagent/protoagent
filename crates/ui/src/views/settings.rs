@@ -4,9 +4,11 @@
 use super::*;
 use crate::persist::{self, PrefMsg};
 use crate::SettingsPage;
-use components::{area, btn, hline, kbd, semi, t, Kind};
+use components::{area, btn, hline, kbd, label, semi, surface, t, Kind};
 use iced::widget::column;
-use theme::{Density, FG, FG_2, FG_3, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE};
+use theme::{
+    Density, FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE,
+};
 
 impl SettingsPage {
     /// Order of the section list.
@@ -55,9 +57,14 @@ pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
         container(nav).width(220).padding(SP3),
         components::vline(),
         components::scroll(
-            column![head, hline(), body]
-                .spacing(SP4)
-                .padding(Padding::from([SP5, SP5]))
+            container(
+                column![head, hline(), body]
+                    .spacing(SP4)
+                    .max_width(680)
+                    .width(Length::Fill),
+            )
+            .padding(Padding::from([SP5, SP5]))
+            .width(Length::Fill),
         ),
     ]
     .height(Length::Fill)
@@ -87,7 +94,16 @@ fn choice<'a, V: PartialEq + Copy>(now: V, opts: &[(V, &str)], msg: impl Fn(V) -
 }
 
 fn toggle<'a>(on: bool, msg: Msg) -> El<'a> {
-    btn(if on { "on" } else { "off" }, Kind::Normal, true, None, msg).into()
+    let kind = if on { Kind::Primary } else { Kind::Normal };
+    btn(if on { "on" } else { "off" }, kind, true, None, msg).into()
+}
+
+fn section<'a>(title: &str, rows: Vec<El<'a>>) -> El<'a> {
+    let card = container(Column::with_children(rows).spacing(SP3))
+        .padding([SP3, SP4])
+        .width(Length::Fill)
+        .style(|_| surface(RAISED, iced::Color::TRANSPARENT, R_L));
+    column![label(title), card].spacing(SP2).into()
 }
 
 fn general(app: &App) -> El<'_> {
@@ -107,14 +123,14 @@ fn general(app: &App) -> El<'_> {
     } else {
         "comfortable"
     };
-    let mut c = column![
+    let mut appearance = vec![
         line(
             "Interface size",
             choice(
                 scale,
                 &[(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")],
-                |x| Msg::Pref(PrefMsg::SetScale(x))
-            )
+                |x| Msg::Pref(PrefMsg::SetScale(x)),
+            ),
         ),
         line(
             "Terminal font",
@@ -125,18 +141,18 @@ fn general(app: &App) -> El<'_> {
                     (14.0, "14 px"),
                     (15.0, "15 px"),
                     (16.0, "16 px"),
-                    (18.0, "18 px")
+                    (18.0, "18 px"),
                 ],
-                |x| Msg::Pref(PrefMsg::SetTermFont(x))
-            )
+                |x| Msg::Pref(PrefMsg::SetTermFont(x)),
+            ),
         ),
         line(
             format!("{} + wheel, lines", app.keys.mouse_label()),
             choice(
                 app.prefs.ctrl_scroll,
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
-                |x| Msg::Pref(PrefMsg::SetCtrlScroll(x))
-            )
+                |x| Msg::Pref(PrefMsg::SetCtrlScroll(x)),
+            ),
         ),
         line(
             "Density",
@@ -145,56 +161,13 @@ fn general(app: &App) -> El<'_> {
                 Kind::Normal,
                 true,
                 None,
-                Msg::Pref(PrefMsg::ToggleDensity)
-            )
+                Msg::Pref(PrefMsg::ToggleDensity),
+            ),
         ),
-        line(
-            "Desktop notifications (experimental)",
-            toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify))
-        ),
-        line(
-            "Hide projects without sessions in the rail",
-            toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty))
-        ),
-        line(
-            "Rail: second line with subagents and load",
-            toggle(
-                app.prefs.rail_details,
-                Msg::Pref(PrefMsg::ToggleRailDetails)
-            )
-        ),
-        line(
-            "CPU warning above",
-            choice(
-                app.prefs.cpu_warn,
-                &[(10.0, "10%"), (25.0, "25%"), (50.0, "50%"), (75.0, "75%")],
-                |x| Msg::Pref(PrefMsg::SetCpuWarn(x))
-            )
-        ),
-        line(
-            "RAM warning above",
-            choice(
-                app.prefs.ram_warn,
-                &[(0.5, "0.5 GB"), (1.0, "1 GB"), (2.0, "2 GB"), (4.0, "4 GB")],
-                |x| Msg::Pref(PrefMsg::SetRamWarn(x))
-            )
-        ),
-        line(
-            "Session summaries by Claude Haiku (about $0.003 each)",
-            toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries))
-        ),
-        line(
-            "Headless pipeline steps, no terminal (experimental)",
-            toggle(
-                app.prefs.headless_steps,
-                Msg::Pref(PrefMsg::ToggleHeadlessSteps)
-            )
-        ),
-    ]
-    .spacing(SP3);
+    ];
     // the Option key exists on a Mac only
     if crate::MAC {
-        c = c.push(line(
+        appearance.push(line(
             "Option key as Meta in the terminal",
             toggle(
                 app.prefs.option_as_meta,
@@ -202,7 +175,61 @@ fn general(app: &App) -> El<'_> {
             ),
         ));
     }
-    c.into()
+    let rail_rows = vec![
+        line(
+            "Hide projects without sessions in the rail",
+            toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty)),
+        ),
+        line(
+            "Second line with subagents and load",
+            toggle(
+                app.prefs.rail_details,
+                Msg::Pref(PrefMsg::ToggleRailDetails),
+            ),
+        ),
+    ];
+    let alert_rows = vec![
+        line(
+            "CPU warning above",
+            choice(
+                app.prefs.cpu_warn,
+                &[(10.0, "10%"), (25.0, "25%"), (50.0, "50%"), (75.0, "75%")],
+                |x| Msg::Pref(PrefMsg::SetCpuWarn(x)),
+            ),
+        ),
+        line(
+            "RAM warning above",
+            choice(
+                app.prefs.ram_warn,
+                &[(0.5, "0.5 GB"), (1.0, "1 GB"), (2.0, "2 GB"), (4.0, "4 GB")],
+                |x| Msg::Pref(PrefMsg::SetRamWarn(x)),
+            ),
+        ),
+    ];
+    let feature_rows = vec![
+        line(
+            "Session summaries by Claude Haiku (about $0.003 each)",
+            toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries)),
+        ),
+        line(
+            "Desktop notifications (experimental)",
+            toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify)),
+        ),
+        line(
+            "Headless pipeline steps, no terminal (experimental)",
+            toggle(
+                app.prefs.headless_steps,
+                Msg::Pref(PrefMsg::ToggleHeadlessSteps),
+            ),
+        ),
+    ];
+    let groups = [
+        section("Appearance & terminal", appearance),
+        section("Rail", rail_rows),
+        section("Resource warnings", alert_rows),
+        section("Features & experimental", feature_rows),
+    ];
+    Column::with_children(groups).spacing(SP4).into()
 }
 
 fn shortcuts(app: &App) -> El<'_> {

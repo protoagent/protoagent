@@ -87,9 +87,14 @@ fn hint<'a>(keys: &keys_table::Keymap, a: Action) -> El<'a> {
 }
 
 fn hints<'a>(keys: &keys_table::Keymap, actions: &[Action]) -> El<'a> {
-    container(Row::with_children(actions.iter().map(|a| hint(keys, *a))).spacing(SP4))
-        .padding([SP2, SP3])
-        .into()
+    container(
+        Row::with_children(actions.iter().map(|a| hint(keys, *a)))
+            .spacing(SP3)
+            .wrap()
+            .vertical_spacing(SP1),
+    )
+    .padding([SP2, SP3])
+    .into()
 }
 
 fn queue_panel(app: &App) -> El<'_> {
@@ -156,12 +161,17 @@ fn queue_panel(app: &App) -> El<'_> {
         container(t("Nothing needs you", T_BODY, FG_2))
             .padding(SP3)
             .into()
+    } else if rows.len() <= 7 {
+        // hug the content when few items need attention instead of stretching to 520 px
+        container(Column::with_children(rows).spacing(theme::SP_XS))
+            .padding(SP1)
+            .into()
     } else {
         container(components::scroll(
             Column::with_children(rows).spacing(theme::SP_XS),
         ))
         .padding(SP1)
-        .max_height(520)
+        .height(420)
         .into()
     };
     column![

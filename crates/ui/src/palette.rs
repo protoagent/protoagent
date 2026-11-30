@@ -93,13 +93,21 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
             .padding(theme::SP3),
         );
     }
+    let mut last_sec: Option<&'static str> = None;
     for (i, item) in visible.iter().enumerate() {
-        let r = row![
-            container(label(item.section)).width(96),
-            t(item.label.clone(), T_BODY, FG),
-        ]
-        .spacing(SP2)
-        .align_y(iced::Alignment::Center);
+        if last_sec != Some(item.section) {
+            let top = if last_sec.is_some() { SP2 } else { theme::SP1 };
+            list = list.push(container(label(item.section)).padding(iced::Padding {
+                top,
+                right: SP4,
+                bottom: theme::SP1,
+                left: SP4,
+            }));
+            last_sec = Some(item.section);
+        }
+        let r = row![t(item.label.clone(), T_BODY, FG)]
+            .spacing(SP2)
+            .align_y(iced::Alignment::Center);
         let selected = i == sel;
         let entry = area(
             container(r).width(Length::Fill),
