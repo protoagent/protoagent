@@ -31,7 +31,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `agent.rs` — семейства CLI-агентов (`AgentKind`) и их доменные возможности (`AgentCaps`)
 - `profiles.rs` — профили агентов (TOML, слои); `roles.rs` — роли проекта (`roles.json`)
 - `detect/` — детект agent session id, история и живые сессии (`claude`, `agy`, `opencode`, `live`); `extract.rs` — артефакты из вывода (ANSI-strip + regex + OSC 8/9/99/777/7501)
-- `activity.rs` — transcript Claude ходами и заметными шагами (вкладка Activity); `summary.rs` — резюме сессии от Haiku
+- `activity/` — транскрипты Claude и `agy` ходами и заметными шагами (вкладка Activity); `summary.rs` — резюме сессии от Haiku
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — учёт ресурсов; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (TOML конвейера), `run.rs` (`run.json`), `next.rs` (чистая функция
   перехода), `trust.rs` (доверие командам), `metrics.rs`

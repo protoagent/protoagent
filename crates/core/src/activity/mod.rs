@@ -7,6 +7,8 @@
 //! Reading is folded into one step per run of reads: in real sessions most calls are `sed`,
 //! `grep` and `cat`, and the feed is about what changed, failed, waited or shipped.
 
+pub(crate) mod agy;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -269,6 +271,22 @@ fn models_of(v: &Value) -> Vec<ModelUsage> {
             output: n(m, "outputTokens"),
         })
         .collect()
+}
+
+/// Parses a transcript in the format of `kind` into an [`Activity`] feed.
+pub fn read_for(kind: crate::agent::AgentKind, data: &str) -> Activity {
+    match kind {
+        crate::agent::AgentKind::Agy => agy::read(data),
+        _ => read(data),
+    }
+}
+
+/// The subagents of the session whose transcript is `path`, for agent family `kind`.
+pub fn subagents_for(kind: crate::agent::AgentKind, path: &std::path::Path) -> Vec<Subagent> {
+    match kind {
+        crate::agent::AgentKind::Claude => subagents(path),
+        _ => Vec::new(),
+    }
 }
 
 /// The subagents of the session whose transcript is `path` (`<session>/subagents/*.jsonl`,

@@ -99,8 +99,7 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     headless: false,
     pipeline_add_dir: true,
     pipeline_allowed_tools: false,
-    // Enabled in PR 2 once `activity::agy` and `extract` support agy transcripts.
-    has_transcript: false,
+    has_transcript: true,
     movable: false,
     osc7501_turns: true,
 };

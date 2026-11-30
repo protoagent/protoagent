@@ -53,6 +53,7 @@ pub struct Job {
     pub workdir: PathBuf,
     pub id: String,
     pub transcript: PathBuf,
+    pub kind: crate::agent::AgentKind,
 }
 
 /// `<workdir>/.protoagent/assignments/<id>.summary.json`
@@ -169,7 +170,7 @@ pub fn make(job: &Job) -> Result<Summary> {
     use std::io::Write;
     let (stamp, _) = stamp_of(&job.transcript).context("no transcript")?;
     let data = std::fs::read_to_string(&job.transcript)?;
-    let feed = crate::activity::read(&data);
+    let feed = crate::activity::read_for(job.kind, &data);
     if feed.turns.is_empty() {
         bail!("no turns");
     }

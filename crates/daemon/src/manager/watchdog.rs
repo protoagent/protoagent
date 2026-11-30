@@ -137,12 +137,32 @@ impl Manager {
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                let t = transcript(&s.detect_dir, &info);
-                                let dir = protoagent_core::paths::claude_subagents_dir(&t);
-                                sub_jobs.push((Arc::clone(s), dir));
-                                art_jobs.push((Arc::clone(s), t.clone()));
-                                if tick % 10 == 0 {
-                                    loop_jobs.push((Arc::clone(s), t));
+                                let kind =
+                                    protoagent_core::agent::AgentKind::from_name(&s.profile_name);
+                                match kind {
+                                    protoagent_core::agent::AgentKind::Agy => {
+                                        let t = protoagent_core::paths::agy_transcript_path(
+                                            &info.agent_session_id,
+                                        );
+                                        art_jobs.push((
+                                            Arc::clone(s),
+                                            t,
+                                            protoagent_core::extract::TranscriptFormat::Agy,
+                                        ));
+                                    }
+                                    _ => {
+                                        let t = transcript(&s.detect_dir, &info);
+                                        let dir = protoagent_core::paths::claude_subagents_dir(&t);
+                                        sub_jobs.push((Arc::clone(s), dir));
+                                        art_jobs.push((
+                                            Arc::clone(s),
+                                            t.clone(),
+                                            protoagent_core::extract::TranscriptFormat::Claude,
+                                        ));
+                                        if tick % 10 == 0 {
+                                            loop_jobs.push((Arc::clone(s), t));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -195,8 +215,8 @@ impl Manager {
                     // links and PRs come from the transcript, which no PTY read announces: the
                     // clients reload projects when a live session's set changes
                     let mut changed = false;
-                    for (s, t) in art_jobs {
-                        changed |= artifacts_changed(&s.arts_sig, &t);
+                    for (s, t, fmt) in art_jobs {
+                        changed |= artifacts_changed(&s.arts_sig, &t, fmt);
                     }
                     if changed {
                         reg.projects_changed();
@@ -264,9 +284,13 @@ fn cached_loop_scan(
 
 /// Whether the artifacts of the transcript at `t` differ from the ones `sig` was taken of;
 /// the first look only records them (a client loading the project reads them anyway).
-fn artifacts_changed(sig: &AtomicU64, t: &std::path::Path) -> bool {
+fn artifacts_changed(
+    sig: &AtomicU64,
+    t: &std::path::Path,
+    format: protoagent_core::extract::TranscriptFormat,
+) -> bool {
     use std::hash::{Hash, Hasher};
-    let arts = protoagent_core::project::cached_artifacts(t).unwrap_or_default();
+    let arts = protoagent_core::project::cached_artifacts_for(t, format).unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // Artifact has no Hash: its wire form stands in
     serde_json::to_string(&arts)
@@ -303,12 +327,13 @@ mod tests {
         };
         std::fs::write(&t, write("/w/a.md")).unwrap();
         let sig = AtomicU64::default();
-        assert!(!artifacts_changed(&sig, &t), "the first look records");
-        assert!(!artifacts_changed(&sig, &t), "nothing new");
+        let fmt = protoagent_core::extract::TranscriptFormat::Claude;
+        assert!(!artifacts_changed(&sig, &t, fmt), "the first look records");
+        assert!(!artifacts_changed(&sig, &t, fmt), "nothing new");
         let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
         std::io::Write::write_all(&mut f, write("/w/b.md").as_bytes()).unwrap();
-        assert!(artifacts_changed(&sig, &t), "a new file artifact");
-        assert!(!artifacts_changed(&sig, &t), "said once");
+        assert!(artifacts_changed(&sig, &t, fmt), "a new file artifact");
+        assert!(!artifacts_changed(&sig, &t, fmt), "said once");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

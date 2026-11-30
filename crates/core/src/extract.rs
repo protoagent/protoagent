@@ -1040,10 +1040,28 @@ struct FileScan {
     last_text: Option<(String, String)>,
 }
 
+/// Transcript format parsed by [`Transcript`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TranscriptFormat {
+    #[default]
+    Claude,
+    Agy,
+}
+
+impl From<crate::agent::AgentKind> for TranscriptFormat {
+    fn from(kind: crate::agent::AgentKind) -> Self {
+        match kind {
+            crate::agent::AgentKind::Agy => Self::Agy,
+            _ => Self::Claude,
+        }
+    }
+}
+
 /// A session's transcript scanned up to `offset`: a live one grows by a line per message
 /// and tens of MB are not re-read for each.
 #[derive(Clone, Default)]
 pub struct Transcript {
+    format: TranscriptFormat,
     scan: Scan,
     file: FileScan,
     /// bytes of the main file consumed, up to its last complete line
@@ -1057,7 +1075,66 @@ pub struct Transcript {
 /// How long a folder's `owner/repo` is trusted before `git remote` is asked again.
 const REPOS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
+impl Scan {
+    fn agy_lines(&mut self, data: &str, st: &mut FileScan) {
+        use crate::activity::agy::unquote_arg;
+        for line in data.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let ts = v["created_at"].as_str().unwrap_or_default().to_string();
+            match v["type"].as_str() {
+                Some("PLANNER_RESPONSE") => {
+                    let calls = v["tool_calls"].as_array();
+                    if let Some(calls) = calls {
+                        for tc in calls {
+                            let name = tc["name"].as_str().unwrap_or_default();
+                            let args = &tc["args"];
+                            if matches!(name, "edit_file" | "write_file") {
+                                let p = unquote_arg(&args["Path"]);
+                                if !p.is_empty() {
+                                    self.add(
+                                        "file",
+                                        format!("file://{p}"),
+                                        &p,
+                                        &ts,
+                                        name == "write_file",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(content) = v["content"].as_str() {
+                        if !content.trim().is_empty() && calls.is_none_or(Vec::is_empty) {
+                            st.last_text = Some((content.to_string(), ts));
+                        }
+                    }
+                }
+                Some("GENERIC") => {
+                    if let Some(content) = v["content"].as_str() {
+                        self.pushed(content, &ts);
+                    }
+                }
+                Some("USER_INPUT") => {
+                    if let Some((text, t)) = st.last_text.take() {
+                        self.answer(&text, &t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Transcript {
+    /// Creates an incremental scanner for the given [`TranscriptFormat`].
+    pub fn for_format(format: TranscriptFormat) -> Self {
+        Self {
+            format,
+            ..Self::default()
+        }
+    }
+
     /// `transcript_artifacts`, reading only what was appended to `path` since the last call.
     /// shortcut: subagent transcripts are re-read whole each call; they hang off the main
     /// file's state (`last_repo`). Make them incremental if they grow as large.
@@ -1075,7 +1152,8 @@ impl Transcript {
             // goes unnoticed; Claude appends, and a replace (write + rename) changes the inode.
             if md.len() < self.offset || md.ino() != self.ino {
                 let repos_at = self.repos_at;
-                *self = Self::default(); // rewritten, not appended to
+                let format = self.format;
+                *self = Self::for_format(format); // rewritten, not appended to
                 self.repos_at = repos_at;
                 self.ino = md.ino();
             }
@@ -1083,23 +1161,30 @@ impl Transcript {
             f.read_to_end(&mut tail)
         });
         if read.is_err() {
-            *self = Self::default();
+            let format = self.format;
+            *self = Self::for_format(format);
             tail.clear();
         }
         // a line still being written waits for its newline before it joins the checkpoint
         let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        self.scan.lines(
-            &String::from_utf8_lossy(&tail[..done]),
+        let feed_chunk = |scan: &mut Scan, st: &mut FileScan, chunk: &str| match self.format {
+            TranscriptFormat::Claude => scan.lines(chunk, st, true),
+            TranscriptFormat::Agy => scan.agy_lines(chunk, st),
+        };
+        feed_chunk(
+            &mut self.scan,
             &mut self.file,
-            true,
+            &String::from_utf8_lossy(&tail[..done]),
         );
         self.offset += done as u64;
         let mut view = self.scan.clone();
         let mut st = self.file.clone();
-        view.lines(&String::from_utf8_lossy(&tail[done..]), &mut st, true);
+        feed_chunk(&mut view, &mut st, &String::from_utf8_lossy(&tail[done..]));
         view.end(st, true);
-        for p in transcript_files(path).iter().skip(1) {
-            view.file(p, false);
+        if self.format == TranscriptFormat::Claude {
+            for p in transcript_files(path).iter().skip(1) {
+                view.file(p, false);
+            }
         }
         // `git remote` answers found in subagent transcripts outlive the view (`REPOS_TTL`)
         self.scan.repos.extend(std::mem::take(&mut view.repos));
@@ -1202,5 +1287,37 @@ mod transcript_tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn agy_transcript_extracts_edited_files_and_links() {
+        let f = std::env::temp_dir().join(format!("pa-agy-tr-{}.jsonl", std::process::id()));
+        let data = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-29T05:00:00Z","content":"<USER_REQUEST>\nopen pr\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:01Z","tool_calls":[{"name":"write_file","args":{"Path":"\"/w/new.rs\"","Content":"\"fn main() {}\""}},{"name":"edit_file","args":{"Path":"\"/w/lib.rs\"","Target":"\"a\"","Replacement":"\"b\""}}]}"#,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-11-29T05:00:02Z","content":"Command exited with code 0.\nhttps://github.com/acme/app/pull/42\n"}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:03Z","content":"See https://docs.rs/tokio"}"#,
+        ]
+        .join("\n");
+        std::fs::write(&f, format!("{data}\n")).unwrap();
+        let mut tr = Transcript::for_format(TranscriptFormat::Agy);
+        let arts = tr.update(&f);
+        let pairs: Vec<_> = arts
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created))
+            .collect();
+        assert!(
+            pairs.contains(&("file", "file:///w/new.rs", true)),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("file", "file:///w/lib.rs", false)),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("link", "https://docs.rs/tokio", false)),
+            "{pairs:?}"
+        );
+        let _ = std::fs::remove_file(&f);
     }
 }

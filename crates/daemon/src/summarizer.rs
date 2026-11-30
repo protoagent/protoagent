@@ -106,6 +106,7 @@ mod tests {
             workdir: dir.clone(),
             id: "a1".into(),
             transcript: transcript.clone(),
+            kind: protoagent_core::agent::AgentKind::Claude,
         };
         let s = Summarizer::default();
         s.offer(vec![job.clone()]);
