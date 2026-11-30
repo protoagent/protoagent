@@ -155,7 +155,7 @@ impl App {
                     .map(|x| x.name.clone())
                     .collect()
             })
-            .unwrap_or_else(|| vec!["claude".into(), "opencode".into()]);
+            .unwrap_or_else(|| vec!["claude".into(), "agy".into(), "opencode".into()]);
         for agent in agents {
             items.push(Item {
                 section: "Actions",

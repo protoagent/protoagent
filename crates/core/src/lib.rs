@@ -15,6 +15,7 @@
 //! types (the wire carries `store::Assignment`, `project::ProjectSnapshot`, ...).
 
 pub mod activity;
+pub mod agent;
 pub mod budgets;
 pub mod client;
 pub mod detect;

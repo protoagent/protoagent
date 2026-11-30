@@ -18,11 +18,15 @@ pub use protoagent_protocol::Status;
 #[error("session \"{0}\" not found")]
 pub struct SessionNotFound(pub String);
 
-/// With Claude hooks (`{hooks}`) the agent reports its turns, so a fresh run starts idle:
-/// nothing to do until the first prompt. Sessions started by an older build call
-/// `notify --kind stop`.
-pub fn reports_turns(cmd: &str) -> bool {
-    cmd.contains("protoagent hook") || cmd.contains(" notify --kind stop")
+/// With Claude hooks (`{hooks}`) or native OSC 7501 (`agy`) the agent reports its turns,
+/// so a fresh run starts idle: nothing to do until the first prompt. Sessions started by an
+/// older build call `notify --kind stop`.
+pub fn reports_turns(profile_name: &str, cmd: &str) -> bool {
+    cmd.contains("protoagent hook")
+        || cmd.contains(" notify --kind stop")
+        || protoagent_core::agent::AgentKind::from_name(profile_name)
+            .caps()
+            .osc7501_turns
 }
 
 /// Сессия демона. name = assignment id.
@@ -118,7 +122,7 @@ impl Session {
                 if running {
                     t.apply(
                         &Event::Start {
-                            idle: reports_turns(cmd),
+                            idle: reports_turns(profile_name, cmd),
                         },
                         "",
                     );
@@ -212,7 +216,7 @@ impl Session {
             // a new run or an exit: whatever the agent waited for is gone
             let ev = if s == Status::Running {
                 Event::Start {
-                    idle: reports_turns(&self.cmd),
+                    idle: reports_turns(&self.profile_name, &self.cmd),
                 }
             } else {
                 Event::Exit

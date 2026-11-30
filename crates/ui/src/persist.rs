@@ -316,12 +316,17 @@ fn perm_or_bypass<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Perm, D::Err
     })
 }
 
-pub use protoagent_core::roles::claude_only;
+pub use protoagent_core::agent::{AgentCaps, AgentKind};
+
+pub fn agent_caps(agent: &str) -> &'static AgentCaps {
+    AgentKind::from_name(agent).caps()
+}
 
 impl LaunchOpts {
     /// Settings behind the `args` of a role, the reverse of `args`. Flags `args` does not write
     /// stay in `extra_args`.
     pub fn from_args(args: &[String], agent: &str) -> Self {
+        let caps = agent_caps(agent);
         let mut o = Self {
             perm: Perm::Ask,
             ..Default::default()
@@ -329,43 +334,50 @@ impl LaunchOpts {
         let mut rest = Vec::new();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
-            if !claude_only(agent) {
-                rest.push(a.as_str());
-                continue;
-            }
-            match a.as_str() {
-                protoagent_core::client::daemon::SKIP_PERMISSIONS => o.perm = Perm::Bypass,
-                "--permission-mode" if it.peek().is_some_and(|v| *v == "acceptEdits") => {
+            if let Some(perms) = caps.permissions {
+                if a == perms.bypass {
+                    o.perm = Perm::Bypass;
+                    continue;
+                }
+                if a == perms.accept_edits.0
+                    && it.peek().is_some_and(|v| *v == perms.accept_edits.1)
+                {
                     it.next();
                     o.perm = Perm::AcceptEdits;
+                    continue;
                 }
-                "--model" | "--effort" if it.peek().is_some() => {
-                    let v = it.next().cloned().unwrap_or_default();
-                    match a.as_str() {
-                        "--model" => o.model = v,
-                        _ => o.effort = v,
-                    }
-                }
-                _ => rest.push(a),
             }
+            if a == "--model" && caps.supports_model && it.peek().is_some() {
+                o.model = it.next().cloned().unwrap_or_default();
+                continue;
+            }
+            if a == "--effort" && caps.supports_effort && it.peek().is_some() {
+                o.effort = it.next().cloned().unwrap_or_default();
+                continue;
+            }
+            rest.push(a.as_str());
         }
         o.extra_args = rest.join(" ");
         o
     }
 
     pub fn args(&self, agent: &str) -> Vec<String> {
+        let caps = agent_caps(agent);
         let mut a = Vec::new();
-        if claude_only(agent) {
+        if let Some(perms) = caps.permissions {
             match self.perm {
                 Perm::Ask => {}
-                Perm::AcceptEdits => a.extend(["--permission-mode".into(), "acceptEdits".into()]),
-                Perm::Bypass => a.push(protoagent_core::client::daemon::SKIP_PERMISSIONS.into()),
-            }
-            for (flag, v) in [("--model", &self.model), ("--effort", &self.effort)] {
-                if !v.is_empty() {
-                    a.extend([flag.to_string(), v.clone()]);
+                Perm::AcceptEdits => {
+                    a.extend([perms.accept_edits.0.into(), perms.accept_edits.1.into()])
                 }
+                Perm::Bypass => a.push(perms.bypass.into()),
             }
+        }
+        if caps.supports_model && !self.model.is_empty() {
+            a.extend(["--model".into(), self.model.clone()]);
+        }
+        if caps.supports_effort && !self.effort.is_empty() {
+            a.extend(["--effort".into(), self.effort.clone()]);
         }
         a.extend(self.extra_args.split_whitespace().map(String::from));
         a
@@ -461,6 +473,17 @@ mod tests {
                 "../shared"
             ]
         );
+        assert_eq!(
+            o.args("agy"),
+            [
+                "--mode",
+                "accept-edits",
+                "--model",
+                "opus",
+                "--add-dir",
+                "../shared"
+            ]
+        );
         assert_eq!(o.args("opencode"), ["--add-dir", "../shared"]);
         let ask = LaunchOpts {
             perm: Perm::Ask,
@@ -480,6 +503,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
+            assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
         }
         // no flags: the agent asks, it does not inherit the bypass default
         assert_eq!(LaunchOpts::from_args(&[], "claude").perm, Perm::Ask);

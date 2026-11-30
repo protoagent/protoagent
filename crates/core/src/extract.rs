@@ -158,6 +158,112 @@ impl OscNotify {
     }
 }
 
+/// Program Status Protocol (OSC 7501): `ESC ] 7501 ; ? ST` capability probe or `key=value:...`
+/// status report emitted by CLI agents (`agy`, Claude Code >= 2.1.295, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Osc7501 {
+    /// Capability query (`7501;?`); the terminal replies with [`OSC7501_REPLY`].
+    Query,
+    /// Execution state update.
+    Status(OscStatus),
+}
+
+/// Parsed OSC 7501 status payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OscStatus {
+    pub state: OscState,
+    pub kind: Option<String>,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+    Clear,
+}
+
+/// Capability response to an OSC 7501 probe (`ESC ] 7501 ; ? ST`).
+pub const OSC7501_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
+/// Signals extracted from one PTY output chunk in a single OSC pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FeedSignals {
+    pub added: bool,
+    pub note: Option<String>,
+    pub osc7501: Vec<Osc7501>,
+}
+
+fn parse_osc7501(body: &[u8]) -> Option<Osc7501> {
+    let rest = std::str::from_utf8(body.strip_prefix(b"7501;")?).ok()?;
+    if rest == "?" {
+        return Some(Osc7501::Query);
+    }
+    let mut state = None;
+    let mut kind = None;
+    let mut msg = String::new();
+    for pair in rest.split(':') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "state" => {
+                state = match v {
+                    "idle" => Some(OscState::Idle),
+                    "working" => Some(OscState::Working),
+                    "blocked" => Some(OscState::Blocked),
+                    "done" => Some(OscState::Done),
+                    "error" => Some(OscState::Error),
+                    "clear" => Some(OscState::Clear),
+                    _ => None,
+                };
+            }
+            "kind" if !v.is_empty() => kind = Some(v.to_string()),
+            "msg" | "message" if !v.is_empty() => {
+                msg = decode_base64_utf8(v).unwrap_or_else(|| v.to_string());
+            }
+            _ => {}
+        }
+    }
+    Some(Osc7501::Status(OscStatus {
+        state: state?,
+        kind,
+        msg,
+    }))
+}
+
+/// Decodes standard RFC 4648 base64 (with or without `=` padding) into UTF-8.
+fn decode_base64_utf8(s: &str) -> Option<String> {
+    let mut buf = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in s.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn notification(body: &[u8]) -> Option<String> {
     let seq = String::from_utf8_lossy(body);
     let (code, rest) = seq.split_once(';')?;
@@ -217,16 +323,25 @@ impl Extractor {
     /// `feed`, plus the text of the last desktop notification in `data` (`OscNotify`):
     /// one OSC pass serves both.
     pub fn feed_notify(&mut self, data: &[u8]) -> (bool, Option<String>) {
-        let (mut links, mut note) = (Vec::new(), None);
+        let s = self.feed_signals(data);
+        (s.added, s.note)
+    }
+
+    /// `feed`, plus desktop notifications and OSC 7501 status signals in one OSC pass.
+    pub fn feed_signals(&mut self, data: &[u8]) -> FeedSignals {
+        let mut links = Vec::new();
+        let mut sig = FeedSignals::default();
         self.osc.scan(data, |b| {
             if let Some(u) = osc8_url(b) {
                 links.push(u);
+            } else if let Some(ev) = parse_osc7501(b) {
+                sig.osc7501.push(ev);
             } else if let Some(n) = notification(b) {
-                note = Some(n);
+                sig.note = Some(n);
             }
         });
         if self.set.is_empty() {
-            return (false, note);
+            return sig;
         }
         let mut added = false;
         if !links.is_empty() {
@@ -255,7 +370,8 @@ impl Extractor {
             buf.clear(); // слишком длинная строка без \n — сброс
         }
         self.buf = buf;
-        (added, note)
+        sig.added = added;
+        sig
     }
 
     fn scan_line(&mut self, line: &str) -> bool {
@@ -1049,5 +1165,42 @@ mod transcript_tests {
             .collect();
         assert_eq!(got, [("file", format!("file://{f}").as_str())]);
         let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn osc7501_query_and_status_parse_across_chunks() {
+        let mut ex = Extractor::disabled(std::env::temp_dir().join("pa-osc7501.json"));
+        // Query split across two chunks.
+        let s1 = ex.feed_signals(b"hi\x1b]750");
+        assert!(s1.osc7501.is_empty());
+        let s2 = ex.feed_signals(b"1;?\x1b\\");
+        assert_eq!(s2.osc7501, [Osc7501::Query]);
+
+        // Blocked with base64 message (`Allow deploy?`) + done + working.
+        let s3 = ex.feed_signals(
+            b"\x1b]7501;state=working\x07\
+              \x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgZGVwbG95Pw==\x1b\\\
+              \x1b]7501;state=done\x07",
+        );
+        assert_eq!(
+            s3.osc7501,
+            [
+                Osc7501::Status(OscStatus {
+                    state: OscState::Working,
+                    kind: None,
+                    msg: String::new(),
+                }),
+                Osc7501::Status(OscStatus {
+                    state: OscState::Blocked,
+                    kind: Some("permission".into()),
+                    msg: "Allow deploy?".into(),
+                }),
+                Osc7501::Status(OscStatus {
+                    state: OscState::Done,
+                    kind: None,
+                    msg: String::new(),
+                }),
+            ]
+        );
     }
 }

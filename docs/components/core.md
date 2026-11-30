@@ -43,7 +43,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 ## Профили агентов (TOML, слои)
 
 ```
-builtin (в бинаре: claude, opencode, shell, sh)
+builtin (в бинаре: claude, agy, opencode, shell, sh)
   ← ~/.protoagent/agents.d/*.toml
   ← <dir>/.protoagent/agents.d/*.toml
 ```
@@ -53,13 +53,17 @@ struct Profile {
   name: String, description: String,
   launch: String, resume: String, fork: String, // шаблоны: {session_id}, {workdir}
   env: BTreeMap<String,String>, shell: Option<String>,
-  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|None}, db, dir
+  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|Agy|None}, db, dir
   budgets: Budgets,                        // memory_max/memory_high: Option<String> ("none" = учёт без лимита), pids_max
   extract: ExtractCfg,                     // enabled, доп. регэкспы {regex,label}
 }
 ```
 
-`shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
+Доменные возможности семейств CLI-агентов (способ передачи промпта, флаги разрешений, поддержка
+`--model`/`--effort`, headless, OSC 7501) сосредоточены в `agent.rs` (`AgentKind` / `AgentCaps`).
+
+`agy` — Antigravity CLI (`launch = "agy"`, `resume = "agy --resume {session_id}"`, `AGY_CLI_OSC7501=on`,
+detect `agy` по `conversation_summaries.db`). `shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
 открывает новый шелл). `sh` — только шаги-команды pipeline (`sh -c`), его не выбрать для сессии или
 роли (`profiles::pickable`).
 
@@ -75,12 +79,13 @@ sqlite — db. Наследования нет.
 детект не нужен. «Apply» бюджета из UI — `write_project_budget` →
 `agents.d/budget-<agent>.toml`.
 
-## Детекторы session id (`detect.rs`)
+## Детекторы session id (`detect/`)
 
 | Kind | Snapshot | Discover |
 |---|---|---|
 | FileGlob (claude) | список `*.jsonl` в `~/.claude/projects/<enc>/` (`CLAUDE_CONFIG_DIR` учитывается) | новый файл, которого не было в снимке и который не открыт в другом приложении |
 | Sqlite (opencode) | `MAX(time_created)` по directory | id с `time_created > snapshot` (read-only, busy_timeout 5с) |
+| Agy (agy) | список `conversation_id` в `conversation_summaries.db` по `workspace_uris` | новый `conversation_id`, отсутствующий в снимке и не занятый другим хостом (read-only, busy_timeout 2с) |
 
 Discovery: poll 500мс; общий таймаут 10 мин — поток демона (`Manager::spawn_discovery`).
 Запускается, только если id неизвестен и профиль его не назначает (opencode, форки);

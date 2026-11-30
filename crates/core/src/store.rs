@@ -77,12 +77,27 @@ impl Assignment {
     /// resume/fork). The prompt goes before the args: a variadic option such as Claude's
     /// `--add-dir <dirs...>` would take a prompt after it as one more value.
     pub fn cmd_suffix(&self, fresh: bool) -> String {
-        let prompt = Some(&self.prompt).filter(|p| fresh && !p.trim().is_empty());
-        prompt
-            .into_iter()
-            .chain(&self.args)
-            .map(|a| format!(" {}", crate::budgets::shell_quote(a)))
-            .collect()
+        let mut out = String::new();
+        if fresh && !self.prompt.trim().is_empty() {
+            match crate::agent::AgentKind::prompt_arg_for(&self.agent) {
+                crate::agent::PromptArg::Positional => {
+                    out.push(' ');
+                    out.push_str(&crate::budgets::shell_quote(&self.prompt));
+                }
+                crate::agent::PromptArg::Flag(flag) => {
+                    out.push(' ');
+                    out.push_str(flag);
+                    out.push(' ');
+                    out.push_str(&crate::budgets::shell_quote(&self.prompt));
+                }
+                crate::agent::PromptArg::None => {}
+            }
+        }
+        for a in &self.args {
+            out.push(' ');
+            out.push_str(&crate::budgets::shell_quote(a));
+        }
+        out
     }
 }
 

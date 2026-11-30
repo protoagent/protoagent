@@ -488,6 +488,15 @@ fn cmd_suffix_quotes_and_prompt_only_fresh() {
         ..Default::default()
     };
     assert_eq!(a.cmd_suffix(true), " 'go' '--add-dir' '/r'");
+    // agy passes the initial prompt via `-i`
+    let a = Assignment {
+        agent: "agy".into(),
+        args: vec!["--model".into(), "pro".into()],
+        prompt: "it's".into(),
+        ..Default::default()
+    };
+    assert_eq!(a.cmd_suffix(true), " -i 'it'\\''s' '--model' 'pro'");
+    assert_eq!(a.cmd_suffix(false), " '--model' 'pro'");
 }
 
 #[test]

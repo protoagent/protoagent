@@ -1096,6 +1096,7 @@ pub fn is_foreign_session_var(name: &str) -> bool {
             | "WT_SESSION"
     ) || name.starts_with("WARP_")
         || name.starts_with("GHOSTTY_")
+        || name.starts_with("ANTIGRAVITY_")
         || (name.starts_with("CLAUDE_CODE_")
             && [
                 "SESSION",

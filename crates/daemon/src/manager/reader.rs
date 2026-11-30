@@ -95,9 +95,43 @@ impl Manager {
                             if session.headless {
                                 continue;
                             }
-                            let (added, note) = extractor.feed_notify(&buf[..n]);
-                            if (bell || note.is_some())
-                                && session.on_turn(Event::Bell(note.clone().unwrap_or_default()))
+                            let sig = extractor.feed_signals(&buf[..n]);
+                            for ev in sig.osc7501 {
+                                match ev {
+                                    protoagent_core::extract::Osc7501::Query => {
+                                        if let Some(child) = session.child.lock().unwrap().as_ref()
+                                        {
+                                            let _ = child
+                                                .write(protoagent_core::extract::OSC7501_REPLY);
+                                        }
+                                    }
+                                    protoagent_core::extract::Osc7501::Status(st) => {
+                                        use protoagent_core::extract::OscState;
+                                        let turn_ev = match st.state {
+                                            OscState::Working => Event::Submit,
+                                            OscState::Blocked => {
+                                                Event::Prompt(crate::turn::Asker::Main, st.msg)
+                                            }
+                                            OscState::Done | OscState::Idle | OscState::Error => {
+                                                Event::TurnEnd(st.msg)
+                                            }
+                                            OscState::Clear => Event::Input,
+                                        };
+                                        if session.on_turn(turn_ev) {
+                                            ddebug!(
+                                                "state",
+                                                "{}: osc7501 {:?}",
+                                                session.name,
+                                                st.state
+                                            );
+                                            reg.notify();
+                                        }
+                                    }
+                                }
+                            }
+                            if (bell || sig.note.is_some())
+                                && session
+                                    .on_turn(Event::Bell(sig.note.clone().unwrap_or_default()))
                             {
                                 ddebug!(
                                     "state",
@@ -107,11 +141,11 @@ impl Manager {
                                 );
                                 reg.notify();
                             }
-                            if flush_due(added, since_flush.elapsed()) {
+                            if flush_due(sig.added, since_flush.elapsed()) {
                                 let _ = extractor.flush();
                                 since_flush = std::time::Instant::now();
                             }
-                            if added {
+                            if sig.added {
                                 reg.projects_changed();
                             }
                         }
