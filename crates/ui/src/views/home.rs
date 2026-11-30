@@ -158,10 +158,32 @@ pub(super) fn home(app: &App) -> El<'_> {
     .width(Length::Fill);
 
     // ── projects ──
-    let proj_rows: Vec<El> = cards.iter().map(|c| project_row(app, c)).collect();
-    let right = column![lhead("Projects", None), boxed_list(proj_rows)]
-        .spacing(SP2)
-        .width(360);
+    let right = if app.has_fleet() {
+        let mut col = column![lhead("Projects", None)].spacing(SP2).width(380);
+        for id in app.node_ids() {
+            let rows: Vec<El> = cards
+                .iter()
+                .filter(|c| c.node == id)
+                .map(|c| project_row(app, c))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let host = app.node_host(&id);
+            let sub = if id.is_local() {
+                Some(t("this machine", T_META, FG_3).into())
+            } else {
+                None
+            };
+            col = col.push(lhead(host, sub)).push(boxed_list(rows));
+        }
+        col
+    } else {
+        let proj_rows: Vec<El> = cards.iter().map(|c| project_row(app, c)).collect();
+        column![lhead("Projects", None), boxed_list(proj_rows)]
+            .spacing(SP2)
+            .width(380)
+    };
 
     let title = row![
         semi("Today", T_PAGE, FG),

@@ -302,7 +302,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             space::horizontal(),
             btn(
                 "Start",
-                Kind::Primary,
+                Kind::Normal,
                 false,
                 None,
                 Msg::Session(SessionMsg::NewAdhoc {
@@ -314,7 +314,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .spacing(SP2)
         .align_y(Alignment::Center),
         RAISED,
-        LINE,
+        Color::TRANSPARENT,
         R_L,
     )
     .padding(Padding {
@@ -374,7 +374,7 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     // the last column adds the `⋯` button
     let th = table_header(116.0 + H_CTL);
     let sel = app.inspected().map(|(_, a)| a.id.as_str());
-    let mut tbl = column![th].spacing(theme::SP_XS);
+    let mut tbl = column![th].spacing(SP1);
     let row_of = |a: &'a Assignment| table_row(app, p, a, sel == Some(a.id.as_str()));
     for item in items(&p.runs, &p.assignments) {
         tbl = tbl.push(match item {
