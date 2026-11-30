@@ -75,15 +75,16 @@ stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
       headless: сначала закрыть stdin → 5с (CLI сбрасывает transcript и выходит с 0), потом как выше
 ```
 
-**Headless (experimental)** — `Assignment.headless`, только для Claude. Тот же путь, но
-`PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout — pipes, stderr — в лог
-демона. К команде добавляются `-p --input-format stream-json --output-format stream-json
---verbose --include-partial-messages --replay-user-messages` (`spawn.rs::HEADLESS_ARGS`);
-первое сообщение задания уходит в stdin одной строкой stream-json, а не аргументом. Вывод —
-сырой NDJSON в обычном логе сессии; `Request::Input` пишет в stdin. Без
-`--permission-prompt-tool stdio`: ответов на разрешения ещё нет, и `-p` отказывает вместо
-ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как у PTY. Исследование:
-`reports/GUI клиент поверх Claude Code.md`.
+**Headless (experimental)** — `Assignment.headless`, для агентов с `AgentCaps::headless` (Claude и
+`agy`). Тот же путь, но `PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout —
+pipes, stderr — в лог демона. К команде добавляются флаги `AgentKind::headless_interactive_args`
+(для Claude — `-p --input-format stream-json --output-format stream-json --verbose
+--include-partial-messages --replay-user-messages`, для `agy` — `--input-format stream-json
+--output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
+(`AgentKind::headless_user_message`), а не аргументом. Вывод — сырой NDJSON в обычном логе сессии;
+`Request::Input` пишет в stdin. Без `--permission-prompt-tool stdio`: ответов на разрешения ещё
+нет, и `-p` отказывает вместо ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
+у PTY. Исследование: `reports/GUI клиент поверх Claude Code.md`.
 
 ```
 ensure: running → как есть; stopped → старт с O_APPEND (лог/история НЕ стирается),
@@ -127,8 +128,11 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 
 ## Ожидание пользователя
 
-«Ждёт» ставят BEL и OSC 9 в выводе агента и хуки агента; снимают ввод пользователя, конец хода
-и хуки. Единственный владелец состояния — `Turn` (`turn.rs`): сигналы приходят в него событиями
+«Ждёт» ставят BEL, OSC 9/99/777, **OSC 7501** (Program Status Protocol) в выводе агента и хуки
+агента; снимают ввод пользователя, конец хода, OSC 7501 и хуки. На probe `ESC ] 7501 ; ?` демон
+отвечает в PTY строкой возможностей (`extract::OSC7501_REPLY`), а `state=working|blocked|done|idle|error|clear`
+маппит в `turn::Event` (`reader.rs`) — так работают `agy` (`AGY_CLI_OSC7501=on`), Claude Code ≥ 2.1.295
+и любые будущие агенты с поддержкой OSC 7501. Единственный владелец состояния — `Turn` (`turn.rs`): сигналы приходят в него событиями
 (`Session::on_turn`), а поля `SessionInfo.idle` / `idle_since` / `waiting_since` / `waiting_msg`
 нигде не хранятся — их заполняет проекция `Turn::project` в каждом `snapshot()`. Ожидания лежат по
 спрашивающему: промпт главного агента закрывает конец его хода (`Stop`); промпт сабагента

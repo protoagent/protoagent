@@ -149,11 +149,13 @@ abort. Превышение `max_minutes` (плюс время удержани�
 > and run `protoagent handoff`. If you cannot complete it, run
 > `protoagent handoff --blocked "<reason>"`.
 
-Агентам семейства Claude (`claude_only`) к args добавляются `--add-dir <run_dir>` и
-`--allowedTools 'Bash(protoagent handoff:*)'`: агент работает в worktree, а `run_dir` лежит вне
-его; без первого флага `acceptEdits` спросит права на запись handoff, без второго Claude спросит
-разрешения на `protoagent handoff` (§12). Оба флага variadic, поэтому `cmd_suffix` ставит промпт
-**перед** args. Другим агентам промпт и договор не рендерятся (§11, вопрос 1).
+Агентам с `AgentCaps::user_prompt` (Claude и `agy`) рендерится промпт шага и добавляется
+`--add-dir <run_dir>` (`pipeline_add_dir`), а для Claude ещё `--allowedTools 'Bash(protoagent handoff:*)'`
+(`pipeline_allowed_tools`): агент работает в worktree, а `run_dir` лежит вне его; без `--add-dir`
+режим `acceptEdits` / `accept-edits` спросит права на запись handoff, а для `agy` в ролях/шагах
+конвейера нужен `--mode auto` или `--dangerously-skip-permissions` для запуска `protoagent handoff`.
+Оба флага variadic, поэтому `cmd_suffix` ставит промпт **перед** args (для `agy` — `-i` или `-p`
+в headless-шаге). Другим агентам (opencode) промпт и договор не рендерятся (§11, вопрос 1).
 
 **Окружение run-шага — план (G2 → A1, V5), в коде нет:** `PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`,
 `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, ставятся в `manager/spawn.rs` по
@@ -201,11 +203,12 @@ resume. Команда или скрипт run-шага обязаны выде�
 
 ### 3.5. Headless-шаги (эксперимент)
 
-`headless = true` у шага `agent`/`role` агента семейства Claude: шаг идёт без TUI —
-к args добавляются `-p --output-format stream-json --verbose` (`HEADLESS_ARGS`), в лог сессии
-пишется NDJSON. PTY, лог, бюджеты, reaper, `--session-id` (transcript известен с запуска) и
-правила завершения (handoff — `Done`, выход без handoff — провал, timeout) те же, что у
-обычного шага. `parse` отклоняет флаг у не-Claude и у `run`/`gate` (`HeadlessNotClaude`).
+`headless = true` у шага `agent`/`role` агента с `AgentCaps::headless` (Claude и `agy`): шаг идёт
+без TUI — к args добавляются `AgentKind::headless_pipeline_args` (для Claude — `-p --output-format
+stream-json --verbose`, для `agy` — `--output-format stream-json` с промптом через `-p`), в лог
+сессии пишется NDJSON. PTY, лог, бюджеты, reaper и правила завершения (handoff — `Done`, выход без
+handoff — провал, timeout) те же, что у обычного шага. `parse` отклоняет флаг у неподдерживаемых
+агентов и у `run`/`gate`.
 
 - **Согласие.** Флаг работает, только если клиент разрешил: `RunStart { headless }` из
   настройки UI «Headless pipeline steps, no terminal (experimental)» (по умолчанию выкл.) или

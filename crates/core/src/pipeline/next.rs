@@ -9,7 +9,6 @@
 
 use super::spec::{find_role, AGENT_TIMEOUT, DEFAULT_MAX_ATTEMPTS, RUN_TIMEOUT};
 use super::{Action, Event, HistoryItem, Run, RunState, StepKind, StepState};
-use crate::roles::claude_only;
 use crate::time::secs;
 use protoagent_protocol::NewAssignment;
 
@@ -449,18 +448,22 @@ impl Step {
         spec.unique_name = true;
         // the engine places the step in the run's worktree
         spec.worktree = false;
-        if spec.agent != "sh" && claude_only(&spec.agent) {
+        let kind = crate::agent::AgentKind::from_name(&spec.agent);
+        let caps = kind.caps();
+        if spec.agent != "sh" && caps.user_prompt {
             spec.prompt = render_prompt(&self.r, i);
             // run_dir lies outside the worktree; without --add-dir acceptEdits asks for the
             // handoff file, without the allowlist Claude asks before `protoagent handoff`
-            spec.args.extend([
-                "--add-dir".into(),
-                run_dir(&self.r),
-                "--allowedTools".into(),
-                HANDOFF_ALLOW.into(),
-            ]);
+            if caps.pipeline_add_dir {
+                spec.args.extend(["--add-dir".into(), run_dir(&self.r)]);
+            }
+            if caps.pipeline_allowed_tools {
+                spec.args
+                    .extend(["--allowedTools".into(), HANDOFF_ALLOW.into()]);
+            }
             if headless(&self.r, i) {
-                spec.args.extend(HEADLESS_ARGS.map(String::from));
+                spec.args
+                    .extend(kind.headless_pipeline_args().iter().map(|s| (*s).into()));
             }
         }
         Some(spec)

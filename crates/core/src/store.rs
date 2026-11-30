@@ -85,6 +85,13 @@ impl Assignment {
                     out.push_str(&crate::budgets::shell_quote(&self.prompt));
                 }
                 crate::agent::PromptArg::Flag(flag) => {
+                    // Agy print/headless pipeline steps (`--output-format ...`) take `-p <prompt>`
+                    // instead of interactive `-i <prompt>`.
+                    let flag = if flag == "-i" && self.args.iter().any(|a| a == "--output-format") {
+                        "-p"
+                    } else {
+                        flag
+                    };
                     out.push(' ');
                     out.push_str(flag);
                     out.push(' ');

@@ -95,12 +95,10 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     supports_model: true,
     supports_effort: true,
     default_bypass: true,
-    // Enabled in PR 3 once `agy -p --input-format stream-json` is wired up.
-    headless: false,
+    headless: true,
     pipeline_add_dir: true,
     pipeline_allowed_tools: false,
-    // Enabled in PR 2 once `activity::agy` and `extract` support agy transcripts.
-    has_transcript: false,
+    has_transcript: true,
     movable: false,
     osc7501_turns: true,
 };
@@ -178,6 +176,55 @@ impl AgentKind {
         } else {
             Self::from_name(agent).caps().prompt_arg
         }
+    }
+
+    /// CLI flags for an interactive headless session over NDJSON pipes.
+    pub const fn headless_interactive_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &[
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--replay-user-messages",
+            ],
+            Self::Agy => &[
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ],
+            Self::Opencode | Self::Generic => &[],
+        }
+    }
+
+    /// CLI flags for a single-turn headless pipeline step (`stream-json` stdout).
+    pub const fn headless_pipeline_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["-p", "--output-format", "stream-json", "--verbose"],
+            Self::Agy => &["--output-format", "stream-json"],
+            Self::Opencode | Self::Generic => &[],
+        }
+    }
+
+    /// One NDJSON user message line written to stdin of an interactive headless session.
+    pub fn headless_user_message(self, text: &str) -> String {
+        let msg = match self {
+            Self::Agy => serde_json::json!({
+                "event": "user",
+                "message": {"content": text},
+            }),
+            _ => serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": text},
+                "parent_tool_use_id": null,
+                "session_id": "",
+            }),
+        };
+        format!("{msg}\n")
     }
 }
 

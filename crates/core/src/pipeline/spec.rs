@@ -167,7 +167,7 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         if t.get("headless").and_then(|v| v.as_bool()) == Some(true) {
             let agent = (t.get("agent").and_then(|v| v.as_str()))
                 .or_else(|| find_role(roles, t.get("role")?.as_str()?).map(|r| r.agent.as_str()));
-            if !agent.is_some_and(crate::roles::claude_only) {
+            if !agent.is_some_and(|a| crate::agent::AgentKind::from_name(a).caps().headless) {
                 return Err(SpecError::HeadlessNotClaude(id.into()));
             }
         }

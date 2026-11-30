@@ -45,7 +45,7 @@ protoagent node-info                             # JSON {socket, proto, version}
 Общие флаги: `--node <id>` (не у `init`, `sync`, `daemon`, `notify`, `move`, `node*`) и `--workdir <dir>`.
 С `--node` CLI держит свой процесс `ssh` на время команды и гасит его на выходе.
 
-`new` для claude-профилей добавляет `SKIP_PERMISSIONS` (как UI по умолчанию).
+`new` для агентов с `AgentCaps::default_bypass` (`claude`, `agy`) добавляет `SKIP_PERMISSIONS` (как UI по умолчанию).
 
 `notify` и `handoff` зовёт агент из своей сессии: сессию берут из `PROTOAGENT_SESSION` (без неё —
 ничего не делают), демона не поднимают, ждут его не дольше 1с и всегда выходят с 0 — хук не

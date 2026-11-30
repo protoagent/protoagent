@@ -927,9 +927,10 @@ fn model_chips(kind: crate::persist::AgentKind) -> &'static [(&'static str, &'st
         ],
         AgentKind::Agy => &[
             ("", "Default"),
-            ("pro", "Pro"),
-            ("flash", "Flash"),
-            ("flash_lite", "Flash Lite"),
+            ("Gemini 4 Neon", "Neon"),
+            ("Gemini 4 Carbon", "Carbon"),
+            ("Gemini 4 Argon", "Argon"),
+            ("Gemini 3.8 Flash", "Flash"),
         ],
         AgentKind::Opencode | AgentKind::Generic => &[],
     }

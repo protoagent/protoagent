@@ -260,8 +260,30 @@ fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
         .collect()
 }
 
+/// Path to an assignment's transcript file, if its agent family keeps one.
+fn transcript_path_for(a: &Assignment, profile: Option<&Profile>) -> Option<std::path::PathBuf> {
+    if a.agent_session_id.is_empty() {
+        return None;
+    }
+    if let Some(p) = profile {
+        return crate::detect::transcript_path(p, a.cwd(), &a.agent_session_id);
+    }
+    match crate::agent::AgentKind::from_name(&a.agent) {
+        crate::agent::AgentKind::Agy => {
+            Some(crate::paths::agy_transcript_path(&a.agent_session_id))
+        }
+        crate::agent::AgentKind::Claude => Some(crate::detect::claude_transcript(
+            "",
+            a.cwd(),
+            &a.agent_session_id,
+        )),
+        _ => None,
+    }
+}
+
 /// Claude keeps the conversation under the agent's cwd: the worktree, not the workdir.
 /// `detect_dir`: the agent profile's `detect.dir` template ("" = Claude's default folder).
+#[cfg(test)]
 fn transcript_path(a: &Assignment, detect_dir: &str) -> Option<std::path::PathBuf> {
     if a.agent_session_id.is_empty() {
         return None;
@@ -273,10 +295,18 @@ fn transcript_path(a: &Assignment, detect_dir: &str) -> Option<std::path::PathBu
     ))
 }
 
-/// Artifacts from the Claude transcript of `a` (and its subagents'), re-read only when one
-/// of the files changes and then only past what was read before; None = no transcript.
-fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::extract::Artifact>> {
-    cached_artifacts(&transcript_path(a, detect_dir)?)
+/// Artifacts from the transcript of `a`, re-read only when one of the files changes and then
+/// only past what was read before; None = no transcript.
+fn transcript_artifacts(
+    a: &Assignment,
+    profile: Option<&Profile>,
+) -> Option<Vec<crate::extract::Artifact>> {
+    let path = transcript_path_for(a, profile)?;
+    let kind = profile.map_or_else(
+        || crate::agent::AgentKind::from_name(&a.agent),
+        crate::agent::AgentKind::for_profile,
+    );
+    cached_artifacts_for(&path, kind.into())
 }
 
 /// A transcript `cached_artifacts` has not been asked for in this long is dropped when another
@@ -285,10 +315,18 @@ fn transcript_artifacts(a: &Assignment, detect_dir: &str) -> Option<Vec<crate::e
 /// count below that would reparse them all on every snapshot.
 const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// `transcript_artifacts` of the transcript at `path`, cached per path. The daemon's watchdog
-/// reads it too, to tell clients when a live session's artifacts change.
+/// `transcript_artifacts` of the Claude transcript at `path`, cached per path.
 pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
-    use crate::extract::{Artifact, Transcript};
+    cached_artifacts_for(path, crate::extract::TranscriptFormat::Claude)
+}
+
+/// `transcript_artifacts` of the transcript at `path` in `format`, cached per path. The daemon's
+/// watchdog reads it too, to tell clients when a live session's artifacts change.
+pub fn cached_artifacts_for(
+    path: &std::path::Path,
+    format: crate::extract::TranscriptFormat,
+) -> Option<Vec<crate::extract::Artifact>> {
+    use crate::extract::{Artifact, Transcript, TranscriptFormat};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     // (mtime, size) per file: an append in the same mtime tick still changes the size
@@ -299,9 +337,13 @@ pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Ar
         arts: Vec<Artifact>,
         used: Instant,
     }
-    type Cache = HashMap<std::path::PathBuf, Arc<Mutex<Entry>>>;
+    type Cache = HashMap<(std::path::PathBuf, TranscriptFormat), Arc<Mutex<Entry>>>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let stamps: Stamps = crate::extract::transcript_files(path)
+    let files = match format {
+        TranscriptFormat::Claude => crate::extract::transcript_files(path),
+        TranscriptFormat::Agy => vec![path.to_path_buf()],
+    };
+    let stamps: Stamps = files
         .iter()
         .map(|p| {
             let m = std::fs::metadata(p).ok()?;
@@ -309,21 +351,22 @@ pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Ar
         })
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
+    let key = (path.to_path_buf(), format);
     let entry = {
         // hold the global map lock only for lookup/insert/eviction; disk IO and parsing run under
         // the per-path mutex so different sessions never block each other
         let mut cache = CACHE.lock().unwrap();
         let cache = cache.get_or_insert_with(HashMap::new);
-        if !cache.contains_key(path) {
+        if !cache.contains_key(&key) {
             cache.retain(|_, e| {
                 e.try_lock()
                     .map_or(true, |g| g.used.elapsed() < TRANSCRIPT_IDLE)
             });
         }
-        Arc::clone(cache.entry(path.to_path_buf()).or_insert_with(|| {
+        Arc::clone(cache.entry(key).or_insert_with(|| {
             Arc::new(Mutex::new(Entry {
                 seen: Stamps::new(),
-                transcript: Transcript::default(),
+                transcript: Transcript::for_format(format),
                 arts: Vec::new(),
                 used: Instant::now(),
             }))
@@ -338,8 +381,8 @@ pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Ar
     Some(e.arts.clone())
 }
 
-/// The sessions of the project at `path` whose summary is due (`summary::due`): a Claude
-/// transcript that changed since its summary and has been quiet since.
+/// The sessions of the project at `path` whose summary is due (`summary::due`): a transcript
+/// that changed since its summary and has been quiet since.
 pub fn summary_jobs(home: &Path, path: &str) -> Result<Vec<crate::summary::Job>> {
     let (abs, _) = open_project(home, path)?;
     let store = Store::open_in(home, &abs)?;
@@ -347,10 +390,8 @@ pub fn summary_jobs(home: &Path, path: &str) -> Result<Vec<crate::summary::Job>>
     let now = std::time::SystemTime::now();
     let mut jobs = Vec::new();
     for a in store.list()? {
-        let detect_dir = (profiles.iter())
-            .find(|p| p.name == a.agent)
-            .map_or("", |p| p.detect.dir.as_str());
-        let Some(transcript) = transcript_path(&a, detect_dir) else {
+        let profile = profiles.iter().find(|p| p.name == a.agent);
+        let Some(transcript) = transcript_path_for(&a, profile) else {
             continue;
         };
         let Some((stamp, modified)) = crate::summary::stamp_of(&transcript) else {
@@ -358,34 +399,43 @@ pub fn summary_jobs(home: &Path, path: &str) -> Result<Vec<crate::summary::Job>>
         };
         let prev = crate::summary::load(&store.workdir, &a.id);
         if crate::summary::due(prev.as_ref(), stamp, modified, now) {
+            let kind = profile.map_or_else(
+                || crate::agent::AgentKind::from_name(&a.agent),
+                crate::agent::AgentKind::for_profile,
+            );
             jobs.push(crate::summary::Job {
                 workdir: store.workdir.clone(),
                 id: a.id,
                 transcript,
+                kind,
             });
         }
     }
     Ok(jobs)
 }
 
-/// The Activity feed of assignment `key` of the project at `path` (`activity::read`);
+/// The Activity feed of assignment `key` of the project at `path` (`activity::read_for`);
 /// None while it has no transcript.
 pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::activity::Activity>> {
     let (abs, _) = open_project(home, path)?;
     let store = Store::open_in(home, &abs)?;
     let a = store.get(key)?;
     let profiles = crate::profiles::load_all(home, Some(&store.workdir)).0;
-    let detect_dir = profiles
-        .iter()
-        .find(|p| p.name == a.agent)
-        .map_or("", |p| p.detect.dir.as_str());
-    Ok(transcript_path(&a, detect_dir).and_then(|p| cached_activity(&p)))
+    let profile = profiles.iter().find(|p| p.name == a.agent);
+    let kind = profile.map_or_else(
+        || crate::agent::AgentKind::from_name(&a.agent),
+        crate::agent::AgentKind::for_profile,
+    );
+    Ok(transcript_path_for(&a, profile).and_then(|p| cached_activity(&p, kind)))
 }
 
-/// `activity::read` of the transcript at `path`, re-read when its (mtime, size) changes.
+/// `activity::read_for` of the transcript at `path`, re-read when its (mtime, size) changes.
 /// ponytail: a change re-parses the whole file (15 MB ≈ 50 ms in release), polled only while
 /// a client shows the tab; read past an offset like `extract::Transcript` if that shows up.
-fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> {
+fn cached_activity(
+    path: &std::path::Path,
+    kind: crate::agent::AgentKind,
+) -> Option<crate::activity::Activity> {
     use crate::activity::Activity;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -396,9 +446,12 @@ fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> 
         feed: Option<Activity>,
         used: Instant,
     }
-    type Cache = HashMap<std::path::PathBuf, Arc<Mutex<Entry>>>;
+    type Cache = HashMap<(std::path::PathBuf, crate::agent::AgentKind), Arc<Mutex<Entry>>>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let files = crate::extract::transcript_files(path);
+    let files = match kind {
+        crate::agent::AgentKind::Claude => crate::extract::transcript_files(path),
+        _ => vec![path.to_path_buf()],
+    };
     let stamps: Stamps = files
         .iter()
         .map(|p| {
@@ -407,17 +460,18 @@ fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> 
         })
         .collect();
     stamps[0]?; // the main transcript comes first and is always there
+    let key = (path.to_path_buf(), kind);
     let entry = {
         // release the global map lock before reading/parsing the transcript
         let mut cache = CACHE.lock().unwrap();
         let cache = cache.get_or_insert_with(HashMap::new);
-        if !cache.contains_key(path) {
+        if !cache.contains_key(&key) {
             cache.retain(|_, e| {
                 e.try_lock()
                     .map_or(true, |g| g.used.elapsed() < TRANSCRIPT_IDLE)
             });
         }
-        Arc::clone(cache.entry(path.to_path_buf()).or_insert_with(|| {
+        Arc::clone(cache.entry(key).or_insert_with(|| {
             Arc::new(Mutex::new(Entry {
                 seen: Stamps::new(),
                 feed: None,
@@ -432,8 +486,8 @@ fn cached_activity(path: &std::path::Path) -> Option<crate::activity::Activity> 
             return Some(feed.clone());
         }
     }
-    let mut feed = crate::activity::read(&std::fs::read_to_string(path).ok()?);
-    feed.subagents = crate::activity::subagents(path);
+    let mut feed = crate::activity::read_for(kind, &std::fs::read_to_string(path).ok()?);
+    feed.subagents = crate::activity::subagents_for(kind, path);
     e.seen = stamps;
     e.feed = Some(feed.clone());
     Some(feed)
@@ -455,11 +509,8 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
             base.join(format!("{}.extracted.json", a.id)),
         );
         // the whole conversation from the agent's transcript, live or not
-        let detect_dir = profiles
-            .iter()
-            .find(|p| p.name == a.agent)
-            .map_or("", |p| p.detect.dir.as_str());
-        if let Some(proven) = transcript_artifacts(a, detect_dir) {
+        let profile = profiles.iter().find(|p| p.name == a.agent);
+        if let Some(proven) = transcript_artifacts(a, profile) {
             // the transcript is the truth: links seen in the terminal are quotes, this also
             // clears those cached in `extracted.json` by older versions
             arts.retain(|x| !matches!(x.kind.as_str(), "pr" | "issue" | "link"));
