@@ -78,6 +78,11 @@ pub const GH_LINK: Color = color(0x44, 0x93, 0xf8);
 pub const POS: Color = color(0x6c, 0xc5, 0x96);
 pub const NEG: Color = color(0xd9, 0x9a, 0x9a);
 
+// ——— Agent brand accents, only for agent glyphs in components/primitives.rs (SYSTEM.md §1) ———
+pub const AGENT_CLAUDE: Color = color(0xe0, 0x84, 0x63);
+pub const AGENT_AGY: Color = color(0x9b, 0x8c, 0xfa);
+pub const AGENT_OPENCODE: Color = color(0x5e, 0xc4, 0xb6);
+
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
 /// the caption under a session header's name (state, age, why)
 pub const T_CAP: f32 = 11.0;
@@ -88,7 +93,7 @@ pub const T_TITLE: f32 = 16.0;
 pub const T_HEAD: f32 = 18.0;
 pub const T_PAGE: f32 = 20.0;
 /// StateMark size
-pub const MARK: f32 = 12.0;
+pub const MARK: f32 = 14.0;
 /// Icon sizes: octicons in rows (S, M), PR/issue state glyphs (L), icon-only buttons (BTN)
 pub const ICON_S: f32 = 16.0;
 pub const ICON_M: f32 = 18.0;
