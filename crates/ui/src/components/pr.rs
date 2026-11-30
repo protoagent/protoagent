@@ -5,8 +5,8 @@ use super::text::{fit, t};
 use crate::model::PrState;
 use crate::theme::{
     CANVAS, FG, FG_2, FG_3, GH_CLOSED, GH_DRAFT, GH_MERGED, GH_OPEN, GH_PENDING, ICON_L, ICON_M,
-    ICON_S, LINE, LINE_2, MONO, NEG, POS, RAISED, R_M, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY,
-    T_META,
+    ICON_S, LINE, LINE_2, MONO, NEG, POS, RAISED, R_M, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, SP_S,
+    T_BODY, T_CAP, T_META,
 };
 use iced::widget::{column, container, row, space, svg};
 use iced::{Alignment, Background, Color, Element, Length, Padding};
@@ -271,40 +271,60 @@ pub struct LinearView {
     pub attachments: u32,
 }
 
-/// A Linear issue as a list row: state icon, title, then "CAN-3361 · In Progress" with the
-/// sub-issue, attachment and comment counters that are not zero. Drawn in the issue row's
-/// icons and colours, so both trackers read the same.
+const LIN_BACKLOG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#9198a1" stroke-width="2.0" stroke-dasharray="3 3"/></svg>"##;
+const LIN_TODO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#9198a1" stroke-width="2.0"/></svg>"##;
+const LIN_STARTED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" fill="#d29922" fill-opacity="0.16" stroke="#d29922" stroke-width="2.0"/><path d="M12 6a6 6 0 0 1 0 12Z" fill="#d29922"/></svg>"##;
+const LIN_DONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.8" fill="#ab7df8" fill-opacity="0.20" stroke="#ab7df8" stroke-opacity="0.85" stroke-width="1.8"/><path d="m8.4 12.2 2.4 2.4 4.8-5.0" stroke="#ab7df8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const LIN_CANCELED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#9198a1" stroke-opacity="0.7" stroke-width="1.8"/><path d="m9 9 6 6M15 9l-6 6" stroke="#9198a1" stroke-opacity="0.8" stroke-width="1.9" stroke-linecap="round"/></svg>"##;
+
+fn linear_svg<'a, M: 'a>(state_type: &str) -> Element<'a, M> {
+    let src = match state_type {
+        "started" => LIN_STARTED,
+        "completed" => LIN_DONE,
+        "canceled" => LIN_CANCELED,
+        "backlog" | "triage" => LIN_BACKLOG,
+        _ => LIN_TODO,
+    };
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(src.as_bytes()))
+        .width(17.0)
+        .height(17.0)
+        .style(|_, _| iced::widget::svg::Style { color: None })
+        .into()
+}
+
+fn counter_s<'a, M: 'a>(name: &'static str, text: String) -> Element<'a, M> {
+    row![oi(name, FG_3, 13.0), t(text, T_CAP, FG_3)]
+        .spacing(3)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// A Linear issue as a list row: bespoke Linear status SVG, title, then "CAN-3361 In Progress"
+/// (MONO id + SANS state) with compact sub-issue, attachment and comment counters.
 pub fn linear_row<'a, M: Clone + 'a>(v: &LinearView, press: M) -> Element<'a, M> {
-    let icon = match v.state_type.as_str() {
-        "started" => oi("issue-opened", GH_OPEN, ICON_L),
-        "completed" => oi("issue-closed", GH_MERGED, ICON_L),
-        "canceled" => oi("skip", GH_DRAFT, ICON_L),
-        _ => oi("issue-opened", GH_DRAFT, ICON_L),
-    };
-    let meta = match v.state.is_empty() {
-        true => v.identifier.clone(),
-        false => format!("{} · {}", v.identifier, v.state),
-    };
-    // counters on the meta line: the title keeps the whole width of a narrow inspector
-    let mut sub = row![fit(meta, T_META, FG_3, MONO)]
-        .spacing(SP2)
+    let icon = linear_svg(&v.state_type);
+    let mut sub = row![t(v.identifier.clone(), T_CAP, FG_3).font(MONO)]
+        .spacing(SP_S)
         .align_y(Alignment::Center);
+    if !v.state.is_empty() {
+        sub = sub.push(t(v.state.clone(), T_CAP, FG_2));
+    }
     if v.children > 0 {
-        sub = sub.push(counter(
+        sub = sub.push(counter_s(
             "issue-tracks",
             format!("{}/{}", v.children_done, v.children),
         ));
     }
     if v.attachments > 0 {
-        sub = sub.push(counter("paperclip", v.attachments.to_string()));
+        sub = sub.push(counter_s("paperclip", v.attachments.to_string()));
     }
     if v.comments > 0 {
-        sub = sub.push(comments(v.comments));
+        sub = sub.push(counter_s("comment", v.comments.to_string()));
     }
     super::blocks::list_row(
         icon,
         fit(v.title.clone(), T_BODY, FG, SANS),
-        Some(sub.into()),
+        Some(sub.wrap().into()),
         space::horizontal().width(0).into(),
         press,
     )

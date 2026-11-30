@@ -126,28 +126,46 @@ fn words(seg: &str) -> String {
         .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
+fn ext_tint(ext: &str) -> Option<iced::Color> {
+    match ext.to_ascii_lowercase().as_str() {
+        "md" | "mdx" | "txt" | "rst" => Some(EXT_DOC),
+        "rs" => Some(EXT_RUST),
+        "ts" | "tsx" | "js" | "jsx" | "py" | "go" => Some(EXT_CODE),
+        "json" | "toml" | "yaml" | "yml" | "sql" => Some(EXT_DATA),
+        "sh" | "bash" | "zsh" | "nix" => Some(EXT_SHELL),
+        "png" | "jpg" | "svg" | "webp" | "pdf" => Some(EXT_MEDIA),
+        _ => None,
+    }
+}
+
 /// A link or file as a row: a badge (the site's icon, else the host's initial or the file's
-/// extension), the title, and where it comes from. A site icon sits on a raised tile; a dark
-/// silhouette (GitHub's octocat) gets a light one, or it would not be seen.
+/// extension), the title, and where it comes from. A site icon sits on a borderless tile; a dark
+/// silhouette (GitHub's octocat) gets a softened light tile (`FAVICON_LIGHT`), and file
+/// extensions carry a subtle category tint.
 pub(super) fn row<'a>(v: &Preview, icon: Option<&crate::app::favicon::Icon>, url: &str) -> El<'a> {
-    let (inner, bg): (El<'a>, _) = match icon {
+    let is_file = url.starts_with("file://");
+    let (inner, bg): (El<'a>, iced::Color) = match icon {
         Some(i) => (
             iced::widget::image(i.handle.clone())
                 .width(ICON_S)
                 .height(ICON_S)
                 .into(),
-            if i.dark { FG } else { OVERLAY },
+            if i.dark { FAVICON_LIGHT } else { OVERLAY },
         ),
-        None => {
-            let tx = t(v.badge.clone(), T_CAP, FG_2);
-            (if v.mono { tx.font(MONO) } else { tx }.into(), OVERLAY)
-        }
+        None if is_file => match ext_tint(&v.badge) {
+            Some(tc) => (
+                t(v.badge.clone(), T_CAP, tc).font(MONO).into(),
+                iced::Color { a: 0.12, ..tc },
+            ),
+            None => (t(v.badge.clone(), T_CAP, FG_2).font(MONO).into(), OVERLAY),
+        },
+        None => (semi(v.badge.clone(), T_CAP, FG_2).into(), OVERLAY),
     };
     let badge = boxed(
         container(inner).center_x(BADGE).center_y(BADGE),
         bg,
-        LINE_2,
-        R_S,
+        iced::Color::TRANSPARENT,
+        R_M,
     );
     let font = if v.mono { MONO } else { SANS };
     list_row_w(
