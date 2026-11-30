@@ -18,8 +18,12 @@ impl Manager {
         fork_from: Option<String>,
     ) -> anyhow::Result<Assignment> {
         anyhow::ensure!(
-            !spec.headless || protoagent_core::roles::claude_only(&spec.agent),
-            "headless mode is for Claude agents only"
+            !spec.headless
+                || protoagent_core::agent::AgentKind::from_name(&spec.agent)
+                    .caps()
+                    .headless,
+            "headless mode is not supported for agent \"{}\"",
+            spec.agent
         );
         // before the file and worktree exist: a refused start would leave them behind
         if start || fork_from.is_some() {

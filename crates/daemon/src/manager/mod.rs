@@ -462,11 +462,18 @@ mod tests {
         let err = m
             .assignment_new(wd, spec("opencode"), false, None)
             .unwrap_err();
-        assert!(err.to_string().contains("Claude agents only"), "{err}");
+        assert!(
+            err.to_string().contains("headless mode is not supported"),
+            "{err}"
+        );
         let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
         assert!(store.list().unwrap().is_empty());
         let a = m.assignment_new(wd, spec("claude"), false, None).unwrap();
         assert!(store.get(&a.id).unwrap().headless);
+        let mut agy_spec = spec("agy");
+        agy_spec.name = "feed-agy".into();
+        let b = m.assignment_new(wd, agy_spec, false, None).unwrap();
+        assert!(store.get(&b.id).unwrap().headless);
         let _ = std::fs::remove_dir_all(&home);
     }
 

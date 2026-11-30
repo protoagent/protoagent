@@ -196,32 +196,6 @@ impl Manager {
     }
 }
 
-/// Claude without its TUI: NDJSON in and out over pipes. `--verbose` is required with
-/// stream-json output (checked on 2.1.332). No `--permission-prompt-tool stdio` yet: nothing
-/// answers its requests, and without it `-p` denies what would prompt (`permission_denials`
-/// in `result`) instead of hanging, also checked on 2.1.332.
-const HEADLESS_ARGS: [&str; 8] = [
-    "-p",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--verbose",
-    "--include-partial-messages",
-    "--replay-user-messages",
-];
-
-/// A stream-json user message: one NDJSON line on the agent's stdin.
-fn user_message(text: &str) -> String {
-    let msg = serde_json::json!({
-        "type": "user",
-        "message": {"role": "user", "content": text},
-        "parent_tool_use_id": null,
-        "session_id": "",
-    });
-    format!("{msg}\n")
-}
-
 /// The command line of a session start, the agent session id it runs under (empty: not
 /// known yet, discovery finds it) and what to write to its stdin first (a headless agent
 /// takes its first message there, not as an argument). Pure: `session_exists` answers whether
@@ -258,8 +232,13 @@ fn build_command(
             (sid, cmd, !resume)
         }
     };
+    let kind = protoagent_core::agent::AgentKind::for_profile(profile);
     let headless = assignment.filter(|a| a.headless);
-    for arg in headless.map(|_| HEADLESS_ARGS).into_iter().flatten() {
+    for arg in headless
+        .map(|_| kind.headless_interactive_args())
+        .into_iter()
+        .flatten()
+    {
         cmdline += " ";
         cmdline += arg;
     }
@@ -269,7 +248,7 @@ fn build_command(
     }
     let first_input = headless
         .filter(|a| fresh && !a.prompt.trim().is_empty())
-        .map(|a| user_message(&a.prompt));
+        .map(|a| kind.headless_user_message(&a.prompt));
     // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
     cmdline =
         protoagent_core::budgets::wrap_command(&cmdline, &session_budgets(profile, assignment));
@@ -323,7 +302,9 @@ mod tests {
             ..assignment()
         };
         let (_, cmd, first) = build_command(&p, "abc", None, Some(&a), |_| false).unwrap();
-        let flags = HEADLESS_ARGS.join(" ");
+        let flags = protoagent_core::agent::AgentKind::Claude
+            .headless_interactive_args()
+            .join(" ");
         assert_eq!(
             cmd,
             wrapped(
@@ -341,6 +322,29 @@ mod tests {
         assert!(line.ends_with('\n'));
         let (_, _, resumed) = build_command(&p, "abc", None, Some(&a), |_| true).unwrap();
         assert_eq!(resumed, None);
+    }
+
+    #[test]
+    fn agy_headless_start_uses_stream_json_event_format() {
+        let p = Profile::builtin("agy").expect("builtin agy profile");
+        let a = Assignment {
+            agent: "agy".into(),
+            headless: true,
+            prompt: "check".into(),
+            ..Default::default()
+        };
+        let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+        assert_eq!(
+            cmd,
+            wrapped(
+                &p,
+                "agy --input-format stream-json --output-format stream-json"
+            )
+        );
+        let line = first.expect("the prompt goes to stdin");
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(v["event"], "user");
+        assert_eq!(v["message"]["content"], "check");
     }
 
     #[test]

@@ -163,17 +163,34 @@ pub fn step_result(log: &std::path::Path) -> Option<StepResult> {
     let text = String::from_utf8_lossy(&tail);
     text.lines().rev().find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l.trim()).ok()?;
-        if v["type"] != "result" {
-            return None;
+        if v["type"] == "result" {
+            return Some(StepResult {
+                subtype: v["subtype"].as_str().unwrap_or_default().into(),
+                is_error: v["is_error"] == true,
+                cost_usd: v["total_cost_usd"].as_f64().unwrap_or_default(),
+                turns: v["num_turns"].as_u64().unwrap_or_default(),
+                secs: v["duration_ms"].as_u64().unwrap_or_default() / 1000,
+                denials: v["permission_denials"].as_array().map_or(0, Vec::len),
+            });
         }
-        Some(StepResult {
-            subtype: v["subtype"].as_str().unwrap_or_default().into(),
-            is_error: v["is_error"] == true,
-            cost_usd: v["total_cost_usd"].as_f64().unwrap_or_default(),
-            turns: v["num_turns"].as_u64().unwrap_or_default(),
-            secs: v["duration_ms"].as_u64().unwrap_or_default() / 1000,
-            denials: v["permission_denials"].as_array().map_or(0, Vec::len),
-        })
+        if v["event"] == "result" {
+            let r = &v["result"];
+            let is_error = r["status"] == "ERROR";
+            let subtype = r["finished_reason"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if is_error { "error" } else { "success" })
+                .to_string();
+            return Some(StepResult {
+                subtype,
+                is_error,
+                cost_usd: 0.0,
+                turns: r["num_turns"].as_u64().unwrap_or_default(),
+                secs: r["duration_seconds"].as_f64().unwrap_or_default().round() as u64,
+                denials: r["denials"].as_array().map_or(0, Vec::len),
+            });
+        }
+        None
     })
 }
 
@@ -289,6 +306,23 @@ mod tests {
             (0.0054, 7, 14, 1, false)
         );
         assert_eq!(step_result(&dir.join("missing.log")), None);
+        // Agy stream-json result event
+        std::fs::write(
+            &log,
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"duration_seconds\":5.97,\"num_turns\":2}}\r\n",
+        )
+        .expect("write");
+        assert_eq!(
+            step_result(&log),
+            Some(StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 0.0,
+                turns: 2,
+                secs: 6,
+                denials: 0,
+            })
+        );
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
