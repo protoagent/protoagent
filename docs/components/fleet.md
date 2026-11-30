@@ -192,26 +192,30 @@ Backlog: TLS и pairing для нод без SSH (Р2, Р6 и бывший эт�
 
 ### Перенос сессии
 
-Сессия Claude переезжает с ноды на эту машину: `protoagent move <name> --from <node>`, в UI —
+Сессия Claude или `agy` (`AgentCaps::movable`) переезжает с ноды на эту машину:
+`protoagent move <name> --from <node>`, в UI —
 «Move to this machine…» в меню `⋯` сессии удалённой ноды (диалог и прогресс — SPEC 4.10). Демоны друг к другу не ходят, байты везёт клиент
 (`core::client::moves::move_session`, запросы `move_*` в protocol.md).
 
-1. `move_plan` на исходной: ветка worktree, `origin`, грязный ли checkout, размер transcript.
+1. `move_plan` на исходной: ветка worktree, `origin`, грязный ли checkout, размер разговора.
    Проект здесь ищется по тому же `origin` среди recents (`project_for_remote`; GitHub — по
    owner/repo, иначе по URL), не нашёлся — `--dest`.
 2. `move_export`: сессия останавливается; грязный worktree — `git add -A` и коммит
    `WIP: moved to <to>` (`--no-verify`, без подписи); ветка — `git bundle` сверх `origin`;
-   transcript и папка сабагентов — копией в пакет.
+   для Claude — transcript и папка сабагентов, для `agy` — снимок `conversations/<id>.db` через
+   `VACUUM INTO`, каталог `brain/<id>/` и метаданные строки из `conversation_summaries.db`.
 3. Файлы пакета кусками по 512 КБ: `move_read` у исходной → `move_write` у целевой.
 4. `move_import` на целевой: недостающие коммиты — `git fetch origin` (без запроса пароля),
    ветка из bundle под тем же именем (git откажет, если она здесь есть с другими коммитами или
-   checked out), новый worktree в `<repo>-wt/<slug>`, transcript — в папку Claude нового cwd,
+   checked out), новый worktree в `<repo>-wt/<slug>`, разговор распаковывается в хранилище агента
+   (для Claude — папка нового cwd, для `agy` — `conversations/<id>.db`, `brain/<id>/` и upsert в
+   `conversation_summaries.db` с обновлённым `workspace_uris`),
    задание с новым id (имя, `agent_session_id`, args, role, title сохраняются), старт через resume.
 5. Исходному заданию ставится `moved_to: <имя этой машины>`; оно остаётся остановленным со
    своим worktree. Start на исходной ноде снимает метку. UI убирает такое задание из списков в
    History («moved to <имя>»), как закрытое; Open там возобновляет его.
 
-Ограничения: только профили с `detect.kind = "file-glob"` (Claude); сессия без worktree
+Ограничения: профили с `AgentCaps::movable` (Claude и `agy`); сессия без worktree
 переносит только разговор, код и незакоммиченные правки остаются на ноде; шаг конвейера не
 переносится; перенос обратно на ноду, где ветка ещё checked out в старом worktree, git отклонит.
 Сбой после шага 2: исходная сессия остановлена, но не помечена, Start её возобновляет.

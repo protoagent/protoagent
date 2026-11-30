@@ -29,11 +29,6 @@ pub struct Role {
     pub last_run_at: String,
 }
 
-/// Whether `agent` is a Claude profile (kept for callers not yet migrated to `AgentCaps`).
-pub fn claude_only(agent: &str) -> bool {
-    agent.starts_with("claude")
-}
-
 impl Role {
     /// The assignment a start of this role creates. Only agents with `user_prompt` take a prompt
     /// on their command line: opencode would read it as a project directory.

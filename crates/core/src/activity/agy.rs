@@ -394,9 +394,15 @@ pub fn subagents(transcript_path: &Path) -> Vec<Subagent> {
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
+        let kind = match (child.is_swarm, child.agent_name.is_empty()) {
+            (true, false) => format!("swarm · {}", child.agent_name),
+            (true, true) => "swarm".into(),
+            (false, false) => child.agent_name.clone(),
+            (false, true) => "subagent".into(),
+        };
         let mut sub = Subagent {
             text: clip(&child.title),
-            kind: "subagent".into(),
+            kind,
             finished: child.status != "CASCADE_RUN_STATUS_RUNNING",
             ..Default::default()
         };

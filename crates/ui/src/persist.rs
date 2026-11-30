@@ -129,7 +129,7 @@ pub struct Prefs {
     /// on them only while this is on (`Request::Project { summarize }`)
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub summaries: bool,
-    /// experimental: pipeline steps marked `headless` run without their TUI (`claude -p`);
+    /// experimental: pipeline steps marked `headless` run without their TUI (`claude` / `agy`);
     /// sent with each run start (`Request::RunStart { headless }`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless_steps: bool,
@@ -293,6 +293,9 @@ pub struct LaunchOpts {
     /// run with terminal sandbox restrictions enabled (`agy --sandbox`)
     #[serde(default)]
     pub sandbox: bool,
+    /// custom `--agent <name>` profile (`agy --agent <name>`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_agent: String,
 }
 
 /// What an agent may do without asking.
@@ -363,6 +366,10 @@ impl LaunchOpts {
                 o.sandbox = true;
                 continue;
             }
+            if a == "--agent" && caps.supports_custom_agent && it.peek().is_some() {
+                o.custom_agent = it.next().cloned().unwrap_or_default();
+                continue;
+            }
             if a == "--model" && caps.supports_model && it.peek().is_some() {
                 o.model = it.next().cloned().unwrap_or_default();
                 continue;
@@ -395,6 +402,9 @@ impl LaunchOpts {
         }
         if caps.supports_sandbox && self.sandbox {
             a.push("--sandbox".into());
+        }
+        if caps.supports_custom_agent && !self.custom_agent.is_empty() {
+            a.extend(["--agent".into(), self.custom_agent.clone()]);
         }
         if caps.supports_model && !self.model.is_empty() {
             a.extend(["--model".into(), self.model.clone()]);
@@ -528,16 +538,25 @@ mod tests {
             assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
             assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
         }
-        // agy supports auto mode and sandbox; claude falls back to accept_edits and omits sandbox
+        // agy supports auto mode, sandbox, and custom --agent; claude falls back safely
         let agy_auto = LaunchOpts {
             perm: Perm::Auto,
             sandbox: true,
+            custom_agent: "reviewer".into(),
             model: "Gemini 4 Neon".into(),
             ..Default::default()
         };
         assert_eq!(
             agy_auto.args("agy"),
-            ["--mode", "auto", "--sandbox", "--model", "Gemini 4 Neon"]
+            [
+                "--mode",
+                "auto",
+                "--sandbox",
+                "--agent",
+                "reviewer",
+                "--model",
+                "Gemini 4 Neon"
+            ]
         );
         assert_eq!(
             LaunchOpts::from_args(&agy_auto.args("agy"), "agy"),

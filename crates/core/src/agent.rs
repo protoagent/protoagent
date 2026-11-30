@@ -55,6 +55,8 @@ pub struct AgentCaps {
     pub supports_effort: bool,
     /// Whether `--sandbox` is supported.
     pub supports_sandbox: bool,
+    /// Whether custom `--agent <name>` profiles are supported.
+    pub supports_custom_agent: bool,
     /// Whether `protoagent new -a <agent>` defaults to bypass permissions.
     pub default_bypass: bool,
     /// Whether headless (`stream-json`) mode is supported.
@@ -82,6 +84,7 @@ const CLAUDE_CAPS: AgentCaps = AgentCaps {
     supports_model: true,
     supports_effort: true,
     supports_sandbox: false,
+    supports_custom_agent: false,
     default_bypass: true,
     headless: true,
     pipeline_add_dir: true,
@@ -102,12 +105,13 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     supports_model: true,
     supports_effort: true,
     supports_sandbox: true,
+    supports_custom_agent: true,
     default_bypass: true,
     headless: true,
     pipeline_add_dir: true,
     pipeline_allowed_tools: false,
     has_transcript: true,
-    movable: false,
+    movable: true,
     osc7501_turns: true,
 };
 
@@ -118,6 +122,7 @@ const OPENCODE_CAPS: AgentCaps = AgentCaps {
     supports_model: false,
     supports_effort: false,
     supports_sandbox: false,
+    supports_custom_agent: false,
     default_bypass: false,
     headless: false,
     pipeline_add_dir: false,
@@ -134,6 +139,7 @@ const GENERIC_CAPS: AgentCaps = AgentCaps {
     supports_model: false,
     supports_effort: false,
     supports_sandbox: false,
+    supports_custom_agent: false,
     default_bypass: false,
     headless: false,
     pipeline_add_dir: false,

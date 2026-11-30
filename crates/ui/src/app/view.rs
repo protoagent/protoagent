@@ -52,6 +52,8 @@ pub enum ViewMsg {
     ProjectTab(ProjectTab),
     /// open the screen of a pipeline run: (project, run id)
     OpenRun(ProjectKey, String),
+    /// dynamically discovered `agy models` pairs `(id, label)`
+    AgyModelsLoaded(Vec<(String, String)>),
 }
 
 impl App {
@@ -91,6 +93,11 @@ impl App {
                 Task::none()
             }
             ViewMsg::OpenLaunch => {
+                let wd = self
+                    .current_project()
+                    .filter(|p| p.node.is_local())
+                    .map(|p| std::path::PathBuf::from(p.path));
+                self.agy_custom_agents = protoagent_core::detect::agy_custom_agents(wd.as_deref());
                 self.modal = Some(modal::Kind::Launch {
                     agent: self.new_agent.clone(),
                 });
@@ -149,6 +156,12 @@ impl App {
                 self.screen = Screen::Run(project, run);
                 self.runs.sel = None;
                 self.run_tail_poll()
+            }
+            ViewMsg::AgyModelsLoaded(models) => {
+                if !models.is_empty() {
+                    self.agy_models = models;
+                }
+                Task::none()
             }
         }
     }

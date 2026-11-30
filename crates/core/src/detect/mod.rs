@@ -13,7 +13,11 @@ use std::path::PathBuf;
 
 use crate::profiles::{DetectKind, Profile};
 
-pub use agy::{agy_subagent_counts, agy_subagents, agy_summary_text, AgySubagent};
+pub use agy::{
+    agy_custom_agents, agy_data_dir_from_db, agy_export_summary, agy_import_summary,
+    agy_models_stale, agy_snapshot_db, agy_subagent_counts, agy_subagents, agy_summary_text,
+    load_cached_agy_models, parse_agy_models, refresh_agy_models, AgyModel, AgySubagent,
+};
 pub use claude::{claude_dir, claude_transcript};
 pub use live::live_sessions;
 

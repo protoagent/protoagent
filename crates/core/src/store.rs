@@ -58,7 +58,7 @@ pub struct Assignment {
     /// opening it here again clears the mark
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub moved_to: String,
-    /// experimental: the Claude agent runs without its TUI, over stream-json pipes
+    /// experimental: the agent runs without its TUI, over stream-json pipes (`claude` / `agy`)
     #[serde(default, skip_serializing_if = "is_false")]
     pub headless: bool,
 }

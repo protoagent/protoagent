@@ -94,7 +94,7 @@ pub enum SpecError {
     UnknownRole { step: String, role: String },
     #[error("step `{step}`: invalid timeout `{value}`, expected e.g. 90s, 20m, 2h (> 0)")]
     BadTimeout { step: String, value: String },
-    #[error("step `{0}`: headless is for Claude agent steps only")]
+    #[error("step `{0}`: headless is only supported for agents with headless mode")]
     HeadlessNotClaude(String),
 }
 
@@ -382,6 +382,8 @@ mod tests {
             |step: &str| format!("name = \"p\"\n[[step]]\nid = \"s\"\n{step}\nheadless = true\n");
         let ok = parse(&one("agent = \"claude\""), &roles).expect("inline claude");
         assert!(ok.steps[0].headless);
+        let ok_agy = parse(&one("agent = \"agy\""), &roles).expect("inline agy");
+        assert!(ok_agy.steps[0].headless);
         assert!(
             parse(&one("role = \"coder\""), &roles).is_ok(),
             "a claude role"

@@ -82,8 +82,9 @@ pipes, stderr — в лог демона. К команде добавляютс
 --include-partial-messages --replay-user-messages`, для `agy` — `--input-format stream-json
 --output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
 (`AgentKind::headless_user_message`), а не аргументом. Вывод — сырой NDJSON в обычном логе сессии;
-первая `init`-строка (`conversation_id` у `agy` / `session_id` у Claude) сразу фиксирует
-`agent_session_id` в `Session` и задании без ожидания поллинга discovery (`reader.rs`).
+`HeadlessStreamScanner` (`reader.rs`) на лету перехватывает `init` (`conversation_id` у `agy` /
+`session_id` у Claude → сразу пишет `agent_session_id` в `Session` и задание без ожидания
+discovery) и события начала/конца хода (`Event::Submit` / `Event::TurnEnd` в `turn.rs`).
 `Request::Input` пишет в stdin. Без `--permission-prompt-tool stdio`: ответов на разрешения ещё
 нет, и `-p` отказывает вместо ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
 у PTY. Исследование: `reports/GUI клиент поверх Claude Code.md`.

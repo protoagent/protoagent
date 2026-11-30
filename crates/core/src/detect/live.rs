@@ -67,7 +67,7 @@ fn session_ids(pid: i32) -> Vec<String> {
             .and_then(|a| a.rsplit('/').next())
             .unwrap_or("")
             .to_string();
-        if prog == "claude" || prog == "opencode" || prog == "agy" || prog.ends_with("/claude") {
+        if matches!(prog.as_str(), "claude" | "opencode" | "agy") {
             for w in args.windows(2) {
                 if matches!(
                     w[0].as_str(),

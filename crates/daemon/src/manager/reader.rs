@@ -51,59 +51,119 @@ impl Session {
     }
 }
 
-/// Extracts the agent's session/conversation ID from a headless `stream-json` `init` line
-/// (`agy`: `{"event":"init","conversation_id":"..."}`;
-/// `claude`: `{"type":"system","subtype":"init","session_id":"..."}`).
-fn headless_init_session_id(line: &str) -> Option<String> {
+/// Signals parsed from NDJSON lines emitted by a headless `stream-json` session (`agy` or Claude).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadlessEvent {
+    Init(String),
+    TurnStart,
+    TurnEnd(String),
+}
+
+fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    let id = if v["event"].as_str() == Some("init") {
-        v["conversation_id"]
+    if let Some(ev) = v["event"].as_str() {
+        // Agy stream-json protocol (`{"event":"init"|"user"|"assistant"|"result",...}`)
+        return match ev {
+            "init" if capture_init => v["conversation_id"]
+                .as_str()
+                .or_else(|| v["init"]["conversation_id"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| HeadlessEvent::Init(s.to_string())),
+            "user" | "assistant" | "tool_call" | "planner_response" => {
+                Some(HeadlessEvent::TurnStart)
+            }
+            "result" => {
+                let msg = v["result"]["response"]
+                    .as_str()
+                    .or_else(|| v["response"].as_str())
+                    .unwrap_or_default()
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or_default()
+                    .trim();
+                Some(HeadlessEvent::TurnEnd(msg.chars().take(120).collect()))
+            }
+            _ => None,
+        };
+    }
+    match v["type"].as_str() {
+        // Claude stream-json protocol
+        Some("system") if capture_init && v["subtype"].as_str() == Some("init") => v["session_id"]
             .as_str()
-            .or_else(|| v["init"]["conversation_id"].as_str())
-    } else if v["type"].as_str() == Some("system") && v["subtype"].as_str() == Some("init") {
-        v["session_id"].as_str()
-    } else {
-        None
-    };
-    id.filter(|s| !s.is_empty()).map(String::from)
+            .filter(|s| !s.is_empty())
+            .map(|s| HeadlessEvent::Init(s.to_string())),
+        Some("user" | "assistant" | "stream_event") => Some(HeadlessEvent::TurnStart),
+        Some("result") => {
+            let msg = v["result"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            Some(HeadlessEvent::TurnEnd(msg.chars().take(120).collect()))
+        }
+        _ => None,
+    }
 }
 
-/// Scans initial NDJSON lines of a headless session for its `init` event so `agent_session_id`
-/// is captured on the first stdout line instead of waiting for filesystem/SQLite discovery.
-struct HeadlessInitScanner {
+/// Incrementally scans NDJSON lines from a headless session's stdout pipe for `init`
+/// (`agent_session_id` capture) and turn start/end transitions (`Event::Submit` / `Event::TurnEnd`).
+struct HeadlessStreamScanner {
     buf: Vec<u8>,
-    done: bool,
+    init_known: bool,
+    discarding_line: bool,
 }
 
-impl HeadlessInitScanner {
-    const MAX_BYTES: usize = 64 << 10;
+impl HeadlessStreamScanner {
+    /// Drop single NDJSON lines larger than this (e.g. huge base64 tool outputs) so memory stays bounded.
+    const MAX_LINE_BYTES: usize = 1 << 20;
 
-    fn new(already_known: bool) -> Self {
+    fn new(init_known: bool) -> Self {
         Self {
             buf: Vec::new(),
-            done: already_known,
+            init_known,
+            discarding_line: false,
         }
     }
 
-    fn feed(&mut self, data: &[u8]) -> Option<String> {
-        if self.done {
-            return None;
-        }
-        self.buf.extend_from_slice(data);
-        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&self.buf[..nl]).into_owned();
-            self.buf.drain(..=nl);
-            if let Some(sid) = headless_init_session_id(&line) {
-                self.done = true;
+    fn feed(&mut self, data: &[u8]) -> Vec<HeadlessEvent> {
+        let mut events = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            if self.discarding_line {
+                if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                    self.discarding_line = false;
+                    rest = &rest[nl + 1..];
+                } else {
+                    break;
+                }
+            }
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                if self.buf.len() + nl <= Self::MAX_LINE_BYTES {
+                    self.buf.extend_from_slice(&rest[..nl]);
+                    let line = String::from_utf8_lossy(&self.buf).into_owned();
+                    self.buf.clear();
+                    if let Some(ev) = parse_headless_line(&line, !self.init_known) {
+                        if matches!(ev, HeadlessEvent::Init(_)) {
+                            self.init_known = true;
+                        }
+                        events.push(ev);
+                    }
+                } else {
+                    self.buf.clear();
+                }
+                rest = &rest[nl + 1..];
+            } else if self.buf.len() + rest.len() > Self::MAX_LINE_BYTES {
                 self.buf.clear();
-                return Some(sid);
+                self.discarding_line = true;
+                break;
+            } else {
+                self.buf.extend_from_slice(rest);
+                break;
             }
         }
-        if self.buf.len() > Self::MAX_BYTES {
-            self.done = true;
-            self.buf.clear();
-        }
-        None
+        events
     }
 }
 
@@ -131,7 +191,7 @@ impl Manager {
                 }
             }
         };
-        let mut headless_init = HeadlessInitScanner::new(
+        let mut headless_scan = HeadlessStreamScanner::new(
             !session.headless || !session.info.lock().unwrap().agent_session_id.is_empty(),
         );
         let mut reader = child.take_reader()?;
@@ -153,35 +213,62 @@ impl Manager {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
                             let bell = session.record_output(&buf[..n]);
                             if session.headless {
-                                if let Some(sid) = headless_init.feed(&buf[..n]) {
-                                    let recorded = {
-                                        let mut info = session.info.lock().unwrap();
-                                        if info.agent_session_id.is_empty() {
-                                            info.agent_session_id = sid.clone();
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if recorded {
-                                        ddebug!(
-                                            "daemon",
-                                            "{}: headless init captured session_id {}",
-                                            session.name,
-                                            sid
-                                        );
-                                        reg.persist();
-                                        let workdir = session.workdir.to_string_lossy().to_string();
-                                        if let Ok(store) = protoagent_core::store::Store::open_in(
-                                            &reg.home, &workdir,
-                                        ) {
-                                            let _guard = assign_lock.lock().unwrap();
-                                            if let Ok(mut a) = store.get(&session.name) {
-                                                if a.agent_session_id.is_empty() {
-                                                    a.agent_session_id = sid;
-                                                    let _ = store.save(&a);
-                                                    reg.projects_changed();
+                                for ev in headless_scan.feed(&buf[..n]) {
+                                    match ev {
+                                        HeadlessEvent::Init(sid) => {
+                                            let recorded = {
+                                                let mut info = session.info.lock().unwrap();
+                                                if info.agent_session_id.is_empty() {
+                                                    info.agent_session_id = sid.clone();
+                                                    true
+                                                } else {
+                                                    false
                                                 }
+                                            };
+                                            if recorded {
+                                                ddebug!(
+                                                    "daemon",
+                                                    "{}: headless init captured session_id {}",
+                                                    session.name,
+                                                    sid
+                                                );
+                                                reg.persist();
+                                                let workdir =
+                                                    session.workdir.to_string_lossy().to_string();
+                                                if let Ok(store) =
+                                                    protoagent_core::store::Store::open_in(
+                                                        &reg.home, &workdir,
+                                                    )
+                                                {
+                                                    let _guard = assign_lock.lock().unwrap();
+                                                    if let Ok(mut a) = store.get(&session.name) {
+                                                        if a.agent_session_id.is_empty() {
+                                                            a.agent_session_id = sid;
+                                                            let _ = store.save(&a);
+                                                            reg.projects_changed();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        HeadlessEvent::TurnStart => {
+                                            if session.on_turn(Event::Submit) {
+                                                ddebug!(
+                                                    "state",
+                                                    "{}: headless stream-json turn start",
+                                                    session.name
+                                                );
+                                                reg.notify();
+                                            }
+                                        }
+                                        HeadlessEvent::TurnEnd(msg) => {
+                                            if session.on_turn(Event::TurnEnd(msg)) {
+                                                ddebug!(
+                                                    "state",
+                                                    "{}: headless stream-json turn end",
+                                                    session.name
+                                                );
+                                                reg.notify();
                                             }
                                         }
                                     }
@@ -369,29 +456,48 @@ mod tests {
     }
 
     #[test]
-    fn headless_init_scanner_captures_agy_and_claude_ids_across_chunks() {
-        let mut agy = HeadlessInitScanner::new(false);
-        assert_eq!(agy.feed(br#"{"event":"in"#), None);
+    fn headless_stream_scanner_captures_init_and_turn_events_across_chunks() {
+        let mut agy = HeadlessStreamScanner::new(false);
+        assert!(agy.feed(br#"{"event":"in"#).is_empty());
         assert_eq!(
-            agy.feed(b"it\",\"conversation_id\":\"conv-abc\"}\n{\"event\":\"result\"}\n"),
-            Some("conv-abc".into())
+            agy.feed(
+                b"it\",\"conversation_id\":\"conv-abc\"}\n\
+                  {\"event\":\"user\",\"message\":{\"content\":\"hi\"}}\n\
+                  {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"All set.\\nMore\"}}\n"
+            ),
+            vec![
+                HeadlessEvent::Init("conv-abc".into()),
+                HeadlessEvent::TurnStart,
+                HeadlessEvent::TurnEnd("All set.".into()),
+            ]
         );
-        // After capturing once, further init lines are ignored.
+        // After capturing init once, further init lines are ignored while turn events keep working.
         assert_eq!(
-            agy.feed(b"{\"event\":\"init\",\"conversation_id\":\"conv-other\"}\n"),
-            None
+            agy.feed(
+                b"{\"event\":\"init\",\"conversation_id\":\"conv-other\"}\n\
+                  {\"event\":\"assistant\"}\n"
+            ),
+            vec![HeadlessEvent::TurnStart]
         );
 
-        let mut claude = HeadlessInitScanner::new(false);
+        let mut claude = HeadlessStreamScanner::new(false);
         assert_eq!(
-            claude.feed(b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sid-1\"}\n"),
-            Some("sid-1".into())
+            claude.feed(
+                b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sid-1\"}\n\
+                  {\"type\":\"assistant\",\"message\":{}}\n\
+                  {\"type\":\"result\",\"result\":\"Done\"}\n"
+            ),
+            vec![
+                HeadlessEvent::Init("sid-1".into()),
+                HeadlessEvent::TurnStart,
+                HeadlessEvent::TurnEnd("Done".into()),
+            ]
         );
 
-        let mut known = HeadlessInitScanner::new(true);
+        let mut known = HeadlessStreamScanner::new(true);
         assert_eq!(
             known.feed(b"{\"event\":\"init\",\"conversation_id\":\"conv-abc\"}\n"),
-            None
+            Vec::<HeadlessEvent>::new()
         );
     }
 }

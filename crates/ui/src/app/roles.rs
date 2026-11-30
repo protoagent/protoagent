@@ -111,6 +111,11 @@ impl App {
                 };
                 self.roles.prompt =
                     text_editor::Content::with_text(r.map_or("", |r| r.prompt.as_str()));
+                let wd = project
+                    .node
+                    .is_local()
+                    .then(|| std::path::PathBuf::from(&project.path));
+                self.agy_custom_agents = protoagent_core::detect::agy_custom_agents(wd.as_deref());
                 self.modal = Some(modal::Kind::Role {
                     project,
                     role: r.map(|r| r.id.clone()),

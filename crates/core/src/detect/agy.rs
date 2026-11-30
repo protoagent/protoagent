@@ -8,16 +8,154 @@ use std::path::{Path, PathBuf};
 
 use super::{live_sessions, AgentSession, Marker};
 
-/// One child (subagent) conversation of an `agy` session from `conversation_summaries.db`.
+/// A deduplicated model family reported by `agy models` (e.g. `id = "Gemini 4 Neon"`,
+/// `label = "Neon"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgyModel {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AgyModelCache {
+    updated_at: u64,
+    models: Vec<AgyModel>,
+}
+
+/// Parses tab-separated `agy models` output (`<raw_id>\t<display_label>`) into deduplicated
+/// model families (effort suffixes like `(Low)` / `(High)` are stripped because Effort is its
+/// own control). Internal orchestrator entries are skipped.
+pub fn parse_agy_models(output: &str) -> Vec<AgyModel> {
+    let mut out: Vec<AgyModel> = Vec::new();
+    for line in output.lines() {
+        let Some((raw_id, display)) = line.split_once('\t') else {
+            continue;
+        };
+        let raw_id = raw_id.trim();
+        let display = display.trim();
+        if raw_id.is_empty() || display.is_empty() || raw_id.contains("orchestrator") {
+            continue;
+        }
+        let family = strip_effort_suffix(display);
+        if family.is_empty() || out.iter().any(|m| m.id == family) {
+            continue;
+        }
+        out.push(AgyModel {
+            label: short_model_label(family),
+            id: family.to_string(),
+        });
+    }
+    out
+}
+
+fn strip_effort_suffix(label: &str) -> &str {
+    for suffix in [" (Low)", " (Medium)", " (High)", " (XHigh)", " (Max)"] {
+        if let Some(base) = label.strip_suffix(suffix) {
+            return base.trim();
+        }
+    }
+    label.trim()
+}
+
+fn short_model_label(family: &str) -> String {
+    if let Some(rest) = family.strip_prefix("Gemini 4 ") {
+        return rest.to_string();
+    }
+    if let Some(rest) = family.strip_prefix("Gemini ") {
+        // e.g. "Gemini 3.8 Flash" -> "Flash"
+        if let Some((_, tail)) = rest.split_once(' ') {
+            return tail.to_string();
+        }
+    }
+    if let Some(rest) = family.strip_prefix("Claude ") {
+        return rest.to_string();
+    }
+    family.to_string()
+}
+
+/// Loads cached `agy models` from `cache_path`, if present and non-empty.
+pub fn load_cached_agy_models(cache_path: &Path) -> Option<Vec<AgyModel>> {
+    let data = std::fs::read(cache_path).ok()?;
+    let cache: AgyModelCache = serde_json::from_slice(&data).ok()?;
+    (!cache.models.is_empty()).then_some(cache.models)
+}
+
+/// Whether `cache_path` is missing, unreadable, or older than `ttl`.
+pub fn agy_models_stale(cache_path: &Path, ttl: std::time::Duration) -> bool {
+    let Ok(data) = std::fs::read(cache_path) else {
+        return true;
+    };
+    let Ok(cache) = serde_json::from_slice::<AgyModelCache>(&data) else {
+        return true;
+    };
+    if cache.models.is_empty() {
+        return true;
+    }
+    crate::time::unix_now().saturating_sub(cache.updated_at) >= ttl.as_secs()
+}
+
+/// Runs `agy models` (via `protoagent_sys::output`), parses the result, and atomically writes
+/// the cache to `cache_path`.
+pub fn refresh_agy_models(cache_path: &Path) -> Result<Vec<AgyModel>> {
+    let mut cmd = std::process::Command::new("agy");
+    cmd.arg("models");
+    let out = protoagent_sys::output(&mut cmd).context("running agy models")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "agy models failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let models = parse_agy_models(&String::from_utf8_lossy(&out.stdout));
+    anyhow::ensure!(!models.is_empty(), "agy models returned no models");
+    let cache = AgyModelCache {
+        updated_at: crate::time::unix_now(),
+        models: models.clone(),
+    };
+    crate::paths::atomic_write(cache_path, &serde_json::to_vec_pretty(&cache)?)?;
+    Ok(models)
+}
+
+/// Custom `--agent <name>` definitions discovered from `~/.gemini/antigravity-cli/agents/*.md`
+/// and `<workdir>/.gemini/agents/*.md`, sorted and deduplicated.
+pub fn agy_custom_agents(workdir: Option<&Path>) -> Vec<String> {
+    let user_dir = crate::paths::agy_data_dir().join("agents");
+    let proj_dir = workdir.map(|w| w.join(".gemini").join("agents"));
+    agy_custom_agents_in(&user_dir, proj_dir.as_deref())
+}
+
+fn agy_custom_agents_in(user_dir: &Path, proj_dir: Option<&Path>) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for dir in [Some(user_dir), proj_dir].into_iter().flatten() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "md") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if !stem.is_empty() && !stem.starts_with('.') {
+                        names.insert(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// One child (subagent or `/swarm` worker) conversation of an `agy` session from
+/// `conversation_summaries.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgySubagent {
     pub id: String,
     pub title: String,
     pub status: String,
     pub updated: i64,
+    /// Optional `agent_name` (e.g. swarm worker roster name or custom agent profile).
+    pub agent_name: String,
+    /// True when the worker belongs to a `/swarm` group (`group_id` non-empty).
+    pub is_swarm: bool,
 }
 
-/// Child (subagent) conversations of `parent_id` in `conversation_summaries.db`, oldest first.
+/// Child (subagent and `/swarm` worker) conversations of `parent_id` in
+/// `conversation_summaries.db`, oldest first.
 pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
     if parent_id.is_empty() {
         return Vec::new();
@@ -25,6 +163,62 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
     let Some(conn) = open_ro(db) else {
         return Vec::new();
     };
+    let parent_group: String = conn
+        .query_row(
+            "SELECT group_id FROM conversation_summaries WHERE conversation_id = ?1",
+            [parent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+
+    // Rich query with `agent_name` and `group_id` (gracefully falls back on older schemas).
+    if let Ok(mut stmt) = conn.prepare(if parent_group.is_empty() {
+        "SELECT conversation_id, title, preview, status, last_modified_time, agent_name, group_id \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = ?1 AND killed = 0 \
+         ORDER BY last_modified_time ASC"
+    } else {
+        "SELECT conversation_id, title, preview, status, last_modified_time, agent_name, group_id \
+         FROM conversation_summaries \
+         WHERE killed = 0 AND conversation_id != ?1 \
+           AND (parent_conversation_id = ?1 OR group_id = ?2) \
+         ORDER BY last_modified_time ASC"
+    }) {
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        };
+        let rows: Vec<_> = if parent_group.is_empty() {
+            stmt.query_map([parent_id], map_row)
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            stmt.query_map([parent_id, parent_group.as_str()], map_row)
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        };
+        return rows
+            .into_iter()
+            .map(
+                |(id, title, preview, status, ts, agent_name, group_id)| AgySubagent {
+                    id,
+                    title: pick_title(&title, &preview),
+                    status,
+                    updated: crate::time::secs(&ts).unwrap_or(0),
+                    agent_name: agent_name.trim().to_string(),
+                    is_swarm: !group_id.trim().is_empty(),
+                },
+            )
+            .collect();
+    }
+
     let q = "SELECT conversation_id, title, preview, status, last_modified_time \
              FROM conversation_summaries \
              WHERE parent_conversation_id = ?1 AND killed = 0 \
@@ -49,6 +243,8 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
             title: pick_title(&title, &preview),
             status,
             updated: crate::time::secs(&ts).unwrap_or(0),
+            agent_name: String::new(),
+            is_swarm: false,
         })
         .collect()
 }
@@ -67,6 +263,133 @@ pub fn agy_subagent_counts(
         .filter(|s| s.status == "CASCADE_RUN_STATUS_RUNNING" || now - s.updated <= window)
         .count() as u64;
     (subs.len() as u64, active)
+}
+
+/// Resolves the `agy` data directory from a profile's `detect.db` path (or default).
+pub fn agy_data_dir_from_db(db: &str) -> PathBuf {
+    let expanded = if let Some(rest) = db.strip_prefix("~/") {
+        std::env::var("HOME")
+            .map(|h| format!("{h}/{rest}"))
+            .unwrap_or_else(|_| db.to_string())
+    } else {
+        db.to_string()
+    };
+    let p = Path::new(&expanded);
+    if !expanded.is_empty() {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    crate::paths::agy_data_dir()
+}
+
+/// Copies an `agy` conversation SQLite DB to `dst` as a single self-contained file via
+/// `VACUUM INTO` (folding any `-wal` journal), falling back to a plain file copy.
+pub fn agy_snapshot_db(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(dst);
+    let vacuum_ok = open_ro(&src.to_string_lossy()).is_some_and(|conn| {
+        conn.execute("VACUUM INTO ?1", [dst.to_string_lossy().as_ref()])
+            .is_ok()
+    });
+    if !vacuum_ok || !dst.exists() {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Exports the `conversation_summaries` metadata row for `sid` so a cross-node move can
+/// re-index it on the target node with the new `workspace_uris`.
+pub fn agy_export_summary(db: &Path, sid: &str) -> Option<serde_json::Value> {
+    let conn = open_ro(&db.to_string_lossy())?;
+    conn.query_row(
+        "SELECT title, preview, step_count, last_modified_time, status, source, agent_name, \
+                last_user_input_time, last_user_input_step_index \
+         FROM conversation_summaries WHERE conversation_id = ?1",
+        [sid],
+        |r| {
+            Ok(serde_json::json!({
+                "title": r.get::<_, String>(0).unwrap_or_default(),
+                "preview": r.get::<_, String>(1).unwrap_or_default(),
+                "step_count": r.get::<_, i64>(2).unwrap_or(0),
+                "last_modified_time": r.get::<_, String>(3).unwrap_or_default(),
+                "status": r.get::<_, String>(4).unwrap_or_default(),
+                "source": r.get::<_, String>(5).unwrap_or_default(),
+                "agent_name": r.get::<_, String>(6).unwrap_or_default(),
+                "last_user_input_time": r.get::<_, String>(7).unwrap_or_default(),
+                "last_user_input_step_index": r.get::<_, i64>(8).unwrap_or(-1),
+            }))
+        },
+    )
+    .ok()
+}
+
+/// Best-effort upsert of a moved conversation's metadata row into the target node's
+/// `conversation_summaries.db`, rewriting `workspace_uris` to point at `cwd`.
+pub fn agy_import_summary(db: &Path, sid: &str, cwd: &str, summary: &serde_json::Value) {
+    if !db.exists() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open(db) else {
+        return;
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout=2000");
+    let uris = serde_json::to_string(&[path_to_file_uri(cwd)]).unwrap_or_else(|_| "[]".into());
+    let now = protoagent_protocol::now_rfc3339();
+    let title = summary["title"].as_str().unwrap_or_default();
+    let preview = summary["preview"].as_str().unwrap_or_default();
+    let step_count = summary["step_count"].as_i64().unwrap_or(0);
+    let last_mod = summary["last_modified_time"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&now);
+    let status = summary["status"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CASCADE_RUN_STATUS_IDLE");
+    let source = summary["source"].as_str().unwrap_or_default();
+    let agent_name = summary["agent_name"].as_str().unwrap_or_default();
+    let last_input = summary["last_user_input_time"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(last_mod);
+    let last_input_step = summary["last_user_input_step_index"].as_i64().unwrap_or(-1);
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO conversation_summaries \
+         (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, \
+          status, source, agent_name, last_user_input_time, last_user_input_step_index) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        rusqlite::params![
+            sid,
+            title,
+            preview,
+            step_count,
+            last_mod,
+            uris,
+            status,
+            source,
+            agent_name,
+            last_input,
+            last_input_step,
+        ],
+    );
+}
+
+fn path_to_file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Best-effort title/preview from `conversation_summaries.db` for fallback summaries.
@@ -535,5 +858,195 @@ mod tests {
     #[test]
     fn delete_rejects_flag_like_id() {
         assert!(delete_session("--all").is_err());
+    }
+
+    #[test]
+    fn parses_deduplicates_and_caches_agy_models() {
+        let sample = "\
+Fetching available models...
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-carbon-low\tGemini 4 Carbon (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-3.8-flash-low\tGemini 3.8 Flash (Low)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+";
+        let models = parse_agy_models(sample);
+        assert_eq!(
+            models,
+            vec![
+                AgyModel {
+                    id: "Gemini 4 Neon".into(),
+                    label: "Neon".into(),
+                },
+                AgyModel {
+                    id: "Gemini 4 Carbon".into(),
+                    label: "Carbon".into(),
+                },
+                AgyModel {
+                    id: "Gemini 3.8 Flash".into(),
+                    label: "Flash".into(),
+                },
+                AgyModel {
+                    id: "Claude Opus 5.5".into(),
+                    label: "Opus 5.5".into(),
+                },
+            ]
+        );
+
+        let cache_path =
+            std::env::temp_dir().join(format!("pa-agy-models-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cache_path);
+        assert!(agy_models_stale(
+            &cache_path,
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(load_cached_agy_models(&cache_path).is_none());
+
+        let cache = AgyModelCache {
+            updated_at: crate::time::unix_now(),
+            models: models.clone(),
+        };
+        crate::paths::atomic_write(&cache_path, &serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert!(!agy_models_stale(
+            &cache_path,
+            std::time::Duration::from_secs(3600)
+        ));
+        assert_eq!(load_cached_agy_models(&cache_path), Some(models));
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn discovers_custom_agents_from_user_and_project_dirs() {
+        let root = std::env::temp_dir().join(format!("pa-agy-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let user = root.join("user");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(user.join("reviewer.md"), "# reviewer").unwrap();
+        std::fs::write(user.join(".hidden.md"), "ignore").unwrap();
+        std::fs::write(user.join("notes.txt"), "ignore").unwrap();
+        std::fs::write(proj.join("architect.md"), "# architect").unwrap();
+        std::fs::write(proj.join("reviewer.md"), "# override").unwrap();
+
+        assert_eq!(
+            agy_custom_agents_in(&user, Some(&proj)),
+            vec!["architect".to_string(), "reviewer".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swarm_workers_by_group_id_appear_in_agy_subagents() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-swarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                last_modified_time TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                group_id TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('coord', 'Swarm task', '', '2026-11-30 10:00:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'coordinator', '', 0, 0, 'grp-1'),
+                ('w1', 'Fix parser', '', '2026-11-30 10:01:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'backend', '', 0, 0, 'grp-1'),
+                ('w2', 'Write tests', '', '2026-11-30 10:02:00+00:00', '[]', 'CASCADE_RUN_STATUS_IDLE', 'qa', 'coord', 1, 0, 'grp-1');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let subs = agy_subagents(&db.to_string_lossy(), "coord");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].id, "w1");
+        assert_eq!(subs[0].agent_name, "backend");
+        assert!(subs[0].is_swarm);
+        assert_eq!(subs[1].id, "w2");
+        assert_eq!(subs[1].agent_name, "qa");
+        assert!(subs[1].is_swarm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_move_helpers_vacuum_db_and_rewrite_summary_workspace_uri() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-move-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Source conversation DB in WAL mode -> VACUUM INTO must fold WAL cleanly.
+        let src_conv = dir.join("src.db");
+        let dst_conv = dir.join("dst.db");
+        let conn = rusqlite::Connection::open(&src_conv).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE steps (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO steps VALUES (1, 'hello');",
+        )
+        .unwrap();
+        drop(conn);
+        agy_snapshot_db(&src_conv, &dst_conv).unwrap();
+        let verify = rusqlite::Connection::open(&dst_conv).unwrap();
+        let body: String = verify
+            .query_row("SELECT body FROM steps WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "hello");
+        drop(verify);
+
+        // Summary export + import rewrites workspace_uris to target cwd.
+        let src_sum = dir.join("src_sum.db");
+        let dst_sum = dir.join("dst_sum.db");
+        let ddl = "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            last_user_input_time TEXT NOT NULL DEFAULT '',
+            last_user_input_step_index INTEGER NOT NULL DEFAULT -1
+        );";
+        let sconn = rusqlite::Connection::open(&src_sum).unwrap();
+        sconn.execute_batch(ddl).unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries \
+                 (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status) \
+                 VALUES ('c1', 'Move me', 'first', 5, '2026-11-30T10:00:00Z', '[\"file:///old/wd\"]', 'CASCADE_RUN_STATUS_IDLE')",
+                [],
+            )
+            .unwrap();
+        drop(sconn);
+
+        let dconn = rusqlite::Connection::open(&dst_sum).unwrap();
+        dconn.execute_batch(ddl).unwrap();
+        drop(dconn);
+
+        let exported = agy_export_summary(&src_sum, "c1").unwrap();
+        agy_import_summary(&dst_sum, "c1", "/new/my project", &exported);
+
+        let dconn = rusqlite::Connection::open(&dst_sum).unwrap();
+        let (title, uris): (String, String) = dconn
+            .query_row(
+                "SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Move me");
+        assert_eq!(uris, r#"["file:///new/my%20project"]"#);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
