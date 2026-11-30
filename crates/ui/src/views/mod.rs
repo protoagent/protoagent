@@ -106,11 +106,12 @@ pub fn shell(app: &App) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fill),
     );
-    // Settings, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6)
+    // Settings, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6).
+    // On Today, hide the empty inspector until a session is selected.
     let wide = matches!(
         app.screen,
         Screen::Settings(_) | Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
-    );
+    ) || (matches!(app.screen, Screen::Home) && app.selected.is_none());
     if app.layout.inspector_open && !wide {
         main = main.push(drag_handle(false));
         main = main.push(inspector(app));

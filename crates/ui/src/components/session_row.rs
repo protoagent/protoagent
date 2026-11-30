@@ -177,7 +177,13 @@ pub fn session_row<'a, M: Clone + 'a>(
             .into()
         }
         Var::Standard => {
-            let main = column![fit(s.name.clone(), T_BODY, FG, SANS), line2(s)].spacing(2);
+            // omit bare "done" subtitle when there is no age or reason so active/errored rows stand out
+            let quiet_done = s.state == SessionState::Done && s.age.is_empty() && s.why.is_empty();
+            let main = if quiet_done {
+                column![fit(s.name.clone(), T_BODY, FG, SANS)]
+            } else {
+                column![fit(s.name.clone(), T_BODY, FG, SANS), line2(s)].spacing(2)
+            };
             let mut sec = row![ag(&s.agent), fit(s.branch.clone(), T_META, FG_3, MONO)]
                 .spacing(SP2)
                 .align_y(Alignment::Center);
@@ -202,14 +208,21 @@ pub fn session_row<'a, M: Clone + 'a>(
                     )),
                 space::horizontal().width(Length::FillPortion(((100.0 - share) * 10.0) as u16 + 1)),
             ];
+            let res_txt = if s.ram.is_empty() {
+                if share < 0.5 {
+                    "—".to_string()
+                } else {
+                    cpu_label(s.cpu)
+                }
+            } else {
+                format!("{} · {}", cpu_label(s.cpu), s.ram)
+            };
             // hide empty CPU progress track when idle so inactive rows stay calm
             let res = if share < 0.5 {
-                column![t(format!("{} · {}", cpu_label(s.cpu), s.ram), T_META, FG_3)]
-                    .spacing(SP1)
-                    .width(96)
+                column![t(res_txt, T_META, FG_3)].spacing(SP1).width(96)
             } else {
                 column![
-                    t(format!("{} · {}", cpu_label(s.cpu), s.ram), T_META, FG_2),
+                    t(res_txt, T_META, FG_2),
                     container(track)
                         .width(Length::Fill)
                         .style(|_| surface(LINE, LINE, 2.0))
