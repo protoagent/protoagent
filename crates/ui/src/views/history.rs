@@ -83,7 +83,7 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
             s.title.clone()
         };
         // a live conversation is not deleted under its process
-        let delete = (!s.busy).then(|| {
+        let delete: El = if !s.busy {
             icon_btn_s(
                 ICON_TRASH,
                 Kind::Quiet,
@@ -94,14 +94,15 @@ pub(super) fn history(p: &ProjectState, n: usize) -> Vec<El<'_>> {
                     title: title.clone(),
                 }),
             )
-        });
+            .into()
+        } else {
+            space::horizontal().width(theme::H_CTL_S).into()
+        };
         list_row(
             ag(agent),
             fit(title, T_BODY, FG, SANS),
             None,
-            row![container(when).width(120)]
-                .push(delete)
-                .push(act)
+            row![container(when).width(120), delete, act]
                 .spacing(SP2)
                 .align_y(Alignment::Center)
                 .into(),

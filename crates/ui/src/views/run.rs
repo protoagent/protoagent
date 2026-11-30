@@ -10,8 +10,7 @@ use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
 use protoagent_protocol::RunVerb;
 use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
 use theme::{
-    CANVAS, FG, FG_2, FG_3, LINE, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META,
-    T_PAGE, T_TITLE,
+    FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
 };
 
 /// Width of the history column beside the panel (`.now` of the mockup).
@@ -497,7 +496,7 @@ fn pipeline<'a>(
         } else {
             "Run"
         },
-        Kind::Primary,
+        Kind::Normal,
         false,
         None,
         start.clone(),
@@ -518,7 +517,25 @@ fn pipeline<'a>(
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
-    let bar = row![task, run].spacing(SP2).align_y(Alignment::Center);
+    let bar = boxed(
+        row![
+            t("New run", T_BODY, FG_2),
+            container(task).width(Length::Fill),
+            run,
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+        RAISED,
+        iced::Color::TRANSPARENT,
+        R_L,
+    )
+    .padding(Padding {
+        top: SP2,
+        right: SP2,
+        bottom: SP2,
+        left: SP3,
+    })
+    .width(Length::Fill);
     let graph = components::pipeline_graph(
         &pv::preview_nodes(spec, &p.roles),
         &pv::preview_arcs(spec),
@@ -534,7 +551,14 @@ fn pipeline<'a>(
     let runs: El = if runs.is_empty() {
         t("No runs yet: type a task and press Run.", T_BODY, FG_3).into()
     } else {
-        boxed(column(runs).spacing(theme::SP_XS), CANVAS, LINE, R_L)
+        let mut inner = column![].spacing(0);
+        for (i, r) in runs.into_iter().enumerate() {
+            if i > 0 {
+                inner = inner.push(components::hline());
+            }
+            inner = inner.push(r);
+        }
+        boxed(inner, RAISED, iced::Color::TRANSPARENT, R_L)
             .padding(SP1)
             .width(Length::Fill)
             .into()
@@ -546,24 +570,28 @@ fn pipeline<'a>(
                 components::fit(run.clone(), T_META, FG, theme::MONO),
             ]
             .spacing(SP2)
-            .padding([SP1, 0.0])
+            .padding([SP1, SP2])
             .into(),
         ),
         _ => None,
     });
     let cmds: Vec<El> = cmds.collect();
-    let side: El = if cmds.is_empty() {
-        column![
-            label("Run steps"),
-            t("No commands: agents and gates only.", T_META, FG_3)
-        ]
-        .spacing(SP2)
-        .into()
+    let side_body: El = if cmds.is_empty() {
+        t("No commands: agents and gates only.", T_META, FG_3).into()
     } else {
-        column![label("Run steps"), column(cmds)]
-            .spacing(SP2)
+        let mut inner = column![].spacing(0);
+        for (i, r) in cmds.into_iter().enumerate() {
+            if i > 0 {
+                inner = inner.push(components::hline());
+            }
+            inner = inner.push(r);
+        }
+        boxed(inner, RAISED, iced::Color::TRANSPARENT, R_L)
+            .padding([SP1, SP2])
+            .width(Length::Fill)
             .into()
     };
+    let side: El = column![label("Run steps"), side_body].spacing(SP2).into();
     column![
         head,
         bar,

@@ -237,45 +237,45 @@ fn shortcuts(app: &App) -> El<'_> {
     use crate::keys_table::{Group, ALL};
     let keys = |m: KeysMsg| Msg::Keys(m);
     let bind = &app.prefs.keys.bind;
-    let top = row![
-        t("Preset", T_BODY, FG_2),
-        choice(
-            app.prefs.keys.preset.as_str(),
-            &[("", "This OS"), ("linux", "Linux"), ("macos", "macOS")],
-            move |p| keys(KeysMsg::Preset(p.to_string()))
+    let mut general_rows: Vec<El<'_>> = vec![
+        line(
+            "Preset",
+            row![
+                choice(
+                    app.prefs.keys.preset.as_str(),
+                    &[("", "This OS"), ("linux", "Linux"), ("macos", "macOS")],
+                    move |p| keys(KeysMsg::Preset(p.to_string())),
+                ),
+                btn(
+                    "Reset all",
+                    Kind::Normal,
+                    true,
+                    None,
+                    keys(KeysMsg::ResetAll),
+                )
+                .on_press_maybe((!bind.is_empty()).then_some(keys(KeysMsg::ResetAll))),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
         ),
-        space::horizontal(),
-        btn(
-            "Reset all",
-            Kind::Normal,
-            true,
-            None,
-            keys(KeysMsg::ResetAll)
-        )
-        .on_press_maybe((!bind.is_empty()).then_some(keys(KeysMsg::ResetAll))),
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center);
-    let mouse = row![
-        t("Link click / wheel modifier", T_BODY, FG_2),
-        choice(
-            app.prefs.keys.mouse.as_str(),
-            &[
-                ("", "Preset"),
-                ("Ctrl", "Ctrl"),
-                ("Alt", "Alt"),
-                ("Cmd", "Cmd")
-            ],
-            move |m| keys(KeysMsg::Mouse(m.to_string()))
+        line(
+            "Link click / wheel modifier",
+            choice(
+                app.prefs.keys.mouse.as_str(),
+                &[
+                    ("", "Preset"),
+                    ("Ctrl", "Ctrl"),
+                    ("Alt", "Alt"),
+                    ("Cmd", "Cmd"),
+                ],
+                move |m| keys(KeysMsg::Mouse(m.to_string())),
+            ),
         ),
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center);
-    let mut c = column![top, mouse].spacing(SP_S);
-    // what ui.json → keys had that could not apply
+    ];
     for w in &app.key_warnings {
-        c = c.push(t(format!("ui.json keys: {w}"), T_META, FG_2));
+        general_rows.push(t(format!("ui.json keys: {w}"), T_META, FG_2).into());
     }
+    let mut secs: Vec<El<'_>> = vec![section("Keymap", general_rows)];
     let capturing = |a, slot| app.rebinding == Some(crate::app::Rebind { action: a, slot });
     let groups = [
         Group::Nav,
@@ -287,7 +287,7 @@ fn shortcuts(app: &App) -> El<'_> {
         Group::Panes,
     ];
     for g in groups {
-        c = c.push(container(semi(g.title(), T_BODY, FG)).padding([SP3, 0.0]));
+        let mut rows_in: Vec<El<'_>> = Vec::new();
         for &a in ALL.iter().filter(|a| a.group() == g) {
             let mut slots = row![].spacing(SP_S).align_y(Alignment::Center);
             for (i, chord) in app.keys.chords(a).iter().enumerate() {
@@ -309,7 +309,7 @@ fn shortcuts(app: &App) -> El<'_> {
                     )
                 });
             }
-            slots = slots.push(if capturing(a, None) {
+            let add_el: El<'_> = if capturing(a, None) {
                 btn(
                     "Press keys… (Esc cancels)",
                     Kind::Primary,
@@ -317,15 +317,16 @@ fn shortcuts(app: &App) -> El<'_> {
                     None,
                     keys(KeysMsg::CancelCapture),
                 )
+                .into()
             } else {
-                btn(
-                    "+",
+                components::icon_btn_s(
+                    components::ICON_PLUS,
                     Kind::Quiet,
-                    true,
-                    None,
                     keys(KeysMsg::Capture(a, None)),
                 )
-            });
+                .into()
+            };
+            slots = slots.push(add_el);
             if bind.contains_key(a.id()) {
                 slots = slots.push(btn(
                     "Reset",
@@ -335,13 +336,12 @@ fn shortcuts(app: &App) -> El<'_> {
                     keys(KeysMsg::Reset(a)),
                 ));
             }
-            c = c.push(
-                row![t(a.what(), T_BODY, FG), space::horizontal(), slots]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center),
-            );
+            let mut entry = column![row![t(a.what(), T_BODY, FG), space::horizontal(), slots]
+                .spacing(SP2)
+                .align_y(Alignment::Center)]
+            .spacing(SP1);
             if let Some(n) = app.rebind_note.as_ref().filter(|n| n.action == a) {
-                c = c.push(if n.refused {
+                entry = entry.push(if n.refused {
                     let word = components::state_word_as(crate::data::SessionState::Error, &n.text);
                     if n.pending.is_some() {
                         row![
@@ -352,8 +352,8 @@ fn shortcuts(app: &App) -> El<'_> {
                                 Kind::Normal,
                                 true,
                                 None,
-                                keys(KeysMsg::TakeOver)
-                            )
+                                keys(KeysMsg::TakeOver),
+                            ),
                         ]
                         .spacing(SP2)
                         .align_y(Alignment::Center)
@@ -362,21 +362,24 @@ fn shortcuts(app: &App) -> El<'_> {
                         El::from(word)
                     }
                 } else {
-                    t(n.text.clone(), T_META, FG_2).into()
+                    El::from(t(n.text.clone(), T_META, FG_3))
                 });
             }
+            rows_in.push(entry.into());
         }
+        secs.push(section(g.title(), rows_in));
     }
-    // keys that are not table actions
-    c = c.push(container(semi("Other keys", T_BODY, FG)).padding([SP3, 0.0]));
-    for (k, what) in crate::app::hotkey_list(&app.keys) {
-        c = c.push(
+    let other_rows: Vec<El<'_>> = crate::app::hotkey_list(&app.keys)
+        .into_iter()
+        .map(|(k, what)| {
             row![t(what, T_BODY, FG), space::horizontal(), kbd(&k)]
                 .spacing(SP2)
-                .align_y(Alignment::Center),
-        );
-    }
+                .align_y(Alignment::Center)
+                .into()
+        })
+        .collect();
+    secs.push(section("Other keys", other_rows));
     let path = tilde(&persist::ui_state_path().display().to_string());
-    c = c.push(t(format!("Stored in {path} → keys"), T_META, FG_3));
-    c.into()
+    secs.push(t(format!("Stored in {path} → keys"), T_META, FG_3).into());
+    Column::with_children(secs).spacing(SP4).into()
 }

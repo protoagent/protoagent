@@ -90,7 +90,19 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 action: None,
             })
         }
-        ProjectTab::History => column(history(p, usize::MAX)).spacing(theme::SP_XS).into(),
+        ProjectTab::History => {
+            let mut inner = column![].spacing(0);
+            for (i, r) in history(p, usize::MAX).into_iter().enumerate() {
+                if i > 0 {
+                    inner = inner.push(components::hline());
+                }
+                inner = inner.push(r);
+            }
+            boxed(inner, RAISED, Color::TRANSPARENT, R_L)
+                .padding(SP1)
+                .width(Length::Fill)
+                .into()
+        }
     };
 
     components::scroll(
@@ -116,14 +128,26 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .padding([SP1, SP3])
         .width(260)
         .style(|_, s| components::input_style(s));
-    let bar = row![
-        search,
-        t("running first, then ★", T_META, FG_3),
-        space::horizontal(),
-        btn("+ New role", Kind::Primary, false, None, new())
-    ]
-    .spacing(SP3)
-    .align_y(Alignment::Center);
+    let bar = boxed(
+        row![
+            search,
+            t("running first, then starred", T_META, FG_3),
+            space::horizontal(),
+            btn("+ New role", Kind::Normal, false, None, new()),
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center),
+        RAISED,
+        Color::TRANSPARENT,
+        R_L,
+    )
+    .padding(Padding {
+        top: SP2,
+        right: SP2,
+        bottom: SP2,
+        left: SP3,
+    })
+    .width(Length::Fill);
     let list = protoagent_core::roles::visible(&p.roles, query, |r| p.live_of(&r.id).is_some());
     let body: El = if p.roles.is_empty() {
         state_block(Block::Empty {
@@ -138,8 +162,16 @@ fn roles<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             action: Some(("+ New role", new())),
         })
     } else {
-        column(list.into_iter().map(|r| role_row(app, p, r)))
-            .spacing(theme::SP_XS)
+        let mut inner = column![].spacing(0);
+        for (i, r) in list.into_iter().enumerate() {
+            if i > 0 {
+                inner = inner.push(components::hline());
+            }
+            inner = inner.push(role_row(app, p, r));
+        }
+        boxed(inner, RAISED, Color::TRANSPARENT, R_L)
+            .padding(SP1)
+            .width(Length::Fill)
             .into()
     };
     column![bar, body].spacing(SP3).into()
@@ -161,11 +193,9 @@ fn role_row<'a>(app: &'a App, p: &'a ProjectState, r: &'a protoagent_core::roles
                     .spacing(theme::SP_S)
                     .align_y(Alignment::Center)
                     .into(),
-                btn(
-                    "→",
+                icon_btn_s(
+                    components::ICON_ARROW_RIGHT,
                     Kind::Quiet,
-                    true,
-                    None,
                     Msg::Session(SessionMsg::OpenTerminal {
                         project: p.key(),
                         session: p.key().session(&a.id),
@@ -186,11 +216,9 @@ fn role_row<'a>(app: &'a App, p: &'a ProjectState, r: &'a protoagent_core::roles
                 None if app.roles.starting.contains(&r.id) => t("starting…", T_META, FG_3).into(),
                 None => t(role_last_run(&r.last_run_at), T_META, FG_3).into(),
             },
-            btn(
-                "▶",
+            icon_btn_s(
+                components::ICON_PLAY,
                 Kind::Quiet,
-                !app.roles.starting.contains(&r.id),
-                None,
                 Msg::Role(RoleMsg::Start {
                     project: project.clone(),
                     role: role.clone(),
@@ -199,11 +227,16 @@ fn role_row<'a>(app: &'a App, p: &'a ProjectState, r: &'a protoagent_core::roles
             .into(),
         ),
     };
-    let star = components::area(
-        t(if r.star { "★" } else { "☆" }, T_BODY, FG_2),
-        false,
+    let star = icon_btn_s(
+        if r.star {
+            components::ICON_STAR_ON
+        } else {
+            components::ICON_STAR
+        },
+        Kind::Quiet,
         Msg::Role(RoleMsg::Star { project, role }),
     );
+    let edit_el = icon_btn_s(components::ICON_EDIT, Kind::Quiet, edit.clone());
     components::list_row_w(
         48.0,
         row![star, components::ag(&r.agent)]
@@ -218,14 +251,10 @@ fn role_row<'a>(app: &'a App, p: &'a ProjectState, r: &'a protoagent_core::roles
             FG_3,
             theme::SANS,
         )),
-        row![
-            container(state).width(120),
-            go,
-            btn("✎", Kind::Quiet, true, None, edit.clone())
-        ]
-        .spacing(SP1)
-        .align_y(Alignment::Center)
-        .into(),
+        row![container(state).width(120), go, edit_el]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .into(),
         edit,
     )
 }
