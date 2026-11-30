@@ -54,7 +54,7 @@ struct Registry {                   // Clone, Arc внутри
 | `in-<name>` (на attach) | ввод и resize клиента → PTY | — |
 | `engine` (один) | единственный писатель `run.json`: события (handoff, действия, состояние сессий) → `pipeline::next` → действия; pipeline.md | будится сообщением, изменением реестра или тиком 1с |
 | `pipeline-watch` (один) | изменения реестра → `engine` | — |
-| `summarizer` (один, с первого `project {summarize}`) | резюме сессий по одному: `core::summary::make` → `claude -p --model claude-haiku-5-5 --no-session-persistence`; не ставит повторно задание из очереди и провалившееся на том же transcript | очередь 64; ~5 с и ~$0.003 на резюме |
+| `summarizer` (один, с первого `project {summarize}`) | резюме сессий по одному: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, с fallback к `conversation_summaries.db` для `agy`); не ставит повторно задание из очереди и провалившееся на том же transcript | очередь 64; ~5 с и ~$0.003 на резюме |
 | сигналы, resume-on-start | SIGTERM/SIGINT → shutdown; подъём сессий после старта | — |
 
 Ротация лога — в `append` при переполнении сегмента, отдельного тика нет.
@@ -82,6 +82,8 @@ pipes, stderr — в лог демона. К команде добавляютс
 --include-partial-messages --replay-user-messages`, для `agy` — `--input-format stream-json
 --output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
 (`AgentKind::headless_user_message`), а не аргументом. Вывод — сырой NDJSON в обычном логе сессии;
+первая `init`-строка (`conversation_id` у `agy` / `session_id` у Claude) сразу фиксирует
+`agent_session_id` в `Session` и задании без ожидания поллинга discovery (`reader.rs`).
 `Request::Input` пишет в stdin. Без `--permission-prompt-tool stdio`: ответов на разрешения ещё
 нет, и `-p` отказывает вместо ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
 у PTY. Исследование: `reports/GUI клиент поверх Claude Code.md`.

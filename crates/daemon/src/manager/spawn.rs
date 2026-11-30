@@ -154,6 +154,7 @@ impl Manager {
                         || {
                             reg.shutdown.load(Ordering::Relaxed)
                                 || session.status() != Status::Running
+                                || !session.info.lock().unwrap().agent_session_id.is_empty()
                                 || !reg
                                     .get(&session.name)
                                     .is_ok_and(|cur| Arc::ptr_eq(&cur, &session))
@@ -176,7 +177,10 @@ impl Manager {
                 };
                 // сессию за это время могли пересоздать (ensure) — пишем в актуальную
                 if let Ok(cur) = reg.get(&session.name) {
-                    cur.info.lock().unwrap().agent_session_id = sid.clone();
+                    let mut info = cur.info.lock().unwrap();
+                    if info.agent_session_id.is_empty() {
+                        info.agent_session_id = sid.clone();
+                    }
                 }
                 reg.persist();
                 if let Some(store) = store {

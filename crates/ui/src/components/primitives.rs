@@ -285,16 +285,15 @@ const ICON_AGENT_SHELL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewB
 const ICON_AGENT_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 3 19.8 7.5v9L12 21l-7.8-4.5v-9L12 3Z" stroke="#fff" stroke-width="2.0" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.2" fill="#fff"/></svg>"##;
 
 fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
+    use protoagent_core::agent::AgentKind;
     if agent == "shell" || agent == "sh" {
-        (ICON_AGENT_SHELL, FG_2, false)
-    } else if agent.starts_with("claude") {
-        (ICON_AGENT_CLAUDE, AGENT_CLAUDE, true)
-    } else if agent == "agy" || agent.starts_with("agy-") || agent.starts_with("agy_") {
-        (ICON_AGENT_AGY, AGENT_AGY, true)
-    } else if agent.starts_with("opencode") {
-        (ICON_AGENT_OPENCODE, AGENT_OPENCODE, true)
-    } else {
-        (ICON_AGENT_GENERIC, FG_2, false)
+        return (ICON_AGENT_SHELL, FG_2, false);
+    }
+    match AgentKind::from_name(agent) {
+        AgentKind::Claude => (ICON_AGENT_CLAUDE, AGENT_CLAUDE, true),
+        AgentKind::Agy => (ICON_AGENT_AGY, AGENT_AGY, true),
+        AgentKind::Opencode => (ICON_AGENT_OPENCODE, AGENT_OPENCODE, true),
+        AgentKind::Generic => (ICON_AGENT_GENERIC, FG_2, false),
     }
 }
 

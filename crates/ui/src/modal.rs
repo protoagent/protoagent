@@ -952,6 +952,13 @@ fn agent_fields<'a>(
     let perm = match launch.perm {
         Perm::Ask => "ask",
         Perm::AcceptEdits => "edits",
+        Perm::Auto => {
+            if caps.permissions.is_some_and(|p| p.auto_mode.is_some()) {
+                "auto"
+            } else {
+                "edits"
+            }
+        }
         Perm::Bypass => "bypass",
     };
     let mut c = column![].spacing(SP3);
@@ -979,23 +986,40 @@ fn agent_fields<'a>(
             ),
         ));
     }
-    if caps.permissions.is_some() {
+    if let Some(perms) = caps.permissions {
+        let perm_opts: &[(&'static str, &'static str)] = if perms.auto_mode.is_some() {
+            &[
+                ("ask", "Ask"),
+                ("edits", "Accept edits"),
+                ("auto", "Auto"),
+                ("bypass", "⚠ Bypass"),
+            ]
+        } else {
+            &[
+                ("ask", "Ask"),
+                ("edits", "Accept edits"),
+                ("bypass", "⚠ Bypass"),
+            ]
+        };
         c = c.push(field(
             "Permissions",
+            chips(perm_opts, perm, |o, v| {
+                o.perm = match v.as_str() {
+                    "ask" => Perm::Ask,
+                    "edits" => Perm::AcceptEdits,
+                    "auto" => Perm::Auto,
+                    _ => Perm::Bypass,
+                }
+            }),
+        ));
+    }
+    if caps.supports_sandbox {
+        c = c.push(field(
+            "Sandbox",
             chips(
-                &[
-                    ("ask", "Ask"),
-                    ("edits", "Accept edits"),
-                    ("bypass", "⚠ Bypass"),
-                ],
-                perm,
-                |o, v| {
-                    o.perm = match v.as_str() {
-                        "ask" => Perm::Ask,
-                        "edits" => Perm::AcceptEdits,
-                        _ => Perm::Bypass,
-                    }
-                },
+                &[("off", "Off"), ("on", "Sandbox")],
+                if launch.sandbox { "on" } else { "off" },
+                |o, v| o.sandbox = v == "on",
             ),
         ));
     }

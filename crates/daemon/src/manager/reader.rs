@@ -51,6 +51,62 @@ impl Session {
     }
 }
 
+/// Extracts the agent's session/conversation ID from a headless `stream-json` `init` line
+/// (`agy`: `{"event":"init","conversation_id":"..."}`;
+/// `claude`: `{"type":"system","subtype":"init","session_id":"..."}`).
+fn headless_init_session_id(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let id = if v["event"].as_str() == Some("init") {
+        v["conversation_id"]
+            .as_str()
+            .or_else(|| v["init"]["conversation_id"].as_str())
+    } else if v["type"].as_str() == Some("system") && v["subtype"].as_str() == Some("init") {
+        v["session_id"].as_str()
+    } else {
+        None
+    };
+    id.filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// Scans initial NDJSON lines of a headless session for its `init` event so `agent_session_id`
+/// is captured on the first stdout line instead of waiting for filesystem/SQLite discovery.
+struct HeadlessInitScanner {
+    buf: Vec<u8>,
+    done: bool,
+}
+
+impl HeadlessInitScanner {
+    const MAX_BYTES: usize = 64 << 10;
+
+    fn new(already_known: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            done: already_known,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Option<String> {
+        if self.done {
+            return None;
+        }
+        self.buf.extend_from_slice(data);
+        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&self.buf[..nl]).into_owned();
+            self.buf.drain(..=nl);
+            if let Some(sid) = headless_init_session_id(&line) {
+                self.done = true;
+                self.buf.clear();
+                return Some(sid);
+            }
+        }
+        if self.buf.len() > Self::MAX_BYTES {
+            self.done = true;
+            self.buf.clear();
+        }
+        None
+    }
+}
+
 impl Manager {
     /// Reader: PTY → лог/hub/экстракция; EOF → финализация.
     pub(super) fn spawn_reader(
@@ -61,6 +117,7 @@ impl Manager {
     ) -> anyhow::Result<()> {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
+        let assign_lock = Arc::clone(&self.assign_lock);
         let mut extractor = if session.headless {
             protoagent_core::extract::Extractor::disabled(session.extracted_path.clone())
         } else {
@@ -74,6 +131,9 @@ impl Manager {
                 }
             }
         };
+        let mut headless_init = HeadlessInitScanner::new(
+            !session.headless || !session.info.lock().unwrap().agent_session_id.is_empty(),
+        );
         let mut reader = child.take_reader()?;
         let pid = child.pid;
         std::thread::Builder::new()
@@ -93,6 +153,39 @@ impl Manager {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
                             let bell = session.record_output(&buf[..n]);
                             if session.headless {
+                                if let Some(sid) = headless_init.feed(&buf[..n]) {
+                                    let recorded = {
+                                        let mut info = session.info.lock().unwrap();
+                                        if info.agent_session_id.is_empty() {
+                                            info.agent_session_id = sid.clone();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if recorded {
+                                        ddebug!(
+                                            "daemon",
+                                            "{}: headless init captured session_id {}",
+                                            session.name,
+                                            sid
+                                        );
+                                        reg.persist();
+                                        let workdir = session.workdir.to_string_lossy().to_string();
+                                        if let Ok(store) = protoagent_core::store::Store::open_in(
+                                            &reg.home, &workdir,
+                                        ) {
+                                            let _guard = assign_lock.lock().unwrap();
+                                            if let Ok(mut a) = store.get(&session.name) {
+                                                if a.agent_session_id.is_empty() {
+                                                    a.agent_session_id = sid;
+                                                    let _ = store.save(&a);
+                                                    reg.projects_changed();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             let sig = extractor.feed_signals(&buf[..n]);
@@ -273,5 +366,32 @@ mod tests {
         };
         assert_eq!(&*got, line);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn headless_init_scanner_captures_agy_and_claude_ids_across_chunks() {
+        let mut agy = HeadlessInitScanner::new(false);
+        assert_eq!(agy.feed(br#"{"event":"in"#), None);
+        assert_eq!(
+            agy.feed(b"it\",\"conversation_id\":\"conv-abc\"}\n{\"event\":\"result\"}\n"),
+            Some("conv-abc".into())
+        );
+        // After capturing once, further init lines are ignored.
+        assert_eq!(
+            agy.feed(b"{\"event\":\"init\",\"conversation_id\":\"conv-other\"}\n"),
+            None
+        );
+
+        let mut claude = HeadlessInitScanner::new(false);
+        assert_eq!(
+            claude.feed(b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sid-1\"}\n"),
+            Some("sid-1".into())
+        );
+
+        let mut known = HeadlessInitScanner::new(true);
+        assert_eq!(
+            known.feed(b"{\"event\":\"init\",\"conversation_id\":\"conv-abc\"}\n"),
+            None
+        );
     }
 }

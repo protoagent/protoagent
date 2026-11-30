@@ -8,6 +8,81 @@ use std::path::{Path, PathBuf};
 
 use super::{live_sessions, AgentSession, Marker};
 
+/// One child (subagent) conversation of an `agy` session from `conversation_summaries.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgySubagent {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub updated: i64,
+}
+
+/// Child (subagent) conversations of `parent_id` in `conversation_summaries.db`, oldest first.
+pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
+    if parent_id.is_empty() {
+        return Vec::new();
+    }
+    let Some(conn) = open_ro(db) else {
+        return Vec::new();
+    };
+    let q = "SELECT conversation_id, title, preview, status, last_modified_time \
+             FROM conversation_summaries \
+             WHERE parent_conversation_id = ?1 AND killed = 0 \
+             ORDER BY last_modified_time ASC";
+    let Ok(mut stmt) = conn.prepare(q) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([parent_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .map(|(id, title, preview, status, ts)| AgySubagent {
+            id,
+            title: pick_title(&title, &preview),
+            status,
+            updated: crate::time::secs(&ts).unwrap_or(0),
+        })
+        .collect()
+}
+
+/// `(total, active)` subagent count for `parent_id` in `conversation_summaries.db`.
+pub fn agy_subagent_counts(
+    db: &str,
+    parent_id: &str,
+    active_within: std::time::Duration,
+) -> (u64, u64) {
+    let subs = agy_subagents(db, parent_id);
+    let now = crate::time::unix_now() as i64;
+    let window = active_within.as_secs() as i64;
+    let active = subs
+        .iter()
+        .filter(|s| s.status == "CASCADE_RUN_STATUS_RUNNING" || now - s.updated <= window)
+        .count() as u64;
+    (subs.len() as u64, active)
+}
+
+/// Best-effort title/preview from `conversation_summaries.db` for fallback summaries.
+pub fn agy_summary_text(db: &str, conversation_id: &str) -> Option<String> {
+    let conn = open_ro(db)?;
+    let (title, preview): (String, String) = conn
+        .query_row(
+            "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?1",
+            [conversation_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let t = pick_title(&title, &preview);
+    (!t.is_empty()).then_some(t)
+}
+
 fn open_ro(db: &str) -> Option<rusqlite::Connection> {
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -416,6 +491,43 @@ mod tests {
         assert_eq!(titles.len(), 2);
         assert!(titles.contains(&("old-1".into(), "Old chat".into())));
         assert!(titles.contains(&("new-2".into(), "First prompt line".into())));
+
+        // Subagents & summary fallback
+        insert_row(
+            &profile.detect.db,
+            "sub-2",
+            "Research auth",
+            "",
+            "2026-11-29 05:25:00+00:00",
+            uris,
+            "CASCADE_RUN_STATUS_RUNNING",
+            "new-2",
+        );
+        insert_row(
+            &profile.detect.db,
+            "sub-3",
+            "Check tests",
+            "",
+            "2026-11-29 05:26:00+00:00",
+            uris,
+            "CASCADE_RUN_STATUS_IDLE",
+            "new-2",
+        );
+        let subs = agy_subagents(&profile.detect.db, "new-2");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].id, "sub-2");
+        assert_eq!(subs[1].id, "sub-3");
+        let (total, active) = agy_subagent_counts(
+            &profile.detect.db,
+            "new-2",
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(total, 2);
+        assert_eq!(active, 1);
+        assert_eq!(
+            agy_summary_text(&profile.detect.db, "old-1").as_deref(),
+            Some("Old chat")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

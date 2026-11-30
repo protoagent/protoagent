@@ -287,17 +287,22 @@ pub struct LaunchOpts {
     /// shortcut: split on whitespace, no quoting; use shell-like parsing if someone needs spaces
     #[serde(default)]
     pub extra_args: String,
-    /// experimental: claude without its TUI, shown as a message feed
+    /// experimental: claude/agy without TUI, shown as a message feed
     #[serde(default)]
     pub headless: bool,
+    /// run with terminal sandbox restrictions enabled (`agy --sandbox`)
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
-/// What claude may do without asking.
+/// What an agent may do without asking.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Perm {
     Ask,
     AcceptEdits,
+    /// auto-approve edits and safe commands, prompt on irreversible actions (`agy --mode auto`)
+    Auto,
     #[default]
     Bypass,
 }
@@ -346,6 +351,17 @@ impl LaunchOpts {
                     o.perm = Perm::AcceptEdits;
                     continue;
                 }
+                if let Some((flag, val)) = perms.auto_mode {
+                    if a == flag && it.peek().is_some_and(|v| *v == val) {
+                        it.next();
+                        o.perm = Perm::Auto;
+                        continue;
+                    }
+                }
+            }
+            if a == "--sandbox" && caps.supports_sandbox {
+                o.sandbox = true;
+                continue;
             }
             if a == "--model" && caps.supports_model && it.peek().is_some() {
                 o.model = it.next().cloned().unwrap_or_default();
@@ -370,8 +386,15 @@ impl LaunchOpts {
                 Perm::AcceptEdits => {
                     a.extend([perms.accept_edits.0.into(), perms.accept_edits.1.into()])
                 }
+                Perm::Auto => {
+                    let (flag, val) = perms.auto_mode.unwrap_or(perms.accept_edits);
+                    a.extend([flag.into(), val.into()]);
+                }
                 Perm::Bypass => a.push(perms.bypass.into()),
             }
+        }
+        if caps.supports_sandbox && self.sandbox {
+            a.push("--sandbox".into());
         }
         if caps.supports_model && !self.model.is_empty() {
             a.extend(["--model".into(), self.model.clone()]);
@@ -505,6 +528,30 @@ mod tests {
             assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
             assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
         }
+        // agy supports auto mode and sandbox; claude falls back to accept_edits and omits sandbox
+        let agy_auto = LaunchOpts {
+            perm: Perm::Auto,
+            sandbox: true,
+            model: "Gemini 4 Neon".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            agy_auto.args("agy"),
+            ["--mode", "auto", "--sandbox", "--model", "Gemini 4 Neon"]
+        );
+        assert_eq!(
+            LaunchOpts::from_args(&agy_auto.args("agy"), "agy"),
+            agy_auto
+        );
+        assert_eq!(
+            agy_auto.args("claude"),
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--model",
+                "Gemini 4 Neon"
+            ]
+        );
         // no flags: the agent asks, it does not inherit the bypass default
         assert_eq!(LaunchOpts::from_args(&[], "claude").perm, Perm::Ask);
         // another agent's flags are not claude's settings

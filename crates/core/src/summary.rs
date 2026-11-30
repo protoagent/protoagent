@@ -15,6 +15,9 @@ use std::time::{Duration, SystemTime};
 /// The model that writes summaries: cheap and quick; a summary costs about $0.003.
 pub const MODEL: &str = "claude-haiku-5-5";
 
+/// Cheap/fast Antigravity model used for summaries when `agy` runs them.
+pub const AGY_MODEL: &str = "Gemini 3.8 Flash (Low)";
+
 /// How long a transcript must stay unwritten before its session counts as quiet.
 pub const QUIET: Duration = Duration::from_secs(60);
 
@@ -165,15 +168,51 @@ pub fn command() -> std::process::Command {
     c
 }
 
-/// Makes and saves the summary of `job`; it runs `claude`, so it takes seconds.
-pub fn make(job: &Job) -> Result<Summary> {
-    use std::io::Write;
-    let (stamp, _) = stamp_of(&job.transcript).context("no transcript")?;
-    let data = std::fs::read_to_string(&job.transcript)?;
-    let feed = crate::activity::read_for(job.kind, &data);
-    if feed.turns.is_empty() {
-        bail!("no turns");
+/// `agy -p` for one summary: print mode, fast flash model, slash commands disabled, bounded time.
+pub fn agy_command(prompt: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("agy");
+    c.args([
+        "-p",
+        prompt,
+        "--model",
+        AGY_MODEL,
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--print-timeout",
+        "30s",
+    ]);
+    c
+}
+
+/// Parses `agy -p --output-format json` stdout into `(summary_text, optional_conversation_id)`.
+fn parse_agy_response(stdout: &[u8]) -> Result<(String, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).context("agy answer")?;
+    let status = v["status"]
+        .as_str()
+        .or_else(|| v["result"]["status"].as_str())
+        .unwrap_or_default();
+    if status.eq_ignore_ascii_case("ERROR") || v["is_error"] == true {
+        bail!("agy: {}", if status.is_empty() { "error" } else { status });
     }
+    let text = v["response"]
+        .as_str()
+        .or_else(|| v["result"]["response"].as_str())
+        .unwrap_or_default()
+        .trim();
+    if text.is_empty() {
+        bail!("agy: empty response");
+    }
+    let cid = v["conversation_id"]
+        .as_str()
+        .or_else(|| v["result"]["conversation_id"].as_str())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .map(String::from);
+    Ok((text.to_string(), cid))
+}
+
+fn run_claude(prompt: &str) -> Result<String> {
+    use std::io::Write;
     let mut child = command()
         // a folder of its own: the project's CLAUDE.md and hooks are not the summary's business
         .current_dir(std::env::temp_dir())
@@ -186,15 +225,63 @@ pub fn make(job: &Job) -> Result<Summary> {
         .stdin
         .take()
         .context("no stdin")?
-        .write_all(format!("{PROMPT}{}", digest(&feed)).as_bytes())?;
+        .write_all(prompt.as_bytes())?;
     let out = child.wait_with_output()?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).context("claude answer")?;
     let text = v["result"].as_str().unwrap_or_default().trim();
     if v["is_error"] == true || text.is_empty() {
         bail!("claude: {}", v["subtype"].as_str().unwrap_or("no result"));
     }
+    Ok(text.to_string())
+}
+
+fn run_agy(prompt: &str) -> Result<String> {
+    let mut cmd = agy_command(prompt);
+    cmd.current_dir(std::env::temp_dir());
+    let out = protoagent_sys::output(&mut cmd).context("cannot start agy")?;
+    if !out.status.success() {
+        bail!("agy exited with {}", out.status);
+    }
+    let (text, cid) = parse_agy_response(&out.stdout)?;
+    if let Some(cid) = cid {
+        let mut clean = std::process::Command::new("agy");
+        clean.args(["conversations", "clean", "--yes", &cid]);
+        let _ = protoagent_sys::output(&mut clean);
+    }
+    Ok(text)
+}
+
+/// Offline fallback for `agy` sessions: reads `title` / `preview` from the sibling
+/// `conversation_summaries.db` (four levels above `brain/<id>/.system_generated/logs/transcript.jsonl`).
+fn agy_db_fallback(transcript: &Path) -> Option<String> {
+    let brain_id_dir = transcript.parent()?.parent()?.parent()?;
+    let conv_id = brain_id_dir.file_name()?.to_str()?;
+    let brain_dir = brain_id_dir.parent()?;
+    if brain_dir.file_name()?.to_str()? != "brain" {
+        return None;
+    }
+    let db = brain_dir.parent()?.join("conversation_summaries.db");
+    crate::detect::agy_summary_text(&db.to_string_lossy(), conv_id)
+}
+
+/// Makes and saves the summary of `job`; runs `agy` or `claude` in print mode (with a
+/// `conversation_summaries.db` fallback for `agy`), so it may take seconds.
+pub fn make(job: &Job) -> Result<Summary> {
+    let (stamp, _) = stamp_of(&job.transcript).context("no transcript")?;
+    let data = std::fs::read_to_string(&job.transcript)?;
+    let feed = crate::activity::read_for(job.kind, &data);
+    if feed.turns.is_empty() {
+        bail!("no turns");
+    }
+    let prompt = format!("{PROMPT}{}", digest(&feed));
+    let text = match job.kind {
+        crate::agent::AgentKind::Agy => run_agy(&prompt)
+            .or_else(|_| run_claude(&prompt))
+            .or_else(|e| agy_db_fallback(&job.transcript).ok_or(e))?,
+        _ => run_claude(&prompt).or_else(|_| run_agy(&prompt))?,
+    };
     let s = Summary {
-        text: text.to_string(),
+        text,
         at: protoagent_protocol::now_rfc3339(),
         stamp,
     };
@@ -318,5 +405,74 @@ mod tests {
         for a in ["-p", "--no-session-persistence", MODEL, "dontAsk"] {
             assert!(args.iter().any(|x| x == a), "{a} in {args:?}");
         }
+    }
+
+    #[test]
+    fn agy_command_uses_flash_json_and_disables_slash_commands() {
+        let c = agy_command("hello");
+        let args: Vec<_> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        for a in [
+            "-p",
+            "hello",
+            "--model",
+            AGY_MODEL,
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+        ] {
+            assert!(args.iter().any(|x| x == a), "{a} in {args:?}");
+        }
+    }
+
+    #[test]
+    fn parse_agy_response_handles_direct_nested_and_error_payloads() {
+        let (text, cid) = parse_agy_response(
+            br#"{"conversation_id":"cid-1","status":"SUCCESS","response":"  Fixed bug.  "}"#,
+        )
+        .unwrap();
+        assert_eq!(text, "Fixed bug.");
+        assert_eq!(cid.as_deref(), Some("cid-1"));
+
+        let (text2, cid2) = parse_agy_response(
+            br#"{"result":{"conversation_id":"cid-2","status":"SUCCESS","response":"Done"}}"#,
+        )
+        .unwrap();
+        assert_eq!(text2, "Done");
+        assert_eq!(cid2.as_deref(), Some("cid-2"));
+
+        assert!(parse_agy_response(br#"{"status":"ERROR","response":"boom"}"#).is_err());
+        assert!(parse_agy_response(br#"{"status":"SUCCESS","response":"   "}"#).is_err());
+    }
+
+    #[test]
+    fn agy_db_fallback_reads_title_from_conversation_summaries() {
+        let root = std::env::temp_dir().join(format!("pa-agy-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs = root.join("brain/conv-123/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        std::fs::write(&transcript, b"").unwrap();
+
+        let db = root.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT
+            );
+            INSERT INTO conversation_summaries VALUES ('conv-123', 'Refactor parser', 'first msg');",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(
+            agy_db_fallback(&transcript).as_deref(),
+            Some("Refactor parser")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

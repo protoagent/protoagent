@@ -334,12 +334,24 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
     if caps.supports_model && !o.model.is_empty() {
         v.push((o.model.clone(), false));
     }
-    if caps.permissions.is_some() {
+    if let Some(perms) = caps.permissions {
         match o.perm {
             persist::Perm::Ask => {}
             persist::Perm::AcceptEdits => v.push(("accept edits".into(), false)),
+            persist::Perm::Auto => v.push((
+                if perms.auto_mode.is_some() {
+                    "auto"
+                } else {
+                    "accept edits"
+                }
+                .into(),
+                false,
+            )),
             persist::Perm::Bypass => v.push(("⚠ bypass".into(), true)),
         }
+    }
+    if caps.supports_sandbox && o.sandbox {
+        v.push(("sandbox".into(), false));
     }
     if o.worktree {
         v.push(("worktree".into(), false));

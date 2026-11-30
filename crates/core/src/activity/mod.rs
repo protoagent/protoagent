@@ -285,6 +285,7 @@ pub fn read_for(kind: crate::agent::AgentKind, data: &str) -> Activity {
 pub fn subagents_for(kind: crate::agent::AgentKind, path: &std::path::Path) -> Vec<Subagent> {
     match kind {
         crate::agent::AgentKind::Claude => subagents(path),
+        crate::agent::AgentKind::Agy => agy::subagents(path),
         _ => Vec::new(),
     }
 }

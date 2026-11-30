@@ -341,7 +341,11 @@ pub fn cached_artifacts_for(
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let files = match format {
         TranscriptFormat::Claude => crate::extract::transcript_files(path),
-        TranscriptFormat::Agy => vec![path.to_path_buf()],
+        TranscriptFormat::Agy => {
+            let mut v = vec![path.to_path_buf()];
+            v.extend(crate::extract::agy_artifact_files(path));
+            v
+        }
     };
     let stamps: Stamps = files
         .iter()
@@ -450,6 +454,11 @@ fn cached_activity(
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let files = match kind {
         crate::agent::AgentKind::Claude => crate::extract::transcript_files(path),
+        crate::agent::AgentKind::Agy => {
+            let mut v = vec![path.to_path_buf()];
+            v.extend(crate::activity::agy::subagent_transcript_paths(path));
+            v
+        }
         _ => vec![path.to_path_buf()],
     };
     let stamps: Stamps = files
