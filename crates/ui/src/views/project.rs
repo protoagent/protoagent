@@ -329,12 +329,12 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 
 /// The `.lsum` tags of the launch settings: (text, risky). Mockup `renderLaunch`.
 pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
-    let claude = persist::claude_only(agent);
+    let caps = persist::agent_caps(agent);
     let mut v = Vec::new();
-    if claude && !o.model.is_empty() {
+    if caps.supports_model && !o.model.is_empty() {
         v.push((o.model.clone(), false));
     }
-    if claude {
+    if caps.permissions.is_some() {
         match o.perm {
             persist::Perm::Ask => {}
             persist::Perm::AcceptEdits => v.push(("accept edits".into(), false)),
@@ -344,13 +344,13 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
     if o.worktree {
         v.push(("worktree".into(), false));
     }
-    if claude && o.headless {
+    if caps.headless && o.headless {
         v.push(("feed".into(), false));
     }
     if !o.mem_max.trim().is_empty() {
         v.push((format!("RAM {}", o.mem_max.trim()), false));
     }
-    if claude && !o.prompt.trim().is_empty() {
+    if caps.user_prompt && !o.prompt.trim().is_empty() {
         v.push(("first message".into(), false));
     }
     if !o.extra_args.trim().is_empty() {

@@ -1,0 +1,225 @@
+//! Agent families and static domain capabilities.
+//!
+//! Each CLI agent family (`Claude`, `Agy`, `Opencode`, `Generic`) declares its CLI mechanics
+//! and capabilities in one place (`AgentCaps`). UI labels and model chips live in `protoagent-ui`,
+//! not here.
+
+use crate::profiles::{DetectKind, Profile};
+use serde::{Deserialize, Serialize};
+
+/// Known CLI agent families. Adding a variant causes the compiler to flag every match across
+/// `core`, `daemon`, `cli`, and `ui` that must decide how the new agent behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentKind {
+    Claude,
+    Agy,
+    Opencode,
+    Generic,
+}
+
+/// How an assignment's `prompt` is passed on the agent's command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptArg {
+    /// Agent does not accept an initial prompt on its command line.
+    None,
+    /// Positional argument before other args (Claude Code, `sh -c`).
+    Positional,
+    /// Flag followed by the prompt value (e.g. Agy `-i <prompt>`).
+    Flag(&'static str),
+}
+
+/// Permission mode flags supported by an agent CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionFlags {
+    /// Pair of tokens for accept-edits mode (e.g. `("--permission-mode", "acceptEdits")`).
+    pub accept_edits: (&'static str, &'static str),
+    /// Single token for bypass mode (e.g. `"--dangerously-skip-permissions"`).
+    pub bypass: &'static str,
+}
+
+/// Domain capabilities of an agent family. UI labels and chip lists live in `protoagent-ui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentCaps {
+    /// How `Assignment::prompt` is formatted in `cmd_suffix`.
+    pub prompt_arg: PromptArg,
+    /// Whether users can set a "First message" in the UI / roles / pipelines.
+    pub user_prompt: bool,
+    /// Permission mode flags, if the agent supports Ask / AcceptEdits / Bypass.
+    pub permissions: Option<PermissionFlags>,
+    /// Whether `--model <v>` is supported.
+    pub supports_model: bool,
+    /// Whether `--effort <v>` is supported.
+    pub supports_effort: bool,
+    /// Whether `protoagent new -a <agent>` defaults to bypass permissions.
+    pub default_bypass: bool,
+    /// Whether headless (`stream-json`) mode is supported.
+    pub headless: bool,
+    /// Whether pipeline steps can pass `--add-dir <run_dir>`.
+    pub pipeline_add_dir: bool,
+    /// Whether pipeline steps pass Claude's `--allowedTools`.
+    pub pipeline_allowed_tools: bool,
+    /// Whether the agent writes a transcript that Activity / extract can read.
+    pub has_transcript: bool,
+    /// Whether sessions of this agent can move between nodes (`moves.rs`).
+    pub movable: bool,
+    /// Whether the agent reports turns natively via OSC 7501.
+    pub osc7501_turns: bool,
+}
+
+const CLAUDE_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::Positional,
+    user_prompt: true,
+    permissions: Some(PermissionFlags {
+        accept_edits: ("--permission-mode", "acceptEdits"),
+        bypass: "--dangerously-skip-permissions",
+    }),
+    supports_model: true,
+    supports_effort: true,
+    default_bypass: true,
+    headless: true,
+    pipeline_add_dir: true,
+    pipeline_allowed_tools: true,
+    has_transcript: true,
+    movable: true,
+    osc7501_turns: false,
+};
+
+const AGY_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::Flag("-i"),
+    user_prompt: true,
+    permissions: Some(PermissionFlags {
+        accept_edits: ("--mode", "accept-edits"),
+        bypass: "--dangerously-skip-permissions",
+    }),
+    supports_model: true,
+    supports_effort: true,
+    default_bypass: true,
+    // Enabled in PR 3 once `agy -p --input-format stream-json` is wired up.
+    headless: false,
+    pipeline_add_dir: true,
+    pipeline_allowed_tools: false,
+    // Enabled in PR 2 once `activity::agy` and `extract` support agy transcripts.
+    has_transcript: false,
+    movable: false,
+    osc7501_turns: true,
+};
+
+const OPENCODE_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::None,
+    user_prompt: false,
+    permissions: None,
+    supports_model: false,
+    supports_effort: false,
+    default_bypass: false,
+    headless: false,
+    pipeline_add_dir: false,
+    pipeline_allowed_tools: false,
+    has_transcript: false,
+    movable: false,
+    osc7501_turns: false,
+};
+
+const GENERIC_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::None,
+    user_prompt: false,
+    permissions: None,
+    supports_model: false,
+    supports_effort: false,
+    default_bypass: false,
+    headless: false,
+    pipeline_add_dir: false,
+    pipeline_allowed_tools: false,
+    has_transcript: false,
+    movable: false,
+    osc7501_turns: false,
+};
+
+impl AgentKind {
+    /// Resolves the agent family from a profile or assignment name.
+    pub fn from_name(name: &str) -> Self {
+        if name.starts_with("claude") {
+            Self::Claude
+        } else if name == "agy" || name.starts_with("agy-") || name.starts_with("agy_") {
+            Self::Agy
+        } else if name.starts_with("opencode") {
+            Self::Opencode
+        } else {
+            Self::Generic
+        }
+    }
+
+    /// Resolves the agent family from a loaded [`Profile`].
+    pub fn for_profile(profile: &Profile) -> Self {
+        match profile.detect.kind {
+            DetectKind::FileGlob => Self::Claude,
+            DetectKind::Agy => Self::Agy,
+            DetectKind::Sqlite => Self::Opencode,
+            DetectKind::None => Self::from_name(&profile.name),
+        }
+    }
+
+    /// Static domain capabilities of this agent family.
+    pub const fn caps(self) -> &'static AgentCaps {
+        match self {
+            Self::Claude => &CLAUDE_CAPS,
+            Self::Agy => &AGY_CAPS,
+            Self::Opencode => &OPENCODE_CAPS,
+            Self::Generic => &GENERIC_CAPS,
+        }
+    }
+
+    /// How `Assignment::prompt` is placed on the command line for `agent` (special-casing `sh`,
+    /// which carries pipeline `run` commands via `Assignment::prompt` as a positional argument,
+    /// and an unset `""` agent in test fixtures).
+    pub fn prompt_arg_for(agent: &str) -> PromptArg {
+        if agent.is_empty() || agent == "sh" {
+            PromptArg::Positional
+        } else {
+            Self::from_name(agent).caps().prompt_arg
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_by_name_and_profile() {
+        assert_eq!(AgentKind::from_name("claude"), AgentKind::Claude);
+        assert_eq!(AgentKind::from_name("claude-work"), AgentKind::Claude);
+        assert_eq!(AgentKind::from_name("agy"), AgentKind::Agy);
+        assert_eq!(AgentKind::from_name("agy-fast"), AgentKind::Agy);
+        assert_eq!(AgentKind::from_name("opencode"), AgentKind::Opencode);
+        assert_eq!(AgentKind::from_name("shell"), AgentKind::Generic);
+        assert_eq!(AgentKind::from_name("sh"), AgentKind::Generic);
+        assert_eq!(AgentKind::from_name("agyle"), AgentKind::Generic);
+
+        assert_eq!(
+            AgentKind::for_profile(&Profile::builtin("claude").unwrap()),
+            AgentKind::Claude
+        );
+        assert_eq!(
+            AgentKind::for_profile(&Profile::builtin("agy").unwrap()),
+            AgentKind::Agy
+        );
+        assert_eq!(
+            AgentKind::for_profile(&Profile::builtin("opencode").unwrap()),
+            AgentKind::Opencode
+        );
+        assert_eq!(
+            AgentKind::for_profile(&Profile::builtin("shell").unwrap()),
+            AgentKind::Generic
+        );
+    }
+
+    #[test]
+    fn prompt_arg_handles_sh_separately_from_user_prompt() {
+        assert_eq!(AgentKind::prompt_arg_for("sh"), PromptArg::Positional);
+        assert!(!AgentKind::from_name("sh").caps().user_prompt);
+        assert_eq!(AgentKind::prompt_arg_for("claude"), PromptArg::Positional);
+        assert_eq!(AgentKind::prompt_arg_for("agy"), PromptArg::Flag("-i"));
+        assert_eq!(AgentKind::prompt_arg_for("opencode"), PromptArg::None);
+    }
+}

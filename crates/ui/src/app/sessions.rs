@@ -682,20 +682,21 @@ pub(crate) fn new_adhoc_session(
     agent: &str,
     opts: persist::LaunchOpts,
 ) -> anyhow::Result<(String, String)> {
+    let caps = persist::agent_caps(agent);
     let spec = protoagent_protocol::NewAssignment {
         name: format!("{agent}-{}", &protoagent_core::store::new_id()[..4]),
         unique_name: true,
         agent: agent.to_string(),
         adhoc: true,
         args: opts.args(agent),
-        prompt: if persist::claude_only(agent) {
+        prompt: if caps.user_prompt {
             opts.prompt
         } else {
             String::new()
         },
         worktree: opts.worktree,
         mem_max: opts.mem_max,
-        headless: opts.headless && persist::claude_only(agent),
+        headless: opts.headless && caps.headless,
         ..Default::default()
     };
     // OpenTerminal starts it right after (ensure + the id the daemon assigns)

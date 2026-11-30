@@ -36,6 +36,7 @@ pub struct Profile {
 pub enum DetectKind {
     Sqlite,
     FileGlob,
+    Agy,
     #[default]
     None,
 }
@@ -103,6 +104,20 @@ kind = "sqlite"
 db = "{opencode_db}"
 "#;
 
+pub const AGY_TOML: &str = r#"
+name = "agy"
+description = "Antigravity CLI"
+launch = "agy"
+resume = "agy --resume {session_id}"
+
+[env]
+AGY_CLI_OSC7501 = "on"
+
+[detect]
+kind = "agy"
+db = "{agy_db}"
+"#;
+
 /// A plain terminal: the user's login shell ($SHELL; launchd sets it for GUI apps too).
 /// Nothing to resume: a restart opens a fresh shell.
 pub const SHELL_TOML: &str = r#"
@@ -126,7 +141,7 @@ kind = "none"
 "#;
 
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 4] = ["claude", "opencode", "shell", "sh"];
+pub const BUILTIN: [&str; 5] = ["claude", "agy", "opencode", "shell", "sh"];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
 pub fn pickable(p: &Profile) -> bool {
@@ -137,6 +152,7 @@ impl Profile {
     pub fn builtin(name: &str) -> Option<Profile> {
         let toml = match name {
             "claude" => CLAUDE_TOML,
+            "agy" => AGY_TOML,
             "opencode" => OPENCODE_TOML,
             "shell" => SHELL_TOML,
             "sh" => SH_TOML,
@@ -151,10 +167,15 @@ impl Profile {
         for v in [&mut self.launch, &mut self.resume] {
             *v = expand_tilde(v);
         }
-        self.detect.db = expand_tilde(&self.detect.db).replace(
-            "{opencode_db}",
-            &crate::paths::opencode_db_path().to_string_lossy(),
-        );
+        self.detect.db = expand_tilde(&self.detect.db)
+            .replace(
+                "{opencode_db}",
+                &crate::paths::opencode_db_path().to_string_lossy(),
+            )
+            .replace(
+                "{agy_db}",
+                &crate::paths::agy_summaries_db_path().to_string_lossy(),
+            );
         self.detect.dir = expand_tilde(&self.detect.dir);
         self.detect.dir = self
             .detect
@@ -178,7 +199,7 @@ impl Profile {
                     bail!("profile {}: file-glob detect requires dir", self.name);
                 }
             }
-            DetectKind::Sqlite => {
+            DetectKind::Sqlite | DetectKind::Agy => {
                 if self.detect.db.is_empty() {
                     bail!("profile {}: sqlite detect requires db", self.name);
                 }

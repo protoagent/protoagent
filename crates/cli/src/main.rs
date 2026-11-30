@@ -702,14 +702,14 @@ fn new(
         }
     } else {
         let name = name.unwrap_or_else(|| format!("{agent}-{short}"));
+        let caps = protoagent_core::agent::AgentKind::from_name(&agent).caps();
         protoagent_protocol::NewAssignment {
             name,
             agent: agent.clone(),
-            // как в UI по умолчанию: claude без запросов разрешений
-            args: if agent.starts_with("claude") {
-                vec![protoagent_core::client::daemon::SKIP_PERMISSIONS.into()]
-            } else {
-                Vec::new()
+            // как в UI по умолчанию: claude/agy без запросов разрешений
+            args: match caps.permissions.filter(|_| caps.default_bypass) {
+                Some(p) => vec![p.bypass.into()],
+                None => Vec::new(),
             },
             worktree,
             ..Default::default()

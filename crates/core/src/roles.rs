@@ -29,21 +29,24 @@ pub struct Role {
     pub last_run_at: String,
 }
 
-/// Model, effort, permissions and the first message exist for claude only.
+/// Whether `agent` is a Claude profile (kept for callers not yet migrated to `AgentCaps`).
 pub fn claude_only(agent: &str) -> bool {
     agent.starts_with("claude")
 }
 
 impl Role {
-    /// The assignment a start of this role creates. Only claude takes a prompt on its command
-    /// line: opencode would read it as a project directory.
+    /// The assignment a start of this role creates. Only agents with `user_prompt` take a prompt
+    /// on their command line: opencode would read it as a project directory.
     pub fn assignment(&self) -> NewAssignment {
         NewAssignment {
             name: self.name.clone(),
             unique_name: true,
             agent: self.agent.clone(),
             args: self.args.clone(),
-            prompt: if claude_only(&self.agent) {
+            prompt: if crate::agent::AgentKind::from_name(&self.agent)
+                .caps()
+                .user_prompt
+            {
                 self.prompt.clone()
             } else {
                 String::new()

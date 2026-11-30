@@ -107,6 +107,34 @@ pub fn opencode_db_path() -> PathBuf {
         .join("opencode.db")
 }
 
+/// Antigravity CLI (`agy`) data directory (`~/.gemini/antigravity-cli`).
+pub fn agy_data_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    Path::new(&home).join(".gemini").join("antigravity-cli")
+}
+
+/// Antigravity CLI conversation summaries SQLite database.
+pub fn agy_summaries_db_path() -> PathBuf {
+    agy_data_dir().join("conversation_summaries.db")
+}
+
+/// Per-conversation SQLite database of an `agy` session (`conversations/<id>.db`).
+pub fn agy_conversation_db_path(id: &str) -> PathBuf {
+    agy_data_dir()
+        .join("conversations")
+        .join(format!("{id}.db"))
+}
+
+/// Transcript JSONL of an `agy` session (`brain/<id>/.system_generated/logs/transcript.jsonl`).
+pub fn agy_transcript_path(id: &str) -> PathBuf {
+    agy_data_dir()
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
 /// Атомарная запись файла (tmp + rename).
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {

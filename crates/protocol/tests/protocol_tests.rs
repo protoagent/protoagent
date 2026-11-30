@@ -83,6 +83,9 @@ fn foreign_session_markers() {
         "AI_AGENT",
         "TERM_PROGRAM",
         "WARP_CLIENT_VERSION",
+        "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_LS_ADDRESS",
     ] {
         assert!(f(k), "{k}");
     }

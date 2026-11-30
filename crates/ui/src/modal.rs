@@ -840,10 +840,10 @@ fn role_drawer<'a>(
                                 selection: LINE_2,
                             }),
                         t(
-                            if crate::persist::claude_only(&f.agent) {
+                            if crate::persist::agent_caps(&f.agent).user_prompt {
                                 "Sent as the first message when a session starts from this role."
                             } else {
-                                "Only claude takes a first message: this agent starts without it."
+                                "This agent does not take a first message on the command line."
                             },
                             T_META,
                             FG_3
@@ -862,11 +862,7 @@ fn role_drawer<'a>(
                     "Memory limit",
                     line("no limit — 4G, 512M", &f.mem, |x| Msg::Role(RoleMsg::Mem(x))).into()
                 ),
-                if crate::persist::claude_only(&f.agent) {
-                    claude_fields(&f.launch, |x| Msg::Role(RoleMsg::Launch(x)), field)
-                } else {
-                    column![].into()
-                },
+                agent_fields(&f.agent, &f.launch, |x| Msg::Role(RoleMsg::Launch(x)), field),
                 field(
                     "Extra arguments",
                     line("--add-dir ../shared", &f.launch.extra_args, |x| Msg::Role(RoleMsg::Extra(x)))
@@ -918,13 +914,37 @@ fn launch_chips<'a>(
     r.into()
 }
 
+/// Model chips for an agent family (UI-owned labels; domain flags stay in `protoagent_core`).
+fn model_chips(kind: crate::persist::AgentKind) -> &'static [(&'static str, &'static str)] {
+    use crate::persist::AgentKind;
+    match kind {
+        AgentKind::Claude => &[
+            ("", "Default"),
+            ("opus", "Opus"),
+            ("sonnet", "Sonnet"),
+            ("haiku", "Haiku"),
+            ("fable", "Fable"),
+        ],
+        AgentKind::Agy => &[
+            ("", "Default"),
+            ("pro", "Pro"),
+            ("flash", "Flash"),
+            ("flash_lite", "Flash Lite"),
+        ],
+        AgentKind::Opencode | AgentKind::Generic => &[],
+    }
+}
+
 /// Model, effort and permissions: the launch popover and the role editor.
-fn claude_fields<'a>(
+fn agent_fields<'a>(
+    agent: &str,
     launch: &crate::persist::LaunchOpts,
     on: fn(crate::persist::LaunchOpts) -> Msg,
     field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
 ) -> Element<'a, Msg> {
-    use crate::persist::Perm;
+    use crate::persist::{AgentKind, Perm};
+    let kind = AgentKind::from_name(agent);
+    let caps = kind.caps();
     let chips = |opts: &[(&'static str, &'static str)], cur: &str, set| {
         launch_chips(launch, opts, cur, set, on)
     };
@@ -933,23 +953,16 @@ fn claude_fields<'a>(
         Perm::AcceptEdits => "edits",
         Perm::Bypass => "bypass",
     };
-    column![]
-        .spacing(SP3)
-        .push(field(
+    let mut c = column![].spacing(SP3);
+    let models = model_chips(kind);
+    if caps.supports_model && !models.is_empty() {
+        c = c.push(field(
             "Model",
-            chips(
-                &[
-                    ("", "Default"),
-                    ("opus", "Opus"),
-                    ("sonnet", "Sonnet"),
-                    ("haiku", "Haiku"),
-                    ("fable", "Fable"),
-                ],
-                &launch.model,
-                |o, v| o.model = v,
-            ),
-        ))
-        .push(field(
+            chips(models, &launch.model, |o, v| o.model = v),
+        ));
+    }
+    if caps.supports_effort {
+        c = c.push(field(
             "Effort",
             chips(
                 &[
@@ -963,8 +976,10 @@ fn claude_fields<'a>(
                 &launch.effort,
                 |o, v| o.effort = v,
             ),
-        ))
-        .push(field(
+        ));
+    }
+    if caps.permissions.is_some() {
+        c = c.push(field(
             "Permissions",
             chips(
                 &[
@@ -981,11 +996,12 @@ fn claude_fields<'a>(
                     }
                 },
             ),
-        ))
-        .into()
+        ));
+    }
+    c.into()
 }
 
-/// The `.lspop` of the mockup. Model, effort, permissions and the first message are claude's.
+/// The `.lspop` of the mockup.
 fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<'a, Msg> {
     use crate::persist::LaunchOpts as O;
     use components::{label, Kind as Btn};
@@ -1014,9 +1030,11 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
             })
     };
 
+    let caps = crate::persist::agent_caps(agent);
     let mut c: Column<'a, Msg> = column![].spacing(SP3);
-    if crate::persist::claude_only(agent) {
-        c = c.push(claude_fields(
+    if caps.supports_model || caps.supports_effort || caps.permissions.is_some() {
+        c = c.push(agent_fields(
+            agent,
             launch,
             |m| Msg::View(ViewMsg::SetLaunch(m)),
             field,
@@ -1034,7 +1052,7 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
             |o, v| o.worktree = v == "worktree",
         ),
     ));
-    if crate::persist::claude_only(agent) {
+    if caps.headless {
         c = c.push(field(
             "View",
             chips(
@@ -1050,7 +1068,7 @@ fn launch_body<'a>(launch: &crate::persist::LaunchOpts, agent: &str) -> Element<
         limit = limit.push(t("Use a size such as 4G or 512M", T_META, FG_3));
     }
     c = c.push(field("Memory limit", limit.into()));
-    if crate::persist::claude_only(agent) {
+    if caps.user_prompt {
         c = c.push(field(
             "First message",
             entry(
