@@ -349,6 +349,18 @@ pub fn avatar<'a, M: 'a>(who: &str) -> Element<'a, M> {
 /// search (magnifying glass) glyph
 pub const ICON_SEARCH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><path d="m21 21-4.3-4.3"/></svg>"##;
 
+/// play (start role / run) glyph
+pub const ICON_PLAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="6.5 4.5 19.5 12 6.5 19.5 6.5 4.5"/></svg>"##;
+
+/// arrow right (jump to live role session) glyph
+pub const ICON_ARROW_RIGHT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>"##;
+
+/// edit pencil glyph
+pub const ICON_EDIT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z"/></svg>"##;
+
+/// gate / human approval glyph for pipeline nodes
+pub const ICON_GATE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.8c0 1.4-2.4 1.8-2.4 3.1"/><circle cx="12" cy="16.6" r="1.0" fill="#fff" stroke="none"/></svg>"##;
+
 /// brand glyph (monochrome |> prompt mark, inspired by packaging/protoagent.svg)
 pub const ICON_BRAND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="4" y="4.5" width="3.2" height="15" rx="1.4" fill="#fff"/><path d="M11.2 7.8 17.4 12l-6.2 4.2" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 

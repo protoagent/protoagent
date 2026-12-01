@@ -4,13 +4,13 @@
 
 use super::primitives::surface;
 use super::state::{state_mark, state_word};
-use super::text::{fit, semi, t};
+use super::text::{fit, t};
 use crate::model::SessionState;
 use crate::pipeline_view::{graph_height, node_x, Arc, Look, NodeKind, NodeView, NODE_GAP};
 use crate::pipeline_view::{NODE_H, NODE_W};
 use crate::theme::{
-    CANVAS, DECOR, ERR, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, RAISED, RUN, R_L, R_S, SANS,
-    SANS_SEMI, SP1, SP2, SP3, SP_S, T_BODY, T_META, WAIT,
+    CANVAS, DECOR, ERR, FG, FG_2, FG_3, LINE, LINE_2, MONO, RAISED, RUN, R_L, SANS, SANS_SEMI, SP1,
+    SP2, SP3, SP_S, T_BODY, T_META, WAIT,
 };
 use iced::widget::{button, canvas, column, container, row, space, stack};
 use iced::{mouse, Alignment, Background, Border, Element, Length, Point, Rectangle};
@@ -158,21 +158,20 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         .into()
 }
 
-/// The glyph slot: the agent glyph as `primitives::ag`, `$` for a command, `?` for a gate;
+/// The glyph slot: the agent glyph as `primitives::ag`, shell for a command, gate SVG for a gate;
 /// a pending step's glyph steps back.
 fn glyph<'a, M: 'a>(kind: &NodeKind, pending: bool) -> Element<'a, M> {
-    let fg = if pending { FG_3 } else { FG };
-    let inner = match kind {
-        NodeKind::Agent(a) if a == "opencode" => t("oc", 9.0, fg).font(MONO_SEMI),
-        NodeKind::Agent(_) => semi("✻", T_META, fg),
-        NodeKind::Run => semi("$", T_META, fg).font(MONO_SEMI),
-        NodeKind::Gate => semi("?", T_META, fg).font(MONO_SEMI),
-    };
-    let bg = if pending { LINE } else { LINE_2 };
-    container(inner)
+    match kind {
+        NodeKind::Agent(a) => super::primitives::ag(a),
+        NodeKind::Run => super::primitives::ag("shell"),
+        NodeKind::Gate => container(super::primitives::icon(
+            super::primitives::ICON_GATE,
+            14.0,
+            if pending { FG_3 } else { FG_2 },
+        ))
         .center(18)
-        .style(move |_| surface(bg, bg, R_S))
-        .into()
+        .into(),
+    }
 }
 
 /// Edges between the nodes and the loop-back arcs below them; neutral colours only.

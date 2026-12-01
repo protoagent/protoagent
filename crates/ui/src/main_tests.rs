@@ -1239,4 +1239,34 @@ mod snapshots {
         app.screen = Screen::Project(p);
         check("icons-showcase", &app);
     }
+
+    /// The project's Roles tab on the fixture's real roles.
+    #[test]
+    fn project_roles() {
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        app.project_tab = ProjectTab::Roles;
+        app.screen = Screen::Project(p);
+        check("project-roles", &app);
+    }
+
+    /// The project's Pipelines tab using the real pipeline run fixture.
+    #[test]
+    fn project_pipelines() {
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/pipeline/run-running.json");
+        let text = std::fs::read_to_string(&path).expect("run-running.json fixture exists");
+        let run: protoagent_core::pipeline::Run =
+            serde_json::from_str(&text).expect("run-running.json parses");
+        let name = run.pipeline.name.clone();
+        if let Some(st) = app.states.get_mut(&p) {
+            st.pipelines = vec![(name, Ok(run.pipeline.clone()))];
+            st.runs = vec![run];
+        }
+        app.project_tab = ProjectTab::Pipelines;
+        app.screen = Screen::Project(p);
+        check("project-pipelines", &app);
+    }
 }
