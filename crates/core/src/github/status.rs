@@ -228,6 +228,9 @@ fn from_node(raw: Node) -> Option<Status> {
         Some("CHANGES_REQUESTED") if asked_again => Some(Review::Required),
         Some("CHANGES_REQUESTED") => Some(Review::ChangesRequested),
         Some("REVIEW_REQUIRED") => Some(Review::Required),
+        // no required reviews on the branch: GitHub gives no decision, the reviews decide
+        _ if changes > 0 => Some(Review::ChangesRequested),
+        _ if approvals > 0 => Some(Review::Approved),
         _ => None,
     };
     Some(Status {
@@ -449,6 +452,21 @@ pub(super) mod tests {
         let not_asked = j.replace(r#"Reviewer":{"login":"c"}"#, r#"Reviewer":{"login":"d"}"#);
         let s = parse(&not_asked).expect("valid");
         assert_eq!((s.review, s.changes), (Some(Review::ChangesRequested), 1));
+    }
+
+    #[test]
+    fn no_decision_falls_back_to_reviews() {
+        // a repo without required reviews: reviewDecision is null even when approved
+        let j = r#"{"state":"OPEN","reviewDecision":null,"latestReviews":{"nodes":[
+            {"author":{"login":"a"},"state":"APPROVED"}]}}"#;
+        assert_eq!(parse(j).expect("valid").review, Some(Review::Approved));
+        let changes = j.replace("APPROVED", "CHANGES_REQUESTED");
+        assert_eq!(
+            parse(&changes).expect("valid").review,
+            Some(Review::ChangesRequested)
+        );
+        let none = j.replace("APPROVED", "COMMENTED");
+        assert_eq!(parse(&none).expect("valid").review, None);
     }
 
     #[test]
