@@ -120,8 +120,13 @@ pub fn linear_view(i: &protoagent_core::linear::Issue) -> LinearView {
 /// A PR row from its GitHub status; None for a closed PR (no row state of its own, as in
 /// `PrState::from_group`).
 pub fn pr_view(s: &Status) -> Option<PrView> {
+    (s.state != State::Closed).then(|| pr_row_view(s))
+}
+
+/// Any PR as a row, a closed one included (`closed` set, review state unused).
+pub fn pr_row_view(s: &Status) -> PrView {
     let review = match s.state {
-        State::Closed => return None,
+        State::Closed => PrState::ReviewRequired,
         State::Merged => PrState::Merged,
         State::Draft => PrState::Draft,
         State::Open => match s.review {
@@ -144,7 +149,7 @@ pub fn pr_view(s: &Status) -> Option<PrView> {
             .max_by(|x, y| x.submitted_at.cmp(&y.submitted_at))
             .map_or_else(String::new, |r| r.author.clone())
     });
-    Some(PrView {
+    PrView {
         number: sat(s.number),
         title: s.title.clone(),
         review,
@@ -155,7 +160,8 @@ pub fn pr_view(s: &Status) -> Option<PrView> {
         author: s.author.clone(),
         reviewer,
         comments: sat(s.comments),
-    })
+        closed: s.state == State::Closed,
+    }
 }
 
 /// Merge is the row's action but GitHub does not call the PR mergeable.

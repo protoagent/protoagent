@@ -12,8 +12,7 @@ pub(in crate::views) const ORDER: [PrState; 5] = [
     PrState::Draft,
 ];
 
-/// A labelled list of PRs outside the groups; a closed PR has no `PrView` state, so its row
-/// says so in text.
+/// A labelled list of PRs outside the groups; a closed PR gets the same row in the closed style.
 pub(super) fn pr_section<'a>(
     col: Column<'a, Msg>,
     name: &str,
@@ -36,16 +35,15 @@ pub(super) fn pr_section<'a>(
                 Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
                 adapt::pr_action(&v, x.st, session),
             ),
-            None => link_row(
-                "⌥",
-                x.st.title.clone(),
-                Some(format!(
-                    "#{} · closed {} · by {}",
-                    x.st.number,
-                    ago_phrase(&data::ago(&x.st.updated_at)),
-                    x.st.author
-                )),
-                &x.st.url,
+            None => pr_row(
+                &adapt::pr_row_view(x.st),
+                PrOpt {
+                    narrow: true,
+                    no_action: true,
+                    ..Default::default()
+                },
+                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
+                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
             ),
         })
         .collect();
