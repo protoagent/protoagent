@@ -44,6 +44,7 @@ impl Pr {
             author: ME.into(),
             reviewer: self.who.into(),
             comments: self.comments,
+            closed: false,
         }
     }
 }

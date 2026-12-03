@@ -20,6 +20,7 @@ pub fn oct_path(name: &str) -> &'static str {
         "pr" => "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z",
         "merged" => "M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z",
         "draft" => "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z",
+        "pr-closed" => "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 5.5a.75.75 0 0 1 .75.75v3.378a2.251 2.251 0 1 1-1.5 0V7.25a.75.75 0 0 1 .75-.75Zm-2.03-5.273a.75.75 0 0 1 1.06 0l.97.97.97-.97a.748.748 0 0 1 1.265.332.75.75 0 0 1-.205.729l-.97.97.97.97a.751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-.97-.97-.97.97a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l.97-.97-.97-.97a.75.75 0 0 1 0-1.06ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z",
         "check" => "M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z",
         "x" => "M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z",
         "diff" => "M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z",
@@ -92,6 +93,8 @@ pub struct PrView {
     /// reviewer whose avatar shows on the right; empty = none
     pub reviewer: String,
     pub comments: u32,
+    /// closed without merging: the row shows the closed icon and no review state
+    pub closed: bool,
 }
 
 impl PrView {
@@ -120,6 +123,7 @@ fn meta_text(p: &PrView, narrow: bool, has_review: bool) -> String {
     let when = ago_phrase(&p.age);
     if narrow {
         let state = match p.review {
+            _ if p.closed => " · closed",
             PrState::Merged => " · merged",
             _ if has_review => "",
             _ => " · open",
@@ -129,6 +133,7 @@ fn meta_text(p: &PrView, narrow: bool, has_review: bool) -> String {
             .to_string();
     }
     let who = match p.review {
+        _ if p.closed => format!(" by {} · closed", p.author),
         PrState::Merged => format!(" by {} · merged", p.author),
         _ => format!(" by {}", p.author),
     };
@@ -338,12 +343,17 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     if let Some(ci) = ci_icon(p.ci) {
         title = title.push(ci);
     }
-    let has_review = review::<M>(p.review).is_some();
+    let rv = if p.closed {
+        None
+    } else {
+        review::<M>(p.review)
+    };
+    let has_review = rv.is_some();
     let meta_txt = meta_text(p, o.narrow, has_review);
     let mut meta = row![].spacing(SP2).align_y(Alignment::Center);
     if o.narrow {
         // whole tokens, each its own wrap unit: the number never goes past the edge (F-04)
-        if let Some(r) = review(p.review) {
+        if let Some(r) = rv {
             meta = meta.push(row![r, t("·", T_META, FG_3)].spacing(SP1));
         }
         meta = meta.push(t(meta_txt, T_META, FG_3));
@@ -366,7 +376,7 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     } else {
         // whole wrap units without leading separators so wrapped lines start cleanly
         meta = meta.push(t(meta_txt, T_META, FG_3));
-        if let Some(r) = review(p.review) {
+        if let Some(r) = rv {
             meta = meta.push(r);
         }
         if o.diff {
@@ -386,7 +396,7 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
     if !p.reviewer.is_empty() && !o.narrow {
         right = right.push(avatar(&p.reviewer));
     }
-    if let Some((a, _)) = p.state().action().filter(|_| !o.no_action) {
+    if let Some((a, _)) = p.state().action().filter(|_| !o.no_action && !p.closed) {
         let b = btn(a, Kind::Normal, true, None, action);
         right = right.push(if o.action_off {
             b.on_press_maybe(None)
@@ -394,7 +404,12 @@ pub fn pr_row<'a, M: Clone + 'a>(p: &PrView, o: PrOpt, press: M, action: M) -> E
             b
         });
     }
-    let icon = container(pr_icon(p.review)).padding(Padding {
+    let icon = if p.closed {
+        oi("pr-closed", GH_CLOSED, ICON_L)
+    } else {
+        pr_icon(p.review)
+    };
+    let icon = container(icon).padding(Padding {
         top: 1.0,
         ..Padding::ZERO
     });
@@ -572,6 +587,7 @@ mod tests {
             author: "mike".into(),
             reviewer: String::new(),
             comments: 0,
+            closed: false,
         }
     }
 
