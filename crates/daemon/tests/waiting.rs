@@ -165,14 +165,17 @@ fn osc7501_probe_and_status_drive_turn_state() {
     std::fs::create_dir_all(&agents).unwrap();
     // Sends OSC 7501 probe, reads the daemon's capability reply, then echoes each input word
     // as an OSC 7501 state transition.
+    // dd reads the whole reply (a leftover would join the next line), and probe.txt appears
+    // only after the tty is back in line mode, so the test types into line mode
+    let reply_len = protoagent_core::extract::OSC7501_REPLY.len();
     std::fs::write(
         agents.join("osc7501.toml"),
-        r#"name = "osc7501"
-launch = '''stty raw -echo 2>/dev/null || true; printf '\033]7501;?\007'; dd bs=1 count=16 of=probe.txt 2>/dev/null; stty -raw 2>/dev/null || true; while read l; do case "$l" in work) printf '\033]7501;state=working\007' ;; block) printf '\033]7501;state=blocked:kind=permission:msg=QWxsb3cgZGVwbG95Pw==\007' ;; done) printf '\033]7501;state=done\007' ;; esac; done'''
+        format!(r#"name = "osc7501"
+launch = '''stty raw -echo 2>/dev/null || true; printf '\033]7501;?\007'; dd bs=1 count={reply_len} of=probe.tmp 2>/dev/null; stty -raw 2>/dev/null || true; mv probe.tmp probe.txt; while read l; do case "$l" in work) printf '\033]7501;state=working\007' ;; block) printf '\033]7501;state=blocked:kind=permission:msg=QWxsb3cgZGVwbG95Pw==\007' ;; done) printf '\033]7501;state=done\007' ;; esac; done'''
 
 [detect]
 kind = "none"
-"#,
+"#),
     )
     .unwrap();
 
@@ -204,7 +207,7 @@ kind = "none"
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(b) = std::fs::read(workdir.join("probe.txt")) {
-            if b.len() >= 16 {
+            if b.len() >= reply_len {
                 let s = String::from_utf8_lossy(&b);
                 assert!(
                     s.contains("7501;?:states="),
