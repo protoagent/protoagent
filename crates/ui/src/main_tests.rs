@@ -709,6 +709,22 @@ mod snapshots {
         );
     }
 
+    /// A headless Claude session's feed: the recorded sessions of `core`'s feed fixture, then
+    /// an Edit with its diff and a question still waiting for its answer.
+    #[test]
+    fn feed_pane() {
+        let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
+        let edit = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
+{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
+"#;
+        {
+            let mut s = t.shared.lock().unwrap();
+            s.feed(include_str!("../../core/tests/fixtures/feed.jsonl").as_bytes());
+            s.feed(edit.as_bytes());
+        }
+        check_el("feed-pane", (900.0, 1400.0), views::feed::feed_pane(&t));
+    }
+
     /// The rail's session menu: Open to the right / below on top.
     #[test]
     fn rail_menu() {

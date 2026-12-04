@@ -455,7 +455,9 @@ impl App {
         if let Some(h) = self.key_hit(&key, &typed, m, latin.as_ref()) {
             return self.action_msg(h).map_or(Task::none(), Task::done);
         }
-        if ctx == Ctx::Terminal {
+        // a feed pane takes text in its input line; raw keys would corrupt the agent's stdin
+        let feed = self.ws.focused_key().is_some_and(|k| self.shows_feed(k));
+        if ctx == Ctx::Terminal && !feed {
             // the app's modifiers (Ctrl Shift on Linux, Cmd): unbound chords are not typed either
             if self.keys.reserved(m) {
                 return Task::none();

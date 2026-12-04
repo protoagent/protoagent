@@ -23,12 +23,49 @@ pub enum TermMsg {
     Copy,
     /// второй шаг отправки из редактора: Enter отдельной записью
     SendRaw(SessionKey, Vec<u8>),
+    /// the feed's input line changed
+    FeedDraft(SessionKey, String),
+    /// the feed's input line goes to the agent as its next message
+    FeedSend(SessionKey),
+    /// a permission question answered from the feed: request id, the CLI's answer object
+    FeedAnswer(SessionKey, String, serde_json::Value),
 }
 
 impl App {
     pub(crate) fn handle_term(&mut self, msg: TermMsg) -> Task<Msg> {
         match msg {
             TermMsg::Output(_) => Task::none(),
+            TermMsg::FeedDraft(session, s) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.draft = s;
+                }
+                Task::none()
+            }
+            TermMsg::FeedSend(session) => {
+                let Some(t) = self.ws.terms.get_mut(&session) else {
+                    return Task::none();
+                };
+                let text = std::mem::take(&mut t.draft);
+                if !text.trim().is_empty() {
+                    let line =
+                        protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);
+                    term_cmd(&session, TermCmd::Input(line.into_bytes()));
+                }
+                Task::none()
+            }
+            TermMsg::FeedAnswer(session, request_id, response) => {
+                let d = Daemon::for_node(&session.node);
+                let id = session.id.clone();
+                perform(
+                    move || d.with_conn(|c| c.answer_permission(&id, &request_id, response)),
+                    move |r| {
+                        let r = r
+                            .map(|_| String::new())
+                            .map_err(|e| format!("answer: {e:#}"));
+                        Msg::Done(r, Some(session))
+                    },
+                )
+            }
             TermMsg::TailEnd(session) => {
                 let Some(t) = self.ws.terms.get(&session) else {
                     return Task::none();

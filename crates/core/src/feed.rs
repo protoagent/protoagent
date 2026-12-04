@@ -191,3 +191,49 @@ fn content_text(v: &Value) -> String {
         _ => String::new(),
     }
 }
+
+/// What a file tool changes, as diff lines (`'-'` removed, `'+'` added): Edit and MultiEdit
+/// show each `old_string` against its `new_string`, Write its whole content as added. Other
+/// tools give nothing.
+/// shortcut: whole strings, not a line diff (unchanged lines inside an edit show as -/+);
+/// use a diff crate if edits with long shared context turn out hard to read.
+pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
+    let pair = |e: &Value| {
+        let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
+        (s("old_string"), s("new_string"))
+    };
+    let edits: Vec<(String, String)> = match tool {
+        "Edit" => vec![pair(input)],
+        "MultiEdit" => input["edits"].as_array().into_iter().flatten().map(pair).collect(),
+        "Write" => vec![(
+            String::new(),
+            input["content"].as_str().unwrap_or_default().to_string(),
+        )],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (old, new) in edits {
+        out.extend(old.lines().map(|l| ('-', l.to_string())));
+        out.extend(new.lines().map(|l| ('+', l.to_string())));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_tools_give_diff_lines() {
+        let edit = serde_json::json!({"old_string": "a\nb", "new_string": "c"});
+        assert_eq!(
+            diff_lines("Edit", &edit),
+            [('-', "a".into()), ('-', "b".into()), ('+', "c".into())]
+        );
+        let multi = serde_json::json!({"edits": [edit, {"old_string": "x", "new_string": "y"}]});
+        assert_eq!(diff_lines("MultiEdit", &multi).len(), 5);
+        let write = serde_json::json!({"content": "hi\n"});
+        assert_eq!(diff_lines("Write", &write), [('+', "hi".into())]);
+        assert!(diff_lines("Bash", &serde_json::json!({"command": "ls"})).is_empty());
+    }
+}

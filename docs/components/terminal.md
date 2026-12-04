@@ -94,3 +94,14 @@ Synchronized output (DEC 2026): BSU…ESU применяется целиком;
 - Снимок экрана демона → replay (`daemon/screen.rs`).
 - Perf-тест (500МБ вывода `yes`-подобного агента) — не автоматизирован.
 - Ручная приёмка M4: opencode/claude полный цикл (PLAN DoD).
+
+## Лента headless-сессии
+
+Панель headless-сессии Claude (`App::shows_feed`: `Assignment.headless` и агент Claude) рисует
+`views/feed.rs` вместо сетки. Байты идут тем же воркером; `TermShared::feed` собирает из целых
+строк, начинающихся с `{`, `core::feed::Feed` (для любой панели, поэтому лента цела и после
+переподключения; `reset` очищает её вместе с сеткой). Сырые клавиши в такую панель не идут
+(`handle_key`): ввод — строка внизу, Enter шлёт сообщение одной строкой NDJSON через
+`TermCmd::Input`. Карточка вопроса: Allow (`updatedInput` как есть), Always (плюс
+`permission_suggestions` CLI без изменений, под кнопками сказано, что сохранится), Deny — всё
+через `Request::AnswerPermission`. Отвеченный или отменённый вопрос — одна тихая строка.

@@ -14,6 +14,8 @@ pub struct TermScreen {
     pub session: SessionKey,
     pub shared: Arc<Mutex<TermShared>>,
     pub conn: Conn,
+    /// the next message of a headless session's feed, as typed
+    pub draft: String,
 }
 
 impl TermScreen {
@@ -23,6 +25,7 @@ impl TermScreen {
             session,
             shared: Arc::new(Mutex::new(TermShared::new(80, 24))),
             conn: Conn::Connecting,
+            draft: String::new(),
         }
     }
 }
