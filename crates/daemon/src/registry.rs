@@ -73,6 +73,9 @@ pub struct Session {
     pub detect_dir: String,
     /// headless stream-json session over pipes: output is NDJSON, not VT100 terminal bytes
     pub headless: bool,
+    /// `can_use_tool` request ids the headless agent waits on: each is answered once, and a
+    /// cancelled one is not answered at all
+    pub asks: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Session {
@@ -117,6 +120,7 @@ impl Session {
             loop_scan: Mutex::new(None),
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
+            asks: Mutex::default(),
             turn: Mutex::new({
                 let mut t = Turn::default();
                 if running {

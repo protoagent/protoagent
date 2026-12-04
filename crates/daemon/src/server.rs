@@ -303,6 +303,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             wrap_ok(r)
         }
         Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
+        Request::AnswerPermission {
+            name,
+            request_id,
+            response,
+        } => wrap_ok(manager.answer_permission(&name, &request_id, response)),
         Request::Notify {
             name,
             kind,

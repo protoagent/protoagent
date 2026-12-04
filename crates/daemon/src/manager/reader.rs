@@ -57,6 +57,10 @@ enum HeadlessEvent {
     Init(String),
     TurnStart,
     TurnEnd(String),
+    /// `can_use_tool`: the request id and the tool's name
+    Ask(String, String),
+    /// `control_cancel_request`: the CLI withdrew that question
+    Cancel(String),
 }
 
 fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> {
@@ -93,6 +97,18 @@ fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> 
             .filter(|s| !s.is_empty())
             .map(|s| HeadlessEvent::Init(s.to_string())),
         Some("user" | "assistant" | "stream_event") => Some(HeadlessEvent::TurnStart),
+        Some("control_request") if v["request"]["subtype"] == "can_use_tool" => {
+            Some(HeadlessEvent::Ask(
+                v["request_id"].as_str()?.to_string(),
+                v["request"]["tool_name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ))
+        }
+        Some("control_cancel_request") => {
+            Some(HeadlessEvent::Cancel(v["request_id"].as_str()?.to_string()))
+        }
         Some("result") => {
             let msg = v["result"]
                 .as_str()
@@ -260,6 +276,16 @@ impl Manager {
                                                 );
                                                 reg.notify();
                                             }
+                                        }
+                                        HeadlessEvent::Ask(id, tool) => {
+                                            session.asks.lock().unwrap().insert(id);
+                                            let msg = format!("Allow {tool}?");
+                                            if session.on_turn(Event::Prompt(Asker::Main, msg)) {
+                                                reg.notify();
+                                            }
+                                        }
+                                        HeadlessEvent::Cancel(id) => {
+                                            session.asks.lock().unwrap().remove(&id);
                                         }
                                         HeadlessEvent::TurnEnd(msg) => {
                                             if session.on_turn(Event::TurnEnd(msg)) {
@@ -453,6 +479,22 @@ mod tests {
         };
         assert_eq!(&*got, line);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn headless_stream_scanner_sees_questions_and_their_cancel() {
+        let mut claude = HeadlessStreamScanner::new(true);
+        assert_eq!(
+            claude.feed(
+                b"{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\"}}\n\
+                  {\"type\":\"control_request\",\"request_id\":\"r2\",\"request\":{\"subtype\":\"other\"}}\n\
+                  {\"type\":\"control_cancel_request\",\"request_id\":\"r1\"}\n"
+            ),
+            vec![
+                HeadlessEvent::Ask("r1".into(), "Bash".into()),
+                HeadlessEvent::Cancel("r1".into()),
+            ]
+        );
     }
 
     #[test]

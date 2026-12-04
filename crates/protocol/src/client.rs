@@ -364,6 +364,21 @@ impl Connection {
         Ok(())
     }
 
+    /// Answers a headless agent's `can_use_tool` question (see `Request::AnswerPermission`).
+    pub fn answer_permission(
+        &mut self,
+        name: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> Result<()> {
+        self.call(&Request::AnswerPermission {
+            name: name.into(),
+            request_id: request_id.into(),
+            response,
+        })?;
+        Ok(())
+    }
+
     /// Resizes the session's PTY.
     pub fn resize(&mut self, name: &str, cols: u16, rows: u16) -> Result<()> {
         self.call(&Request::Resize {

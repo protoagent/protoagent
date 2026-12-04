@@ -352,6 +352,34 @@ impl Manager {
         Ok(())
     }
 
+    /// Writes the answer to a pending `can_use_tool` question to the agent's stdin, once. A
+    /// question already answered or cancelled is refused: the CLI expects no second reply.
+    pub fn answer_permission(
+        &self,
+        name: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(response["behavior"].as_str(), Some("allow" | "deny")),
+            "a permission answer needs \"behavior\": \"allow\" or \"deny\""
+        );
+        let (s, child) = self.running_child(name)?;
+        anyhow::ensure!(
+            s.asks.lock().unwrap().remove(request_id),
+            "no pending question {request_id} in \"{name}\""
+        );
+        let line = serde_json::json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response},
+        });
+        child.write(format!("{line}\n").as_bytes())?;
+        if s.on_turn(Event::Input) {
+            self.reg.notify();
+        }
+        Ok(())
+    }
+
     /// `protoagent notify`: a hook of an older CLI, or a manual report, already sorted by kind.
     pub fn notify(
         &self,
