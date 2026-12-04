@@ -77,7 +77,8 @@ stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
 
 **Headless (experimental)** — `Assignment.headless`, для агентов с `AgentCaps::headless` (Claude и
 `agy`). Тот же путь, но `PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout —
-pipes, stderr — в лог демона. К команде добавляются флаги `AgentKind::headless_interactive_args`
+pipes, stderr — в `logs/<имя>.stderr`; у Claude ещё
+`CLAUDE_CODE_ENTRYPOINT=sdk-protoagent`. К команде добавляются флаги `AgentKind::headless_interactive_args`
 (для Claude — `-p --input-format stream-json --output-format stream-json --verbose
 --include-partial-messages --replay-user-messages`, для `agy` — `--input-format stream-json
 --output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
@@ -87,7 +88,9 @@ pipes, stderr — в лог демона. К команде добавляютс
 discovery) и события начала/конца хода (`Event::Submit` / `Event::TurnEnd` в `turn.rs`).
 `Request::Input` пишет в stdin. Без `--permission-prompt-tool stdio`: ответов на разрешения ещё
 нет, и `-p` отказывает вместо ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
-у PTY. Исследование: `reports/GUI клиент поверх Claude Code.md`.
+у PTY. Одна беседа агента (`agent_session_id`) — один процесс: CLI сам замка не берёт и при двух
+`--resume` молча ветвит transcript, поэтому `spawn_session` отказывает, если этот id уже запущен в
+другой сессии (PTY или headless). Исследование: `reports/GUI клиент поверх Claude Code.md`.
 
 ```
 ensure: running → как есть; stopped → старт с O_APPEND (лог/история НЕ стирается),
