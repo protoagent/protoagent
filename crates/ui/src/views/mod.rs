@@ -96,7 +96,15 @@ pub fn shell(app: &App) -> El<'_> {
             "All sessions stopped",
             "No session starts or resumes until you resume work.",
             "Resume work",
-            Msg::Daemon(DaemonMsg::Halt(false)),
+            Msg::Daemon(DaemonMsg::Halt(None, false)),
+        )
+    } else if let Some(id) = app.halted_nodes().first() {
+        // some nodes run, this one does not: say which, resume only it
+        components::banner_quiet(
+            &format!("Sessions blocked on {}", app.node_host(id)),
+            "No session starts or resumes there until you resume work.",
+            "Resume work",
+            Msg::Daemon(DaemonMsg::Halt(Some(id.clone()), false)),
         )
     } else {
         column![].into()

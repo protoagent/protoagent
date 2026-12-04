@@ -21,8 +21,8 @@ pub enum DaemonMsg {
     Ready(Result<String, String>),
     /// the header's halt popover: open or closed
     HaltMenu(bool),
-    /// halt all work on every reachable node (true) or resume it
-    Halt(bool),
+    /// halt all work (true) or resume it: on one node, or on every reachable node (`None`)
+    Halt(Option<NodeId>, bool),
 }
 
 /// What one node's daemon provides. A node that fails greys out only what it serves: every
@@ -79,9 +79,24 @@ impl App {
         self.nodes.entry(NodeId::local()).or_default()
     }
 
-    /// Some reachable node has all work halted (`Request::Halt`).
+    /// Every reachable node has all work halted (`Request::Halt`).
     pub fn halted(&self) -> bool {
-        (self.nodes.values()).any(|n| n.ok && n.home.health.as_ref().is_some_and(|h| h.halted))
+        let up = self.nodes.values().filter(|n| n.ok).count();
+        up > 0 && self.halted_nodes().len() == up
+    }
+
+    /// The reachable nodes with all work halted.
+    pub fn halted_nodes(&self) -> Vec<NodeId> {
+        (self.nodes.keys())
+            .filter(|id| self.node_halted(id))
+            .cloned()
+            .collect()
+    }
+
+    /// This node is reachable and has all work halted.
+    pub fn node_halted(&self, id: &NodeId) -> bool {
+        (self.nodes.get(id))
+            .is_some_and(|n| n.ok && n.home.health.as_ref().is_some_and(|h| h.halted))
     }
 
     /// Reloads the cards of every node, or of `only`.
@@ -222,10 +237,10 @@ impl App {
                 self.halt_menu = open;
                 Task::none()
             }
-            DaemonMsg::Halt(on) => {
+            DaemonMsg::Halt(only, on) => {
                 self.halt_menu = false;
                 let nodes: Vec<NodeId> = (self.nodes.iter())
-                    .filter(|(_, n)| n.ok)
+                    .filter(|(id, n)| n.ok && only.as_ref().is_none_or(|o| o == *id))
                     .map(|(id, _)| id.clone())
                     .collect();
                 // the daemons bump their project generation: the watch reloads `Health`
@@ -242,11 +257,14 @@ impl App {
                         if !failed.is_empty() {
                             anyhow::bail!("{}", failed.join("; "));
                         }
-                        Ok(match on {
+                        let what = match on {
                             true => "all sessions stopped · nothing starts until you resume",
                             false => "work resumed · sessions can start again",
-                        }
-                        .to_string())
+                        };
+                        Ok(match &only {
+                            Some(id) => format!("{}: {what}", id.as_str()),
+                            None => what.to_string(),
+                        })
                     },
                     |r| done(r, None),
                 )

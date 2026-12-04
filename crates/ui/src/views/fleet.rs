@@ -316,6 +316,34 @@ fn gauges<'a>(m: &Machine) -> El<'a> {
     .into()
 }
 
+/// Whether the node's daemon lets sessions start at all: "Sessions allowed" or "blocked".
+pub(super) fn sessions_chip<'a>(halted: bool) -> El<'a> {
+    boxed(
+        row![
+            match halted {
+                true => components::state_mark(data::SessionState::Stopped),
+                false => components::mark(components::MarkKind::Ok),
+            },
+            t(
+                if halted {
+                    "Sessions blocked"
+                } else {
+                    "Sessions allowed"
+                },
+                T_META,
+                FG_2
+            ),
+        ]
+        .spacing(SP_S)
+        .align_y(Alignment::Center),
+        RAISED,
+        LINE,
+        R_M,
+    )
+    .padding([SP_S, SP2])
+    .into()
+}
+
 /// The node's sessions: (project key, assignment, its live info).
 fn node_sessions<'a>(app: &'a App, id: &NodeId) -> Vec<(&'a HomeCard, &'a Assignment)> {
     app.rail_cards()
@@ -361,13 +389,32 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
     let open_shell = Msg::Fleet(FleetMsg::Shell(app.node_target(id)));
     let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
         .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
+    // the node's work mode: its daemon runs sessions, or all are stopped until resumed
+    let halted = app.node_halted(id);
+    let mode = btn(
+        if halted {
+            "Resume work"
+        } else {
+            "Stop sessions"
+        },
+        if halted { Kind::Primary } else { Kind::Danger },
+        false,
+        None,
+        Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted)),
+    );
+    let mode = mode.on_press_maybe(
+        (lk.live || id.is_local())
+            .then(|| Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted))),
+    );
     let title = row![
         semi(host.clone(), T_PAGE, FG).font(MONO_SEMI),
         row![node_mark(lk.tone), t(lk.word.clone(), T_BODY, FG_2)]
             .spacing(SP_S)
             .align_y(Alignment::Center),
+        sessions_chip(halted),
         id_text(sub),
         space::horizontal(),
+        mode,
         shell,
         more,
     ]
@@ -410,6 +457,7 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
         .filter(|(_, a)| node.live.dot_status(a) == data::SessionState::Running)
         .count();
     let mut facts: Vec<String> = vec![format!("{running} running")];
+    facts.extend((app.node_load(id).agents.iter()).map(|(a, n)| format!("{n} {a}")));
     if let Some(v) = remote.filter(|v| v.live()) {
         facts.push(format!("latency {} ms", v.latency_ms));
     }
@@ -1132,9 +1180,10 @@ pub(super) fn nodes_button(app: &App, msg: Msg) -> El<'_> {
         row![
             node_mark(tone),
             t(
-                match app.halted() {
-                    true => format!("{up} of {} nodes · all stopped", looks.len()),
-                    false => format!("{up} of {} nodes", looks.len()),
+                match app.halted_nodes().len() {
+                    0 => format!("{up} of {} nodes", looks.len()),
+                    _ if app.halted() => format!("{up} of {} nodes · all stopped", looks.len()),
+                    k => format!("{up} of {} nodes · {k} stopped", looks.len()),
                 },
                 T_META,
                 FG_2

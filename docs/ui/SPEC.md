@@ -73,10 +73,15 @@
   `+ New session` (агент, терминал открывается сразу); `↻` — перезапуск UI; `⚙` — настройки;
   статус демона (`Start`, если остановлен; `Restart (sessions resume)` на старой сборке).
   Клик по статусу демона (с fleet — по «N of M nodes») открывает поповер halt: сколько сессий
-  работает и `Stop all sessions`, а в режиме остановки — «All sessions stopped» и `Resume work`
-  (команда идёт на все доступные ноды). Пока работа остановлена, статус — `□ daemon · all
-  stopped`, `+ New session` скрыт, над контентом нейтральный баннер `All sessions stopped ·
-  Resume work`; с fleet в поповере первая строка — `Open nodes`.
+  работает и `Stop all sessions`, а когда остановлены все ноды — «All sessions stopped» и
+  `Resume work` (команда идёт на все доступные ноды). Halt — режим отдельной ноды: с fleet в
+  поповере после `Open nodes` идёт блок на каждую ноду в порядке рельса — имя, плашка
+  `Sessions allowed` / `Sessions blocked`, своя кнопка `Stop` / `Resume` и строка
+  `N running · 10 claude · 2 shell` (`App::node_load`); недоступная нода — `unreachable` без
+  кнопки. Статус в шапке — `N of M nodes · K stopped` или `· all stopped`. Пока остановлены все,
+  статус — `□ daemon · all stopped`, `+ New session` скрыт, баннер `All sessions stopped ·
+  Resume work`; пока остановлена часть — баннер `Sessions blocked on <node>` с `Resume work`
+  только для неё.
 - **Рельс** (сворачиваемый): дерево проект → сессии с StateMark, бейдж проекта — число
   needs-me. Settings → «Hide projects without sessions in the rail» прячет пустые проекты
   (открытый и закреплённые остаются). С fleet верхний уровень — ноды (`docs/ui/FLEET-DESIGN.md`), без удалённых нод
@@ -184,8 +189,9 @@
 хвост и Restart / PR. Peek прогона: панель текущего шага (4.3), `Enter` — экран Run.
 
 ### 4.8 Node (fleet, M6)
-`views/fleet.rs`, `docs/ui/FLEET-DESIGN.md`: экран ноды — состояние, факты (задержка,
-версия, токен), гейджи, если нода их отдаёт, её проекты и сессии; диалоги add / remove node
+`views/fleet.rs`, `docs/ui/FLEET-DESIGN.md`: экран ноды — состояние, плашка `Sessions allowed` /
+`Sessions blocked` и кнопка `Stop sessions` / `Resume work` для этой ноды, факты (сессии по
+агентам, задержка, версия, токен), гейджи, если нода их отдаёт, её проекты и сессии; диалоги add / remove node
 и новой сессии на ноде.
 
 ### 4.9 Командная палитра (`Ctrl+P`)

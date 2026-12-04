@@ -794,6 +794,9 @@ mod snapshots {
         check("halted", &app);
         app.halt_menu = true;
         check("halted-menu", &app);
+        app.halt_menu = false;
+        app.screen = Screen::Node(NodeId::local());
+        check("halted-node", &app);
     }
 
     /// Remove… confirmed over Today, with the rail hiding projects without sessions.
@@ -1074,6 +1077,39 @@ mod snapshots {
         }
         app.nodes.entry(gpu).or_default().home.cards = cards;
         check("rail-fleet", &app);
+    }
+
+    /// The halt popover with two nodes: a line per node, "gpu" halted, this one running.
+    #[test]
+    fn halt_menu_fleet() {
+        use protoagent_core::client::nodes::{Node, NodeState};
+        let mut app = live(Screen::Home);
+        let gpu = NodeId::new("gpu");
+        app.fl.fleet.nodes.push(fleet::Remote {
+            node: Node {
+                id: "gpu".into(),
+                host: "192.168.31.63".into(),
+                socket: "/s".into(),
+            },
+            state: NodeState::Connected,
+            latency_ms: 0,
+            machine: None,
+            seen: 0,
+            busy: false,
+        });
+        let l = &app.nodes[&NodeId::local()];
+        let (mut health, mut cards) = (l.home.health.clone(), l.home.cards.clone());
+        if let Some(h) = &mut health {
+            h.halted = true;
+        }
+        for c in &mut cards {
+            // a halted daemon runs nothing
+            (c.node, c.running) = (gpu.clone(), 0);
+        }
+        let n = app.nodes.entry(gpu).or_default();
+        (n.ok, n.home.health, n.home.cards) = (true, health, cards);
+        app.halt_menu = true;
+        check("halt-menu-fleet", &app);
     }
 
     #[test]
