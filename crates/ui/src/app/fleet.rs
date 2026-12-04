@@ -8,6 +8,39 @@ use crate::*;
 use protoagent_core::client::nodes::{self, Node, NodeState, Step};
 use protoagent_protocol::Machine;
 
+/// One node's sessions for the halt popover and the node screen (`App::node_load`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeLoad {
+    /// the daemon answers: the rest is its last answer, not a guess
+    pub reachable: bool,
+    /// all work halted there (`Request::Halt`)
+    pub halted: bool,
+    pub running: usize,
+    /// sessions per agent, most first, then by name
+    pub agents: Vec<(String, usize)>,
+}
+
+impl NodeLoad {
+    /// "3 running · 10 claude · 2 shell".
+    pub fn summary(&self) -> String {
+        std::iter::once(format!("{} running", self.running))
+            .chain(self.agents.iter().map(|(a, n)| format!("{n} {a}")))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Sessions per agent, most first, then by name.
+pub fn count_agents<'a>(agents: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
+    let mut n = std::collections::BTreeMap::<&str, usize>::new();
+    for a in agents {
+        *n.entry(a).or_default() += 1;
+    }
+    let mut v: Vec<(String, usize)> = n.into_iter().map(|(a, c)| (a.to_string(), c)).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1)); // stable: ties keep the map's name order
+    v
+}
+
 #[derive(Debug, Clone)]
 pub enum FleetMsg {
     /// a node's poll: latency and machine, or why it failed
@@ -132,6 +165,26 @@ impl App {
             .fleet
             .get(node)
             .map_or_else(|| "this machine".into(), |v| v.node.host.clone())
+    }
+
+    /// The node's sessions as every fleet view shows them: mode, running count, agents.
+    pub fn node_load(&self, id: &NodeId) -> NodeLoad {
+        let node = self.nodes.get(id);
+        let reachable = node.is_some_and(|n| n.ok);
+        let cards = node.map(|n| n.home.cards.as_slice()).unwrap_or_default();
+        NodeLoad {
+            reachable,
+            halted: self.node_halted(id),
+            // the rail footer's count: the daemon's per-project tally
+            running: if reachable {
+                cards.iter().map(|c| c.running).sum()
+            } else {
+                0
+            },
+            agents: count_agents(
+                (cards.iter()).flat_map(|c| c.assignments.iter().map(|a| a.agent.as_str())),
+            ),
+        }
     }
 
     /// The node ids in rail order: this machine, then `nodes.json`.
@@ -613,5 +666,28 @@ mod tests {
             app.fl.toast.as_ref().map(|t| t.0.as_str()),
             Some("Back on gpu · screen restored, 1.5 MB of output skipped")
         );
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn counts_agents_most_first_ties_by_name() {
+        let got = count_agents(["shell", "claude", "agy", "claude", "agy", "claude"].into_iter());
+        let want = [("claude", 3), ("agy", 2), ("shell", 1)].map(|(a, n)| (a.to_string(), n));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn summary_lists_running_then_agents() {
+        let load = NodeLoad {
+            reachable: true,
+            halted: false,
+            running: 3,
+            agents: vec![("claude".into(), 10), ("agy".into(), 5)],
+        };
+        assert_eq!(load.summary(), "3 running · 10 claude · 5 agy");
     }
 }

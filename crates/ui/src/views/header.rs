@@ -220,15 +220,17 @@ fn daemon_button(app: &App, msg: Msg) -> El<'_> {
     .into()
 }
 
-/// The halt popover: whether work runs, and the one switch to the other mode.
+/// The halt popover: whether work runs, the switch to the other mode, and with a fleet the
+/// same per node.
 fn halt_menu<'a>(app: &App) -> El<'a> {
-    let running: usize = (app.nodes.values().filter(|n| n.ok))
-        .map(|n| {
-            (n.sessions.iter())
-                .filter(|s| s.status == protoagent_protocol::Status::Running)
-                .count()
+    // rail order: this machine first
+    let loads: Vec<_> = (app.node_ids().into_iter())
+        .map(|id| {
+            let l = app.node_load(&id);
+            (id, l)
         })
-        .sum();
+        .collect();
+    let running: usize = loads.iter().map(|(_, l)| l.running).sum();
     let (title, why, action) = if app.halted() {
         (
             "All sessions stopped".to_string(),
@@ -238,23 +240,28 @@ fn halt_menu<'a>(app: &App) -> El<'a> {
                 Kind::Primary,
                 false,
                 None,
-                Msg::Daemon(DaemonMsg::Halt(false)),
+                Msg::Daemon(DaemonMsg::Halt(None, false)),
             ),
         )
     } else {
         (
-            format!("{running} sessions running"),
+            format!(
+                "{running} {} running",
+                if running == 1 { "session" } else { "sessions" }
+            ),
             "Stop all ends them now. Nothing starts or resumes until you resume work; conversations stay on disk.",
             btn(
                 "Stop all sessions",
                 Kind::Danger,
                 false,
                 None,
-                Msg::Daemon(DaemonMsg::Halt(true)),
+                Msg::Daemon(DaemonMsg::Halt(None, true)),
             ),
         )
     };
-    let mut c = iced::widget::column![].spacing(SP3).width(280);
+    let mut c = iced::widget::column![]
+        .spacing(SP3)
+        .width(if app.has_fleet() { 360 } else { 280 });
     if app.has_fleet() {
         c = c.push(
             btn(
@@ -266,6 +273,13 @@ fn halt_menu<'a>(app: &App) -> El<'a> {
             )
             .width(Length::Fill),
         );
+    }
+    if app.has_fleet() {
+        // a block per node: its mode, its sessions by agent, its own switch
+        for (id, load) in &loads {
+            c = c.push(node_block(app, id, load));
+        }
+        c = c.push(components::hline());
     }
     boxed(
         c.push(semi(title, T_BODY, FG))
@@ -281,5 +295,35 @@ fn halt_menu<'a>(app: &App) -> El<'a> {
         theme::R_L,
     )
     .padding(SP3)
+    .into()
+}
+
+/// One node in the halt popover: host, whether sessions may run, what runs there, and the
+/// switch for that node alone. An unreachable node shows only that: its numbers are stale.
+fn node_block<'a>(app: &App, id: &crate::NodeId, load: &crate::app::NodeLoad) -> El<'a> {
+    let host = semi(app.node_host(id), T_BODY, FG).font(theme::MONO_SEMI);
+    if !load.reachable {
+        return row![host, t("unreachable", T_META, FG_3)]
+            .spacing(SP2)
+            .align_y(Alignment::Center)
+            .into();
+    }
+    let (label, kind) = match load.halted {
+        true => ("Resume", Kind::Primary),
+        false => ("Stop", Kind::Danger),
+    };
+    let switch = Msg::Daemon(DaemonMsg::Halt(Some(id.clone()), !load.halted));
+    iced::widget::column![
+        row![
+            host,
+            super::fleet::sessions_chip(load.halted),
+            space::horizontal(),
+            btn(label, kind, true, None, switch),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+        t(load.summary(), T_META, FG_2),
+    ]
+    .spacing(theme::SP_S)
     .into()
 }

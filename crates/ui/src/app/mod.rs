@@ -5,6 +5,7 @@ mod drag;
 pub mod favicon;
 pub use favicon::host as favicon_host;
 mod fleet;
+pub use fleet::NodeLoad;
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;
