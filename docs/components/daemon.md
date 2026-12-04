@@ -79,7 +79,7 @@ stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
 `agy`). Тот же путь, но `PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout —
 pipes, stderr — в лог демона. К команде добавляются флаги `AgentKind::headless_interactive_args`
 (для Claude — `-p --input-format stream-json --output-format stream-json --verbose
---include-partial-messages --replay-user-messages`, для `agy` — `--input-format stream-json
+--replay-user-messages --permission-prompt-tool stdio`, для `agy` — `--input-format stream-json
 --output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
 (`AgentKind::headless_user_message`), а не аргументом. Вывод — сырой NDJSON в обычном логе сессии;
 `HeadlessStreamScanner` (`reader.rs`) на лету перехватывает `init` (`conversation_id` у `agy` /

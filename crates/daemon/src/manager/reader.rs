@@ -97,17 +97,16 @@ fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> 
             .filter(|s| !s.is_empty())
             .map(|s| HeadlessEvent::Init(s.to_string())),
         Some("user" | "assistant" | "stream_event") => Some(HeadlessEvent::TurnStart),
-        Some("control_request") if v["request"]["subtype"] == "can_use_tool" => {
-            Some(HeadlessEvent::Ask(
-                v["request_id"].as_str()?.to_string(),
-                v["request"]["tool_name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ))
-        }
-        Some("control_cancel_request") => {
-            Some(HeadlessEvent::Cancel(v["request_id"].as_str()?.to_string()))
+        Some("control_request" | "control_cancel_request") => {
+            match protoagent_core::feed::control(&v)? {
+                protoagent_core::feed::Control::Ask {
+                    request_id,
+                    tool_name,
+                } => Some(HeadlessEvent::Ask(request_id, tool_name)),
+                protoagent_core::feed::Control::Cancel { request_id } => {
+                    Some(HeadlessEvent::Cancel(request_id))
+                }
+            }
         }
         Some("result") => {
             let msg = v["result"]
@@ -132,8 +131,9 @@ struct HeadlessStreamScanner {
 }
 
 impl HeadlessStreamScanner {
-    /// Drop single NDJSON lines larger than this (e.g. huge base64 tool outputs) so memory stays bounded.
-    const MAX_LINE_BYTES: usize = 1 << 20;
+    /// Drop single NDJSON lines larger than this so memory stays bounded. Large: a dropped
+    /// `can_use_tool` (a Write of a big file) would leave its turn waiting for good.
+    const MAX_LINE_BYTES: usize = 64 << 20;
 
     fn new(init_known: bool) -> Self {
         Self {

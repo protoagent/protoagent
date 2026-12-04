@@ -16,6 +16,8 @@ pub struct TermScreen {
     pub conn: Conn,
     /// the next message of a headless session's feed, as typed
     pub draft: String,
+    /// permission questions answered from this pane, by request id
+    pub answered: std::collections::HashSet<String>,
 }
 
 impl TermScreen {
@@ -26,6 +28,7 @@ impl TermScreen {
             shared: Arc::new(Mutex::new(TermShared::new(80, 24))),
             conn: Conn::Connecting,
             draft: String::new(),
+            answered: Default::default(),
         }
     }
 }

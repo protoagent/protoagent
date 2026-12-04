@@ -674,7 +674,7 @@ fn attach_stream(
             Replay::Missed(n) => log.tail(n as usize),
             // headless output is raw NDJSON, never a VT100 screen snapshot
             Replay::Snapshot | Replay::Gap if session.headless => {
-                log.tail(crate::registry::SCREEN_TAIL)
+                log.tail(crate::registry::HEADLESS_TAIL)
             }
             _ if stopped => session.screen_locked(&log).snapshot(),
             // a screen still pending would be built at 80×24, not the width the log was drawn

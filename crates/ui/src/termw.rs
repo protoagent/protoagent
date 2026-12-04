@@ -164,10 +164,39 @@ pub struct TermShared {
     /// панель на экране; вывод скрытой не будит UI (окно пересобирается и рисует кадр впустую)
     pub visible: bool,
     /// the output read as stream-json: a headless session's view (`views::feed`) shows it
-    /// instead of the grid. Kept for every pane, so it is whole whenever the view asks.
+    /// instead of the grid. Kept for every pane, so it is whole whenever the view asks. Its
+    /// own lock: parsing a large event must not hold the grid's, which every frame takes.
+    pub feed: Arc<Mutex<FeedBuf>>,
+}
+
+/// The stream-json feed of a pane's output and the output line not yet ended.
+#[derive(Default)]
+pub struct FeedBuf {
     pub feed: protoagent_core::feed::Feed,
-    /// the output line not yet ended
     line: Vec<u8>,
+}
+
+impl FeedBuf {
+    /// Whole lines of the output into `feed`. Only lines that start as a JSON object are
+    /// parsed, so a terminal's output costs a scan for newlines.
+    pub fn push(&mut self, data: &[u8]) {
+        // a terminal line this long is no stream-json event worth keeping in memory
+        const MAX_LINE: usize = 64 << 20;
+        let mut rest = data;
+        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            self.line.extend_from_slice(&rest[..nl]);
+            if self.line.first() == Some(&b'{') {
+                self.feed.apply(&String::from_utf8_lossy(&self.line));
+            }
+            self.line.clear();
+            rest = &rest[nl + 1..];
+        }
+        if self.line.len() + rest.len() <= MAX_LINE {
+            self.line.extend_from_slice(rest);
+        } else {
+            self.line.clear();
+        }
+    }
 }
 
 impl TermShared {
@@ -195,7 +224,6 @@ impl TermShared {
             hover_link: None,
             visible: true,
             feed: Default::default(),
-            line: Vec::new(),
         }
     }
 
@@ -206,8 +234,7 @@ impl TermShared {
     /// Drops the content (a Gap: the full tail follows) but keeps the pane: focus, visibility,
     /// a resize not yet sent, and a `gen` that moves on so no cached frame matches.
     pub fn reset(&mut self) {
-        self.feed = Default::default();
-        self.line.clear();
+        *self.feed.lock().unwrap() = FeedBuf::default();
         self.term = Self::fresh_term(&self.dim, &self.clip);
         self.parser = Processor::new();
         self.hover_link = None;
@@ -256,31 +283,9 @@ impl TermShared {
     pub fn feed(&mut self, data: &[u8]) {
         let t = Instant::now();
         self.parser.advance(&mut self.term, data);
-        self.feed_lines(data);
         prof::add(&prof::FEED_NS, t);
         prof::FEED_BYTES.fetch_add(data.len() as u64, prof::R);
         self.touch();
-    }
-
-    /// Whole lines of the output into `feed`. Only lines that start as a JSON object are
-    /// parsed, so a terminal's output costs a scan for newlines.
-    fn feed_lines(&mut self, data: &[u8]) {
-        // a terminal line this long is no stream-json event worth keeping in memory
-        const MAX_LINE: usize = 64 << 20;
-        let mut rest = data;
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            self.line.extend_from_slice(&rest[..nl]);
-            if self.line.first() == Some(&b'{') {
-                self.feed.apply(&String::from_utf8_lossy(&self.line));
-            }
-            self.line.clear();
-            rest = &rest[nl + 1..];
-        }
-        if self.line.len() + rest.len() <= MAX_LINE {
-            self.line.extend_from_slice(rest);
-        } else {
-            self.line.clear();
-        }
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -970,6 +975,8 @@ pub const FEED_YIELD: Duration = Duration::from_micros(1);
 
 /// Parses output chunk by chunk, leaving the lock free between chunks for the UI thread.
 pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
+    let feed = Arc::clone(&shared.lock().unwrap().feed);
+    feed.lock().unwrap().push(data);
     let mut chunks = data.chunks(FEED_CHUNK).peekable();
     while let Some(chunk) = chunks.next() {
         shared.lock().unwrap().feed(chunk);
@@ -990,13 +997,27 @@ mod tests {
     #[test]
     fn output_lines_fold_into_the_feed() {
         use protoagent_core::feed::Item;
-        let mut s = TermShared::new(80, 24);
-        s.feed(b"\x1b[1mprompt\r\n{\"type\":\"user\",\"message\":{\"con");
-        assert!(s.feed.items.is_empty(), "half a line waits");
-        s.feed(b"tent\":\"hi\"}}\n");
-        assert_eq!(s.feed.items, [Item::User { text: "hi".into() }]);
-        s.reset();
-        assert!(s.feed.items.is_empty());
+        let shared = Mutex::new(TermShared::new(80, 24));
+        let items = || {
+            shared
+                .lock()
+                .unwrap()
+                .feed
+                .lock()
+                .unwrap()
+                .feed
+                .items
+                .clone()
+        };
+        feed_chunks(
+            &shared,
+            b"\x1b[1mprompt\r\n{\"type\":\"user\",\"message\":{\"con",
+        );
+        assert!(items().is_empty(), "half a line waits");
+        feed_chunks(&shared, b"tent\":\"hi\"}}\n");
+        assert_eq!(items(), [Item::User { text: "hi".into() }]);
+        shared.lock().unwrap().reset();
+        assert!(items().is_empty());
     }
 
     #[test]

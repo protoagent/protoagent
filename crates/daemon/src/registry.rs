@@ -303,6 +303,11 @@ impl Session {
 
 /// Log bytes a stopped session's screen is rebuilt from.
 pub const SCREEN_TAIL: usize = 512 * 1024;
+/// The replay of a headless session's log on attach: its feed is rebuilt from it, so it is
+/// far longer than a screen's tail.
+/// shortcut: a bounded tail, not the whole log (up to 4 × 64 MB, read under the log lock);
+/// serve the feed from the daemon if sessions outgrow it.
+pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 
 /// Клонируемый реестр: Arc-внутри.
 ///

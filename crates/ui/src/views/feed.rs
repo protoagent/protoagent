@@ -15,12 +15,21 @@ use theme::{
 /// Lines of a tool's result or diff shown under its call; the rest is cut with a count.
 const SHOWN: usize = 12;
 
+/// Items drawn: the view is rebuilt every frame, so a long session shows its latest ones.
+const DRAWN: usize = 200;
+
 /// A headless Claude session's pane body.
-pub(crate) fn feed_pane<'a>(t: &'a TermScreen) -> El<'a> {
-    let key = &t.session;
+pub(crate) fn feed_pane<'a>(pane: &'a TermScreen) -> El<'a> {
+    let key = &pane.session;
+    let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let items: Vec<El> = {
-        let s = t.shared.lock().unwrap();
-        s.feed.items.iter().map(|i| item(key, i)).collect()
+        let f = feed.lock().unwrap();
+        let all = &f.feed.items;
+        let skip = all.len().saturating_sub(DRAWN);
+        let earlier = (skip > 0).then(|| t(format!("{skip} earlier items"), T_META, FG_3).into());
+        (earlier.into_iter())
+            .chain(all[skip..].iter().map(|i| item(pane, i)))
+            .collect()
     };
     let list = scrollable(
         Column::with_children(items)
@@ -32,7 +41,7 @@ pub(crate) fn feed_pane<'a>(t: &'a TermScreen) -> El<'a> {
     .height(Length::Fill);
     let send = Msg::Term(TermMsg::FeedSend(key.clone()));
     let input = row![
-        text_input("Message Claude…", &t.draft)
+        text_input("Message Claude…", &pane.draft)
             .on_input(|s| Msg::Term(TermMsg::FeedDraft(key.clone(), s)))
             .on_submit(send.clone())
             .size(T_BODY)
@@ -45,7 +54,7 @@ pub(crate) fn feed_pane<'a>(t: &'a TermScreen) -> El<'a> {
     iced::widget::column![list, input].into()
 }
 
-fn item<'a>(key: &SessionKey, item: &Item) -> El<'a> {
+fn item<'a>(pane: &TermScreen, item: &Item) -> El<'a> {
     match item {
         Item::User { text } => container(prose(text, T_BODY, FG))
             .padding(SP2)
@@ -68,7 +77,7 @@ fn item<'a>(key: &SessionKey, item: &Item) -> El<'a> {
             suggestions,
             state,
             ..
-        } => permission(key, request_id, tool_name, input, suggestions, *state),
+        } => permission(pane, request_id, tool_name, input, suggestions, *state),
         Item::TurnEnd { cost_usd, error } => {
             let (s, state) = match error {
                 Some(e) => (
@@ -156,7 +165,7 @@ fn summary(input: &Value) -> String {
 /// A question: what the tool would do and the answers. "Always" sends the CLI's own
 /// suggestions unchanged and says what they save.
 fn permission<'a>(
-    key: &SessionKey,
+    pane: &TermScreen,
     request_id: &str,
     tool_name: &str,
     input: &Value,
@@ -174,6 +183,9 @@ fn permission<'a>(
         T_BODY,
     )
     .wrapping(Wrapping::Word);
+    // sent, no word from the daemon yet: no second click
+    let state_line = state_line.or(pane.answered.contains(request_id).then_some("sending"));
+    let key = &pane.session;
     if let Some(word) = state_line {
         // settled: one quiet line, the card is for questions still open
         return t(

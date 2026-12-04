@@ -48,6 +48,35 @@ pub enum PermissionState {
     Cancelled,
 }
 
+/// A control message of the CLI that asks for an answer, or withdraws its question. The
+/// daemon (which tracks pending questions) and the feed read them through this one function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Control {
+    /// `can_use_tool`: a permission question
+    Ask {
+        request_id: String,
+        tool_name: String,
+    },
+    /// `control_cancel_request`: the CLI no longer waits for that answer
+    Cancel { request_id: String },
+}
+
+/// The control message in one stream-json event, if it is one.
+pub fn control(ev: &Value) -> Option<Control> {
+    let id = || ev["request_id"].as_str().map(str::to_string);
+    match ev["type"].as_str()? {
+        "control_request" if ev["request"]["subtype"] == "can_use_tool" => Some(Control::Ask {
+            request_id: id()?,
+            tool_name: ev["request"]["tool_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        "control_cancel_request" => Some(Control::Cancel { request_id: id()? }),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Feed {
     pub items: Vec<Item>,
@@ -111,23 +140,28 @@ impl Feed {
                     self.items.push(item);
                 }
             }
-            "control_request" if ev["request"]["subtype"] == "can_use_tool" => {
-                let r = &ev["request"];
-                self.items.push(Item::Permission {
-                    request_id: s(&ev["request_id"]),
-                    tool_use_id: s(&r["tool_use_id"]),
-                    tool_name: s(&r["tool_name"]),
-                    input: r["input"].clone(),
-                    suggestions: r["permission_suggestions"].clone(),
-                    state: PermissionState::Pending,
-                });
-            }
-            "control_cancel_request" => {
-                let id = s(&ev["request_id"]);
-                if let Some(state) = self.permission(|rid, _| rid == id) {
-                    *state = PermissionState::Cancelled;
+            "control_request" | "control_cancel_request" => match control(&ev) {
+                Some(Control::Ask {
+                    request_id,
+                    tool_name,
+                }) => {
+                    let r = &ev["request"];
+                    self.items.push(Item::Permission {
+                        request_id,
+                        tool_use_id: s(&r["tool_use_id"]),
+                        tool_name,
+                        input: r["input"].clone(),
+                        suggestions: r["permission_suggestions"].clone(),
+                        state: PermissionState::Pending,
+                    });
                 }
-            }
+                Some(Control::Cancel { request_id }) => {
+                    if let Some(state) = self.permission(|rid, _| rid == request_id) {
+                        *state = PermissionState::Cancelled;
+                    }
+                }
+                None => {}
+            },
             "result" => {
                 let sub = s(&ev["subtype"]);
                 self.items.push(Item::TurnEnd {
@@ -135,8 +169,7 @@ impl Feed {
                     error: (sub != "success").then_some(sub),
                 });
             }
-            "system" | "stream_event" | "control_request" | "control_response"
-            | "rate_limit_event" => {}
+            "system" | "stream_event" | "control_response" | "rate_limit_event" => {}
             _ => self.items.push(Item::Unknown(line.to_string())),
         }
     }
@@ -204,7 +237,12 @@ pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
     };
     let edits: Vec<(String, String)> = match tool {
         "Edit" => vec![pair(input)],
-        "MultiEdit" => input["edits"].as_array().into_iter().flatten().map(pair).collect(),
+        "MultiEdit" => input["edits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(pair)
+            .collect(),
         "Write" => vec![(
             String::new(),
             input["content"].as_str().unwrap_or_default().to_string(),

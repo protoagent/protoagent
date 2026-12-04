@@ -29,6 +29,8 @@ pub enum TermMsg {
     FeedSend(SessionKey),
     /// a permission question answered from the feed: request id, the CLI's answer object
     FeedAnswer(SessionKey, String, serde_json::Value),
+    /// the daemon took the answer, or why not (the buttons come back)
+    FeedAnswered(SessionKey, String, Result<(), String>),
 }
 
 impl App {
@@ -53,16 +55,31 @@ impl App {
                 }
                 Task::none()
             }
+            TermMsg::FeedAnswered(session, request_id, r) => {
+                if let Err(e) = r {
+                    if let Some(t) = self.ws.terms.get_mut(&session) {
+                        t.answered.remove(&request_id);
+                    }
+                    self.push_event(&format!("error: answer: {e}"), Some(session));
+                }
+                Task::none()
+            }
             TermMsg::FeedAnswer(session, request_id, response) => {
+                let fresh = (self.ws.terms.get_mut(&session))
+                    .is_some_and(|t| t.answered.insert(request_id.clone()));
+                if !fresh {
+                    return Task::none();
+                }
                 let d = Daemon::for_node(&session.node);
                 let id = session.id.clone();
                 perform(
-                    move || d.with_conn(|c| c.answer_permission(&id, &request_id, response)),
+                    {
+                        let request_id = request_id.clone();
+                        move || d.with_conn(|c| c.answer_permission(&id, &request_id, response))
+                    },
                     move |r| {
-                        let r = r
-                            .map(|_| String::new())
-                            .map_err(|e| format!("answer: {e:#}"));
-                        Msg::Done(r, Some(session))
+                        let r = r.map_err(|e| format!("{e:#}"));
+                        Msg::Term(TermMsg::FeedAnswered(session, request_id, r))
                     },
                 )
             }
