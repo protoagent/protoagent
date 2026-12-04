@@ -164,6 +164,11 @@ pub fn command() -> std::process::Command {
         "--permission-mode",
         "dontAsk",
         "--no-session-persistence",
+        // no built-in tools and no MCP servers: without these a call carries ~5K tokens of tool
+        // descriptions, and the account's claude.ai connectors (~38K) from the second request
+        "--tools",
+        "",
+        "--strict-mcp-config",
     ]);
     c
 }
@@ -402,9 +407,17 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
-        for a in ["-p", "--no-session-persistence", MODEL, "dontAsk"] {
+        for a in [
+            "-p",
+            "--no-session-persistence",
+            MODEL,
+            "dontAsk",
+            "--strict-mcp-config",
+        ] {
             assert!(args.iter().any(|x| x == a), "{a} in {args:?}");
         }
+        let tools = args.iter().position(|x| x == "--tools").expect("--tools");
+        assert_eq!(args[tools + 1], "", "no built-in tools");
     }
 
     #[test]
