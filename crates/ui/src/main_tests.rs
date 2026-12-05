@@ -769,7 +769,11 @@ mod snapshots {
         let fixture = include_str!("../../core/tests/fixtures/feed.jsonl");
         protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
         protoagent_ui_lib::termw::feed_chunks(&t.shared, edit.as_bytes());
-        check_el("feed-pane", (900.0, 1400.0), views::feed::feed_pane(&t));
+        check_el(
+            "feed-pane",
+            (900.0, 1400.0),
+            views::feed::feed_pane(&t, true),
+        );
     }
 
     /// The rail's session menu: Open to the right / below on top.

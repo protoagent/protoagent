@@ -380,6 +380,22 @@ impl Manager {
         Ok(())
     }
 
+    /// Asks a headless agent to stop its current turn. The CLI answers with a
+    /// `control_response`, cancels its pending questions and ends the turn with a `result`,
+    /// which the reader turns into the usual events.
+    pub fn interrupt(&self, name: &str) -> anyhow::Result<()> {
+        let (s, child) = self.running_child(name)?;
+        anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        let id = format!("interrupt-{}", protoagent_core::time::unix_now());
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {"subtype": "interrupt"},
+        });
+        child.write(format!("{line}\n").as_bytes())?;
+        Ok(())
+    }
+
     /// `protoagent notify`: a hook of an older CLI, or a manual report, already sorted by kind.
     pub fn notify(
         &self,

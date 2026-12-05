@@ -83,6 +83,18 @@ fn a_question_waits_and_is_answered_once() {
                 })
             })
     });
+
+    conn.interrupt(&a.id).unwrap();
+    common::wait_for("the interrupt on stdin", Duration::from_secs(10), || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| {
+                serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| {
+                    v["type"] == "control_request" && v["request"]["subtype"] == "interrupt"
+                })
+            })
+    });
     conn.call_stop(&a.id).unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }

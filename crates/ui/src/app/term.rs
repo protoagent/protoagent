@@ -31,6 +31,10 @@ pub enum TermMsg {
     FeedAnswer(SessionKey, String, serde_json::Value),
     /// the daemon took the answer, or why not (the buttons come back)
     FeedAnswered(SessionKey, String, Result<(), String>),
+    /// Stop in the feed: the headless agent's current turn ends, the session stays
+    FeedStop(SessionKey),
+    /// the daemon took the stop, or why not
+    FeedStopped(SessionKey, Result<(), String>),
     /// a tool call in the feed opened or closed: its tool use id
     FeedFold(SessionKey, String),
 }
@@ -54,6 +58,25 @@ impl App {
                     let line =
                         protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);
                     term_cmd(&session, TermCmd::Input(line.into_bytes()));
+                }
+                Task::none()
+            }
+            TermMsg::FeedStop(session) => {
+                let d = Daemon::for_node(&session.node);
+                let id = session.id.clone();
+                perform(
+                    move || d.with_conn(|c| c.interrupt(&id)),
+                    move |r| {
+                        Msg::Term(TermMsg::FeedStopped(
+                            session,
+                            r.map_err(|e| format!("{e:#}")),
+                        ))
+                    },
+                )
+            }
+            TermMsg::FeedStopped(session, r) => {
+                if let Err(e) = r {
+                    self.push_event(&format!("error: stop: {e}"), Some(session));
                 }
                 Task::none()
             }

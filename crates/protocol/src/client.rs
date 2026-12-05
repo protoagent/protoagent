@@ -379,6 +379,12 @@ impl Connection {
         Ok(())
     }
 
+    /// Stops a headless agent's current turn (see `Request::Interrupt`).
+    pub fn interrupt(&mut self, name: &str) -> Result<()> {
+        self.call(&Request::Interrupt { name: name.into() })?;
+        Ok(())
+    }
+
     /// Resizes the session's PTY.
     pub fn resize(&mut self, name: &str, cols: u16, rows: u16) -> Result<()> {
         self.call(&Request::Resize {

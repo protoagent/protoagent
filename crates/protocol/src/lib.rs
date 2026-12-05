@@ -306,6 +306,19 @@ pub enum Request {
         request_id: String,
         response: serde_json::Value,
     },
+    /// Stops a headless agent's current turn (the CLI's `interrupt` control request); the
+    /// session stays. The CLI cancels its pending questions itself. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// assert_eq!(
+    ///     serde_json::to_value(Request::Interrupt { name: "a1".into() }).unwrap(),
+    ///     serde_json::json!({"action": "interrupt", "name": "a1"})
+    /// );
+    /// ```
+    Interrupt {
+        name: String,
+    },
     Resize {
         name: String,
         cols: u16,

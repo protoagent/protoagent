@@ -274,7 +274,13 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
 /// Терминал панели: ввод идёт прямо в TUI агента.
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     if app.shows_feed(&t.session) {
-        let body = super::feed::feed_pane(t);
+        let busy = app.find(&t.session).is_some_and(|(p, a)| {
+            matches!(
+                p.dot_status(a),
+                crate::data::SessionState::Running | crate::data::SessionState::Waiting
+            )
+        });
+        let body = super::feed::feed_pane(t, busy);
         return match super::fleet::hold(app, &t.session.node) {
             Some(h) => iced::widget::stack![body, h].into(),
             None => body,
