@@ -76,6 +76,14 @@ pub struct Session {
     /// `can_use_tool` request ids the headless agent waits on: each is answered once, and a
     /// cancelled one is not answered at all
     pub asks: Mutex<std::collections::BTreeSet<String>>,
+    /// our control requests to the headless agent waiting for its `control_response`, by
+    /// request id (`Manager::control`)
+    pub replies: Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+        >,
+    >,
 }
 
 impl Session {
@@ -121,6 +129,7 @@ impl Session {
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
             asks: Mutex::default(),
+            replies: Mutex::default(),
             turn: Mutex::new({
                 let mut t = Turn::default();
                 if running {

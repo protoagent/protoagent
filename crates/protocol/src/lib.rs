@@ -306,18 +306,25 @@ pub enum Request {
         request_id: String,
         response: serde_json::Value,
     },
-    /// Stops a headless agent's current turn (the CLI's `interrupt` control request); the
-    /// session stays. The CLI cancels its pending questions itself. An old daemon rejects it.
+    /// A control request to a headless agent (`request` is the CLI's own object, e.g.
+    /// `{"subtype": "interrupt"}`); the reply's `data` is the `response` of the CLI's
+    /// `control_response`. The daemon passes only the subtypes it knows; an old daemon
+    /// rejects the request.
     ///
     /// ```
     /// # use protoagent_protocol::Request;
+    /// let r = Request::Control {
+    ///     name: "a1".into(),
+    ///     request: serde_json::json!({"subtype": "interrupt"}),
+    /// };
     /// assert_eq!(
-    ///     serde_json::to_value(Request::Interrupt { name: "a1".into() }).unwrap(),
-    ///     serde_json::json!({"action": "interrupt", "name": "a1"})
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "control", "name": "a1", "request": {"subtype": "interrupt"}})
     /// );
     /// ```
-    Interrupt {
+    Control {
         name: String,
+        request: serde_json::Value,
     },
     Resize {
         name: String,

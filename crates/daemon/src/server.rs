@@ -308,7 +308,10 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             request_id,
             response,
         } => wrap_ok(manager.answer_permission(&name, &request_id, response)),
-        Request::Interrupt { name } => wrap_ok(manager.interrupt(&name)),
+        Request::Control { name, request } => match manager.control(&name, request) {
+            Ok(data) => json_ok(data),
+            Err(e) => error_response(&e),
+        },
         Request::Notify {
             name,
             kind,

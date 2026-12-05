@@ -21,15 +21,23 @@ fn a_question_waits_and_is_answered_once() {
     let proj = home.join("proj");
     let agents = proj.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents).unwrap();
-    // asks the way the CLI does, then echoes its stdin (the answers) back to stdout
+    // asks the way the CLI does, then echoes its stdin (the answers) back to stdout and
+    // replies to an interrupt as the CLI does
     let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}"#;
     let ask_file = home.join("ask.jsonl");
     std::fs::write(&ask_file, format!("{ask}\n")).unwrap();
+    let reply_file = home.join("reply.sed");
+    std::fs::write(
+        &reply_file,
+        r#"s/.*"subtype":"interrupt"},"request_id":"\([^"]*\)".*/{"type":"control_response","response":{"subtype":"success","request_id":"\1","response":{}}}/"#,
+    )
+    .unwrap();
     std::fs::write(
         agents.join("claude-ask.toml"),
         format!(
-            "name = \"claude-ask\"\nlaunch = \"sh -c 'cat {}; exec cat' --\"\n\n[detect]\nkind = \"none\"\n",
-            ask_file.display()
+            "name = \"claude-ask\"\nlaunch = \"sh -c 'cat {}; exec sed -u -f {}' --\"\n\n[detect]\nkind = \"none\"\n",
+            ask_file.display(),
+            reply_file.display()
         ),
     )
     .unwrap();
@@ -84,17 +92,13 @@ fn a_question_waits_and_is_answered_once() {
             })
     });
 
+    // the CLI's reply comes back as the call's result
     conn.interrupt(&a.id).unwrap();
-    common::wait_for("the interrupt on stdin", Duration::from_secs(10), || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .lines()
-            .any(|l| {
-                serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| {
-                    v["type"] == "control_request" && v["request"]["subtype"] == "interrupt"
-                })
-            })
-    });
+    let other = conn
+        .control(&a.id, serde_json::json!({"subtype": "rewind_files"}))
+        .unwrap_err()
+        .to_string();
+    assert!(other.contains("not supported"), "{other}");
     conn.call_stop(&a.id).unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }

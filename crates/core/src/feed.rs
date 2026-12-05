@@ -48,8 +48,9 @@ pub enum PermissionState {
     Cancelled,
 }
 
-/// A control message of the CLI that asks for an answer, or withdraws its question. The
-/// daemon (which tracks pending questions) and the feed read them through this one function.
+/// A control message of the CLI: a question, its withdrawal, or the reply to our own control
+/// request. The daemon (which tracks pending questions and waiting requests) and the feed
+/// read them through this one function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
     /// `can_use_tool`: a permission question
@@ -59,6 +60,12 @@ pub enum Control {
     },
     /// `control_cancel_request`: the CLI no longer waits for that answer
     Cancel { request_id: String },
+    /// `control_response`: the CLI's reply to a control request of ours, its `response`
+    /// object or its error text
+    Reply {
+        request_id: String,
+        result: Result<Value, String>,
+    },
 }
 
 /// The control message in one stream-json event, if it is one.
@@ -73,6 +80,19 @@ pub fn control(ev: &Value) -> Option<Control> {
                 .to_string(),
         }),
         "control_cancel_request" => Some(Control::Cancel { request_id: id()? }),
+        "control_response" => {
+            let r = &ev["response"];
+            Some(Control::Reply {
+                request_id: r["request_id"].as_str()?.to_string(),
+                result: match r["subtype"].as_str() {
+                    Some("success") => Ok(r["response"].clone()),
+                    _ => Err(r["error"]
+                        .as_str()
+                        .unwrap_or("control request failed")
+                        .to_string()),
+                },
+            })
+        }
         _ => None,
     }
 }
@@ -160,7 +180,8 @@ impl Feed {
                         *state = PermissionState::Cancelled;
                     }
                 }
-                None => {}
+                // only "control_request" | "control_cancel_request" reach here
+                Some(Control::Reply { .. }) | None => {}
             },
             "result" => {
                 let sub = s(&ev["subtype"]);
@@ -273,5 +294,29 @@ mod tests {
         let write = serde_json::json!({"content": "hi\n"});
         assert_eq!(diff_lines("Write", &write), [('+', "hi".into())]);
         assert!(diff_lines("Bash", &serde_json::json!({"command": "ls"})).is_empty());
+    }
+
+    /// The CLI's replies to our control requests, success and error (shapes as sent by
+    /// claude for `interrupt`).
+    #[test]
+    fn control_replies_carry_their_result() {
+        let ok = serde_json::json!({"type": "control_response", "response":
+            {"subtype": "success", "request_id": "pa-1", "response": {"model": "x"}}});
+        assert_eq!(
+            control(&ok),
+            Some(Control::Reply {
+                request_id: "pa-1".into(),
+                result: Ok(serde_json::json!({"model": "x"})),
+            })
+        );
+        let bad = serde_json::json!({"type": "control_response", "response":
+            {"subtype": "error", "request_id": "pa-2", "error": "no such model"}});
+        assert_eq!(
+            control(&bad),
+            Some(Control::Reply {
+                request_id: "pa-2".into(),
+                result: Err("no such model".into()),
+            })
+        );
     }
 }
