@@ -577,9 +577,16 @@ impl Connection {
     ///
     /// The connection becomes a dedicated attach stream: no more requests can be sent on it.
     pub fn attach_at(&mut self, name: &str, after_off: u64) -> Result<AttachStream> {
+        self.attach_with(name, after_off, false)
+    }
+
+    /// `attach_at` that asks for a headless session's feed snapshot in place of its raw log
+    /// (see `Request::Attach::feed`).
+    pub fn attach_with(&mut self, name: &str, after_off: u64, feed: bool) -> Result<AttachStream> {
         self.send(&Request::Attach {
             name: name.into(),
             after_off,
+            feed,
         })?;
 
         let (tx, rx) = crossbeam_channel::unbounded::<AttachFrame>();

@@ -29,7 +29,7 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let (items, facts): (Vec<El>, _) = {
         let mut f = feed.lock().unwrap();
-        let crate::termw::FeedBuf { feed, md, .. } = &mut *f;
+        let (feed, md) = f.parts();
         let partial = (!feed.partial.is_empty())
             .then(|| blocks(&markdown::parse(&feed.partial).collect::<Vec<_>>()));
         let queued: Vec<El> = (pane.queued.iter())

@@ -273,7 +273,13 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
 
 /// Терминал панели: ввод идёт прямо в TUI агента.
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
-    if app.shows_feed(&t.session) {
+    let feed = app.shows_feed(&t.session);
+    // the worker feeds only what the pane shows, once the app knows the session: before the
+    // first snapshot a headless pane must not drop its feed
+    if app.find(&t.session).is_some() {
+        t.shared.lock().unwrap().feed_view = Some(feed);
+    }
+    if feed {
         let busy = app.find(&t.session).is_some_and(|(p, a)| {
             matches!(
                 p.dot_status(a),

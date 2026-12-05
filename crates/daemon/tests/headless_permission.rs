@@ -92,6 +92,31 @@ fn a_question_waits_and_is_answered_once() {
             })
     });
 
+    // a client that asks for the feed gets it as one snapshot line, the question in it
+    let mut att = Connection::connect_to(&sock).unwrap();
+    let mut stream = att.attach_with(&a.id, 0, true).unwrap();
+    let mut got = Vec::new();
+    let t0 = std::time::Instant::now();
+    loop {
+        assert!(t0.elapsed() < Duration::from_secs(5), "tail_end");
+        if let Ok(Some(protoagent_protocol::AttachEvent::TailEnd { .. })) = stream.pump(&mut got) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got.starts_with(br#"{"type":"protoagent_feed""#),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+    let mut feed = protoagent_core::feed::Stream::default();
+    assert!(feed.push(&got));
+    assert!(feed.feed.items.iter().any(|i| matches!(
+        i,
+        protoagent_core::feed::Item::Permission { request_id, .. } if request_id == "r1"
+    )));
+    drop(stream);
+
     // the CLI's reply comes back as the call's result
     conn.interrupt(&a.id).unwrap();
     let other = conn

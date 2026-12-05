@@ -313,7 +313,7 @@ impl Worker {
             let _ = ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id);
         }
         let t_attach = std::time::Instant::now();
-        match conn.attach_at(&self.key.id, self.cursor) {
+        match conn.attach_with(&self.key.id, self.cursor, true) {
             Ok(stream) => {
                 // back after a drop: once the tail is in, a toast says the screen is whole
                 self.restoring = std::mem::take(&mut self.lost).then_some((self.cursor, false));

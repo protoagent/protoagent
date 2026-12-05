@@ -167,37 +167,40 @@ pub struct TermShared {
     /// instead of the grid. Kept for every pane, so it is whole whenever the view asks. Its
     /// own lock: parsing a large event must not hold the grid's, which every frame takes.
     pub feed: Arc<Mutex<FeedBuf>>,
+    /// what the pane shows once the app knows: `Some(true)` the feed (the grid is not fed),
+    /// `Some(false)` the grid (the feed is not kept); until then both are fed
+    pub feed_view: Option<bool>,
 }
 
-/// The stream-json feed of a pane's output and the output line not yet ended.
+/// The stream-json feed of a pane's output (`core::feed::Stream`) and its parsed Markdown.
 #[derive(Default)]
 pub struct FeedBuf {
-    pub feed: protoagent_core::feed::Feed,
+    stream: protoagent_core::feed::Stream,
     /// Parsed Markdown of the feed's text items by index: a text item never changes once
     /// pushed, and the view is rebuilt every frame.
     pub md: std::collections::HashMap<usize, Vec<iced::widget::markdown::Item>>,
-    line: Vec<u8>,
 }
 
 impl FeedBuf {
-    /// Whole lines of the output into `feed`. Only lines that start as a JSON object are
-    /// parsed, so a terminal's output costs a scan for newlines.
+    pub fn feed(&self) -> &protoagent_core::feed::Feed {
+        &self.stream.feed
+    }
+
+    /// The feed and the Markdown cache together, for a view that fills the cache as it draws.
+    pub fn parts(
+        &mut self,
+    ) -> (
+        &protoagent_core::feed::Feed,
+        &mut std::collections::HashMap<usize, Vec<iced::widget::markdown::Item>>,
+    ) {
+        (&self.stream.feed, &mut self.md)
+    }
+
+    /// Output into the feed; a snapshot from the daemon replaces it, and the indices the
+    /// Markdown was cached by with it.
     pub fn push(&mut self, data: &[u8]) {
-        // a terminal line this long is no stream-json event worth keeping in memory
-        const MAX_LINE: usize = 64 << 20;
-        let mut rest = data;
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            self.line.extend_from_slice(&rest[..nl]);
-            if self.line.first() == Some(&b'{') {
-                self.feed.apply(&String::from_utf8_lossy(&self.line));
-            }
-            self.line.clear();
-            rest = &rest[nl + 1..];
-        }
-        if self.line.len() + rest.len() <= MAX_LINE {
-            self.line.extend_from_slice(rest);
-        } else {
-            self.line.clear();
+        if self.stream.push(data) {
+            self.md.clear();
         }
     }
 }
@@ -227,6 +230,7 @@ impl TermShared {
             hover_link: None,
             visible: true,
             feed: Default::default(),
+            feed_view: None,
         }
     }
 
@@ -978,8 +982,17 @@ pub const FEED_YIELD: Duration = Duration::from_micros(1);
 
 /// Parses output chunk by chunk, leaving the lock free between chunks for the UI thread.
 pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
-    let feed = Arc::clone(&shared.lock().unwrap().feed);
-    feed.lock().unwrap().push(data);
+    let (feed, view) = {
+        let s = shared.lock().unwrap();
+        (Arc::clone(&s.feed), s.feed_view)
+    };
+    if view != Some(false) {
+        feed.lock().unwrap().push(data);
+    }
+    // a feed pane draws no grid: its NDJSON would only fill the scrollback
+    if view == Some(true) {
+        return;
+    }
     let mut chunks = data.chunks(FEED_CHUNK).peekable();
     while let Some(chunk) = chunks.next() {
         shared.lock().unwrap().feed(chunk);
@@ -1008,7 +1021,7 @@ mod tests {
                 .feed
                 .lock()
                 .unwrap()
-                .feed
+                .feed()
                 .items
                 .clone()
         };
@@ -1021,6 +1034,21 @@ mod tests {
         assert_eq!(items(), [Item::User { text: "hi".into() }]);
         shared.lock().unwrap().reset();
         assert!(items().is_empty());
+        // a terminal pane keeps no feed; a feed pane feeds no grid
+        shared.lock().unwrap().feed_view = Some(false);
+        feed_chunks(
+            &shared,
+            b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+        );
+        assert!(items().is_empty());
+        shared.lock().unwrap().feed_view = Some(true);
+        let gen = shared.lock().unwrap().gen;
+        feed_chunks(
+            &shared,
+            b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+        );
+        assert_eq!(items().len(), 1);
+        assert_eq!(shared.lock().unwrap().gen, gen, "the grid saw nothing");
     }
 
     #[test]

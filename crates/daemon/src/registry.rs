@@ -78,6 +78,9 @@ pub struct Session {
     pub asks: Mutex<std::collections::BTreeSet<String>>,
     /// our control requests to the headless agent waiting for its `control_response`, by
     /// request id (`Manager::control`)
+    /// a headless session's feed (`core::feed::Stream`), built from the log by the first
+    /// attach that asks for it, then fed with the output under the log's lock
+    pub feed: Mutex<Option<protoagent_core::feed::Stream>>,
     pub replies: Mutex<
         std::collections::HashMap<
             String,
@@ -87,6 +90,30 @@ pub struct Session {
 }
 
 impl Session {
+    /// Output into the feed, if one is kept; the caller holds the log's lock, as the append.
+    pub fn feed_output(&self, data: &[u8]) {
+        if let Some(s) = self.feed.lock().unwrap().as_mut() {
+            s.push(data);
+            // trimmed in steps: a drain per line would move the whole list each time
+            if s.feed.items.len() > 2 * FEED_ITEMS {
+                s.feed.keep_last(FEED_ITEMS);
+            }
+        }
+    }
+
+    /// The feed as a snapshot line, built from the whole log the first time. `log` is the
+    /// held lock: the snapshot and the subscription that follows see the same bytes.
+    pub fn feed_snapshot(&self, log: &crate::log::RotatingLog) -> Vec<u8> {
+        let mut feed = self.feed.lock().unwrap();
+        let s = feed.get_or_insert_with(|| {
+            let mut s = protoagent_core::feed::Stream::default();
+            s.push(&log.tail(usize::MAX));
+            s
+        });
+        s.feed.keep_last(FEED_ITEMS);
+        s.snapshot()
+    }
+
     /// Session of assignment `name` (its log and data files are named after it); run counters
     /// start at zero. The one place a Session is built — fields used to be filled in twice.
     pub fn new(
@@ -130,6 +157,7 @@ impl Session {
             screen_pending: AtomicBool::new(false),
             asks: Mutex::default(),
             replies: Mutex::default(),
+            feed: Mutex::default(),
             turn: Mutex::new({
                 let mut t = Turn::default();
                 if running {
@@ -316,6 +344,9 @@ pub const SCREEN_TAIL: usize = 512 * 1024;
 /// far longer than a screen's tail.
 /// shortcut: a bounded tail, not the whole log (up to 4 × 64 MB, read under the log lock);
 /// serve the feed from the daemon if sessions outgrow it.
+/// Items a headless session's feed keeps; a view draws its newest ones.
+pub const FEED_ITEMS: usize = 2000;
+
 pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 
 /// Клонируемый реестр: Arc-внутри.
