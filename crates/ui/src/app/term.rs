@@ -56,6 +56,18 @@ pub enum TermMsg {
 
 impl App {
     pub(crate) fn handle_term(&mut self, msg: TermMsg) -> Task<Msg> {
+        // a feed pane's stdin takes NDJSON lines only: raw keys, pastes and drops would
+        // prefix the next message and the CLI rejects the line
+        let raw_to = match &msg {
+            TermMsg::Key(_) | TermMsg::Paste | TermMsg::CtrlV | TermMsg::FileDropped(_) => {
+                self.ws.focused_key().cloned()
+            }
+            TermMsg::PastePath(s, _) => Some(s.clone()),
+            _ => None,
+        };
+        if raw_to.is_some_and(|k| self.shows_feed(&k)) {
+            return Task::none();
+        }
         match msg {
             TermMsg::Output(_) => Task::none(),
             TermMsg::FeedDraft(session, s) => {
