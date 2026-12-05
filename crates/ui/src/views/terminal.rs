@@ -273,6 +273,13 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
 
 /// Терминал панели: ввод идёт прямо в TUI агента.
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
+    if app.shows_feed(&t.session) {
+        let body = super::feed::feed_pane(t);
+        return match super::fleet::hold(app, &t.session.node) {
+            Some(h) => iced::widget::stack![body, h].into(),
+            None => body,
+        };
+    }
     // сетка подгоняется под реальную область виджета; размер уходит в PTY через воркер
     let shared = Arc::clone(&t.shared);
     let id = t.session.clone();

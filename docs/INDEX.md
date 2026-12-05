@@ -54,6 +54,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `theme.rs` — токены дизайн-системы; `model.rs` — модель состояний B4; `keys_table.rs` — таблица клавиш
 - `daemon.rs` — единственное место, где UI открывает коннект к демону (`Daemon::for_node`)
 - `termw.rs` + `termw/` (`gpu`, `frame`, `boxdraw`, `input`, `color`, `prof`), `termworker.rs` — терминал; `workspace.rs` — вкладки × панели
+- `views/feed.rs` — лента headless-сессии Claude вместо терминала: сообщения, tool-вызовы с диффом, карточки разрешений (Allow / Always / Deny → `AnswerPermission`), строка ввода; данные — `TermShared::feed` (`core::feed`) из того же потока вывода
 - `persist.rs` — `ui.json`; `ids.rs` — типизированные ключи `NodeId`/`ProjectKey`/`SessionKey`
 - `examples/b4/` — галерея компонентов
 

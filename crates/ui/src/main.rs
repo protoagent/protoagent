@@ -424,6 +424,15 @@ impl App {
     }
 
     /// The session's project and assignment, among the loaded projects of its node.
+    /// A headless Claude session: its pane shows the feed, not a terminal.
+    fn shows_feed(&self, s: &SessionKey) -> bool {
+        self.find(s).is_some_and(|(_, a)| {
+            a.headless
+                && protoagent_core::agent::AgentKind::from_name(&a.agent)
+                    == protoagent_core::agent::AgentKind::Claude
+        })
+    }
+
     fn find(&self, s: &SessionKey) -> Option<(&ProjectState, &Assignment)> {
         self.states
             .iter()
