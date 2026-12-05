@@ -1031,7 +1031,7 @@ mod tests {
         );
         assert!(items().is_empty(), "half a line waits");
         feed_chunks(&shared, b"tent\":\"hi\"}}\n");
-        assert_eq!(items(), [Item::User { text: "hi".into() }]);
+        assert!(matches!(&items()[..], [Item::User { text, .. }] if text == "hi"));
         shared.lock().unwrap().reset();
         assert!(items().is_empty());
         // a terminal pane keeps no feed; a feed pane feeds no grid

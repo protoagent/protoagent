@@ -9,7 +9,13 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     /// A user message, as the CLI echoes it (`--replay-user-messages`).
-    User { text: String },
+    /// `uuid`: the CLI's id of the message, which `rewind_files` takes; "" for a text block
+    /// inside a tool result message
+    User {
+        text: String,
+        #[serde(default)]
+        uuid: String,
+    },
     /// Assistant text; consecutive text blocks of one message stay separate items.
     Text { text: String },
     /// Assistant thinking that the CLI did not redact (it often sends it empty: skipped).
@@ -131,7 +137,10 @@ impl Feed {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         match ev["type"].as_str().unwrap_or_default() {
             "user" => match &ev["message"]["content"] {
-                Value::String(text) => self.items.push(Item::User { text: text.clone() }),
+                Value::String(text) => self.items.push(Item::User {
+                    text: text.clone(),
+                    uuid: s(&ev["uuid"]),
+                }),
                 Value::Array(blocks) => {
                     for b in blocks {
                         match b["type"].as_str() {
@@ -142,6 +151,7 @@ impl Feed {
                             ),
                             Some("text") => self.items.push(Item::User {
                                 text: s(&b["text"]),
+                                uuid: s(&ev["uuid"]),
                             }),
                             _ => {}
                         }

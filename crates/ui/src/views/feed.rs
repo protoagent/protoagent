@@ -101,7 +101,7 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
 /// Whether the agent took a message sent when the feed had `at` items: its echo came since.
 pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
     (items.get(at..).into_iter().flatten())
-        .any(|i| matches!(i, Item::User { text: t } if t == text))
+        .any(|i| matches!(i, Item::User { text: t, .. } if t == text))
 }
 
 /// The models of an `initialize` reply, for the picker.
@@ -194,11 +194,7 @@ fn tokens(n: u64) -> String {
 
 fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     match item {
-        Item::User { text } => container(prose(text, T_BODY, FG))
-            .padding(SP2)
-            .width(Length::Fill)
-            .style(|_| surface(RAISED, LINE, R_L))
-            .into(),
+        Item::User { text, uuid } => user(pane, text, uuid),
         Item::Text { text } => blocks(&markdown::parse(text).collect::<Vec<_>>()),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
@@ -230,6 +226,69 @@ fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
         }
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_META, FG_3).into(),
     }
+}
+
+/// A user message, with "Undo files" back to before it: the CLI's dry run says what would
+/// be restored, and only a confirm restores it.
+fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
+    let key = &pane.session;
+    let mut body = row![prose(text, T_BODY, FG).width(Length::Fill)]
+        .spacing(SP2)
+        .align_y(Alignment::Start);
+    let asked = pane.rewind.as_ref().filter(|(u, _)| u == uuid);
+    if !uuid.is_empty() && asked.is_none() {
+        let undo = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), true));
+        body = body.push(btn("Undo files", Kind::Quiet, true, None, undo));
+    }
+    let mut col = iced::widget::column![body].spacing(SP2);
+    if let Some((_, dry)) = asked {
+        let cancel = btn(
+            "Cancel",
+            Kind::Normal,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedRewindCancel(key.clone())),
+        );
+        let line = match dry {
+            None => row![t("checking what would change…", T_META, FG_3), cancel],
+            Some(v) => {
+                let files: Vec<&str> = (v["filesChanged"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .collect();
+                if files.is_empty() || v["canRewind"] == false {
+                    row![
+                        t("no file changes to undo since here", T_META, FG_3),
+                        cancel
+                    ]
+                } else {
+                    let names: Vec<&str> = files
+                        .iter()
+                        .map(|f| f.rsplit('/').next().unwrap_or(f))
+                        .collect();
+                    let what = format!(
+                        "restore {} file{} (+{} −{}): {}",
+                        files.len(),
+                        if files.len() == 1 { "" } else { "s" },
+                        v["insertions"].as_u64().unwrap_or(0),
+                        v["deletions"].as_u64().unwrap_or(0),
+                        names.join(", ")
+                    );
+                    let go = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), false));
+                    row![
+                        prose(&what, T_META, FG_2).width(Length::Fill),
+                        btn("Restore", Kind::Danger, true, None, go),
+                        cancel
+                    ]
+                }
+            }
+        };
+        col = col.push(line.spacing(SP2).align_y(Alignment::Center));
+    }
+    container(col)
+        .padding(SP2)
+        .width(Length::Fill)
+        .style(|_| surface(RAISED, LINE, R_L))
+        .into()
 }
 
 /// A tool call: its name and main argument, then its diff or result. A call that went well
@@ -620,7 +679,10 @@ mod tests {
     /// A queued message counts as taken only by an echo after it was sent.
     #[test]
     fn a_queued_message_is_taken_by_its_echo() {
-        let user = |s: &str| Item::User { text: s.into() };
+        let user = |s: &str| Item::User {
+            text: s.into(),
+            uuid: String::new(),
+        };
         let items = [user("hi"), user("go")];
         assert!(echoed(&items, "go", 1));
         assert!(
