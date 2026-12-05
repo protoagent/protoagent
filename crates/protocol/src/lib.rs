@@ -284,6 +284,28 @@ pub enum Request {
         name: String,
         data: Vec<u8>,
     },
+    /// The answer to a headless agent's `can_use_tool` question: `response` is the CLI's
+    /// own object (`{"behavior":"allow","updatedInput":…}` or `{"behavior":"deny",
+    /// "message":…}`), passed through. Once per question; an old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::AnswerPermission {
+    ///     name: "a1".into(),
+    ///     request_id: "r1".into(),
+    ///     response: serde_json::json!({"behavior": "deny", "message": "no"}),
+    /// };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "answer_permission", "name": "a1", "request_id": "r1",
+    ///         "response": {"behavior": "deny", "message": "no"}})
+    /// );
+    /// ```
+    AnswerPermission {
+        name: String,
+        request_id: String,
+        response: serde_json::Value,
+    },
     Resize {
         name: String,
         cols: u16,

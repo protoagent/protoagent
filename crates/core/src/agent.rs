@@ -206,6 +206,8 @@ impl AgentKind {
                 "--verbose",
                 "--include-partial-messages",
                 "--replay-user-messages",
+                "--permission-prompt-tool",
+                "stdio",
             ],
             Self::Agy => &[
                 "--input-format",

@@ -86,8 +86,11 @@ pipes, stderr — в `logs/<имя>.stderr`; у Claude ещё
 `HeadlessStreamScanner` (`reader.rs`) на лету перехватывает `init` (`conversation_id` у `agy` /
 `session_id` у Claude → сразу пишет `agent_session_id` в `Session` и задание без ожидания
 discovery) и события начала/конца хода (`Event::Submit` / `Event::TurnEnd` в `turn.rs`).
-`Request::Input` пишет в stdin. Без `--permission-prompt-tool stdio`: ответов на разрешения ещё
-нет, и `-p` отказывает вместо ожидания. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
+`Request::Input` пишет в stdin. Разрешения: у Claude `--permission-prompt-tool stdio`, вопрос
+`can_use_tool` кладёт `request_id` в `Session::asks` и даёт `Event::Prompt` в `turn.rs` (сессия
+ждёт); `Request::AnswerPermission` пишет ответ CLI (`allow`/`deny`, объект как есть) в stdin одним
+`control_response` и снимает ожидание — ровно один раз, на отменённый (`control_cancel_request`)
+или уже отвеченный вопрос демон отказывает. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
 у PTY. Одна беседа агента (`agent_session_id`) — один процесс: CLI сам замка не берёт и при двух
 `--resume` молча ветвит transcript, поэтому `spawn_session` отказывает, если этот id уже запущен в
 другой сессии (PTY или headless). Исследование: `reports/GUI клиент поверх Claude Code.md`.
