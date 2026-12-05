@@ -18,6 +18,8 @@ pub struct TermScreen {
     pub draft: String,
     /// permission questions answered from this pane, by request id
     pub answered: std::collections::HashSet<String>,
+    /// tool calls opened or closed by hand in the feed, by tool use id
+    pub toggled: std::collections::HashSet<String>,
 }
 
 impl TermScreen {
@@ -29,6 +31,7 @@ impl TermScreen {
             conn: Conn::Connecting,
             draft: String::new(),
             answered: Default::default(),
+            toggled: Default::default(),
         }
     }
 }
