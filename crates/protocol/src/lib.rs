@@ -708,6 +708,10 @@ pub enum Request {
         /// cursor of the previous connection (log offset); 0 = from the tail
         #[serde(default)]
         after_off: u64,
+        /// a headless session replays as one feed snapshot line (`core::feed::SNAPSHOT`)
+        /// instead of its raw log; an old daemon ignores it and sends the log
+        #[serde(default)]
+        feed: bool,
     },
 }
 

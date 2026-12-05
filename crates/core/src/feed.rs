@@ -2,10 +2,11 @@
 //! session log keeps it) folded into items a UI shows. One pure function serves the live
 //! stream and a log reread after a restart, so an item looks the same in both.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One entry of the feed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     /// A user message, as the CLI echoes it (`--replay-user-messages`).
     User { text: String },
@@ -39,7 +40,7 @@ pub enum Item {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionState {
     Pending,
     /// The tool ran or was refused: its result arrived.
@@ -97,7 +98,7 @@ pub fn control(ev: &Value) -> Option<Control> {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Feed {
     pub items: Vec<Item>,
     /// the model and permission mode of the last turn (`system`/`init`), "" before one
@@ -291,6 +292,78 @@ fn content_text(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+/// The `type` of the one line that carries a whole feed (`Stream::snapshot`): the daemon
+/// sends it in place of a headless session's raw log when a client attaches.
+pub const SNAPSHOT: &str = "protoagent_feed";
+
+/// A feed fed raw output bytes: whole lines fold in, the line not yet ended waits. The
+/// daemon keeps one per headless session and the UI one per pane, so both read the stream
+/// the same way.
+#[derive(Debug, Default, Clone)]
+pub struct Stream {
+    pub feed: Feed,
+    line: Vec<u8>,
+}
+
+impl Stream {
+    /// Folds `data` in. Only lines that start as a JSON object are parsed, so a terminal's
+    /// output costs a scan for newlines. True when a snapshot line replaced the whole feed.
+    pub fn push(&mut self, data: &[u8]) -> bool {
+        // a terminal line this long is no stream-json event worth keeping in memory
+        const MAX_LINE: usize = 64 << 20;
+        let prefix = format!(r#"{{"type":"{SNAPSHOT}""#);
+        let mut replaced = false;
+        let mut rest = data;
+        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            self.line.extend_from_slice(&rest[..nl]);
+            if self.line.starts_with(prefix.as_bytes()) {
+                if let Ok(snap) = serde_json::from_slice::<Snapshot>(&self.line) {
+                    self.feed = snap.feed;
+                    replaced = true;
+                }
+            } else if self.line.first() == Some(&b'{') {
+                self.feed.apply(&String::from_utf8_lossy(&self.line));
+            }
+            self.line.clear();
+            rest = &rest[nl + 1..];
+        }
+        if self.line.len() + rest.len() <= MAX_LINE {
+            self.line.extend_from_slice(rest);
+        } else {
+            self.line.clear();
+        }
+        replaced
+    }
+
+    /// What a fresh `Stream` takes to become this one: the feed as one snapshot line, then
+    /// the line not yet ended, which the next output completes.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let snap = Snapshot {
+            r#type: SNAPSHOT.into(),
+            feed: self.feed.clone(),
+        };
+        let mut out = serde_json::to_vec(&snap).unwrap_or_default();
+        out.push(b'\n');
+        out.extend_from_slice(&self.line);
+        out
+    }
+}
+
+/// The snapshot line; `type` first, so a reader tells it by its prefix.
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    r#type: String,
+    feed: Feed,
+}
+
+impl Feed {
+    /// Drops all but the last `n` items: what a long session's newest screens show.
+    pub fn keep_last(&mut self, n: usize) {
+        let extra = self.items.len().saturating_sub(n);
+        self.items.drain(..extra);
     }
 }
 

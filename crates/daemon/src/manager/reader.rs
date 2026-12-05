@@ -38,6 +38,7 @@ impl Session {
         let mut log = self.log.lock().unwrap();
         if self.headless {
             log.append(data);
+            self.feed_output(data);
             self.hub.broadcast_output(data);
             return false;
         }

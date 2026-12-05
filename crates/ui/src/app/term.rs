@@ -68,8 +68,8 @@ impl App {
                     let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
                     let f = feed.lock().unwrap();
                     t.queued
-                        .retain(|(q, at)| !crate::views::feed::echoed(&f.feed.items, q, *at));
-                    t.queued.push((text.clone(), f.feed.items.len()));
+                        .retain(|(q, at)| !crate::views::feed::echoed(&f.feed().items, q, *at));
+                    t.queued.push((text.clone(), f.feed().items.len()));
                     drop(f);
                     let line =
                         protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);

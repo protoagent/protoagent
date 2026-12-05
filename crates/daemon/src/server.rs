@@ -235,7 +235,12 @@ fn serve_with_timeout(
         let req_id = wire.id;
         let req = wire.action;
 
-        if let Request::Attach { name, after_off } = &req {
+        if let Request::Attach {
+            name,
+            after_off,
+            feed,
+        } = &req
+        {
             let resp = match manager.reg.get(name) {
                 Ok(_) => Response {
                     ok: true,
@@ -251,7 +256,7 @@ fn serve_with_timeout(
                 continue;
             }
             // attach-коннект становится выделенным
-            attach_stream(&manager, &mut r, &mut w, name, *after_off);
+            attach_stream(&manager, &mut r, &mut w, name, *after_off, *feed);
             return;
         }
 
@@ -650,6 +655,7 @@ fn attach_stream(
     w: &mut UnixStream,
     name: &str,
     after_off: u64,
+    feed: bool,
 ) {
     let session = match manager.reg.get(name) {
         Ok(s) => s,
@@ -677,6 +683,10 @@ fn attach_stream(
         let tail = match replay {
             Replay::Missed(n) => log.tail(n as usize),
             // headless output is raw NDJSON, never a VT100 screen snapshot
+            // the feed the daemon keeps, not the raw log: no deltas, nothing cut by a tail
+            Replay::Snapshot | Replay::Gap if session.headless && feed => {
+                session.feed_snapshot(&log)
+            }
             Replay::Snapshot | Replay::Gap if session.headless => {
                 log.tail(crate::registry::HEADLESS_TAIL)
             }

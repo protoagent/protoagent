@@ -132,3 +132,19 @@ fn deltas_show_the_reply_until_it_arrives() {
     assert!(feed.partial.is_empty());
     assert!(matches!(&feed.items[..], [Item::Text { .. }]));
 }
+
+/// A snapshot line makes a fresh stream equal to the one it came from, the unended line
+/// included, so live output after it continues where the snapshot stopped.
+#[test]
+fn a_snapshot_carries_the_feed_and_the_unended_line() {
+    let log = include_str!("fixtures/feed.jsonl");
+    let (head, tail) = log.split_at(log.len() - 40);
+    let mut daemon = protoagent_core::feed::Stream::default();
+    daemon.push(head.as_bytes());
+    let mut client = protoagent_core::feed::Stream::default();
+    assert!(client.push(&daemon.snapshot()));
+    client.push(tail.as_bytes());
+    daemon.push(tail.as_bytes());
+    assert_eq!(client.feed, daemon.feed);
+    assert_eq!(client.feed, Feed::from_lines(log.lines()));
+}
