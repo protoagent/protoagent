@@ -285,6 +285,11 @@ mod tests {
             "PipelineGraph: the frame of the node that needs me (pipeline.html .node.cur.err)",
         ),
         ("termw.rs", "RUN", "terminal link underline"),
+        (
+            "views/feed.rs",
+            "RUN",
+            "Markdown link, as the terminal link underline",
+        ),
         ("termw/frame.rs", "RUN", "terminal text selection"),
     ];
 

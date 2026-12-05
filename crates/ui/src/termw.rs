@@ -173,6 +173,9 @@ pub struct TermShared {
 #[derive(Default)]
 pub struct FeedBuf {
     pub feed: protoagent_core::feed::Feed,
+    /// Parsed Markdown of the feed's text items by index: a text item never changes once
+    /// pushed, and the view is rebuilt every frame.
+    pub md: std::collections::HashMap<usize, Vec<iced::widget::markdown::Item>>,
     line: Vec<u8>,
 }
 

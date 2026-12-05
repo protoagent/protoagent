@@ -742,13 +742,14 @@ mod snapshots {
     }
 
     /// A headless Claude session's feed: the recorded sessions of `core`'s feed fixture, then
-    /// an Edit with its diff and a question still waiting for its answer.
+    /// a Markdown reply, an Edit with its diff and a question still waiting for its answer.
     #[test]
     fn feed_pane() {
         let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
-        let edit = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
+        let edit = r###"{"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n```diff\n@@ -1,2 +1,2 @@\n [workspace.package]\n-version = \"0.5.4\"\n+version = \"0.5.5\"\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
 {"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
-"#;
+"###;
         let fixture = include_str!("../../core/tests/fixtures/feed.jsonl");
         protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
         protoagent_ui_lib::termw::feed_chunks(&t.shared, edit.as_bytes());
