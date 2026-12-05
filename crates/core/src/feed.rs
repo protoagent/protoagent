@@ -106,6 +106,9 @@ pub struct Feed {
     /// tokens in the context after the last turn and the model's window, 0 before one
     pub context: u64,
     pub context_window: u64,
+    /// the text the assistant is writing now (`--include-partial-messages` deltas), until
+    /// its whole message arrives
+    pub partial: String,
 }
 
 impl Feed {
@@ -146,6 +149,9 @@ impl Feed {
                 _ => {}
             },
             "assistant" => {
+                if ev["parent_tool_use_id"].is_null() {
+                    self.partial.clear();
+                }
                 for b in ev["message"]["content"].as_array().into_iter().flatten() {
                     let item = match b["type"].as_str() {
                         Some("text") => Item::Text {
@@ -189,11 +195,24 @@ impl Feed {
                 // only "control_request" | "control_cancel_request" reach here
                 Some(Control::Reply { .. }) | None => {}
             },
+            // a subagent's stream (a parent tool use) is not the session's reply
+            "stream_event" if ev["parent_tool_use_id"].is_null() => {
+                let e = &ev["event"];
+                match e["type"].as_str() {
+                    Some("message_start") => self.partial.clear(),
+                    Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
+                        self.partial
+                            .push_str(e["delta"]["text"].as_str().unwrap_or_default());
+                    }
+                    _ => {}
+                }
+            }
             "system" if ev["subtype"] == "init" => {
                 self.model = s(&ev["model"]);
                 self.permission_mode = s(&ev["permissionMode"]);
             }
             "result" => {
+                self.partial.clear();
                 // the last model call of the turn holds the whole context
                 let u = &ev["usage"];
                 let last = u["iterations"]

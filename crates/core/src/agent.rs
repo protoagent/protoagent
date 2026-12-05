@@ -205,6 +205,7 @@ impl AgentKind {
                 "stream-json",
                 "--verbose",
                 "--replay-user-messages",
+                "--include-partial-messages",
                 "--permission-prompt-tool",
                 "stdio",
             ],

@@ -80,7 +80,7 @@ stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
 pipes, stderr — в `logs/<имя>.stderr`; у Claude ещё
 `CLAUDE_CODE_ENTRYPOINT=sdk-protoagent`. К команде добавляются флаги `AgentKind::headless_interactive_args`
 (для Claude — `-p --input-format stream-json --output-format stream-json --verbose
---replay-user-messages --permission-prompt-tool stdio`, для `agy` — `--input-format stream-json
+--replay-user-messages --include-partial-messages --permission-prompt-tool stdio`, для `agy` — `--input-format stream-json
 --output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
 (`AgentKind::headless_user_message`), а не аргументом. Вывод — сырой NDJSON в обычном логе сессии;
 `HeadlessStreamScanner` (`reader.rs`) на лету перехватывает `init` (`conversation_id` у `agy` /

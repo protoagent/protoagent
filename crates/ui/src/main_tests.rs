@@ -758,7 +758,8 @@ mod snapshots {
     }
 
     /// A headless Claude session's feed: the recorded sessions of `core`'s feed fixture, then
-    /// a Markdown reply, an Edit with its diff and a question still waiting for its answer.
+    /// a Markdown reply, an Edit with its diff, a question still waiting for its answer, the
+    /// reply being written and a queued message.
     #[test]
     fn feed_pane() {
         let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
@@ -771,6 +772,11 @@ mod snapshots {
         let fixture = include_str!("../../core/tests/fixtures/feed.jsonl");
         protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
         protoagent_ui_lib::termw::feed_chunks(&t.shared, edit.as_bytes());
+        let writing = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Applying the edit once you"}}}
+"#;
+        protoagent_ui_lib::termw::feed_chunks(&t.shared, writing.as_bytes());
+        let mut t = t;
+        t.queued.push(("Then run the tests.".into(), usize::MAX));
         check_el(
             "feed-pane",
             (900.0, 1400.0),
