@@ -1,0 +1,193 @@
+//! The feed of a headless Claude session: its stream-json output (one event per line, as the
+//! session log keeps it) folded into items a UI shows. One pure function serves the live
+//! stream and a log reread after a restart, so an item looks the same in both.
+
+use serde_json::Value;
+
+/// One entry of the feed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// A user message, as the CLI echoes it (`--replay-user-messages`).
+    User { text: String },
+    /// Assistant text; consecutive text blocks of one message stay separate items.
+    Text { text: String },
+    /// Assistant thinking that the CLI did not redact (it often sends it empty: skipped).
+    Thinking { text: String },
+    /// A tool call; `result` is `None` while it runs.
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+        result: Option<String>,
+        is_error: bool,
+    },
+    /// A `can_use_tool` question from the CLI.
+    Permission {
+        request_id: String,
+        tool_use_id: String,
+        tool_name: String,
+        input: Value,
+        suggestions: Value,
+        state: PermissionState,
+    },
+    /// The end of a turn: its cost so far and, if it failed, the result subtype.
+    TurnEnd {
+        cost_usd: f64,
+        error: Option<String>,
+    },
+    /// An event type this parser does not know, kept raw.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionState {
+    Pending,
+    /// The tool ran or was refused: its result arrived.
+    Resolved,
+    /// The CLI withdrew the question (`control_cancel_request`, after an interrupt).
+    Cancelled,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Feed {
+    pub items: Vec<Item>,
+}
+
+impl Feed {
+    /// A feed of a whole log.
+    pub fn from_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut feed = Self::default();
+        for line in lines {
+            feed.apply(line);
+        }
+        feed
+    }
+
+    /// Folds one stdout line in. Lines that are not JSON and events that carry nothing to
+    /// show (system, stream deltas, control responses, rate limits) change nothing.
+    pub fn apply(&mut self, line: &str) {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        match ev["type"].as_str().unwrap_or_default() {
+            "user" => match &ev["message"]["content"] {
+                Value::String(text) => self.items.push(Item::User { text: text.clone() }),
+                Value::Array(blocks) => {
+                    for b in blocks {
+                        match b["type"].as_str() {
+                            Some("tool_result") => self.resolve(
+                                b["tool_use_id"].as_str().unwrap_or_default(),
+                                content_text(&b["content"]),
+                                b["is_error"].as_bool().unwrap_or(false),
+                            ),
+                            Some("text") => self.items.push(Item::User {
+                                text: s(&b["text"]),
+                            }),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "assistant" => {
+                for b in ev["message"]["content"].as_array().into_iter().flatten() {
+                    let item = match b["type"].as_str() {
+                        Some("text") => Item::Text {
+                            text: s(&b["text"]),
+                        },
+                        Some("thinking") if !s(&b["thinking"]).is_empty() => Item::Thinking {
+                            text: s(&b["thinking"]),
+                        },
+                        Some("tool_use") => Item::Tool {
+                            id: s(&b["id"]),
+                            name: s(&b["name"]),
+                            input: b["input"].clone(),
+                            result: None,
+                            is_error: false,
+                        },
+                        _ => continue,
+                    };
+                    self.items.push(item);
+                }
+            }
+            "control_request" if ev["request"]["subtype"] == "can_use_tool" => {
+                let r = &ev["request"];
+                self.items.push(Item::Permission {
+                    request_id: s(&ev["request_id"]),
+                    tool_use_id: s(&r["tool_use_id"]),
+                    tool_name: s(&r["tool_name"]),
+                    input: r["input"].clone(),
+                    suggestions: r["permission_suggestions"].clone(),
+                    state: PermissionState::Pending,
+                });
+            }
+            "control_cancel_request" => {
+                let id = s(&ev["request_id"]);
+                if let Some(state) = self.permission(|rid, _| rid == id) {
+                    *state = PermissionState::Cancelled;
+                }
+            }
+            "result" => {
+                let sub = s(&ev["subtype"]);
+                self.items.push(Item::TurnEnd {
+                    cost_usd: ev["total_cost_usd"].as_f64().unwrap_or(0.0),
+                    error: (sub != "success").then_some(sub),
+                });
+            }
+            "system" | "stream_event" | "control_request" | "control_response"
+            | "rate_limit_event" => {}
+            _ => self.items.push(Item::Unknown(line.to_string())),
+        }
+    }
+
+    /// A tool result fills its call and settles a question still pending about it.
+    fn resolve(&mut self, tool_use_id: &str, text: String, error: bool) {
+        if let Some(state) = self.permission(|_, tid| tid == tool_use_id) {
+            if *state == PermissionState::Pending {
+                *state = PermissionState::Resolved;
+            }
+        }
+        for item in self.items.iter_mut().rev() {
+            if let Item::Tool {
+                id,
+                result,
+                is_error,
+                ..
+            } = item
+            {
+                if id == tool_use_id {
+                    *result = Some(text);
+                    *is_error = error;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The state of the latest question matching `(request_id, tool_use_id)`.
+    fn permission(&mut self, hit: impl Fn(&str, &str) -> bool) -> Option<&mut PermissionState> {
+        self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Permission {
+                request_id,
+                tool_use_id,
+                state,
+                ..
+            } if hit(request_id, tool_use_id) => Some(state),
+            _ => None,
+        })
+    }
+}
+
+/// A tool result's content: a string, or blocks whose text parts are joined.
+fn content_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
