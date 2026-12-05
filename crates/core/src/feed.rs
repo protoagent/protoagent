@@ -294,11 +294,9 @@ fn content_text(v: &Value) -> String {
     }
 }
 
-/// What a file tool changes, as diff lines (`'-'` removed, `'+'` added): Edit and MultiEdit
-/// show each `old_string` against its `new_string`, Write its whole content as added. Other
-/// tools give nothing.
-/// shortcut: whole strings, not a line diff (unchanged lines inside an edit show as -/+);
-/// use a diff crate if edits with long shared context turn out hard to read.
+/// What a file tool changes, as diff lines (`'-'` removed, `'+'` added, `' '` kept): Edit
+/// and MultiEdit show each `old_string` against its `new_string` line by line, Write its
+/// whole content as added. Other tools give nothing.
 pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
     let pair = |e: &Value| {
         let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
@@ -320,9 +318,59 @@ pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
     };
     let mut out = Vec::new();
     for (old, new) in edits {
-        out.extend(old.lines().map(|l| ('-', l.to_string())));
-        out.extend(new.lines().map(|l| ('+', l.to_string())));
+        out.extend(line_diff(&old, &new));
     }
+    out
+}
+
+/// A line diff of `old` against `new`: the shared head and tail are kept as is, the middle
+/// is aligned by its longest common subsequence of lines.
+fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
+    // the LCS table is a × b cells; past this a changed block shows as removed then added
+    const MAX_CELLS: usize = 4_000_000;
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = (a[head..].iter().rev())
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (am, bm) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let line = |c: char, l: &&str| (c, l.to_string());
+    let mut out: Vec<(char, String)> = a[..head].iter().map(|l| line(' ', l)).collect();
+    if am.len() * bm.len() > MAX_CELLS {
+        out.extend(am.iter().map(|l| line('-', l)));
+        out.extend(bm.iter().map(|l| line('+', l)));
+    } else {
+        // lcs[i][j]: the LCS length of am[i..] and bm[j..]
+        let w = bm.len() + 1;
+        let mut lcs = vec![0u32; (am.len() + 1) * w];
+        for i in (0..am.len()).rev() {
+            for j in (0..bm.len()).rev() {
+                lcs[i * w + j] = if am[i] == bm[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < am.len() || j < bm.len() {
+            if i < am.len() && j < bm.len() && am[i] == bm[j] {
+                out.push(line(' ', &am[i]));
+                (i, j) = (i + 1, j + 1);
+            } else if i < am.len() && (j == bm.len() || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1])
+            {
+                // removals before additions, as unified diffs show them
+                out.push(line('-', &am[i]));
+                i += 1;
+            } else {
+                out.push(line('+', &bm[j]));
+                j += 1;
+            }
+        }
+    }
+    out.extend(a[a.len() - tail..].iter().map(|l| line(' ', l)));
     out
 }
 
@@ -342,6 +390,34 @@ mod tests {
         let write = serde_json::json!({"content": "hi\n"});
         assert_eq!(diff_lines("Write", &write), [('+', "hi".into())]);
         assert!(diff_lines("Bash", &serde_json::json!({"command": "ls"})).is_empty());
+    }
+
+    /// Unchanged lines inside an edit stay unchanged; only the changed ones are -/+.
+    #[test]
+    fn an_edit_diffs_line_by_line() {
+        let l = |c: char, s: &str| (c, s.to_string());
+        assert_eq!(
+            line_diff(
+                "fn a() {\n    x();\n    y();\n}",
+                "fn a() {\n    x();\n    z();\n    y();\n}"
+            ),
+            [
+                l(' ', "fn a() {"),
+                l(' ', "    x();"),
+                l('+', "    z();"),
+                l(' ', "    y();"),
+                l(' ', "}")
+            ]
+        );
+        assert_eq!(
+            line_diff("a\nb\nc", "a\nc"),
+            [l(' ', "a"), l('-', "b"), l(' ', "c")]
+        );
+        assert_eq!(
+            line_diff("a\nb", "c\nd"),
+            [l('-', "a"), l('-', "b"), l('+', "c"), l('+', "d")]
+        );
+        assert_eq!(line_diff("", "x"), [l('+', "x")]);
     }
 
     /// The CLI's replies to our control requests, success and error (shapes as sent by

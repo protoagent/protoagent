@@ -192,7 +192,7 @@ fn tokens(n: u64) -> String {
     }
 }
 
-fn item<'a>(pane: &TermScreen, item: &Item) -> El<'a> {
+fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     match item {
         Item::User { text } => container(prose(text, T_BODY, FG))
             .padding(SP2)
@@ -263,7 +263,11 @@ fn tool<'a>(
         .iter()
         .take(shown)
         .map(|(sign, l)| {
-            let c = if *sign == '+' { POS } else { NEG };
+            let c = match sign {
+                '+' => POS,
+                '-' => NEG,
+                _ => FG_3,
+            };
             t(format!("{sign} {l}"), T_META, c).font(MONO).into()
         })
         .collect();
@@ -454,7 +458,7 @@ fn summary(input: &Value) -> String {
 /// A question: what the tool would do and the answers. "Always" sends the CLI's own
 /// suggestions unchanged and says what they save.
 fn permission<'a>(
-    pane: &TermScreen,
+    pane: &'a TermScreen,
     request_id: &str,
     tool_name: &str,
     input: &Value,
@@ -486,6 +490,9 @@ fn permission<'a>(
         .into();
     }
     let mut col = iced::widget::column![head].spacing(SP2);
+    let edit_msg = |text: Option<String>| {
+        Msg::Term(TermMsg::FeedEdit(key.clone(), request_id.to_string(), text))
+    };
     let answer = |response: Value| {
         Msg::Term(TermMsg::FeedAnswer(
             key.clone(),
@@ -493,6 +500,13 @@ fn permission<'a>(
             response,
         ))
     };
+    // the user's own version of the proposed text replaces the one field it came from
+    let field = editable(tool_name);
+    let editing = pane.editing.get(request_id);
+    let mut input = input.clone();
+    if let (Some(f), Some(c)) = (field, editing) {
+        input[f] = Value::String(c.text());
+    }
     let allow = json!({"behavior": "allow", "updatedInput": input});
     let mut buttons = row![btn(
         "Allow",
@@ -509,8 +523,43 @@ fn permission<'a>(
         always["updatedPermissions"] = suggestions.clone();
         buttons = buttons.push(btn("Always", Kind::Normal, true, None, answer(always)));
     }
+    if let Some(f) = field {
+        let edit = match editing {
+            Some(_) => btn("Discard edit", Kind::Normal, true, None, edit_msg(None)),
+            None => {
+                let text = input[f].as_str().unwrap_or_default().to_string();
+                btn("Edit", Kind::Normal, true, None, edit_msg(Some(text)))
+            }
+        };
+        buttons = buttons.push(edit);
+    }
     let deny = json!({"behavior": "deny", "message": "The user denied this tool use."});
     buttons = buttons.push(btn("Deny", Kind::Danger, true, None, answer(deny)));
+    if let Some(c) = editing {
+        let (key, rid) = (key.clone(), request_id.to_string());
+        let editor = iced::widget::text_editor(c)
+            .on_action(move |a| Msg::Term(TermMsg::FeedEditAction(key.clone(), rid.clone(), a)))
+            .font(MONO)
+            .size(T_META)
+            .height(Length::Shrink)
+            .max_height(320)
+            .padding(SP2)
+            .style(|_, s| iced::widget::text_editor::Style {
+                background: theme::CANVAS.into(),
+                border: components::edge(
+                    if matches!(s, iced::widget::text_editor::Status::Focused { .. }) {
+                        theme::DECOR
+                    } else {
+                        theme::LINE_2
+                    },
+                    R_S,
+                ),
+                placeholder: FG_3,
+                value: FG,
+                selection: theme::LINE_2,
+            });
+        col = col.push(editor);
+    }
     col = col.push(buttons);
     if !saved.is_empty() {
         col = col.push(t(format!("Always saves: {saved}"), T_META, FG_3));
@@ -526,6 +575,16 @@ fn permission<'a>(
             )
         })
         .into()
+}
+
+/// The input field a file tool's text comes in, which the user may edit before Allow (as
+/// the VS Code extension does); MultiEdit has several and is not offered.
+fn editable(tool: &str) -> Option<&'static str> {
+    match tool {
+        "Edit" => Some("new_string"),
+        "Write" => Some("content"),
+        _ => None,
+    }
 }
 
 /// What the CLI's permission suggestions save, in words: rules with where they go, or a mode.
