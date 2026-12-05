@@ -26,6 +26,7 @@ pub const CONTROL_SUBTYPES: &[&str] = &[
     "set_model",
     "set_permission_mode",
     "get_context_usage",
+    "rewind_files",
 ];
 
 /// How long `Manager::control` waits for the CLI's reply.

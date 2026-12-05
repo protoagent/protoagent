@@ -120,7 +120,7 @@ fn a_question_waits_and_is_answered_once() {
     // the CLI's reply comes back as the call's result
     conn.interrupt(&a.id).unwrap();
     let other = conn
-        .control(&a.id, serde_json::json!({"subtype": "rewind_files"}))
+        .control(&a.id, serde_json::json!({"subtype": "no_such_request"}))
         .unwrap_err()
         .to_string();
     assert!(other.contains("not supported"), "{other}");

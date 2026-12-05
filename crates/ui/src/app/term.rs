@@ -45,6 +45,11 @@ pub enum TermMsg {
     /// a question's proposed text opened for editing (its text) or the edit dropped (None)
     FeedEdit(SessionKey, String, Option<String>),
     FeedEditAction(SessionKey, String, iced::widget::text_editor::Action),
+    /// undo the files changed since a user message (its uuid): a dry run first (`true`),
+    /// then the restore once confirmed
+    FeedRewind(SessionKey, String, bool),
+    FeedRewound(SessionKey, String, bool, Result<serde_json::Value, String>),
+    FeedRewindCancel(SessionKey),
     /// a tool call in the feed opened or closed: its tool use id
     FeedFold(SessionKey, String),
 }
@@ -157,6 +162,43 @@ impl App {
                     (self.ws.terms.get_mut(&session)).and_then(|t| t.editing.get_mut(&request_id));
                 if let Some(c) = c {
                     c.perform(action);
+                }
+                Task::none()
+            }
+            TermMsg::FeedRewind(session, uuid, dry) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.rewind = dry.then(|| (uuid.clone(), None));
+                }
+                let mut r = serde_json::json!({"subtype": "rewind_files", "user_message_id": uuid});
+                if dry {
+                    r["dry_run"] = true.into();
+                }
+                control(session, r, move |s, r| {
+                    TermMsg::FeedRewound(s, uuid, dry, r)
+                })
+            }
+            TermMsg::FeedRewound(session, uuid, dry, r) => {
+                let Some(t) = self.ws.terms.get_mut(&session) else {
+                    return Task::none();
+                };
+                match r {
+                    // a dry run for a message since left (another click, Cancel) is dropped
+                    Ok(v) if dry => {
+                        if t.rewind.as_ref().is_some_and(|(u, _)| *u == uuid) {
+                            t.rewind = Some((uuid, Some(v)));
+                        }
+                    }
+                    Ok(_) => self.push_event("files restored", Some(session)),
+                    Err(e) => {
+                        t.rewind = None;
+                        self.push_event(&format!("error: rewind: {e}"), Some(session));
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedRewindCancel(session) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.rewind = None;
                 }
                 Task::none()
             }
@@ -406,7 +448,7 @@ fn save_png(node: &NodeId, img: &arboard::ImageData) -> anyhow::Result<String> {
 fn control(
     session: SessionKey,
     request: serde_json::Value,
-    done: fn(SessionKey, Result<serde_json::Value, String>) -> TermMsg,
+    done: impl FnOnce(SessionKey, Result<serde_json::Value, String>) -> TermMsg + Send + 'static,
 ) -> Task<Msg> {
     let d = Daemon::for_node(&session.node);
     let id = session.id.clone();

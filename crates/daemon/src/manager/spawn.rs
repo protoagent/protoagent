@@ -72,6 +72,11 @@ impl Manager {
                 protoagent_core::agent::AgentKind::Claude
             ) {
                 merged_env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-protoagent".into());
+                // file checkpoints, which `rewind_files` restores (checked live)
+                merged_env.insert(
+                    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+                    "true".into(),
+                );
             }
             std::fs::create_dir_all(&self.reg.logs_dir)?;
             let stderr = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;

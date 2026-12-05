@@ -91,6 +91,41 @@ mod tests {
         assert!(app.ws.terms[&s].editing.is_empty());
     }
 
+    /// Undo files: the dry run's answer shows only for the message still asked about, and a
+    /// failure or Cancel closes it.
+    #[test]
+    fn undo_files_waits_for_its_dry_run() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        app.ws.terms.insert(
+            s.clone(),
+            workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+        );
+        let _ = app.update(Msg::Term(TermMsg::FeedRewind(s.clone(), "u1".into(), true)));
+        assert_eq!(app.ws.terms[&s].rewind, Some(("u1".into(), None)));
+        let dry = serde_json::json!({"canRewind": true, "filesChanged": ["/a"]});
+        let _ = app.update(Msg::Term(TermMsg::FeedRewound(
+            s.clone(),
+            "u0".into(),
+            true,
+            Ok(dry.clone()),
+        )));
+        assert_eq!(
+            app.ws.terms[&s].rewind,
+            Some(("u1".into(), None)),
+            "another message's answer"
+        );
+        let _ = app.update(Msg::Term(TermMsg::FeedRewound(
+            s.clone(),
+            "u1".into(),
+            true,
+            Ok(dry.clone()),
+        )));
+        assert_eq!(app.ws.terms[&s].rewind, Some(("u1".into(), Some(dry))));
+        let _ = app.update(Msg::Term(TermMsg::FeedRewindCancel(s.clone())));
+        assert!(app.ws.terms[&s].rewind.is_none());
+    }
+
     /// A permission answer goes out once: a second click on the same question sends nothing,
     /// and a refused answer brings the buttons back.
     #[test]
@@ -785,12 +820,13 @@ mod snapshots {
     }
 
     /// A headless Claude session's feed: the recorded sessions of `core`'s feed fixture, then
-    /// a Markdown reply, an Edit with its diff, a question still waiting for its answer, the
+    /// a user message asked to undo its files, a Markdown reply, an Edit with its diff, a question still waiting for its answer, the
     /// reply being written and a queued message.
     #[test]
     fn feed_pane() {
         let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
         let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default"}
+{"type":"user","uuid":"u1","message":{"role":"user","content":"Show the last commit."}}
 {"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":2,"cache_read_input_tokens":17000,"cache_creation_input_tokens":800},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":1000000}}}
 {"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n```diff\n@@ -1,2 +1,2 @@\n [workspace.package]\n-version = \"0.5.4\"\n+version = \"0.5.5\"\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
@@ -804,6 +840,13 @@ mod snapshots {
         protoagent_ui_lib::termw::feed_chunks(&t.shared, writing.as_bytes());
         let mut t = t;
         t.queued.push(("Then run the tests.".into(), usize::MAX));
+        t.rewind = Some((
+            "u1".into(),
+            Some(
+                serde_json::json!({"canRewind": true, "filesChanged": ["/work/Cargo.toml"],
+                "insertions": 1, "deletions": 1}),
+            ),
+        ));
         t.editing.insert(
             "r9".into(),
             iced::widget::text_editor::Content::with_text(
