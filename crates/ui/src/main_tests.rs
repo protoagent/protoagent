@@ -762,7 +762,9 @@ mod snapshots {
     #[test]
     fn feed_pane() {
         let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
-        let edit = r###"{"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n```diff\n@@ -1,2 +1,2 @@\n [workspace.package]\n-version = \"0.5.4\"\n+version = \"0.5.5\"\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
+        let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default"}
+{"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":2,"cache_read_input_tokens":17000,"cache_creation_input_tokens":800},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":1000000}}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n```diff\n@@ -1,2 +1,2 @@\n [workspace.package]\n-version = \"0.5.4\"\n+version = \"0.5.5\"\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
 {"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
 "###;

@@ -20,6 +20,26 @@ pub struct TermScreen {
     pub answered: std::collections::HashSet<String>,
     /// tool calls opened or closed by hand in the feed, by tool use id
     pub toggled: std::collections::HashSet<String>,
+    /// the models the headless agent offers (its `initialize` reply), asked when the picker
+    /// first opens
+    pub models: Vec<ModelOpt>,
+    /// the model and permission mode set from this pane, until the next turn reports them
+    pub model: Option<String>,
+    pub mode: Option<String>,
+}
+
+/// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOpt {
+    pub value: String,
+    pub resolved: String,
+    pub label: String,
+}
+
+impl std::fmt::Display for ModelOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 impl TermScreen {
@@ -32,6 +52,9 @@ impl TermScreen {
             draft: String::new(),
             answered: Default::default(),
             toggled: Default::default(),
+            models: Vec::new(),
+            model: None,
+            mode: None,
         }
     }
 }
