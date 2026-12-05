@@ -895,6 +895,10 @@ pub struct NewAssignment {
     /// is the raw NDJSON (the feed view is not there yet)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    /// with `fork_from`: the uuid of the last message the fork keeps (Claude's
+    /// `--resume-session-at`, the message included); "" forks the whole conversation
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fork_at: String,
 }
 
 /// Fields of an assignment a client may change; `None` keeps the current value.

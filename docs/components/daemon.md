@@ -100,7 +100,9 @@ discovery) и события начала/конца хода (`Event::Submit` /
 процесс и сессия остаются. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
 у PTY. Одна беседа агента (`agent_session_id`) — один процесс: CLI сам замка не берёт и при двух
 `--resume` молча ветвит transcript, поэтому `spawn_session` отказывает, если этот id уже запущен в
-другой сессии (PTY или headless). Лента headless-сессии (`Session::feed`, `core::feed::Stream`) строится из всего лога при первом
+другой сессии (PTY или headless). Форк (`fork_from`) с `Assignment::fork_at` добавляет к шаблону профиля
+`--resume-session-at <uuid>` (только Claude): беседа до этого сообщения включительно, проверено
+живым прогоном. Лента headless-сессии (`Session::feed`, `core::feed::Stream`) строится из всего лога при первом
 `Attach { feed: true }` и дальше кормится выводом под замком лога, так что снимок и подписка
 видят одни байты; хранит последние `FEED_ITEMS` (2000) элементов. Исследование: `reports/GUI клиент поверх Claude Code.md`.
 

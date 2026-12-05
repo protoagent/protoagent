@@ -61,6 +61,10 @@ pub struct Assignment {
     /// experimental: the agent runs without its TUI, over stream-json pipes (`claude` / `agy`)
     #[serde(default, skip_serializing_if = "is_false")]
     pub headless: bool,
+    /// a fork's point in the source conversation: the CLI's uuid of the last message it keeps
+    /// (`--resume-session-at`); "" forks the whole conversation. Read on the fork's first start
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fork_at: String,
 }
 
 impl Assignment {

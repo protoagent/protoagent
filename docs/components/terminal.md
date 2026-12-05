@@ -122,7 +122,9 @@ Synchronized output (DEC 2026): BSU…ESU применяется целиком;
 неизменённые строки серые). У вопроса об Edit/Write есть Edit: предложенный текст (`new_string` /
 `content`) правится в редакторе карточки (`TermScreen::editing`) и уходит в `updatedInput` вместо
 исходного; для MultiEdit правка не предлагается.
-У сообщения пользователя — Undo files: `rewind_files` с `dry_run` говорит, какие файлы
+У сообщения пользователя — Fork: новая сессия (`SessionMsg::ForkAt`, агент, режим и запуск
+источника) с беседой до этого сообщения включительно (`NewAssignment::fork_at` →
+`--resume-session-at`); источник работает дальше. И Undo files: `rewind_files` с `dry_run` говорит, какие файлы
 вернутся (+/−), Restore возвращает их к состоянию до сообщения (`TermScreen::rewind`); беседа
 не откатывается. Демон запускает headless Claude с `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`.
 Удачный tool-вызов свёрнут в строку,

@@ -228,7 +228,7 @@ fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     }
 }
 
-/// A user message, with "Undo files" back to before it: the CLI's dry run says what would
+/// A user message, with Fork (a new session up to it) and "Undo files" back to before it: the CLI's dry run says what would
 /// be restored, and only a confirm restores it.
 fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
     let key = &pane.session;
@@ -237,6 +237,12 @@ fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
         .align_y(Alignment::Start);
     let asked = pane.rewind.as_ref().filter(|(u, _)| u == uuid);
     if !uuid.is_empty() && asked.is_none() {
+        // a new session that keeps the conversation up to this message, it included
+        let fork = Msg::Session(crate::SessionMsg::ForkAt {
+            session: key.clone(),
+            at: uuid.to_string(),
+        });
+        body = body.push(btn("Fork", Kind::Quiet, true, None, fork));
         let undo = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), true));
         body = body.push(btn("Undo files", Kind::Quiet, true, None, undo));
     }

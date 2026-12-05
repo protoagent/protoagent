@@ -141,6 +141,7 @@ impl Manager {
             mem_max: spec.mem_max.trim().to_string(),
             role: spec.role,
             headless: spec.headless,
+            fork_at: spec.fork_at,
             ..Default::default()
         };
         let saved = store.save(&a);
