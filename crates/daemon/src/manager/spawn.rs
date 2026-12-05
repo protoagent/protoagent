@@ -31,6 +31,20 @@ impl Manager {
                 protoagent_core::detect::session_exists(profile, &cwd, sid)
             })?;
         let headless = assignment.as_ref().is_some_and(|a| a.headless);
+        // the CLI takes no lock: two processes on one conversation silently fork its transcript
+        if !session_id.is_empty() {
+            let sessions = self.reg.sessions.lock().unwrap();
+            if let Some(other) = sessions.values().find(|s| {
+                s.name != name
+                    && s.status() == Status::Running
+                    && s.info.lock().unwrap().agent_session_id == session_id
+            }) {
+                anyhow::bail!(
+                    "agent session {session_id} is already running in \"{}\"",
+                    other.name
+                );
+            }
+        }
 
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
         for (k, v) in &profile.env {
@@ -53,7 +67,15 @@ impl Manager {
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
         let child = if headless {
-            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env)?
+            if matches!(
+                protoagent_core::agent::AgentKind::for_profile(profile),
+                protoagent_core::agent::AgentKind::Claude
+            ) {
+                merged_env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-protoagent".into());
+            }
+            std::fs::create_dir_all(&self.reg.logs_dir)?;
+            let stderr = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
+            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, stderr)?
         } else {
             PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?
         };
