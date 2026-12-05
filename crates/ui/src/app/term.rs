@@ -42,6 +42,9 @@ pub enum TermMsg {
     FeedControl(SessionKey, serde_json::Value),
     /// its reply: the model or mode the CLI took, or why not
     FeedControlled(SessionKey, Result<serde_json::Value, String>),
+    /// a question's proposed text opened for editing (its text) or the edit dropped (None)
+    FeedEdit(SessionKey, String, Option<String>),
+    FeedEditAction(SessionKey, String, iced::widget::text_editor::Action),
     /// a tool call in the feed opened or closed: its tool use id
     FeedFold(SessionKey, String),
 }
@@ -135,6 +138,28 @@ impl App {
                 }
                 Task::none()
             }
+            TermMsg::FeedEdit(session, request_id, text) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    match text {
+                        Some(s) => {
+                            let c = iced::widget::text_editor::Content::with_text(&s);
+                            t.editing.insert(request_id, c);
+                        }
+                        None => {
+                            t.editing.remove(&request_id);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedEditAction(session, request_id, action) => {
+                let c =
+                    (self.ws.terms.get_mut(&session)).and_then(|t| t.editing.get_mut(&request_id));
+                if let Some(c) = c {
+                    c.perform(action);
+                }
+                Task::none()
+            }
             TermMsg::FeedFold(session, id) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if !t.toggled.remove(&id) {
@@ -153,8 +178,10 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedAnswer(session, request_id, response) => {
-                let fresh = (self.ws.terms.get_mut(&session))
-                    .is_some_and(|t| t.answered.insert(request_id.clone()));
+                let fresh = (self.ws.terms.get_mut(&session)).is_some_and(|t| {
+                    t.editing.remove(&request_id);
+                    t.answered.insert(request_id.clone())
+                });
                 if !fresh {
                     return Task::none();
                 }

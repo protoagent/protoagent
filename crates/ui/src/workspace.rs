@@ -29,6 +29,8 @@ pub struct TermScreen {
     /// messages sent from this pane the agent has not taken yet: the text and the feed's
     /// length when it was sent (its echo comes after that)
     pub queued: Vec<(String, usize)>,
+    /// a file tool's proposed text edited before Allow, by request id
+    pub editing: HashMap<String, iced::widget::text_editor::Content>,
 }
 
 /// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name.
@@ -59,6 +61,7 @@ impl TermScreen {
             model: None,
             mode: None,
             queued: Vec::new(),
+            editing: HashMap::new(),
         }
     }
 }
