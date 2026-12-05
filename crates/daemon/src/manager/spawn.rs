@@ -240,13 +240,24 @@ fn build_command(
 ) -> anyhow::Result<(String, String, Option<String>)> {
     let (session_id, mut cmdline, fresh) = match fork_from {
         // форк: новый id даст агент, его найдёт discovery
-        Some(from) => (
-            String::new(),
-            profile.fork_cmd(from).ok_or_else(|| {
+        Some(from) => {
+            let mut cmd = profile.fork_cmd(from).ok_or_else(|| {
                 anyhow::anyhow!("profile \"{}\" cannot fork sessions", profile.name)
-            })?,
-            false,
-        ),
+            })?;
+            // the conversation up to that message, it included (checked live)
+            let at = assignment.map_or("", |a| a.fork_at.as_str());
+            if !at.is_empty() {
+                anyhow::ensure!(
+                    protoagent_core::agent::AgentKind::for_profile(profile)
+                        == protoagent_core::agent::AgentKind::Claude,
+                    "profile \"{}\" cannot fork at a message",
+                    profile.name
+                );
+                cmd += " --resume-session-at ";
+                cmd += &protoagent_core::budgets::shell_quote(at);
+            }
+            (String::new(), cmd, false)
+        }
         None => {
             let sid = match session_id {
                 "" => profile.preassigned_id().unwrap_or_default(),
@@ -460,6 +471,22 @@ mod tests {
                 &p,
                 &format!(
                     "claude --resume 'src' --fork-session {} '--model' 'opus'",
+                    claude_hooks()
+                )
+            )
+        );
+        // a fork at a message keeps the conversation up to it
+        let at = Assignment {
+            fork_at: "u-1".into(),
+            ..a.clone()
+        };
+        let (_, forked, _) = build_command(&p, "", Some("src"), Some(&at), |_| true).unwrap();
+        assert_eq!(
+            forked,
+            wrapped(
+                &p,
+                &format!(
+                    "claude --resume 'src' --fork-session {} --resume-session-at 'u-1' '--model' 'opus'",
                     claude_hooks()
                 )
             )

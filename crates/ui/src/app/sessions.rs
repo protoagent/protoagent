@@ -40,6 +40,12 @@ pub enum SessionMsg {
         /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
         fork: bool,
     },
+    /// a new session from a session's conversation up to one of its messages (the CLI's
+    /// uuid), with the source's agent, mode and launch settings; the source runs on
+    ForkAt {
+        session: SessionKey,
+        at: String,
+    },
     Restart {
         project: ProjectKey,
         session: SessionKey,
@@ -233,6 +239,45 @@ impl App {
                             args,
                             mem_max,
                         )
+                    },
+                    move |r| open_new(&project, after, r),
+                )
+            }
+            SessionMsg::ForkAt { session, at } => {
+                let Some((p, a)) = self.find(&session) else {
+                    return Task::none();
+                };
+                if a.agent_session_id.is_empty() {
+                    self.push_event("error: fork: no conversation yet", Some(session));
+                    return Task::none();
+                }
+                let project = p.key();
+                let after = Some(session.id.clone());
+                let spec = protoagent_protocol::NewAssignment {
+                    name: format!("{} · fork", a.name.trim()),
+                    unique_name: true,
+                    agent: a.agent.clone(),
+                    adhoc: true,
+                    args: a.args.clone(),
+                    mem_max: a.mem_max.clone(),
+                    headless: a.headless,
+                    fork_at: at,
+                    ..Default::default()
+                };
+                let from = a.agent_session_id.clone();
+                self.push_event(&format!("fork {}", a.name), Some(session));
+                let (d, path) = (Daemon::for_node(&project.node), project.path.clone());
+                perform(
+                    move || {
+                        let mut conn = d.connect_or_start()?;
+                        let a = protoagent_core::client::daemon::new_assignment(
+                            &mut conn,
+                            &path,
+                            spec,
+                            false,
+                            Some(from),
+                        )?;
+                        Ok((a.id, a.workdir))
                     },
                     move |r| open_new(&project, after, r),
                 )
