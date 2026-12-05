@@ -100,6 +100,12 @@ pub fn control(ev: &Value) -> Option<Control> {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Feed {
     pub items: Vec<Item>,
+    /// the model and permission mode of the last turn (`system`/`init`), "" before one
+    pub model: String,
+    pub permission_mode: String,
+    /// tokens in the context after the last turn and the model's window, 0 before one
+    pub context: u64,
+    pub context_window: u64,
 }
 
 impl Feed {
@@ -183,7 +189,30 @@ impl Feed {
                 // only "control_request" | "control_cancel_request" reach here
                 Some(Control::Reply { .. }) | None => {}
             },
+            "system" if ev["subtype"] == "init" => {
+                self.model = s(&ev["model"]);
+                self.permission_mode = s(&ev["permissionMode"]);
+            }
             "result" => {
+                // the last model call of the turn holds the whole context
+                let u = &ev["usage"];
+                let last = u["iterations"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .unwrap_or(u);
+                let n = |k: &str| last[k].as_u64().unwrap_or(0);
+                let used = n("input_tokens")
+                    + n("cache_read_input_tokens")
+                    + n("cache_creation_input_tokens");
+                if used > 0 {
+                    self.context = used;
+                }
+                let window = (ev["modelUsage"].as_object().into_iter().flatten())
+                    .filter_map(|(_, m)| m["contextWindow"].as_u64())
+                    .max();
+                if let Some(w) = window {
+                    self.context_window = w;
+                }
                 let sub = s(&ev["subtype"]);
                 self.items.push(Item::TurnEnd {
                     cost_usd: ev["total_cost_usd"].as_f64().unwrap_or(0.0),

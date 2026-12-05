@@ -93,8 +93,9 @@ discovery) и события начала/конца хода (`Event::Submit` /
 или уже отвеченный вопрос демон отказывает. Свои управляющие запросы к CLI идут одним путём
 `Request::Control` → `Manager::control`: демон пропускает только подтипы из `CONTROL_SUBTYPES`
 (каждый сначала проверен живым прогоном), даёт запросу свой `request_id`, ждёт `control_response`
-с тем же id (`Session::replies`, до 10 с) и возвращает его `response` клиенту. Новый запрос
-(`set_model`, `set_permission_mode`, …) — строка в `CONTROL_SUBTYPES` и функция клиента.
+с тем же id (`Session::replies`, до 10 с) и возвращает его `response` клиенту. Сейчас там `interrupt`,
+`initialize` (можно слать в любой момент и повторно), `set_model`, `set_permission_mode`,
+`get_context_usage`; новый — строка в списке.
 `interrupt`: CLI обрывает ход (`result` с `error_during_execution`), сам отменяет свои вопросы,
 процесс и сессия остаются. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
 у PTY. Одна беседа агента (`agent_session_id`) — один процесс: CLI сам замка не берёт и при двух

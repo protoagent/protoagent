@@ -98,3 +98,15 @@ fn noise_is_skipped_and_unknown_events_kept() {
         [Item::Unknown(r#"{"type":"brand_new","x":1}"#.into())]
     );
 }
+
+/// The header's facts: model and mode from `init`, context from the turn's last model call.
+#[test]
+fn init_and_result_give_model_mode_and_context() {
+    let feed = Feed::from_lines([
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-5-5","permissionMode":"default"}"#,
+        r#"{"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":9,"iterations":[{"input_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":20},{"input_tokens":2,"cache_read_input_tokens":300,"cache_creation_input_tokens":5}]},"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000}}}"#,
+    ]);
+    assert_eq!(feed.model, "claude-haiku-5-5");
+    assert_eq!(feed.permission_mode, "default");
+    assert_eq!((feed.context, feed.context_window), (307, 200000));
+}

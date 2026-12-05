@@ -5,7 +5,7 @@ use super::*;
 use crate::data::SessionState;
 use components::{btn, chevron, state_mark, state_word_at, surface, t, wait_ring, Kind};
 use iced::widget::text::Wrapping;
-use iced::widget::{markdown, mouse_area, rich_text, scrollable, text_input};
+use iced::widget::{markdown, mouse_area, pick_list, rich_text, scrollable, text_input};
 use protoagent_core::feed::{diff_lines, Item, PermissionState};
 use serde_json::{json, Value};
 use theme::{
@@ -27,23 +27,32 @@ const OPENED: usize = 500;
 pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     let key = &pane.session;
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
-    let items: Vec<El> = {
+    let (items, facts): (Vec<El>, _) = {
         let mut f = feed.lock().unwrap();
         let crate::termw::FeedBuf { feed, md, .. } = &mut *f;
+        let facts = (
+            feed.model.clone(),
+            feed.permission_mode.clone(),
+            feed.context,
+            feed.context_window,
+        );
         let all = &feed.items;
         let skip = all.len().saturating_sub(DRAWN);
         let earlier = (skip > 0).then(|| t(format!("{skip} earlier items"), T_META, FG_3).into());
-        (earlier.into_iter())
-            .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
-                Item::Text { text } => {
-                    let parsed = md
-                        .entry(n)
-                        .or_insert_with(|| markdown::parse(text).collect());
-                    blocks(parsed)
-                }
-                _ => item(pane, i),
-            }))
-            .collect()
+        (
+            (earlier.into_iter())
+                .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
+                    Item::Text { text } => {
+                        let parsed = md
+                            .entry(n)
+                            .or_insert_with(|| markdown::parse(text).collect());
+                        blocks(parsed)
+                    }
+                    _ => item(pane, i),
+                }))
+                .collect::<Vec<El>>(),
+            facts,
+        )
     };
     let list = scrollable(
         Column::with_children(items)
@@ -69,7 +78,95 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     .spacing(SP2)
     .padding(SP2)
     .align_y(Alignment::Center);
-    iced::widget::column![list, input].into()
+    iced::widget::column![list, header(pane, facts), input].into()
+}
+
+/// The models of an `initialize` reply, for the picker.
+pub(crate) fn models(init: &Value) -> Vec<crate::workspace::ModelOpt> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    (init["models"].as_array().into_iter().flatten())
+        .map(|m| crate::workspace::ModelOpt {
+            value: s(&m["value"]),
+            resolved: s(&m["resolvedModel"]),
+            label: s(&m["displayName"]),
+        })
+        .collect()
+}
+
+/// Permission modes the picker offers; `bypassPermissions` needs a launch flag.
+const MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+/// The session's model and permission mode (pickers) and how full its context is.
+fn header<'a>(
+    pane: &TermScreen,
+    (model, mode, used, window): (String, String, u64, u64),
+) -> El<'a> {
+    let key = &pane.session;
+    let current = pane.model.clone().unwrap_or(model);
+    let selected = (pane.models.iter())
+        .find(|m| m.resolved == current || m.value == current)
+        .cloned()
+        .or_else(|| {
+            (!current.is_empty()).then(|| crate::workspace::ModelOpt {
+                value: current.clone(),
+                resolved: current.clone(),
+                label: current.clone(),
+            })
+        });
+    let set_model = {
+        let key = key.clone();
+        move |m: crate::workspace::ModelOpt| {
+            let r = json!({"subtype": "set_model", "model": m.value});
+            Msg::Term(TermMsg::FeedControl(key.clone(), r))
+        }
+    };
+    let models = pick_list(pane.models.clone(), selected, set_model)
+        .placeholder("model")
+        .on_open(Msg::Term(TermMsg::FeedModels(key.clone())))
+        .width(200)
+        .text_size(T_META)
+        .padding([2.0, SP2])
+        .style(|_, s| components::picker_style(s));
+    let mode = pane.mode.clone().unwrap_or(mode);
+    let set_mode = {
+        let key = key.clone();
+        move |m: String| {
+            let r = json!({"subtype": "set_permission_mode", "mode": m});
+            Msg::Term(TermMsg::FeedControl(key.clone(), r))
+        }
+    };
+    let modes = pick_list(
+        MODES.map(String::from).to_vec(),
+        Some(mode).filter(|m| !m.is_empty()),
+        set_mode,
+    )
+    .placeholder("mode")
+    .text_size(T_META)
+    .padding([2.0, SP2])
+    .style(|_, s| components::picker_style(s));
+    let context = (window > 0).then(|| {
+        let pct = used * 100 / window;
+        t(
+            format!("context {} / {} · {pct}%", tokens(used), tokens(window)),
+            T_META,
+            FG_3,
+        )
+    });
+    row![models, modes, space::horizontal()]
+        .push(context)
+        .spacing(SP2)
+        .padding([0.0, SP2])
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// A token count as people say it: 950, 17.8k, 1M.
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
+        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
 }
 
 fn item<'a>(pane: &TermScreen, item: &Item) -> El<'a> {
@@ -436,6 +533,32 @@ pub(super) fn saves(suggestions: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn token_counts_read_as_people_say_them() {
+        assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(17_800), "17.8k");
+        assert_eq!(tokens(200_000), "200k");
+        assert_eq!(tokens(1_000_000), "1M");
+    }
+
+    /// The picker's models from an `initialize` reply (its shape as claude sends it).
+    #[test]
+    fn models_come_from_initialize() {
+        let init = json!({"models": [{"value": "sonnet", "resolvedModel": "claude-sonnet-5-5",
+            "displayName": "Sonnet 5.5", "description": "x"}]});
+        let m = models(&init);
+        assert_eq!(
+            (
+                m[0].value.as_str(),
+                m[0].resolved.as_str(),
+                m[0].label.as_str()
+            ),
+            ("sonnet", "claude-sonnet-5-5", "Sonnet 5.5")
+        );
+    }
+
     #[test]
     fn suggestions_say_what_they_save() {
         let s = serde_json::json!([

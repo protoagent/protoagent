@@ -35,6 +35,13 @@ pub enum TermMsg {
     FeedStop(SessionKey),
     /// the daemon took the stop, or why not
     FeedStopped(SessionKey, Result<(), String>),
+    /// the feed's model picker opened: its models are asked once (`initialize`)
+    FeedModels(SessionKey),
+    FeedModelsLoaded(SessionKey, Result<serde_json::Value, String>),
+    /// a control request from the feed's header (`set_model`, `set_permission_mode`)
+    FeedControl(SessionKey, serde_json::Value),
+    /// its reply: the model or mode the CLI took, or why not
+    FeedControlled(SessionKey, Result<serde_json::Value, String>),
     /// a tool call in the feed opened or closed: its tool use id
     FeedFold(SessionKey, String),
 }
@@ -77,6 +84,48 @@ impl App {
             TermMsg::FeedStopped(session, r) => {
                 if let Err(e) = r {
                     self.push_event(&format!("error: stop: {e}"), Some(session));
+                }
+                Task::none()
+            }
+            TermMsg::FeedModels(session) => {
+                if !self
+                    .ws
+                    .terms
+                    .get(&session)
+                    .is_some_and(|t| t.models.is_empty())
+                {
+                    return Task::none();
+                }
+                let init = serde_json::json!({"subtype": "initialize"});
+                control(session, init, TermMsg::FeedModelsLoaded)
+            }
+            TermMsg::FeedModelsLoaded(session, r) => {
+                match r {
+                    Ok(v) => {
+                        if let Some(t) = self.ws.terms.get_mut(&session) {
+                            t.models = crate::views::feed::models(&v);
+                        }
+                    }
+                    Err(e) => self.push_event(&format!("error: models: {e}"), Some(session)),
+                }
+                Task::none()
+            }
+            TermMsg::FeedControl(session, request) => {
+                control(session, request, TermMsg::FeedControlled)
+            }
+            TermMsg::FeedControlled(session, r) => {
+                match r {
+                    Ok(v) => {
+                        if let Some(t) = self.ws.terms.get_mut(&session) {
+                            if let Some(m) = v["model"].as_str() {
+                                t.model = Some(m.to_string());
+                            }
+                            if let Some(m) = v["mode"].as_str() {
+                                t.mode = Some(m.to_string());
+                            }
+                        }
+                    }
+                    Err(e) => self.push_event(&format!("error: {e}"), Some(session)),
                 }
                 Task::none()
             }
@@ -318,6 +367,20 @@ fn save_png(node: &NodeId, img: &arboard::ImageData) -> anyhow::Result<String> {
     let tunnel = crate::daemon::tunnel(node)
         .ok_or_else(|| anyhow::anyhow!("node {node} is not connected"))?;
     protoagent_core::client::nodes::upload(tunnel.host(), &file, &data)
+}
+
+/// A control request to a headless session's agent; its reply comes back as `done`.
+fn control(
+    session: SessionKey,
+    request: serde_json::Value,
+    done: fn(SessionKey, Result<serde_json::Value, String>) -> TermMsg,
+) -> Task<Msg> {
+    let d = Daemon::for_node(&session.node);
+    let id = session.id.clone();
+    perform(
+        move || d.with_conn(|c| c.control(&id, request)),
+        move |r| Msg::Term(done(session, r.map_err(|e| format!("{e:#}")))),
+    )
 }
 
 #[cfg(test)]

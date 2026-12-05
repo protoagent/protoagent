@@ -20,7 +20,13 @@ mod spawn;
 mod watchdog;
 
 /// Control requests `Manager::control` passes to a headless Claude, each checked live.
-pub const CONTROL_SUBTYPES: &[&str] = &["interrupt"];
+pub const CONTROL_SUBTYPES: &[&str] = &[
+    "interrupt",
+    "initialize",
+    "set_model",
+    "set_permission_mode",
+    "get_context_usage",
+];
 
 /// How long `Manager::control` waits for the CLI's reply.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
