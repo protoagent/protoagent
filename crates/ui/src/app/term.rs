@@ -65,7 +65,15 @@ impl App {
             TermMsg::PastePath(s, _) => Some(s.clone()),
             _ => None,
         };
-        if raw_to.is_some_and(|k| self.shows_feed(&k)) {
+        if let Some(k) = raw_to.filter(|k| self.shows_feed(k)) {
+            // the app's paste chord never reaches the input line: the clipboard text goes
+            // into the draft instead
+            if matches!(msg, TermMsg::Paste | TermMsg::CtrlV) {
+                let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+                if let (Some(t), Ok(text)) = (self.ws.terms.get_mut(&k), text) {
+                    t.draft.push_str(&text);
+                }
+            }
             return Task::none();
         }
         match msg {
