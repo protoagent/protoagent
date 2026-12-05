@@ -37,6 +37,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
   перехода), `trust.rs` (доверие командам), `metrics.rs`
 - `github/` — `auth`, `query` (пакетный GraphQL + кэш), `status`, `poller`, `actions` (merge, лог CI), `target`
 - `favicon.rs` — иконки сайтов для строк ссылок (кэш `~/.protoagent/favicons/`)
+- `feed.rs` — лента headless-сессии Claude: строки stream-json → `Item` (сообщения, tool-вызовы, вопросы о разрешениях, конец хода); одна функция для живого потока и перечитанного лога
 - `linear.rs` — статус задач Linear по ссылкам-артефактам (ключ — `LINEAR_API_KEY` в `<проект>/.env.proto`)
 - `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель), `moves.rs` (перенос сессии между нодами)
 
