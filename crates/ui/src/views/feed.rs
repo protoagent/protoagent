@@ -5,11 +5,12 @@ use super::*;
 use crate::data::SessionState;
 use components::{btn, state_mark, state_word_at, surface, t, wait_ring, Kind};
 use iced::widget::text::Wrapping;
-use iced::widget::{scrollable, text_input};
+use iced::widget::{markdown, rich_text, scrollable, text_input};
 use protoagent_core::feed::{diff_lines, Item, PermissionState};
 use serde_json::{json, Value};
 use theme::{
-    FG, FG_2, FG_3, LINE, MONO, NEG, POS, RAISED, R_L, SP1, SP2, SP3, TERM_ASK, T_BODY, T_META,
+    FG, FG_2, FG_3, LINE, MONO, NEG, POS, RAISED, R_L, R_S, SP1, SP2, SP3, TERM_ASK, T_BODY,
+    T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 
 /// Lines of a tool's result or diff shown under its call; the rest is cut with a count.
@@ -23,12 +24,21 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen) -> El<'a> {
     let key = &pane.session;
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let items: Vec<El> = {
-        let f = feed.lock().unwrap();
-        let all = &f.feed.items;
+        let mut f = feed.lock().unwrap();
+        let crate::termw::FeedBuf { feed, md, .. } = &mut *f;
+        let all = &feed.items;
         let skip = all.len().saturating_sub(DRAWN);
         let earlier = (skip > 0).then(|| t(format!("{skip} earlier items"), T_META, FG_3).into());
         (earlier.into_iter())
-            .chain(all[skip..].iter().map(|i| item(pane, i)))
+            .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
+                Item::Text { text } => {
+                    let parsed = md
+                        .entry(n)
+                        .or_insert_with(|| markdown::parse(text).collect());
+                    blocks(parsed)
+                }
+                _ => item(pane, i),
+            }))
             .collect()
     };
     let list = scrollable(
@@ -61,7 +71,7 @@ fn item<'a>(pane: &TermScreen, item: &Item) -> El<'a> {
             .width(Length::Fill)
             .style(|_| surface(RAISED, LINE, R_L))
             .into(),
-        Item::Text { text } => prose(text, T_BODY, FG).into(),
+        Item::Text { text } => blocks(&markdown::parse(text).collect::<Vec<_>>()),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
             name,
@@ -141,6 +151,126 @@ fn tool<'a>(name: &str, input: &Value, result: Option<&str>, is_error: bool) -> 
     iced::widget::column![head, Column::with_children(body).padding([0.0, SP3])]
         .spacing(SP1)
         .into()
+}
+
+/// The look of the assistant's Markdown: the house fonts and colors.
+fn md_style() -> markdown::Style {
+    markdown::Style {
+        font: theme::SANS,
+        inline_code_highlight: markdown::Highlight {
+            background: RAISED.into(),
+            border: iced::border::rounded(R_S),
+        },
+        inline_code_padding: Padding::from([0.0, 3.0]),
+        inline_code_color: FG,
+        inline_code_font: MONO,
+        code_block_font: MONO,
+        link_color: theme::RUN,
+    }
+}
+
+/// The assistant's Markdown as house widgets. Built from `markdown::Item`s rather than with
+/// `markdown::view`, which borrows the items: here they sit behind the feed's lock.
+fn blocks<'a>(items: &[markdown::Item]) -> El<'a> {
+    Column::with_children(items.iter().map(block))
+        .spacing(SP2)
+        .width(Length::Fill)
+        .into()
+}
+
+fn block<'a>(item: &markdown::Item) -> El<'a> {
+    let style = md_style();
+    let rich = |text: &markdown::Text, size: f32| {
+        rich_text(text.spans(style))
+            .size(size)
+            .color(FG)
+            .wrapping(Wrapping::Word)
+            .on_link_click(|url: markdown::Uri| Msg::Window(WindowMsg::OpenUrl(url)))
+    };
+    match item {
+        markdown::Item::Heading(level, text) => {
+            let size = match level {
+                markdown::HeadingLevel::H1 => T_PAGE,
+                markdown::HeadingLevel::H2 => T_HEAD,
+                _ => T_TITLE,
+            };
+            rich(text, size).font(theme::SANS_SEMI).into()
+        }
+        markdown::Item::Paragraph(text) => rich(text, T_BODY).into(),
+        markdown::Item::CodeBlock {
+            language, lines, ..
+        } => {
+            let diff = language.as_deref() == Some("diff");
+            let rows = lines.iter().map(|line| {
+                // a span carries its own font, so the block's style sets the monospace one
+                let mono = markdown::Style {
+                    font: MONO,
+                    ..style
+                };
+                let r = rich_text(line.spans(mono))
+                    .size(T_META)
+                    .color(FG)
+                    .wrapping(Wrapping::None);
+                // a diff block colors whole lines by their sign, as the tool diffs do
+                let first = line
+                    .spans(style)
+                    .first()
+                    .and_then(|s| s.text.chars().next());
+                match first {
+                    Some('+') if diff => r.color(POS),
+                    Some('-') if diff => r.color(NEG),
+                    Some('@') if diff => r.color(FG_3),
+                    _ => r,
+                }
+                .into()
+            });
+            container(
+                scrollable(Column::with_children(rows).padding(SP2))
+                    .direction(scrollable::Direction::Horizontal(Default::default())),
+            )
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_S))
+            .into()
+        }
+        markdown::Item::List { start, bullets } => {
+            Column::with_children(bullets.iter().enumerate().map(|(n, b)| {
+                let (items, mark) = match b {
+                    markdown::Bullet::Point { items } => (
+                        items,
+                        match start {
+                            Some(s) => format!("{}.", s + n as u64),
+                            None => "•".into(),
+                        },
+                    ),
+                    markdown::Bullet::Task { items, done } => {
+                        (items, if *done { "[x]" } else { "[ ]" }.into())
+                    }
+                };
+                row![t(mark, T_BODY, FG_3), blocks(items)]
+                    .spacing(SP2)
+                    .into()
+            }))
+            .spacing(SP1)
+            .into()
+        }
+        markdown::Item::Quote(items) => row![iced::widget::rule::vertical(2), blocks(items)]
+            .spacing(SP3)
+            .height(Length::Shrink)
+            .into(),
+        markdown::Item::Rule => container(space())
+            .height(1)
+            .width(Length::Fill)
+            .style(|_| surface(LINE, LINE, 0.0))
+            .into(),
+        markdown::Item::Image { alt, .. } => rich(alt, T_BODY).color(FG_3).into(),
+        // shortcut: a table shows its header as one line, rows are not public in iced 0.14;
+        // render cells when iced exposes them
+        markdown::Item::Table { columns, .. } => {
+            Row::with_children(columns.iter().map(|c| blocks(&c.header)))
+                .spacing(SP3)
+                .into()
+        }
+    }
 }
 
 /// Text that wraps at word boundaries (the house `t` keeps one line).
