@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::data::SessionState;
-use components::{btn, state_mark, state_word_at, surface, t, wait_ring, Kind};
+use components::{btn, chevron, state_mark, state_word_at, surface, t, wait_ring, Kind};
 use iced::widget::text::Wrapping;
-use iced::widget::{markdown, rich_text, scrollable, text_input};
+use iced::widget::{markdown, mouse_area, rich_text, scrollable, text_input};
 use protoagent_core::feed::{diff_lines, Item, PermissionState};
 use serde_json::{json, Value};
 use theme::{
@@ -18,6 +18,9 @@ const SHOWN: usize = 12;
 
 /// Items drawn: the view is rebuilt every frame, so a long session shows its latest ones.
 const DRAWN: usize = 200;
+
+/// Lines of a tool call opened by hand.
+const OPENED: usize = 500;
 
 /// A headless Claude session's pane body.
 pub(crate) fn feed_pane<'a>(pane: &'a TermScreen) -> El<'a> {
@@ -74,12 +77,12 @@ fn item<'a>(pane: &TermScreen, item: &Item) -> El<'a> {
         Item::Text { text } => blocks(&markdown::parse(text).collect::<Vec<_>>()),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
+            id,
             name,
             input,
             result,
             is_error,
-            ..
-        } => tool(name, input, result.as_deref(), *is_error),
+        } => tool(pane, id, name, input, result.as_deref(), *is_error),
         Item::Permission {
             request_id,
             tool_name,
@@ -104,19 +107,27 @@ fn item<'a>(pane: &TermScreen, item: &Item) -> El<'a> {
     }
 }
 
-/// A tool call: its name and main argument, then its diff or result, cut to `SHOWN` lines.
-fn tool<'a>(name: &str, input: &Value, result: Option<&str>, is_error: bool) -> El<'a> {
+/// A tool call: its name and main argument, then its diff or result. A call that went well
+/// shows one line until opened; a running or failed one is open, cut to `SHOWN` lines.
+fn tool<'a>(
+    pane: &TermScreen,
+    id: &str,
+    name: &str,
+    input: &Value,
+    result: Option<&str>,
+    is_error: bool,
+) -> El<'a> {
     let state = match (result, is_error) {
         (None, _) => SessionState::Running,
         (Some(_), true) => SessionState::Error,
         (Some(_), false) => SessionState::Done,
     };
-    let head = row![
-        state_mark(state),
-        t(name.to_string(), T_META, FG).font(theme::MONO_SEMI),
-        t(summary(input), T_META, FG_2).font(MONO),
-    ]
-    .spacing(SP2);
+    // a running call may wait for an answer on its diff; a failed one says why
+    let usual = result.is_none() || is_error;
+    let hand = pane.toggled.contains(id);
+    let open = usual != hand;
+    // opened by hand: the whole of it, within what a frame can draw
+    let shown = if hand { OPENED } else { SHOWN };
     // a refused or failed call changed nothing: its error, not its diff
     let diff = if is_error {
         Vec::new()
@@ -125,7 +136,7 @@ fn tool<'a>(name: &str, input: &Value, result: Option<&str>, is_error: bool) -> 
     };
     let mut body: Vec<El> = diff
         .iter()
-        .take(SHOWN)
+        .take(shown)
         .map(|(sign, l)| {
             let c = if *sign == '+' { POS } else { NEG };
             t(format!("{sign} {l}"), T_META, c).font(MONO).into()
@@ -141,12 +152,35 @@ fn tool<'a>(name: &str, input: &Value, result: Option<&str>, is_error: bool) -> 
             SessionState::Done
         };
         body.extend(
-            (lines.iter().take(SHOWN)).map(|l| state_word_at(state, l, T_META).font(MONO).into()),
+            (lines.iter().take(shown)).map(|l| state_word_at(state, l, T_META).font(MONO).into()),
         );
         total = total.max(lines.len());
     }
-    if total > SHOWN {
-        body.push(t(format!("… {} more lines", total - SHOWN), T_META, FG_3).into());
+    if total > shown {
+        body.push(t(format!("… {} more lines", total - shown), T_META, FG_3).into());
+    }
+    let mut head = row![
+        chevron(open),
+        state_mark(state),
+        t(name.to_string(), T_META, FG).font(theme::MONO_SEMI),
+        t(summary(input), T_META, FG_2).font(MONO),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    if !open && total > 0 {
+        let n = if total == 1 {
+            "1 line".into()
+        } else {
+            format!("{total} lines")
+        };
+        head = head.push(t(n, T_META, FG_3));
+    }
+    let key = pane.session.clone();
+    let head = mouse_area(head)
+        .on_press(Msg::Term(TermMsg::FeedFold(key, id.to_string())))
+        .interaction(iced::mouse::Interaction::Pointer);
+    if !open {
+        return head.into();
     }
     iced::widget::column![head, Column::with_children(body).padding([0.0, SP3])]
         .spacing(SP1)

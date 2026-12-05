@@ -31,6 +31,8 @@ pub enum TermMsg {
     FeedAnswer(SessionKey, String, serde_json::Value),
     /// the daemon took the answer, or why not (the buttons come back)
     FeedAnswered(SessionKey, String, Result<(), String>),
+    /// a tool call in the feed opened or closed: its tool use id
+    FeedFold(SessionKey, String),
 }
 
 impl App {
@@ -52,6 +54,14 @@ impl App {
                     let line =
                         protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);
                     term_cmd(&session, TermCmd::Input(line.into_bytes()));
+                }
+                Task::none()
+            }
+            TermMsg::FeedFold(session, id) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if !t.toggled.remove(&id) {
+                        t.toggled.insert(id);
+                    }
                 }
                 Task::none()
             }

@@ -48,6 +48,22 @@ mod tests {
         assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
     }
 
+    /// A tool call opened by hand closes on the second click.
+    #[test]
+    fn a_tool_call_folds_from_the_feed() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        app.ws.terms.insert(
+            s.clone(),
+            workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+        );
+        let fold = || Msg::Term(TermMsg::FeedFold(s.clone(), "t1".into()));
+        let _ = app.update(fold());
+        assert!(app.ws.terms[&s].toggled.contains("t1"));
+        let _ = app.update(fold());
+        assert!(!app.ws.terms[&s].toggled.contains("t1"));
+    }
+
     /// A permission answer goes out once: a second click on the same question sends nothing,
     /// and a refused answer brings the buttons back.
     #[test]
