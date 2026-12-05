@@ -23,7 +23,8 @@ const DRAWN: usize = 200;
 const OPENED: usize = 500;
 
 /// A headless Claude session's pane body.
-pub(crate) fn feed_pane<'a>(pane: &'a TermScreen) -> El<'a> {
+/// `busy`: the turn runs or waits on a question, so Stop is offered.
+pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     let key = &pane.session;
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let items: Vec<El> = {
@@ -61,6 +62,10 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen) -> El<'a> {
             .padding(SP2),
         btn("Send", Kind::Primary, true, None, send),
     ]
+    .push(busy.then(|| {
+        let stop = Msg::Term(TermMsg::FeedStop(key.clone()));
+        btn("Stop", Kind::Normal, true, None, stop)
+    }))
     .spacing(SP2)
     .padding(SP2)
     .align_y(Alignment::Center);

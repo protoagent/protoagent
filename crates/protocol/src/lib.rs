@@ -306,6 +306,26 @@ pub enum Request {
         request_id: String,
         response: serde_json::Value,
     },
+    /// A control request to a headless agent (`request` is the CLI's own object, e.g.
+    /// `{"subtype": "interrupt"}`); the reply's `data` is the `response` of the CLI's
+    /// `control_response`. The daemon passes only the subtypes it knows; an old daemon
+    /// rejects the request.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::Control {
+    ///     name: "a1".into(),
+    ///     request: serde_json::json!({"subtype": "interrupt"}),
+    /// };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "control", "name": "a1", "request": {"subtype": "interrupt"}})
+    /// );
+    /// ```
+    Control {
+        name: String,
+        request: serde_json::Value,
+    },
     Resize {
         name: String,
         cols: u16,

@@ -61,6 +61,8 @@ enum HeadlessEvent {
     Ask(String, String),
     /// `control_cancel_request`: the CLI withdrew that question
     Cancel(String),
+    /// `control_response`: the reply to our control request of that id
+    Reply(String, Result<serde_json::Value, String>),
 }
 
 fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> {
@@ -97,7 +99,7 @@ fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> 
             .filter(|s| !s.is_empty())
             .map(|s| HeadlessEvent::Init(s.to_string())),
         Some("user" | "assistant" | "stream_event") => Some(HeadlessEvent::TurnStart),
-        Some("control_request" | "control_cancel_request") => {
+        Some("control_request" | "control_cancel_request" | "control_response") => {
             match protoagent_core::feed::control(&v)? {
                 protoagent_core::feed::Control::Ask {
                     request_id,
@@ -105,6 +107,9 @@ fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> 
                 } => Some(HeadlessEvent::Ask(request_id, tool_name)),
                 protoagent_core::feed::Control::Cancel { request_id } => {
                     Some(HeadlessEvent::Cancel(request_id))
+                }
+                protoagent_core::feed::Control::Reply { request_id, result } => {
+                    Some(HeadlessEvent::Reply(request_id, result))
                 }
             }
         }
@@ -286,6 +291,13 @@ impl Manager {
                                         }
                                         HeadlessEvent::Cancel(id) => {
                                             session.asks.lock().unwrap().remove(&id);
+                                        }
+                                        HeadlessEvent::Reply(id, r) => {
+                                            // a reply nobody waits for (timed out) is dropped
+                                            let tx = session.replies.lock().unwrap().remove(&id);
+                                            if let Some(tx) = tx {
+                                                let _ = tx.send(r);
+                                            }
                                         }
                                         HeadlessEvent::TurnEnd(msg) => {
                                             if session.on_turn(Event::TurnEnd(msg)) {

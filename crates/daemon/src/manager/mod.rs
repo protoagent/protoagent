@@ -10,7 +10,7 @@ use protoagent_protocol::{NotifyKind, SessionInfo};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,6 +18,12 @@ use std::time::Duration;
 mod reader;
 mod spawn;
 mod watchdog;
+
+/// Control requests `Manager::control` passes to a headless Claude, each checked live.
+pub const CONTROL_SUBTYPES: &[&str] = &["interrupt"];
+
+/// How long `Manager::control` waits for the CLI's reply.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Manager {
     pub reg: Registry,
@@ -378,6 +384,38 @@ impl Manager {
             self.reg.notify();
         }
         Ok(())
+    }
+
+    /// Sends a control request (`{"subtype": …, …}`) to a headless agent and returns the
+    /// `response` of its `control_response`. Only `CONTROL_SUBTYPES` pass: each form is
+    /// checked against the real CLI before it is added there.
+    pub fn control(
+        &self,
+        name: &str,
+        request: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let subtype = request["subtype"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            CONTROL_SUBTYPES.contains(&subtype),
+            "control request {subtype:?} is not supported"
+        );
+        let (s, child) = self.running_child(name)?;
+        anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = format!("pa-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.replies.lock().unwrap().insert(id.clone(), tx);
+        let line =
+            serde_json::json!({"type": "control_request", "request_id": id, "request": request});
+        let r = child
+            .write(format!("{line}\n").as_bytes())
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                rx.recv_timeout(CONTROL_TIMEOUT)
+                    .map_err(|_| anyhow::anyhow!("no reply to {subtype} from \"{name}\""))
+            });
+        s.replies.lock().unwrap().remove(&id);
+        r?.map_err(|e| anyhow::anyhow!("{subtype}: {e}"))
     }
 
     /// `protoagent notify`: a hook of an older CLI, or a manual report, already sorted by kind.

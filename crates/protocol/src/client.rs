@@ -379,6 +379,22 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends a control request to a headless agent and returns the CLI's `response` (see
+    /// `Request::Control`).
+    pub fn control(&mut self, name: &str, request: serde_json::Value) -> Result<serde_json::Value> {
+        let resp = self.call(&Request::Control {
+            name: name.into(),
+            request,
+        })?;
+        Ok(resp.data.unwrap_or_default())
+    }
+
+    /// Stops a headless agent's current turn; the CLI cancels its pending questions itself.
+    pub fn interrupt(&mut self, name: &str) -> Result<()> {
+        self.control(name, serde_json::json!({"subtype": "interrupt"}))?;
+        Ok(())
+    }
+
     /// Resizes the session's PTY.
     pub fn resize(&mut self, name: &str, cols: u16, rows: u16) -> Result<()> {
         self.call(&Request::Resize {
