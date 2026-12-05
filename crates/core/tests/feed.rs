@@ -110,3 +110,25 @@ fn init_and_result_give_model_mode_and_context() {
     assert_eq!(feed.permission_mode, "default");
     assert_eq!((feed.context, feed.context_window), (307, 200000));
 }
+
+/// Text deltas build the reply being written; its whole message replaces them, and a
+/// subagent's deltas are not the session's reply.
+#[test]
+fn deltas_show_the_reply_until_it_arrives() {
+    let delta = |text: &str, parent: &str| {
+        format!(
+            r#"{{"type":"stream_event","parent_tool_use_id":{parent},"event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{text}"}}}}}}"#
+        )
+    };
+    let mut feed = Feed::default();
+    feed.apply(
+        r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start"}}"#,
+    );
+    feed.apply(&delta(r"1\n", "null"));
+    feed.apply(&delta("2", "null"));
+    feed.apply(&delta("sub", r#""t1""#));
+    assert_eq!(feed.partial, "1\n2");
+    feed.apply(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"1\n2\n3"}]}}"#);
+    assert!(feed.partial.is_empty());
+    assert!(matches!(&feed.items[..], [Item::Text { .. }]));
+}

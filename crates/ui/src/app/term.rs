@@ -62,6 +62,12 @@ impl App {
                 };
                 let text = std::mem::take(&mut t.draft);
                 if !text.trim().is_empty() {
+                    let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
+                    let f = feed.lock().unwrap();
+                    t.queued
+                        .retain(|(q, at)| !crate::views::feed::echoed(&f.feed.items, q, *at));
+                    t.queued.push((text.clone(), f.feed.items.len()));
+                    drop(f);
                     let line =
                         protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);
                     term_cmd(&session, TermCmd::Input(line.into_bytes()));

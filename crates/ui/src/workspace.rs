@@ -26,6 +26,9 @@ pub struct TermScreen {
     /// the model and permission mode set from this pane, until the next turn reports them
     pub model: Option<String>,
     pub mode: Option<String>,
+    /// messages sent from this pane the agent has not taken yet: the text and the feed's
+    /// length when it was sent (its echo comes after that)
+    pub queued: Vec<(String, usize)>,
 }
 
 /// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name.
@@ -55,6 +58,7 @@ impl TermScreen {
             models: Vec::new(),
             model: None,
             mode: None,
+            queued: Vec::new(),
         }
     }
 }

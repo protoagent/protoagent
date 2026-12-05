@@ -30,6 +30,21 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     let (items, facts): (Vec<El>, _) = {
         let mut f = feed.lock().unwrap();
         let crate::termw::FeedBuf { feed, md, .. } = &mut *f;
+        let partial = (!feed.partial.is_empty())
+            .then(|| blocks(&markdown::parse(&feed.partial).collect::<Vec<_>>()));
+        let queued: Vec<El> = (pane.queued.iter())
+            .filter(|(q, at)| !echoed(&feed.items, q, *at))
+            .map(|(q, _)| {
+                container(
+                    iced::widget::column![prose(q, T_BODY, FG_2), t("queued", T_META, FG_3)]
+                        .spacing(SP1),
+                )
+                .padding(SP2)
+                .width(Length::Fill)
+                .style(|_| surface(RAISED, LINE, R_L))
+                .into()
+            })
+            .collect();
         let facts = (
             feed.model.clone(),
             feed.permission_mode.clone(),
@@ -50,6 +65,8 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
                     }
                     _ => item(pane, i),
                 }))
+                .chain(partial)
+                .chain(queued)
                 .collect::<Vec<El>>(),
             facts,
         )
@@ -79,6 +96,12 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     .padding(SP2)
     .align_y(Alignment::Center);
     iced::widget::column![list, header(pane, facts), input].into()
+}
+
+/// Whether the agent took a message sent when the feed had `at` items: its echo came since.
+pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
+    (items.get(at..).into_iter().flatten())
+        .any(|i| matches!(i, Item::User { text: t } if t == text))
 }
 
 /// The models of an `initialize` reply, for the picker.
@@ -534,6 +557,19 @@ pub(super) fn saves(suggestions: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A queued message counts as taken only by an echo after it was sent.
+    #[test]
+    fn a_queued_message_is_taken_by_its_echo() {
+        let user = |s: &str| Item::User { text: s.into() };
+        let items = [user("hi"), user("go")];
+        assert!(echoed(&items, "go", 1));
+        assert!(
+            !echoed(&items, "hi", 1),
+            "an earlier same text is not its echo"
+        );
+        assert!(!echoed(&items, "go", 2));
+    }
 
     #[test]
     fn token_counts_read_as_people_say_them() {
