@@ -48,6 +48,38 @@ mod tests {
         assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
     }
 
+    /// A permission answer goes out once: a second click on the same question sends nothing,
+    /// and a refused answer brings the buttons back.
+    #[test]
+    fn a_question_is_answered_once_from_the_feed() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        app.ws.terms.insert(
+            s.clone(),
+            workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+        );
+        let answer = || {
+            Msg::Term(TermMsg::FeedAnswer(
+                s.clone(),
+                "r1".into(),
+                serde_json::json!({}),
+            ))
+        };
+        let _ = app.update(answer());
+        assert!(app.ws.terms[&s].answered.contains("r1"));
+        let second = app.update(answer());
+        assert_eq!(second.units(), 0, "no second request");
+        let _ = app.update(Msg::Term(TermMsg::FeedAnswered(
+            s.clone(),
+            "r1".into(),
+            Err("x".into()),
+        )));
+        assert!(
+            !app.ws.terms[&s].answered.contains("r1"),
+            "refused: buttons back"
+        );
+    }
+
     /// Between Ticks a change is written when the window closes or loses focus (#313).
     /// RestartUi spawns the current executable and Shot needs a real screenshot: not here.
     #[test]
@@ -717,11 +749,9 @@ mod snapshots {
         let edit = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
 {"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
 "#;
-        {
-            let mut s = t.shared.lock().unwrap();
-            s.feed(include_str!("../../core/tests/fixtures/feed.jsonl").as_bytes());
-            s.feed(edit.as_bytes());
-        }
+        let fixture = include_str!("../../core/tests/fixtures/feed.jsonl");
+        protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
+        protoagent_ui_lib::termw::feed_chunks(&t.shared, edit.as_bytes());
         check_el("feed-pane", (900.0, 1400.0), views::feed::feed_pane(&t));
     }
 
