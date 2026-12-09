@@ -379,8 +379,8 @@ pub const ICON_EMPTY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 /// gate / human approval glyph for pipeline nodes
 pub const ICON_GATE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.8c0 1.4-2.4 1.8-2.4 3.1"/><circle cx="12" cy="16.6" r="1.0" fill="#fff" stroke="none"/></svg>"##;
 
-/// brand glyph (monochrome |> prompt mark, inspired by packaging/protoagent.svg)
-pub const ICON_BRAND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="4" y="4.5" width="3.2" height="15" rx="1.4" fill="#fff"/><path d="M11.2 7.8 17.4 12l-6.2 4.2" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+/// brand glyph (monolithic P with terminal chevron cutout)
+pub const ICON_BRAND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M5.5 19.5v-15h7.2a4.8 4.8 0 0 1 0 9.6H9" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="m11.5 7.2 3.2 2.1-3.2 2.1" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 /// plus (add) glyph for `icon_btn`
 pub const ICON_PLUS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round"><path d="M5 12h14M12 5v14"/></svg>"##;

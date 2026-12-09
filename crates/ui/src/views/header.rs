@@ -15,7 +15,7 @@ use theme::{
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header(app: &App) -> El<'_> {
-    let badge: El = container(icon(ICON_BRAND, ICON_BTN_S, FG))
+    let badge: El = container(icon(ICON_BRAND, 15.0, FG))
         .center(22)
         .style(|_| surface(RAISED, LINE_2, R_M))
         .into();
