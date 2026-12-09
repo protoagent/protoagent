@@ -92,17 +92,29 @@ pub enum Block<'a, M> {
 pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
     match b {
         Block::Empty { title, why, action } => {
-            // the one prose exception to one-line `t`: a side panel is too narrow for `why`
-            let mut c = column![
+            let head = row![
+                boxed(
+                    iced::widget::container(super::primitives::icon(
+                        super::primitives::ICON_EMPTY,
+                        15.0,
+                        crate::theme::FG_3,
+                    ))
+                    .center(26),
+                    OVERLAY,
+                    LINE_2,
+                    R_S,
+                ),
                 semi(title, T_BODY, FG).wrapping(text::Wrapping::Word),
-                t(why, T_BODY, FG_2).wrapping(text::Wrapping::Word)
             ]
-            .spacing(SP2);
+            .spacing(SP2)
+            .align_y(Alignment::Center);
+            // the one prose exception to one-line `t`: a side panel is too narrow for `why`
+            let mut c =
+                column![head, t(why, T_BODY, FG_2).wrapping(text::Wrapping::Word)].spacing(SP2);
             if let Some((l, m)) = action {
                 c = c.push(btn(l, Kind::Normal, true, None, m));
             }
-            // iced draws no dashed border: a solid LINE_2 one stands in
-            boxed(c, Color::TRANSPARENT, LINE_2, R_L)
+            boxed(c, RAISED, LINE, R_L)
                 .padding(SP4)
                 .width(Length::Fill)
                 .into()

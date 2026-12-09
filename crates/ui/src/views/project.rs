@@ -404,14 +404,25 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
 }
 
 pub(super) fn pill<'a>(l: String, risk: bool) -> El<'a> {
-    boxed(
-        t(l, T_META, if risk { FG } else { FG_2 }),
-        Color::TRANSPARENT,
-        if risk { DECOR } else { LINE_2 },
-        R_PILL,
-    )
-    .padding([theme::SP_XS, SP2])
-    .into()
+    if risk {
+        let label = l.trim_start_matches("⚠ ").to_string();
+        return boxed(
+            row![
+                components::icon(components::ICON_WARN, 12.0, FG),
+                t(label, T_META, FG),
+            ]
+            .spacing(theme::SP1)
+            .align_y(Alignment::Center),
+            theme::OVERLAY,
+            DECOR,
+            R_PILL,
+        )
+        .padding([theme::SP_XS, SP2])
+        .into();
+    }
+    boxed(t(l, T_META, FG_2), Color::TRANSPARENT, LINE_2, R_PILL)
+        .padding([theme::SP_XS, SP2])
+        .into()
 }
 
 fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
