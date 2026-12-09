@@ -9,10 +9,19 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
     let id = session.id.as_str();
     let tab = |icon: &'static str, n: usize, l: &str, on: bool| -> El<'a> {
         let c = if on { FG } else { FG_3 };
+        let bg = if on {
+            OVERLAY
+        } else {
+            iced::Color::TRANSPARENT
+        };
+        let bd = if on { LINE_2 } else { iced::Color::TRANSPARENT };
+        let inner = row![oi(icon, c, ICON_L), semi(format!("{n} {l}"), T_BODY, c)]
+            .spacing(theme::SP_S)
+            .align_y(Alignment::Center);
         area(
-            row![oi(icon, c, ICON_L), semi(format!("{n} {l}"), T_BODY, c)]
-                .spacing(theme::SP_S)
-                .align_y(Alignment::Center),
+            container(inner)
+                .padding([SP1, SP2])
+                .style(move |_| surface(bg, bd, R_M)),
             false,
             Msg::Pr(PrMsg::MergedTab(icon == "merged")),
         )
@@ -23,7 +32,7 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         tab("pr", open, "Open", !app.prs.merged),
         tab("merged", merged, "Merged", app.prs.merged)
     ]
-    .spacing(SP4);
+    .spacing(SP2);
     let list = app.pr_rows(session);
     let rows: Vec<El<'a>> = list
         .iter()
@@ -57,21 +66,34 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
         .get(project)
         .and_then(|p| p.assignments.iter().find(|a| a.id == id))
         .map_or_else(String::new, |a| a.name.clone());
-    let search = text_input("Filter by title or #number", &app.prs.query)
+    let search_inner = text_input("Filter by title or #number", &app.prs.query)
         .on_input(|q| Msg::Pr(PrMsg::Query(q)))
         .size(T_BODY)
-        .padding([SP1, SP3])
-        .width(260)
-        .style(|_, s| components::input_style(s));
+        .padding([SP1, SP1])
+        .width(230)
+        .style(|_, s| {
+            let mut st = components::input_style(s);
+            st.background = iced::Background::Color(iced::Color::TRANSPARENT);
+            st.border.color = iced::Color::TRANSPARENT;
+            st
+        });
+    let search = boxed(
+        row![icon(ICON_SEARCH, 14.0, FG_3), search_inner]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .padding([0.0, SP2]),
+        CANVAS,
+        LINE_2,
+        R_M,
+    );
+    let back = icon_btn(
+        ICON_BACK,
+        Kind::Quiet,
+        Msg::Nav(NavMsg::OpenProject(project.clone())),
+    );
     column![
         row![
-            btn(
-                "← Back",
-                Kind::Quiet,
-                false,
-                None,
-                Msg::Nav(NavMsg::OpenProject(project.clone()))
-            ),
+            back,
             semi("Pull requests", T_PAGE, FG),
             t(name, T_BODY, FG_3),
             space::horizontal(),

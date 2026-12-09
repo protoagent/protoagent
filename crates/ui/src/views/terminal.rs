@@ -3,7 +3,9 @@ use crate::persist::Prefs;
 use components::{
     btn, cpu_label, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
-use theme::{CANVAS, FG, FG_3, LINE, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META};
+use theme::{
+    CANVAS, FG, FG_3, LINE, LINE_2, OVERLAY, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META,
+};
 
 /// Pane header height (b4.html `.phd .sr.h`).
 const HEAD_H: f32 = 44.0;
@@ -26,9 +28,13 @@ pub(super) fn terminals(app: &App) -> El<'_> {
             None => loading(),
         };
         // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
-        // the focused one is marked
+        // the focused one is lifted (`OVERLAY` header + `LINE_2` border)
         let solo = tab.grid.len() == 1;
-        let line = if focused && !solo { FG_3 } else { LINE };
+        let (head_bg, line) = if focused && !solo {
+            (OVERLAY, LINE_2)
+        } else {
+            (CANVAS, LINE)
+        };
         let ring = view_of(app, id).and_then(|v| components::wait_ring(v.state));
         let outline = ring.unwrap_or(if solo { TERM_BG } else { line });
         // a lone pane fills the centre edge to edge: no corners to round
@@ -43,7 +49,7 @@ pub(super) fn terminals(app: &App) -> El<'_> {
                             radius: iced::border::Radius::default().top(radius),
                             ..edge(line, 0.0)
                         },
-                        ..surface(CANVAS, line, 0.0)
+                        ..surface(head_bg, line, 0.0)
                     }),
             )
             .style(move |_| surface(TERM_BG, outline, radius))
