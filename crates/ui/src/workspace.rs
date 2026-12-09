@@ -119,20 +119,27 @@ impl Workspace {
 
     /// Открыть сессию: уже открыта — фокус на неё; `split` — рядом с активной
     /// панелью, иначе новой вкладкой. true — создан новый терминал.
+    /// With `split`, a session open in another pane moves beside the active one; its
+    /// terminal (and connection) is kept.
     pub fn open(
         &mut self,
         project: &ProjectKey,
         session: &SessionKey,
         split: Option<Axis>,
     ) -> bool {
+        let fresh = self.locate(session).is_none();
         if let Some((tab, pane)) = self.locate(session) {
-            self.focus(tab, pane);
-            return false;
+            let focused = self.tabs.get(self.active).map(|t| (self.active, t.focus));
+            if split.is_none() || focused == Some((tab, pane)) || !self.detach(tab, pane) {
+                self.focus(tab, pane);
+                return false;
+            }
+        } else {
+            self.terms.insert(
+                session.clone(),
+                TermScreen::new(project.clone(), session.clone()),
+            );
         }
-        self.terms.insert(
-            session.clone(),
-            TermScreen::new(project.clone(), session.clone()),
-        );
         let placed = match (split, self.tabs.get_mut(self.active)) {
             (Some(axis), Some(tab)) => tab
                 .grid
@@ -146,6 +153,29 @@ impl Workspace {
                 let (grid, pane) = pane_grid::State::new(session.clone());
                 self.tabs.push(WorkTab { grid, focus: pane });
                 self.focus(self.tabs.len() - 1, pane);
+            }
+        }
+        fresh
+    }
+
+    /// Take a pane out of its tab, keeping its terminal; a tab left empty closes.
+    /// false: it is the active tab's only pane (nothing to put it beside).
+    fn detach(&mut self, tab: usize, pane: Pane) -> bool {
+        let Some(t) = self.tabs.get_mut(tab) else {
+            return false;
+        };
+        match t.grid.close(pane) {
+            Some((_, sibling)) => {
+                if t.focus == pane {
+                    t.focus = sibling;
+                }
+            }
+            None if tab == self.active => return false,
+            None => {
+                self.tabs.remove(tab);
+                if self.active > tab {
+                    self.active -= 1;
+                }
             }
         }
         true
@@ -391,6 +421,21 @@ mod tests {
         assert_eq!(back.tabs.len(), 1, "c удалено — вкладка пропала");
         assert_eq!(back.focused_key(), Some(&a));
         assert_eq!(back.save(), saved[..1]);
+
+        // open beside: a session of another tab moves into the active one, terminal kept
+        let moved = ws.terms[&c].shared.clone();
+        assert!(!ws.open(&p, &c, Some(Axis::Vertical)));
+        assert_eq!((ws.tabs.len(), ws.active), (1, 0), "c's tab closed");
+        assert_eq!(ws.tabs[0].grid.len(), 3);
+        assert_eq!(ws.focused_key(), Some(&c));
+        assert!(Arc::ptr_eq(&moved, &ws.terms[&c].shared));
+        // the focused pane itself does not split from itself
+        assert!(!ws.open(&p, &c, Some(Axis::Vertical)));
+        assert_eq!(ws.tabs[0].grid.len(), 3);
+        let (t, pane) = ws.locate(&c).unwrap();
+        ws.close_pane(t, pane);
+        assert!(ws.open(&p, &c, None));
+        assert_eq!(ws.tabs.len(), 2);
 
         // a node's pane keeps its node; the local one writes none (the format of before)
         let gpu = ProjectKey {
