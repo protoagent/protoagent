@@ -291,6 +291,11 @@ mod tests {
             "Markdown link, as the terminal link underline",
         ),
         ("termw/frame.rs", "RUN", "terminal text selection"),
+        (
+            "views/project.rs",
+            "ERR_T",
+            "row_menu: Delete… destructive action",
+        ),
     ];
 
     const STATE: &[&str] = &[

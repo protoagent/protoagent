@@ -736,10 +736,22 @@ pub(super) fn row_menu<'a>(
     full: bool,
 ) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
-    let item = |l: &str, m: Msg| -> El<'a> {
-        btn(l, Kind::Quiet, true, None, m)
-            .width(Length::Fill)
-            .into()
+    let item = |l: &str, ic: Option<&'static str>, danger: bool, m: Msg| -> El<'a> {
+        let tc = if danger { theme::ERR_T } else { FG };
+        let ic_el: El<'a> = match ic {
+            Some(svg) => components::icon(svg, 14.0, if danger { theme::ERR_T } else { FG_2 }),
+            None => space::horizontal().width(14).into(),
+        };
+        components::area(
+            row![ic_el, t(l.to_string(), T_BODY, tc)]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+                .padding([SP1, SP2]),
+            false,
+            m,
+        )
+        .width(Length::Fill)
+        .into()
     };
     let restart = Msg::Session(SessionMsg::Restart {
         project: project.clone(),
@@ -749,6 +761,8 @@ pub(super) fn row_menu<'a>(
     let close = || {
         item(
             "Close",
+            Some(components::ICON_CLOSE),
+            false,
             Msg::Session(SessionMsg::Close {
                 project: project.clone(),
                 session: session.clone(),
@@ -759,15 +773,20 @@ pub(super) fn row_menu<'a>(
     let mut lifecycle = if matches!(status, "running" | "restarting") {
         column![]
     } else if theme::is_failed(status) {
-        column![item("Restart (resume)", restart)]
+        column![item(
+            "Restart (resume)",
+            Some(components::ICON_RESTART),
+            false,
+            restart
+        )]
     } else {
-        column![item("Start", restart)]
+        column![item("Start", Some(components::ICON_PLAY), false, restart)]
     }
     .spacing(1);
     if full {
         lifecycle = lifecycle.push(close());
     }
-    let mut c = column![].width(180).spacing(1);
+    let mut c = column![].width(192).spacing(1);
     // the pane header's session is in a pane already: its own `⋯` splits
     if full {
         let beside = |axis| {
@@ -780,10 +799,14 @@ pub(super) fn row_menu<'a>(
         c = c
             .push(item(
                 "Open to the right",
+                Some(components::ICON_SPLIT_R),
+                false,
                 beside(iced::widget::pane_grid::Axis::Vertical),
             ))
             .push(item(
                 "Open below",
+                Some(components::ICON_SPLIT_D),
+                false,
                 beside(iced::widget::pane_grid::Axis::Horizontal),
             ))
             .push(container(components::hline()).padding([SP1, 0.0]));
@@ -793,6 +816,8 @@ pub(super) fn row_menu<'a>(
             lifecycle,
             item(
                 "Rename…",
+                Some(components::ICON_EDIT),
+                false,
                 Msg::Modal(ModalMsg::Rename {
                     project: project.clone(),
                     session: session.clone(),
@@ -804,6 +829,8 @@ pub(super) fn row_menu<'a>(
     if !project.node.is_local() {
         c = c.push(item(
             "Move to this machine…",
+            Some(components::ICON_ARROW_RIGHT),
+            false,
             Msg::Modal(ModalMsg::Move {
                 project: project.clone(),
                 session: session.clone(),
@@ -813,6 +840,8 @@ pub(super) fn row_menu<'a>(
     if a.adhoc {
         c = c.push(item(
             "Pin as role…",
+            Some(components::ICON_STAR),
+            false,
             Msg::Modal(ModalMsg::Pin {
                 project: project.clone(),
                 session: session.clone(),
@@ -822,6 +851,8 @@ pub(super) fn row_menu<'a>(
     c = c
         .push(item(
             "Set limits",
+            Some(components::ICON_GAUGE),
+            false,
             Msg::View(ViewMsg::ShowLimits {
                 project: project.clone(),
                 session: session.clone(),
@@ -834,6 +865,8 @@ pub(super) fn row_menu<'a>(
             .push(container(components::hline()).padding([SP1, 0.0]))
             .push(item(
                 "Delete…",
+                Some(components::ICON_TRASH),
+                true,
                 Msg::Modal(ModalMsg::Delete {
                     project,
                     session,
@@ -841,7 +874,7 @@ pub(super) fn row_menu<'a>(
                 }),
             ));
     }
-    boxed(c, RAISED, LINE, R_L).padding(SP1).into()
+    boxed(c, theme::OVERLAY, LINE, R_L).padding(SP1).into()
 }
 
 /// The menu's colour tag row: ⊘ clears, a dot sets; the current one is ringed.
@@ -850,9 +883,9 @@ fn color_dots<'a>(session: &SessionKey, current: Option<u8>) -> El<'a> {
         let fill = c.map_or(theme::RAISED, |i| theme::TAGS[i as usize]);
         let ring = if c == current { FG } else { LINE };
         let face = container(if c.is_none() {
-            t("⊘", theme::T_META, FG_2)
+            components::icon(components::ICON_CLOSE, 10.0, FG_2)
         } else {
-            t("", theme::T_META, FG_2)
+            t("", theme::T_META, FG_2).into()
         })
         .center(16)
         .style(move |_| components::surface(fill, ring, 8.0));
