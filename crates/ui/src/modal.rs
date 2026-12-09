@@ -447,30 +447,68 @@ fn move_body<'a>(
     f: &Fields,
 ) -> Element<'a, Msg> {
     let node = project.node.to_string();
-    // progress replaces the form: the steps, the running one in FG
+    // progress replaces the form: the steps in a RAISED card with a progress bar
     if let Some((cur, detail)) = step {
-        let steps = column(MOVE_STEPS.iter().enumerate().map(|(i, s)| {
-            let (mark, c) = match i.cmp(cur) {
-                std::cmp::Ordering::Less => ("✓", FG_3),
-                std::cmp::Ordering::Equal => ("●", FG),
-                std::cmp::Ordering::Greater => ("·", FG_3),
-            };
+        let steps_col = column(MOVE_STEPS.iter().enumerate().map(|(i, s)| {
             let mut line = s.replace("{node}", &node);
             if i == *cur && !detail.is_empty() {
                 line = format!("{line} · {detail}");
             }
-            row![container(t(mark, T_BODY, c)).width(SP5), t(line, T_BODY, c)].into()
+            let (m, c) = match i.cmp(cur) {
+                std::cmp::Ordering::Less => (
+                    components::state_mark(crate::data::SessionState::Done),
+                    FG_3,
+                ),
+                std::cmp::Ordering::Equal => (
+                    components::state_mark(crate::data::SessionState::Running),
+                    FG,
+                ),
+                std::cmp::Ordering::Greater => (
+                    components::state_mark(crate::data::SessionState::Stopped),
+                    FG_3,
+                ),
+            };
+            row![
+                container(m)
+                    .width(crate::theme::SP4)
+                    .center_x(crate::theme::SP4),
+                t(line, T_BODY, c)
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center)
+            .into()
         }))
         .spacing(SP2);
+        let pct = ((*cur + 1) as f32 / MOVE_STEPS.len() as f32).clamp(0.1, 1.0);
+        let fill_w = (pct * 100.0).round() as u16;
+        let rest_w = 100u16.saturating_sub(fill_w).max(1);
+        let bar = row![
+            container(iced::widget::space::horizontal())
+                .width(Length::FillPortion(fill_w))
+                .height(4)
+                .style(|_| components::surface(FG_2, iced::Color::TRANSPARENT, 2.0)),
+            container(iced::widget::space::horizontal())
+                .width(Length::FillPortion(rest_w))
+                .height(4)
+                .style(|_| components::surface(LINE_2, iced::Color::TRANSPARENT, 2.0)),
+        ]
+        .spacing(2);
         return column![
             semi(format!("Moving {name}"), T_TITLE, FG),
-            steps,
+            container(column![steps_col, bar].spacing(SP3))
+                .padding(SP3)
+                .width(Length::Fill)
+                .style(|_| components::surface(
+                    crate::theme::RAISED,
+                    iced::Color::TRANSPARENT,
+                    R_L
+                )),
             para(vec![(
                 "You can close this; the move goes on and the session opens here when it starts."
                     .into(),
-                FG_3
+                FG_3,
             )]),
-            buttons("Hide", space::horizontal().width(0).into()),
+            buttons("Hide", iced::widget::space::horizontal().width(0).into()),
         ]
         .spacing(SP3)
         .into();
