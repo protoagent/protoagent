@@ -360,9 +360,7 @@ impl App {
                     .and_then(|t| t.shared.lock().unwrap().selection_text());
                 match text {
                     Some(s) => {
-                        let ok = arboard::Clipboard::new()
-                            .and_then(|mut c| c.set_text(s))
-                            .is_ok();
+                        let ok = super::window::set_clipboard(s);
                         self.push_event(
                             if ok {
                                 "selection copied"
@@ -379,10 +377,7 @@ impl App {
                 Task::none()
             }
             TermMsg::Clipboard(text) => {
-                if arboard::Clipboard::new()
-                    .and_then(|mut c| c.set_text(text))
-                    .is_err()
-                {
+                if !super::window::set_clipboard(text) {
                     self.push_event("clipboard unavailable", None);
                 }
                 Task::none()
@@ -410,10 +405,7 @@ impl App {
             TermWidgetMsg::OpenUrl(url) => Task::done(Msg::Window(WindowMsg::OpenUrl(url))),
             TermWidgetMsg::Changed => Task::none(),
             TermWidgetMsg::Selected(text) => {
-                if arboard::Clipboard::new()
-                    .and_then(|mut c| c.set_text(text))
-                    .is_err()
-                {
+                if !super::window::set_clipboard(text) {
                     self.push_event("clipboard unavailable", None);
                 }
                 Task::none()

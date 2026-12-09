@@ -2,6 +2,18 @@
 
 use crate::*;
 
+/// Puts text on the system clipboard. The `arboard::Clipboard` lives as long as the app: on
+/// X11/XWayland its owner serves the text, and dropping the last one loses it without a
+/// clipboard manager (GNOME Wayland has none).
+pub(crate) fn set_clipboard(text: String) -> bool {
+    static CB: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut cb = CB.lock().unwrap();
+    if cb.is_none() {
+        *cb = arboard::Clipboard::new().ok();
+    }
+    cb.as_mut().is_some_and(|c| c.set_text(text).is_ok())
+}
+
 /// A screenshot spec's project: `@<node>:<path>` on a node, else a local path.
 fn shot_key(spec: &str) -> ProjectKey {
     match spec.strip_prefix('@').and_then(|r| r.split_once(':')) {
@@ -30,9 +42,7 @@ impl App {
     pub(crate) fn handle_window(&mut self, msg: WindowMsg) -> Task<Msg> {
         match msg {
             WindowMsg::CopyText(s, label) => {
-                let ok = arboard::Clipboard::new()
-                    .and_then(|mut c| c.set_text(s))
-                    .is_ok();
+                let ok = set_clipboard(s);
                 self.push_event(if ok { label } else { "clipboard unavailable" }, None);
                 Task::none()
             }
