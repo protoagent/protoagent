@@ -91,6 +91,8 @@ impl Manager {
             }
         }
 
+        // a new run replaces the session's info: the user's colour stays
+        let color = (self.reg.get(name).ok()).and_then(|s| s.info.lock().unwrap().color);
         let info = SessionInfo {
             id: protoagent_core::store::new_id(),
             name: name.to_string(),
@@ -113,6 +115,7 @@ impl Manager {
                 .memory_max
                 .filter(|m| protoagent_core::budgets::parse_size(m).is_some())
                 .unwrap_or_default(),
+            color,
             ..Default::default()
         };
         let session = Arc::new(Session {

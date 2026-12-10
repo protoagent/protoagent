@@ -109,6 +109,8 @@ pub enum SessionMsg {
     PinProject(ProjectKey),
     /// a session's colour tag from its menu; None clears it
     SetColor(SessionKey, Option<u8>),
+    /// the node keeps this session's colour now: the local copy goes
+    ColorSaved(SessionKey, Option<u8>),
     /// next (+1) / previous (-1) session in rail tree order (Alt ↑↓, Alt+Shift ↑↓)
     Step(i32),
     /// the node keeps this session order of `project` now, for all its clients
@@ -132,9 +134,13 @@ impl App {
         })
     }
 
-    /// The session's colour tag, if the user set one.
+    /// The session's colour tag, if the user set one: the node keeps it; a local one stands
+    /// for a daemon that cannot, or for one not yet confirmed.
     pub(crate) fn tab_color(&self, session: &SessionKey) -> Option<u8> {
-        self.rail.tab_colors.get(&session.id).copied()
+        self.rail.tab_colors.get(&session.id).copied().or_else(|| {
+            let live = &self.node(&session.node).live;
+            live.info_of(&session.id).and_then(|i| i.color)
+        })
     }
 
     /// Id of the session the rail highlights, if it belongs to `project`.
@@ -643,10 +649,27 @@ impl App {
             SessionMsg::SetColor(session, c) => {
                 // shortcut: keyed by bare id, so equal ids on two nodes share a colour
                 match c {
-                    Some(c) => self.rail.tab_colors.insert(session.id, c),
+                    Some(c) => self.rail.tab_colors.insert(session.id.clone(), c),
                     None => self.rail.tab_colors.remove(&session.id),
                 };
                 self.rail.row_menu = None;
+                let d = Daemon::for_node(&session.node);
+                let id = session.id.clone();
+                perform(
+                    move || d.with_conn(|conn| conn.set_color(&id, c)),
+                    move |r| match r {
+                        Ok(()) => Msg::Session(SessionMsg::ColorSaved(session, c)),
+                        // an old daemon: the local copy stays
+                        Err(e) if protoagent_protocol::is_unknown_request(&e) => Msg::Noop,
+                        Err(e) => done(Err(e), None),
+                    },
+                )
+            }
+            SessionMsg::ColorSaved(session, c) => {
+                // a later pick is still on its way: its own reply drops it
+                if self.rail.tab_colors.get(&session.id).copied() == c {
+                    self.rail.tab_colors.remove(&session.id);
+                }
                 Task::none()
             }
             SessionMsg::Step(d) => {
