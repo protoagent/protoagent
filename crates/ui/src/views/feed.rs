@@ -203,7 +203,11 @@ fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
             input,
             result,
             is_error,
-        } => tool(pane, id, name, input, result.as_deref(), *is_error),
+        } => container(tool(pane, id, name, input, result.as_deref(), *is_error))
+            .padding(SP2)
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_S))
+            .into(),
         Item::Permission {
             request_id,
             tool_name,
@@ -220,8 +224,9 @@ fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
                 ),
                 None => (format!("${cost_usd:.4}"), SessionState::Done),
             };
-            state_word_at(state, &s, T_META)
-                .wrapping(Wrapping::Word)
+            container(state_word_at(state, &s, T_META).wrapping(Wrapping::Word))
+                .padding([2.0, 6.0])
+                .style(|_| surface(RAISED, LINE, R_S))
                 .into()
         }
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_META, FG_3).into(),
