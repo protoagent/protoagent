@@ -82,6 +82,27 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
     let visible = &p.shown;
     let sel = p.sel.min(visible.len().saturating_sub(1));
 
+    let kbd = |key: &'static str| {
+        container(t(key, T_META, FG_2))
+            .padding([1.0, 5.0])
+            .style(|_| surface(theme::RAISED, LINE_2, theme::R_S))
+    };
+
+    let section_icon = |sec: &str, selected: bool| -> Element<'a, Msg> {
+        let color = if sec == "Attention" || selected {
+            FG
+        } else {
+            FG_3
+        };
+        let svg = match sec {
+            "Attention" => components::ICON_WARN,
+            "Screens" => components::ICON_FOLDER,
+            "Actions" => components::ICON_TERM,
+            _ => components::ICON_SEARCH,
+        };
+        components::icon(svg, 13.0, color)
+    };
+
     let mut list = Column::new();
     if visible.is_empty() {
         list = list.push(
@@ -95,6 +116,7 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
     }
     let mut last_sec: Option<&'static str> = None;
     for (i, item) in visible.iter().enumerate() {
+        let selected = i == sel;
         if last_sec != Some(item.section) {
             let top = if last_sec.is_some() { SP2 } else { theme::SP1 };
             list = list.push(container(label(item.section)).padding(iced::Padding {
@@ -105,10 +127,16 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
             }));
             last_sec = Some(item.section);
         }
-        let r = row![t(item.label.clone(), T_BODY, FG)]
-            .spacing(SP2)
-            .align_y(iced::Alignment::Center);
-        let selected = i == sel;
+        let mut r = row![
+            section_icon(item.section, selected),
+            t(item.label.clone(), T_BODY, FG)
+        ]
+        .spacing(SP2)
+        .align_y(iced::Alignment::Center);
+        if selected {
+            r = r.push(space::horizontal()).push(t("↵", T_META, FG_2));
+        }
+
         let entry = area(
             container(r).width(Length::Fill),
             selected,
@@ -116,21 +144,16 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
         )
         .padding([SP2, SP4])
         .width(Length::Fill);
-        // the selected row: RAISED plus a 2 px FG bar (SYSTEM.md §1)
+
+        let bar_color = if selected {
+            FG
+        } else {
+            iced::Color::TRANSPARENT
+        };
         let bar = container(space::horizontal())
             .width(theme::SP_XS)
             .height(Length::Fill)
-            .style(move |_| {
-                surface(
-                    if selected {
-                        FG
-                    } else {
-                        iced::Color::TRANSPARENT
-                    },
-                    iced::Color::TRANSPARENT,
-                    0.0,
-                )
-            });
+            .style(move |_| surface(bar_color, iced::Color::TRANSPARENT, 0.0));
         list = list.push(stack![entry, bar]);
     }
     if p.more > 0 {
@@ -143,7 +166,7 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
         .on_input(|m| Msg::Palette(PaletteMsg::Query(m)))
         .on_submit(Msg::Palette(PaletteMsg::Exec))
         .size(T_BODY)
-        .padding([SP3, SP4])
+        .padding([SP3, SP2])
         .style(|_, _| text_input::Style {
             background: iced::Background::Color(iced::Color::TRANSPARENT),
             border: iced::Border::default(),
@@ -153,13 +176,40 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
             selection: LINE_2,
         });
 
+    let search_bar = container(
+        row![
+            components::icon(components::ICON_SEARCH, 14.0, FG_2),
+            input,
+            kbd("Esc"),
+        ]
+        .spacing(SP2)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([0.0, SP4]);
+
+    let footer = container(
+        row![
+            kbd("↑↓"),
+            t("select", T_META, FG_3),
+            space::horizontal().width(SP2),
+            kbd("Enter"),
+            t("run", T_META, FG_3),
+            space::horizontal().width(SP2),
+            kbd("Esc"),
+            t("close", T_META, FG_3),
+        ]
+        .spacing(theme::SP1)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([SP2, SP4]);
+
     let body = boxed(
         column![
-            input,
+            search_bar,
             hline(),
             container(components::scroll(list)).height(320),
             hline(),
-            container(t("↑↓ select · Enter run · Esc close", T_META, FG_3)).padding([SP2, SP4]),
+            footer,
         ],
         OVERLAY,
         LINE,

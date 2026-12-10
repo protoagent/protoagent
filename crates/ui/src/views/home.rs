@@ -72,15 +72,6 @@ pub(super) fn home(app: &App) -> El<'_> {
         })
         .collect();
     let need = rows.len();
-    let sub = if need == 0 {
-        "Nothing needs you".to_string()
-    } else {
-        format!(
-            "{need} need you across {} project{}",
-            projects.len(),
-            if projects.len() == 1 { "" } else { "s" }
-        )
-    };
     let need_list = if rows.is_empty() {
         state_block(Block::Empty {
             title: if all.is_empty() {
@@ -185,9 +176,15 @@ pub(super) fn home(app: &App) -> El<'_> {
             .width(380)
     };
 
+    let pill = format!("{need} attention · {} projects", cards.len());
+    let sub_el: El = container(t(pill, T_META, FG_2))
+        .padding([3.0, 8.0])
+        .style(|_| surface(theme::RAISED, theme::LINE_2, theme::R_S))
+        .into();
+
     let title = row![
         semi("Today", T_PAGE, FG),
-        t(sub, T_BODY, FG_3),
+        sub_el,
         space::horizontal(),
         btn(
             "Add project",
@@ -199,11 +196,9 @@ pub(super) fn home(app: &App) -> El<'_> {
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
-    scroll(
-        column![title, row![left, right].spacing(SP5)]
-            .spacing(SP4)
-            .padding(SP5),
-    )
+
+    let page = column![title, hline(), row![left, right].spacing(SP5)];
+    scroll(page.spacing(SP4).padding(SP5))
 }
 
 /// Pin, name and path, a mark with a count per state that has sessions, Open.
@@ -252,7 +247,11 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     }
     list_row(
         area(
-            t(if pinned { "★" } else { "☆" }, T_BODY, FG_2),
+            icon(
+                if pinned { ICON_STAR_ON } else { ICON_STAR },
+                13.0,
+                if pinned { FG_2 } else { FG_3 },
+            ),
             false,
             Msg::Session(SessionMsg::PinProject(c.key())),
         )
