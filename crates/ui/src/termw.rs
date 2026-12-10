@@ -153,7 +153,11 @@ pub struct TermShared {
     pub term: Term<Clip>,
     clip: Clip,
     parser: Processor<SyncTimer>,
+    /// the grid's size: always the PTY's as the daemon last reported it (`set_pty`), so output
+    /// is parsed at the width the program wrote it for
     pub dim: Dim,
+    /// the size this pane's area holds; differs from `dim` while another client owns the PTY
+    want: (u16, u16),
     /// размер, который view насчитал по границам виджета; воркер отправляет его в PTY
     pub pending_pty: Option<(u16, u16)>,
     /// поколение содержимого: меняется — кэш сетки перерисовывается
@@ -224,6 +228,7 @@ impl TermShared {
             clip,
             parser: Processor::new(),
             dim,
+            want: (cols as u16, rows as u16),
             pending_pty: None,
             gen: 0,
             focused: true,
@@ -259,12 +264,40 @@ impl TermShared {
         }
         let cols = (((width - 2.0 * PAD_X) / cell_w()) as usize).max(10);
         let rows = (((height - 2.0 * PAD_Y) / cell_h()) as usize).max(4);
-        let changed = cols != self.dim.cols || rows != self.dim.rows;
+        let want = (cols as u16, rows as u16);
+        let changed = want != self.want;
         if changed {
+            self.want = want;
+            // the daemon echoes the size back (`set_pty`); resizing now saves a frame at the old one
             self.resize(cols, rows);
-            self.pending_pty = Some((cols as u16, rows as u16));
+            self.pending_pty = Some(want);
         }
         changed
+    }
+
+    /// The size this pane's area holds: what it asks the PTY for.
+    pub fn want(&self) -> (u16, u16) {
+        self.want
+    }
+
+    /// The PTY's size as the daemon reports it, whichever client asked: the grid follows it.
+    pub fn set_pty(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = (usize::from(cols).max(1), usize::from(rows).max(1));
+        if (cols, rows) != (self.dim.cols, self.dim.rows) {
+            self.resize(cols, rows);
+        }
+    }
+
+    /// Top rows of a PTY taller than the pane, left out: the bottom (a TUI's prompt and
+    /// cursor) stays in view. Viewport row `r` is drawn at screen row `r - crop()`.
+    pub fn crop(&self) -> usize {
+        self.dim.rows.saturating_sub(usize::from(self.want.1))
+    }
+
+    /// This pane's size when another client's is on the PTY: typing here takes it back.
+    pub fn reclaim(&self) -> Option<(u16, u16)> {
+        let dim = (self.dim.cols as u16, self.dim.rows as u16);
+        (dim != self.want).then_some(self.want)
     }
 
     /// When a synchronized update must be shown even without its ESU (150 ms after BSU).
@@ -569,7 +602,8 @@ impl Default for WidgetState {
 fn cell_at(p: Point, s: &TermShared) -> (usize, usize, Side) {
     let fx = ((p.x - PAD_X) / cell_w()).max(0.0);
     let col = (fx as usize).min(s.dim.cols.saturating_sub(1));
-    let row = (((p.y - PAD_Y) / cell_h()).max(0.0) as usize).min(s.dim.rows.saturating_sub(1));
+    let row =
+        (((p.y - PAD_Y) / cell_h()).max(0.0) as usize + s.crop()).min(s.dim.rows.saturating_sub(1));
     let side = if fx.fract() < 0.5 {
         Side::Left
     } else {
@@ -949,6 +983,9 @@ fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
     // ссылка под курсором (Ctrl): подчёркивание
     if let Some(l) = &s.hover_link {
         for &(row, start, end) in &l.segments {
+            let Some(row) = row.checked_sub(s.crop()) else {
+                continue;
+            };
             frame.fill_rectangle(
                 Point::new(
                     PAD_X + start as f32 * cell_w(),
@@ -1276,6 +1313,30 @@ mod tests {
         assert!(!s.fit(w, h), "same size again");
         assert!(s.pending_pty.is_some(), "still pending for the worker");
         assert!(!s.fit(10.0, 10.0), "a crumb layout is ignored");
+    }
+
+    /// The grid follows the PTY whoever resized it, and the pane keeps the size it wants: a
+    /// later layout at the same size does not fight the other client, typing does.
+    #[test]
+    fn grid_follows_the_pty_size() {
+        let mut s = TermShared::new(10, 4);
+        let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+        assert!(s.fit(w, h));
+        let want = s.want();
+        assert_eq!((s.cols() as u16, s.rows() as u16), want);
+        assert_eq!(s.reclaim(), None);
+        s.set_pty(100, 30);
+        assert_eq!((s.cols(), s.rows()), (100, 30));
+        assert!(!s.fit(w, h), "the pane's own size did not change");
+        assert_eq!(s.reclaim(), Some(want));
+        assert_eq!(
+            s.crop(),
+            30 - usize::from(want.1),
+            "a taller PTY shows its bottom"
+        );
+        s.set_pty(want.0, want.1);
+        assert_eq!(s.reclaim(), None);
+        assert_eq!(s.crop(), 0);
     }
 
     #[test]

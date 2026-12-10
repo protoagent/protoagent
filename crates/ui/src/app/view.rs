@@ -75,7 +75,7 @@ impl App {
                 if on {
                     for (key, t) in &self.ws.terms {
                         let mut s = t.shared.lock().unwrap();
-                        s.pending_pty = Some((s.cols() as u16, s.rows() as u16));
+                        s.pending_pty = Some(s.want());
                         drop(s);
                         crate::term_cmd(key, crate::TermCmd::Wake);
                     }

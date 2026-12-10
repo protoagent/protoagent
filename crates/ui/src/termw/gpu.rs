@@ -227,7 +227,7 @@ fn cursor(s: &TermShared) -> Cursor {
     } else {
         CursorShape::Hidden
     };
-    let row = point.line.0 + s.term.grid().display_offset() as i32;
+    let row = point.line.0 + s.term.grid().display_offset() as i32 - s.crop() as i32;
     if shape == CursorShape::Hidden || row < 0 || row as usize >= s.rows() {
         return out;
     }
@@ -1363,6 +1363,29 @@ mod tests {
         s.scroll_to_bottom();
         s.feed(b"\x1b[?1049h\x1b[2J\x1b[42malt\x1b[0m");
         same(&s, size, "alternate screen");
+    }
+
+    /// A PTY taller than the pane (another client's size): the bottom rows are drawn from the
+    /// top of the pane, so the prompt and cursor stay in view.
+    #[test]
+    fn a_taller_pty_shows_its_bottom() {
+        let mut s = TermShared::new(20, 4);
+        let height = 130.0;
+        assert!(s.fit(300.0, height));
+        let (cols, rows) = s.want();
+        s.set_pty(cols, rows + 5);
+        s.feed(format!("\x1b[1;1HTOP\x1b[{};1Hbot", rows + 5).as_bytes());
+        let f = snapshot_frame(&s, Size::new(300.0, height));
+        let last = PAD_Y + (f32::from(rows) - 1.0) * cell_h();
+        assert!(
+            f.glyphs.iter().any(|g| g.c == 'b' && g.y == last),
+            "bottom row on the last line"
+        );
+        assert!(
+            !f.glyphs.iter().any(|g| g.c == 'T'),
+            "the top row is cropped"
+        );
+        assert!(cursor(&s).len > 0, "the cursor is in view");
     }
 
     #[test]
