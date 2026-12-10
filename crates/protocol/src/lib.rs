@@ -165,6 +165,10 @@ pub struct SessionInfo {
     /// a Claude Code `/loop` (cron or self-paced wakeup) is scheduled in this session
     #[serde(default, skip_serializing_if = "is_false")]
     pub loop_active: bool,
+    /// The colour tag the user gave the session (an index into the UI's tag palette); kept by
+    /// the daemon so every client of this node shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
 }
 
 impl SessionInfo {
@@ -264,6 +268,21 @@ pub enum Request {
     /// ```
     Halt {
         on: bool,
+    },
+    /// Sets (`Some`) or clears (`None`) the session's colour tag, [`SessionInfo::color`]. An
+    /// old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::SetColor { name: "a1".into(), color: Some(3) });
+    /// assert_eq!(
+    ///     v.unwrap(),
+    ///     serde_json::json!({"action": "set_color", "name": "a1", "color": 3})
+    /// );
+    /// ```
+    SetColor {
+        name: String,
+        color: Option<u8>,
     },
     Artifacts {
         name: String,

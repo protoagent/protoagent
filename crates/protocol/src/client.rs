@@ -411,6 +411,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Sets or clears the session's colour tag.
+    pub fn set_color(&mut self, name: &str, color: Option<u8>) -> Result<()> {
+        self.call(&Request::SetColor {
+            name: name.into(),
+            color,
+        })?;
+        Ok(())
+    }
+
     /// Stops the session (it stays in the list).
     pub fn call_stop(&mut self, name: &str) -> Result<()> {
         self.call(&Request::Stop { name: name.into() })?;

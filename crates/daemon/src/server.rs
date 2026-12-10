@@ -302,6 +302,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             None => manager.ensure(&name, &profile, &workdir, session_id, env),
         }),
         Request::Stop { name } => wrap_ok(manager.user_stop(&name)),
+        Request::SetColor { name, color } => wrap_ok(manager.set_color(&name, color)),
         Request::Halt { on } => {
             let r = manager.halt(on);
             dinfo!("daemon", "halt {on}: {}", outcome(&r));

@@ -342,6 +342,14 @@ impl Manager {
         self.stop(name)
     }
 
+    /// The user's colour tag for the session; it outlives restarts (`sessions.json`).
+    pub fn set_color(&self, name: &str, color: Option<u8>) -> anyhow::Result<()> {
+        self.reg.get(name)?.info.lock().unwrap().color = color;
+        self.persist();
+        self.reg.notify();
+        Ok(())
+    }
+
     pub fn delete(&self, name: &str) -> anyhow::Result<()> {
         if let Ok(s) = self.reg.get(name) {
             if s.status() == Status::Running {
