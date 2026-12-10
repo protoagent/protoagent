@@ -98,7 +98,7 @@ impl App {
                     drop(f);
                     let line =
                         protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);
-                    term_cmd(&session, TermCmd::Input(line.into_bytes()));
+                    term_cmd(&session, TermCmd::Send(line.into_bytes()));
                 }
                 Task::none()
             }
