@@ -359,9 +359,9 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
     let node = app.node(id);
     let host = app.node_host(id);
     let version = if id.is_local() {
-        // snapshots pin the screen: the git suffix would change it on every commit
+        // snapshots pin the screen: the version changes on every commit and release
         let v = if cfg!(test) {
-            env!("CARGO_PKG_VERSION")
+            "0.0.0"
         } else {
             protoagent_protocol::VERSION
         };
