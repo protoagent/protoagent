@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 pub enum TermCmd {
     Input(Vec<u8>),
+    /// A whole message (a feed's stream-json line), unlike `Input`'s keys never dropped: the
+    /// worker holds it until a live attach takes it, resuming an exited session for it.
+    Send(Vec<u8>),
     /// разбудить воркер: появился pending_pty (resize)
     Wake,
     /// The node's session push says this session runs again: an exited pane reattaches.
@@ -89,6 +92,7 @@ pub fn debug_on() -> bool {
 fn cmd_label(cmd: &TermCmd) -> String {
     match cmd {
         TermCmd::Input(b) => format!("Input({} B)", b.len()),
+        TermCmd::Send(b) => format!("Send({} B)", b.len()),
         c => format!("{c:?}"),
     }
 }
@@ -209,7 +213,7 @@ fn attach_failed(not_found: bool, attached: bool, waited: std::time::Duration) -
 
 /// After the agent exited only a key (not a resize wake) resumes it, and never a failed one.
 fn resumes_after_exit(cmd: &TermCmd, status: &str) -> bool {
-    matches!(cmd, TermCmd::Input(_)) && key_resumes(status)
+    matches!(cmd, TermCmd::Input(_) | TermCmd::Send(_)) && key_resumes(status)
 }
 
 /// How long the stream phase sleeps: until the pending frame is due, else `IDLE` (a closed
@@ -241,6 +245,8 @@ struct Worker {
     /// Restoring after a loss: the cursor it resumes from, and whether a Gap came.
     restoring: Option<(u64, bool)>,
     opened: std::time::Instant,
+    /// `TermCmd::Send` bytes not yet taken by a live attach, in order.
+    outbox: Vec<u8>,
 }
 
 /// A Gap: the full tail follows, so the screen is reset right away, before the next feed;
@@ -274,6 +280,7 @@ fn worker_loop(
         lost: false,
         restoring: None,
         opened: std::time::Instant::now(),
+        outbox: Vec::new(),
     };
     let mut phase = Phase::Attach;
     loop {
@@ -353,12 +360,20 @@ impl Worker {
                         self.restart_ok = true;
                         let _ = stream.send_input(&d);
                     }
+                    Ok(TermCmd::Send(d)) => {
+                        self.restart_ok = true;
+                        self.outbox.extend_from_slice(&d);
+                    }
                     // attached: the session runs, a push saying so has nothing to add
                     Ok(TermCmd::Wake | TermCmd::Recheck) => {}
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     // иначе wait_ready возвращался бы сразу — холостой цикл
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return Phase::Done,
                 }
+            }
+            // a failed write keeps the outbox: the reattach after the lost stream sends it
+            if !self.outbox.is_empty() && stream.send_input(&self.outbox).is_ok() {
+                self.outbox.clear();
             }
             if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
                 let _ = stream.send_resize(c, r);
@@ -476,8 +491,15 @@ impl Worker {
                         return Phase::Attach;
                     }
                 }
-                Ok(cmd) if !resumes_after_exit(&cmd, status) => {}
-                Ok(_) => {
+                Ok(cmd) => {
+                    let resumes = resumes_after_exit(&cmd, status);
+                    // a message waits for the next run, even of a failed session (its Restart)
+                    if let TermCmd::Send(d) = cmd {
+                        self.outbox.extend_from_slice(&d);
+                    }
+                    if !resumes {
+                        continue;
+                    }
                     self.restart_ok = true;
                     let _ = self
                         .tx
@@ -687,6 +709,9 @@ mod tests {
         let key = TermCmd::Input(b"x".to_vec());
         assert!(resumes_after_exit(&key, "stopped"));
         assert!(!resumes_after_exit(&key, "failed"));
+        let msg = TermCmd::Send(b"x".to_vec());
+        assert!(resumes_after_exit(&msg, "stopped"));
+        assert!(!resumes_after_exit(&msg, "failed"));
         assert!(!resumes_after_exit(&TermCmd::Wake, "stopped"));
         assert!(!resumes_after_exit(&TermCmd::Recheck, "stopped"));
     }
@@ -719,9 +744,43 @@ mod tests {
             lost: false,
             restoring: None,
             opened: std::time::Instant::now(),
+            outbox: Vec::new(),
         };
         assert!(matches!(w.exited("stopped"), Phase::Done));
         assert_eq!(shared.lock().unwrap().pending_pty, None);
+    }
+
+    /// A message sent to an exited session resumes it and waits in the outbox; one sent to a
+    /// failed session waits too, without a resume.
+    #[test]
+    fn a_message_to_an_exited_session_is_kept() {
+        let node = crate::NodeId::new("box");
+        let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        cmd_tx.send(TermCmd::Send(b"a\n".to_vec())).unwrap();
+        cmd_tx.send(TermCmd::Send(b"b\n".to_vec())).unwrap();
+        drop(cmd_tx);
+        let mut w = Worker {
+            daemon: Daemon::for_node(&node),
+            key: SessionKey {
+                node,
+                id: "s".into(),
+            },
+            workdir: String::new(),
+            shared,
+            cmd_rx,
+            tx,
+            cursor: 0,
+            restart_ok: false,
+            attached: true,
+            lost: false,
+            restoring: None,
+            opened: std::time::Instant::now(),
+            outbox: Vec::new(),
+        };
+        assert!(matches!(w.exited("failed"), Phase::Done));
+        assert_eq!(w.outbox, b"a\nb\n");
     }
 
     #[test]
