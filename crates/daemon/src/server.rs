@@ -821,36 +821,55 @@ fn spawn_input(
         .expect("spawn input thread")
 }
 
-/// Streams session output until its status (returned, to be sent as the last frame), the
-/// hub dropping a lagging subscriber (the channel closes: `None`) or a failed write (`None`).
+/// Streams session output and size changes until its status (returned, to be sent as the last
+/// frame), the hub dropping a lagging subscriber (the channel closes: `None`) or a failed write
+/// (`None`).
 fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i32)> {
+    use std::ops::ControlFlow::{Break, Continue};
     // one batch buffer per stream: built from a fresh small Vec, a frame regrew to BATCH
     let mut buf = Vec::new();
     while let Ok(ev) = rx.recv() {
         let first = match ev {
             HubEvent::Output(data) => data,
-            HubEvent::Status(s, code) => return Some((s, code)),
+            ev => match control(w, ev) {
+                Break(end) => return end,
+                Continue(()) => continue,
+            },
         };
         // nothing else queued: the shared buffer goes out as is, no copy per subscriber
-        let (out, status): (&[u8], _) = match rx.try_recv().ok() {
+        let (out, ctl): (&[u8], _) = match rx.try_recv().ok() {
             None => (&first, None),
             Some(next) => {
                 let mut next = Some(next);
                 let queued = || next.take().or_else(|| rx.try_recv().ok());
                 buf.clear();
                 buf.extend_from_slice(&first);
-                let status = batch(&mut buf, queued);
-                (&buf, status)
+                let ctl = batch(&mut buf, queued);
+                (&buf, ctl)
             }
         };
         if write_frame(w, out, true).is_err() {
             return None;
         }
-        if status.is_some() {
-            return status;
+        if let Some(Break(end)) = ctl.map(|ev| control(w, ev)) {
+            return end;
         }
     }
     None
+}
+
+/// A non-output hub event on an attach stream: a size goes out as an event and the stream
+/// goes on; a status ends it (returned for the caller to send) and so does a failed write.
+fn control(w: &mut UnixStream, ev: HubEvent) -> std::ops::ControlFlow<Option<(String, i32)>> {
+    use std::ops::ControlFlow::{Break, Continue};
+    match ev {
+        HubEvent::Status(s, code) => Break(Some((s, code))),
+        HubEvent::Size(cols, rows) => match write_json(w, &AttachEvent::Size { cols, rows }) {
+            Ok(_) => Continue(()),
+            Err(_) => Break(None),
+        },
+        HubEvent::Output(_) => Continue(()),
+    }
 }
 
 /// The hub hands out PTY reads as they come — ~116 B each under a flood (`seq`), ~300k
@@ -858,13 +877,13 @@ fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i3
 /// dropped about once a second. Whatever is already queued goes out as one frame.
 const BATCH: usize = 256 << 10;
 
-/// Glues already queued output onto `first` while under `BATCH`; a status ends the batch
-/// and is returned so it goes out right after it.
-fn batch(out: &mut Vec<u8>, mut queued: impl FnMut() -> Option<HubEvent>) -> Option<(String, i32)> {
+/// Glues already queued output onto `first` while under `BATCH`; any other event (a status,
+/// a size) ends the batch and is returned so it goes out right after it, in order.
+fn batch(out: &mut Vec<u8>, mut queued: impl FnMut() -> Option<HubEvent>) -> Option<HubEvent> {
     while out.len() < BATCH {
         match queued() {
             Some(HubEvent::Output(data)) => out.extend_from_slice(&data),
-            Some(HubEvent::Status(s, code)) => return Some((s, code)),
+            Some(ev) => return Some(ev),
             None => break,
         }
     }
@@ -999,7 +1018,8 @@ mod tests {
         // an empty queue ends the batch
         let mut b = b"a".to_vec();
         let st = batch(&mut b, queue(vec![out(b"b"), out(b"c")]));
-        assert_eq!((b, st), (b"abc".to_vec(), None));
+        assert_eq!(b, b"abc".to_vec());
+        assert!(st.is_none());
         // a status ends it and output queued after it stays unread
         let mut q = queue(vec![
             out(b"b"),
@@ -1008,13 +1028,15 @@ mod tests {
         ]);
         let mut b = b"a".to_vec();
         let st = batch(&mut b, &mut q);
-        assert_eq!((b, st), (b"ab".to_vec(), Some(("exited".into(), 3))));
+        assert!(matches!(st, Some(HubEvent::Status(ref s, 3)) if s == "exited"));
+        assert_eq!(b, b"ab".to_vec());
         assert!(matches!(q(), Some(HubEvent::Output(d)) if &*d == b"x"));
         // BATCH reached: the rest waits for the next frame (the last read may overshoot)
         let mut q = queue(vec![out(&[0; 10]), out(b"next")]);
         let mut b = vec![0; BATCH - 1];
         let st = batch(&mut b, &mut q);
-        assert_eq!((b.len(), st), (BATCH + 9, None));
+        assert_eq!(b.len(), BATCH + 9);
+        assert!(st.is_none());
         assert!(q().is_some());
     }
 

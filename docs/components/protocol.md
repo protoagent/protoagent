@@ -113,9 +113,18 @@ The counter restarts with the daemon; the client compares per watch connection.
        → binary-фреймы хвоста (≤32КБ)
        → {"type":"tail_end","offset":N}   // N = длина истории; cursor клиента
        → [{"type":"status",...}; закрытие, если сессия уже не running]
-       → live: binary-фреймы вывода (накопленное склеивается, ≤~256КБ) … {"type":"status","status","exit_code"}
+       → live: binary-фреймы вывода (накопленное склеивается, ≤~256КБ), {"type":"size","cols","rows"}
+         … {"type":"status","status","exit_code"}
 клиент → binary-фреймы = ввод в PTY; JSON {"type":"resize","cols","rows"}
 ```
+
+- PTY size has one owner, the daemon. Every resize (from any attach stream or `Request::Resize`)
+  goes to every live subscriber as `size`, in order with the output. A client's grid takes that
+  size (UI `TermShared::set_pty`), never its own, so output is parsed at the width the program
+  wrote it for; with several clients the last resize wins and the others show the PTY's grid
+  padded, or cropped from the top so the prompt stays in view (`TermShared::crop`). A client whose own size is not on the PTY sends it again when the user types
+  into it (UI `TermShared::reclaim`, CLI `attach_loop`) or its window gains focus. An old client
+  skips the unknown event; against an old daemon no `size` comes and the grid keeps its own size.
 
 - Хвост: `after_off = 0` или cursor протух → snapshot экрана сессии (режимы,
   история, ячейки, курсор — escape-последовательности); иначе — пропущенные

@@ -335,10 +335,7 @@ impl Worker {
     fn stream(&mut self, mut stream: AttachStream, t_attach: std::time::Instant) -> Phase {
         let (key, shared, tx) = (&self.key, &self.shared, &self.tx);
         // новый коннект — PTY должен узнать актуальный размер
-        let (c, r) = {
-            let s = shared.lock().unwrap();
-            (s.cols() as u16, s.rows() as u16)
-        };
+        let (c, r) = shared.lock().unwrap().want();
         let _ = stream.send_resize(c, r);
         let mut fed = 0usize;
         // past TailEnd (and no Gap since): a replayed OSC 52 is an old copy and must not overwrite the clipboard
@@ -351,6 +348,10 @@ impl Worker {
                 match self.cmd_rx.try_recv() {
                     Ok(TermCmd::Input(d)) => {
                         self.restart_ok = true;
+                        // another client's size is on the PTY: the pane typed into takes it back
+                        if let Some((c, r)) = shared.lock().unwrap().reclaim() {
+                            let _ = stream.send_resize(c, r);
+                        }
                         let _ = stream.send_input(&d);
                     }
                     // attached: the session runs, a push saying so has nothing to add
@@ -397,6 +398,10 @@ impl Worker {
                         debug(|| format!("{}: restored, {skipped} bytes skipped", key.id));
                         let _ = tx.send(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
                     }
+                }
+                Ok(Some(AttachEvent::Size { cols, rows })) => {
+                    shared.lock().unwrap().set_pty(cols, rows);
+                    dirty = true;
                 }
                 Ok(Some(AttachEvent::Gap { .. })) => {
                     // the tail is replayed again: its OSC 52 writes are old copies

@@ -985,13 +985,22 @@ fn attach_loop(
 ) -> Result<()> {
     use protoagent_protocol::client::AttachEvent;
     let mut stdout = std::io::stdout();
+    // this terminal's size, and the PTY's when another client resized it since
+    let mut own = crossterm::terminal::size().unwrap_or((80, 24));
+    let mut pty = own;
     loop {
         loop {
             match rx.try_recv() {
                 Ok(AttachInput::Data(d)) => {
+                    // a terminal cannot take the PTY's size: typing here takes the PTY back
+                    if pty != own {
+                        let _ = stream.send_resize(own.0, own.1);
+                        pty = own;
+                    }
                     let _ = stream.send_input(&d);
                 }
                 Ok(AttachInput::Resize(c, r)) => {
+                    own = (c, r);
                     let _ = stream.send_resize(c, r);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -1008,10 +1017,16 @@ fn attach_loop(
             Ok(Some(AttachEvent::Gap { .. })) => {
                 let _ = std::io::Write::write_all(&mut stdout, b"\x1b[2J\x1b[H");
             }
+            Ok(Some(AttachEvent::Size { cols, rows })) => pty = (cols, rows),
             Ok(_) => {}
             // разрыв (отстали от потока / рестарт демона) — реконнект с cursor
             Err(_) => match reattach(assignment_id, stream.cursor, rx) {
-                Some(s) => stream = s,
+                Some(s) => {
+                    stream = s;
+                    // reattach dropped the resizes queued while away and sent the terminal's size
+                    own = crossterm::terminal::size().unwrap_or(own);
+                    pty = own;
+                }
                 None => return Ok(()),
             },
         }

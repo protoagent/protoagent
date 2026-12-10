@@ -11,6 +11,8 @@ pub enum HubEvent {
     /// one buffer per PTY read, shared by every subscriber
     Output(Arc<[u8]>),
     Status(String, i32),
+    /// The PTY took a new size: every client sizes its grid to it, whoever asked
+    Size(u16, u16),
 }
 
 /// Развёртка вывода сессии подписчикам с политикой drop+gap (4.5.3):
@@ -95,7 +97,7 @@ impl Hub {
     pub fn broadcast(&self, ev: &HubEvent) {
         let bytes = match ev {
             HubEvent::Output(d) => d.len(),
-            HubEvent::Status(..) => 0,
+            HubEvent::Status(..) | HubEvent::Size(..) => 0,
         };
         self.subs
             .lock()

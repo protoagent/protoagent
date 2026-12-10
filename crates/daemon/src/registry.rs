@@ -1,4 +1,4 @@
-use crate::hub::Hub;
+use crate::hub::{Hub, HubEvent};
 use crate::log::RotatingLog;
 use crate::pty::PtyChild;
 use crate::turn::{Event, Turn};
@@ -192,12 +192,15 @@ impl Session {
     }
 
     /// Resizes the PTY and the daemon's copy of the screen together.
+    /// Every attached client hears the new size, so its grid follows the PTY.
     pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
         self.screen.lock().unwrap().resize(cols, rows);
-        match self.child.lock().unwrap().clone() {
-            Some(child) => child.resize(cols, rows),
-            None => Ok(()),
-        }
+        let Some(child) = self.child.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        child.resize(cols, rows)?;
+        self.hub.broadcast(&HubEvent::Size(cols, rows));
+        Ok(())
     }
 
     pub fn status(&self) -> Status {

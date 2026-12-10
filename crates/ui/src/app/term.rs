@@ -264,17 +264,18 @@ impl App {
                 let Some(t) = self.ws.terms.get(&session) else {
                     return Task::none();
                 };
-                let (c, r) = {
-                    let s = t.shared.lock().unwrap();
-                    (s.cols() as u16, s.rows() as u16)
-                };
+                let shared = std::sync::Arc::clone(&t.shared);
+                let size = move || shared.lock().unwrap().want();
                 let (id, d) = (t.session.id.clone(), Daemon::for_node(&t.session.node));
                 // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
                 perform(
                     move || {
                         let _ = d.with_conn(|conn| {
+                            let (c, r) = size();
                             conn.resize(&id, c, r.saturating_sub(1))?;
                             std::thread::sleep(std::time::Duration::from_millis(120));
+                            // re-read: a fit during the sleep would otherwise be overwritten by a stale size
+                            let (c, r) = size();
                             conn.resize(&id, c, r)
                         });
                     },

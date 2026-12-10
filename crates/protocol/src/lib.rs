@@ -1012,6 +1012,12 @@ pub enum AttachEvent {
     Gap {
         dropped: u64,
     },
+    /// The PTY's size now, sent on every resize by any client: the client's grid takes it,
+    /// so output is parsed at the width the program wrote it for.
+    Size {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 // ---------- фрейминг ----------
@@ -1221,6 +1227,23 @@ mod frame_tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn attach_size_wire_shape() {
+        let ev = AttachEvent::Size {
+            cols: 120,
+            rows: 40,
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"type":"size","cols":120,"rows":40}"#);
+        assert!(matches!(
+            serde_json::from_str(&json).unwrap(),
+            AttachEvent::Size {
+                cols: 120,
+                rows: 40
+            }
+        ));
     }
 
     #[test]
