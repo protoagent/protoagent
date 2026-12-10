@@ -287,6 +287,8 @@ fn save_ppm(path: &str, s: &iced::window::Screenshot) {
 pub fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
         size: iced::Size::new(1440.0, 900.0),
+        icon: iced::window::icon::from_file_data(include_bytes!("../../assets/icon.png"), None)
+            .ok(),
         // a close request ends the tunnels before the exit (`WindowMsg::Close`)
         exit_on_close_request: false,
         // Wayland app_id = the .desktop file name: the dock shows its name and icon
