@@ -20,7 +20,10 @@ use theme::{
 // ═══ project ═══
 
 pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    let path_shown = if p.path == data::general_path() {
+    // the node's own flag: this machine's HOME says nothing about a node or a fixture
+    let key = p.key();
+    let general = (app.node(&key.node).home.cards.iter()).any(|c| c.general && c.key() == key);
+    let path_shown = if general {
         "~".to_string()
     } else {
         tilde(&p.path)
