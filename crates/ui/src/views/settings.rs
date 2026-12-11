@@ -25,17 +25,35 @@ impl SettingsPage {
 pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
     let mut nav = column![].spacing(SP1);
     for p in SettingsPage::ALL {
-        let c = if p == page { FG } else { FG_2 };
-        nav = nav.push(
-            area(
-                container(t(p.label(), T_BODY, c))
-                    .padding([SP2, SP3])
-                    .width(Length::Fill),
-                p == page,
-                Msg::Modal(ModalMsg::SettingsGo(p)),
+        let on = p == page;
+        let c = if on { FG } else { FG_2 };
+        let nav_icon = match p {
+            SettingsPage::General => components::ICON_GEAR,
+            SettingsPage::Shortcuts => components::ICON_TERM,
+        };
+        let entry = area(
+            container(
+                row![components::icon(nav_icon, 13.0, c), t(p.label(), T_BODY, c)]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center),
             )
+            .padding([SP2, SP3])
             .width(Length::Fill),
-        );
+            on,
+            Msg::Modal(ModalMsg::SettingsGo(p)),
+        )
+        .width(Length::Fill);
+        let bar = container(space::horizontal())
+            .width(theme::SP_XS)
+            .height(Length::Fill)
+            .style(move |_| {
+                surface(
+                    if on { FG } else { iced::Color::TRANSPARENT },
+                    iced::Color::TRANSPARENT,
+                    0.0,
+                )
+            });
+        nav = nav.push(iced::widget::stack![entry, bar]);
     }
     let body = match page {
         SettingsPage::General => general(app),
@@ -99,10 +117,17 @@ fn toggle<'a>(on: bool, msg: Msg) -> El<'a> {
 }
 
 fn section<'a>(title: &str, rows: Vec<El<'a>>) -> El<'a> {
-    let card = container(Column::with_children(rows).spacing(SP3))
-        .padding([SP3, SP4])
+    let mut col = Column::new();
+    let n = rows.len();
+    for (i, r) in rows.into_iter().enumerate() {
+        col = col.push(container(r).padding([SP2, SP4]));
+        if i + 1 < n {
+            col = col.push(hline());
+        }
+    }
+    let card = container(col)
         .width(Length::Fill)
-        .style(|_| surface(RAISED, iced::Color::TRANSPARENT, R_L));
+        .style(|_| surface(RAISED, theme::LINE, R_L));
     column![label(title), card].spacing(SP2).into()
 }
 
