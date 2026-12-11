@@ -553,7 +553,10 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
-            let bare = LaunchOpts { no_settings: true, ..o.clone() };
+            let bare = LaunchOpts {
+                no_settings: true,
+                ..o.clone()
+            };
             assert_eq!(LaunchOpts::from_args(&bare.args("claude"), "claude"), bare);
             assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
         }
