@@ -14,6 +14,12 @@ pub enum SessionMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// a single click on a row: the session in the focused group's preview tab, replacing
+    /// the one previewed there (`Workspace::preview`)
+    Preview {
+        project: ProjectKey,
+        session: SessionKey,
+    },
     /// open a session in a split beside the focused pane (a new tab when no tab is open)
     OpenBeside {
         project: ProjectKey,
@@ -130,7 +136,7 @@ impl App {
                 axis: pane_grid::Axis::Vertical,
             }
         } else {
-            SessionMsg::OpenTerminal { project, session }
+            SessionMsg::Preview { project, session }
         })
     }
 
@@ -193,6 +199,12 @@ impl App {
             } => {
                 self.pending_split = Some(axis);
                 self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
+            }
+            SessionMsg::Preview { project, session } => {
+                self.set_overlay(Overlay::Closed);
+                self.screen = Screen::Terminal;
+                self.ws.preview(&project, &session);
+                self.attached(project, session)
             }
             SessionMsg::OpenTerminal { project, session } => {
                 self.set_overlay(Overlay::Closed);

@@ -225,8 +225,12 @@ mod tests {
         click(&mut app, "a");
         click(&mut app, "b");
         let grid_len = |app: &App| app.ws.groups.as_ref().map_or(0, |g| g.grid.len());
-        assert_eq!(grid_len(&app), 1, "a plain click opens a tab of the group");
-        assert_eq!(app.ws.group().map(|g| g.tabs.len()), Some(2));
+        assert_eq!(grid_len(&app), 1, "a plain click previews in the group");
+        assert_eq!(
+            app.ws.group().map(|g| g.tabs.len()),
+            Some(1),
+            "b replaced a's preview"
+        );
         let _ = app.handle(Msg::View(ViewMsg::ModifiersChanged(
             iced::keyboard::Modifiers::SHIFT,
         )));
