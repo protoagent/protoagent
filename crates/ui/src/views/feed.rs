@@ -604,8 +604,16 @@ fn permission<'a>(
         };
         buttons = buttons.push(edit);
     }
-    let deny = json!({"behavior": "deny", "message": "The user denied this tool use."});
-    buttons = buttons.push(btn("Deny", Kind::Danger, true, None, answer(deny)));
+    // with text in the message line, Deny sends it as what to do instead
+    let deny = if pane.draft.trim().is_empty() {
+        answer(json!({"behavior": "deny", "message": "The user denied this tool use."}))
+    } else {
+        Msg::Term(TermMsg::FeedDenyWith(key.clone(), request_id.to_string()))
+    };
+    let label = if pane.draft.trim().is_empty() { "Deny" } else { "Deny, tell Claude" };
+    buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
+    let stop = json!({"behavior": "deny", "message": "The user stopped the turn.", "interrupt": true});
+    buttons = buttons.push(btn("Stop", Kind::Normal, true, None, answer(stop)));
     if let Some(c) = editing {
         let (key, rid) = (key.clone(), request_id.to_string());
         let editor = iced::widget::text_editor(c)
@@ -649,11 +657,13 @@ fn permission<'a>(
 }
 
 /// The input field a file tool's text comes in, which the user may edit before Allow (as
-/// the VS Code extension does); MultiEdit has several and is not offered.
+/// the VS Code extension does, with its table); MultiEdit has several and is not offered.
 fn editable(tool: &str) -> Option<&'static str> {
     match tool {
         "Edit" => Some("new_string"),
         "Write" => Some("content"),
+        "NotebookEdit" => Some("new_source"),
+        "ExitPlanMode" => Some("plan"),
         _ => None,
     }
 }

@@ -106,8 +106,10 @@ Synchronized output (DEC 2026): BSU…ESU применяется целиком;
 `TermCmd::Send`. В отличие от клавиш `Input`, сообщение не теряется: воркер держит его в
 `outbox`, пока живой attach его не примет. Если агент вышел, сообщение будит сессию, а после
 `failed` ждёт Restart. Недоступный узел и разрыв связи его тоже не сбрасывают. Карточка вопроса: Allow (`updatedInput` как есть), Always (плюс
-`permission_suggestions` CLI без изменений, под кнопками сказано, что сохранится), Deny — всё
-через `Request::AnswerPermission`. Отвеченный или отменённый вопрос — одна тихая строка.
+`permission_suggestions` CLI без изменений, под кнопками сказано, что сохранится), Deny (если в строке
+ввода есть текст — «Deny, tell Claude»: текст уходит Claude как `message` отказа), Stop (отказ с
+`interrupt:true`, ход прерывается) — всё через `Request::AnswerPermission`. Edit до Allow: Edit
+(`new_string`), Write (`content`), NotebookEdit (`new_source`), ExitPlanMode (`plan`). Отвеченный или отменённый вопрос — одна тихая строка.
 Рисуются последние 200 элементов (вид пересобирается каждый кадр). При открытии панели UI просит
 `Attach { feed: true }`, и демон шлёт headless-сессии одну строку-снимок своей ленты
 (`core::feed::SNAPSHOT`, последние 2000 элементов) и недописанную строку вместо сырого лога;

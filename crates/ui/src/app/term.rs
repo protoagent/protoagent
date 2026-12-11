@@ -29,6 +29,8 @@ pub enum TermMsg {
     FeedSend(SessionKey),
     /// a permission question answered from the feed: request id, the CLI's answer object
     FeedAnswer(SessionKey, String, serde_json::Value),
+    /// deny a question with the message line's text as what Claude should do instead
+    FeedDenyWith(SessionKey, String),
     /// the daemon took the answer, or why not (the buttons come back)
     FeedAnswered(SessionKey, String, Result<(), String>),
     /// Stop in the feed: the headless agent's current turn ends, the session stays
@@ -245,6 +247,14 @@ impl App {
                     self.push_event(&format!("error: answer: {e}"), Some(session));
                 }
                 Task::none()
+            }
+            TermMsg::FeedDenyWith(session, request_id) => {
+                let Some(t) = self.ws.terms.get_mut(&session) else {
+                    return Task::none();
+                };
+                let message = std::mem::take(&mut t.draft);
+                let response = serde_json::json!({"behavior": "deny", "message": message});
+                self.handle_term(TermMsg::FeedAnswer(session, request_id, response))
             }
             TermMsg::FeedAnswer(session, request_id, response) => {
                 let fresh = (self.ws.terms.get_mut(&session)).is_some_and(|t| {

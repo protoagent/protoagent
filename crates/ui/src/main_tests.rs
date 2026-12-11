@@ -175,6 +175,20 @@ mod tests {
         );
     }
 
+    /// Deny with the message line's text: the text goes to Claude and leaves the line.
+    #[test]
+    fn deny_takes_the_message_line() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), s.clone());
+        t.draft = "use rg instead".into();
+        app.ws.terms.insert(s.clone(), t);
+        let sent = app.update(Msg::Term(TermMsg::FeedDenyWith(s.clone(), "r1".into())));
+        assert!(sent.units() > 0, "the answer goes out");
+        assert!(app.ws.terms[&s].draft.is_empty());
+        assert!(app.ws.terms[&s].answered.contains("r1"));
+    }
+
     /// Between Ticks a change is written when the window closes or loses focus (#313).
     /// RestartUi spawns the current executable and Shot needs a real screenshot: not here.
     #[test]
