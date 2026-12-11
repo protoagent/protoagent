@@ -1,4 +1,4 @@
-//! Терминалы окна: вкладки × панели (pane_grid), как в Warp.
+//! Терминалы окна: группы (pane_grid), у каждой свои вкладки, как editor groups в VS Code.
 //! Одна сессия открыта не больше чем в одной панели; закрыть панель —
 //! только отсоединиться: агент продолжает работать в демоне.
 
@@ -76,32 +76,55 @@ impl TermScreen {
     }
 }
 
-pub struct WorkTab {
-    /// the pane's session (the key in `Workspace::terms`)
-    pub grid: pane_grid::State<SessionKey>,
+/// An editor group: a pane of the grid with its own tabs, one session each (VS Code's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    /// the keys in `Workspace::terms`, in tab order
+    pub tabs: Vec<SessionKey>,
+    pub active: usize,
+}
+
+impl Group {
+    pub fn new(session: SessionKey) -> Self {
+        Group {
+            tabs: vec![session],
+            active: 0,
+        }
+    }
+
+    /// The session the group shows.
+    pub fn key(&self) -> Option<&SessionKey> {
+        self.tabs.get(self.active)
+    }
+}
+
+/// The window's groups: a pane_grid of them and the focused one.
+pub struct Groups {
+    pub grid: pane_grid::State<Group>,
     pub focus: Pane,
 }
 
 #[derive(Default)]
 pub struct Workspace {
     pub terms: HashMap<SessionKey, TermScreen>,
-    pub tabs: Vec<WorkTab>,
-    pub active: usize,
+    /// None while no session is open
+    pub groups: Option<Groups>,
 }
 
 impl Workspace {
     pub fn is_empty(&self) -> bool {
-        self.tabs.is_empty()
+        self.groups.is_none()
     }
 
-    pub fn tab(&self) -> Option<&WorkTab> {
-        self.tabs.get(self.active)
+    /// The focused group.
+    pub fn group(&self) -> Option<&Group> {
+        let g = self.groups.as_ref()?;
+        g.grid.get(g.focus)
     }
 
-    /// Сессия в активной панели активной вкладки.
+    /// The session of the focused group's active tab.
     pub fn focused_key(&self) -> Option<&SessionKey> {
-        let t = self.tab()?;
-        t.grid.get(t.focus)
+        self.group()?.key()
     }
 
     pub fn focused(&self) -> Option<&TermScreen> {
@@ -113,86 +136,118 @@ impl Workspace {
         self.terms.get_mut(&key)
     }
 
-    /// Где открыта сессия: (вкладка, панель).
-    pub fn locate(&self, session: &SessionKey) -> Option<(usize, Pane)> {
-        self.tabs.iter().enumerate().find_map(|(i, t)| {
-            t.grid
-                .iter()
-                .find(|(_, v)| *v == session)
-                .map(|(p, _)| (i, *p))
+    /// Where a session is open: (group, tab index).
+    pub fn locate(&self, session: &SessionKey) -> Option<(Pane, usize)> {
+        let g = self.groups.as_ref()?;
+        g.grid.iter().find_map(|(p, grp)| {
+            (grp.tabs.iter())
+                .position(|k| k == session)
+                .map(|i| (*p, i))
         })
     }
 
-    /// Открыть сессию: уже открыта — фокус на неё; `split` — рядом с активной
-    /// панелью, иначе новой вкладкой. true — создан новый терминал.
-    /// With `split`, a session open in another pane moves beside the active one; its
-    /// terminal (and connection) is kept.
+    /// The sessions on screen: every group's active tab.
+    pub fn shown(&self) -> impl Iterator<Item = &SessionKey> {
+        (self.groups.iter())
+            .flat_map(|g| g.grid.iter())
+            .filter_map(|(_, grp)| grp.key())
+    }
+
+    /// Open a session: open already — its tab comes forward; else a tab of the focused group.
+    /// With `split`, it goes into a new group beside the focused one (moved there when it is
+    /// open in another group, its terminal and connection kept). true: a new terminal.
     pub fn open(
         &mut self,
         project: &ProjectKey,
         session: &SessionKey,
         split: Option<Axis>,
     ) -> bool {
-        let fresh = self.locate(session).is_none();
-        if let Some((tab, pane)) = self.locate(session) {
-            let focused = self.tabs.get(self.active).map(|t| (self.active, t.focus));
-            if split.is_none() || focused == Some((tab, pane)) || !self.detach(tab, pane) {
-                self.focus(tab, pane);
-                return false;
+        let fresh = match self.locate(session) {
+            Some((pane, i)) => {
+                let alone = self.groups.as_ref().is_some_and(|g| {
+                    g.focus == pane && g.grid.get(pane).is_some_and(|grp| grp.tabs.len() == 1)
+                });
+                if split.is_none() || alone {
+                    self.activate(pane, i);
+                    return false;
+                }
+                self.detach(pane, i);
+                false
             }
-        } else {
-            self.terms.insert(
-                session.clone(),
-                TermScreen::new(project.clone(), session.clone()),
-            );
-        }
-        let placed = match (split, self.tabs.get_mut(self.active)) {
-            (Some(axis), Some(tab)) => tab
-                .grid
-                .split(axis, tab.focus, session.clone())
-                .map(|(p, _)| p),
-            _ => None,
-        };
-        match placed {
-            Some(pane) => self.focus(self.active, pane),
             None => {
-                let (grid, pane) = pane_grid::State::new(session.clone());
-                self.tabs.push(WorkTab { grid, focus: pane });
-                self.focus(self.tabs.len() - 1, pane);
+                self.terms.insert(
+                    session.clone(),
+                    TermScreen::new(project.clone(), session.clone()),
+                );
+                true
+            }
+        };
+        match (&mut self.groups, split) {
+            (Some(g), Some(axis)) => {
+                if let Some((pane, _)) = g.grid.split(axis, g.focus, Group::new(session.clone())) {
+                    g.focus = pane;
+                }
+            }
+            (Some(g), None) => {
+                if let Some(grp) = g.grid.get_mut(g.focus) {
+                    let at = (grp.active + 1).min(grp.tabs.len());
+                    grp.tabs.insert(at, session.clone());
+                    grp.active = at;
+                }
+            }
+            (None, _) => {
+                let (grid, focus) = pane_grid::State::new(Group::new(session.clone()));
+                self.groups = Some(Groups { grid, focus });
             }
         }
+        self.sync_focus();
         fresh
     }
 
-    /// Take a pane out of its tab, keeping its terminal; a tab left empty closes.
-    /// false: it is the active tab's only pane (nothing to put it beside).
-    fn detach(&mut self, tab: usize, pane: Pane) -> bool {
-        let Some(t) = self.tabs.get_mut(tab) else {
-            return false;
+    /// Take a tab out of its group, keeping its terminal; a group left empty closes, and
+    /// with the last one the grid goes.
+    fn detach(&mut self, pane: Pane, i: usize) {
+        let Some(g) = &mut self.groups else {
+            return;
         };
-        match t.grid.close(pane) {
-            Some((_, sibling)) => {
-                if t.focus == pane {
-                    t.focus = sibling;
-                }
+        let Some(grp) = g.grid.get_mut(pane) else {
+            return;
+        };
+        grp.tabs.remove(i);
+        if !grp.tabs.is_empty() {
+            if grp.active > i || grp.active == grp.tabs.len() {
+                grp.active -= 1;
             }
-            None if tab == self.active => return false,
-            None => {
-                self.tabs.remove(tab);
-                if self.active > tab {
-                    self.active -= 1;
-                }
-            }
+            return;
         }
-        true
+        match g.grid.close(pane) {
+            Some((_, sibling)) => {
+                if g.focus == pane {
+                    g.focus = sibling;
+                }
+            }
+            None => self.groups = None,
+        }
     }
 
-    pub fn focus(&mut self, tab: usize, pane: Pane) {
-        if let Some(t) = self.tabs.get_mut(tab) {
-            t.focus = pane;
-            self.active = tab;
+    /// Focus a group.
+    pub fn focus(&mut self, pane: Pane) {
+        if let Some(g) = &mut self.groups {
+            if g.grid.get(pane).is_some() {
+                g.focus = pane;
+            }
         }
         self.sync_focus();
+    }
+
+    /// Bring a group's tab forward and focus the group.
+    pub fn activate(&mut self, pane: Pane, i: usize) {
+        if let Some(grp) = self.groups.as_mut().and_then(|g| g.grid.get_mut(pane)) {
+            if i < grp.tabs.len() {
+                grp.active = i;
+            }
+        }
+        self.focus(pane);
     }
 
     /// Сплошной курсор — только у активной панели. No `gen` bump: the frame does not use
@@ -204,91 +259,77 @@ impl Workspace {
         }
     }
 
-    /// Закрыть панель (агент остаётся в демоне). Возвращает сессию панели.
-    pub fn close_pane(&mut self, tab: usize, pane: Pane) -> Option<SessionKey> {
-        let t = self.tabs.get_mut(tab)?;
-        let key = t.grid.get(pane)?.clone();
-        match t.grid.close(pane) {
-            Some((_, sibling)) => {
-                t.focus = sibling;
-            }
-            None => {
-                // последняя панель — закрывается вкладка
-                self.tabs.remove(tab);
-                if self.active >= self.tabs.len() {
-                    self.active = self.tabs.len().saturating_sub(1);
-                }
-            }
-        }
-        self.terms.remove(&key);
-        self.sync_focus();
-        Some(key)
-    }
-
-    pub fn close_tab(&mut self, tab: usize) {
-        if tab >= self.tabs.len() {
-            return;
-        }
-        let t = self.tabs.remove(tab);
-        for (_, key) in t.grid.iter() {
-            self.terms.remove(key);
-        }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
-        }
-        self.sync_focus();
-    }
-
+    /// Close a session's tab (the agent stays in the daemon).
     pub fn close_session(&mut self, session: &SessionKey) {
-        if let Some((tab, pane)) = self.locate(session) {
-            self.close_pane(tab, pane);
+        if let Some((pane, i)) = self.locate(session) {
+            self.detach(pane, i);
+            self.terms.remove(session);
+            self.sync_focus();
         }
     }
 
-    /// Следующая вкладка того же проекта; чужие пропускаются.
-    pub fn cycle_tab(&mut self, d: i32, project: Option<&ProjectKey>) {
-        let n = self.tabs.len() as i32;
-        for k in 1..=n {
-            let i = (self.active as i32 + d * k).rem_euclid(n) as usize;
-            let t = &self.tabs[i];
-            let tp = t.grid.get(t.focus).and_then(|key| self.terms.get(key));
-            if project.is_none() || tp.is_some_and(|x| Some(&x.project) == project) {
-                self.active = i;
-                break;
-            }
+    /// Close a group with all its tabs.
+    pub fn close_group(&mut self, pane: Pane) {
+        let tabs = (self.groups.as_ref())
+            .and_then(|g| g.grid.get(pane))
+            .map(|grp| grp.tabs.clone())
+            .unwrap_or_default();
+        for k in &tabs {
+            self.close_session(k);
+        }
+    }
+
+    /// The next tab of the focused group.
+    pub fn cycle_tab(&mut self, d: i32) {
+        let Some(g) = &mut self.groups else {
+            return;
+        };
+        if let Some(grp) = g.grid.get_mut(g.focus) {
+            let n = grp.tabs.len() as i32;
+            grp.active = (grp.active as i32 + d).rem_euclid(n) as usize;
         }
         self.sync_focus();
     }
 
     // ——— сохранение раскладки (ui.json) ———
 
+    /// The layout as ui.json keeps it: one tab entry holding the groups.
     pub fn save(&self) -> Vec<SavedTab> {
-        self.tabs
-            .iter()
-            .map(|t| {
-                let focus = t.grid.get(t.focus);
-                SavedTab {
-                    layout: self.save_node(&t.grid, t.grid.layout()),
-                    focus: focus.map(|k| k.id.clone()).unwrap_or_default(),
-                    focus_node: focus.map(|k| saved_node(&k.node)).unwrap_or_default(),
-                }
-            })
-            .collect()
+        let Some(g) = &self.groups else {
+            return Vec::new();
+        };
+        let focus = self.focused_key();
+        vec![SavedTab {
+            layout: self.save_node(&g.grid, g.grid.layout()),
+            focus: focus.map(|k| k.id.clone()).unwrap_or_default(),
+            focus_node: focus.map(|k| saved_node(&k.node)).unwrap_or_default(),
+        }]
     }
 
-    fn save_node(&self, grid: &pane_grid::State<SessionKey>, node: &pane_grid::Node) -> SavedNode {
+    fn save_pane(&self, key: &SessionKey) -> SavedNode {
+        let t = self.terms.get(key);
+        SavedNode::Pane {
+            path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
+            id: t.map(|t| t.session.id.clone()).unwrap_or_default(),
+            node: t.map(|t| saved_node(&t.session.node)).unwrap_or_default(),
+            toggled: t.map_or_else(Vec::new, |t| {
+                let mut v: Vec<String> = t.toggled.iter().cloned().collect();
+                v.sort();
+                v
+            }),
+        }
+    }
+
+    fn save_node(&self, grid: &pane_grid::State<Group>, node: &pane_grid::Node) -> SavedNode {
         match node {
             pane_grid::Node::Pane(p) => {
-                let t = grid.get(*p).and_then(|key| self.terms.get(key));
-                SavedNode::Pane {
-                    path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
-                    id: t.map(|t| t.session.id.clone()).unwrap_or_default(),
-                    node: t.map(|t| saved_node(&t.session.node)).unwrap_or_default(),
-                    toggled: t.map_or_else(Vec::new, |t| {
-                        let mut v: Vec<String> = t.toggled.iter().cloned().collect();
-                        v.sort();
-                        v
-                    }),
+                let grp = grid.get(*p);
+                SavedNode::Group {
+                    tabs: (grp.iter())
+                        .flat_map(|g| &g.tabs)
+                        .map(|k| self.save_pane(k))
+                        .collect(),
+                    active: grp.map_or(0, |g| g.active),
                 }
             }
             pane_grid::Node::Split {
@@ -302,8 +343,10 @@ impl Workspace {
         }
     }
 
-    /// Восстановить вкладки; `valid(node, path, id)` отсекает удалённые задания.
-    /// Возвращает открытые сессии — для ensure.
+    /// Восстановить группы; `valid(node, path, id)` отсекает удалённые задания.
+    /// The first restorable tab entry gives the layout; the panes of later ones (ui.json of
+    /// before groups kept a tab per session) join the focused group as tabs. `active` names
+    /// the entry whose focus comes forward. Возвращает открытые сессии — для ensure.
     pub fn restore(
         &mut self,
         saved: &[SavedTab],
@@ -315,18 +358,37 @@ impl Workspace {
             let Some(cfg) = self.config(&tab.layout, &valid, &mut opened) else {
                 continue;
             };
-            let grid = pane_grid::State::with_configuration(cfg);
-            let focus = grid
-                .iter()
-                .find(|(_, v)| v.id == tab.focus && saved_node(&v.node) == tab.focus_node)
-                .or_else(|| grid.iter().next())
-                .map(|(p, _)| *p);
-            if let Some(focus) = focus {
-                self.tabs.push(WorkTab { grid, focus });
+            match &mut self.groups {
+                None => {
+                    let grid = pane_grid::State::with_configuration(cfg);
+                    let focus = (grid.iter())
+                        .find(|(_, g)| g.tabs.iter().any(|k| is_saved(k, tab)))
+                        .or_else(|| grid.iter().next())
+                        .map(|(p, _)| *p);
+                    if let Some(focus) = focus {
+                        self.groups = Some(Groups { grid, focus });
+                    }
+                }
+                Some(g) => {
+                    if let Some(grp) = g.grid.get_mut(g.focus) {
+                        grp.tabs.extend(cfg_tabs(cfg));
+                    }
+                }
             }
         }
-        self.active = active.min(self.tabs.len().saturating_sub(1));
-        self.sync_focus();
+        let front = saved.get(active).and_then(|tab| {
+            let g = self.groups.as_ref()?;
+            g.grid.iter().find_map(|(p, grp)| {
+                grp.tabs
+                    .iter()
+                    .position(|k| is_saved(k, tab))
+                    .map(|i| (*p, i))
+            })
+        });
+        match front {
+            Some((p, i)) => self.activate(p, i),
+            None => self.sync_focus(),
+        }
         opened
     }
 
@@ -335,35 +397,18 @@ impl Workspace {
         node: &SavedNode,
         valid: &impl Fn(&NodeId, &str, &str) -> bool,
         opened: &mut Vec<(ProjectKey, SessionKey)>,
-    ) -> Option<Configuration<SessionKey>> {
+    ) -> Option<Configuration<Group>> {
         match node {
-            SavedNode::Pane {
-                path,
-                id,
-                node,
-                toggled,
-            } => {
-                let node = if node.is_empty() {
-                    NodeId::local()
-                } else {
-                    NodeId::new(node)
-                };
-                if !valid(&node, path, id) {
-                    return None;
-                }
-                let project = ProjectKey {
-                    node,
-                    path: path.clone(),
-                };
-                let session = project.session(id);
-                if self.terms.contains_key(&session) {
-                    return None;
-                }
-                let mut t = TermScreen::new(project.clone(), session.clone());
-                t.toggled = toggled.iter().cloned().collect();
-                self.terms.insert(session.clone(), t);
-                opened.push((project, session.clone()));
-                Some(Configuration::Pane(session))
+            SavedNode::Pane { .. } => {
+                let key = self.restore_pane(node, valid, opened)?;
+                Some(Configuration::Pane(Group::new(key)))
+            }
+            SavedNode::Group { tabs, active } => {
+                let tabs: Vec<SessionKey> = (tabs.iter())
+                    .filter_map(|t| self.restore_pane(t, valid, opened))
+                    .collect();
+                let active = (*active).min(tabs.len().checked_sub(1)?);
+                Some(Configuration::Pane(Group { tabs, active }))
             }
             SavedNode::Split {
                 vertical,
@@ -389,6 +434,62 @@ impl Workspace {
             }
         }
     }
+
+    /// One saved session: its terminal, or None when it is gone, open already or not a pane.
+    fn restore_pane(
+        &mut self,
+        node: &SavedNode,
+        valid: &impl Fn(&NodeId, &str, &str) -> bool,
+        opened: &mut Vec<(ProjectKey, SessionKey)>,
+    ) -> Option<SessionKey> {
+        let SavedNode::Pane {
+            path,
+            id,
+            node,
+            toggled,
+        } = node
+        else {
+            return None;
+        };
+        let node = if node.is_empty() {
+            NodeId::local()
+        } else {
+            NodeId::new(node)
+        };
+        if !valid(&node, path, id) {
+            return None;
+        }
+        let project = ProjectKey {
+            node,
+            path: path.clone(),
+        };
+        let session = project.session(id);
+        if self.terms.contains_key(&session) {
+            return None;
+        }
+        let mut t = TermScreen::new(project.clone(), session.clone());
+        t.toggled = toggled.iter().cloned().collect();
+        self.terms.insert(session.clone(), t);
+        opened.push((project, session.clone()));
+        Some(session)
+    }
+}
+
+/// The saved tab entry's focus is this session.
+fn is_saved(key: &SessionKey, tab: &SavedTab) -> bool {
+    key.id == tab.focus && saved_node(&key.node) == tab.focus_node
+}
+
+/// Every session of a configuration, in order.
+fn cfg_tabs(cfg: Configuration<Group>) -> Vec<SessionKey> {
+    match cfg {
+        Configuration::Pane(g) => g.tabs,
+        Configuration::Split { a, b, .. } => {
+            let mut v = cfg_tabs(*a);
+            v.extend(cfg_tabs(*b));
+            v
+        }
+    }
 }
 
 /// A node as ui.json keeps it: empty for the local one.
@@ -404,88 +505,119 @@ fn saved_node(node: &NodeId) -> String {
 mod tests {
     use super::*;
 
+    fn tabs(ws: &Workspace) -> Vec<Vec<&str>> {
+        let g = ws.groups.as_ref().expect("a group is open");
+        let mut v: Vec<(Pane, Vec<&str>)> = (g.grid.iter())
+            .map(|(p, grp)| (*p, grp.tabs.iter().map(|k| k.id.as_str()).collect()))
+            .collect();
+        v.sort_by_key(|(p, _)| format!("{p:?}"));
+        v.into_iter().map(|(_, t)| t).collect()
+    }
+
     #[test]
-    fn open_split_close_and_restore() {
+    fn groups_open_split_move_and_close() {
         let p = ProjectKey::local("/p");
         let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
         let mut ws = Workspace::default();
         assert!(ws.open(&p, &a, None));
-        assert!(
-            ws.open(&p, &b, Some(Axis::Vertical)),
-            "сплит в той же вкладке"
-        );
-        assert_eq!(ws.tabs.len(), 1);
+        assert!(ws.open(&p, &b, None), "a tab of the focused group");
+        assert_eq!(tabs(&ws), [vec!["a", "b"]]);
         assert_eq!(ws.focused_key(), Some(&b));
-        assert!(ws.open(&p, &c, None), "новая вкладка");
-        assert_eq!((ws.tabs.len(), ws.active), (2, 1));
-        // повторное открытие — переход, а не дубль
-        assert!(!ws.open(&p, &a, None));
-        assert_eq!((ws.active, ws.focused_key()), (0, Some(&a)));
-        assert!(ws.terms[&a].shared.lock().unwrap().focused);
-        assert!(!ws.terms[&b].shared.lock().unwrap().focused);
-
-        ws.terms
-            .get_mut(&a)
-            .unwrap()
-            .toggled
-            .insert("tool-1".into());
-        let saved = ws.save();
-        // ui.json keeps the (path, id) panes of before the keys
-        assert_eq!(
-            serde_json::to_value(&saved[1]).unwrap(),
-            serde_json::json!({"layout": {"kind": "pane", "path": "/p", "id": "c"}, "focus": "c"})
-        );
-        let mut back = Workspace::default();
-        let opened = back.restore(&saved, 0, |_, _, id| id != "c");
-        assert_eq!(opened, [(p.clone(), a.clone()), (p.clone(), b.clone())]);
-        assert_eq!(back.tabs.len(), 1, "c удалено — вкладка пропала");
-        assert_eq!(back.focused_key(), Some(&a));
-        assert!(back.terms[&a].toggled.contains("tool-1"), "folds come back");
-        assert_eq!(back.save(), saved[..1]);
-
-        // open beside: a session of another tab moves into the active one, terminal kept
-        let moved = ws.terms[&c].shared.clone();
-        assert!(!ws.open(&p, &c, Some(Axis::Vertical)));
-        assert_eq!((ws.tabs.len(), ws.active), (1, 0), "c's tab closed");
-        assert_eq!(ws.tabs[0].grid.len(), 3);
+        assert!(ws.open(&p, &c, Some(Axis::Vertical)), "a group beside");
+        assert_eq!(tabs(&ws), [vec!["a", "b"], vec!["c"]]);
         assert_eq!(ws.focused_key(), Some(&c));
-        assert!(Arc::ptr_eq(&moved, &ws.terms[&c].shared));
-        // the focused pane itself does not split from itself
-        assert!(!ws.open(&p, &c, Some(Axis::Vertical)));
-        assert_eq!(ws.tabs[0].grid.len(), 3);
-        let (t, pane) = ws.locate(&c).unwrap();
-        ws.close_pane(t, pane);
-        assert!(ws.open(&p, &c, None));
-        assert_eq!(ws.tabs.len(), 2);
+        // open again: its tab comes forward, nothing doubles
+        assert!(!ws.open(&p, &a, None));
+        assert_eq!(ws.focused_key(), Some(&a));
+        assert!(ws.terms[&a].shared.lock().unwrap().focused);
+        assert!(!ws.terms[&c].shared.lock().unwrap().focused);
+        assert_eq!(ws.shown().count(), 2);
+        // beside: a tab of another group moves into a new group, its terminal kept
+        let kept = ws.terms[&b].shared.clone();
+        let (cp, _) = ws.locate(&c).unwrap();
+        ws.focus(cp);
+        assert!(!ws.open(&p, &b, Some(Axis::Horizontal)));
+        assert_eq!(tabs(&ws), [vec!["a"], vec!["c"], vec!["b"]]);
+        assert!(Arc::ptr_eq(&kept, &ws.terms[&b].shared));
+        // the only tab of the focused group does not split from itself
+        assert!(!ws.open(&p, &b, Some(Axis::Vertical)));
+        assert_eq!(ws.groups.as_ref().unwrap().grid.len(), 3);
+        // closing the last tab closes its group; the last group empties the window
+        ws.close_session(&b);
+        assert_eq!(tabs(&ws), [vec!["a"], vec!["c"]]);
+        ws.cycle_tab(1);
+        ws.close_session(&a);
+        ws.close_session(&c);
+        assert!(ws.is_empty() && ws.terms.is_empty());
+    }
 
-        // a node's pane keeps its node; the local one writes none (the format of before)
+    #[test]
+    fn groups_save_and_restore() {
+        let p = ProjectKey::local("/p");
         let gpu = ProjectKey {
             node: NodeId::new("gpu"),
             path: "/r".into(),
         };
+        let [a, b] = ["a", "b"].map(SessionKey::local);
         let r = gpu.session("r");
-        assert!(!ws.open(&p, &c, None), "back to c's tab");
-        assert!(ws.open(&gpu, &r, Some(Axis::Horizontal)));
+        let mut ws = Workspace::default();
+        ws.open(&p, &a, None);
+        ws.open(&p, &b, None);
+        ws.open(&gpu, &r, Some(Axis::Vertical));
+        ws.terms.get_mut(&a).unwrap().toggled = ["t1".to_string()].into();
         let saved = ws.save();
         assert_eq!(
-            serde_json::to_value(&saved[1]).unwrap(),
-            serde_json::json!({"layout": {"kind": "split", "vertical": false, "ratio": 0.5,
-                "a": {"kind": "pane", "path": "/p", "id": "c"},
-                "b": {"kind": "pane", "path": "/r", "id": "r", "node": "gpu"}},
-                "focus": "r", "focus_node": "gpu"})
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::json!([{"layout": {"kind": "split", "vertical": true, "ratio": 0.5,
+                "a": {"kind": "group", "active": 1, "tabs": [
+                    {"kind": "pane", "path": "/p", "id": "a", "toggled": ["t1"]},
+                    {"kind": "pane", "path": "/p", "id": "b"}]},
+                "b": {"kind": "group", "active": 0, "tabs": [
+                    {"kind": "pane", "path": "/r", "id": "r", "node": "gpu"}]}},
+                "focus": "r", "focus_node": "gpu"}])
         );
         let mut back = Workspace::default();
-        let opened = back.restore(&saved, 1, |_, _, _| true);
-        assert!(opened.contains(&(gpu.clone(), r.clone())));
+        let opened = back.restore(&saved, 0, |_, _, id| id != "a");
+        assert_eq!(opened, [(p.clone(), b.clone()), (gpu.clone(), r.clone())]);
+        assert_eq!(tabs(&back), [vec!["b"], vec!["r"]], "a is gone");
         assert_eq!(back.focused_key(), Some(&r));
-        ws.close_session(&r);
+        let mut again = Workspace::default();
+        again.restore(&saved, 0, |_, _, _| true);
+        assert!(again.terms[&a].toggled.contains("t1"));
+        assert_eq!(again.save(), saved);
+    }
 
-        // закрыть все панели → вкладок нет
-        let (t, pane) = ws.locate(&c).unwrap();
-        ws.close_pane(t, pane);
-        assert_eq!(ws.tabs.len(), 1);
-        ws.close_session(&a);
-        ws.close_session(&b);
-        assert!(ws.is_empty() && ws.terms.is_empty());
+    /// ui.json of before groups: a tab per session (some split) becomes the first tab's
+    /// layout with the rest as tabs of its focused group; the active tab's focus comes forward.
+    #[test]
+    fn tabs_of_before_groups_merge() {
+        let pane = |id: &str| SavedNode::Pane {
+            path: "/p".into(),
+            id: id.into(),
+            node: String::new(),
+            toggled: Vec::new(),
+        };
+        let tab = |layout, focus: &str| SavedTab {
+            layout,
+            focus: focus.into(),
+            focus_node: String::new(),
+        };
+        let saved = [
+            tab(
+                SavedNode::Split {
+                    vertical: true,
+                    ratio: 0.5,
+                    a: Box::new(pane("a")),
+                    b: Box::new(pane("b")),
+                },
+                "b",
+            ),
+            tab(pane("c"), "c"),
+            tab(pane("d"), "d"),
+        ];
+        let mut ws = Workspace::default();
+        assert_eq!(ws.restore(&saved, 1, |_, _, _| true).len(), 4);
+        assert_eq!(tabs(&ws), [vec!["a"], vec!["b", "c", "d"]]);
+        assert_eq!(ws.focused_key(), Some(&SessionKey::local("c")));
     }
 }

@@ -224,13 +224,14 @@ mod tests {
         };
         click(&mut app, "a");
         click(&mut app, "b");
-        assert_eq!(app.ws.tabs.len(), 2, "a plain click opens a new tab");
+        let grid_len = |app: &App| app.ws.groups.as_ref().map_or(0, |g| g.grid.len());
+        assert_eq!(grid_len(&app), 1, "a plain click opens a tab of the group");
+        assert_eq!(app.ws.group().map(|g| g.tabs.len()), Some(2));
         let _ = app.handle(Msg::View(ViewMsg::ModifiersChanged(
             iced::keyboard::Modifiers::SHIFT,
         )));
         click(&mut app, "c");
-        assert_eq!(app.ws.tabs.len(), 2, "a shift click splits the focused tab");
-        assert_eq!(app.ws.tabs[1].grid.len(), 2);
+        assert_eq!(grid_len(&app), 2, "a shift click opens a group beside");
         assert_eq!(app.ws.focused_key(), Some(&SessionKey::local("c")));
     }
 

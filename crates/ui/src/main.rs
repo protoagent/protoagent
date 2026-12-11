@@ -638,13 +638,15 @@ impl App {
         }
     }
 
-    /// Видимы панели активной вкладки на экране терминалов.
+    /// Visible: every group's shown tab, on the terminal screen.
     fn sync_visible(&self) {
-        let tab = (self.screen == Screen::Terminal)
-            .then(|| self.ws.tab())
-            .flatten();
+        let shown: Vec<&SessionKey> = if self.screen == Screen::Terminal {
+            self.ws.shown().collect()
+        } else {
+            Vec::new()
+        };
         for (key, t) in &self.ws.terms {
-            let on = tab.is_some_and(|tab| tab.grid.iter().any(|(_, k)| k == key));
+            let on = shown.contains(&key);
             let mut s = t.shared.lock().unwrap();
             if s.visible != on {
                 s.visible = on;

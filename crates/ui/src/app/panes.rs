@@ -1,4 +1,4 @@
-//! Tabs and panes: switching, closing, resizing, dragging and splitting terminal panes.
+//! Groups and their tabs: switching, closing, resizing, dragging and splitting.
 
 use crate::*;
 
@@ -6,7 +6,8 @@ use crate::*;
 #[derive(Debug, Clone)]
 pub enum PaneMsg {
     ShowTerminals,
-    CloseTab(usize),
+    /// bring a group's tab forward (a click on the tab strip)
+    SelectTab(pane_grid::Pane, usize),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -25,38 +26,37 @@ impl App {
                 }
                 Task::none()
             }
-            PaneMsg::CloseTab(i) => {
-                self.ws.close_tab(i);
-                self.after_close()
+            PaneMsg::SelectTab(pane, i) => {
+                self.ws.activate(pane, i);
+                Task::none()
             }
             PaneMsg::CycleTab(d) => {
-                let project = self.current_project();
-                self.ws.cycle_tab(d, project.as_ref());
+                self.ws.cycle_tab(d);
                 Task::none()
             }
             PaneMsg::Clicked(pane) => {
-                self.ws.focus(self.ws.active, pane);
+                self.ws.focus(pane);
                 Task::none()
             }
             PaneMsg::Resized(pane_grid::ResizeEvent { split, ratio }) => {
-                if let Some(t) = self.ws.tabs.get_mut(self.ws.active) {
-                    t.grid.resize(split, ratio);
+                if let Some(g) = &mut self.ws.groups {
+                    g.grid.resize(split, ratio);
                 }
                 Task::none()
             }
             PaneMsg::Dragged(ev) => {
-                if let (pane_grid::DragEvent::Dropped { pane, target }, Some(t)) =
-                    (ev, self.ws.tabs.get_mut(self.ws.active))
+                if let (pane_grid::DragEvent::Dropped { pane, target }, Some(g)) =
+                    (ev, &mut self.ws.groups)
                 {
-                    t.grid.drop(pane, target);
+                    g.grid.drop(pane, target);
                 }
                 Task::none()
             }
             PaneMsg::FocusAdjacent(dir) => {
-                if let Some(t) = self.ws.tab() {
-                    if let Some(p) = t.grid.adjacent(t.focus, dir) {
-                        self.ws.focus(self.ws.active, p);
-                    }
+                if let Some(p) =
+                    (self.ws.groups.as_ref()).and_then(|g| g.grid.adjacent(g.focus, dir))
+                {
+                    self.ws.focus(p);
                 }
                 Task::none()
             }

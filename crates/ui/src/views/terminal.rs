@@ -1,7 +1,6 @@
 use super::*;
-use crate::persist::Prefs;
 use components::{
-    btn, cpu_label, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
+    btn, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
 use theme::{
     CANVAS, FG, FG_3, LINE, LINE_2, OVERLAY, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META,
@@ -16,20 +15,23 @@ const HEAD_PAD: f32 = SP3;
 
 pub(super) fn terminals(app: &App) -> El<'_> {
     let ws = &app.ws;
-    let Some(tab) = ws.tab() else {
+    let Some(groups) = &ws.groups else {
         return loading();
     };
 
-    // ——— панели ———
-    let grid = iced::widget::pane_grid(&tab.grid, |pane, id, _maximized| {
-        let focused = pane == tab.focus;
+    // ——— группы ———
+    let grid = iced::widget::pane_grid(&groups.grid, |pane, grp, _maximized| {
+        let focused = pane == groups.focus;
+        let Some(id) = grp.key() else {
+            return iced::widget::pane_grid::Content::new(loading());
+        };
         let body = match ws.terms.get(id) {
             Some(t) => pane_body(app, t),
             None => loading(),
         };
         // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
         // the focused one is lifted (`OVERLAY` header + `LINE_2` border)
-        let solo = tab.grid.len() == 1;
+        let solo = groups.grid.len() == 1;
         let (head_bg, line) = if focused && !solo {
             (OVERLAY, LINE_2)
         } else {
@@ -41,7 +43,7 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         let radius = if solo { 0.0 } else { R_L };
         iced::widget::pane_grid::Content::new(body)
             .title_bar(
-                iced::widget::pane_grid::TitleBar::new(pane_head(app, id))
+                iced::widget::pane_grid::TitleBar::new(group_head(app, pane, grp, focused))
                     .padding([0.0, SP3])
                     // the bar's bottom edge is the line under the header
                     .style(move |_| container::Style {
@@ -67,6 +69,81 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         .height(Length::Fill)
         .style(|_| surface(CANVAS, CANVAS, 0.0))
         .into()
+}
+
+/// Tab strip height.
+const TAB_H: f32 = 34.0;
+
+/// A group's title bar: its tab strip and the shown session's header.
+fn group_head<'a>(
+    app: &'a App,
+    pane: iced::widget::pane_grid::Pane,
+    grp: &'a crate::workspace::Group,
+    focused: bool,
+) -> El<'a> {
+    let Some(key) = grp.key() else {
+        return space::horizontal().into();
+    };
+    let tabs = (grp.tabs.iter().enumerate())
+        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused));
+    let strip = iced::widget::scrollable(row(tabs).spacing(1.0).height(TAB_H)).direction(
+        iced::widget::scrollable::Direction::Horizontal(
+            iced::widget::scrollable::Scrollbar::new()
+                .width(0)
+                .scroller_width(0),
+        ),
+    );
+    iced::widget::column![strip, pane_head(app, key)].into()
+}
+
+/// One tab: the session's state mark, its name, a close button on the shown one.
+fn group_tab<'a>(
+    app: &'a App,
+    pane: iced::widget::pane_grid::Pane,
+    i: usize,
+    key: &'a SessionKey,
+    on: bool,
+    focused: bool,
+) -> El<'a> {
+    let v = view_of(app, key);
+    let name = v
+        .as_ref()
+        .map_or_else(|| key.id.clone(), |v| v.name.clone());
+    let name = components::cut(&name, 180.0, T_BODY, SANS);
+    let mark: El = match &v {
+        Some(v) => components::state_mark(v.state),
+        None => space::horizontal().width(0).into(),
+    };
+    let fg = if on { FG } else { FG_3 };
+    let mut r = row![mark, t(name, T_BODY, fg)]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
+    if let Some(w) = super::fleet::where_text(app, &key.node) {
+        r = r.push(components::where_pill(w));
+    }
+    if on {
+        r = r.push(icon_btn_s(
+            components::ICON_CLOSE,
+            Kind::Quiet,
+            Msg::Pane(PaneMsg::Close(Some(key.clone()))),
+        ));
+    }
+    let face = container(r)
+        .height(TAB_H)
+        .padding([0.0, SP3])
+        .align_y(Alignment::Center);
+    let select = Msg::Pane(PaneMsg::SelectTab(pane, i));
+    let accent = if focused { FG } else { FG_3 };
+    // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
+    // focused group
+    let bg = if on { TERM_BG } else { CANVAS };
+    let top = container(space::horizontal())
+        .width(Length::Fill)
+        .height(2)
+        .style(move |_| surface(if on { accent } else { bg }, iced::Color::TRANSPARENT, 0.0));
+    let body = container(iced::widget::stack![face, top])
+        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
+    iced::widget::mouse_area(body).on_press(select).into()
 }
 
 /// The row model of the session, None when no node lists it (yet).
@@ -114,15 +191,12 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             );
             let right = match super::fleet::where_text(app, &key.node) {
                 Some(w) if !exited => Some(Err(w)),
-                _ => conn
-                    .map(Ok)
-                    .or_else(|| (!v.ram.is_empty()).then(|| Ok(String::new()))),
+                // CPU and RAM are in the inspector's Resources tab
+                _ => conn.map(Ok),
             };
             let right = right.map(|s| -> El {
                 let note: El = match s {
                     Err(w) => components::where_pill(w),
-                    // empty: connected, the resources show
-                    Ok(s) if s.is_empty() => resources(v.cpu, &v.ram, &app.prefs),
                     Ok(s) => t(s, T_BODY, FG_3).into(),
                 };
                 match app.ws.terms.get(key) {
@@ -207,34 +281,6 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         .padding([0.0, HEAD_PAD])
         .align_y(Alignment::Center)
         .clip(true)
-        .into()
-}
-
-/// CPU and RAM of a live session, each behind its glyph.
-pub(crate) fn resources<'a>(cpu: f32, ram: &str, prefs: &Prefs) -> El<'a> {
-    let glyph = |src: &'static str| {
-        iced::widget::svg(iced::widget::svg::Handle::from_memory(src.as_bytes()))
-            .width(theme::ICON_BTN_S)
-            .height(theme::ICON_BTN_S)
-            .style(|_, _| iced::widget::svg::Style { color: Some(FG_3) })
-    };
-    let hot = |s: String, h: Heat| match h {
-        Heat::Cool => t(s, T_META, FG_3),
-        h => t(s, T_META, h.color()).font(theme::SANS_SEMI),
-    };
-    let cpu_heat = Heat::of(cpu, prefs.cpu_warn);
-    let ram_heat = Heat::of(ram_gb(ram), prefs.ram_warn);
-    // hide idle 0.0% CPU so narrow split pane headers keep room for the session name
-    let hide_idle_cpu = cpu < 0.5 && cpu_heat == Heat::Cool;
-    let mut r = row![].spacing(SP1).align_y(Alignment::Center);
-    if !hide_idle_cpu {
-        r = r
-            .push(glyph(components::ICON_CPU))
-            .push(hot(cpu_label(cpu), cpu_heat))
-            .push(space::horizontal().width(SP2));
-    }
-    r.push(glyph(components::ICON_RAM))
-        .push(hot(ram.to_string(), ram_heat))
         .into()
 }
 

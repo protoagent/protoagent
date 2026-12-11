@@ -943,44 +943,30 @@ mod snapshots {
     fn terminal_split() {
         let mut app = live(Screen::Home);
         let (p, s) = busiest(&app);
-        let other = (app.states[&p].assignments.iter())
+        let others: Vec<SessionKey> = (app.states[&p].assignments.iter())
             .map(|a| p.session(&a.id))
-            .find(|k| *k != s)
-            .expect("the busiest project has two sessions");
-        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
-            project: p.clone(),
-            session: s,
-        }));
+            .filter(|k| *k != s)
+            .take(3)
+            .collect();
+        assert_eq!(others.len(), 3, "the busiest project has four sessions");
+        // left group: three tabs, the first shown; right group: one
+        for k in [&s, &others[0], &others[1]] {
+            let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+                project: p.clone(),
+                session: k.clone(),
+            }));
+        }
+        let (pane, _) = app.ws.locate(&s).expect("s is open");
+        let _ = app.handle(Msg::Pane(PaneMsg::SelectTab(pane, 0)));
         let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
             project: p,
-            session: other,
+            session: others[2].clone(),
             axis: pane_grid::Axis::Vertical,
         }));
         for t in app.ws.terms.values_mut() {
             t.conn = termworker::Conn::Connected;
         }
         check("terminal-split", &app);
-    }
-
-    /// Resource figures at normal, warn and alarm load.
-    #[test]
-    fn pane_head_heat() {
-        let col = iced::widget::column([(4.0, "410 MB"), (31.0, "1.8 GB"), (61.0, "20.1 GB")].map(
-            |(c, r)| {
-                iced::widget::container(views::terminal::resources(
-                    c,
-                    r,
-                    &persist::Prefs::default(),
-                ))
-                .padding(8)
-                .into()
-            },
-        ));
-        let el = iced::widget::container(col).style(|_| iced::widget::container::Style {
-            background: Some(theme::CANVAS.into()),
-            ..Default::default()
-        });
-        check_el("pane-head-heat", (260.0, 130.0), el.into());
     }
 
     #[test]

@@ -107,7 +107,7 @@ impl App {
         UiState {
             screen,
             tabs: self.ws.save(),
-            active_tab: self.ws.active,
+            active_tab: 0,
             ..state
         }
     }
