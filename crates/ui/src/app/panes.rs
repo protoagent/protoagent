@@ -1,13 +1,33 @@
 //! Groups and their tabs: switching, closing, resizing, dragging and splitting.
 
+use crate::workspace::Zone;
 use crate::*;
+
+/// A group's tab being dragged: armed by a press on it, the zone under the cursor.
+#[derive(Debug, Default)]
+pub struct TabDrag {
+    pub tab: Option<SessionKey>,
+    pub over: Option<(pane_grid::Pane, Zone)>,
+}
+
+impl App {
+    /// The session being dragged onto the groups: a tab, or a rail row.
+    pub(crate) fn dragged(&self) -> Option<&SessionKey> {
+        self.tab_drag.tab.as_ref().or(self.rail.drag.sess.as_ref())
+    }
+}
 
 /// Tab and pane messages, `Msg::Pane`.
 #[derive(Debug, Clone)]
 pub enum PaneMsg {
     ShowTerminals,
-    /// bring a group's tab forward (a click on the tab strip)
-    SelectTab(pane_grid::Pane, usize),
+    /// a press on a tab: bring it forward and arm its drag
+    TabPress(pane_grid::Pane, usize),
+    /// the cursor entered / left a group's drop zone while a session is dragged
+    DropHover(pane_grid::Pane, Zone),
+    DropLeave(pane_grid::Pane, Zone),
+    /// released over a drop zone
+    Drop(pane_grid::Pane, Zone),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -26,8 +46,39 @@ impl App {
                 }
                 Task::none()
             }
-            PaneMsg::SelectTab(pane, i) => {
+            PaneMsg::TabPress(pane, i) => {
                 self.ws.activate(pane, i);
+                self.tab_drag.tab = self.ws.focused_key().cloned();
+                Task::none()
+            }
+            PaneMsg::DropHover(pane, zone) => {
+                self.tab_drag.over = Some((pane, zone));
+                Task::none()
+            }
+            PaneMsg::DropLeave(pane, zone) => {
+                // the next zone's enter may come first
+                if self.tab_drag.over == Some((pane, zone)) {
+                    self.tab_drag.over = None;
+                }
+                Task::none()
+            }
+            PaneMsg::Drop(pane, zone) => {
+                let dragged = self.tab_drag.tab.take().or(self.rail.drag.sess.take());
+                self.tab_drag.over = None;
+                self.layout.panel_drag = None;
+                let Some(session) = dragged else {
+                    return Task::none();
+                };
+                let project = match self.ws.terms.get(&session) {
+                    Some(t) => t.project.clone(),
+                    None => match self.find(&session) {
+                        Some((p, _)) => p.key(),
+                        None => return Task::none(),
+                    },
+                };
+                if self.ws.place(&project, &session, pane, zone) {
+                    return self.attached(project, session);
+                }
                 Task::none()
             }
             PaneMsg::CycleTab(d) => {

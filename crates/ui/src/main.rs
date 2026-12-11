@@ -202,6 +202,8 @@ pub struct App {
     pub ws: Workspace,
     /// следующий открытый терминал встанет сплитом рядом с активной панелью
     pending_split: Option<pane_grid::Axis>,
+    /// a tab dragged over the groups
+    pub tab_drag: app::TabDrag,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -268,6 +270,7 @@ impl Default for App {
             states: HashMap::new(),
             ws: Workspace::default(),
             pending_split: None,
+            tab_drag: Default::default(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),

@@ -41,6 +41,8 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         let outline = ring.unwrap_or(if solo { TERM_BG } else { line });
         // a lone pane fills the centre edge to edge: no corners to round
         let radius = if solo { 0.0 } else { R_L };
+        // always stacked, so the terminal keeps its widget state when a drag starts
+        let body = iced::widget::stack![body, drop_zones(app, pane)];
         iced::widget::pane_grid::Content::new(body)
             .title_bar(
                 iced::widget::pane_grid::TitleBar::new(group_head(app, pane, grp, focused))
@@ -69,6 +71,56 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         .height(Length::Fill)
         .style(|_| surface(CANVAS, CANVAS, 0.0))
         .into()
+}
+
+/// While a tab or a rail session is dragged: five zones over a group (VS Code's), the centre
+/// adds a tab, an edge splits; the hovered one shows where the session lands.
+fn drop_zones<'a>(app: &'a App, pane: iced::widget::pane_grid::Pane) -> El<'a> {
+    use crate::workspace::Zone;
+    if app.dragged().is_none() {
+        return space::horizontal().into();
+    }
+    let zone = |z: Zone, w: u16, h: u16| -> El<'a> {
+        iced::widget::mouse_area(
+            container(space::horizontal())
+                .width(Length::FillPortion(w))
+                .height(Length::FillPortion(h)),
+        )
+        .interaction(iced::mouse::Interaction::Grabbing)
+        .on_enter(Msg::Pane(PaneMsg::DropHover(pane, z)))
+        .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, z)))
+        .on_release(Msg::Pane(PaneMsg::Drop(pane, z)))
+        .into()
+    };
+    let zones = iced::widget::column![
+        zone(Zone::Top, 1, 1),
+        row![
+            zone(Zone::Left, 1, 1),
+            zone(Zone::Center, 2, 1),
+            zone(Zone::Right, 1, 1),
+        ]
+        .height(Length::FillPortion(2)),
+        zone(Zone::Bottom, 1, 1),
+    ];
+    let Some((_, over)) = app.tab_drag.over.filter(|(p, _)| *p == pane) else {
+        return zones.into();
+    };
+    // the half (or the whole) the session will take; neutral, like a selection
+    let fill = || {
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fill)
+    };
+    let shade = || -> El<'a> { fill().style(|_| surface(theme::DROP, FG_3, R_L)).into() };
+    let gap = || -> El<'a> { fill().into() };
+    let preview: El = match over {
+        Zone::Center => shade(),
+        Zone::Left => row![shade(), gap()].into(),
+        Zone::Right => row![gap(), shade()].into(),
+        Zone::Top => iced::widget::column![shade(), gap()].into(),
+        Zone::Bottom => iced::widget::column![gap(), shade()].into(),
+    };
+    iced::widget::stack![container(preview).padding(SP1), zones].into()
 }
 
 /// Tab strip height.
@@ -132,7 +184,7 @@ fn group_tab<'a>(
         .height(TAB_H)
         .padding([0.0, SP3])
         .align_y(Alignment::Center);
-    let select = Msg::Pane(PaneMsg::SelectTab(pane, i));
+    let select = Msg::Pane(PaneMsg::TabPress(pane, i));
     let accent = if focused { FG } else { FG_3 };
     // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
     // focused group
