@@ -50,14 +50,44 @@ protoagent/
 
 ## Установка
 
+### Linux (с чистой системы, Ubuntu/Debian)
+
 ```sh
+# 1. Системные пакеты: компилятор, git, заголовки для окна (wayland, xkbcommon)
+sudo apt update
+sudo apt install -y build-essential pkg-config git curl libxkbcommon-dev libwayland-dev
+
+# 2. Rust ≥ 1.89 через rustup
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+
+# 3. Исходники и сборка
+git clone git@github.com:mikeshukshin/protoagent.git   # или https://github.com/mikeshukshin/protoagent.git
+cd protoagent
 ./scripts/install.sh   # release-сборка → ~/.local/bin, ярлык и иконка в ~/.local/share
+
+# 4. ~/.local/bin в PATH (если ещё нет)
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # или ~/.zshrc
 ```
 
-Нужен Rust ≥ 1.89 (`rustup`), на Linux — заголовки `libxkbcommon` и `wayland`
-(Ubuntu: `sudo apt install libxkbcommon-dev libwayland-dev`). `PREFIX` и `XDG_DATA_HOME`
-меняют места установки. Три бинаря ставятся в одну папку: клиенты запускают демон
-`protoagentd`, лежащий рядом с ними.
+Fedora: `sudo dnf install gcc pkg-config git curl libxkbcommon-devel wayland-devel`.
+Arch: `sudo pacman -S base-devel git curl libxkbcommon wayland`.
+
+`PREFIX` и `XDG_DATA_HOME` меняют места установки. Три бинаря ставятся в одну папку:
+клиенты запускают демон `protoagentd`, лежащий рядом с ними. Обновление: `git pull`
+и снова `./scripts/install.sh`.
+
+### Что нужно для работы
+
+- **Агент** — хотя бы один CLI в `PATH`, установленный и залогиненный:
+  [Claude Code](https://docs.anthropic.com/claude-code) (`claude`), Antigravity CLI (`agy`)
+  или [opencode](https://opencode.ai) (`opencode`).
+- **GitHub (по желанию)** — для статусов PR/issue нужен токен; берётся первый найденный:
+  `GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token` ([gh CLI](https://cli.github.com), `gh auth login`)
+  или git credential helper для `github.com`.
+- **Удалённые ноды (по желанию)** — `ssh` с доступом по ключу и protoagent, установленный на ноде.
+
+### Запуск
 
 - **Окно:** `protoagent-ui` или ярлык «protoagent» в меню приложений.
 - **CLI:** `protoagent init` в папке проекта, затем `protoagent new -a claude`,
@@ -71,7 +101,9 @@ protoagent/
 ./scripts/install-macos.sh   # release-сборка → ~/Applications/protoagent.app, CLI → ~/.local/bin
 ```
 
-Нужны Rust и Xcode Command Line Tools (`xcode-select --install`). Бандл подписывается
+Нужны Xcode Command Line Tools (`xcode-select --install`, дают и `git`) и Rust
+(`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`); дальше `git clone` и
+скрипт, как на Linux. Агенты и GitHub — как в разделе «Что нужно для работы». Бандл подписывается
 ad-hoc (`codesign -s -`), иконка собирается встроенными `sips` и `iconutil`. `APPS_DIR` и
 `PREFIX` меняют места установки. Окно — «protoagent» в Launchpad, Spotlight или Finder;
 запущенное не из терминала, оно берёт окружение login-shell (`PATH` с Homebrew и nvm, ключи
