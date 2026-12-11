@@ -31,6 +31,9 @@ pub enum SavedNode {
         /// the pane's node; empty (and absent in ui.json) for the local one
         #[serde(default, skip_serializing_if = "String::is_empty")]
         node: String,
+        /// a feed pane's tool calls opened or closed by hand (`TermScreen::toggled`)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        toggled: Vec<String>,
     },
     Split {
         vertical: bool,

@@ -284,6 +284,11 @@ impl Workspace {
                     path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
                     id: t.map(|t| t.session.id.clone()).unwrap_or_default(),
                     node: t.map(|t| saved_node(&t.session.node)).unwrap_or_default(),
+                    toggled: t.map_or_else(Vec::new, |t| {
+                        let mut v: Vec<String> = t.toggled.iter().cloned().collect();
+                        v.sort();
+                        v
+                    }),
                 }
             }
             pane_grid::Node::Split {
@@ -332,7 +337,12 @@ impl Workspace {
         opened: &mut Vec<(ProjectKey, SessionKey)>,
     ) -> Option<Configuration<SessionKey>> {
         match node {
-            SavedNode::Pane { path, id, node } => {
+            SavedNode::Pane {
+                path,
+                id,
+                node,
+                toggled,
+            } => {
                 let node = if node.is_empty() {
                     NodeId::local()
                 } else {
@@ -349,10 +359,9 @@ impl Workspace {
                 if self.terms.contains_key(&session) {
                     return None;
                 }
-                self.terms.insert(
-                    session.clone(),
-                    TermScreen::new(project.clone(), session.clone()),
-                );
+                let mut t = TermScreen::new(project.clone(), session.clone());
+                t.toggled = toggled.iter().cloned().collect();
+                self.terms.insert(session.clone(), t);
                 opened.push((project, session.clone()));
                 Some(Configuration::Pane(session))
             }
@@ -415,6 +424,11 @@ mod tests {
         assert!(ws.terms[&a].shared.lock().unwrap().focused);
         assert!(!ws.terms[&b].shared.lock().unwrap().focused);
 
+        ws.terms
+            .get_mut(&a)
+            .unwrap()
+            .toggled
+            .insert("tool-1".into());
         let saved = ws.save();
         // ui.json keeps the (path, id) panes of before the keys
         assert_eq!(
@@ -426,6 +440,7 @@ mod tests {
         assert_eq!(opened, [(p.clone(), a.clone()), (p.clone(), b.clone())]);
         assert_eq!(back.tabs.len(), 1, "c удалено — вкладка пропала");
         assert_eq!(back.focused_key(), Some(&a));
+        assert!(back.terms[&a].toggled.contains("tool-1"), "folds come back");
         assert_eq!(back.save(), saved[..1]);
 
         // open beside: a session of another tab moves into the active one, terminal kept

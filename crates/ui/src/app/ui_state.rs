@@ -124,6 +124,7 @@ impl App {
                         path: path.clone(),
                         id: id.clone(),
                         node: String::new(),
+                        toggled: Vec::new(),
                     },
                     focus: id.clone(),
                     focus_node: String::new(),
