@@ -44,6 +44,14 @@ impl Manager {
                     other.name
                 );
             }
+            drop(sessions);
+            // the same conversation open outside the daemon (a terminal, an IDE)
+            if let Some(host) = protoagent_core::detect::live_sessions()
+                .get(&session_id)
+                .filter(|h| h.as_str() != "protoagent")
+            {
+                anyhow::bail!("agent session {session_id} is already open in {host}");
+            }
         }
 
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
