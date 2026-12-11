@@ -24,7 +24,13 @@ const OPENED: usize = 500;
 
 /// A headless Claude session's pane body.
 /// `busy`: the turn runs or waits on a question, so Stop is offered.
-pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
+/// `caps`: what the session's agent offers; Stop and the model and mode pickers need its
+/// control requests.
+pub(crate) fn feed_pane<'a>(
+    pane: &'a TermScreen,
+    busy: bool,
+    caps: &protoagent_core::agent::AgentCaps,
+) -> El<'a> {
     let key = &pane.session;
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let (items, facts): (Vec<El>, _) = {
@@ -85,7 +91,7 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
             .padding(SP2),
         btn("Send", Kind::Primary, true, None, send),
     ]
-    .push(busy.then(|| {
+    .push((busy && caps.control_requests).then(|| {
         let stop = Msg::Term(TermMsg::FeedStop(key.clone()));
         let label = if pane.stopping { "Stopping…" } else { "Stop" };
         btn(label, Kind::Normal, true, None, stop)
@@ -93,7 +99,7 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     .spacing(SP2)
     .padding(SP2)
     .align_y(Alignment::Center);
-    iced::widget::column![list, header(pane, facts), input].into()
+    iced::widget::column![list, header(pane, facts, caps.control_requests), input].into()
 }
 
 /// Whether the agent took a message sent when the feed had `at` items: its echo came since.
@@ -121,6 +127,7 @@ const MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
 fn header<'a>(
     pane: &TermScreen,
     (model, mode, used, window): (String, String, u64, u64),
+    controls: bool,
 ) -> El<'a> {
     let key = &pane.session;
     let current = pane.model.clone().unwrap_or(model);
@@ -173,7 +180,10 @@ fn header<'a>(
             FG_3,
         )
     });
-    row![models, modes, space::horizontal()]
+    let pickers = controls.then(|| row![models, modes].spacing(SP2));
+    row![]
+        .push(pickers)
+        .push(space::horizontal())
         .push(context)
         .spacing(SP2)
         .padding([0.0, SP2])

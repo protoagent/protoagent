@@ -110,3 +110,53 @@ fn a_real_headless_claude_answers() {
     assert_eq!(info.exit_code, 0, "stopped by end of input");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The real agy CLI: its feed shows the first message (agy does not echo it: the daemon does),
+/// the streamed answer and the turn's end. Needs a logged-in `agy` on PATH:
+/// `cargo test -p protoagent-daemon --test headless -- --ignored real_headless_agy`.
+#[test]
+#[ignore]
+fn a_real_headless_agy_answers() {
+    let home = common::temp_home("pa-headless-agy");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let proj = home.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let wd = proj.to_str().unwrap().to_string();
+    let mut conn = Connection::connect_to(&sock).unwrap();
+    let spec = NewAssignment {
+        name: "live".into(),
+        agent: "agy".into(),
+        prompt: "Reply with the single word: pong".into(),
+        headless: true,
+        ..Default::default()
+    };
+    let a = new_assignment(&mut conn, &wd, spec, true, None).unwrap();
+    let log = protoagent_core::paths::logs_dir(&home).join(format!("{}.log", a.id));
+    let text = || std::fs::read_to_string(&log).unwrap_or_default();
+    common::wait_for("a result event", Duration::from_secs(120), || {
+        text().contains(r#""event":"result""#) || text().contains(r#""event": "result""#)
+    });
+    let feed = protoagent_core::feed::Feed::from_lines(text().lines());
+    use protoagent_core::feed::Item;
+    assert!(
+        matches!(feed.items.first(), Some(Item::User { text, .. }) if text.contains("pong")),
+        "the first message leads the feed: {:?}",
+        feed.items
+    );
+    assert!(
+        feed.items
+            .iter()
+            .any(|i| matches!(i, Item::Text { text } if text.to_lowercase().contains("pong"))),
+        "no answer: {:?}",
+        feed.items
+    );
+    assert!(matches!(
+        feed.items.last(),
+        Some(Item::TurnEnd { error: None, .. })
+    ));
+    conn.call_stop(&a.id).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

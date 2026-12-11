@@ -90,6 +90,12 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedSend(session) => {
+                // each agent reads its own message line (`AgentKind::headless_user_message`)
+                let kind = self
+                    .find(&session)
+                    .map_or(protoagent_core::agent::AgentKind::Claude, |(_, a)| {
+                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                    });
                 let Some(t) = self.ws.terms.get_mut(&session) else {
                     return Task::none();
                 };
@@ -101,8 +107,7 @@ impl App {
                         .retain(|(q, at)| !crate::views::feed::echoed(&f.feed().items, q, *at));
                     t.queued.push((text.clone(), f.feed().items.len()));
                     drop(f);
-                    let line =
-                        protoagent_core::agent::AgentKind::Claude.headless_user_message(&text);
+                    let line = kind.headless_user_message(&text);
                     term_cmd(&session, TermCmd::Send(line.into_bytes()));
                 }
                 Task::none()

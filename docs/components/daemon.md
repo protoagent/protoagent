@@ -86,7 +86,11 @@ pipes, stderr — в `logs/<имя>.stderr`; у Claude ещё
 `HeadlessStreamScanner` (`reader.rs`) на лету перехватывает `init` (`conversation_id` у `agy` /
 `session_id` у Claude → сразу пишет `agent_session_id` в `Session` и задание без ожидания
 discovery) и события начала/конца хода (`Event::Submit` / `Event::TurnEnd` в `turn.rs`).
-`Request::Input` пишет в stdin. Разрешения: у Claude `--permission-prompt-tool stdio`, вопрос
+`Request::Input` пишет в stdin. Агент без эха своих входных строк (`AgentCaps::echoes_input` = false,
+сейчас `agy`) получает эхо от демона: `Session::queue_echo` копит строку, `record_output` вставляет её
+только на границе строки, перед следующим выводом агента (и первое сообщение задания тоже).
+Управляющие запросы (`Request::Control`) — только при `AgentCaps::control_requests` (Claude).
+Разрешения: у Claude `--permission-prompt-tool stdio`, вопрос
 `can_use_tool` кладёт `request_id` в `Session::asks` и даёт `Event::Prompt` в `turn.rs` (сессия
 ждёт); `Request::AnswerPermission` пишет ответ CLI (`allow`/`deny`, объект как есть) в stdin одним
 `control_response` и снимает ожидание — ровно один раз, на отменённый (`control_cancel_request`)

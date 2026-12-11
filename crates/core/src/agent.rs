@@ -71,6 +71,13 @@ pub struct AgentCaps {
     pub movable: bool,
     /// Whether the agent reports turns natively via OSC 7501.
     pub osc7501_turns: bool,
+    /// Headless: the CLI writes the user's messages back to stdout (Claude's
+    /// `--replay-user-messages`). Without it the daemon echoes them into the session's output,
+    /// so the feed shows them and a replay of the log has them.
+    pub echoes_input: bool,
+    /// Headless: the CLI takes `control_request`s on stdin (interrupt, model, permission mode,
+    /// `rewind_files`); the feed offers Stop, the pickers, Undo files and Fork only then.
+    pub control_requests: bool,
 }
 
 const CLAUDE_CAPS: AgentCaps = AgentCaps {
@@ -91,6 +98,8 @@ const CLAUDE_CAPS: AgentCaps = AgentCaps {
     pipeline_allowed_tools: true,
     has_transcript: true,
     movable: true,
+    echoes_input: true,
+    control_requests: true,
     osc7501_turns: false,
 };
 
@@ -112,6 +121,8 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     pipeline_allowed_tools: false,
     has_transcript: true,
     movable: true,
+    echoes_input: false,
+    control_requests: false,
     osc7501_turns: true,
 };
 
@@ -129,6 +140,8 @@ const OPENCODE_CAPS: AgentCaps = AgentCaps {
     pipeline_allowed_tools: false,
     has_transcript: false,
     movable: false,
+    echoes_input: false,
+    control_requests: false,
     osc7501_turns: false,
 };
 
@@ -146,6 +159,8 @@ const GENERIC_CAPS: AgentCaps = AgentCaps {
     pipeline_allowed_tools: false,
     has_transcript: false,
     movable: false,
+    echoes_input: false,
+    control_requests: false,
     osc7501_turns: false,
 };
 

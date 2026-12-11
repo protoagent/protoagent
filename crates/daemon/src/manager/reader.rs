@@ -37,9 +37,21 @@ impl Session {
         // хвост и подписывается атомарно — без дыр и дублей
         let mut log = self.log.lock().unwrap();
         if self.headless {
+            // the user's lines the agent does not echo go in before its next whole line
+            if self.at_line_start.load(Ordering::Relaxed) {
+                let echo = std::mem::take(&mut *self.echo.lock().unwrap());
+                if !echo.is_empty() {
+                    log.append(&echo);
+                    self.feed_output(&echo);
+                    self.hub.broadcast_output(&echo);
+                }
+            }
             log.append(data);
             self.feed_output(data);
             self.hub.broadcast_output(data);
+            if let Some(&last) = data.last() {
+                self.at_line_start.store(last == b'\n', Ordering::Relaxed);
+            }
             return false;
         }
         // before the append: a pending screen is built from the tail,
@@ -464,6 +476,39 @@ mod tests {
         let mut ex = Extractor::load(path, &cfg).unwrap();
         scan_history(&mut ex, &log);
         assert_eq!(ex.artifacts().len(), 1, "second start rescanned the log");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The user's line to an agent that does not echo it goes into the output before the
+    /// agent's next whole line, never inside a line; Claude echoes itself, so nothing is added.
+    #[test]
+    fn an_unechoed_input_goes_in_at_a_line_boundary() {
+        let home = temp("echo");
+        let info = SessionInfo {
+            workdir: home.display().to_string(),
+            ..Default::default()
+        };
+        let s = Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Agy,
+            ..Session::new("a", "agy", "agy", info.clone(), None, &home)
+        };
+        s.record_output(b"{\"event\":\"in");
+        s.queue_echo(b"{\"event\":\"user\"}\n");
+        s.record_output(b"it\"}\n");
+        s.record_output(b"{\"event\":\"step_update\"}\n");
+        let log = s.log.lock().unwrap().tail(4096);
+        assert_eq!(
+            String::from_utf8_lossy(&log),
+            "{\"event\":\"init\"}\n{\"event\":\"user\"}\n{\"event\":\"step_update\"}\n"
+        );
+        let claude = Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Claude,
+            ..Session::new("c", "claude", "claude", info, None, &home)
+        };
+        claude.queue_echo(b"x\n");
+        assert!(claude.echo.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 

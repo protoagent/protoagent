@@ -129,6 +129,7 @@ impl Manager {
         let session = Arc::new(Session {
             detect_dir: profile.detect.dir.clone(),
             headless,
+            kind: protoagent_core::agent::AgentKind::for_profile(profile),
             ..Session::new(
                 name,
                 &profile.name,
@@ -139,6 +140,10 @@ impl Manager {
             )
         });
 
+        // queued before the reader starts: the first message comes before any output
+        if let Some(line) = &first_input {
+            session.queue_echo(line.as_bytes());
+        }
         if let Some(child) = session.child.lock().unwrap().as_ref() {
             if let Err(e) = self.spawn_reader(&session, child, profile) {
                 // nothing would drain its PTY and the session is not registered: stop the agent
