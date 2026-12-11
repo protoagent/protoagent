@@ -97,7 +97,8 @@ Synchronized output (DEC 2026): BSU…ESU применяется целиком;
 
 ## Лента headless-сессии
 
-Панель headless-сессии Claude (`App::shows_feed`: `Assignment.headless` и агент Claude) рисует
+Панель headless-сессии (`App::shows_feed`: `Assignment.headless` и `AgentCaps::headless` — Claude
+и `agy`; у каждого свой диалект разбора в `core::feed`, у agy — `feed/agy.rs`) рисует
 `views/feed.rs` вместо сетки. Байты идут тем же воркером; `TermShared::feed` (свой mutex, разбор не держит замок сетки) собирает из целых
 строк, начинающихся с `{`, `core::feed::Feed` через `core::feed::Stream` (тот же разбор, что в
 демоне; `reset` очищает её вместе с сеткой). Пока сессия неизвестна, кормятся и лента, и сетка;

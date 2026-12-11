@@ -1,6 +1,9 @@
-//! The feed of a headless Claude session: its stream-json output (one event per line, as the
-//! session log keeps it) folded into items a UI shows. One pure function serves the live
-//! stream and a log reread after a restart, so an item looks the same in both.
+//! The feed of a headless session: its agent's stream-json output (one event per line, as the
+//! session log keeps it; Claude's dialect here, agy's in `agy`) folded into items a UI shows.
+//! One pure function serves the live stream and a log reread after a restart, so an item
+//! looks the same in both.
+
+mod agy;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -200,6 +203,11 @@ impl Feed {
         let Ok(ev) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        // agy's events name themselves with a string `event` (Claude's `stream_event` nests
+        // an object there): each CLI's dialect is its own module
+        if ev["event"].is_string() {
+            return agy::apply(self, &ev, line);
+        }
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         match ev["type"].as_str().unwrap_or_default() {
             "user" => match &ev["message"]["content"] {

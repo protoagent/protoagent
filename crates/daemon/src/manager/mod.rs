@@ -414,6 +414,10 @@ impl Manager {
         );
         let (s, child) = self.running_child(name)?;
         anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        anyhow::ensure!(
+            s.kind.caps().control_requests,
+            "agent of \"{name}\" takes no control requests"
+        );
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = format!("pa-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = std::sync::mpsc::channel();

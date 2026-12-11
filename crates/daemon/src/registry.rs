@@ -73,6 +73,13 @@ pub struct Session {
     pub detect_dir: String,
     /// headless stream-json session over pipes: output is NDJSON, not VT100 terminal bytes
     pub headless: bool,
+    /// the agent family, for its capabilities (`AgentCaps`); spawn sets it from the profile
+    pub kind: protoagent_core::agent::AgentKind,
+    /// headless input lines to echo into the output for an agent that does not echo them
+    /// (`AgentCaps::echoes_input`); `record_output` writes them at the next line boundary
+    pub echo: Mutex<Vec<u8>>,
+    /// the output so far ends with a whole line: an echo may go in without splitting one
+    pub at_line_start: AtomicBool,
     /// `can_use_tool` request ids the headless agent waits on: each is answered once, and a
     /// cancelled one is not answered at all
     pub asks: Mutex<std::collections::BTreeSet<String>>,
@@ -174,6 +181,9 @@ impl Session {
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
             headless: false,
+            kind: protoagent_core::agent::AgentKind::from_name(profile_name),
+            echo: Mutex::default(),
+            at_line_start: AtomicBool::new(true),
         }
     }
 
@@ -210,6 +220,13 @@ impl Session {
     /// Input from the user answers a waiting agent, except focus reports (`CSI I` / `CSI O`)
     /// and SGR mouse wheel/motion reports: the terminal sends those when its pane gains focus
     /// or the pointer scrolls over it, nobody answered anything. Clicks still count.
+    /// Headless input written to the agent: kept for the output if the agent will not echo it.
+    pub fn queue_echo(&self, data: &[u8]) {
+        if self.headless && !self.kind.caps().echoes_input {
+            self.echo.lock().unwrap().extend_from_slice(data);
+        }
+    }
+
     pub fn user_input(&self, data: &[u8]) -> bool {
         let mut rest = data;
         while let Some(r) = rest

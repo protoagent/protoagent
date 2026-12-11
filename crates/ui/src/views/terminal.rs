@@ -292,7 +292,13 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
                 crate::data::SessionState::Running | crate::data::SessionState::Waiting
             )
         });
-        let body = super::feed::feed_pane(t, busy);
+        let caps = app
+            .find(&t.session)
+            .map_or(protoagent_core::agent::AgentKind::Generic, |(_, a)| {
+                protoagent_core::agent::AgentKind::from_name(&a.agent)
+            })
+            .caps();
+        let body = super::feed::feed_pane(t, busy, caps);
         return match super::fleet::hold(app, &t.session.node) {
             Some(h) => iced::widget::stack![body, h].into(),
             None => body,

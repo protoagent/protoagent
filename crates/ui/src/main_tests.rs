@@ -925,7 +925,7 @@ mod snapshots {
         check_el(
             "feed-pane",
             (900.0, 1400.0),
-            views::feed::feed_pane(&t, true),
+            views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
         );
     }
 

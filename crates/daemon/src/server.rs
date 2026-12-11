@@ -809,6 +809,7 @@ fn spawn_input(
                         if child.write(&payload).is_err() {
                             return;
                         }
+                        session_for_input.queue_echo(&payload);
                         if session_for_input.user_input(&payload) {
                             reg.notify();
                         }
