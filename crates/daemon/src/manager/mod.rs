@@ -381,10 +381,8 @@ impl Manager {
         request_id: &str,
         response: serde_json::Value,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(response["behavior"].as_str(), Some("allow" | "deny")),
-            "a permission answer needs \"behavior\": \"allow\" or \"deny\""
-        );
+        serde_json::from_value::<protoagent_core::feed::Answer>(response.clone())
+            .map_err(|e| anyhow::anyhow!("not a permission answer: {e}"))?;
         let (s, child) = self.running_child(name)?;
         anyhow::ensure!(
             s.asks.lock().unwrap().remove(request_id),

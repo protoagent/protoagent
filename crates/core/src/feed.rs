@@ -48,6 +48,70 @@ pub enum Item {
     Unknown(String),
 }
 
+/// An answer to a `can_use_tool` question. It serializes to the CLI's own shape, which is
+/// what `Request::AnswerPermission` carries, so a new kind of answer is one variant here.
+///
+/// ```
+/// use protoagent_core::feed::Answer;
+/// let stop = serde_json::to_value(Answer::stop()).unwrap();
+/// assert_eq!(stop["behavior"], "deny");
+/// assert_eq!(stop["interrupt"], true);
+/// let allow = Answer::Allow { input: serde_json::json!({"a": 1}), save: None };
+/// assert_eq!(
+///     serde_json::to_value(&allow).unwrap(),
+///     serde_json::json!({"behavior": "allow", "updatedInput": {"a": 1}})
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "behavior", rename_all = "lowercase")]
+pub enum Answer {
+    /// Run the tool with `input` (the proposed one, or the user's edit of it); `save` echoes
+    /// the CLI's `permission_suggestions` to stop it asking again ("Always").
+    Allow {
+        #[serde(rename = "updatedInput")]
+        input: Value,
+        #[serde(
+            rename = "updatedPermissions",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        save: Option<Value>,
+    },
+    /// Do not run it; Claude reads `message`. `interrupt` also ends the turn.
+    Deny {
+        message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupt: bool,
+    },
+}
+
+impl Answer {
+    /// A plain refusal, or one that tells Claude what to do instead when `message` has text.
+    pub fn deny(message: &str) -> Self {
+        let message = match message.trim() {
+            "" => "The user denied this tool use.",
+            m => m,
+        };
+        Self::Deny {
+            message: message.to_string(),
+            interrupt: false,
+        }
+    }
+
+    /// A refusal that also stops the turn.
+    pub fn stop() -> Self {
+        Self::Deny {
+            message: "The user stopped the turn.".into(),
+            interrupt: true,
+        }
+    }
+
+    /// The CLI's object, for the wire.
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).expect("an Answer is plain JSON")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionState {
     Pending,
