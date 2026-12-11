@@ -1174,6 +1174,16 @@ fn launch_body<'a>(
             ),
         ));
     }
+    if crate::persist::is_claude(agent) {
+        c = c.push(field(
+            "Settings",
+            chips(
+                &[("all", "User, project, local"), ("none", "None: no hooks or plugins")],
+                if launch.no_settings { "none" } else { "all" },
+                |o, v| o.no_settings = v == "none",
+            ),
+        ));
+    }
     let mem = launch.mem_max.trim();
     let mut limit = column![entry("no limit", &launch.mem_max, |o, v| o.mem_max = v)].spacing(SP1);
     if !mem.is_empty() && !protoagent_core::budgets::parse_size(mem).is_some_and(|b| b > 0) {
