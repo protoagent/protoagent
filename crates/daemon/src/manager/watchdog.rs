@@ -138,9 +138,20 @@ impl Manager {
                             let mut info = s.info.lock().unwrap();
                             info.shmem_kb = u.shmem_kb;
                             info.scope = scope.map(|p| p.display().to_string()).unwrap_or_default();
+                            let kind =
+                                protoagent_core::agent::AgentKind::from_name(&s.profile_name);
                             // обход дерева дорогой — раз в 10 с и без блокировок
                             if tick % 10 == 0 && !info.agent_session_id.is_empty() {
-                                tmp_jobs.push((Arc::clone(s), claude_tmp_dir(&info)));
+                                let tmp = match kind {
+                                    protoagent_core::agent::AgentKind::Agy => {
+                                        protoagent_core::detect::agy_data_dir_from_db(&s.detect_dir)
+                                            .join("brain")
+                                            .join(&info.agent_session_id)
+                                            .join("scratch")
+                                    }
+                                    _ => claude_tmp_dir(&info),
+                                };
+                                tmp_jobs.push((Arc::clone(s), tmp));
                             }
                             // a worktree may hold a build dir: walk it once a minute
                             if tick % 60 == 0 && !info.cwd.is_empty() {
@@ -148,15 +159,21 @@ impl Manager {
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                let kind =
-                                    protoagent_core::agent::AgentKind::from_name(&s.profile_name);
                                 match kind {
                                     protoagent_core::agent::AgentKind::Agy => {
-                                        let t = protoagent_core::paths::agy_transcript_path(
-                                            &info.agent_session_id,
-                                        );
-                                        sub_agy_jobs
-                                            .push((Arc::clone(s), info.agent_session_id.clone()));
+                                        let data_dir =
+                                            protoagent_core::detect::agy_data_dir_from_db(
+                                                &s.detect_dir,
+                                            );
+                                        let t = data_dir
+                                            .join("brain")
+                                            .join(&info.agent_session_id)
+                                            .join(".system_generated/logs/transcript.jsonl");
+                                        sub_agy_jobs.push((
+                                            Arc::clone(s),
+                                            data_dir.join("conversation_summaries.db"),
+                                            info.agent_session_id.clone(),
+                                        ));
                                         art_jobs.push((
                                             Arc::clone(s),
                                             t.clone(),
@@ -228,21 +245,17 @@ impl Manager {
                             badge_changed = true;
                         }
                     }
-                    if !sub_agy_jobs.is_empty() {
-                        let db = protoagent_core::paths::agy_summaries_db_path();
-                        let db_str = db.to_string_lossy();
-                        for (s, parent_id) in sub_agy_jobs {
-                            let (total, active) = protoagent_core::detect::agy_subagent_counts(
-                                &db_str,
-                                &parent_id,
-                                Duration::from_secs(10),
-                            );
-                            let mut info = s.info.lock().unwrap();
-                            if info.subagents_total != total || info.subagents_active != active {
-                                info.subagents_total = total;
-                                info.subagents_active = active;
-                                badge_changed = true;
-                            }
+                    for (s, db, parent_id) in sub_agy_jobs {
+                        let (total, active) = protoagent_core::detect::agy_subagent_counts(
+                            &db.to_string_lossy(),
+                            &parent_id,
+                            Duration::from_secs(10),
+                        );
+                        let mut info = s.info.lock().unwrap();
+                        if info.subagents_total != total || info.subagents_active != active {
+                            info.subagents_total = total;
+                            info.subagents_active = active;
+                            badge_changed = true;
                         }
                     }
                     // links and PRs come from the transcript, which no PTY read announces: the

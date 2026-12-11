@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use crate::profiles::{DetectKind, Profile};
 
+pub(crate) use agy::strip_agy_env;
 pub use agy::{
     agy_custom_agents, agy_data_dir_from_db, agy_export_summary, agy_import_summary,
     agy_models_stale, agy_snapshot_db, agy_subagent_counts, agy_subagents, agy_summary_text,

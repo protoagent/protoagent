@@ -43,6 +43,22 @@ fn extract_user_request(content: &str) -> &str {
     content.trim()
 }
 
+fn pr_from_cmd(cmd: &str, content: &str) -> Option<(u64, String, String)> {
+    let action = if cmd.contains("gh pr create") {
+        "created"
+    } else if cmd.contains("gh pr merge") {
+        "merged"
+    } else {
+        return None;
+    };
+    let url = content
+        .split_whitespace()
+        .find(|w| w.starts_with("https://github.com/") && w.contains("/pull/"))?;
+    let url = url.trim_end_matches(['.', ',', ';', ')', '"', '\'']);
+    let number: u64 = url.rsplit('/').next()?.parse().ok()?;
+    Some((number, url.to_string(), action.to_string()))
+}
+
 pub(crate) fn parse_exit_code(content: &str) -> Option<i32> {
     for line in content.lines() {
         if let Some(rest) = line.trim().strip_prefix("Command exited with code ") {
@@ -120,7 +136,7 @@ pub fn read(data: &str) -> Activity {
     let mut latest_context = 0u64;
 
     // Pending tool steps waiting for their corresponding `GENERIC` result step.
-    let mut pending_cmds: Vec<(usize, usize, String)> = Vec::new();
+    let mut pending_cmds: Vec<(usize, usize, String, String)> = Vec::new();
     let mut pending_asks: Vec<(usize, usize)> = Vec::new();
 
     for line in data.lines() {
@@ -153,12 +169,14 @@ pub fn read(data: &str) -> Activity {
                 last_at.push(at);
             }
             Some("PLANNER_RESPONSE") => {
-                let input = v["input_tokens"].as_u64().unwrap_or(0)
-                    + v["cache_read_tokens"].as_u64().unwrap_or(0);
+                let uncached = v["input_tokens"].as_u64().unwrap_or(0);
+                let cache_read = v["cache_read_tokens"].as_u64().unwrap_or(0);
+                let input = uncached + cache_read;
                 let output = v["output_tokens"].as_u64().unwrap_or(0);
                 let model = v["model"].as_str().unwrap_or_default();
                 if input > 0 || output > 0 {
-                    usage.input += input;
+                    usage.input += uncached;
+                    usage.cache_read += cache_read;
                     usage.output += output;
                     latest_context = input;
                     if !model.is_empty() {
@@ -222,7 +240,7 @@ pub fn read(data: &str) -> Activity {
                                     secs: None,
                                     failed: false,
                                 });
-                                pending_cmds.push((turn_idx, step_idx, at.clone()));
+                                pending_cmds.push((turn_idx, step_idx, at.clone(), cmd));
                             }
                             "ask_question" => {
                                 let q = first_question_text(args);
@@ -274,7 +292,7 @@ pub fn read(data: &str) -> Activity {
                 }
                 let content = v["content"].as_str().unwrap_or_default();
                 if let Some(code) = parse_exit_code(content) {
-                    if let Some((ti, si, started)) = pending_cmds.first().cloned() {
+                    if let Some((ti, si, started, cmd)) = pending_cmds.first().cloned() {
                         pending_cmds.remove(0);
                         if let Some(Step::Command { secs, failed, .. }) =
                             turns.get_mut(ti).and_then(|t| t.steps.get_mut(si))
@@ -285,6 +303,23 @@ pub fn read(data: &str) -> Activity {
                                 _ => Some(0),
                             };
                         }
+                        if code == 0 {
+                            if let Some((number, url, action)) = pr_from_cmd(&cmd, content) {
+                                if let Some(turn) = turns.get_mut(ti) {
+                                    turn.steps.push(Step::Pr {
+                                        number,
+                                        url,
+                                        action,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if content.contains("Tool is running as a background task")
+                    || content.contains("Encountered error in tool execution")
+                {
+                    if !pending_cmds.is_empty() {
+                        pending_cmds.remove(0);
                     }
                 } else if content.contains("\nA1: ") || content.starts_with("A1: ") {
                     if let Some((ti, si)) = pending_asks.first().copied() {
@@ -467,7 +502,8 @@ mod tests {
         let feed = read(&data);
         assert_eq!(feed.turns.len(), 1);
         assert_eq!(feed.model, "gemini-4-neon-medium");
-        assert_eq!(feed.usage.input, 3500);
+        assert_eq!(feed.usage.input, 3000);
+        assert_eq!(feed.usage.cache_read, 500);
         assert_eq!(feed.usage.output, 300);
         assert_eq!(feed.context, 2000);
 
@@ -555,5 +591,43 @@ mod tests {
         assert!(subs[0].finished);
         assert_eq!(subagent_transcript_paths(&parent_tr), vec![child_tr]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_command_does_not_shift_queue_and_gh_pr_emits_step() {
+        let data = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-29T05:00:00Z","content":"<USER_REQUEST>\nship\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\""}}]}"#,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-11-29T05:00:02Z","content":"Tool is running as a background task with task id: t1"}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:03Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh pr create --title x\""}}]}"#,
+            r#"{"step_index":4,"type":"GENERIC","created_at":"2026-11-29T05:00:05Z","content":"Command exited with code 0.\nhttps://github.com/acme/app/pull/77\n"}"#,
+        ]
+        .join("\n");
+        let feed = read(&data);
+        let steps = &feed.turns[0].steps;
+        assert_eq!(
+            steps[0],
+            Step::Command {
+                text: "cargo test".into(),
+                secs: None,
+                failed: false,
+            }
+        );
+        assert_eq!(
+            steps[1],
+            Step::Command {
+                text: "gh pr create --title x".into(),
+                secs: Some(2),
+                failed: false,
+            }
+        );
+        assert_eq!(
+            steps[2],
+            Step::Pr {
+                number: 77,
+                url: "https://github.com/acme/app/pull/77".into(),
+                action: "created".into(),
+            }
+        );
     }
 }

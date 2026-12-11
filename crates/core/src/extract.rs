@@ -1126,6 +1126,10 @@ impl Scan {
                                 self.shell(&cmd, "", content, code != 0, &ts);
                                 continue;
                             }
+                        } else if content.contains("Tool is running as a background task")
+                            || content.contains("Encountered error in tool execution")
+                        {
+                            let _ = st.agy_cmds.pop_front();
                         }
                         self.pushed(content, &ts);
                     }
