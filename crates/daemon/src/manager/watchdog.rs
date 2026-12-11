@@ -8,55 +8,65 @@ use std::sync::atomic::AtomicU64;
 impl Manager {
     /// Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
     /// Блокирующий: спит, пока кто-то не завершится (опрос будил демон 50 раз/с впустую).
+    /// One thread per process, whatever the number of Managers: a wait on any child takes
+    /// the children of all of them, so each exit goes to every registered registry (the one
+    /// whose session it was finds its pid; the others keep an unused code until pruning).
     pub(super) fn spawn_reaper(&self) {
-        let reg = self.reg.clone();
-        std::thread::Builder::new()
-            .name("reaper".into())
-            .spawn(move || {
-                use nix::sys::wait::{waitpid, WaitStatus};
-                use nix::unistd::Pid;
-                loop {
-                    // Peek without reaping; children of `protoagent_sys::spawn_own` are left to
-                    // their own wait (the peek would see them again until then).
-                    let exited = match protoagent_sys::peek_exited() {
-                        Ok(Some(pid)) if protoagent_sys::wait_if_own(pid) => None,
-                        Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
-                            Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
-                            Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),
-                            _ => None,
-                        },
-                        Ok(None) => None,
-                        // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
-                        // 500 ms < the reader's 1500 ms wait for the code (`Registry::wait_exit`)
-                        Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
-                            std::thread::sleep(Duration::from_millis(500));
-                            None
+        static REGISTRIES: Mutex<Vec<Registry>> = Mutex::new(Vec::new());
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        REGISTRIES.lock().unwrap().push(self.reg.clone());
+        STARTED.call_once(|| {
+            std::thread::Builder::new()
+                .name("reaper".into())
+                .spawn(move || {
+                    use nix::sys::wait::{waitpid, WaitStatus};
+                    use nix::unistd::Pid;
+                    loop {
+                        // Peek without reaping; children of `protoagent_sys::spawn_own` are left to
+                        // their own wait (the peek would see them again until then).
+                        let exited = match protoagent_sys::peek_exited() {
+                            Ok(Some(pid)) if protoagent_sys::wait_if_own(pid) => None,
+                            Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
+                                Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
+                                Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),
+                                _ => None,
+                            },
+                            Ok(None) => None,
+                            // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
+                            // 500 ms < the reader's 1500 ms wait for the code (`Registry::wait_exit`)
+                            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                                std::thread::sleep(Duration::from_millis(500));
+                                None
+                            }
+                            Err(_) => None,
+                        };
+                        let Some((pid, code)) = exited else { continue };
+                        let registries = REGISTRIES.lock().unwrap().clone();
+                        for reg in registries {
+                            reg.record_exit(pid.as_raw(), code);
+                            // The session leader is gone but its children may still hold the PTY open
+                            // (those that ignore SIGHUP: MCP and dev servers): the reader never sees
+                            // EOF and the session would stay "running" forever. Same as stop():
+                            // SIGTERM the group, SIGKILL whatever is left a second later.
+                            let leader = reg.sessions.lock().unwrap().values().find_map(|s| {
+                                s.child
+                                    .lock()
+                                    .unwrap()
+                                    .clone()
+                                    .filter(|c| c.pid == pid.as_raw())
+                            });
+                            if let Some(child) = leader {
+                                child.terminate();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(Duration::from_secs(1));
+                                    child.kill();
+                                });
+                            }
                         }
-                        Err(_) => None,
-                    };
-                    let Some((pid, code)) = exited else { continue };
-                    reg.record_exit(pid.as_raw(), code);
-                    // The session leader is gone but its children may still hold the PTY open
-                    // (those that ignore SIGHUP: MCP and dev servers): the reader never sees
-                    // EOF and the session would stay "running" forever. Same as stop():
-                    // SIGTERM the group, SIGKILL whatever is left a second later.
-                    let leader = reg.sessions.lock().unwrap().values().find_map(|s| {
-                        s.child
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .filter(|c| c.pid == pid.as_raw())
-                    });
-                    if let Some(child) = leader {
-                        child.terminate();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_secs(1));
-                            child.kill();
-                        });
                     }
-                }
-            })
-            .ok();
+                })
+                .ok();
+        });
     }
 
     /// Watchdog: пики памяти, prune exits.
