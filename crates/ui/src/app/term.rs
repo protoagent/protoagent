@@ -31,6 +31,9 @@ pub enum TermMsg {
     FeedAnswer(SessionKey, String, serde_json::Value),
     /// deny a question with the message line's text as what Claude should do instead
     FeedDenyWith(SessionKey, String),
+    /// an AskUserQuestion option clicked: request id, question, label, whether several may be
+    /// picked (a click then toggles it; otherwise it replaces the pick)
+    FeedPick(SessionKey, String, String, String, bool),
     /// the daemon took the answer, or why not (the buttons come back)
     FeedAnswered(SessionKey, String, Result<(), String>),
     /// Stop in the feed: the headless agent's current turn ends, the session stays
@@ -245,6 +248,25 @@ impl App {
                         t.answered.remove(&request_id);
                     }
                     self.push_event(&format!("error: answer: {e}"), Some(session));
+                }
+                Task::none()
+            }
+            TermMsg::FeedPick(session, request_id, question, label, multi) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    let chosen = t
+                        .picks
+                        .entry(request_id)
+                        .or_default()
+                        .entry(question)
+                        .or_default();
+                    match chosen.iter().position(|l| *l == label) {
+                        Some(i) if multi => {
+                            chosen.remove(i);
+                        }
+                        Some(_) => {}
+                        None if multi => chosen.push(label),
+                        None => *chosen = vec![label],
+                    }
                 }
                 Task::none()
             }

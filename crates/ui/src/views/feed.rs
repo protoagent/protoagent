@@ -543,7 +543,11 @@ fn permission<'a>(
     };
     let head = state_word_at(
         SessionState::Waiting,
-        &format!("Allow {tool_name}? {}", summary(input)),
+        &if tool_name == "AskUserQuestion" {
+            "Claude asks".to_string()
+        } else {
+            format!("Allow {tool_name}? {}", summary(input))
+        },
         T_BODY,
     )
     .wrapping(Wrapping::Word);
@@ -578,16 +582,50 @@ fn permission<'a>(
     if let (Some(f), Some(c)) = (field, editing) {
         input[f] = Value::String(c.text());
     }
+    // AskUserQuestion: its options are buttons, and the answers go back in `updatedInput`
+    // (question text -> label, several comma-separated), Answer once each has one
+    let mut ready = true;
+    if tool_name == "AskUserQuestion" {
+        let picks = pane.picks.get(request_id);
+        let mut answers = serde_json::Map::new();
+        for q in input["questions"].as_array().into_iter().flatten() {
+            let question = q["question"].as_str().unwrap_or_default();
+            let multi = q["multiSelect"].as_bool().unwrap_or(false);
+            let chosen = picks.and_then(|p| p.get(question)).filter(|c| !c.is_empty());
+            let mut opts = row![].spacing(SP2).align_y(Alignment::Center);
+            for o in q["options"].as_array().into_iter().flatten() {
+                let label = o["label"].as_str().unwrap_or_default();
+                let on = chosen.is_some_and(|c| c.iter().any(|l| l == label));
+                let kind = if on { Kind::Primary } else { Kind::Normal };
+                let pick = Msg::Term(TermMsg::FeedPick(
+                    key.clone(),
+                    request_id.to_string(),
+                    question.to_string(),
+                    label.to_string(),
+                    multi,
+                ));
+                opts = opts.push(btn(label, kind, true, None, pick));
+            }
+            col = col
+                .push(t(question.to_string(), T_BODY, FG).wrapping(Wrapping::Word))
+                .push(opts);
+            match chosen {
+                Some(c) => {
+                    answers.insert(question.to_string(), Value::String(c.join(", ")));
+                }
+                None => ready = false,
+            }
+        }
+        input["answers"] = Value::Object(answers);
+    }
     let allow = json!({"behavior": "allow", "updatedInput": input});
-    let mut buttons = row![btn(
-        "Allow",
-        Kind::Primary,
-        true,
-        None,
-        answer(allow.clone())
-    )]
-    .spacing(SP2)
-    .align_y(Alignment::Center);
+    let mut buttons = row![]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
+    if ready {
+        let label = if tool_name == "AskUserQuestion" { "Answer" } else { "Allow" };
+        buttons = buttons.push(btn(label, Kind::Primary, true, None, answer(allow.clone())));
+    }
     let saved = saves(suggestions);
     if !saved.is_empty() {
         let mut always = allow;

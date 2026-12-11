@@ -36,6 +36,8 @@ pub struct TermScreen {
     pub rewind: Option<(String, Option<serde_json::Value>)>,
     /// Stop was pressed and the daemon has not answered yet: a second press sends nothing
     pub stopping: bool,
+    /// AskUserQuestion options picked so far: request id -> question text -> labels
+    pub picks: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
 /// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name.
@@ -69,6 +71,7 @@ impl TermScreen {
             editing: HashMap::new(),
             rewind: None,
             stopping: false,
+            picks: HashMap::new(),
         }
     }
 }
