@@ -5,6 +5,7 @@
 # linker); sips, iconutil and codesign come with macOS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[ "$(uname)" = Darwin ] || { echo "install-macos.sh runs on macOS only; on Linux use scripts/install.sh" >&2; exit 1; }
 
 APP="${APPS_DIR:-$HOME/Applications}/protoagent.app"
 BIN="${PREFIX:-$HOME/.local}/bin"
