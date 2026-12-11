@@ -957,7 +957,7 @@ mod snapshots {
             }));
         }
         let (pane, _) = app.ws.locate(&s).expect("s is open");
-        let _ = app.handle(Msg::Pane(PaneMsg::SelectTab(pane, 0)));
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
         let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
             project: p,
             session: others[2].clone(),
@@ -967,6 +967,63 @@ mod snapshots {
             t.conn = termworker::Conn::Connected;
         }
         check("terminal-split", &app);
+    }
+
+    /// A tab dragged over the right group's bottom edge: the half it will take is shaded.
+    #[test]
+    fn terminal_drop() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let other = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .find(|k| *k != s)
+            .expect("the busiest project has two sessions");
+        for k in [&s, &other] {
+            let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+                project: p.clone(),
+                session: k.clone(),
+            }));
+        }
+        let (pane, _) = app.ws.locate(&s).expect("s is open");
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p,
+            session: other.clone(),
+            axis: pane_grid::Axis::Vertical,
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        let (right, _) = app.ws.locate(&other).expect("other is open");
+        let bottom = pane_grid::Region::Edge(pane_grid::Edge::Bottom);
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
+        let _ = app.handle(Msg::Pane(PaneMsg::DropHover(right, bottom)));
+        check("terminal-drop", &app);
+        // released there: s leaves the left group, which closes, and sits under other
+        let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
+        assert_eq!(app.ws.focused_key(), Some(&s));
+        assert_eq!(app.ws.groups.as_ref().map(|g| g.grid.len()), Some(2));
+        assert!(app.rail.drag.tab.is_none() && app.rail.drag.drop.is_none());
+    }
+
+    /// A rail session dropped on a group's centre opens there as a tab.
+    #[test]
+    fn rail_session_drops_into_a_group() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let other = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .find(|k| *k != s)
+            .expect("the busiest project has two sessions");
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p,
+            session: s.clone(),
+        }));
+        let (pane, _) = app.ws.locate(&s).expect("s is open");
+        let _ = app.handle(Msg::Drag(DragMsg::SessPress(other.clone())));
+        let _ = app.handle(Msg::Pane(PaneMsg::Drop(pane, pane_grid::Region::Center)));
+        assert_eq!(app.ws.locate(&other), Some((pane, 1)));
+        assert_eq!(app.ws.focused_key(), Some(&other));
+        assert!(app.rail.drag.sess.is_none());
     }
 
     #[test]

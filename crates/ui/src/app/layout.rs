@@ -58,6 +58,8 @@ impl App {
                 self.rail.drag.proj = None;
                 self.rail.drag.proj_drop = None;
                 self.rail.drag.sess = None;
+                self.rail.drag.tab = None;
+                self.rail.drag.drop = None;
             }
         }
         Task::none()

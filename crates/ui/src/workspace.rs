@@ -204,6 +204,68 @@ impl Workspace {
         fresh
     }
 
+    /// A dropped tab or rail session: `Center` makes it a tab of `pane`, an edge a new group on
+    /// that side. Moved when open elsewhere (terminal kept). true: a new terminal.
+    pub fn place(
+        &mut self,
+        project: &ProjectKey,
+        session: &SessionKey,
+        pane: Pane,
+        region: pane_grid::Region,
+    ) -> bool {
+        let Some(g) = &self.groups else {
+            return self.open(project, session, None);
+        };
+        let Some(target) = g.grid.get(pane) else {
+            return false;
+        };
+        let fresh = match self.locate(session) {
+            Some((from, i)) => {
+                // into its own group, or the lone tab beside itself: nothing moves
+                if from == pane
+                    && (matches!(region, pane_grid::Region::Center) || target.tabs.len() == 1)
+                {
+                    self.activate(pane, i);
+                    return false;
+                }
+                // `from != pane` or `from` keeps tabs: `pane` survives the detach
+                self.detach(from, i);
+                false
+            }
+            None => {
+                self.terms.insert(
+                    session.clone(),
+                    TermScreen::new(project.clone(), session.clone()),
+                );
+                true
+            }
+        };
+        let Some(g) = &mut self.groups else {
+            return fresh;
+        };
+        match region {
+            pane_grid::Region::Center => {
+                if let Some(grp) = g.grid.get_mut(pane) {
+                    let at = (grp.active + 1).min(grp.tabs.len());
+                    grp.tabs.insert(at, session.clone());
+                    grp.active = at;
+                }
+                g.focus = pane;
+            }
+            pane_grid::Region::Edge(_) => {
+                if let Some((new, _)) =
+                    g.grid
+                        .split(Axis::Vertical, pane, Group::new(session.clone()))
+                {
+                    g.grid.split_with(pane, new, region);
+                    g.focus = new;
+                }
+            }
+        }
+        self.sync_focus();
+        fresh
+    }
+
     /// Take a tab out of its group, keeping its terminal; a group left empty closes, and
     /// with the last one the grid goes.
     fn detach(&mut self, pane: Pane, i: usize) {
@@ -512,6 +574,38 @@ mod tests {
             .collect();
         v.sort_by_key(|(p, _)| format!("{p:?}"));
         v.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Dropped tabs: centre joins a group, an edge makes a group on that side, a lone tab
+    /// beside itself stays, and the group it left closes when empty.
+    #[test]
+    fn groups_take_dropped_tabs() {
+        use pane_grid::{Edge, Region};
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        let mut ws = Workspace::default();
+        ws.open(&p, &a, None);
+        ws.open(&p, &b, None);
+        let left = ws.locate(&a).expect("a is open").0;
+        // b to the left edge of its own group: a new group left of it
+        assert!(!ws.place(&p, &b, left, Region::Edge(Edge::Left)));
+        assert_eq!(tabs(&ws).concat(), ["a", "b"]);
+        let g = ws.groups.as_ref().expect("groups");
+        let (bp, _) = ws.locate(&b).expect("b is open");
+        assert!(matches!(g.grid.layout(), pane_grid::Node::Split { a, .. }
+            if matches!(**a, pane_grid::Node::Pane(x) if x == bp)));
+        assert_eq!(ws.focused_key(), Some(&b));
+        // the lone b beside itself: nothing moves
+        assert!(!ws.place(&p, &b, bp, Region::Edge(Edge::Bottom)));
+        assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
+        // b into a's group: its own group closes
+        ws.place(&p, &b, left, Region::Center);
+        assert_eq!(tabs(&ws), [vec!["a", "b"]]);
+        assert_eq!(ws.focused_key(), Some(&b));
+        // a session not open yet: a new terminal on the right edge
+        assert!(ws.place(&p, &c, left, Region::Edge(Edge::Right)));
+        assert_eq!(ws.focused_key(), Some(&c));
+        assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
     }
 
     #[test]

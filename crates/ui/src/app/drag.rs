@@ -33,6 +33,10 @@ pub struct RailDrag {
     pub proj: Option<ProjectKey>,
     pub proj_drop: Option<ProjectKey>,
     pub proj_hover: Option<ProjectKey>,
+    /// a group's tab being dragged (pressed on its strip)
+    pub tab: Option<SessionKey>,
+    /// the drop zone under the cursor while a tab or a rail session is dragged
+    pub drop: Option<(pane_grid::Pane, pane_grid::Region)>,
 }
 
 /// Rail tree state: session/project ordering, pinned/collapsed/folded sets, tab colors,

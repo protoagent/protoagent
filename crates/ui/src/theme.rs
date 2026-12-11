@@ -11,6 +11,8 @@ pub const CANVAS: Color = color(0x13, 0x13, 0x15);
 pub const RAISED: Color = color(0x1b, 0x1b, 0x1e);
 pub const OVERLAY: Color = color(0x25, 0x25, 0x29);
 pub const HOVER: Color = white(0.045);
+/// Where a dragged tab will land (`views/terminal.rs` drop zones): neutral, like a selection.
+pub const DROP: Color = white(0.10);
 pub const LINE: Color = white(0.06);
 pub const LINE_2: Color = white(0.105);
 /// decoration only, never text
