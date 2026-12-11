@@ -168,18 +168,10 @@ pub fn command() -> std::process::Command {
     c
 }
 
-fn strip_agy_env(c: &mut std::process::Command) {
-    for (k, _) in std::env::vars() {
-        if k.starts_with("ANTIGRAVITY_") {
-            c.env_remove(k);
-        }
-    }
-}
-
 /// `agy -p` for one summary: print mode, fast flash model, slash commands disabled, bounded time.
 pub fn agy_command(prompt: &str) -> std::process::Command {
     let mut c = std::process::Command::new("agy");
-    strip_agy_env(&mut c);
+    crate::detect::strip_agy_env(&mut c);
     c.args([
         "-p",
         prompt,
@@ -253,7 +245,7 @@ fn run_agy(prompt: &str) -> Result<String> {
     let (text, cid) = parse_agy_response(&out.stdout)?;
     if let Some(cid) = cid {
         let mut clean = std::process::Command::new("agy");
-        strip_agy_env(&mut clean);
+        crate::detect::strip_agy_env(&mut clean);
         clean.args(["conversations", "clean", "--yes", &cid]);
         let _ = protoagent_sys::output(&mut clean);
     }

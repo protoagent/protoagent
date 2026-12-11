@@ -94,7 +94,7 @@ pub fn agy_models_stale(cache_path: &Path, ttl: std::time::Duration) -> bool {
     crate::time::unix_now().saturating_sub(cache.updated_at) >= ttl.as_secs()
 }
 
-fn strip_agy_env(cmd: &mut std::process::Command) {
+pub(crate) fn strip_agy_env(cmd: &mut std::process::Command) {
     for (k, _) in std::env::vars() {
         if k.starts_with("ANTIGRAVITY_") {
             cmd.env_remove(k);
