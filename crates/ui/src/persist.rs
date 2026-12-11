@@ -153,6 +153,15 @@ pub struct Prefs {
         skip_serializing_if = "is_default_ram_warn"
     )]
     pub ram_warn: f32,
+    /// where a node's file artifacts are copied to be opened; empty: `<temp>/protoagent-remote`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_cache_dir: String,
+    /// copies older than this many days are deleted on the next fetch; 0 keeps them
+    #[serde(
+        default = "default_remote_cache_days",
+        skip_serializing_if = "is_default_remote_cache_days"
+    )]
+    pub remote_cache_days: u32,
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
@@ -173,12 +182,22 @@ impl Default for Prefs {
             rail_details: true,
             cpu_warn: default_cpu_warn(),
             ram_warn: default_ram_warn(),
+            remote_cache_dir: String::new(),
+            remote_cache_days: default_remote_cache_days(),
             keys: Default::default(),
         }
     }
 }
 
 impl Prefs {
+    /// The folder a node's file artifacts are copied to.
+    pub fn remote_cache(&self) -> std::path::PathBuf {
+        match self.remote_cache_dir.trim() {
+            "" => std::env::temp_dir().join("protoagent-remote"),
+            d => d.into(),
+        }
+    }
+
     /// Values a hand-edited ui.json may push out of range, clamped.
     pub fn sanitized(self) -> Self {
         let font = protoagent_ui_lib::termw::FONT_RANGE;
@@ -211,6 +230,8 @@ impl Prefs {
             PrefMsg::ToggleRailDetails => self.rail_details = !self.rail_details,
             PrefMsg::SetCpuWarn(x) => self.cpu_warn = x,
             PrefMsg::SetRamWarn(x) => self.ram_warn = x,
+            PrefMsg::SetRemoteCacheDir(d) => self.remote_cache_dir = d,
+            PrefMsg::SetRemoteCacheDays(n) => self.remote_cache_days = n,
         }
     }
 }
@@ -230,6 +251,8 @@ pub enum PrefMsg {
     ToggleRailDetails,
     SetCpuWarn(f32),
     SetRamWarn(f32),
+    SetRemoteCacheDir(String),
+    SetRemoteCacheDays(u32),
 }
 
 /// a default-on setting is written only when turned off: a default file keeps its keys
@@ -259,6 +282,14 @@ fn is_default_cpu_warn(x: &f32) -> bool {
 
 fn is_default_ram_warn(x: &f32) -> bool {
     *x == default_ram_warn()
+}
+
+fn default_remote_cache_days() -> u32 {
+    1
+}
+
+fn is_default_remote_cache_days(n: &u32) -> bool {
+    *n == default_remote_cache_days()
 }
 
 fn default_insp_w() -> f32 {
@@ -672,6 +703,8 @@ mod tests {
             rail_details: true,
             cpu_warn: 25.0,
             ram_warn: 1.0,
+            remote_cache_dir: String::new(),
+            remote_cache_days: 1,
             keys: crate::keys_table::KeysConfig {
                 preset: "linux".into(),
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
