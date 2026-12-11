@@ -293,7 +293,7 @@ fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
         AgentKind::Claude => (ICON_AGENT_CLAUDE, AGENT_CLAUDE, true),
         AgentKind::Agy => (ICON_AGENT_AGY, AGENT_AGY, true),
         AgentKind::Opencode => (ICON_AGENT_OPENCODE, AGENT_OPENCODE, true),
-        AgentKind::Generic => (ICON_AGENT_GENERIC, FG_2, false),
+        AgentKind::Codex | AgentKind::Generic => (ICON_AGENT_GENERIC, FG_2, false),
     }
 }
 

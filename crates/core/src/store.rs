@@ -78,17 +78,20 @@ impl Assignment {
     }
 
     /// The quoted tail of the agent command for `sh -c`; `fresh` is a start from scratch (not
-    /// resume/fork). The prompt goes before the args: a variadic option such as Claude's
-    /// `--add-dir <dirs...>` would take a prompt after it as one more value.
+    /// resume/fork). Claude's prompt goes before the args so a variadic option such as
+    /// `--add-dir <dirs...>` cannot consume it.
     pub fn cmd_suffix(&self, fresh: bool) -> String {
+        use crate::agent::{AgentKind, PromptArg};
+        let prompt_arg = AgentKind::prompt_arg_for(&self.agent);
+        let has_prompt = fresh && !self.prompt.trim().is_empty();
         let mut out = String::new();
-        if fresh && !self.prompt.trim().is_empty() {
-            match crate::agent::AgentKind::prompt_arg_for(&self.agent) {
-                crate::agent::PromptArg::Positional => {
+        if has_prompt {
+            match prompt_arg {
+                PromptArg::Positional => {
                     out.push(' ');
                     out.push_str(&crate::budgets::shell_quote(&self.prompt));
                 }
-                crate::agent::PromptArg::Flag(flag) => {
+                PromptArg::Flag(flag) => {
                     // Agy print/headless pipeline steps (`--output-format ...`) take `-p <prompt>`
                     // instead of interactive `-i <prompt>`.
                     let flag = if flag == "-i" && self.args.iter().any(|a| a == "--output-format") {
@@ -101,12 +104,16 @@ impl Assignment {
                     out.push(' ');
                     out.push_str(&crate::budgets::shell_quote(&self.prompt));
                 }
-                crate::agent::PromptArg::None => {}
+                PromptArg::None | PromptArg::Trailing => {}
             }
         }
         for a in &self.args {
             out.push(' ');
             out.push_str(&crate::budgets::shell_quote(a));
+        }
+        if has_prompt && prompt_arg == PromptArg::Trailing {
+            out.push_str(" -- ");
+            out.push_str(&crate::budgets::shell_quote(&self.prompt));
         }
         out
     }

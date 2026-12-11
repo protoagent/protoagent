@@ -1,6 +1,6 @@
 //! Agent families and static domain capabilities.
 //!
-//! Each CLI agent family (`Claude`, `Agy`, `Opencode`, `Generic`) declares its CLI mechanics
+//! Each CLI agent family declares its CLI mechanics
 //! and capabilities in one place (`AgentCaps`). UI labels and model chips live in `protoagent-ui`,
 //! not here.
 
@@ -15,6 +15,7 @@ pub enum AgentKind {
     Claude,
     Agy,
     Opencode,
+    Codex,
     Generic,
 }
 
@@ -25,6 +26,8 @@ pub enum PromptArg {
     None,
     /// Positional argument before other args (Claude Code, `sh -c`).
     Positional,
+    /// Positional argument after flags and `--` (Codex).
+    Trailing,
     /// Flag followed by the prompt value (e.g. Agy `-i <prompt>`).
     Flag(&'static str),
 }
@@ -164,6 +167,12 @@ const GENERIC_CAPS: AgentCaps = AgentCaps {
     osc7501_turns: false,
 };
 
+const CODEX_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::Trailing,
+    user_prompt: true,
+    ..GENERIC_CAPS
+};
+
 impl AgentKind {
     /// Resolves the agent family from a profile or assignment name.
     pub fn from_name(name: &str) -> Self {
@@ -173,6 +182,8 @@ impl AgentKind {
             Self::Agy
         } else if name.starts_with("opencode") {
             Self::Opencode
+        } else if name == "codex" {
+            Self::Codex
         } else {
             Self::Generic
         }
@@ -194,6 +205,7 @@ impl AgentKind {
             Self::Claude => &CLAUDE_CAPS,
             Self::Agy => &AGY_CAPS,
             Self::Opencode => &OPENCODE_CAPS,
+            Self::Codex => &CODEX_CAPS,
             Self::Generic => &GENERIC_CAPS,
         }
     }
@@ -230,7 +242,7 @@ impl AgentKind {
                 "--output-format",
                 "stream-json",
             ],
-            Self::Opencode | Self::Generic => &[],
+            Self::Opencode | Self::Codex | Self::Generic => &[],
         }
     }
 
@@ -239,7 +251,7 @@ impl AgentKind {
         match self {
             Self::Claude => &["-p", "--output-format", "stream-json", "--verbose"],
             Self::Agy => &["--output-format", "stream-json"],
-            Self::Opencode | Self::Generic => &[],
+            Self::Opencode | Self::Codex | Self::Generic => &[],
         }
     }
 

@@ -998,7 +998,7 @@ fn model_chips(
             }
             out
         }
-        AgentKind::Opencode | AgentKind::Generic => Vec::new(),
+        AgentKind::Opencode | AgentKind::Codex | AgentKind::Generic => Vec::new(),
     }
 }
 

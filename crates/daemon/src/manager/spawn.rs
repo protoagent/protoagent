@@ -254,6 +254,12 @@ fn build_command(
     assignment: Option<&Assignment>,
     session_exists: impl Fn(&str) -> bool,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    use protoagent_core::agent::AgentKind;
+    let kind = AgentKind::for_profile(profile);
+    anyhow::ensure!(
+        kind != AgentKind::Codex || !session_id.starts_with('-'),
+        "invalid Codex session id: {session_id:?}"
+    );
     let (session_id, mut cmdline, fresh) = match fork_from {
         // форк: новый id даст агент, его найдёт discovery
         Some(from) => {
@@ -264,8 +270,7 @@ fn build_command(
             let at = assignment.map_or("", |a| a.fork_at.as_str());
             if !at.is_empty() {
                 anyhow::ensure!(
-                    protoagent_core::agent::AgentKind::for_profile(profile)
-                        == protoagent_core::agent::AgentKind::Claude,
+                    kind == AgentKind::Claude,
                     "profile \"{}\" cannot fork at a message",
                     profile.name
                 );
@@ -290,7 +295,6 @@ fn build_command(
             (sid, cmd, !resume)
         }
     };
-    let kind = protoagent_core::agent::AgentKind::for_profile(profile);
     let headless = assignment.filter(|a| a.headless);
     for arg in headless
         .map(|_| kind.headless_interactive_args())
@@ -429,6 +433,27 @@ mod tests {
             cmd,
             wrapped(&p, &format!("claude --resume 'abc' {}", claude_hooks()))
         );
+    }
+
+    #[test]
+    fn codex_starts_with_a_literal_prompt_and_resumes_by_id() {
+        let p = Profile::builtin("codex").expect("builtin codex profile");
+        let a = Assignment {
+            agent: "codex".into(),
+            args: vec!["--no-alt-screen".into()],
+            prompt: "review".into(),
+            ..Default::default()
+        };
+        let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+        assert_eq!(cmd, wrapped(&p, "codex '--no-alt-screen' -- 'review'"));
+        assert!(first.is_none());
+
+        let (_, cmd, _) = build_command(&p, "saved-id", None, Some(&a), |_| true).unwrap();
+        assert_eq!(
+            cmd,
+            wrapped(&p, "codex resume 'saved-id' '--no-alt-screen'")
+        );
+        assert!(build_command(&p, "--last", None, Some(&a), |_| true).is_err());
     }
 
     #[test]

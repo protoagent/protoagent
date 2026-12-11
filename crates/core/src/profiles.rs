@@ -104,6 +104,17 @@ kind = "sqlite"
 db = "{opencode_db}"
 "#;
 
+// shortcut: link conversations with set-id until the PTY runner can identify its Codex thread.
+pub const CODEX_TOML: &str = r#"
+name = "codex"
+description = "OpenAI Codex (ChatGPT)"
+launch = "codex"
+resume = "codex resume {session_id}"
+
+[detect]
+kind = "none"
+"#;
+
 pub const AGY_TOML: &str = r#"
 name = "agy"
 description = "Antigravity CLI"
@@ -141,7 +152,7 @@ kind = "none"
 "#;
 
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 5] = ["claude", "agy", "opencode", "shell", "sh"];
+pub const BUILTIN: [&str; 6] = ["claude", "agy", "opencode", "codex", "shell", "sh"];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
 pub fn pickable(p: &Profile) -> bool {
@@ -154,6 +165,7 @@ impl Profile {
             "claude" => CLAUDE_TOML,
             "agy" => AGY_TOML,
             "opencode" => OPENCODE_TOML,
+            "codex" => CODEX_TOML,
             "shell" => SHELL_TOML,
             "sh" => SH_TOML,
             _ => return None,
