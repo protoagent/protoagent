@@ -230,6 +230,7 @@ fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
                 .style(|_| surface(RAISED, LINE, R_S))
                 .into()
         }
+        Item::Notice { text } => t(text.clone(), T_META, FG_3).into(),
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_META, FG_3).into(),
     }
 }
@@ -591,7 +592,9 @@ fn permission<'a>(
         for q in input["questions"].as_array().into_iter().flatten() {
             let question = q["question"].as_str().unwrap_or_default();
             let multi = q["multiSelect"].as_bool().unwrap_or(false);
-            let chosen = picks.and_then(|p| p.get(question)).filter(|c| !c.is_empty());
+            let chosen = picks
+                .and_then(|p| p.get(question))
+                .filter(|c| !c.is_empty());
             let mut opts = row![].spacing(SP2).align_y(Alignment::Center);
             for o in q["options"].as_array().into_iter().flatten() {
                 let label = o["label"].as_str().unwrap_or_default();
@@ -619,11 +622,13 @@ fn permission<'a>(
         input["answers"] = Value::Object(answers);
     }
     let allow = json!({"behavior": "allow", "updatedInput": input});
-    let mut buttons = row![]
-        .spacing(SP2)
-        .align_y(Alignment::Center);
+    let mut buttons = row![].spacing(SP2).align_y(Alignment::Center);
     if ready {
-        let label = if tool_name == "AskUserQuestion" { "Answer" } else { "Allow" };
+        let label = if tool_name == "AskUserQuestion" {
+            "Answer"
+        } else {
+            "Allow"
+        };
         buttons = buttons.push(btn(label, Kind::Primary, true, None, answer(allow.clone())));
     }
     let saved = saves(suggestions);
@@ -648,9 +653,14 @@ fn permission<'a>(
     } else {
         Msg::Term(TermMsg::FeedDenyWith(key.clone(), request_id.to_string()))
     };
-    let label = if pane.draft.trim().is_empty() { "Deny" } else { "Deny, tell Claude" };
+    let label = if pane.draft.trim().is_empty() {
+        "Deny"
+    } else {
+        "Deny, tell Claude"
+    };
     buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
-    let stop = json!({"behavior": "deny", "message": "The user stopped the turn.", "interrupt": true});
+    let stop =
+        json!({"behavior": "deny", "message": "The user stopped the turn.", "interrupt": true});
     buttons = buttons.push(btn("Stop", Kind::Normal, true, None, answer(stop)));
     if let Some(c) = editing {
         let (key, rid) = (key.clone(), request_id.to_string());

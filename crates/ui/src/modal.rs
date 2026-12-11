@@ -1178,7 +1178,10 @@ fn launch_body<'a>(
         c = c.push(field(
             "Settings",
             chips(
-                &[("all", "User, project, local"), ("none", "None: no hooks or plugins")],
+                &[
+                    ("all", "User, project, local"),
+                    ("none", "None: no hooks or plugins"),
+                ],
                 if launch.no_settings { "none" } else { "all" },
                 |o, v| o.no_settings = v == "none",
             ),

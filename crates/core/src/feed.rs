@@ -42,6 +42,8 @@ pub enum Item {
         cost_usd: f64,
         error: Option<String>,
     },
+    /// A line about the session itself: the context compacted, an API call retried.
+    Notice { text: String },
     /// An event type this parser does not know, kept raw.
     Unknown(String),
 }
@@ -248,6 +250,38 @@ impl Feed {
                     cost_usd: ev["total_cost_usd"].as_f64().unwrap_or(0.0),
                     error: (sub != "success").then_some(sub),
                 });
+            }
+            // shapes from the Agent SDK's sdk.d.ts (SDKCompactBoundaryMessage, SDKAPIRetryMessage)
+            "system" if ev["subtype"] == "compact_boundary" => {
+                let m = &ev["compact_metadata"];
+                let k = |v: &Value| format!("{}k", v.as_u64().unwrap_or(0) / 1000);
+                let mut text = format!(
+                    "context compacted ({}): {}",
+                    s(&m["trigger"]),
+                    k(&m["pre_tokens"])
+                );
+                if m["post_tokens"].is_u64() {
+                    text += &format!(" → {} tokens", k(&m["post_tokens"]));
+                }
+                self.items.push(Item::Notice { text });
+            }
+            "system" if ev["subtype"] == "api_retry" => {
+                let status = ev["error_status"]
+                    .as_u64()
+                    .map(|c| format!(" {c}"))
+                    .unwrap_or_default();
+                let text = format!(
+                    "API error ({}{status}), retry {}/{} in {}s",
+                    s(&ev["error"]),
+                    ev["attempt"].as_u64().unwrap_or(0),
+                    ev["max_retries"].as_u64().unwrap_or(0),
+                    ev["retry_delay_ms"].as_u64().unwrap_or(0).div_ceil(1000),
+                );
+                // one line per retry run: the next attempt replaces the last
+                match self.items.last_mut() {
+                    Some(Item::Notice { text: t }) if t.starts_with("API error") => *t = text,
+                    _ => self.items.push(Item::Notice { text }),
+                }
             }
             "system" | "stream_event" | "control_response" | "rate_limit_event" => {}
             _ => self.items.push(Item::Unknown(line.to_string())),
@@ -505,6 +539,26 @@ mod tests {
 
     /// The CLI's replies to our control requests, success and error (shapes as sent by
     /// claude for `interrupt`).
+    #[test]
+    fn compaction_and_retries_are_notices() {
+        let f = Feed::from_lines([
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded"}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1200,"error_status":529,"error":"overloaded"}"#,
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":167000,"post_tokens":12000}}"#,
+        ]);
+        assert_eq!(
+            f.items,
+            [
+                Item::Notice {
+                    text: "API error (overloaded 529), retry 2/10 in 2s".into()
+                },
+                Item::Notice {
+                    text: "context compacted (auto): 167k → 12k tokens".into()
+                },
+            ]
+        );
+    }
+
     #[test]
     fn control_replies_carry_their_result() {
         let ok = serde_json::json!({"type": "control_response", "response":

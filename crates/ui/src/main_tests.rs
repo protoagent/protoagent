@@ -185,7 +185,13 @@ mod tests {
             workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
         );
         let pick = |q: &str, l: &str, multi| {
-            Msg::Term(TermMsg::FeedPick(s.clone(), "r1".into(), q.into(), l.into(), multi))
+            Msg::Term(TermMsg::FeedPick(
+                s.clone(),
+                "r1".into(),
+                q.into(),
+                l.into(),
+                multi,
+            ))
         };
         let _ = app.update(pick("one", "a", false));
         let _ = app.update(pick("one", "b", false));
@@ -910,7 +916,11 @@ mod snapshots {
         );
         t.picks.insert(
             "r10".into(),
-            [("Which test runner?".to_string(), vec!["nextest".to_string()])].into(),
+            [(
+                "Which test runner?".to_string(),
+                vec!["nextest".to_string()],
+            )]
+            .into(),
         );
         check_el(
             "feed-pane",
