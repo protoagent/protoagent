@@ -264,6 +264,11 @@ fn default_rail_w() -> f32 {
     300.0
 }
 
+/// The agent is of the Claude family (its settings files can be switched off).
+pub fn is_claude(agent: &str) -> bool {
+    protoagent_core::agent::AgentKind::from_name(agent) == protoagent_core::agent::AgentKind::Claude
+}
+
 /// Настройки запуска claude (кнопка ⚙ у «New session»).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchOpts {
@@ -296,6 +301,9 @@ pub struct LaunchOpts {
     /// custom `--agent <name>` profile (`agy --agent <name>`)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub custom_agent: String,
+    /// Claude reads no settings files (`--setting-sources ''`): no user hooks or plugins
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_settings: bool,
 }
 
 /// What an agent may do without asking.
@@ -335,6 +343,7 @@ impl LaunchOpts {
     /// stay in `extra_args`.
     pub fn from_args(args: &[String], agent: &str) -> Self {
         let caps = agent_caps(agent);
+        let claude = is_claude(agent);
         let mut o = Self {
             perm: Perm::Ask,
             ..Default::default()
@@ -364,6 +373,11 @@ impl LaunchOpts {
             }
             if a == "--sandbox" && caps.supports_sandbox {
                 o.sandbox = true;
+                continue;
+            }
+            if a == "--setting-sources" && claude && it.peek().is_some_and(|v| v.is_empty()) {
+                it.next();
+                o.no_settings = true;
                 continue;
             }
             if a == "--agent" && caps.supports_custom_agent && it.peek().is_some() {
@@ -402,6 +416,9 @@ impl LaunchOpts {
         }
         if caps.supports_sandbox && self.sandbox {
             a.push("--sandbox".into());
+        }
+        if is_claude(agent) && self.no_settings {
+            a.extend(["--setting-sources".into(), String::new()]);
         }
         if caps.supports_custom_agent && !self.custom_agent.is_empty() {
             a.extend(["--agent".into(), self.custom_agent.clone()]);
@@ -536,6 +553,8 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
+            let bare = LaunchOpts { no_settings: true, ..o.clone() };
+            assert_eq!(LaunchOpts::from_args(&bare.args("claude"), "claude"), bare);
             assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
         }
         // agy supports auto mode, sandbox, and custom --agent; claude falls back safely
