@@ -30,8 +30,7 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     let (items, facts): (Vec<El>, _) = {
         let mut f = feed.lock().unwrap();
         let (feed, md) = f.parts();
-        let partial = (!feed.partial.is_empty())
-            .then(|| blocks(&markdown::parse(&feed.partial).collect::<Vec<_>>()));
+        let partial = (!feed.partial.is_empty()).then(|| blocks(&md_items(&feed.partial)));
         let queued: Vec<El> = (pane.queued.iter())
             .filter(|(q, at)| !echoed(&feed.items, q, *at))
             .map(|(q, _)| {
@@ -58,9 +57,7 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
             (earlier.into_iter())
                 .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
                     Item::Text { text } => {
-                        let parsed = md
-                            .entry(n)
-                            .or_insert_with(|| markdown::parse(text).collect());
+                        let parsed = md.entry(n).or_insert_with(|| md_items(text));
                         blocks(parsed)
                     }
                     _ => item(pane, i),
@@ -196,7 +193,7 @@ fn tokens(n: u64) -> String {
 fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => blocks(&markdown::parse(text).collect::<Vec<_>>()),
+        Item::Text { text } => blocks(&md_items(text)),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
             id,
@@ -498,14 +495,83 @@ fn block<'a>(item: &markdown::Item) -> El<'a> {
             .style(|_| surface(LINE, LINE, 0.0))
             .into(),
         markdown::Item::Image { alt, .. } => rich(alt, T_BODY).color(FG_3).into(),
-        // shortcut: a table shows its header as one line, rows are not public in iced 0.14;
-        // render cells when iced exposes them
+        // `md_items` turns tables into code blocks; this is only reached for one it missed
         markdown::Item::Table { columns, .. } => {
             Row::with_children(columns.iter().map(|c| blocks(&c.header)))
                 .spacing(SP3)
                 .into()
         }
     }
+}
+
+/// Markdown items of `text`. A table becomes a code block of aligned columns first: iced 0.14
+/// parses its rows but keeps them private (`markdown::Row::cells`), so it could not be drawn.
+/// shortcut: cell text keeps its Markdown marks; draw real cells once iced exposes rows
+fn md_items(text: &str) -> Vec<markdown::Item> {
+    markdown::parse(&tables_as_code(text)).collect()
+}
+
+/// GFM tables (a `|` header line, then a `|---|` separator) as fenced blocks, columns padded.
+fn tables_as_code(text: &str) -> String {
+    let cells = |l: &str| -> Vec<String> {
+        let l = l.trim().trim_start_matches('|').trim_end_matches('|');
+        l.split('|').map(|c| c.trim().to_string()).collect()
+    };
+    let sep = |l: &str| {
+        let l = l.trim();
+        l.starts_with('|') && l.contains('-') && l.chars().all(|c| "|-: ".contains(c))
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut out, mut i, mut fence) = (String::new(), 0, false);
+    while i < lines.len() {
+        let l = lines[i];
+        fence ^= l.trim_start().starts_with("```");
+        let table =
+            !fence && l.trim_start().starts_with('|') && lines.get(i + 1).is_some_and(|n| sep(n));
+        if !table {
+            out += l;
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        let mut rows = vec![cells(l)];
+        i += 2;
+        while i < lines.len() && lines[i].trim_start().starts_with('|') {
+            rows.push(cells(lines[i]));
+            i += 1;
+        }
+        let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let width = |c: usize| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|s| s.chars().count())
+                .max()
+                .unwrap_or(0)
+        };
+        let widths: Vec<usize> = (0..n).map(width).collect();
+        let line = |r: &[String]| {
+            let padded = (0..n).map(|c| {
+                let s = r.get(c).map_or("", String::as_str);
+                format!("{s}{}", " ".repeat(widths[c] - s.chars().count()))
+            });
+            padded.collect::<Vec<_>>().join("  ").trim_end().to_string()
+        };
+        out += "```\n";
+        out += &line(&rows[0]);
+        out.push('\n');
+        out += &widths
+            .iter()
+            .map(|w| "-".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("  ");
+        out.push('\n');
+        for r in &rows[1..] {
+            out += &line(r);
+            out.push('\n');
+        }
+        out += "```\n";
+    }
+    out
 }
 
 /// Text that wraps at word boundaries (the house `t` keeps one line).
@@ -745,6 +811,19 @@ pub(super) fn saves(suggestions: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table's rows survive as an aligned code block; a `|` line inside a fence stays.
+    #[test]
+    fn a_table_keeps_its_rows() {
+        let md = "Sizes:\n\n| file | lines |\n|---|--:|\n| a.rs | 12 |\n| long.rs | 3 |\n\n```\n| not | a table |\n|---|---|\n```\n";
+        assert_eq!(
+            tables_as_code(md),
+            "Sizes:\n\n```\nfile     lines\n-------  -----\na.rs     12\nlong.rs  3\n```\n\n```\n| not | a table |\n|---|---|\n```\n"
+        );
+        assert!(md_items(md)
+            .iter()
+            .all(|i| !matches!(i, markdown::Item::Table { .. })));
+    }
 
     /// A queued message counts as taken only by an echo after it was sent.
     #[test]
