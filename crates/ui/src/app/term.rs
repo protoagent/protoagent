@@ -103,6 +103,10 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedStop(session) => {
+                match self.ws.terms.get_mut(&session) {
+                    Some(t) if !t.stopping => t.stopping = true,
+                    _ => return Task::none(),
+                }
                 let d = Daemon::for_node(&session.node);
                 let id = session.id.clone();
                 perform(
@@ -116,6 +120,9 @@ impl App {
                 )
             }
             TermMsg::FeedStopped(session, r) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.stopping = false;
+                }
                 if let Err(e) = r {
                     self.push_event(&format!("error: stop: {e}"), Some(session));
                 }

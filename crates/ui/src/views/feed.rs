@@ -90,7 +90,8 @@ pub(crate) fn feed_pane<'a>(pane: &'a TermScreen, busy: bool) -> El<'a> {
     ]
     .push(busy.then(|| {
         let stop = Msg::Term(TermMsg::FeedStop(key.clone()));
-        btn("Stop", Kind::Normal, true, None, stop)
+        let label = if pane.stopping { "Stopping…" } else { "Stop" };
+        btn(label, Kind::Normal, true, None, stop)
     }))
     .spacing(SP2)
     .padding(SP2)

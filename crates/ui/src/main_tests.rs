@@ -91,6 +91,23 @@ mod tests {
         assert!(app.ws.terms[&s].editing.is_empty());
     }
 
+    /// Stop goes out once until the daemon answers; the answer, even a refusal, re-arms it.
+    #[test]
+    fn stop_is_sent_once_until_answered() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        app.ws.terms.insert(
+            s.clone(),
+            workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+        );
+        let _ = app.update(Msg::Term(TermMsg::FeedStop(s.clone())));
+        assert!(app.ws.terms[&s].stopping);
+        let second = app.update(Msg::Term(TermMsg::FeedStop(s.clone())));
+        assert_eq!(second.units(), 0, "a second press sends nothing");
+        let _ = app.update(Msg::Term(TermMsg::FeedStopped(s.clone(), Err("x".into()))));
+        assert!(!app.ws.terms[&s].stopping);
+    }
+
     /// Undo files: the dry run's answer shows only for the message still asked about, and a
     /// failure or Cancel closes it.
     #[test]
