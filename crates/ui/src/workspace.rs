@@ -34,6 +34,8 @@ pub struct TermScreen {
     /// "undo file changes from here": the user message's uuid and, once the CLI's dry run
     /// answers, what it would restore
     pub rewind: Option<(String, Option<serde_json::Value>)>,
+    /// Stop was pressed and the daemon has not answered yet: a second press sends nothing
+    pub stopping: bool,
 }
 
 /// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name.
@@ -66,6 +68,7 @@ impl TermScreen {
             queued: Vec::new(),
             editing: HashMap::new(),
             rewind: None,
+            stopping: false,
         }
     }
 }
