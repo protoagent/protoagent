@@ -77,6 +77,17 @@ Arch: `sudo pacman -S base-devel git curl libxkbcommon wayland`.
 клиенты запускают демон `protoagentd`, лежащий рядом с ними. Обновление: `git pull`
 и снова `./scripts/install.sh`.
 
+### Только демон (удалённая нода, сервер без окна)
+
+```sh
+sudo apt install -y build-essential pkg-config git curl   # wayland и xkbcommon не нужны
+./scripts/install.sh --headless   # protoagent и protoagentd → ~/.local/bin, без окна и ярлыка
+```
+
+Демон отдельно запускать не нужно: клиент с ноутбука (`protoagent node add <id> <host>`) заходит по
+ssh и вызывает `protoagent node-info`, который поднимает демон сам и находит `~/.local/bin` без
+правки `PATH`. На ноде нужны агенты и, для статусов PR, свой токен GitHub (см. ниже).
+
 ### Что нужно для работы
 
 - **Агент** — хотя бы один CLI в `PATH`, установленный и залогиненный:

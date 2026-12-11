@@ -341,7 +341,7 @@ mod tests {
     fn pref_msgs_touch_only_their_field() {
         type Change = fn(&mut persist::Prefs);
         let font = persist::default_term_font() + 2.0;
-        let cases: [(PrefMsg, Change); 11] = [
+        let cases: [(PrefMsg, Change); 13] = [
             (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
             (PrefMsg::SetTermFont(font), |p| {
                 p.term_font = persist::default_term_font() + 2.0
@@ -361,6 +361,10 @@ mod tests {
             }),
             (PrefMsg::SetCpuWarn(50.0), |p| p.cpu_warn = 50.0),
             (PrefMsg::SetRamWarn(4.0), |p| p.ram_warn = 4.0),
+            (PrefMsg::SetRemoteCacheDir("/c".into()), |p| {
+                p.remote_cache_dir = "/c".into()
+            }),
+            (PrefMsg::SetRemoteCacheDays(7), |p| p.remote_cache_days = 7),
         ];
         for (msg, change) in cases {
             let mut app = App::default();

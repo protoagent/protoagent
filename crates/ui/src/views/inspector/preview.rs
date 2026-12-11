@@ -142,7 +142,12 @@ fn ext_tint(ext: &str) -> Option<iced::Color> {
 /// extension), the title, and where it comes from. A site icon sits on a borderless tile; a dark
 /// silhouette (GitHub's octocat) gets a softened light tile (`FAVICON_LIGHT`), and file
 /// extensions carry a subtle category tint.
-pub(super) fn row<'a>(v: &Preview, icon: Option<&crate::app::favicon::Icon>, url: &str) -> El<'a> {
+pub(super) fn row<'a>(
+    v: &Preview,
+    icon: Option<&crate::app::favicon::Icon>,
+    url: &str,
+    node: &crate::NodeId,
+) -> El<'a> {
     let is_file = url.starts_with("file://");
     let (inner, bg): (El<'a>, iced::Color) = match icon {
         Some(i) => (
@@ -173,8 +178,17 @@ pub(super) fn row<'a>(v: &Preview, icon: Option<&crate::app::favicon::Icon>, url
         badge.into(),
         fit(v.title.clone(), T_BODY, FG, font),
         Some(fit(v.source.clone(), T_META, FG_3, MONO)),
-        folder_btn(url),
-        Msg::Window(WindowMsg::OpenUrl(url.to_string())),
+        // a node's file is not on this machine: fetched over ssh, no folder to show
+        match is_file && !node.is_local() {
+            true => space::horizontal().width(0).into(),
+            false => folder_btn(url),
+        },
+        match url.strip_prefix("file://") {
+            Some(path) if !node.is_local() => {
+                Msg::Window(WindowMsg::OpenRemote(node.clone(), path.to_string()))
+            }
+            _ => Msg::Window(WindowMsg::OpenUrl(url.to_string())),
+        },
     )
 }
 

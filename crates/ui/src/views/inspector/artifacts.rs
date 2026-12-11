@@ -194,7 +194,7 @@ fn art_row<'a>(app: &'a App, node: &crate::NodeId, x: &'a UiArtifact, project: &
     }
     if let Some(pv) = preview::describe(&x.url, project) {
         let fav = crate::app::favicon_host(&x.url).and_then(|h| app.favicons.get(h)?.as_ref());
-        return preview::row(&pv, fav, &x.url);
+        return preview::row(&pv, fav, &x.url, node);
     }
     list_row(
         t(icon, T_BODY, FG_2).into(),

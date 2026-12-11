@@ -30,6 +30,9 @@ fn shot_key(spec: &str) -> ProjectKey {
 pub enum WindowMsg {
     CopyText(String, &'static str),
     OpenUrl(String),
+    /// A file on a node: copied here over ssh, then opened (`OpenUrl`).
+    OpenRemote(NodeId, String),
+    FetchFailed(String),
     ShotNow,
     ShotTake,
     Shot(iced::window::Screenshot),
@@ -51,6 +54,36 @@ impl App {
                     let _ = protoagent_sys::open_url(&url);
                     self.push_event(&format!("open {url}"), None);
                 }
+                Task::none()
+            }
+            WindowMsg::OpenRemote(node, path) => {
+                let host = self.node_target(&node);
+                let root = self.prefs.remote_cache();
+                let days = self.prefs.remote_cache_days;
+                let dest = root
+                    .join(node.to_string())
+                    .join(path.trim_start_matches('/'));
+                self.push_event(&format!("fetching {path} from {node}…"), None);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            if days > 0 {
+                                let age = std::time::Duration::from_secs(u64::from(days) * 86400);
+                                prune(&root, std::time::SystemTime::now(), age);
+                            }
+                            fetch_remote(&host, &path, &dest)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    |r| match r {
+                        Ok(local) => Msg::Window(WindowMsg::OpenUrl(local)),
+                        Err(e) => Msg::Window(WindowMsg::FetchFailed(e)),
+                    },
+                )
+            }
+            WindowMsg::FetchFailed(e) => {
+                self.push_event(&e, None);
                 Task::none()
             }
 
@@ -310,5 +343,74 @@ mod tests {
         let p = |s: &str| std::path::PathBuf::from(s);
         assert_eq!(installed(p("/bin/ui (deleted)")), p("/bin/ui"));
         assert_eq!(installed(p("/bin/ui")), p("/bin/ui"));
+    }
+}
+
+/// Copies `path` from ssh `host` to `dest`; the `file://` URL of the copy.
+fn fetch_remote(host: &str, path: &str, dest: &std::path::Path) -> Result<String, String> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let out = std::process::Command::new("scp")
+        .args(["-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--"])
+        .arg(format!("{host}:{}", remote_arg(path)))
+        .arg(dest)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("scp: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("fetch {path} failed: {}", err.trim()));
+    }
+    Ok(format!("file://{}", dest.display()))
+}
+
+/// Deletes files under `dir` last modified more than `age` before `now`, then the folders
+/// left empty. Errors are skipped: a file in use stays for the next pass.
+fn prune(dir: &std::path::Path, now: std::time::SystemTime, age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        let p = e.path();
+        if meta.is_dir() {
+            prune(&p, now, age);
+            let _ = std::fs::remove_dir(&p); // fails while not empty
+        } else if meta
+            .modified()
+            .is_ok_and(|m| now.duration_since(m).is_ok_and(|d| d > age))
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// `path` quoted for the remote shell scp runs it through (spaces, `$`, quotes).
+fn remote_arg(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    #[test]
+    fn remote_arg_quotes_for_the_shell() {
+        assert_eq!(super::remote_arg("/tmp/a b.png"), "'/tmp/a b.png'");
+        assert_eq!(super::remote_arg("/tmp/it's"), r"'/tmp/it'\''s'");
+    }
+
+    #[test]
+    fn prune_drops_old_files_and_empty_dirs() {
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("pa-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("n/a")).expect("temp dir");
+        std::fs::write(root.join("n/a/x.png"), b"x").expect("temp file");
+        let day = Duration::from_secs(86400);
+        super::prune(&root, SystemTime::now(), day);
+        assert!(root.join("n/a/x.png").exists(), "a fresh copy stays");
+        super::prune(&root, SystemTime::now() + 2 * day, day);
+        assert!(!root.join("n").exists(), "an old copy and its folders go");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -223,10 +223,33 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
     ];
+    let cache_rows = vec![
+        line(
+            "Folder for files opened from nodes",
+            iced::widget::text_input(
+                &app.prefs.remote_cache().display().to_string(),
+                &app.prefs.remote_cache_dir,
+            )
+            .on_input(|d| Msg::Pref(PrefMsg::SetRemoteCacheDir(d)))
+            .size(T_BODY)
+            .font(theme::MONO)
+            .width(280)
+            .style(|_, s| components::input_style(s)),
+        ),
+        line(
+            "Delete copies older than",
+            choice(
+                app.prefs.remote_cache_days,
+                &[(1, "1 day"), (7, "7 days"), (30, "30 days"), (0, "Never")],
+                |x| Msg::Pref(PrefMsg::SetRemoteCacheDays(x)),
+            ),
+        ),
+    ];
     let groups = [
         section("Appearance & terminal", appearance),
         section("Rail", rail_rows),
         section("Resource warnings", alert_rows),
+        section("Files from nodes", cache_rows),
         section("Features & experimental", feature_rows),
     ];
     Column::with_children(groups).spacing(SP4).into()

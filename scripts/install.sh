@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Build release and install for the current user: binaries, .desktop entry, icon.
 # The three binaries go to one directory — clients start protoagentd from next to themselves.
+# --headless: only protoagent and protoagentd (a remote node): no window, no wayland/xkbcommon.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIN="${PREFIX:-$HOME/.local}/bin"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+if [ "${1:-}" = --headless ]; then
+    cargo build --release -p protoagent-cli -p protoagent-daemon
+    install -d "$BIN"
+    install -m755 target/release/protoagent target/release/protoagentd "$BIN/"
+    echo "installed protoagent and protoagentd to $BIN"
+    exit 0
+fi
 
 cargo build --release --workspace
 install -d "$BIN" "$SHARE/applications" "$SHARE/icons/hicolor/scalable/apps"
