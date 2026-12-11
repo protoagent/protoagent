@@ -41,6 +41,8 @@ pub enum SavedNode {
         a: Box<SavedNode>,
         b: Box<SavedNode>,
     },
+    /// an editor group: its tabs (`Pane`s) and the shown one
+    Group { tabs: Vec<SavedNode>, active: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

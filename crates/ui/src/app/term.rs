@@ -442,8 +442,8 @@ impl App {
     pub(crate) fn on_term_widget(&mut self, session: SessionKey, m: TermWidgetMsg) -> Task<Msg> {
         match m {
             TermWidgetMsg::Focus => {
-                if let Some((tab, pane)) = self.ws.locate(&session) {
-                    self.ws.focus(tab, pane);
+                if let Some((pane, i)) = self.ws.locate(&session) {
+                    self.ws.activate(pane, i);
                 }
                 Task::none()
             }
