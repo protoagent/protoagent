@@ -79,14 +79,10 @@ Arch: `sudo pacman -S base-devel git curl libxkbcommon wayland`.
 
 ### Только демон (удалённая нода, сервер без окна)
 
-```sh
-sudo apt install -y build-essential pkg-config git curl   # wayland и xkbcommon не нужны
-./scripts/install.sh --headless   # protoagent и protoagentd → ~/.local/bin, без окна и ярлыка
-```
-
-Демон отдельно запускать не нужно: клиент с ноутбука (`protoagent node add <id> <host>`) заходит по
-ssh и вызывает `protoagent node-info`, который поднимает демон сам и находит `~/.local/bin` без
-правки `PATH`. На ноде нужны агенты и, для статусов PR, свой токен GitHub (см. ниже).
+Установка та же. Окно на такой машине просто не запускают, а демон отдельно стартовать не нужно:
+клиент с ноутбука (`protoagent node add <id> <host>`) заходит по ssh и вызывает
+`protoagent node-info`, который поднимает демон сам и находит `~/.local/bin` без правки `PATH`.
+На ноде нужны агенты и, для статусов PR, свой токен GitHub (см. ниже).
 
 ### Что нужно для работы
 
