@@ -109,7 +109,9 @@ Synchronized output (DEC 2026): BSU…ESU применяется целиком;
 `permission_suggestions` CLI без изменений, под кнопками сказано, что сохранится), Deny (если в строке
 ввода есть текст — «Deny, tell Claude»: текст уходит Claude как `message` отказа), Stop (отказ с
 `interrupt:true`, ход прерывается) — всё через `Request::AnswerPermission`. Edit до Allow: Edit
-(`new_string`), Write (`content`), NotebookEdit (`new_source`), ExitPlanMode (`plan`). Отвеченный или отменённый вопрос — одна тихая строка.
+(`new_string`), Write (`content`), NotebookEdit (`new_source`), ExitPlanMode (`plan`). AskUserQuestion — карточка «Claude asks»: варианты кнопками (`TermScreen::picks`,
+при `multiSelect` клик переключает), Answer появляется, когда выбран ответ на каждый вопрос, и шлёт
+`allow` с `updatedInput.answers` (текст вопроса → метка, несколько через запятую; форма из `sdk-tools.d.ts`). Отвеченный или отменённый вопрос — одна тихая строка.
 Рисуются последние 200 элементов (вид пересобирается каждый кадр). При открытии панели UI просит
 `Attach { feed: true }`, и демон шлёт headless-сессии одну строку-снимок своей ленты
 (`core::feed::SNAPSHOT`, последние 2000 элементов) и недописанную строку вместо сырого лога;

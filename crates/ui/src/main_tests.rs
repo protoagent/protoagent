@@ -175,6 +175,28 @@ mod tests {
         );
     }
 
+    /// AskUserQuestion picks: one replaces another, a multi-select click toggles.
+    #[test]
+    fn question_options_are_picked() {
+        let mut app = App::default();
+        let s = SessionKey::local("s1");
+        app.ws.terms.insert(
+            s.clone(),
+            workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+        );
+        let pick = |q: &str, l: &str, multi| {
+            Msg::Term(TermMsg::FeedPick(s.clone(), "r1".into(), q.into(), l.into(), multi))
+        };
+        let _ = app.update(pick("one", "a", false));
+        let _ = app.update(pick("one", "b", false));
+        let _ = app.update(pick("many", "a", true));
+        let _ = app.update(pick("many", "b", true));
+        let _ = app.update(pick("many", "a", true));
+        let p = &app.ws.terms[&s].picks["r1"];
+        assert_eq!(p["one"], ["b"]);
+        assert_eq!(p["many"], ["b"]);
+    }
+
     /// Deny with the message line's text: the text goes to Claude and leaves the line.
     #[test]
     fn deny_takes_the_message_line() {
@@ -863,6 +885,7 @@ mod snapshots {
 {"type":"user","uuid":"u2","message":{"role":"user","content":"Apply it."}}
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
 {"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
+{"type":"control_request","request_id":"r10","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"t10","input":{"questions":[{"question":"Which test runner?","header":"Runner","multiSelect":false,"options":[{"label":"cargo test","description":"std"},{"label":"nextest","description":"faster"}]}]}}}
 "###;
         let fixture = include_str!("../../core/tests/fixtures/feed.jsonl");
         protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
@@ -884,6 +907,10 @@ mod snapshots {
             iced::widget::text_editor::Content::with_text(
                 "fn main() {\n    println!(\"hello\");\n}",
             ),
+        );
+        t.picks.insert(
+            "r10".into(),
+            [("Which test runner?".to_string(), vec!["nextest".to_string()])].into(),
         );
         check_el(
             "feed-pane",
