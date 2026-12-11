@@ -568,13 +568,14 @@ fn move_body<'a>(
     if let Some(e) = error {
         c = c.push(para(vec![(format!("Move failed: {e}"), FG)]));
     }
-    c.push(buttons(
-        "Cancel",
-        btn("Move", B::Primary, false, None, Msg::Noop)
-            .on_press_maybe(ok.then_some(submit))
-            .into(),
-    ))
-    .into()
+    c.push(hline())
+        .push(buttons(
+            "Cancel",
+            btn("Move", B::Primary, false, None, Msg::Noop)
+                .on_press_maybe(ok.then_some(submit))
+                .into(),
+        ))
+        .into()
 }
 
 fn trust_body<'a>(project: &ProjectKey, pipeline: &str, commands: &str) -> Element<'a, Msg> {
@@ -648,7 +649,12 @@ fn reject_body<'a>(project: &ProjectKey, run: &str, f: &Fields) -> Element<'a, M
 
 fn forget_body<'a>(project: &ProjectKey, name: &str) -> Element<'a, Msg> {
     column![
-        semi("Remove project?", T_TITLE, FG),
+        row![
+            components::icon(components::ICON_TRASH, 15.0, FG_2),
+            semi("Remove project?", T_TITLE, FG),
+        ]
+        .spacing(SP2)
+        .align_y(iced::Alignment::Center),
         para(vec![
             (name.to_string(), FG),
             (
@@ -657,6 +663,7 @@ fn forget_body<'a>(project: &ProjectKey, name: &str) -> Element<'a, Msg> {
                 FG_2
             ),
         ]),
+        hline(),
         buttons(
             "Cancel",
             btn(
