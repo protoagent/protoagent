@@ -34,6 +34,7 @@ pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;
 pub(crate) use palette::PaletteMsg;
 pub(crate) use panes::PaneMsg;
+pub(crate) use panes::TabDrag;
 pub(crate) use prs::{PrMsg, PrsUi};
 pub(crate) use roles::{RoleMsg, RolesUi};
 pub(crate) use runs::{RunMsg, RunsUi};

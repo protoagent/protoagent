@@ -205,20 +205,7 @@ impl App {
                 // уже открыта — переход к панели; иначе новая вкладка или сплит
                 let split = self.pending_split.take();
                 self.ws.open(&project, &session, split);
-                let refresh = self.refresh(&project);
-                let (p2, i2, d) = (
-                    project.path.clone(),
-                    session.id.clone(),
-                    Daemon::for_node(&session.node),
-                );
-                self.selected = Some((project, session.clone()));
-                Task::batch([
-                    perform(
-                        move || ensure_listed(&d, &p2, &i2).map(|_| String::new()),
-                        move |r| done(r, Some(session)),
-                    ),
-                    refresh,
-                ])
+                self.attached(project, session)
             }
             SessionMsg::Adopt {
                 project,
@@ -934,6 +921,27 @@ fn set_closed(
     };
     protoagent_core::client::daemon::update_assignment(c, path, id, patch)?;
     Ok(())
+}
+
+impl App {
+    /// A session just took its place in a group: it becomes the selection, the node keeps it
+    /// listed, its project refreshes.
+    pub(crate) fn attached(&mut self, project: ProjectKey, session: SessionKey) -> Task<Msg> {
+        let refresh = self.refresh(&project);
+        let (path, id, d) = (
+            project.path.clone(),
+            session.id.clone(),
+            Daemon::for_node(&session.node),
+        );
+        self.selected = Some((project, session.clone()));
+        Task::batch([
+            perform(
+                move || ensure_listed(&d, &path, &id).map(|_| String::new()),
+                move |r| done(r, Some(session)),
+            ),
+            refresh,
+        ])
+    }
 }
 
 #[cfg(test)]

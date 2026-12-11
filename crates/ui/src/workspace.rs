@@ -98,6 +98,39 @@ impl Group {
     }
 }
 
+/// Where a session lands on a group (VS Code's drop zones): a tab of it, or a new group on
+/// one side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Zone {
+    /// The side a split of `axis` puts the new group on (Open to the right / below).
+    pub fn beside(axis: Axis) -> Self {
+        match axis {
+            Axis::Vertical => Zone::Right,
+            Axis::Horizontal => Zone::Bottom,
+        }
+    }
+
+    /// The grid's region of an edge; None for `Center`.
+    fn region(self) -> Option<pane_grid::Region> {
+        use pane_grid::{Edge, Region};
+        Some(Region::Edge(match self {
+            Zone::Center => return None,
+            Zone::Left => Edge::Left,
+            Zone::Right => Edge::Right,
+            Zone::Top => Edge::Top,
+            Zone::Bottom => Edge::Bottom,
+        }))
+    }
+}
+
 /// The window's groups: a pane_grid of them and the focused one.
 pub struct Groups {
     pub grid: pane_grid::State<Group>,
@@ -154,97 +187,55 @@ impl Workspace {
     }
 
     /// Open a session: open already — its tab comes forward; else a tab of the focused group.
-    /// With `split`, it goes into a new group beside the focused one (moved there when it is
-    /// open in another group, its terminal and connection kept). true: a new terminal.
+    /// With `split`, it goes into a new group beside the focused one (`Zone::beside`).
+    /// true: a new terminal.
     pub fn open(
         &mut self,
         project: &ProjectKey,
         session: &SessionKey,
         split: Option<Axis>,
     ) -> bool {
-        let fresh = match self.locate(session) {
-            Some((pane, i)) => {
-                let alone = self.groups.as_ref().is_some_and(|g| {
-                    g.focus == pane && g.grid.get(pane).is_some_and(|grp| grp.tabs.len() == 1)
-                });
-                if split.is_none() || alone {
-                    self.activate(pane, i);
-                    return false;
-                }
-                self.detach(pane, i);
+        let Some(focus) = self.groups.as_ref().map(|g| g.focus) else {
+            let (grid, focus) = pane_grid::State::new(Group::new(session.clone()));
+            self.groups = Some(Groups { grid, focus });
+            return self.attach(project, session);
+        };
+        match (split, self.locate(session)) {
+            (Some(axis), _) => self.place(project, session, focus, Zone::beside(axis)),
+            (None, Some((pane, i))) => {
+                self.activate(pane, i);
                 false
             }
-            None => {
-                self.terms.insert(
-                    session.clone(),
-                    TermScreen::new(project.clone(), session.clone()),
-                );
-                true
-            }
-        };
-        match (&mut self.groups, split) {
-            (Some(g), Some(axis)) => {
-                if let Some((pane, _)) = g.grid.split(axis, g.focus, Group::new(session.clone())) {
-                    g.focus = pane;
-                }
-            }
-            (Some(g), None) => {
-                if let Some(grp) = g.grid.get_mut(g.focus) {
-                    let at = (grp.active + 1).min(grp.tabs.len());
-                    grp.tabs.insert(at, session.clone());
-                    grp.active = at;
-                }
-            }
-            (None, _) => {
-                let (grid, focus) = pane_grid::State::new(Group::new(session.clone()));
-                self.groups = Some(Groups { grid, focus });
-            }
+            (None, None) => self.place(project, session, focus, Zone::Center),
         }
-        self.sync_focus();
-        fresh
     }
 
-    /// A dropped tab or rail session: `Center` makes it a tab of `pane`, an edge a new group on
-    /// that side. Moved when open elsewhere (terminal kept). true: a new terminal.
+    /// Put a session at `zone` of group `pane` and focus it: `Center` makes it a tab there, an
+    /// edge a new group on that side. Open elsewhere: it moves, its terminal kept; into its own
+    /// group, or a lone tab beside itself, it only comes forward. true: a new terminal.
     pub fn place(
         &mut self,
         project: &ProjectKey,
         session: &SessionKey,
         pane: Pane,
-        region: pane_grid::Region,
+        zone: Zone,
     ) -> bool {
-        let Some(g) = &self.groups else {
-            return self.open(project, session, None);
-        };
-        let Some(target) = g.grid.get(pane) else {
+        let Some(target) = self.groups.as_ref().and_then(|g| g.grid.get(pane)) else {
             return false;
         };
-        let fresh = match self.locate(session) {
-            Some((from, i)) => {
-                // into its own group, or the lone tab beside itself: nothing moves
-                if from == pane
-                    && (matches!(region, pane_grid::Region::Center) || target.tabs.len() == 1)
-                {
-                    self.activate(pane, i);
-                    return false;
-                }
-                // `from != pane` or `from` keeps tabs: `pane` survives the detach
-                self.detach(from, i);
-                false
+        if let Some((from, i)) = self.locate(session) {
+            if from == pane && (zone == Zone::Center || target.tabs.len() == 1) {
+                self.activate(pane, i);
+                return false;
             }
-            None => {
-                self.terms.insert(
-                    session.clone(),
-                    TermScreen::new(project.clone(), session.clone()),
-                );
-                true
-            }
-        };
+            // `from != pane`, or `from` keeps other tabs: `pane` survives the detach
+            self.detach(from, i);
+        }
         let Some(g) = &mut self.groups else {
-            return fresh;
+            return false;
         };
-        match region {
-            pane_grid::Region::Center => {
+        match zone.region() {
+            None => {
                 if let Some(grp) = g.grid.get_mut(pane) {
                     let at = (grp.active + 1).min(grp.tabs.len());
                     grp.tabs.insert(at, session.clone());
@@ -252,15 +243,25 @@ impl Workspace {
                 }
                 g.focus = pane;
             }
-            pane_grid::Region::Edge(_) => {
-                if let Some((new, _)) =
-                    g.grid
-                        .split(Axis::Vertical, pane, Group::new(session.clone()))
-                {
+            Some(region) => {
+                // split anyhow, then `split_with` moves the new pane to the zone's side
+                let new = Group::new(session.clone());
+                if let Some((new, _)) = g.grid.split(Axis::Vertical, pane, new) {
                     g.grid.split_with(pane, new, region);
                     g.focus = new;
                 }
             }
+        }
+        self.attach(project, session)
+    }
+
+    /// After a session took its place in a group: its terminal (kept when it had one) and the
+    /// cursor follow the focus. true: the terminal is new.
+    fn attach(&mut self, project: &ProjectKey, session: &SessionKey) -> bool {
+        let fresh = !self.terms.contains_key(session);
+        if fresh {
+            let t = TermScreen::new(project.clone(), session.clone());
+            self.terms.insert(session.clone(), t);
         }
         self.sync_focus();
         fresh
@@ -580,7 +581,6 @@ mod tests {
     /// beside itself stays, and the group it left closes when empty.
     #[test]
     fn groups_take_dropped_tabs() {
-        use pane_grid::{Edge, Region};
         let p = ProjectKey::local("/p");
         let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
         let mut ws = Workspace::default();
@@ -588,7 +588,7 @@ mod tests {
         ws.open(&p, &b, None);
         let left = ws.locate(&a).expect("a is open").0;
         // b to the left edge of its own group: a new group left of it
-        assert!(!ws.place(&p, &b, left, Region::Edge(Edge::Left)));
+        assert!(!ws.place(&p, &b, left, Zone::Left));
         assert_eq!(tabs(&ws).concat(), ["a", "b"]);
         let g = ws.groups.as_ref().expect("groups");
         let (bp, _) = ws.locate(&b).expect("b is open");
@@ -596,14 +596,14 @@ mod tests {
             if matches!(**a, pane_grid::Node::Pane(x) if x == bp)));
         assert_eq!(ws.focused_key(), Some(&b));
         // the lone b beside itself: nothing moves
-        assert!(!ws.place(&p, &b, bp, Region::Edge(Edge::Bottom)));
+        assert!(!ws.place(&p, &b, bp, Zone::Bottom));
         assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
         // b into a's group: its own group closes
-        ws.place(&p, &b, left, Region::Center);
+        ws.place(&p, &b, left, Zone::Center);
         assert_eq!(tabs(&ws), [vec!["a", "b"]]);
         assert_eq!(ws.focused_key(), Some(&b));
         // a session not open yet: a new terminal on the right edge
-        assert!(ws.place(&p, &c, left, Region::Edge(Edge::Right)));
+        assert!(ws.place(&p, &c, left, Zone::Right));
         assert_eq!(ws.focused_key(), Some(&c));
         assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
     }

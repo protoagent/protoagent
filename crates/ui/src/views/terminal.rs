@@ -76,56 +76,49 @@ pub(super) fn terminals(app: &App) -> El<'_> {
 /// While a tab or a rail session is dragged: five zones over a group (VS Code's), the centre
 /// adds a tab, an edge splits; the hovered one shows where the session lands.
 fn drop_zones<'a>(app: &'a App, pane: iced::widget::pane_grid::Pane) -> El<'a> {
-    use iced::widget::pane_grid::{Edge, Region};
-    let d = &app.rail.drag;
-    if d.tab.is_none() && d.sess.is_none() {
+    use crate::workspace::Zone;
+    if app.dragged().is_none() {
         return space::horizontal().into();
     }
-    let zone = |r: Region, w: u16, h: u16| -> El<'a> {
+    let zone = |z: Zone, w: u16, h: u16| -> El<'a> {
         iced::widget::mouse_area(
             container(space::horizontal())
                 .width(Length::FillPortion(w))
                 .height(Length::FillPortion(h)),
         )
         .interaction(iced::mouse::Interaction::Grabbing)
-        .on_enter(Msg::Pane(PaneMsg::DropHover(pane, r)))
-        .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, r)))
-        .on_release(Msg::Pane(PaneMsg::Drop(pane, r)))
+        .on_enter(Msg::Pane(PaneMsg::DropHover(pane, z)))
+        .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, z)))
+        .on_release(Msg::Pane(PaneMsg::Drop(pane, z)))
         .into()
     };
     let zones = iced::widget::column![
-        zone(Region::Edge(Edge::Top), 1, 1),
+        zone(Zone::Top, 1, 1),
         row![
-            zone(Region::Edge(Edge::Left), 1, 1),
-            zone(Region::Center, 2, 1),
-            zone(Region::Edge(Edge::Right), 1, 1),
+            zone(Zone::Left, 1, 1),
+            zone(Zone::Center, 2, 1),
+            zone(Zone::Right, 1, 1),
         ]
         .height(Length::FillPortion(2)),
-        zone(Region::Edge(Edge::Bottom), 1, 1),
+        zone(Zone::Bottom, 1, 1),
     ];
-    let Some((_, region)) = d.drop.filter(|(p, _)| *p == pane) else {
+    let Some((_, over)) = app.tab_drag.over.filter(|(p, _)| *p == pane) else {
         return zones.into();
     };
     // the half (or the whole) the session will take; neutral, like a selection
-    let shade = || -> El<'a> {
+    let fill = || {
         container(space::horizontal())
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| surface(theme::DROP, FG_3, R_L))
-            .into()
     };
-    let gap = || -> El<'a> {
-        container(space::horizontal())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    };
-    let preview: El = match region {
-        Region::Center => shade(),
-        Region::Edge(Edge::Left) => row![shade(), gap()].into(),
-        Region::Edge(Edge::Right) => row![gap(), shade()].into(),
-        Region::Edge(Edge::Top) => iced::widget::column![shade(), gap()].into(),
-        Region::Edge(Edge::Bottom) => iced::widget::column![gap(), shade()].into(),
+    let shade = || -> El<'a> { fill().style(|_| surface(theme::DROP, FG_3, R_L)).into() };
+    let gap = || -> El<'a> { fill().into() };
+    let preview: El = match over {
+        Zone::Center => shade(),
+        Zone::Left => row![shade(), gap()].into(),
+        Zone::Right => row![gap(), shade()].into(),
+        Zone::Top => iced::widget::column![shade(), gap()].into(),
+        Zone::Bottom => iced::widget::column![gap(), shade()].into(),
     };
     iced::widget::stack![container(preview).padding(SP1), zones].into()
 }

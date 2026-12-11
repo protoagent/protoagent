@@ -994,7 +994,7 @@ mod snapshots {
             t.conn = termworker::Conn::Connected;
         }
         let (right, _) = app.ws.locate(&other).expect("other is open");
-        let bottom = pane_grid::Region::Edge(pane_grid::Edge::Bottom);
+        let bottom = workspace::Zone::Bottom;
         let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
         let _ = app.handle(Msg::Pane(PaneMsg::DropHover(right, bottom)));
         check("terminal-drop", &app);
@@ -1002,7 +1002,7 @@ mod snapshots {
         let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
         assert_eq!(app.ws.focused_key(), Some(&s));
         assert_eq!(app.ws.groups.as_ref().map(|g| g.grid.len()), Some(2));
-        assert!(app.rail.drag.tab.is_none() && app.rail.drag.drop.is_none());
+        assert!(app.dragged().is_none() && app.tab_drag.over.is_none());
     }
 
     /// A rail session dropped on a group's centre opens there as a tab.
@@ -1020,7 +1020,7 @@ mod snapshots {
         }));
         let (pane, _) = app.ws.locate(&s).expect("s is open");
         let _ = app.handle(Msg::Drag(DragMsg::SessPress(other.clone())));
-        let _ = app.handle(Msg::Pane(PaneMsg::Drop(pane, pane_grid::Region::Center)));
+        let _ = app.handle(Msg::Pane(PaneMsg::Drop(pane, workspace::Zone::Center)));
         assert_eq!(app.ws.locate(&other), Some((pane, 1)));
         assert_eq!(app.ws.focused_key(), Some(&other));
         assert!(app.rail.drag.sess.is_none());

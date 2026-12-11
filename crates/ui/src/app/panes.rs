@@ -1,6 +1,21 @@
 //! Groups and their tabs: switching, closing, resizing, dragging and splitting.
 
+use crate::workspace::Zone;
 use crate::*;
+
+/// A group's tab being dragged: armed by a press on it, the zone under the cursor.
+#[derive(Debug, Default)]
+pub struct TabDrag {
+    pub tab: Option<SessionKey>,
+    pub over: Option<(pane_grid::Pane, Zone)>,
+}
+
+impl App {
+    /// The session being dragged onto the groups: a tab, or a rail row.
+    pub(crate) fn dragged(&self) -> Option<&SessionKey> {
+        self.tab_drag.tab.as_ref().or(self.rail.drag.sess.as_ref())
+    }
+}
 
 /// Tab and pane messages, `Msg::Pane`.
 #[derive(Debug, Clone)]
@@ -8,11 +23,11 @@ pub enum PaneMsg {
     ShowTerminals,
     /// a press on a tab: bring it forward and arm its drag
     TabPress(pane_grid::Pane, usize),
-    /// the cursor entered / left a group's drop zone while a tab or rail session is dragged
-    DropHover(pane_grid::Pane, pane_grid::Region),
-    DropLeave(pane_grid::Pane, pane_grid::Region),
+    /// the cursor entered / left a group's drop zone while a session is dragged
+    DropHover(pane_grid::Pane, Zone),
+    DropLeave(pane_grid::Pane, Zone),
     /// released over a drop zone
-    Drop(pane_grid::Pane, pane_grid::Region),
+    Drop(pane_grid::Pane, Zone),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -33,44 +48,38 @@ impl App {
             }
             PaneMsg::TabPress(pane, i) => {
                 self.ws.activate(pane, i);
-                self.rail.drag.tab = self.ws.focused_key().cloned();
+                self.tab_drag.tab = self.ws.focused_key().cloned();
                 Task::none()
             }
-            PaneMsg::DropHover(pane, region) => {
-                self.rail.drag.drop = Some((pane, region));
+            PaneMsg::DropHover(pane, zone) => {
+                self.tab_drag.over = Some((pane, zone));
                 Task::none()
             }
-            PaneMsg::DropLeave(pane, region) => {
-                if (self.rail.drag.drop).is_some_and(|(p, r)| p == pane && same(r, region)) {
-                    self.rail.drag.drop = None;
+            PaneMsg::DropLeave(pane, zone) => {
+                // the next zone's enter may come first
+                if self.tab_drag.over == Some((pane, zone)) {
+                    self.tab_drag.over = None;
                 }
                 Task::none()
             }
-            PaneMsg::Drop(pane, region) => {
-                let d = &mut self.rail.drag;
-                d.drop = None;
+            PaneMsg::Drop(pane, zone) => {
+                let dragged = self.tab_drag.tab.take().or(self.rail.drag.sess.take());
+                self.tab_drag.over = None;
                 self.layout.panel_drag = None;
-                let Some(session) = d.tab.take().or_else(|| d.sess.take()) else {
+                let Some(session) = dragged else {
                     return Task::none();
                 };
-                // a rail session not open yet opens the usual way (a tab of the focused
-                // group), then moves to the zone
-                let open = match self.ws.terms.get(&session) {
-                    Some(_) => Task::none(),
+                let project = match self.ws.terms.get(&session) {
+                    Some(t) => t.project.clone(),
                     None => match self.find(&session) {
-                        Some((p, _)) => {
-                            let project = p.key();
-                            self.ws.focus(pane);
-                            let session = session.clone();
-                            self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
-                        }
+                        Some((p, _)) => p.key(),
                         None => return Task::none(),
                     },
                 };
-                if let Some(project) = self.ws.terms.get(&session).map(|t| t.project.clone()) {
-                    self.ws.place(&project, &session, pane, region);
+                if self.ws.place(&project, &session, pane, zone) {
+                    return self.attached(project, session);
                 }
-                open
+                Task::none()
             }
             PaneMsg::CycleTab(d) => {
                 self.ws.cycle_tab(d);
@@ -139,21 +148,5 @@ impl App {
             };
         }
         Task::none()
-    }
-}
-
-/// `Region` has no `PartialEq` in iced 0.14.
-fn same(a: pane_grid::Region, b: pane_grid::Region) -> bool {
-    use pane_grid::{Edge, Region};
-    match (a, b) {
-        (Region::Center, Region::Center) => true,
-        (Region::Edge(x), Region::Edge(y)) => matches!(
-            (x, y),
-            (Edge::Top, Edge::Top)
-                | (Edge::Bottom, Edge::Bottom)
-                | (Edge::Left, Edge::Left)
-                | (Edge::Right, Edge::Right)
-        ),
-        _ => false,
     }
 }
