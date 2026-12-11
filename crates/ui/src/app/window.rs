@@ -351,17 +351,22 @@ fn fetch_remote(host: &str, path: &str, dest: &std::path::Path) -> Result<String
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let out = std::process::Command::new("scp")
-        .args(["-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--"])
-        .arg(format!("{host}:{}", remote_arg(path)))
-        .arg(dest)
+    // `ssh … cat`, not scp: scp's SFTP mode (OpenSSH 9+) takes the quotes as part of the name
+    let part = dest.with_extension("part");
+    let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let out = std::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host])
+        .arg(format!("cat -- {}", remote_arg(path)))
         .stdin(std::process::Stdio::null())
+        .stdout(file)
         .output()
-        .map_err(|e| format!("scp: {e}"))?;
+        .map_err(|e| format!("ssh: {e}"))?;
     if !out.status.success() {
+        let _ = std::fs::remove_file(&part);
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("fetch {path} failed: {}", err.trim()));
     }
+    std::fs::rename(&part, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(format!("file://{}", dest.display()))
 }
 
@@ -386,7 +391,7 @@ fn prune(dir: &std::path::Path, now: std::time::SystemTime, age: std::time::Dura
     }
 }
 
-/// `path` quoted for the remote shell scp runs it through (spaces, `$`, quotes).
+/// `path` quoted for the remote shell `ssh` runs the command in (spaces, `$`, quotes).
 fn remote_arg(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
 }
