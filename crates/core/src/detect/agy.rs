@@ -94,10 +94,19 @@ pub fn agy_models_stale(cache_path: &Path, ttl: std::time::Duration) -> bool {
     crate::time::unix_now().saturating_sub(cache.updated_at) >= ttl.as_secs()
 }
 
+fn strip_agy_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars() {
+        if k.starts_with("ANTIGRAVITY_") {
+            cmd.env_remove(k);
+        }
+    }
+}
+
 /// Runs `agy models` (via `protoagent_sys::output`), parses the result, and atomically writes
 /// the cache to `cache_path`.
 pub fn refresh_agy_models(cache_path: &Path) -> Result<Vec<AgyModel>> {
     let mut cmd = std::process::Command::new("agy");
+    strip_agy_env(&mut cmd);
     cmd.arg("models");
     let out = protoagent_sys::output(&mut cmd).context("running agy models")?;
     anyhow::ensure!(
@@ -589,6 +598,7 @@ pub(super) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String
 pub(super) fn delete_session(id: &str) -> Result<()> {
     anyhow::ensure!(!id.starts_with('-'), "bad conversation id {id:?}");
     let mut cmd = std::process::Command::new("agy");
+    strip_agy_env(&mut cmd);
     cmd.args(["conversations", "clean", "--yes", id]);
     let out = protoagent_sys::output(&mut cmd).context("running agy conversations clean")?;
     if !out.status.success() {

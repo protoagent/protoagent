@@ -205,16 +205,19 @@ fn cost(a: &Activity) -> Option<El<'_>> {
             Some(pct) => t(format!("{pct}% from cache"), T_META, FG_3).into(),
             None => space::horizontal().width(0).into(),
         };
-        col = col
-            .push(sec_head("Cost", Some(val(format!("${:.2}", u.cost_usd)))))
-            .push(line(
-                "↓",
-                row![t("Input tokens", T_META, FG_2), cached_el]
-                    .spacing(SP_S)
-                    .align_y(Alignment::Center)
-                    .into(),
-                Some(val(tokens(u.input_total()))),
-            ));
+        let header = if u.cost_usd > 0.0 {
+            sec_head("Cost", Some(val(format!("${:.2}", u.cost_usd))))
+        } else {
+            sec_head("Tokens", None)
+        };
+        col = col.push(header).push(line(
+            "↓",
+            row![t("Input tokens", T_META, FG_2), cached_el]
+                .spacing(SP_S)
+                .align_y(Alignment::Center)
+                .into(),
+            Some(val(tokens(u.input_total()))),
+        ));
         if let Some(pct) = cache_pct {
             if let Some(bar) = seg_bar(
                 &[(pct, FG_3), (100u64.saturating_sub(pct), LINE_2)],
@@ -230,12 +233,16 @@ fn cost(a: &Activity) -> Option<El<'_>> {
             Some(val(tokens(u.output))),
         ));
         for m in &a.models {
-            let what = format!(
-                "${:.2} · {} in · {} out",
-                m.cost_usd,
-                tokens(m.input),
-                tokens(m.output)
-            );
+            let what = if m.cost_usd > 0.0 {
+                format!(
+                    "${:.2} · {} in · {} out",
+                    m.cost_usd,
+                    tokens(m.input),
+                    tokens(m.output)
+                )
+            } else {
+                format!("{} in · {} out", tokens(m.input), tokens(m.output))
+            };
             col = col.push(line(
                 "·",
                 fit(short_model(&m.name), T_META, FG_2, MONO),
