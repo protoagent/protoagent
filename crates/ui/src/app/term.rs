@@ -28,7 +28,7 @@ pub enum TermMsg {
     /// the feed's input line goes to the agent as its next message
     FeedSend(SessionKey),
     /// a permission question answered from the feed: request id, the CLI's answer object
-    FeedAnswer(SessionKey, String, serde_json::Value),
+    FeedAnswer(SessionKey, String, protoagent_core::feed::Answer),
     /// deny a question with the message line's text as what Claude should do instead
     FeedDenyWith(SessionKey, String),
     /// an AskUserQuestion option clicked: request id, question, label, whether several may be
@@ -275,8 +275,8 @@ impl App {
                     return Task::none();
                 };
                 let message = std::mem::take(&mut t.draft);
-                let response = serde_json::json!({"behavior": "deny", "message": message});
-                self.handle_term(TermMsg::FeedAnswer(session, request_id, response))
+                let answer = protoagent_core::feed::Answer::deny(&message);
+                self.handle_term(TermMsg::FeedAnswer(session, request_id, answer))
             }
             TermMsg::FeedAnswer(session, request_id, response) => {
                 let fresh = (self.ws.terms.get_mut(&session)).is_some_and(|t| {
@@ -291,7 +291,11 @@ impl App {
                 perform(
                     {
                         let request_id = request_id.clone();
-                        move || d.with_conn(|c| c.answer_permission(&id, &request_id, response))
+                        move || {
+                            d.with_conn(|c| {
+                                c.answer_permission(&id, &request_id, response.to_value())
+                            })
+                        }
                     },
                     move |r| {
                         let r = r.map_err(|e| format!("{e:#}"));

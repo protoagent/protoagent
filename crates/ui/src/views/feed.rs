@@ -6,7 +6,7 @@ use crate::data::SessionState;
 use components::{btn, chevron, state_mark, state_word_at, surface, t, wait_ring, Kind};
 use iced::widget::text::Wrapping;
 use iced::widget::{markdown, mouse_area, pick_list, rich_text, scrollable, text_input};
-use protoagent_core::feed::{diff_lines, Item, PermissionState};
+use protoagent_core::feed::{diff_lines, Answer, Item, PermissionState};
 use serde_json::{json, Value};
 use theme::{
     FG, FG_2, FG_3, LINE, MONO, NEG, POS, RAISED, R_L, R_S, SP1, SP2, SP3, TERM_ASK, T_BODY,
@@ -635,7 +635,7 @@ fn permission<'a>(
     let edit_msg = |text: Option<String>| {
         Msg::Term(TermMsg::FeedEdit(key.clone(), request_id.to_string(), text))
     };
-    let answer = |response: Value| {
+    let answer = |response: Answer| {
         Msg::Term(TermMsg::FeedAnswer(
             key.clone(),
             request_id.to_string(),
@@ -687,7 +687,10 @@ fn permission<'a>(
         }
         input["answers"] = Value::Object(answers);
     }
-    let allow = json!({"behavior": "allow", "updatedInput": input});
+    let allow = Answer::Allow {
+        input: input.clone(),
+        save: None,
+    };
     let mut buttons = row![].spacing(SP2).align_y(Alignment::Center);
     if ready {
         let label = if tool_name == "AskUserQuestion" {
@@ -699,8 +702,13 @@ fn permission<'a>(
     }
     let saved = saves(suggestions);
     if !saved.is_empty() {
-        let mut always = allow;
-        always["updatedPermissions"] = suggestions.clone();
+        let always = match allow {
+            Answer::Allow { input, .. } => Answer::Allow {
+                input,
+                save: Some(suggestions.clone()),
+            },
+            deny => deny,
+        };
         buttons = buttons.push(btn("Always", Kind::Normal, true, None, answer(always)));
     }
     if let Some(f) = field {
@@ -715,7 +723,7 @@ fn permission<'a>(
     }
     // with text in the message line, Deny sends it as what to do instead
     let deny = if pane.draft.trim().is_empty() {
-        answer(json!({"behavior": "deny", "message": "The user denied this tool use."}))
+        answer(Answer::deny(""))
     } else {
         Msg::Term(TermMsg::FeedDenyWith(key.clone(), request_id.to_string()))
     };
@@ -725,8 +733,7 @@ fn permission<'a>(
         "Deny, tell Claude"
     };
     buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
-    let stop =
-        json!({"behavior": "deny", "message": "The user stopped the turn.", "interrupt": true});
+    let stop = Answer::stop();
     buttons = buttons.push(btn("Stop", Kind::Normal, true, None, answer(stop)));
     if let Some(c) = editing {
         let (key, rid) = (key.clone(), request_id.to_string());

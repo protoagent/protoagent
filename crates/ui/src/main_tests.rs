@@ -86,7 +86,7 @@ mod tests {
         let _ = app.update(Msg::Term(TermMsg::FeedAnswer(
             s.clone(),
             "r1".into(),
-            serde_json::json!({}),
+            protoagent_core::feed::Answer::stop(),
         )));
         assert!(app.ws.terms[&s].editing.is_empty());
     }
@@ -157,7 +157,7 @@ mod tests {
             Msg::Term(TermMsg::FeedAnswer(
                 s.clone(),
                 "r1".into(),
-                serde_json::json!({}),
+                protoagent_core::feed::Answer::stop(),
             ))
         };
         let _ = app.update(answer());

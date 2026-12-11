@@ -28,6 +28,7 @@ fn shape(item: &Item) -> String {
             tool_name, state, ..
         } => format!("ask {tool_name}:{state:?}"),
         Item::TurnEnd { error, .. } => format!("end:{}", error.as_deref().unwrap_or("ok")),
+        Item::Notice { text } => format!("notice:{text}"),
         Item::Unknown(_) => "unknown".into(),
     }
 }
