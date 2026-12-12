@@ -1579,6 +1579,19 @@ mod snapshots {
         check("node", &live(Screen::Node(NodeId::local())));
     }
 
+    /// This machine with a name and an icon: its node screen, then its Name and icon dialog.
+    #[test]
+    fn local_look() {
+        let mut app = live(Screen::Node(NodeId::local()));
+        app.fl.fleet.local = protoagent_core::client::nodes::Look {
+            label: "Workstation".into(),
+            icon: "monitor".into(),
+        };
+        check("node-local-look", &app);
+        let _ = app.handle(Msg::Fleet(crate::FleetMsg::LookOpen(NodeId::local())));
+        check("node-local-look-dialog", &app);
+    }
+
     #[test]
     fn queue_overlay() {
         let mut app = live(Screen::Home);

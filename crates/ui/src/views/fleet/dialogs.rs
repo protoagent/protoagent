@@ -301,9 +301,14 @@ pub(super) fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
 /// A remote node's display name and icon; the id (`--node`, tunnels) stays.
 pub(super) fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &str) -> El<'a> {
     let f = Msg::Fleet;
+    // an empty name shows as the id, this machine's as its host name
+    let (title, default) = match id.is_local() {
+        true => ("This machine".to_string(), crate::fleet::hostname()),
+        false => (format!("Node {id}"), id.to_string()),
+    };
     let body = column![
         semi("Name", T_META, FG_2),
-        input(id.as_str(), label, true)
+        input(&default, label, true)
             .id(LOOK_INPUT)
             .on_input(|s| Msg::Fleet(FleetMsg::LookLabel(s)))
             .on_submit(f(FleetMsg::Enter)),
@@ -321,8 +326,8 @@ pub(super) fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &str) -> El<'a>
         }))
         .spacing(SP1),
         t(
-            "The icon marks this node in the rail and its sessions' tabs. No icon: the name's \
-             first letter. Empty name: the id.",
+            "The icon marks the node in the rail and in its sessions' tabs. Empty: the default \
+             name; no icon (a remote node shows its name's first letter).",
             T_META,
             FG_3
         )
@@ -348,7 +353,7 @@ pub(super) fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &str) -> El<'a>
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
-    frame(format!("Node {id}"), false, body.into(), foot.into(), 460.0)
+    frame(title, false, body.into(), foot.into(), 460.0)
 }
 
 pub(super) fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {

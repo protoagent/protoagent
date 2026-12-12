@@ -30,17 +30,24 @@ impl App {
 
     /// The host shown for `node`: this machine's name, a node's id.
     pub fn node_host(&self, node: &NodeId) -> String {
+        let (label, _) = self.node_look(node);
+        match (label.is_empty(), node.is_local()) {
+            (false, _) => label.to_string(),
+            (true, true) => fleet::hostname(),
+            (true, false) => node.to_string(),
+        }
+    }
+
+    /// The name and icon key the owner gave `node`; empty when none (or the node is unknown).
+    pub fn node_look(&self, node: &NodeId) -> (&str, &str) {
         if node.is_local() {
-            return fleet::hostname();
+            let l = &self.fl.fleet.local;
+            return (&l.label, &l.icon);
         }
-        let Some(n) = self.fl.fleet.get(node).map(|v| &v.node) else {
-            return node.to_string();
-        };
-        if n.label.is_empty() {
-            n.id.clone()
-        } else {
-            n.label.clone()
-        }
+        self.fl
+            .fleet
+            .get(node)
+            .map_or(("", ""), |v| (&v.node.label, &v.node.icon))
     }
 
     /// What `ssh` gets for `node`.
@@ -235,9 +242,8 @@ impl App {
             }
             FleetMsg::LookOpen(id) => {
                 self.fl.menu = false;
-                let (label, icon) = (self.fl.fleet.get(&id))
-                    .map(|v| (v.node.label.clone(), v.node.icon.clone()))
-                    .unwrap_or_default();
+                let (label, icon) = self.node_look(&id);
+                let (label, icon) = (label.to_string(), icon.to_string());
                 self.fl.dialog = Some(Dialog::Look { id, label, icon });
                 return iced::widget::operation::focus(LOOK_INPUT);
             }
