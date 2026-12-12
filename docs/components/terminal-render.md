@@ -131,8 +131,9 @@ TermShared (Arc<Mutex>) ── gen ──┐
 ```
 crates/ui/src/termw.rs          — TermShared, ввод, мышь, ссылки, prof (как есть)
 crates/ui/src/termw/frame.rs    — Snapshot/Run: grid → styled runs, colors (pure logic; build_frame in gpu.rs)
-crates/ui/src/termw/gpu.rs      — Program/Primitive, Pipeline, PaneBuffers, build_frame, Atlas
-                                  (растр, упаковка, uv), шейдер (`const SHADER`, WGSL)
+crates/ui/src/termw/gpu.rs      — Program, build_frame, cursor; в `gpu/`: `encode.rs` (Primitive,
+                                  PaneBufs), `atlas.rs` (Atlas: растр, упаковка, uv), `pipeline.rs`
+                                  (Pipeline, шейдер `const SHADER`, WGSL), `tests.rs`
 crates/ui/src/termw/boxdraw.rs  — процедурные box-drawing / блоки (фаза 4)
 ```
 
@@ -364,7 +365,7 @@ GPU-путь держит кадр у нижней границы во всех 
 строится без lock и без `String`/`Vec` на каждый `Run`. Эквивалентность с прежней сборкой проверяет
 `snapshot_frame_matches_direct_build`.
 
-Как мерили: `frame_lock_bench`, `#[ignore]`-тест в `gpu.rs`, один код до и после, команда в его
+Как мерили: `frame_lock_bench`, `#[ignore]`-тест в `gpu/tests.rs`, один код до и после, команда в его
 комментарии. Release, i9-11900KF, RTX 4070 SUPER, headless-устройство wgpu без окна и present;
 `prepare` — настоящий вызов, `queue.submit` пустой. Три прогона до и три после, в таблице
 второй; разброс p50 между прогонами — до ~10%, p99 шумнее. Машина не простаивала (load 2–6).
@@ -434,7 +435,7 @@ load 3–6 (шла сборка), второй из двух прогонов.
 воркер не влияет (`worker wait` p99 ≤ 0,04 мс). Главный поток кадров — агент, который печатает, —
 прокручивает экран, а прокрутка в `alacritty_terminal` даёт полный damage: частичная загрузка не
 сэкономит именно там. Выигрыш был бы на эхе клавиши, где один кадр в 1,4 мс не заметен. Мигание
-курсора кадр не пересобирает вовсе: курсор — отдельный буфер панели со своим ключом (`gpu.rs`,
+курсора кадр не пересобирает вовсе: курсор — отдельный буфер панели со своим ключом (`gpu/encode.rs`,
 `cursor_drawn`), damage ему ничего не дал бы. TUI, которые перерисовывают экран на месте на
 alternate screen (opencode), дают частичный damage — этот случай не измерен. Решение: damage
 tracking не делаем. Вернуться, если профиль реальной панели покажет `prepare` > 4 мс (половина

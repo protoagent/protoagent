@@ -4,6 +4,7 @@ mod daemon;
 mod drag;
 pub mod favicon;
 pub use favicon::host as favicon_host;
+mod files;
 mod fleet;
 pub use fleet::NodeLoad;
 mod gh;
@@ -28,13 +29,14 @@ pub(crate) use windows::OsWindows;
 
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
+pub(crate) use files::{FileDrag, FilesMsg, FilesUi, InlineAction, ThumbKey};
 pub(crate) use fleet::{
     AddNode, Dialog, FleetMsg, FleetUi, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT,
     PROJECTS_INPUT, PROJECT_NAME_INPUT,
 };
 pub(crate) use gh::Gh;
 pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
-pub(crate) use layout::{Layout, LayoutMsg};
+pub(crate) use layout::{FilesDock, Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;
 pub(crate) use palette::PaletteMsg;

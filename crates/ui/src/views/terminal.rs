@@ -79,6 +79,47 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
 /// adds a tab, an edge splits; the hovered one shows where the session lands.
 fn drop_zones<'a>(app: &'a App, pane: At) -> El<'a> {
     use crate::workspace::Zone;
+    if let crate::app::FileDrag::Active {
+        node, paths, over, ..
+    } = &app.files.drag
+    {
+        let hovered = *over == Some(pane);
+        let same_node = app
+            .ws
+            .get(pane)
+            .and_then(|g| g.key())
+            .is_some_and(|s| s.node == *node);
+        let content: El = if hovered {
+            let label = if !same_node {
+                "Different node".to_string()
+            } else if paths.len() > 1 {
+                format!("Drop to insert {} paths", paths.len())
+            } else {
+                "Drop to insert path".to_string()
+            };
+            container(components::boxed(
+                container(t(label, T_BODY, FG)).padding([SP1, SP3]),
+                OVERLAY,
+                LINE_2,
+                R_L,
+            ))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| surface(theme::DROP, if same_node { FG_3 } else { LINE }, R_L))
+            .into()
+        } else {
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+        return iced::widget::mouse_area(content)
+            .interaction(iced::mouse::Interaction::Grabbing)
+            .on_enter(Msg::Files(crate::FilesMsg::DropHover(pane)))
+            .on_exit(Msg::Files(crate::FilesMsg::DropLeave(pane)))
+            .on_release(Msg::Files(crate::FilesMsg::DropOnPane(pane)))
+            .into();
+    }
     if app.dragged().is_none() {
         return space::horizontal().into();
     }

@@ -1,7 +1,10 @@
 # Рендер Ghostty 1.4: что изменилось и что применимо к нам
 
 Дата: 2026-10-31. База сравнения: `crates/ui/src/termw/gpu.rs` на `ca96c22`
-(iced 0.14, wgpu 27, alacritty_terminal 0.26).
+(iced 0.14, wgpu 27, alacritty_terminal 0.26). Пути и номера строк ниже — на тот коммит; после
+#620 `termw/gpu.rs` разделён: `Grid::draw`, `build_frame`, `cursor` остались в `termw/gpu.rs`,
+кодирование инстансов — `termw/gpu/encode.rs`, атлас — `termw/gpu/atlas.rs`, шейдер и
+конвейер — `termw/gpu/pipeline.rs`.
 
 **Релиз существует:** Ghostty 1.4.0 вышел 2026-10-27
 ([release notes](https://ghostty.org/docs/install/release-notes/1-4-0), тег `v1.4.0`,

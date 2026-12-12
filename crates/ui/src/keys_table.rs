@@ -111,6 +111,7 @@ actions! {
     KeySheet = "key_sheet",
     OpenSettings = "open_settings",
     ToggleRail = "toggle_rail",
+    ToggleFiles = "toggle_files",
     SplitRight = "split_right",
     SplitDown = "split_down",
     ClosePane = "close_pane",
@@ -157,6 +158,7 @@ impl Action {
             KeySheet => "this list",
             OpenSettings => "settings & shortcuts",
             ToggleRail => "show / hide sessions rail",
+            ToggleFiles => "show / hide file browser",
             SplitRight => "split pane right",
             SplitDown => "split pane down",
             ClosePane => "close pane (agent keeps running)",
@@ -181,7 +183,7 @@ impl Action {
             PickAnswer | SendReply => Group::Peek,
             Merge | Review | SendCiLog | OpenPr => Group::Pr,
             NewTerminal | NewSession | Projects | Search | KeySheet => Group::App,
-            OpenSettings | ToggleRail => Group::Window,
+            OpenSettings | ToggleRail | ToggleFiles => Group::Window,
             SplitRight | SplitDown | ClosePane | TabNext | TabPrev | FocusLeft | FocusRight
             | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy | Paste => {
                 Group::Panes
@@ -198,7 +200,7 @@ impl Action {
             OpenPeek | OpenTerminal => ON_SCREEN,
             PickAnswer | SendReply => &[InPeek],
             Merge | Review | SendCiLog | OpenPr => &[InPr],
-            OpenSettings | ToggleRail | TabNext | TabPrev | SessionNextGlobal
+            OpenSettings | ToggleRail | ToggleFiles | TabNext | TabPrev | SessionNextGlobal
             | SessionPrevGlobal => NO_OVERLAY,
             SplitRight | SplitDown | ClosePane | FocusLeft | FocusRight | FocusUp | FocusDown
             | Copy | Paste => &[InTerm],
@@ -239,6 +241,7 @@ impl Action {
             KeySheet => &["?"],
             OpenSettings => &["Ctrl+,"],
             ToggleRail => &["Ctrl+B"],
+            ToggleFiles => &["Ctrl+Shift+F"],
             // Warp layout (Linux): Ctrl+Shift+D/E split, W closes the pane
             SplitRight => &["Ctrl+Shift+D"],
             SplitDown => &["Ctrl+Shift+E"],
