@@ -964,7 +964,7 @@ fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
 }
 
 /// A remote node's display name and icon; the id (`--node`, tunnels) stays.
-fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &'a str) -> El<'a> {
+fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &str) -> El<'a> {
     let f = Msg::Fleet;
     let body = column![
         semi("Name", T_META, FG_2),
@@ -973,11 +973,21 @@ fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &'a str) -> El<'a> {
             .on_input(|s| Msg::Fleet(FleetMsg::LookLabel(s)))
             .on_submit(f(FleetMsg::Enter)),
         semi("Icon", T_META, FG_2),
-        input("an emoji, e.g. 🖥", icon, true)
-            .on_input(|s| Msg::Fleet(FleetMsg::LookIcon(s)))
-            .on_submit(f(FleetMsg::Enter)),
+        // the chosen one is raised; a second press clears it
+        Row::with_children(components::NODE_ICONS.iter().map(|&(key, _, svg)| {
+            let on = icon == key;
+            let next = if on { String::new() } else { key.to_string() };
+            components::icon_btn_s(
+                svg,
+                if on { Kind::Normal } else { Kind::Quiet },
+                f(FleetMsg::LookIcon(next)),
+            )
+            .into()
+        }))
+        .spacing(SP1),
         t(
-            "The icon marks this node's session tabs. Empty fields: the id, no icon.",
+            "The icon marks this node in the rail and its sessions' tabs. No icon: the name's \
+             first letter. Empty name: the id.",
             T_META,
             FG_3
         )
@@ -1319,24 +1329,32 @@ pub(super) fn hold<'a>(app: &'a App, node: &NodeId) -> Option<El<'a>> {
     )
 }
 
-/// `.where` in the pane header of a remote session: the node's icon, else its name's first
-/// letter; "· offline" when the node is not live. The name itself is in Runs on.
-pub(super) fn where_text(app: &App, node: &NodeId) -> Option<String> {
+/// A remote node that is not live: its state word ("offline"), shown beside its glyph.
+pub(super) fn where_text(app: &App, node: &NodeId) -> Option<&'static str> {
     let v = app.fl.fleet.get(node)?;
-    let n = &v.node;
-    let mark = match n.icon.is_empty() {
-        false => n.icon.clone(),
-        true => (if n.label.is_empty() { &n.id } else { &n.label })
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_default(),
+    (!v.live()).then(|| v.state.word())
+}
+
+/// A remote node's mark at `size`: its icon (`NODE_ICONS`), else its name's first letter.
+/// None on this machine.
+pub(crate) fn node_glyph<'a>(
+    app: &App,
+    node: &NodeId,
+    size: f32,
+    color: iced::Color,
+) -> Option<El<'a>> {
+    let n = &app.fl.fleet.get(node)?.node;
+    let mark: El = match components::node_icon(&n.icon) {
+        Some(svg) => components::icon(svg, size, color),
+        None => {
+            let name = if n.label.is_empty() { &n.id } else { &n.label };
+            let letter = name.chars().next().map(|c| c.to_uppercase().to_string());
+            t(letter.unwrap_or_default(), T_META, color)
+                .font(theme::MONO_SEMI)
+                .into()
+        }
     };
-    Some(if v.live() {
-        mark
-    } else {
-        format!("{mark} · {}", v.state.word())
-    })
+    Some(container(mark).center(size).into())
 }
 
 /// Header: "● 3 of 4 nodes"; a click sends `msg` (the halt popover, which leads to `worst_node`).

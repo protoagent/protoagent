@@ -251,10 +251,10 @@ impl App {
         let Some(n) = self.fl.fleet.get(node).map(|v| &v.node) else {
             return node.to_string();
         };
-        let name = if n.label.is_empty() { &n.id } else { &n.label };
-        match n.icon.is_empty() {
-            true => name.clone(),
-            false => format!("{} {name}", n.icon),
+        if n.label.is_empty() {
+            n.id.clone()
+        } else {
+            n.label.clone()
         }
     }
 

@@ -145,6 +145,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         let on = app.screen == Screen::Node(id.clone());
         let head = components::node_header(
             &app.node_host(&id),
+            super::fleet::node_glyph(app, &id, theme::ICON_BTN_S, FG_2),
             lk.tone,
             lk.why,
             !lk.live,

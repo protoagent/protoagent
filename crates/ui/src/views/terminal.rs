@@ -304,9 +304,14 @@ fn group_tab<'a>(
     } else {
         t(name, T_BODY, fg).into()
     };
-    let mut r = row![mark, label].spacing(SP2).align_y(Alignment::Center);
+    // a remote session: the node's glyph before the name, its state word when not live
+    let mut r = row![mark].spacing(SP2).align_y(Alignment::Center);
+    if let Some(g) = super::fleet::node_glyph(app, &key.node, theme::ICON_BTN_S, fg) {
+        r = r.push(g);
+    }
+    r = r.push(label);
     if let Some(w) = super::fleet::where_text(app, &key.node) {
-        r = r.push(components::where_pill(w));
+        r = r.push(t(w, T_META, FG_3));
     }
     // every tab closes; the shown one's cross is brighter
     r = r.push(icon_btn_s(
@@ -471,14 +476,22 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                 app.ws.terms.get(key).map(|t| &t.conn),
                 Some(Conn::Exited { .. })
             );
-            let right = match super::fleet::where_text(app, &key.node) {
-                Some(w) if !exited => Some(Err(w)),
+            let glyph = super::fleet::node_glyph(app, &key.node, theme::ICON_BTN_S, theme::FG_2);
+            let right = match glyph {
+                // the node's glyph sits in a control-sized cell, in line with the buttons
+                Some(g) if !exited => {
+                    let cell = container(g).center(theme::H_CTL_S);
+                    let w = super::fleet::where_text(app, &key.node).unwrap_or("");
+                    Some(Err(row![t(w, T_META, FG_3), cell]
+                        .spacing(SP1)
+                        .align_y(Alignment::Center)))
+                }
                 // CPU and RAM are in the inspector's Resources tab
                 _ => conn.map(Ok),
             };
             let right = right.map(|s| -> El {
                 let note: El = match s {
-                    Err(w) => components::where_pill(w),
+                    Err(w) => w.into(),
                     Ok(s) => t(s, T_BODY, FG_3).into(),
                 };
                 match app.ws.terms.get(key) {

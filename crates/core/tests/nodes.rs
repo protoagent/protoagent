@@ -41,9 +41,9 @@ fn nodes_file_lifecycle() {
     assert!(nodes::remove(&home, "home-server").unwrap());
 
     // name and icon are looks: the link (id, host, socket) stays, empty clears them
-    nodes::set_look(&home, "a", " GPU box ", "🖥").unwrap();
+    nodes::set_look(&home, "a", " GPU box ", "server").unwrap();
     let a = nodes::get(&home, "a").unwrap();
-    assert_eq!((a.label.as_str(), a.icon.as_str()), ("GPU box", "🖥"));
+    assert_eq!((a.label.as_str(), a.icon.as_str()), ("GPU box", "server"));
     assert!(a.same_link(&node("a", "u@10.0.0.1")));
     assert!(nodes::set_look(&home, "x", "y", "").is_err());
     nodes::set_look(&home, "a", "", "").unwrap();

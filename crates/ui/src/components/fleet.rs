@@ -5,8 +5,8 @@ use super::primitives::{area, boxed, surface};
 use super::state::{node_mark, node_word, NodeTone};
 use super::text::{fit, semi, t};
 use crate::theme::{
-    FG, FG_2, FG_3, H_CTL_S, H_ROW_C, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, R_L, R_PILL, SP1,
-    SP2, SP3, SP4, T_META, T_TITLE,
+    FG, FG_2, FG_3, H_CTL_S, H_ROW_C, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, R_L, SP1, SP2, SP3,
+    SP4, T_META, T_TITLE,
 };
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Color, Element, Length, Padding};
@@ -16,6 +16,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 #[allow(clippy::too_many_arguments)] // the fold chevron needs its own message
 pub fn node_header<'a, M: Clone + 'a>(
     host: &str,
+    glyph: Option<Element<'a, M>>,
     tone: NodeTone,
     why: String,
     word: bool,
@@ -36,9 +37,10 @@ pub fn node_header<'a, M: Clone + 'a>(
             fold
         ),
         node_mark(tone),
-        fit(host.to_string(), T_META, FG, MONO_SEMI),
-        why,
     ]
+    .push(glyph)
+    .push(fit(host.to_string(), T_META, FG, MONO_SEMI))
+    .push(why)
     .spacing(SP2)
     .align_y(Alignment::Center)
     .padding(Padding::from([0.0, SP2]).left(SP1))
@@ -105,18 +107,6 @@ pub fn step<'a, M: 'a>(tone: Option<NodeTone>, label: String, result: String) ->
     .spacing(SP2)
     .align_y(Alignment::Center)
     .height(H_CTL_S)
-    .into()
-}
-
-/// `.where`: the node a session runs on, an identifier pill in the pane header.
-pub fn where_pill<'a, M: 'a>(s: String) -> Element<'a, M> {
-    boxed(
-        t(s, T_META, FG_2).font(MONO),
-        Color::TRANSPARENT,
-        LINE_2,
-        R_PILL,
-    )
-    .padding([SP1 / 2.0, SP2])
     .into()
 }
 

@@ -1625,7 +1625,7 @@ mod snapshots {
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
                 label: "GPU box".into(),
-                icon: "🖥".into(),
+                icon: "server".into(),
             },
             state: NodeState::Connected,
             latency_ms: 4,
@@ -1643,7 +1643,7 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.insp.tab = InspectorTab::Resources;
         check("remote-session", &app);
-        // Artifacts: "Runs on 🖥 GPU box" leads, without the latency
+        // Artifacts: "Runs on GPU box" leads, with the server icon, without the latency
         app.insp.tab = InspectorTab::Artifacts;
         check("remote-session-artifacts", &app);
         // the node's Name and icon dialog, filled from nodes.json

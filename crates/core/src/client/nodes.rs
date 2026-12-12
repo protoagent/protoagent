@@ -27,7 +27,7 @@ pub struct Node {
     /// Display name in the UI; empty: the id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
-    /// An emoji the UI marks the node's sessions with; empty: none.
+    /// Key of the UI's node icon set (`NODE_ICONS`); empty or unknown: the name's first letter.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
 }
