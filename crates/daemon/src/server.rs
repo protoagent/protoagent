@@ -196,6 +196,7 @@ fn serve_with_timeout(
             &HelloAck {
                 proto: PROTO_VERSION,
                 server: format!("incompatible (want {PROTO_VERSION})"),
+                caps: None,
             },
         );
         return;
@@ -205,6 +206,12 @@ fn serve_with_timeout(
         &HelloAck {
             proto: PROTO_VERSION,
             server: format!("protoagentd/{}", protoagent_protocol::VERSION),
+            caps: Some(
+                protoagent_protocol::cap::ALL
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
+            ),
         },
     )
     .is_err()

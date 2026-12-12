@@ -15,7 +15,7 @@ fn flush_due(added: bool, since_flush: Duration) -> bool {
 /// Feeds the links of the saved log to the extractor, once per session (see the reader).
 fn scan_history(
     extractor: &mut protoagent_core::extract::Extractor,
-    log: &std::sync::Mutex<crate::log::RotatingLog>,
+    log: &crate::lock_order::Ranked<crate::log::RotatingLog, { crate::lock_order::LOG }>,
 ) {
     if extractor.enabled() && !extractor.history_scanned() {
         if !extractor.artifacts().iter().any(|a| a.hyper) {
@@ -467,7 +467,10 @@ mod tests {
                 label: "ticket".into(),
             }],
         };
-        let log = std::sync::Mutex::new(crate::log::RotatingLog::new(home.join("s"), home.clone()));
+        let log = crate::lock_order::Ranked::new(crate::log::RotatingLog::new(
+            home.join("s"),
+            home.clone(),
+        ));
         log.lock().unwrap().append(b"see TICKET-1\r\n");
         let mut ex = Extractor::load(path.clone(), &cfg).unwrap();
         scan_history(&mut ex, &log);

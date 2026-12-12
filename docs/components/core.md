@@ -1,8 +1,16 @@
 # Компонент: `core` — задания, профили, детекторы, экстракция
 
 Milestone: M2
-Зависимости: protocol (синхронный клиент), serde/serde_json, toml, rusqlite (bundled),
-regex, libc; блокировка индекса — `std::fs::File::lock`
+Зависимости: protocol (синхронный клиент), serde/serde_json, toml, rusqlite (bundled, за
+фичей `sqlite`), regex, libc; блокировка индекса — `std::fs::File::lock`
+
+Фича `sqlite` (по умолчанию включена; daemon и ui включают её явно, CLI собирается с
+`default-features = false` и SQLite не компилирует: CLI не вызывает функции за фичей, все чтения
+этих хранилищ идут в демоне и UI): чтение хранилищ opencode (`detect/opencode.rs`)
+и agy (`conversation_summaries.db` в `detect/agy.rs`). Без неё detect для `DetectKind::Sqlite`/`Agy`
+деградирует явно: `discover`/`delete_session` (opencode) возвращают ошибку, остальные вызовы —
+пустой результат и одно предупреждение в stderr; `agy_subagents`/`agy_summary_text`/export — пусто,
+`agy_snapshot_db` — простое копирование файла.
 
 ## Назначение
 

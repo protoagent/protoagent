@@ -322,6 +322,7 @@ pub(super) fn session_table<'a>(
             on: false,
             num: None,
             show_num: false,
+            end: None,
             right: None,
             project: "",
             press: if live { select } else { Msg::Noop },

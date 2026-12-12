@@ -694,6 +694,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             on,
             num: None,
             show_num: false,
+            end: None,
             right: None,
             project: "",
             press: Msg::Session(SessionMsg::Select {

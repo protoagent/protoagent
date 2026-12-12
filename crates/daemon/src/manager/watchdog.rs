@@ -1,6 +1,7 @@
 //! Background threads: the subreaper (`spawn_reaper`) and the watchdog (budgets, exits).
 
 use super::*;
+use crate::lock_order::{self, Ranked};
 use crate::registry::LoopKey;
 use protoagent_core::stats::LoopScan;
 use std::sync::atomic::AtomicU64;
@@ -296,7 +297,7 @@ fn should_notify_watch(any_running: bool, badge_changed: bool, since_push: Durat
 /// The scope of the child `pid`, looked up once per process: only a found scope is kept, since
 /// right after a spawn `systemd-run` may not have moved the child into it yet.
 fn cached_scope(
-    cache: &Mutex<Option<(i32, PathBuf)>>,
+    cache: &Ranked<Option<(i32, PathBuf)>, { lock_order::LEAF }>,
     pid: i32,
     lookup: impl FnOnce(i32) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
@@ -314,7 +315,7 @@ fn cached_scope(
 /// The loop scan of a transcript, read again only when its `(mtime, len)` changed: a `/loop`
 /// session's transcript runs to tens of MB and the badge is checked every 10 s.
 fn cached_loop_scan(
-    cache: &Mutex<Option<(LoopKey, LoopScan)>>,
+    cache: &Ranked<Option<(LoopKey, LoopScan)>, { lock_order::LEAF }>,
     key: LoopKey,
     read: impl FnOnce() -> LoopScan,
 ) -> LoopScan {
@@ -404,7 +405,7 @@ mod tests {
 
     #[test]
     fn loop_scan_is_reread_only_on_a_new_mtime_or_len() {
-        let cache = Mutex::new(None);
+        let cache = Ranked::new(None);
         let t0 = Some(std::time::UNIX_EPOCH);
         let looping = LoopScan::of(r#"{"name":"CronCreate","input":{"recurring":true}}"#);
         assert_eq!(cached_loop_scan(&cache, (t0, 10), || looping), looping);
@@ -419,7 +420,7 @@ mod tests {
 
     #[test]
     fn cached_scope_keeps_only_a_found_scope_per_pid() {
-        let cache = Mutex::new(None);
+        let cache = Ranked::new(None);
         let scope = || Some(PathBuf::from("/sys/fs/cgroup/run-1.scope"));
         assert_eq!(cached_scope(&cache, 7, |_| None), None);
         assert!(

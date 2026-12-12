@@ -539,6 +539,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn lists_agy_subagents_from_conversation_summaries_and_transcript() {
         let root = std::env::temp_dir().join(format!("pa-agy-sub-act-{}", std::process::id()));

@@ -78,6 +78,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
             on: false,
             num: None,
             show_num: false,
+            end: None,
             right: Some(ag(&a.agent)),
             project: &p.info.name,
             press: Msg::Noop,

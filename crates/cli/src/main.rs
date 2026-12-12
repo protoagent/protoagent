@@ -218,9 +218,11 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
                 name: name.clone(),
                 raw: raw.clone(),
             };
-            match conn.call(&hook) {
-                Err(e) if protoagent_protocol::is_unknown_request(&e) => {}
-                r => return r.map(drop),
+            if !conn.lacks(protoagent_protocol::cap::HOOK) {
+                match conn.call(&hook) {
+                    Err(e) if protoagent_protocol::is_unknown_request(&e) => {}
+                    r => return r.map(drop),
+                }
             }
             match hook_fallback(&raw) {
                 Some((kind, message, worker)) => notify_request(name, kind, message, worker),
