@@ -38,7 +38,10 @@ struct Registry {                   // Clone, Arc внутри
 }
 ```
 
-Порядок локов — doc-комментарий `Registry` (registry.rs). Файлы заданий
+Порядок локов — doc-комментарий `Registry` (registry.rs). Локи `Session` — `lock_order::Ranked`
+с рангом: в debug-сборке взятие лока не выше уже удержанного паникует с именами обоих
+(`turn` → `info` → `child` → `log` → `screen` → `feed` → `echo` → листья); в release —
+обычный `Mutex`. Файлы заданий
 (`assignments.rs`) меняются только под `Manager::assign_lock`; check-then-spawn
 в create/ensure/fork — под `Manager::spawn_lock`.
 

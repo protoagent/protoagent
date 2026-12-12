@@ -1,4 +1,5 @@
 use crate::hub::{Hub, HubEvent};
+use crate::lock_order::{self, Ranked, RankedGuard};
 use crate::log::RotatingLog;
 use crate::pty::PtyChild;
 use crate::turn::{Event, Turn};
@@ -35,19 +36,19 @@ pub struct Session {
     pub profile_name: String,
     pub cmd: String,
     pub workdir: PathBuf,
-    pub info: Mutex<SessionInfo>,
+    pub info: Ranked<SessionInfo, { lock_order::INFO }>,
     pub hub: Hub,
-    pub log: Mutex<RotatingLog>,
+    pub log: Ranked<RotatingLog, { lock_order::LOG }>,
     /// the session's terminal as the agent drew it; fed with the log, under its lock, so a
     /// snapshot and the log offset always agree
-    pub screen: Mutex<crate::screen::Screen>,
+    pub screen: Ranked<crate::screen::Screen, { lock_order::SCREEN }>,
     /// a stopped session loaded at start: its screen is built from the log tail on first use
     /// (`screen_locked`), not for every session before the socket is bound
     pub screen_pending: AtomicBool,
     /// busy, idle or waiting, by asker: the only owner of `info`'s turn fields, projected
     /// into each snapshot (lock order: turn, then info)
-    pub turn: Mutex<Turn>,
-    pub child: Mutex<Option<Arc<PtyChild>>>,
+    pub turn: Ranked<Turn, { lock_order::TURN }>,
+    pub child: Ranked<Option<Arc<PtyChild>>, { lock_order::CHILD }>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
     pub out_bytes: AtomicU64,
@@ -61,9 +62,10 @@ pub struct Session {
     pub disk_write: AtomicU64,
     /// the systemd scope found for the child with this pid (watchdog): it does not change while
     /// the process runs; a restart brings a new pid
-    pub scope: Mutex<Option<(i32, PathBuf)>>,
+    pub scope: Ranked<Option<(i32, PathBuf)>, { lock_order::LEAF }>,
     /// the loop scan of the transcript and the `(mtime, len)` it was read at (watchdog)
-    pub loop_scan: Mutex<Option<(LoopKey, protoagent_core::stats::LoopScan)>>,
+    pub loop_scan:
+        Ranked<Option<(LoopKey, protoagent_core::stats::LoopScan)>, { lock_order::LEAF }>,
     /// a hash of the transcript's artifacts as the watchdog last saw them; 0 = not seen yet
     pub arts_sig: AtomicU64,
     pub extracted_path: PathBuf,
@@ -78,22 +80,23 @@ pub struct Session {
     /// whole lines the daemon adds to a headless output: input the agent does not echo
     /// (`AgentCaps::echoes_input`) and its stderr lines; `record_output` writes them at the
     /// next line boundary. Shared with the stderr reader, which starts before the session
-    pub echo: Arc<Mutex<Vec<u8>>>,
+    pub echo: Arc<Ranked<Vec<u8>, { lock_order::ECHO }>>,
     /// the output so far ends with a whole line: an echo may go in without splitting one
     pub at_line_start: AtomicBool,
     /// `can_use_tool` request ids the headless agent waits on: each is answered once, and a
     /// cancelled one is not answered at all
-    pub asks: Mutex<std::collections::BTreeSet<String>>,
+    pub asks: Ranked<std::collections::BTreeSet<String>, { lock_order::LEAF }>,
     /// our control requests to the headless agent waiting for its `control_response`, by
     /// request id (`Manager::control`)
     /// a headless session's feed (`core::feed::Stream`), built from the log by the first
     /// attach that asks for it, then fed with the output under the log's lock
-    pub feed: Mutex<Option<protoagent_core::feed::Stream>>,
-    pub replies: Mutex<
+    pub feed: Ranked<Option<protoagent_core::feed::Stream>, { lock_order::FEED }>,
+    pub replies: Ranked<
         std::collections::HashMap<
             String,
             std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
         >,
+        { lock_order::LEAF },
     >,
 }
 
@@ -140,15 +143,15 @@ impl Session {
             profile_name: profile_name.to_string(),
             cmd: cmd.to_string(),
             workdir,
-            info: Mutex::new(info),
+            info: Ranked::new(info),
             hub: Hub::new(),
-            log: Mutex::new(RotatingLog::new(
+            log: Ranked::new(RotatingLog::new(
                 logs_dir.join(name),
                 logs_dir.to_path_buf(),
             )),
             // the PTY starts at 80×24 (PtyChild::spawn); resize() keeps both in step
-            screen: Mutex::new(crate::screen::Screen::new(80, 24)),
-            child: Mutex::new(child),
+            screen: Ranked::new(crate::screen::Screen::new(80, 24)),
+            child: Ranked::new(child),
             finalizing: AtomicBool::default(),
             user_stopped: AtomicBool::default(),
             out_bytes: AtomicU64::default(),
@@ -159,14 +162,14 @@ impl Session {
             cpu_pct: AtomicU64::default(),
             disk_read: AtomicU64::default(),
             disk_write: AtomicU64::default(),
-            scope: Mutex::new(None),
-            loop_scan: Mutex::new(None),
+            scope: Ranked::new(None),
+            loop_scan: Ranked::new(None),
             arts_sig: AtomicU64::default(),
             screen_pending: AtomicBool::new(false),
-            asks: Mutex::default(),
-            replies: Mutex::default(),
-            feed: Mutex::default(),
-            turn: Mutex::new({
+            asks: Ranked::default(),
+            replies: Ranked::default(),
+            feed: Ranked::default(),
+            turn: Ranked::new({
                 let mut t = Turn::default();
                 if running {
                     t.apply(
@@ -194,7 +197,7 @@ impl Session {
     pub fn screen_locked(
         &self,
         log: &RotatingLog,
-    ) -> std::sync::MutexGuard<'_, crate::screen::Screen> {
+    ) -> RankedGuard<'_, crate::screen::Screen, { lock_order::SCREEN }> {
         let mut screen = self.screen.lock().unwrap();
         if self.screen_pending.swap(false, Ordering::AcqRel) {
             screen.feed(&log.tail(SCREEN_TAIL));
@@ -397,6 +400,10 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 /// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).
 /// - `exits`, `changes`, `PersistWorker::state`, `PtyChild::done` and the `PtyChild`
 ///   writer/master locks are leaves.
+///
+/// The `Session` locks are `lock_order::Ranked`: debug builds panic on an acquire against
+/// this order, as the total order turn → info → child → log → screen → feed → echo → the
+/// leaves (`asks`, `replies`, `scope`, `loop_scan`).
 #[derive(Clone)]
 pub struct Registry {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
