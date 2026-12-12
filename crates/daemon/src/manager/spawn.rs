@@ -74,7 +74,8 @@ impl Manager {
             .is_empty()
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
-        let echo = Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let echo =
+            Arc::<crate::lock_order::Ranked<Vec<u8>, { crate::lock_order::ECHO }>>::default();
         let child = if headless {
             if matches!(
                 protoagent_core::agent::AgentKind::for_profile(profile),
@@ -154,7 +155,10 @@ impl Manager {
         if let Some(line) = &first_input {
             session.queue_echo(line.as_bytes());
         }
-        if let Some(child) = session.child.lock().unwrap().as_ref() {
+        // the child is cloned out: `spawn_reader` reads `info`, and the lock order is
+        // info, then child (`Registry` doc comment)
+        let child = session.child.lock().unwrap().clone();
+        if let Some(child) = child.as_ref() {
             if let Err(e) = self.spawn_reader(&session, child, profile) {
                 // nothing would drain its PTY and the session is not registered: stop the agent
                 child.kill();

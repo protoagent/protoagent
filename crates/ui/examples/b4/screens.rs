@@ -18,6 +18,7 @@ impl App {
                 .position(|x| *x == s.id)
                 .filter(|&i| i < 10),
             show_num: self.ctrl,
+            end: None,
             right: None,
             project: self.proj(s.pid).name,
             press: Msg::Select(s.id),

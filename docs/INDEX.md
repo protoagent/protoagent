@@ -42,7 +42,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель), `moves.rs` (перенос сессии между нодами)
 
 **daemon** (`crates/daemon/src/`)
-- `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
+- `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`, для локов `Session` проверяется в debug через `lock_order.rs`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
 - `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров; `moves.rs` — перенос сессии (пакет, распаковка); `summarizer.rs` — очередь резюме сессий
 - `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
@@ -85,11 +85,11 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 ## Команды
 
 ```sh
-./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, тяжёлые инварианты
+./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, сборка без sqlite, тяжёлые инварианты
 cargo test --workspace               # быстрый прогон (тяжёлые инварианты #[ignore])
 ./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
 scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
 ./scripts/install.sh                 # release-сборка и установка
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets` и `cargo test --workspace` на Linux и macOS.
+GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets`, `cargo test --workspace`, а также clippy `protoagent-core --no-default-features` и `cargo test -p protoagent-cli` (сборка без `sqlite`) на Linux и macOS.
