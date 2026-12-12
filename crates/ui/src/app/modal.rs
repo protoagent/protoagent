@@ -65,17 +65,18 @@ impl App {
     }
 
     /// The project of `to` that `project` most likely is there: the one with the same folder
-    /// name; empty if none. The local target is refined by its `origin` when the plan comes.
-    fn move_guess(&self, project: &ProjectKey, to: &NodeId) -> String {
+    /// name among `projects`; empty if none. The local target is refined by its `origin` when the plan comes.
+    fn move_guess(project: &ProjectKey, projects: &[(String, String)]) -> String {
         let base = |p: &str| {
             std::path::Path::new(p)
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
         };
         let want = base(&project.path);
-        (self.move_projects(to).into_iter())
+        (projects.iter())
             .map(|(_, path)| path)
             .find(|path| want.is_some() && base(path) == want)
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -135,15 +136,16 @@ impl App {
                 else {
                     return Task::none();
                 };
+                let projects = self.move_projects(&to);
                 self.fields = modal::Fields {
-                    name: self.move_guess(&project, &to),
+                    name: Self::move_guess(&project, &projects),
                     ..Default::default()
                 };
                 self.modal = Some(modal::Kind::Move {
                     name,
                     project: project.clone(),
                     session: session.clone(),
-                    projects: self.move_projects(&to),
+                    projects,
                     to,
                     targets,
                     plan: None,
@@ -185,11 +187,10 @@ impl App {
                 else {
                     return Task::none();
                 };
+                self.fields.name = Self::move_guess(project, &projects);
                 *list = projects;
                 *to = node;
                 *error = None;
-                let (project, to) = (project.clone(), to.clone());
-                self.fields.name = self.move_guess(&project, &to);
                 Task::none()
             }
             ModalMsg::Delete {
