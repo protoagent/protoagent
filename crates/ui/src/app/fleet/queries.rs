@@ -1,0 +1,229 @@
+//! What the fleet dialogs show: name checks, new-session rows and setup, project rows and
+//! the default parent folder for a new project.
+
+use super::*;
+
+impl App {
+    /// Why the add dialog's name cannot be saved, if it cannot.
+    pub fn add_id_problem(&self, a: &AddNode) -> Option<&'static str> {
+        let id = a.id();
+        if !nodes::valid_id(&id) {
+            Some("Name: letters, digits, - _ . (up to 64)")
+        } else if self.fl.fleet.get(&NodeId::new(&id)).is_some() {
+            Some("A node with this name exists")
+        } else {
+            None
+        }
+    }
+
+    /// `host` is a node already (the add dialog greys it out).
+    pub fn is_node(&self, host: &str) -> bool {
+        self.fl.fleet.nodes.iter().any(|v| v.node.host == host)
+    }
+
+    /// The live "project on node" row the new-session dialog points at.
+    pub fn new_session_pick(&self) -> Option<Where> {
+        let Some(Dialog::NewSession { filter, sel, .. }) = &self.fl.dialog else {
+            return None;
+        };
+        self.new_session_rows(filter)
+            .into_iter()
+            .nth(*sel)
+            .filter(|w| w.live)
+    }
+
+    /// The pickable agents of every project, and the current one, in `AGENT_ORDER`.
+    pub fn new_session_agents(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .states
+            .values()
+            .flat_map(|p| {
+                p.profiles
+                    .iter()
+                    .filter(|x| x.pickable)
+                    .map(|x| x.name.clone())
+            })
+            .chain([self.new_agent.clone()])
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let rank = |n: &String| {
+            AGENT_ORDER
+                .iter()
+                .position(|x| x == n)
+                .unwrap_or(usize::MAX)
+        };
+        names.sort_by_key(|n| (rank(n), n.clone()));
+        names
+    }
+
+    /// Rows of the setup step: the agent, the launch settings it takes, and the view.
+    pub fn setup_rows(&self) -> Vec<SetupRow> {
+        let agents = self.new_session_agents();
+        let mut rows = vec![SetupRow {
+            title: "Agent",
+            cur: agents
+                .iter()
+                .position(|a| *a == self.new_agent)
+                .unwrap_or(0),
+            opts: agents
+                .into_iter()
+                .map(|a| (a.clone(), Msg::View(ViewMsg::SetAgent(a))))
+                .collect(),
+        }];
+        let set = |o| Msg::View(ViewMsg::SetLaunch(o));
+        for f in crate::modal::launch_fields(
+            &self.new_agent,
+            &self.launch,
+            &self.agy_models,
+            &self.agy_custom_agents,
+        ) {
+            rows.push(SetupRow {
+                title: f.title,
+                cur: f.cur,
+                opts: f.opts.into_iter().map(|(l, o)| (l, set(o))).collect(),
+            });
+        }
+        if persist::agent_caps(&self.new_agent).headless {
+            let view = |headless| {
+                set(persist::LaunchOpts {
+                    headless,
+                    ..self.launch.clone()
+                })
+            };
+            rows.push(SetupRow {
+                title: "View",
+                cur: usize::from(self.launch.headless),
+                opts: vec![
+                    ("Terminal".into(), view(false)),
+                    ("Feed".into(), view(true)),
+                ],
+            });
+        }
+        rows
+    }
+
+    /// "project on node" rows of the new-session dialog: this machine first, then the nodes;
+    /// `filter` matches the project name, its path or the node.
+    /// Splits a leading agent name off the new-session query: `agy foo` → (`agy`, `foo`).
+    pub fn split_new_query<'a>(&self, filter: &'a str) -> (Option<String>, &'a str) {
+        let (word, rest) = filter.split_once(' ').unwrap_or((filter, ""));
+        let agent = self
+            .new_session_agents()
+            .into_iter()
+            .find(|a| a.eq_ignore_ascii_case(word));
+        match agent {
+            Some(a) => (Some(a), rest.trim_start()),
+            None => (None, filter),
+        }
+    }
+
+    pub fn new_session_rows(&self, filter: &str) -> Vec<Where> {
+        let q = self.split_new_query(filter).1.to_lowercase();
+        let nodes: std::collections::HashMap<NodeId, (String, bool)> = self
+            .node_ids()
+            .into_iter()
+            .map(|n| (n.clone(), (self.node_host(&n), self.node_live(&n))))
+            .collect();
+        // one pass over rail_cards() (already in node order), not one per node
+        let mut out = Vec::new();
+        for c in self.rail_cards() {
+            let Some((host, live)) = nodes.get(&c.node) else {
+                continue;
+            };
+            let hit = [&c.name, &c.path, host]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q));
+            if hit {
+                out.push(Where {
+                    project: c.key(),
+                    name: c.name.clone(),
+                    host: host.clone(),
+                    live: *live,
+                });
+            }
+        }
+        out
+    }
+
+    /// Projects shown in step 1 of `Dialog::Projects`, filtered by name, path, or node.
+    pub fn project_dialog_rows(&self, filter: &str) -> Vec<&data::HomeCard> {
+        let q = filter.trim().to_lowercase();
+        let mut out: Vec<&data::HomeCard> = self
+            .rail_cards()
+            .into_iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || c.path.to_lowercase().contains(&q)
+                    || self.node_host(&c.node).to_lowercase().contains(&q)
+            })
+            .collect();
+        out.sort_by_key(|c| (!c.node.is_local(), !c.general));
+        out
+    }
+
+    /// Suggested parent directory for creating or browsing a new project on `node`.
+    pub fn default_project_parent_for(&self, node: &NodeId) -> String {
+        if node.is_local() {
+            return self.default_project_parent();
+        }
+        let parent_of = |p: &str| {
+            std::path::Path::new(p)
+                .parent()
+                .map(|x| x.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(cur) = self.current_project() {
+            if cur.node == *node {
+                if let Some(p) = parent_of(&cur.path) {
+                    return p;
+                }
+            }
+        }
+        if let Some(nv) = self.nodes.get(node) {
+            if let Some(c) = nv.home.cards.iter().find(|c| !c.general) {
+                if let Some(p) = parent_of(&c.path) {
+                    return p;
+                }
+            }
+            if let Some(c) = nv.home.cards.iter().find(|c| c.general) {
+                return c.path.clone();
+            }
+        }
+        "~".into()
+    }
+
+    /// Suggested parent directory for creating or browsing a new local project.
+    pub fn default_project_parent(&self) -> String {
+        let parent_of = |p: &str| {
+            std::path::Path::new(p)
+                .parent()
+                .map(|x| x.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(cur) = self.current_project() {
+            if cur.node.is_local() && cur.path != data::general_path() {
+                if let Some(p) = parent_of(&cur.path) {
+                    return p;
+                }
+            }
+        }
+        if let Some(c) = self
+            .local()
+            .home
+            .cards
+            .iter()
+            .find(|c| !c.general && c.path != data::general_path())
+        {
+            if let Some(p) = parent_of(&c.path) {
+                return p;
+            }
+        }
+        let projects = crate::home().join("projects");
+        if projects.is_dir() {
+            return projects.to_string_lossy().to_string();
+        }
+        crate::home().to_string_lossy().to_string()
+    }
+}
