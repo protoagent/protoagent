@@ -23,13 +23,15 @@ Handshake первым фреймом: клиент шлёт `Hello{proto, clien
 отвечает `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack с
 `server: "incompatible (want 2)"` и закрытие коннекта. `auth` пока игнорируется (M6).
 
-`HelloAck.caps` (optional, since #614): the names of the requests this daemon knows, from
-`protoagent_protocol::cap` — `assignments`, `linear`, `hook`, `read_file`. Absent (an older
-daemon) means "unknown": the client sends the request and falls back on `is_unknown_request`.
-Present, a missing name means the daemon lacks the request: `Connection::lacks(cap)` lets the
-client take its fallback without sending it. Only requests with a client fallback get a name;
-the `is_unknown_request` fallbacks stay for daemons without the field. A new request with a
-fallback adds a `cap` constant and its name to `cap::ALL` (pinned by `hello_ack_caps_wire_shape`).
+`HelloAck.caps` (optional, since #614): which of the requests named in
+`protoagent_protocol::cap` this daemon knows — today `assignments`, `linear`, `hook`,
+`read_file`. Absent (an older daemon) means "unknown": the client sends the request and falls
+back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
+`Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
+only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
+fallbacks (e.g. `client/moves.rs`, the UI's `list_dirs`) have no name and keep
+try-then-fallback. Wrapping a new request in `lacks()` requires adding its `cap` constant and its
+name to `cap::ALL` first (pinned by `hello_ack_caps_wire_shape`).
 
 ## Фактические сообщения (v2, `crates/protocol/src/lib.rs`)
 

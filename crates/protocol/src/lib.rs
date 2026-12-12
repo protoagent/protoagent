@@ -57,15 +57,19 @@ pub struct Hello {
 pub struct HelloAck {
     pub proto: u16,
     pub server: String,
-    /// Requests this daemon knows, by [`cap`] name. `None`: a daemon older than the field,
-    /// whose support is unknown; a client then sends the request and falls back on
-    /// [`is_unknown_request`]. `Some`: a name missing from the list is not supported.
+    /// The requests named in [`cap`] that this daemon knows; requests without a [`cap`] name are
+    /// never listed. `None`: a daemon older than the field, whose support is unknown; a client
+    /// then sends the request and falls back on [`is_unknown_request`]. `Some`: a [`cap`] name
+    /// missing from the list is not supported. Absence says nothing about any other request:
+    /// those keep sending and falling back on [`is_unknown_request`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<Vec<String>>,
 }
 
-/// Capability names a daemon reports in [`HelloAck::caps`]. Only requests that a client has a
-/// fallback for are listed: for the rest an old daemon's error is the answer.
+/// Capability names a daemon reports in [`HelloAck::caps`]. Only the requests below have a name;
+/// other requests with an [`is_unknown_request`] fallback have none and keep try-then-fallback.
+/// Before wrapping a new request in `Connection::lacks`, add its name here and to [`cap::ALL`]:
+/// a name the daemon does not report reads as "not supported".
 pub mod cap {
     /// `Request::Assignments`; without it a client reads the whole `Project`.
     pub const ASSIGNMENTS: &str = "assignments";
