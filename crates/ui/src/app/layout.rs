@@ -58,7 +58,9 @@ impl App {
                 self.rail.drag.proj = None;
                 self.rail.drag.proj_drop = None;
                 self.rail.drag.sess = None;
-                self.tab_drag = Default::default();
+                self.tab_drag.tab = None;
+                self.tab_drag.over = None;
+                self.tab_drag.menu = None;
             }
         }
         Task::none()

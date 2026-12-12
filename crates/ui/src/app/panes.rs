@@ -11,6 +11,9 @@ pub struct TabDrag {
     pub over: Option<(pane_grid::Pane, Zone)>,
     /// the tab whose right-click menu is open
     pub menu: Option<(pane_grid::Pane, usize)>,
+    /// an overflowing strip slid by the wheel: (first shown tab, active tab, tab count); it
+    /// holds while the active tab and the count stay
+    pub scroll: std::collections::HashMap<pane_grid::Pane, (usize, usize, usize)>,
 }
 
 impl App {
@@ -38,6 +41,8 @@ pub enum PaneMsg {
     /// close a group's tabs but this one / all of them
     CloseOthers(pane_grid::Pane, usize),
     CloseGroup(pane_grid::Pane),
+    /// the wheel over an overflowing strip: (group, first shown tab, active tab, tab count)
+    TabScroll(pane_grid::Pane, usize, usize, usize),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -114,6 +119,10 @@ impl App {
                 self.tab_drag.menu = None;
                 self.ws.close_group(pane);
                 self.after_close()
+            }
+            PaneMsg::TabScroll(pane, first, active, len) => {
+                self.tab_drag.scroll.insert(pane, (first, active, len));
+                Task::none()
             }
             PaneMsg::CycleTab(d) => {
                 self.ws.cycle_tab(d);

@@ -170,14 +170,23 @@ fn tab_strip<'a>(
     // shortcut: a remote tab's where-pill is not counted, so such a strip may clip a little
     let room = (width / n as f32 - TAB_CHROME).clamp(TAB_NAME_MIN, TAB_NAME_MAX);
     let fit = ((width - 2.0 * TAB_MORE_W) / (TAB_CHROME + TAB_NAME_MIN)).floor() as usize;
-    let (first, last) = if width / n as f32 - TAB_CHROME >= TAB_NAME_MIN {
+    let overflow = width / n as f32 - TAB_CHROME < TAB_NAME_MIN;
+    let fit = fit.max(1);
+    let max_first = n.saturating_sub(fit);
+    let (first, last) = if !overflow {
         (0, n)
     } else {
-        let fit = fit.max(1);
-        let first = (grp.active + 1)
-            .saturating_sub(fit)
-            .min(n.saturating_sub(fit));
+        // the wheel's window while the active tab and the count stay; else around the active tab
+        let first = match app.tab_drag.scroll.get(&pane) {
+            Some(&(f, a, len)) if a == grp.active && len == grp.tabs.len() => f,
+            _ => (grp.active + 1).saturating_sub(fit),
+        }
+        .min(max_first);
         (first, (first + fit).min(n))
+    };
+    let waits = |r: std::ops::Range<usize>| {
+        (grp.tabs[r].iter())
+            .find_map(|k| view_of(app, k).and_then(|v| components::wait_ring(v.state)))
     };
     let more = |count: usize, left: bool, to: usize| -> El<'a> {
         if count == 0 {
@@ -188,8 +197,11 @@ fn tab_strip<'a>(
         } else {
             format!("{count}›")
         };
+        // a hidden tab that waits for the user colours its side's counter
+        let hidden = if left { 0..first } else { last..grp.tabs.len() };
+        let fg = waits(hidden).unwrap_or(FG_3);
         components::area(
-            container(t(label, T_META, FG_3))
+            container(t(label, T_META, fg))
                 .width(TAB_MORE_W)
                 .height(TAB_H)
                 .align_x(Alignment::Center)
@@ -229,7 +241,27 @@ fn tab_strip<'a>(
                 .on_release(Msg::Pane(PaneMsg::Drop(pane, z))),
         );
     }
-    container(tabs).clip(true).into()
+    let strip = container(tabs).clip(true);
+    if !overflow {
+        return strip.into();
+    }
+    // the wheel (either axis) slides the window one tab
+    let (active, len) = (grp.active, grp.tabs.len());
+    iced::widget::mouse_area(strip)
+        .on_scroll(move |d| {
+            let (x, y) = match d {
+                iced::mouse::ScrollDelta::Lines { x, y }
+                | iced::mouse::ScrollDelta::Pixels { x, y } => (x, y),
+            };
+            let v = if y != 0.0 { y } else { x };
+            let to = if v < 0.0 {
+                (first + 1).min(max_first)
+            } else {
+                first.saturating_sub(1)
+            };
+            Msg::Pane(PaneMsg::TabScroll(pane, to, active, len))
+        })
+        .into()
 }
 
 /// One tab: the session's state mark, its name, a close button on the shown one.
@@ -287,7 +319,13 @@ fn group_tab<'a>(
     // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
     // focused group
     let bg = if on { TERM_BG } else { CANVAS };
-    let line = if on { accent } else { bg };
+    // a hidden tab whose session waits for the user: its top line in the wait colour
+    let waiting = v.as_ref().and_then(|v| components::wait_ring(v.state));
+    let line = match (on, waiting) {
+        (true, _) => accent,
+        (false, Some(w)) => w,
+        (false, None) => bg,
+    };
     let top = container(space::horizontal())
         .width(Length::Fill)
         .height(2)
