@@ -1,7 +1,6 @@
-//! File browser orchestration: daemon `ListFiles` / `ReadFile` tasks, `FilesDock`,
+//! File browser orchestration: daemon `ListFiles` / `ReadFile` tasks, its workspace tab,
 //! clipboard / OS open actions, bounded thumbnail LRU cache, and `FileDrag` to session panes.
 
-use crate::app::layout::FilesDock;
 use crate::workspace::At;
 use crate::*;
 use iced::widget::image::Handle as ImageHandle;
@@ -145,9 +144,6 @@ impl FileDrag {
 /// Complete file browser UI state owned by [`App`].
 #[derive(Debug)]
 pub struct FilesUi {
-    pub dock: FilesDock,
-    /// the screen `Screen::Files` returns to when closed
-    pub back: crate::Screen,
     pub node: NodeId,
     pub model: FileBrowserModel,
     pub drag: FileDrag,
@@ -165,8 +161,6 @@ impl Default for FilesUi {
     fn default() -> Self {
         let root = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
         Self {
-            dock: FilesDock::Closed,
-            back: crate::Screen::Home,
             node: NodeId::local(),
             model: FileBrowserModel::new(root),
             drag: FileDrag::Idle,
@@ -182,16 +176,13 @@ impl Default for FilesUi {
 /// File browser messages, `Msg::Files`.
 #[derive(Debug, Clone)]
 pub enum FilesMsg {
-    /// opens `Screen::Files`, or leaves it when it is open
+    /// opens the browser's workspace tab, or closes it when it is shown and focused
     Toggle,
     OpenAt(NodeId, String),
-    /// opens `Screen::Files` on a node, at its default folder
+    /// opens the browser's tab on a node, at its default folder
     OpenNode(NodeId),
-    /// the Split dock becomes `Screen::Files`
-    Expand,
-    /// leaves `Screen::Files`, or hides the Split dock
+    /// closes the browser's tab
     Close,
-    SetDock(FilesDock),
     Navigate(String),
     Up,
     Refresh,
@@ -246,7 +237,8 @@ impl App {
     pub(crate) fn handle_files(&mut self, msg: FilesMsg) -> Task<Msg> {
         match msg {
             FilesMsg::Toggle => {
-                if self.screen == crate::Screen::Files {
+                let files = SessionKey::files();
+                if self.screen == crate::Screen::Terminal && self.ws.focused_key() == Some(&files) {
                     return self.handle_files(FilesMsg::Close);
                 }
                 let (node, path) = self.default_files_root();
@@ -257,32 +249,11 @@ impl App {
                 let path = self.node_files_root(&node);
                 self.open_files_at(node, path)
             }
-            FilesMsg::Expand => {
-                self.files.dock = FilesDock::Closed;
-                self.enter_files_screen();
-                Task::none()
-            }
             FilesMsg::Close => {
-                if self.screen == crate::Screen::Files {
-                    self.screen = std::mem::take(&mut self.files.back);
-                } else {
-                    self.files.dock = FilesDock::Closed;
-                }
                 self.files.menu = None;
                 self.files.drag = FileDrag::Idle;
-                Task::none()
-            }
-            FilesMsg::SetDock(dock) => {
-                // docking beside the workspace leaves the Files screen
-                if dock == FilesDock::Split && self.screen == crate::Screen::Files {
-                    self.screen = std::mem::take(&mut self.files.back);
-                }
-                self.files.dock = dock;
-                if dock == FilesDock::Closed {
-                    self.files.menu = None;
-                    self.files.drag = FileDrag::Idle;
-                }
-                Task::none()
+                self.ws.close_session(&SessionKey::files());
+                self.after_close()
             }
             FilesMsg::Navigate(path) => {
                 self.files.menu = None;
@@ -772,18 +743,13 @@ impl App {
         }
     }
 
-    /// Shows `Screen::Files`, remembering the screen to go back to.
-    fn enter_files_screen(&mut self) {
-        if self.screen != crate::Screen::Files {
-            self.files.back = std::mem::replace(&mut self.screen, crate::Screen::Files);
-        }
-    }
-
-    /// Opens `Screen::Files` on `node` at `path`; the Split dock closes, the screen has the browser.
+    /// Opens the browser's workspace tab (a tab of the focused group, or comes forward when
+    /// open) on `node` at `path`, and shows the workspace.
     fn open_files_at(&mut self, node: NodeId, path: String) -> Task<Msg> {
+        let files = SessionKey::files();
+        self.ws.open(&ProjectKey::local(""), &files, None);
+        self.screen = crate::Screen::Terminal;
         let switched_node = self.files.node != node;
-        self.enter_files_screen();
-        self.files.dock = FilesDock::Closed;
         self.files.menu = None;
         self.files.drag = FileDrag::Idle;
         if switched_node {

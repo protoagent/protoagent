@@ -335,6 +335,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
         Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
+        Request::WriteFile {
+            path,
+            data,
+            expected_mtime_ms,
+        } => answer(write_fs_file(&path, &data, expected_mtime_ms)),
         Request::ListFiles {
             path,
             offset,
@@ -741,6 +746,107 @@ fn list_files(
     })
 }
 
+/// Optimistic concurrency error for `Request::WriteFile`; mapped to [`ERR_CONFLICT`].
+#[derive(Debug, thiserror::Error)]
+#[error("file modified on disk since it was opened (expected {expected} ms, actual {actual} ms)")]
+struct FileConflict {
+    expected: i64,
+    actual: i64,
+}
+
+/// `WriteFile`: atomically writes base64-encoded bytes to an absolute path on the daemon machine.
+/// Preserves existing permissions, follows an existing non-broken symlink to its target, and
+/// checks `expected_mtime_ms` before replacing.
+fn write_fs_file(
+    path: &str,
+    data_b64: &str,
+    expected_mtime_ms: Option<i64>,
+) -> anyhow::Result<protoagent_protocol::FileEntry> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let p = std::path::Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    anyhow::ensure!(p.parent().is_some(), "cannot write to filesystem root");
+
+    let bytes = protoagent_protocol::FileChunk::decode_b64(data_b64).context("decode file payload")?;
+    anyhow::ensure!(
+        bytes.len() <= protoagent_protocol::MAX_WRITE_FILE,
+        "file exceeds {} byte write limit",
+        protoagent_protocol::MAX_WRITE_FILE
+    );
+
+    // Resolve symlinks to their target so editing a symlink updates the target file instead of
+    // replacing the symlink itself.
+    let target = match std::fs::symlink_metadata(p) {
+        Ok(lm) if lm.file_type().is_symlink() => {
+            std::fs::canonicalize(p).with_context(|| format!("resolve symlink {path}"))?
+        }
+        Ok(lm) if lm.file_type().is_dir() => {
+            anyhow::bail!("cannot write to a directory: {path}");
+        }
+        Ok(_) | Err(_) => p.to_path_buf(),
+    };
+
+    let existing_meta = match std::fs::metadata(&target) {
+        Ok(m) => {
+            anyhow::ensure!(!m.is_dir(), "cannot write to a directory: {path}");
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("stat {}", target.display())),
+    };
+
+    if let (Some(expected), Some(meta)) = (expected_mtime_ms, existing_meta.as_ref()) {
+        let actual = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if actual != expected {
+            return Err(FileConflict { expected, actual }.into());
+        }
+    }
+
+    let parent = target
+        .parent()
+        .context("target path has no parent directory")?;
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".protoagent-write-{pid}-{seq}.tmp"));
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("create temp file {}", tmp.display()))?;
+    let write_res = (|| -> anyhow::Result<()> {
+        if let Some(meta) = existing_meta.as_ref() {
+            std::fs::set_permissions(&tmp, meta.permissions())
+                .with_context(|| format!("set permissions on {}", tmp.display()))?;
+        }
+        f.write_all(&bytes)
+            .with_context(|| format!("write temp file {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp.display()))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replace {}", target.display()));
+    }
+    stat_entry(p)
+}
+
 /// `CreateDir`: creates a single directory at an absolute path on the daemon machine.
 fn create_dir_path(path: &str) -> anyhow::Result<()> {
     use anyhow::Context;
@@ -902,6 +1008,8 @@ fn error_response(e: &anyhow::Error) -> Response {
         Some(protoagent_protocol::ERR_NOT_FOUND.to_string())
     } else if e.is::<crate::pipelines::Untrusted>() {
         Some(protoagent_protocol::ERR_UNTRUSTED.to_string())
+    } else if e.is::<FileConflict>() {
+        Some(protoagent_protocol::ERR_CONFLICT.to_string())
     } else {
         None
     };

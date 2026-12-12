@@ -36,7 +36,7 @@ pub(crate) use fleet::{
 };
 pub(crate) use gh::Gh;
 pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
-pub(crate) use layout::{FilesDock, Layout, LayoutMsg};
+pub(crate) use layout::{Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;
 pub(crate) use palette::PaletteMsg;

@@ -378,6 +378,11 @@ impl Workspace {
     /// After a session took its place in a group: its terminal (kept when it had one) and the
     /// cursor follow the focus. true: the terminal is new.
     fn attach(&mut self, project: &ProjectKey, session: &SessionKey) -> bool {
+        // the file browser's tab has no terminal
+        if session.is_files() {
+            self.sync_focus();
+            return false;
+        }
         let fresh = !self.terms.contains_key(session);
         if fresh {
             let t = TermScreen::new(project.clone(), session.clone());
@@ -587,6 +592,15 @@ impl Workspace {
         }
     }
 
+    /// The project a tab belongs to: its terminal's; the file browser's tab has none, a
+    /// placeholder stands in.
+    pub fn project_of(&self, key: &SessionKey) -> Option<ProjectKey> {
+        match self.terms.get(key) {
+            Some(t) => Some(t.project.clone()),
+            None => key.is_files().then(|| ProjectKey::local("")),
+        }
+    }
+
     /// The next tab of the focused group.
     pub fn cycle_tab(&mut self, d: i32) {
         let Some(at) = self.focus_at() else {
@@ -615,7 +629,7 @@ impl Workspace {
                 let Some(key) = self.focused_key().cloned() else {
                     return;
                 };
-                let Some(project) = self.terms.get(&key).map(|t| t.project.clone()) else {
+                let Some(project) = self.project_of(&key) else {
                     return;
                 };
                 // past the last group: a new one right of the focused group
@@ -697,6 +711,14 @@ impl Workspace {
     }
 
     fn save_pane(&self, key: &SessionKey) -> SavedNode {
+        if key.is_files() {
+            return SavedNode::Pane {
+                path: String::new(),
+                id: key.id.clone(),
+                node: String::new(),
+                toggled: Vec::new(),
+            };
+        }
         let t = self.terms.get(key);
         SavedNode::Pane {
             path: t.map(|t| t.project.path.clone()).unwrap_or_default(),
@@ -853,6 +875,11 @@ impl Workspace {
         else {
             return None;
         };
+        // the file browser's tab comes back without a terminal
+        if id == crate::ids::FILES_TAB {
+            let files = SessionKey::files();
+            return self.locate(&files).is_none().then_some(files);
+        }
         let node = if node.is_empty() {
             NodeId::local()
         } else {

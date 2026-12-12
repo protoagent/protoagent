@@ -30,6 +30,7 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
         };
         let body = match ws.terms.get(id) {
             Some(t) => pane_body(app, t),
+            None if id.is_files() => super::files::panel(app),
             None => loading(),
         };
         // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
@@ -186,6 +187,10 @@ fn group_head<'a>(
     let strip =
         iced::widget::responsive(move |size| tab_strip(app, pane, grp, focused, size.width));
     let strip = container(strip).height(TAB_H);
+    // the file browser has its own toolbar: no session header
+    if key.is_files() {
+        return strip.into();
+    }
     // the strip starts at the group's edge; the header keeps its inset
     let head = container(pane_head(app, key)).padding([0.0, SP3]);
     iced::widget::column![strip, head].into()
@@ -308,7 +313,10 @@ fn tab_strip<'a>(
 
 /// A tab's name and its font: a preview tab's is italic.
 fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
-    let name = view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name);
+    let name = match key.is_files() {
+        true => format!("Files · {}", app.node_host(&app.files.node)),
+        false => view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name),
+    };
     let font = if app.ws.is_preview(key) {
         theme::ITALIC
     } else {

@@ -1,14 +1,14 @@
-//! File browser panel (`Screen::Files` full width, or the `FilesDock::Split` dock):
+//! File browser panel, the body of its workspace tab (`SessionKey::files`):
 //! toolbar, breadcrumbs, filter, 4 display modes (Table, Tree, Grid with thumbnails,
 //! Miller columns), row context menu, and cursor-following drag ghost.
 
 use super::*;
-use crate::app::{FileDrag, FilesDock, FilesMsg, InlineAction, ThumbKey};
+use crate::app::{FileDrag, FilesMsg, InlineAction, ThumbKey};
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, semi, surface, t, vline, Kind, ICON_CLOSE, ICON_COPY,
-    ICON_EXPAND, ICON_EYE, ICON_FILE, ICON_FILE_ARCHIVE, ICON_FILE_CODE, ICON_FILE_IMAGE,
-    ICON_FOLDER, ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS,
-    ICON_VIEW_GRID, ICON_VIEW_TABLE, ICON_VIEW_TREE,
+    ICON_EYE, ICON_FILE, ICON_FILE_ARCHIVE, ICON_FILE_CODE, ICON_FILE_IMAGE, ICON_FOLDER,
+    ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS, ICON_VIEW_GRID,
+    ICON_VIEW_TABLE, ICON_VIEW_TREE,
 };
 use iced::widget::{button, column, container, mouse_area, scrollable, text_input, Column, Row};
 use iced::{Alignment, Length};
@@ -23,7 +23,7 @@ fn mono<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> iced::widget
     t(s, size, color).font(MONO)
 }
 
-/// Main file browser panel: full width on `Screen::Files`, else the `Split` dock width.
+/// Main file browser panel: fills its group.
 pub(super) fn panel(app: &App) -> El<'_> {
     let f = &app.files;
     let m = &f.model;
@@ -71,12 +71,6 @@ pub(super) fn panel(app: &App) -> El<'_> {
 
     let footer = status_footer(app);
 
-    let width = match (app.screen == Screen::Files, f.dock) {
-        (true, _) => Length::Fill,
-        (false, FilesDock::Split) => Length::Fixed(app.layout.files_w),
-        (false, FilesDock::Closed) => Length::Fixed(0.0),
-    };
-
     container(column![
         header_bar,
         hline(),
@@ -88,7 +82,7 @@ pub(super) fn panel(app: &App) -> El<'_> {
         hline(),
         footer
     ])
-    .width(width)
+    .width(Length::Fill)
     .height(Length::Fill)
     .clip(true)
     .style(|_| surface(CANVAS, CANVAS, 0.0))
@@ -130,13 +124,6 @@ fn toolbar(app: &App) -> El<'_> {
             .into()
     };
 
-    // the screen docks beside the workspace; the dock widens into the screen
-    let resize = if app.screen == Screen::Files {
-        Msg::Files(FilesMsg::SetDock(FilesDock::Split))
-    } else {
-        Msg::Files(FilesMsg::Expand)
-    };
-
     container(
         row![
             icon(ICON_FOLDER, 14.0, FG_2),
@@ -154,7 +141,6 @@ fn toolbar(app: &App) -> El<'_> {
             ),
             icon_btn(ICON_UP, Kind::Quiet, Msg::Files(FilesMsg::Up)),
             icon_btn(ICON_RESTART, Kind::Quiet, Msg::Files(FilesMsg::Refresh)),
-            icon_btn(ICON_EXPAND, Kind::Quiet, resize),
             icon_btn(ICON_CLOSE, Kind::Quiet, Msg::Files(FilesMsg::Close)),
         ]
         .spacing(SP1)
@@ -397,11 +383,13 @@ fn status_footer(app: &App) -> El<'_> {
 // ═══ Mode 1: Table ═══
 
 fn table_cols(app: &App) -> (bool, bool) {
-    let w = match (app.screen == Screen::Files, app.files.dock) {
-        (true, _) => app.layout.window_w,
-        (false, FilesDock::Split) => app.layout.files_w,
-        (false, FilesDock::Closed) => 0.0,
-    };
+    // the group's share of the centre: the window less the open side panels, split between
+    // the main window's groups (a rough share: splits need not be even)
+    let l = &app.layout;
+    let side = |open: bool, w: f32| if open { w } else { 0.0 };
+    let centre = l.window_w - side(l.rail_open, l.rail_w) - side(l.inspector_open, l.insp_w);
+    let groups = app.ws.panes_in(crate::workspace::Win::Main).len().max(1);
+    let w = centre / groups as f32;
     (w >= 440.0, w >= 580.0)
 }
 
