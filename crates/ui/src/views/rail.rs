@@ -137,8 +137,8 @@ pub(super) fn rail(app: &App) -> El<'_> {
             );
         }
         let Some(id) = node else {
-            // no fleet: the B4 rail as it was, projects straight in the tree
-            tree = tree.extend(projects);
+            // no fleet: the B4 rail as it was, projects straight in the tree, Files above them
+            tree = tree.push(files_row(app, &NodeId::local())).extend(projects);
             continue;
         };
         let lk = super::fleet::look(app, &id);
@@ -158,7 +158,10 @@ pub(super) fn rail(app: &App) -> El<'_> {
         if app.rail.folded_nodes.contains(&id) {
             tree = tree.push(head);
         } else {
-            let body = Column::with_children(projects).spacing(SP2);
+            let body = Column::new()
+                .spacing(SP2)
+                .push(files_row(app, &id))
+                .extend(projects);
             tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
         }
         tree = tree.push(components::hline());
@@ -207,6 +210,33 @@ pub(super) fn rail(app: &App) -> El<'_> {
     .width(app.layout.rail_w)
     .height(Length::Fill)
     .into()
+}
+
+/// The node's file browser, a tab of the rail under its name: opens `Screen::Files` there.
+fn files_row<'a>(app: &App, id: &NodeId) -> El<'a> {
+    let on = app.screen == Screen::Files && app.files.node == *id;
+    let fg = if on { FG } else { FG_2 };
+    let r = row![
+        components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, fg),
+        t("Files", T_BODY, fg),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let r = container(r)
+        .height(H_ROW_C)
+        .width(Length::Fill)
+        .padding(Padding::from([0.0, SP3]))
+        .align_y(Alignment::Center)
+        .style(move |_| {
+            let (bg, line) = match on {
+                true => (theme::OVERLAY, SEL_LINE),
+                false => (Color::TRANSPARENT, Color::TRANSPARENT),
+            };
+            components::surface(bg, line, theme::R_M)
+        });
+    area(r, false, Msg::Files(crate::FilesMsg::OpenNode(id.clone())))
+        .width(Length::Fill)
+        .into()
 }
 
 /// A bare glyph button for header controls; hidden when not hovered so the badge stays flush right.

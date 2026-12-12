@@ -62,6 +62,8 @@ pub enum Screen {
     Node(NodeId),
     /// a pipeline run of a project, by run id
     Run(ProjectKey, String),
+    /// the file browser full-width; its node is `App::files.node`
+    Files,
 }
 
 /// Sections of the settings screen. A new one: a variant here, then its label and body in
@@ -414,7 +416,7 @@ impl App {
         match &self.screen {
             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) => Some(p.clone()),
             Screen::Terminal => self.ws.focused().map(|t| t.project.clone()),
-            Screen::Home | Screen::Settings(_) | Screen::Node(_) => None,
+            Screen::Home | Screen::Settings(_) | Screen::Node(_) | Screen::Files => None,
         }
     }
 

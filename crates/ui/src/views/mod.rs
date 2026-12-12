@@ -64,6 +64,7 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Prs(project, session) => prs(app, project, session),
         Screen::Settings(page) => settings::settings(app, *page),
         Screen::Node(id) => fleet::node_screen(app, id),
+        Screen::Files => files::panel(app),
         Screen::Run(path, run) => match app.states.get(path) {
             Some(p) => run::run_screen(app, p, run),
             None => loading(),
@@ -112,17 +113,15 @@ pub fn shell(app: &App) -> El<'_> {
         column![].into()
     };
     let mut work = Row::new().height(Length::Fill);
-    match app.files.dock {
+    // the Files screen is the browser itself: no split dock beside it
+    let dock = match app.screen {
+        Screen::Files => crate::app::FilesDock::Closed,
+        _ => app.files.dock,
+    };
+    match dock {
         crate::app::FilesDock::Split => {
             work = work.push(files::panel(app)).push(files_drag_handle()).push(
                 container(column![notice, center])
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
-        }
-        crate::app::FilesDock::Full => {
-            work = work.push(
-                container(column![notice, files::panel(app)])
                     .width(Length::Fill)
                     .height(Length::Fill),
             );
@@ -142,7 +141,11 @@ pub fn shell(app: &App) -> El<'_> {
         matches!(app.screen, Screen::Project(_)) && app.project_tab != crate::ProjectTab::Sessions;
     let wide = matches!(
         app.screen,
-        Screen::Settings(_) | Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
+        Screen::Settings(_)
+            | Screen::Node(_)
+            | Screen::Prs(_, _)
+            | Screen::Run(_, _)
+            | Screen::Files
     ) || (matches!(app.screen, Screen::Home) && app.selected.is_none())
         || tab_wide;
     if app.layout.inspector_open && !wide {

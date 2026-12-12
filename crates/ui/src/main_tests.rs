@@ -1609,9 +1609,39 @@ mod snapshots {
 
     #[test]
     fn files_browser_split() {
-        use protoagent_protocol::{FileEntry, FileKind, FileListing};
         let mut app = live(Screen::Home);
         app.files.dock = crate::app::FilesDock::Split;
+        files_listing(&mut app);
+        check("files-browser-split", &app);
+    }
+
+    /// The Files screen with a fleet: a Files row under each node in the rail, the shown node's
+    /// row selected, and the node picker in the toolbar.
+    #[test]
+    fn files_screen() {
+        use protoagent_core::client::nodes::{Node, NodeState};
+        let mut app = live(Screen::Files);
+        app.fl.fleet.nodes.push(fleet::Remote {
+            node: Node {
+                id: "gpu".into(),
+                host: "192.168.31.63".into(),
+                socket: "/s".into(),
+                ..Default::default()
+            },
+            state: NodeState::Connected,
+            latency_ms: 0,
+            machine: None,
+            seen: 0,
+            busy: false,
+        });
+        app.nodes.entry(NodeId::new("gpu")).or_default();
+        files_listing(&mut app);
+        check("files-screen", &app);
+    }
+
+    /// A loaded listing of `/work/protoagent` with `Cargo.toml` selected.
+    fn files_listing(app: &mut App) {
+        use protoagent_protocol::{FileEntry, FileKind, FileListing};
         app.files.model = protoagent_ui_lib::files_model::FileBrowserModel::new("/work/protoagent");
         let g = app.files.model.begin_load("/work/protoagent", true);
         app.files.model.apply_listing(
@@ -1696,7 +1726,6 @@ mod snapshots {
             .model
             .selection
             .insert("/work/protoagent/Cargo.toml".into());
-        check("files-browser-split", &app);
     }
 
     /// The busiest project's sessions as if they ran on node gpu: a session with a branch.

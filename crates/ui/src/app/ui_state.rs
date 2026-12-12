@@ -63,7 +63,9 @@ impl App {
             s => s,
         };
         let screen = match screen {
-            Screen::Home | Screen::Settings(_) | Screen::Node(_) => SavedScreen::Home,
+            Screen::Home | Screen::Settings(_) | Screen::Node(_) | Screen::Files => {
+                SavedScreen::Home
+            }
             // shortcut: ui.json holds local paths only, so a node's screens reopen as Home;
             // give its entries a node field when reopening them matters
             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) if !p.node.is_local() => {

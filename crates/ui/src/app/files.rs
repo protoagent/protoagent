@@ -146,6 +146,8 @@ impl FileDrag {
 #[derive(Debug)]
 pub struct FilesUi {
     pub dock: FilesDock,
+    /// the screen `Screen::Files` returns to when closed
+    pub back: crate::Screen,
     pub node: NodeId,
     pub model: FileBrowserModel,
     pub drag: FileDrag,
@@ -164,6 +166,7 @@ impl Default for FilesUi {
         let root = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
         Self {
             dock: FilesDock::Closed,
+            back: crate::Screen::Home,
             node: NodeId::local(),
             model: FileBrowserModel::new(root),
             drag: FileDrag::Idle,
@@ -179,8 +182,15 @@ impl Default for FilesUi {
 /// File browser messages, `Msg::Files`.
 #[derive(Debug, Clone)]
 pub enum FilesMsg {
+    /// opens `Screen::Files`, or leaves it when it is open
     Toggle,
     OpenAt(NodeId, String),
+    /// opens `Screen::Files` on a node, at its default folder
+    OpenNode(NodeId),
+    /// the Split dock becomes `Screen::Files`
+    Expand,
+    /// leaves `Screen::Files`, or hides the Split dock
+    Close,
     SetDock(FilesDock),
     Navigate(String),
     Up,
@@ -236,24 +246,37 @@ impl App {
     pub(crate) fn handle_files(&mut self, msg: FilesMsg) -> Task<Msg> {
         match msg {
             FilesMsg::Toggle => {
-                if self.files.dock == FilesDock::Closed {
-                    let (node, path) = self.default_files_root();
-                    return self.open_files_at(node, path, FilesDock::Split);
+                if self.screen == crate::Screen::Files {
+                    return self.handle_files(FilesMsg::Close);
                 }
+                let (node, path) = self.default_files_root();
+                self.open_files_at(node, path)
+            }
+            FilesMsg::OpenAt(node, path) => self.open_files_at(node, path),
+            FilesMsg::OpenNode(node) => {
+                let path = self.node_files_root(&node);
+                self.open_files_at(node, path)
+            }
+            FilesMsg::Expand => {
                 self.files.dock = FilesDock::Closed;
+                self.enter_files_screen();
+                Task::none()
+            }
+            FilesMsg::Close => {
+                if self.screen == crate::Screen::Files {
+                    self.screen = std::mem::take(&mut self.files.back);
+                } else {
+                    self.files.dock = FilesDock::Closed;
+                }
                 self.files.menu = None;
                 self.files.drag = FileDrag::Idle;
                 Task::none()
             }
-            FilesMsg::OpenAt(node, path) => {
-                let dock = if self.files.dock == FilesDock::Closed {
-                    FilesDock::Split
-                } else {
-                    self.files.dock
-                };
-                self.open_files_at(node, path, dock)
-            }
             FilesMsg::SetDock(dock) => {
+                // docking beside the workspace leaves the Files screen
+                if dock == FilesDock::Split && self.screen == crate::Screen::Files {
+                    self.screen = std::mem::take(&mut self.files.back);
+                }
                 self.files.dock = dock;
                 if dock == FilesDock::Closed {
                     self.files.menu = None;
@@ -749,9 +772,18 @@ impl App {
         }
     }
 
-    fn open_files_at(&mut self, node: NodeId, path: String, dock: FilesDock) -> Task<Msg> {
+    /// Shows `Screen::Files`, remembering the screen to go back to.
+    fn enter_files_screen(&mut self) {
+        if self.screen != crate::Screen::Files {
+            self.files.back = std::mem::replace(&mut self.screen, crate::Screen::Files);
+        }
+    }
+
+    /// Opens `Screen::Files` on `node` at `path`; the Split dock closes, the screen has the browser.
+    fn open_files_at(&mut self, node: NodeId, path: String) -> Task<Msg> {
         let switched_node = self.files.node != node;
-        self.files.dock = dock;
+        self.enter_files_screen();
+        self.files.dock = FilesDock::Closed;
         self.files.menu = None;
         self.files.drag = FileDrag::Idle;
         if switched_node {
@@ -764,6 +796,21 @@ impl App {
         }
         let cwd = self.files.model.cwd.clone();
         self.fetch_dir(cwd, 0, false, false)
+    }
+
+    /// Where the browser opens on a node: its current project there, else its first project on
+    /// the rail, else the home folder (local) or `/` (a remote node's home is not known here).
+    fn node_files_root(&self, node: &NodeId) -> String {
+        if let Some(p) = self.current_project().filter(|p| p.node == *node) {
+            return p.path;
+        }
+        if let Some(c) = self.rail_cards().into_iter().find(|c| c.node == *node) {
+            return c.key().path;
+        }
+        match node.is_local() {
+            true => std::env::var("HOME").unwrap_or_else(|_| "/".to_string()),
+            false => "/".to_string(),
+        }
     }
 
     fn default_files_root(&self) -> (NodeId, String) {
