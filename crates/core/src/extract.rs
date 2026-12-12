@@ -982,11 +982,12 @@ impl Scan {
                         *last_text = None;
                         let name = b["name"].as_str().unwrap_or_default();
                         let input = &b["input"];
-                        if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
-                            let f = input["file_path"].as_str();
-                            if let Some(f) = f.or(input["notebook_path"].as_str()) {
-                                self.add("file", format!("file://{f}"), f, ts, false);
-                            }
+                        // a relative path is the session's cwd (`Path::join` keeps an absolute one)
+                        let cwd = std::path::Path::new(v["cwd"].as_str().unwrap_or_default());
+                        for f in file_args(name, input) {
+                            let p = cwd.join(f);
+                            let p = p.to_string_lossy();
+                            self.add("file", format!("file://{p}"), &p, ts, false);
                         }
                         // only what the result is read with: a shell command or a PR tool's
                         // arguments, not the whole input (a Write carries the file)
@@ -1021,6 +1022,27 @@ impl Scan {
             }
         }
     }
+}
+
+/// Tools whose input names files the agent made or handed to the user, and the keys that
+/// hold them: a string path or an array of them. A new tool is one row.
+const FILE_ARGS: &[(&str, &str)] = &[
+    ("Write", "file_path"),
+    ("Edit", "file_path"),
+    ("MultiEdit", "file_path"),
+    ("NotebookEdit", "notebook_path"),
+    ("SendUserFile", "files"),
+];
+
+/// The file paths `input` of a call to `tool` names, per [`FILE_ARGS`].
+fn file_args<'a>(tool: &'a str, input: &'a serde_json::Value) -> impl Iterator<Item = &'a str> {
+    FILE_ARGS
+        .iter()
+        .filter(move |(t, _)| *t == tool)
+        .flat_map(move |(_, k)| match &input[*k] {
+            serde_json::Value::Array(a) => a.iter().filter_map(|f| f.as_str()).collect(),
+            f => f.as_str().into_iter().collect::<Vec<_>>(),
+        })
 }
 
 /// `tool_use` input fields read when the result comes (`Scan::shell`, `Scan::mcp`).
@@ -1344,6 +1366,21 @@ mod transcript_tests {
                 }),
             ]
         );
+    }
+
+    /// A file sent with SendUserFile is an artifact; a relative path is resolved against cwd.
+    #[test]
+    fn sent_files_are_artifacts() {
+        let f = std::env::temp_dir().join(format!("pa-send-{}.jsonl", std::process::id()));
+        let line = r#"{"type":"assistant","cwd":"/w","timestamp":"t","message":{"content":[{"type":"tool_use","id":"1","name":"SendUserFile","input":{"files":["/s/a.png","b.html"]}}]}}"#;
+        std::fs::write(&f, format!("{line}\n")).unwrap();
+        let urls: Vec<_> = transcript_artifacts(&f)
+            .into_iter()
+            .map(|a| a.url)
+            .collect();
+        let _ = std::fs::remove_file(&f);
+        assert!(urls.contains(&"file:///s/a.png".to_string()), "{urls:?}");
+        assert!(urls.contains(&"file:///w/b.html".to_string()), "{urls:?}");
     }
 
     #[test]
