@@ -1506,7 +1506,7 @@ mod snapshots {
         (gp, s)
     }
 
-    /// A session on node gpu: its tab names the node only, Resources shows the node's latency.
+    /// A session on node gpu: its tab and Runs on name the node only, Resources shows its latency.
     #[test]
     fn remote_session() {
         use protoagent_core::client::nodes::{Node, NodeState};
@@ -1534,6 +1534,9 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.insp.tab = InspectorTab::Resources;
         check("remote-session", &app);
+        // Artifacts: "Runs on gpu" leads, without the latency
+        app.insp.tab = InspectorTab::Artifacts;
+        check("remote-session-artifacts", &app);
     }
 
     /// Move to this machine…: the dialog with a matched clone, then its progress.
