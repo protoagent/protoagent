@@ -7,7 +7,7 @@ views over a unix socket. Sessions outlive the window: close it, reopen it, and 
 live session with its output history. On top of sessions: pipelines of steps
 (agent → check → human decision) and remote nodes over SSH.
 
-Written in Rust. License: MIT. The design docs in [`docs/`](docs/) are in Russian;
+Written in Rust. The root `Cargo.toml` declares the MIT license. The design docs in [`docs/`](docs/) are in Russian;
 [README.ru.md](README.ru.md) is the longer Russian readme.
 
 ## Platforms
@@ -34,7 +34,7 @@ cd protoagent
 ```
 
 `scripts/install.sh` builds a release and installs `protoagent`, `protoagentd` and `protoagent-ui`
-into `~/.local/bin` (override with `PREFIX`), plus a `.desktop` entry and icon under
+into `$PREFIX/bin` (default `PREFIX=~/.local`, so `~/.local/bin`), plus a `.desktop` entry and icon under
 `~/.local/share` (`XDG_DATA_HOME`). Make sure `~/.local/bin` is on `PATH`. To update: `git pull`
 and run the script again.
 
@@ -47,7 +47,7 @@ Install the Xcode Command Line Tools (`xcode-select --install`) and Rust, clone 
 ```
 
 This builds `~/Applications/protoagent.app` (override with `APPS_DIR`) and installs the CLI into
-`~/.local/bin` (`PREFIX`).
+`$PREFIX/bin` (default `PREFIX=~/.local`).
 
 ### Optional
 

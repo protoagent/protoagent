@@ -3,7 +3,7 @@
 English version: [README.md](README.md).
 
 Нативное приложение для управления сессиями агентной разработки — менеджер заданий
-(assignment) для CLI-агентов **Claude Code**, **Antigravity CLI (`agy`)** и **opencode** и конвейеры шагов (агент →
+(assignment) для CLI-агентов **Claude Code**, **Antigravity CLI (`agy`)**, **opencode** и **Codex** и конвейеры шагов (агент →
 проверка → решение человека). Ориентир по качеству и ощущению — Warp.
 
 ```
@@ -89,8 +89,8 @@ Arch: `sudo pacman -S base-devel git curl libxkbcommon wayland`.
 ### Что нужно для работы
 
 - **Агент** — хотя бы один CLI в `PATH`, установленный и залогиненный:
-  [Claude Code](https://docs.anthropic.com/claude-code) (`claude`), Antigravity CLI (`agy`)
-  или [opencode](https://opencode.ai) (`opencode`).
+  [Claude Code](https://docs.anthropic.com/claude-code) (`claude`), Antigravity CLI (`agy`),
+  [opencode](https://opencode.ai) (`opencode`) или Codex (`codex`).
 - **GitHub (по желанию)** — для статусов PR/issue нужен токен; берётся первый найденный:
   `GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token` ([gh CLI](https://cli.github.com), `gh auth login`)
   или git credential helper для `github.com`.
