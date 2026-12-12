@@ -18,6 +18,7 @@ libc = "0.2"
 regex = "1"
 toml = "0.8"
 crossbeam-channel = "0.5"
+base64 = "0.22"
 
 # зависимости (iced/wgpu/cosmic-text/alacritty) в debug в разы медленнее — оптимизируем их, свой код собирается быстро
 [profile.dev.package."*"]

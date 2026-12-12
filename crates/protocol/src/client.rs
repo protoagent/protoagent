@@ -426,6 +426,25 @@ impl Connection {
         Ok(())
     }
 
+    /// Copies the daemon machine's file `path` into `out` chunk by chunk ([`super::READ_CHUNK`]
+    /// each), so a file of any size never makes one big reply; the bytes written.
+    pub fn read_file(&mut self, path: &str, out: &mut impl Write) -> Result<u64> {
+        let mut offset = 0;
+        loop {
+            let resp = self.call(&Request::ReadFile {
+                path: path.into(),
+                offset,
+                len: super::READ_CHUNK,
+            })?;
+            let bytes = Self::data::<super::FileChunk>(resp)?.bytes()?;
+            out.write_all(&bytes)?;
+            offset += bytes.len() as u64;
+            if bytes.is_empty() {
+                return Ok(offset);
+            }
+        }
+    }
+
     /// The session's artifacts as raw JSON (`[]` if none).
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;
