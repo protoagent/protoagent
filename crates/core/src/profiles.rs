@@ -118,6 +118,17 @@ kind = "agy"
 db = "{agy_db}"
 "#;
 
+/// OpenAI Codex CLI. Its session id is not known at launch, so nothing to resume.
+pub const CODEX_TOML: &str = r#"
+name = "codex"
+description = "OpenAI Codex CLI"
+launch = "codex"
+resume = ""
+
+[detect]
+kind = "none"
+"#;
+
 /// A plain terminal: the user's login shell ($SHELL; launchd sets it for GUI apps too).
 /// Nothing to resume: a restart opens a fresh shell.
 pub const SHELL_TOML: &str = r#"
@@ -141,7 +152,7 @@ kind = "none"
 "#;
 
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 5] = ["claude", "agy", "opencode", "shell", "sh"];
+pub const BUILTIN: [&str; 6] = ["claude", "agy", "codex", "opencode", "shell", "sh"];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
 pub fn pickable(p: &Profile) -> bool {
@@ -153,6 +164,7 @@ impl Profile {
         let toml = match name {
             "claude" => CLAUDE_TOML,
             "agy" => AGY_TOML,
+            "codex" => CODEX_TOML,
             "opencode" => OPENCODE_TOML,
             "shell" => SHELL_TOML,
             "sh" => SH_TOML,

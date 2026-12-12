@@ -1035,6 +1035,30 @@ mod snapshots {
         check("home", &live(Screen::Home));
     }
 
+    /// The new-session dialog (Ctrl N): the project step, then the setup step of agy, whose
+    /// profile the fixture's machine lacks; codex is added the same way.
+    #[test]
+    fn new_session_dialog() {
+        let mut app = live(Screen::Home);
+        for st in app.states.values_mut() {
+            for name in ["agy", "codex"] {
+                st.profiles.push(data::ProfileInfo {
+                    name: name.into(),
+                    mem_max: None,
+                    detects: true,
+                    forks: false,
+                    pickable: true,
+                });
+            }
+        }
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::NewOpen));
+        check("new-session", &app);
+        app.new_agent = "agy".into();
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::NewSetup(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::Move(2)));
+        check("new-session-setup", &app);
+    }
+
     /// The halt popover while sessions run.
     #[test]
     fn halt_menu() {

@@ -1,6 +1,6 @@
 //! Agent families and static domain capabilities.
 //!
-//! Each CLI agent family (`Claude`, `Agy`, `Opencode`, `Generic`) declares its CLI mechanics
+//! Each CLI agent family (`Claude`, `Agy`, `Codex`, `Opencode`, `Generic`) declares its CLI mechanics
 //! and capabilities in one place (`AgentCaps`). UI labels and model chips live in `protoagent-ui`,
 //! not here.
 
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum AgentKind {
     Claude,
     Agy,
+    Codex,
     Opencode,
     Generic,
 }
@@ -126,6 +127,30 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     osc7501_turns: true,
 };
 
+/// OpenAI Codex CLI: effort goes as `-c model_reasoning_effort=<v>` (`LaunchOpts::args`).
+const CODEX_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::Positional,
+    user_prompt: true,
+    permissions: Some(PermissionFlags {
+        accept_edits: ("--sandbox", "workspace-write"),
+        auto_mode: Some(("--ask-for-approval", "on-request")),
+        bypass: "--dangerously-bypass-approvals-and-sandbox",
+    }),
+    supports_model: true,
+    supports_effort: true,
+    supports_sandbox: false,
+    supports_custom_agent: false,
+    default_bypass: false,
+    headless: false,
+    pipeline_add_dir: false,
+    pipeline_allowed_tools: false,
+    has_transcript: false,
+    movable: false,
+    echoes_input: false,
+    control_requests: false,
+    osc7501_turns: false,
+};
+
 const OPENCODE_CAPS: AgentCaps = AgentCaps {
     prompt_arg: PromptArg::None,
     user_prompt: false,
@@ -171,6 +196,8 @@ impl AgentKind {
             Self::Claude
         } else if name == "agy" || name.starts_with("agy-") || name.starts_with("agy_") {
             Self::Agy
+        } else if name == "codex" || name.starts_with("codex-") || name.starts_with("codex_") {
+            Self::Codex
         } else if name.starts_with("opencode") {
             Self::Opencode
         } else {
@@ -193,6 +220,7 @@ impl AgentKind {
         match self {
             Self::Claude => &CLAUDE_CAPS,
             Self::Agy => &AGY_CAPS,
+            Self::Codex => &CODEX_CAPS,
             Self::Opencode => &OPENCODE_CAPS,
             Self::Generic => &GENERIC_CAPS,
         }
@@ -230,7 +258,7 @@ impl AgentKind {
                 "--output-format",
                 "stream-json",
             ],
-            Self::Opencode | Self::Generic => &[],
+            Self::Codex | Self::Opencode | Self::Generic => &[],
         }
     }
 
@@ -239,7 +267,7 @@ impl AgentKind {
         match self {
             Self::Claude => &["-p", "--output-format", "stream-json", "--verbose"],
             Self::Agy => &["--output-format", "stream-json"],
-            Self::Opencode | Self::Generic => &[],
+            Self::Codex | Self::Opencode | Self::Generic => &[],
         }
     }
 
