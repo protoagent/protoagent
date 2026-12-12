@@ -3,12 +3,10 @@
 //! `conversation_summaries.db` is an internal SQLite index in WAL mode. All reads open it
 //! read-only with a busy timeout and degrade to empty results on schema drift or missing files.
 
-// Without the `sqlite` feature the query code below is compiled out and its helpers go unused.
-#![cfg_attr(not(feature = "sqlite"), allow(dead_code, unused_imports))]
-
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "sqlite")]
 use super::{live_sessions, AgentSession, Marker};
 
 /// A deduplicated model family reported by `agy models` (e.g. `id = "Gemini 4 Neon"`,
@@ -395,6 +393,7 @@ pub fn agy_import_summary(db: &Path, sid: &str, cwd: &str, summary: &serde_json:
     );
 }
 
+#[cfg(feature = "sqlite")]
 fn path_to_file_uri(path: &str) -> String {
     let mut out = String::from("file://");
     for b in path.bytes() {
@@ -622,6 +621,7 @@ pub(super) fn delete_session(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn pick_title(title: &str, preview: &str) -> String {
     let t = title.trim();
     if !t.is_empty() {
@@ -631,17 +631,20 @@ fn pick_title(title: &str, preview: &str) -> String {
     p.lines().next().unwrap_or(p).trim().to_string()
 }
 
+#[cfg(feature = "sqlite")]
 struct NormPath {
     raw: String,
     canon: Option<PathBuf>,
 }
 
+#[cfg(feature = "sqlite")]
 fn normalize_path(p: &str) -> NormPath {
     let raw = trim_trailing_slash(p).to_string();
     let canon = std::fs::canonicalize(p).ok();
     NormPath { raw, canon }
 }
 
+#[cfg(feature = "sqlite")]
 fn trim_trailing_slash(p: &str) -> &str {
     if p == "/" {
         p
@@ -650,6 +653,7 @@ fn trim_trailing_slash(p: &str) -> &str {
     }
 }
 
+#[cfg(feature = "sqlite")]
 /// Matches a JSON array of `file://` URIs (e.g. `["file:///Users/mike/proj"]`) against `workdir`.
 fn matches_workdir(workspace_uris_json: &str, wd: &NormPath) -> bool {
     let Ok(uris) = serde_json::from_str::<Vec<String>>(workspace_uris_json) else {
@@ -673,6 +677,7 @@ fn matches_workdir(workspace_uris_json: &str, wd: &NormPath) -> bool {
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -691,6 +696,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(feature = "sqlite")]
 fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -735,7 +741,9 @@ pub fn agy_summary_text(_db: &str, _conversation_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sqlite")]
     use crate::detect;
+    #[cfg(feature = "sqlite")]
     use crate::profiles::{DetectKind, Profile};
 
     #[cfg(feature = "sqlite")]

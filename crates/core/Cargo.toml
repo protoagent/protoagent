@@ -7,7 +7,8 @@ license.workspace = true
 
 [features]
 # SQLite session stores (opencode, agy): detection, titles, subagents. On by default; the daemon
-# and the UI name it explicitly, the CLI turns it off (it never reads those stores).
+# and the UI name it explicitly, the CLI turns it off: it does not call the gated functions, all
+# reads of those stores happen in the daemon and the UI.
 default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 

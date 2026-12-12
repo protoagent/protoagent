@@ -33,3 +33,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # core without `sqlite`, as the CLI builds it (the workspace build unifies the feature back on)
+      - run: cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings
+      - run: cargo test -p protoagent-cli
