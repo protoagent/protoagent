@@ -299,6 +299,7 @@ mod tests {
                     &HelloAck {
                         proto: PROTO_VERSION,
                         server: "fake".into(),
+                        caps: None,
                     },
                 );
                 for n in 0..drop_after {

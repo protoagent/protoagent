@@ -96,6 +96,9 @@ pub fn project(
 /// The assignments of one project, read by the daemon; see `Request::Assignments`. A daemon
 /// older than that request (a remote node not updated yet) is asked for the whole project.
 pub fn assignments(conn: &mut Connection, workdir: &str) -> Result<Vec<crate::store::Assignment>> {
+    if conn.lacks(protoagent_protocol::cap::ASSIGNMENTS) {
+        return Ok(project(conn, workdir, false, false)?.assignments);
+    }
     let req = Request::Assignments {
         workdir: workdir.into(),
     };
@@ -130,6 +133,9 @@ pub fn linear(
     conn: &mut Connection,
     items: Vec<protoagent_protocol::LinearItem>,
 ) -> Result<crate::linear::View> {
+    if conn.lacks(protoagent_protocol::cap::LINEAR) {
+        return Ok(Default::default());
+    }
     match call_as(conn, &Request::Linear { items }) {
         Err(e) if protoagent_protocol::is_unknown_request(&e) => Ok(Default::default()),
         r => r,
@@ -318,6 +324,7 @@ mod tests {
             let ack = HelloAck {
                 proto: PROTO_VERSION,
                 server: "old".into(),
+                caps: None,
             };
             write_json(&mut s, &ack).expect("ack");
             // what an old daemon's serde says, with id 0 since it could not read the id
@@ -345,6 +352,54 @@ mod tests {
             write_json(&mut s, &ok).expect("answer");
         });
         let mut conn = Connection::connect_to(&sock).expect("connect");
+        let got = assignments(&mut conn, "/w").expect("assignments");
+        assert_eq!(
+            got.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["a1"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon that reports its capabilities without `assignments` is asked for the project
+    /// directly: no request it would reject goes out first (#614).
+    #[test]
+    fn assignments_skip_the_request_a_daemon_lacks() {
+        let dir = std::env::temp_dir().join(format!("pa-caps-daemon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _: Hello = read_json(&mut s).expect("hello");
+            let ack = HelloAck {
+                proto: PROTO_VERSION,
+                server: "new".into(),
+                caps: Some(vec![protoagent_protocol::cap::LINEAR.into()]),
+            };
+            write_json(&mut s, &ack).expect("ack");
+            let req: serde_json::Value = read_json(&mut s).expect("project request");
+            assert_eq!(req["action"], "project");
+            let snap = ProjectSnapshot {
+                assignments: vec![Assignment {
+                    id: "a1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let ok = Response {
+                id: req["id"].as_u64().expect("id"),
+                ok: true,
+                data: Some(serde_json::to_value(snap).expect("json")),
+                ..Default::default()
+            };
+            write_json(&mut s, &ok).expect("answer");
+        });
+        let mut conn = Connection::connect_to(&sock).expect("connect");
+        assert_eq!(
+            conn.supports(protoagent_protocol::cap::ASSIGNMENTS),
+            Some(false)
+        );
         let got = assignments(&mut conn, "/w").expect("assignments");
         assert_eq!(
             got.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
