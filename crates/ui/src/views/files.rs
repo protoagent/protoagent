@@ -731,6 +731,28 @@ fn column_detail_card<'a>(app: &'a App, e: &'a FileEntry) -> El<'a> {
             Msg::Files(FilesMsg::Reveal(e.path.clone())),
         ));
     }
+    if let Some(prev) = &app.files.preview {
+        if prev.key.path == e.path && prev.key.node == app.files.node && !prev.lines.is_empty() {
+            let mut body = Column::new().spacing(1);
+            for line in &prev.lines {
+                body = body.push(mono(line.clone(), T_CAP, FG_2));
+            }
+            if prev.truncated {
+                body = body.push(mono("…", T_CAP, FG_3));
+            }
+            info = info.push(hline()).push(
+                boxed(
+                    scrollable(container(body).padding(SP2))
+                        .height(Length::Fixed(180.0))
+                        .width(Length::Fill),
+                    RAISED,
+                    LINE,
+                    R_M,
+                )
+                .width(Length::Fill),
+            );
+        }
+    }
     container(info).padding(SP3).height(Length::Fill).into()
 }
 

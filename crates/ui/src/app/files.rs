@@ -21,6 +21,18 @@ const MAX_THUMB_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_FOR_THUMB: u64 = 2 * 1024 * 1024;
 /// Maximum concurrent thumbnail loads in flight.
 const MAX_THUMB_IN_FLIGHT: usize = 4;
+/// Maximum bytes read for an inline text preview in Columns mode.
+const MAX_TEXT_PREVIEW_BYTES: u32 = 16 * 1024;
+/// Maximum lines displayed in the inline text preview.
+const MAX_TEXT_PREVIEW_LINES: usize = 24;
+
+/// Cached inline text preview for the currently selected file in Columns mode.
+#[derive(Debug, Clone)]
+pub struct TextPreview {
+    pub key: ThumbKey,
+    pub lines: Vec<String>,
+    pub truncated: bool,
+}
 
 /// Cache key for image thumbnails: invalidated automatically when `mtime_ms` changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -123,6 +135,8 @@ pub struct FilesUi {
     /// Absolute path whose row context menu is open, if any.
     pub menu: Option<String>,
     pub thumbs: ThumbCache,
+    /// Inline text preview of the selected file in `ViewMode::Columns`.
+    pub preview: Option<TextPreview>,
     last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -136,6 +150,7 @@ impl Default for FilesUi {
             drag: FileDrag::Idle,
             menu: None,
             thumbs: ThumbCache::default(),
+            preview: None,
             last_click: None,
         }
     }
@@ -158,6 +173,10 @@ pub enum FilesMsg {
     ToggleExpand(String),
     OpenColumn(usize, String),
     RowPress(String),
+    /// Moves keyboard selection by `delta` rows (-1 up, +1 down) in visible order.
+    Step(isize),
+    /// Opens the currently selected entry (directory or file).
+    OpenSelected,
     OpenEntry(String),
     Reveal(String),
     CopyPath(String),
@@ -174,6 +193,10 @@ pub enum FilesMsg {
     ThumbLoaded {
         key: ThumbKey,
         bytes: Option<Vec<u8>>,
+    },
+    PreviewLoaded {
+        key: ThumbKey,
+        text: Option<String>,
     },
     Pointer(iced::Point),
     DropHover(At),
@@ -308,7 +331,53 @@ impl App {
                     node: self.files.node.clone(),
                     paths: drag_paths,
                 };
+                if self.files.model.view == ViewMode::Columns {
+                    return self.request_selected_preview();
+                }
                 Task::none()
+            }
+            FilesMsg::Step(delta) => {
+                let order = self.visible_paths_for_selection();
+                if order.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .files
+                    .model
+                    .anchor
+                    .as_deref()
+                    .or_else(|| self.files.model.selection.iter().next().map(String::as_str))
+                    .and_then(|p| order.iter().position(|x| x == p));
+                let next_idx = match cur {
+                    None => {
+                        if delta < 0 {
+                            order.len() - 1
+                        } else {
+                            0
+                        }
+                    }
+                    Some(i) => (i as isize + delta).clamp(0, (order.len() - 1) as isize) as usize,
+                };
+                let next_path = order[next_idx].clone();
+                self.files
+                    .model
+                    .select(&next_path, SelectMode::Single, &order);
+                if self.files.model.view == ViewMode::Columns {
+                    return self.request_selected_preview();
+                }
+                Task::none()
+            }
+            FilesMsg::OpenSelected => {
+                let Some(path) = self
+                    .files
+                    .model
+                    .anchor
+                    .clone()
+                    .or_else(|| self.files.model.selection.iter().next().cloned())
+                else {
+                    return Task::none();
+                };
+                self.handle_files(FilesMsg::OpenEntry(path))
             }
             FilesMsg::OpenEntry(path) => {
                 self.files.menu = None;
@@ -433,6 +502,35 @@ impl App {
                 if self.files.model.view == ViewMode::Grid {
                     return self.request_visible_thumbs();
                 }
+                Task::none()
+            }
+            FilesMsg::PreviewLoaded { key, text } => {
+                // ignore stale previews if selection moved away
+                let still_selected = self
+                    .files
+                    .model
+                    .selection
+                    .iter()
+                    .next()
+                    .is_some_and(|p| p == &key.path)
+                    && self.files.node == key.node;
+                if !still_selected {
+                    return Task::none();
+                }
+                self.files.preview = text.map(|s| {
+                    let all: Vec<&str> = s.lines().collect();
+                    let truncated = all.len() > MAX_TEXT_PREVIEW_LINES;
+                    let lines = all
+                        .into_iter()
+                        .take(MAX_TEXT_PREVIEW_LINES)
+                        .map(|l| l.chars().take(120).collect())
+                        .collect();
+                    TextPreview {
+                        key,
+                        lines,
+                        truncated,
+                    }
+                });
                 Task::none()
             }
             FilesMsg::Pointer(pos) => {
@@ -627,6 +725,48 @@ impl App {
         self.push_event(&note, Some(session.clone()));
     }
 
+    fn request_selected_preview(&mut self) -> Task<Msg> {
+        let Some(sel_path) = self.files.model.selection.iter().next().cloned() else {
+            self.files.preview = None;
+            return Task::none();
+        };
+        let Some(entry) = self.files.model.find_entry(&sel_path).cloned() else {
+            return Task::none();
+        };
+        if entry.is_dir_like() || entry.size == 0 || is_image_ext(&entry.ext) {
+            self.files.preview = None;
+            return Task::none();
+        }
+        let key = ThumbKey {
+            node: self.files.node.clone(),
+            path: entry.path.clone(),
+            mtime_ms: entry.mtime_ms,
+        };
+        if self.files.preview.as_ref().is_some_and(|p| p.key == key) {
+            return Task::none();
+        }
+        let d = Daemon::for_node(&key.node);
+        let req_path = key.path.clone();
+        perform(
+            move || {
+                let req = protoagent_protocol::Request::ReadFile {
+                    path: req_path,
+                    offset: 0,
+                    len: MAX_TEXT_PREVIEW_BYTES,
+                };
+                let resp = d.with_conn(|c| c.call(&req)).ok()?;
+                let chunk: protoagent_protocol::FileChunk =
+                    serde_json::from_value(resp.data?).ok()?;
+                let bytes = chunk.bytes().ok()?;
+                if bytes.contains(&0) {
+                    return None;
+                }
+                String::from_utf8(bytes).ok()
+            },
+            move |text| Msg::Files(FilesMsg::PreviewLoaded { key, text }),
+        )
+    }
+
     fn request_visible_thumbs(&mut self) -> Task<Msg> {
         if !self.files.thumbs.can_start() {
             return Task::none();
@@ -717,5 +857,59 @@ mod tests {
         assert!(app.files.drag.is_active());
         let _ = app.handle_files(FilesMsg::CancelDrag);
         assert!(app.files.drag.is_idle());
+    }
+
+    #[test]
+    fn step_moves_selection_across_visible_entries() {
+        use protoagent_protocol::{FileEntry, FileKind, FileListing};
+        let mut app = App::default();
+        app.files.model = FileBrowserModel::new("/proj");
+        let g = app.files.model.begin_load("/proj", true);
+        app.files.model.apply_listing(
+            "/proj",
+            g,
+            false,
+            FileListing {
+                path: "/proj".into(),
+                parent: Some("/".into()),
+                total: 2,
+                truncated: false,
+                entries: vec![
+                    FileEntry {
+                        name: "a.rs".into(),
+                        path: "/proj/a.rs".into(),
+                        kind: FileKind::File,
+                        size: 10,
+                        mode: 0o100644,
+                        mtime_ms: 1,
+                        ext: "rs".into(),
+                        hidden: false,
+                        symlink_target: None,
+                        symlink_broken: None,
+                        symlink_is_dir: None,
+                    },
+                    FileEntry {
+                        name: "b.rs".into(),
+                        path: "/proj/b.rs".into(),
+                        kind: FileKind::File,
+                        size: 20,
+                        mode: 0o100644,
+                        mtime_ms: 2,
+                        ext: "rs".into(),
+                        hidden: false,
+                        symlink_target: None,
+                        symlink_broken: None,
+                        symlink_is_dir: None,
+                    },
+                ],
+            },
+        );
+        let _ = app.handle_files(FilesMsg::Step(1));
+        assert!(app.files.model.selection.contains("/proj/a.rs"));
+        let _ = app.handle_files(FilesMsg::Step(1));
+        assert!(app.files.model.selection.contains("/proj/b.rs"));
+        assert!(!app.files.model.selection.contains("/proj/a.rs"));
+        let _ = app.handle_files(FilesMsg::Step(-1));
+        assert!(app.files.model.selection.contains("/proj/a.rs"));
     }
 }
