@@ -84,11 +84,11 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 ## Команды
 
 ```sh
-./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, тяжёлые инварианты
+./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, сборка без sqlite, тяжёлые инварианты
 cargo test --workspace               # быстрый прогон (тяжёлые инварианты #[ignore])
 ./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
 scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
 ./scripts/install.sh                 # release-сборка и установка
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets` и `cargo test --workspace` на Linux и macOS.
+GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets`, `cargo test --workspace`, а также clippy `protoagent-core --no-default-features` и `cargo test -p protoagent-cli` (сборка без `sqlite`) на Linux и macOS.
