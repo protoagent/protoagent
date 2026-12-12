@@ -62,7 +62,7 @@ pub(super) fn artifacts<'a>(
             t("⌂", T_BODY, FG_2).into(),
             row![
                 t("Runs on", T_BODY, FG),
-                t(node.to_string(), T_BODY, FG).font(MONO)
+                t(app.node_host(node), T_BODY, FG).font(MONO)
             ]
             .spacing(SP_S)
             .into(),

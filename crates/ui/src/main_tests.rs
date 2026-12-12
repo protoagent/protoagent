@@ -1498,6 +1498,7 @@ mod snapshots {
                 id: "gpu".into(),
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
+                ..Default::default()
             },
             state: NodeState::Connected,
             latency_ms: 0,
@@ -1524,6 +1525,7 @@ mod snapshots {
                 id: "gpu".into(),
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
+                ..Default::default()
             },
             state: NodeState::Connected,
             latency_ms: 0,
@@ -1611,7 +1613,7 @@ mod snapshots {
         (gp, s)
     }
 
-    /// A session on node gpu: its tab and Runs on name the node only, Resources shows its latency.
+    /// A session on node gpu: its tab shows the node's icon, Runs on its name, Resources its latency.
     #[test]
     fn remote_session() {
         use protoagent_core::client::nodes::{Node, NodeState};
@@ -1622,6 +1624,8 @@ mod snapshots {
                 id: "gpu".into(),
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
+                label: "GPU box".into(),
+                icon: "🖥".into(),
             },
             state: NodeState::Connected,
             latency_ms: 4,
@@ -1639,9 +1643,12 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.insp.tab = InspectorTab::Resources;
         check("remote-session", &app);
-        // Artifacts: "Runs on gpu" leads, without the latency
+        // Artifacts: "Runs on 🖥 GPU box" leads, without the latency
         app.insp.tab = InspectorTab::Artifacts;
         check("remote-session-artifacts", &app);
+        // the node's Name and icon dialog, filled from nodes.json
+        let _ = app.handle(Msg::Fleet(crate::FleetMsg::LookOpen(NodeId::new("gpu"))));
+        check("node-look", &app);
     }
 
     /// Move to this machine…: the dialog with a matched clone, then its progress.

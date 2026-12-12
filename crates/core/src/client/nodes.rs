@@ -16,7 +16,7 @@ const VERSION: u32 = 2;
 /// The always-present local node of PLAN §3.10; a remote one cannot take its name.
 pub const LOCAL: &str = "local";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     /// Stable name, `--node <id>`.
     pub id: String,
@@ -24,6 +24,19 @@ pub struct Node {
     pub host: String,
     /// Absolute path of the daemon socket on the node, from `protoagent node-info`.
     pub socket: String,
+    /// Display name in the UI; empty: the id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// An emoji the UI marks the node's sessions with; empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+}
+
+impl Node {
+    /// The same tunnel: id, host and socket match (label and icon are only looks).
+    pub fn same_link(&self, o: &Node) -> bool {
+        (&self.id, &self.host, &self.socket) == (&o.id, &o.host, &o.socket)
+    }
 }
 
 /// What `protoagent node-info` prints on the node, one JSON line.
@@ -306,6 +319,7 @@ pub fn check(home: &Path, id: &str, host: &str, report: Report) -> Result<Node, 
         id: id.into(),
         host: host.into(),
         socket: info.socket.clone(),
+        ..Node::default()
     };
     let tunnel = validate(&node)
         .map(|()| Tunnel::start_probed(home, node.clone(), false, Some((info, took))))
@@ -446,6 +460,15 @@ pub fn rename(home: &Path, id: &str, new_id: &str) -> Result<()> {
     write(home, nodes)
 }
 
+/// Sets node `id`'s display name and icon (empty: the id, no icon).
+pub fn set_look(home: &Path, id: &str, label: &str, icon: &str) -> Result<()> {
+    let _lock = lock(home)?;
+    let mut nodes = list(home)?;
+    let n = (nodes.iter_mut().find(|n| n.id == id)).with_context(|| format!("no node {id:?}"))?;
+    (n.label, n.icon) = (label.trim().into(), icon.trim().into());
+    write(home, nodes)
+}
+
 /// Forgets a node; `false` if it was not known. A tunnel to it in any process sees the node
 /// gone within a second and kills its ssh.
 pub fn remove(home: &Path, id: &str) -> Result<bool> {
@@ -470,6 +493,7 @@ mod tests {
             id: "gpu-box".into(),
             host: "mike@gpu-box.ts.net".into(),
             socket: "/home/mike/.protoagent/daemon.sock".into(),
+            ..Default::default()
         };
         validate(&ok).unwrap();
         for id in ["", "local", "-x", ".x", "a/b", "a b"] {

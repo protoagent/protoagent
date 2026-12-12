@@ -5,6 +5,7 @@ fn node(id: &str, host: &str) -> Node {
         id: id.into(),
         host: host.into(),
         socket: "/home/u/.protoagent/daemon.sock".into(),
+        ..Default::default()
     }
 }
 
@@ -38,6 +39,16 @@ fn nodes_file_lifecycle() {
         [node("a", "u@10.0.0.1"), node("home-server", "u@10.0.0.2")]
     );
     assert!(nodes::remove(&home, "home-server").unwrap());
+
+    // name and icon are looks: the link (id, host, socket) stays, empty clears them
+    nodes::set_look(&home, "a", " GPU box ", "🖥").unwrap();
+    let a = nodes::get(&home, "a").unwrap();
+    assert_eq!((a.label.as_str(), a.icon.as_str()), ("GPU box", "🖥"));
+    assert!(a.same_link(&node("a", "u@10.0.0.1")));
+    assert!(nodes::set_look(&home, "x", "y", "").is_err());
+    nodes::set_look(&home, "a", "", "").unwrap();
+    assert_eq!(nodes::list(&home).unwrap(), [node("a", "u@10.0.0.1")]);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("label"));
 
     // a tampered entry fails closed and stays for inspection
     let good = std::fs::read_to_string(&file).unwrap();
