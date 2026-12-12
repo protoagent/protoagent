@@ -171,7 +171,11 @@ impl Manager {
             .lock()
             .unwrap()
             .insert(name.to_string(), Arc::clone(&session));
-        self.persist();
+        // synchronous: a crash right after a start must still find this session on disk
+        // (persist() writes nothing during shutdown; neither does this)
+        if !self.reg.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reg.persist_now();
+        }
         if let Some(marker) = discover_from {
             self.spawn_discovery(&session, profile.clone(), marker, cwd);
         }
