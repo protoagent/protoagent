@@ -1057,6 +1057,9 @@ fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {
     )
 }
 
+/// Projects shown at once in the Ctrl+N list.
+const NEW_ROWS: usize = 3;
+
 fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize, setup: Option<usize>) -> El<'a> {
     if let Some(at) = setup {
         return new_session_setup(app, at);
@@ -1064,7 +1067,11 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize, setup: Option<usiz
     let f = Msg::Fleet;
     let rows = app.new_session_rows(filter);
     let mut list: Vec<El> = Vec::new();
-    for (i, w) in rows.iter().enumerate() {
+    // a window of NEW_ROWS around the selection keeps the dialog short; search finds the rest
+    let first = sel
+        .saturating_sub(1)
+        .min(rows.len().saturating_sub(NEW_ROWS));
+    for (i, w) in rows.iter().enumerate().skip(first).take(NEW_ROWS) {
         let lk = look(app, &w.project.node);
         let right = if !w.live {
             node_word(lk.why.clone(), lk.tone).into()
