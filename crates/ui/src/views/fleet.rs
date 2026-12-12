@@ -1485,7 +1485,7 @@ fn projects_dialog<'a>(
     let create_btn = iced::widget::button(
         row![
             components::icon(components::ICON_PLUS, theme::ICON_BTN_S, FG_2),
-            t("Create new project", T_BODY, FG),
+            t("Add / create project", T_BODY, FG),
             t("›", T_META, FG_3),
         ]
         .spacing(SP_S)
@@ -1538,7 +1538,7 @@ fn projects_dialog<'a>(
     )
     .on_press_maybe(picked.map(|_| f(FleetMsg::ProjectsOpenSelected)));
     let foot = row![
-        hints(&[("↑↓", "select"), ("Tab", "create new")]),
+        hints(&[("↑↓", "select"), ("Tab", "add / create")]),
         space::horizontal(),
         open_btn,
     ]
@@ -1578,7 +1578,24 @@ fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
             name_col.push(t(format!("→ {base}/{}", form.name.trim()), T_META, FG_3).font(MONO));
     }
 
-    let mut card = column![].spacing(SP3);
+    let mut card = column![row![
+        container(semi("Mode", T_META, FG)).width(SETUP_LABEL_W),
+        components::seg(vec![
+            (
+                "Open existing".into(),
+                !form.create_new,
+                f(FleetMsg::ProjectMode(false)),
+            ),
+            (
+                "Create new".into(),
+                form.create_new,
+                f(FleetMsg::ProjectMode(true)),
+            ),
+        ]),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center)]
+    .spacing(SP3);
     if app.has_fleet() {
         let opts: Vec<(String, bool, Msg)> = app
             .node_ids()
@@ -1602,12 +1619,22 @@ fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
         }
     }
 
+    let loc_label = if form.create_new {
+        "Location"
+    } else {
+        "Folder"
+    };
+    let mut loc_input = input("~/projects", &parent_shown, true)
+        .on_input(|s| Msg::Fleet(FleetMsg::ProjectParent(s)))
+        .on_submit(f(FleetMsg::ProjectCreateSubmit))
+        .width(Length::Fill);
+    if !form.create_new {
+        loc_input = loc_input.id(PROJECT_NAME_INPUT);
+    }
     card = card.push(
         row![
-            container(semi("Location", T_META, FG)).width(SETUP_LABEL_W),
-            input("~/projects", &parent_shown, true)
-                .on_input(|s| Msg::Fleet(FleetMsg::ProjectParent(s)))
-                .width(Length::Fill),
+            container(semi(loc_label, T_META, FG)).width(SETUP_LABEL_W),
+            loc_input,
             folder_btn("Browse…", f(FleetMsg::ProjectBrowseParent)),
         ]
         .spacing(SP2)
@@ -1686,7 +1713,11 @@ fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
             brow_col = brow_col.push(
                 row![
                     btn(
-                        "Use as parent",
+                        if form.create_new {
+                            "Use as parent"
+                        } else {
+                            "Select folder"
+                        },
                         Kind::Normal,
                         true,
                         None,
@@ -1706,45 +1737,47 @@ fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
         card = card.push(boxed(brow_col, RAISED, LINE_2, R_M).padding(SP2));
     }
 
-    card = card
-        .push(
-            row![
-                container(semi("Name", T_META, FG_3)).width(SETUP_LABEL_W),
-                name_col,
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Start),
-        )
-        .push(
-            row![
-                container(semi("Description", T_META, FG_3)).width(SETUP_LABEL_W),
-                input("Optional short note", &form.desc, false)
-                    .on_input(|s| Msg::Fleet(FleetMsg::ProjectDesc(s)))
-                    .on_submit(f(FleetMsg::ProjectCreateSubmit))
-                    .width(Length::Fill),
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center),
-        )
-        .push(
-            row![
-                container(semi("Git repo", T_META, FG_3)).width(SETUP_LABEL_W),
-                components::seg(vec![
-                    (
-                        "Init git".into(),
-                        form.init_git,
-                        f(FleetMsg::ProjectInitGit(true))
-                    ),
-                    (
-                        "None".into(),
-                        !form.init_git,
-                        f(FleetMsg::ProjectInitGit(false))
-                    ),
-                ]),
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center),
-        );
+    if form.create_new {
+        card = card
+            .push(
+                row![
+                    container(semi("Name", T_META, FG_3)).width(SETUP_LABEL_W),
+                    name_col,
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Start),
+            )
+            .push(
+                row![
+                    container(semi("Description", T_META, FG_3)).width(SETUP_LABEL_W),
+                    input("Optional short note", &form.desc, false)
+                        .on_input(|s| Msg::Fleet(FleetMsg::ProjectDesc(s)))
+                        .on_submit(f(FleetMsg::ProjectCreateSubmit))
+                        .width(Length::Fill),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    container(semi("Git repo", T_META, FG_3)).width(SETUP_LABEL_W),
+                    components::seg(vec![
+                        (
+                            "Init git".into(),
+                            form.init_git,
+                            f(FleetMsg::ProjectInitGit(true))
+                        ),
+                        (
+                            "None".into(),
+                            !form.init_git,
+                            f(FleetMsg::ProjectInitGit(false))
+                        ),
+                    ]),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+            );
+    }
 
     if let Some(err) = &form.error {
         card = card.push(node_word(err.clone(), NodeTone::Err));
@@ -1756,9 +1789,20 @@ fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
     ]
     .spacing(SP3);
 
-    let can_submit = !form.parent.trim().is_empty() && !form.name.trim().is_empty();
+    let can_submit = if form.create_new {
+        !form.parent.trim().is_empty() && !form.name.trim().is_empty()
+    } else {
+        !form.parent.trim().is_empty()
+    };
+    let submit_label = if form.create_new {
+        "Create & open".to_string()
+    } else if app.has_fleet() {
+        format!("Open on {}", app.node_host(&form.node))
+    } else {
+        "Open project".to_string()
+    };
     let create_btn = btn(
-        "Create & open",
+        &submit_label,
         Kind::Primary,
         false,
         Some("Enter"),
@@ -1769,7 +1813,7 @@ fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
     let foot = row![hints(&[("Esc", "back")]), space::horizontal(), create_btn,]
         .align_y(Alignment::Center);
     frame(
-        "New project".into(),
+        "Add project".into(),
         true,
         body.into(),
         foot.into(),

@@ -83,8 +83,9 @@ pub enum FleetMsg {
     ProjectsOpenSelected,
     /// Open the native folder picker from the Projects dialog
     ProjectsBrowse,
-    /// Tab / Esc in the Projects dialog: to the create step and back
+    /// Tab / Esc in the Projects dialog: to the add/create step and back
     ProjectsCreateStep(bool),
+    ProjectMode(bool),
     ProjectNode(NodeId),
     ProjectParent(String),
     ProjectBrowseParent,
@@ -138,10 +139,12 @@ pub struct RemoteBrowser {
     pub error: Option<String>,
 }
 
-/// State of step 2 (Create new project) inside `Dialog::Projects`.
+/// State of step 2 (Add / Create project) inside `Dialog::Projects`.
 #[derive(Debug, Clone, Default)]
 pub struct NewProjectForm {
     pub node: NodeId,
+    /// false = open an existing folder on `node`; true = create `parent/name`
+    pub create_new: bool,
     pub parent: String,
     pub name: String,
     pub desc: String,
@@ -595,6 +598,7 @@ impl App {
                     sel: 0,
                     create: Some(NewProjectForm {
                         node,
+                        create_new: false,
                         parent,
                         name: String::new(),
                         desc: String::new(),
@@ -650,6 +654,7 @@ impl App {
                         (true, false) => {
                             *create = Some(NewProjectForm {
                                 node: default_node,
+                                create_new: false,
                                 parent,
                                 name: String::new(),
                                 desc: String::new(),
@@ -672,6 +677,15 @@ impl App {
                         (false, false) => self.fl.dialog = None,
                         _ => {}
                     }
+                }
+            }
+            FleetMsg::ProjectMode(create_new) => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    form.create_new = create_new;
+                    form.error = None;
                 }
             }
             FleetMsg::ProjectNode(node) => {
@@ -873,6 +887,19 @@ impl App {
                 };
                 let node = form.node.clone();
                 let raw_parent = form.parent.trim().to_string();
+                if !form.create_new {
+                    if raw_parent.is_empty() {
+                        form.error = Some("Enter or browse a project folder".to_string());
+                        return Task::none();
+                    }
+                    let path = if node.is_local() {
+                        expand_tilde(&raw_parent)
+                    } else {
+                        raw_parent
+                    };
+                    self.fl.dialog = None;
+                    return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey { node, path })));
+                }
                 let name = form.name.trim().to_string();
                 let desc = form.desc.trim().to_string();
                 let init_git = form.init_git;
