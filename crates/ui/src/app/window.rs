@@ -396,9 +396,16 @@ fn fetch_remote(
         .and_then(|mut f| {
             let read = crate::daemon::Daemon::for_node(node)
                 .connect()
-                .and_then(|mut c| c.read_file(path, &mut f));
+                .and_then(|mut c| {
+                    // None: the daemon lacks ReadFile, copy over ssh
+                    if c.lacks(protoagent_protocol::cap::READ_FILE) {
+                        return Ok(None);
+                    }
+                    c.read_file(path, &mut f).map(Some)
+                });
             match read {
-                Ok(_) => Ok(()),
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => ssh_cat(host, path, f),
                 Err(e) if protoagent_protocol::is_unknown_request(&e) => ssh_cat(host, path, f),
                 Err(e) => Err(format!("{e:#}")),
             }

@@ -57,6 +57,31 @@ pub struct Hello {
 pub struct HelloAck {
     pub proto: u16,
     pub server: String,
+    /// The requests named in [`cap`] that this daemon knows; requests without a [`cap`] name are
+    /// never listed. `None`: a daemon older than the field, whose support is unknown; a client
+    /// then sends the request and falls back on [`is_unknown_request`]. `Some`: a [`cap`] name
+    /// missing from the list is not supported. Absence says nothing about any other request:
+    /// those keep sending and falling back on [`is_unknown_request`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Vec<String>>,
+}
+
+/// Capability names a daemon reports in [`HelloAck::caps`]. Only the requests below have a name;
+/// other requests with an [`is_unknown_request`] fallback have none and keep try-then-fallback.
+/// Before wrapping a new request in `Connection::lacks`, add its name here and to [`cap::ALL`]:
+/// a name the daemon does not report reads as "not supported".
+pub mod cap {
+    /// `Request::Assignments`; without it a client reads the whole `Project`.
+    pub const ASSIGNMENTS: &str = "assignments";
+    /// `Request::Linear`; without it the links stay plain.
+    pub const LINEAR: &str = "linear";
+    /// `Request::Hook`; without it the CLI parses the hook JSON itself and sends `Notify`.
+    pub const HOOK: &str = "hook";
+    /// `Request::ReadFile`; without it the UI copies the file over `ssh cat`.
+    pub const READ_FILE: &str = "read_file";
+
+    /// Everything this build's daemon reports.
+    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE];
 }
 
 /// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
@@ -1460,6 +1485,64 @@ mod frame_tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// A daemon older than `caps` sends no such field: it parses as "unknown" (#614).
+    #[test]
+    fn hello_ack_from_an_old_daemon_has_no_caps() {
+        let ack: HelloAck =
+            serde_json::from_value(serde_json::json!({"proto": 2, "server": "protoagentd/0.6.2"}))
+                .unwrap();
+        assert_eq!(ack.caps, None);
+        // and an ack without caps keeps the old shape
+        assert_eq!(
+            serde_json::to_value(&ack).unwrap(),
+            serde_json::json!({"proto": 2, "server": "protoagentd/0.6.2"})
+        );
+    }
+
+    #[test]
+    fn hello_ack_caps_wire_shape() {
+        let ack = HelloAck {
+            proto: 2,
+            server: "d".into(),
+            caps: Some(cap::ALL.iter().map(|c| c.to_string()).collect()),
+        };
+        assert_eq!(
+            serde_json::to_value(&ack).unwrap(),
+            serde_json::json!({"proto": 2, "server": "d",
+                "caps": ["assignments", "linear", "hook", "read_file"]})
+        );
+        // each name is the request's own action tag
+        for (c, req) in [
+            (
+                cap::ASSIGNMENTS,
+                serde_json::to_value(Request::Assignments {
+                    workdir: "/w".into(),
+                }),
+            ),
+            (
+                cap::LINEAR,
+                serde_json::to_value(Request::Linear { items: vec![] }),
+            ),
+            (
+                cap::HOOK,
+                serde_json::to_value(Request::Hook {
+                    name: "s".into(),
+                    raw: String::new(),
+                }),
+            ),
+            (
+                cap::READ_FILE,
+                serde_json::to_value(Request::ReadFile {
+                    path: "/f".into(),
+                    offset: 0,
+                    len: 1,
+                }),
+            ),
+        ] {
+            assert_eq!(req.unwrap()["action"], c);
         }
     }
 

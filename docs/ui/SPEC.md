@@ -222,7 +222,7 @@
 хвост и Restart / PR. Peek прогона: панель текущего шага (4.3), `Enter` — экран Run.
 
 ### 4.8 Node (fleet, M6)
-`views/fleet.rs`, `docs/ui/FLEET-DESIGN.md`: экран ноды — состояние, плашка `Sessions allowed` /
+`views/fleet/node.rs`, `docs/ui/FLEET-DESIGN.md`: экран ноды — состояние, плашка `Sessions allowed` /
 `Sessions blocked` и кнопка `Stop sessions` / `Resume work` для этой ноды, факты (сессии по
 агентам, задержка, версия, токен), гейджи, если нода их отдаёт, её проекты и сессии; диалоги add / remove node
 и новой сессии на ноде.

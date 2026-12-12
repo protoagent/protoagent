@@ -312,7 +312,13 @@ mod tests {
     const GH_OWNERS: &[&str] = &["components/pr.rs"];
     /// `--ok` ● (system healthy): the header, and since M6 the node marks of NodeHeader,
     /// Step and the node screen (FLEET-DESIGN.md § Компоненты), all through `state::node_mark`.
-    const OK_MARK_OWNERS: &[&str] = &["components/state.rs", "views/header.rs", "views/fleet.rs"];
+    const OK_MARK_OWNERS: &[&str] = &[
+        "components/state.rs",
+        "views/header.rs",
+        "views/fleet.rs",
+        "views/fleet/node.rs",
+        "views/fleet/dialogs.rs",
+    ];
     const REMOVED: &[&str] = &[
         "FONT_BOLD",
         "SANS_MEDIUM",
@@ -511,6 +517,9 @@ mod tests {
             ("rail.rs", include_str!("views/rail.rs")),
             ("terminal.rs", include_str!("views/terminal.rs")),
             ("../modal.rs", include_str!("modal.rs")),
+            ("../modal/launch.rs", include_str!("modal/launch.rs")),
+            ("../modal/project.rs", include_str!("modal/project.rs")),
+            ("../modal/session.rs", include_str!("modal/session.rs")),
             ("../palette.rs", include_str!("palette.rs")),
         ];
         let banned = [
