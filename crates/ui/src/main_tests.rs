@@ -1001,6 +1001,8 @@ mod snapshots {
         let bottom = workspace::Zone::Bottom;
         let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
         let _ = app.handle(Msg::Pane(PaneMsg::DropHover(right, bottom)));
+        // the ghost follows the cursor over the right group's lower half
+        let _ = app.handle(Msg::Pane(PaneMsg::Pointer(iced::Point::new(820.0, 600.0))));
         check("terminal-drop", &app);
         // released there: s leaves the left group, which closes, and sits under other
         let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
@@ -1113,6 +1115,8 @@ mod snapshots {
                 st.daemon_status = ds;
             }
         }
+        // folded, the project shows its groups' marks in the header
+        let _ = app.handle(Msg::Session(SessionMsg::ToggleProject(p.clone())));
         check("terminal-tabs-many", &app);
     }
 

@@ -59,6 +59,23 @@ pub enum TermMsg {
     FeedFold(SessionKey, String),
 }
 
+impl TermMsg {
+    /// The session the user typed or answered into: a feed's draft, send, answer, pick or
+    /// edit. Keys and pastes go to the focused pane (`handle_term`).
+    fn feed_input(&self) -> Option<&SessionKey> {
+        match self {
+            TermMsg::FeedDraft(s, _)
+            | TermMsg::FeedSend(s)
+            | TermMsg::FeedAnswer(s, ..)
+            | TermMsg::FeedDenyWith(s, _)
+            | TermMsg::FeedPick(s, ..)
+            | TermMsg::FeedEdit(s, ..)
+            | TermMsg::FeedEditAction(s, ..) => Some(s),
+            _ => None,
+        }
+    }
+}
+
 impl App {
     pub(crate) fn handle_term(&mut self, msg: TermMsg) -> Task<Msg> {
         // a feed pane's stdin takes NDJSON lines only: raw keys, pastes and drops would
@@ -70,6 +87,10 @@ impl App {
             TermMsg::PastePath(s, _) => Some(s.clone()),
             _ => None,
         };
+        // any input into a pane keeps its preview tab (VS Code: editing pins)
+        if let Some(k) = raw_to.clone().or_else(|| msg.feed_input().cloned()) {
+            self.ws.pin(&k);
+        }
         if let Some(k) = raw_to.filter(|k| self.shows_feed(k)) {
             // the app's paste chord never reaches the input line: the clipboard text goes
             // into the draft instead
@@ -344,10 +365,6 @@ impl App {
                 Task::none()
             }
             TermMsg::Key(bytes) => {
-                // typing keeps a preview tab
-                if let Some(k) = self.ws.focused_key().cloned() {
-                    self.ws.pin(&k);
-                }
                 if let Some(t) = self.ws.focused() {
                     // ввод — к живому экрану, а не к прокрученной истории; выделение снимается
                     let mut s = t.shared.lock().unwrap();

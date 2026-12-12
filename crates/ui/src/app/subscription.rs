@@ -102,6 +102,15 @@ impl App {
                 _ => None,
             }));
         }
+        if self.dragged().is_some() {
+            // the ghost's position: window coordinates, whoever is under the cursor
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Msg::Pane(PaneMsg::Pointer(position)))
+                }
+                _ => None,
+            }));
+        }
         if crate::termworker::debug_on() {
             subs.push(iced::event::listen_raw(|e, status, _| {
                 if let iced::Event::Keyboard(k) = &e {

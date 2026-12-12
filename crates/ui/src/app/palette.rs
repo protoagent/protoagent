@@ -66,8 +66,24 @@ impl App {
         // разговоры агентов текущего проекта, ещё без задания
         self.palette_earlier(&mut items, &here);
         palette_view(&mut items);
+        self.palette_layout(&mut items);
         self.palette_nodes(&mut items);
         items
+    }
+
+    /// Group layout commands (`arrange::commands`), while terminals are open.
+    fn palette_layout(&self, items: &mut Vec<palette::Item>) {
+        let panes = self.ws.panes();
+        let focus = (self.ws.groups.as_ref())
+            .and_then(|g| panes.iter().position(|p| *p == g.focus))
+            .unwrap_or(0);
+        for cmd in crate::arrange::commands(panes.len(), focus) {
+            items.push(palette::Item {
+                section: "Layout",
+                label: cmd.label(panes.len()),
+                msg: Msg::Pane(PaneMsg::Layout(None, cmd)),
+            });
+        }
     }
 
     /// Fleet commands: no keys of their own, only here (FLEET-DESIGN decision 4); last, so a

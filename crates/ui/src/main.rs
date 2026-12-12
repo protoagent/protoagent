@@ -3,6 +3,7 @@
 //! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
 mod app;
+mod arrange;
 mod daemon;
 mod data;
 mod fleet;
@@ -205,8 +206,8 @@ pub struct App {
     pending_split: Option<pane_grid::Axis>,
     /// a tab dragged over the groups
     pub tab_drag: app::TabDrag,
-    /// overflowing tab strips slid by the wheel, by group (`strip::Slide`)
-    pub tab_slides: std::collections::HashMap<pane_grid::Pane, strip::Slide>,
+    /// the tab strips' wheel state, by group (`strip::Strips`)
+    pub strips: strip::Strips<pane_grid::Pane>,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -274,7 +275,7 @@ impl Default for App {
             ws: Workspace::default(),
             pending_split: None,
             tab_drag: Default::default(),
-            tab_slides: Default::default(),
+            strips: Default::default(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),

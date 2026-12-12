@@ -249,6 +249,11 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
             SANS_SEMI
         ),
         badge,
+        if open {
+            space::horizontal().width(0).into()
+        } else {
+            folded_marks(app, c)
+        },
         glyph(
             if pinned {
                 components::ICON_STAR_ON
@@ -435,24 +440,45 @@ fn details<'a>(v: &components::SessionView, prefs: &crate::persist::Prefs) -> Op
 
 /// An open session's group number: bright while its tab is on screen.
 fn open_mark<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
+    let (n, shown) = open_group(app, session)?;
+    Some(group_mark(n, shown))
+}
+
+/// Where a session is open: its group's number (reading order, from 1) and whether its tab is
+/// the one shown there.
+fn open_group(app: &App, session: &SessionKey) -> Option<(usize, bool)> {
     let (pane, i) = app.ws.locate(session)?;
     let n = app.ws.panes().iter().position(|p| *p == pane)? + 1;
-    let shown = app.ws.groups.as_ref()?.grid.get(pane)?.active == i;
+    Some((n, app.ws.groups.as_ref()?.grid.get(pane)?.active == i))
+}
+
+/// The marks of a folded project's open sessions: one per group, bright when it shows one.
+fn folded_marks<'a>(app: &'a App, c: &HomeCard) -> El<'a> {
+    let mut groups = std::collections::BTreeMap::<usize, bool>::new();
+    for a in &c.assignments {
+        if let Some((n, shown)) = open_group(app, &c.key().session(&a.id)) {
+            *groups.entry(n).or_default() |= shown;
+        }
+    }
+    // each mark carries its own right gap
+    row(groups.into_iter().map(|(n, shown)| group_mark(n, shown))).into()
+}
+
+/// A group number in a box (`open_mark`): bright while that group shows the session.
+fn group_mark<'a>(n: usize, shown: bool) -> El<'a> {
     let (fg, line) = if shown {
         (FG, theme::FG_3)
     } else {
         (FG_3, theme::LINE_2)
     };
-    Some(
-        container(
-            container(t(n.to_string(), T_META, fg))
-                .center_x(18)
-                .center_y(18)
-                .style(move |_| components::surface(Color::TRANSPARENT, line, theme::R_S)),
-        )
-        .padding(Padding::ZERO.right(SP2))
-        .into(),
+    container(
+        container(t(n.to_string(), T_META, fg))
+            .center_x(18)
+            .center_y(18)
+            .style(move |_| components::surface(Color::TRANSPARENT, line, theme::R_S)),
     )
+    .padding(Padding::ZERO.right(SP2))
+    .into()
 }
 
 #[cfg(test)]

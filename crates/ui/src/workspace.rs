@@ -448,6 +448,83 @@ impl Workspace {
         self.sync_focus();
     }
 
+    /// Run a layout command (`arrange`).
+    pub fn run(&mut self, cmd: crate::arrange::Cmd) {
+        use crate::arrange::Cmd;
+        let panes = self.panes();
+        match cmd {
+            Cmd::Arrange(p) => self.arrange(p),
+            Cmd::EvenSizes => self.even_sizes(),
+            Cmd::Focus(n) => {
+                if let Some(&p) = panes.get(n) {
+                    self.focus(p);
+                }
+            }
+            Cmd::MoveTab(n) => {
+                let Some(key) = self.focused_key().cloned() else {
+                    return;
+                };
+                let Some(project) = self.terms.get(&key).map(|t| t.project.clone()) else {
+                    return;
+                };
+                // past the last group: a new one right of the focused group
+                let (pane, zone) = match (panes.get(n), self.groups.as_ref()) {
+                    (Some(&p), _) => (p, Zone::Center),
+                    (None, Some(g)) => (g.focus, Zone::Right),
+                    (None, None) => return,
+                };
+                self.place(&project, &key, pane, zone);
+            }
+        }
+    }
+
+    /// Rebuild the grid in a preset's shape (`arrange::deal`): tabs keep their terminals, the
+    /// focused session stays focused.
+    fn arrange(&mut self, preset: crate::arrange::Preset) {
+        let Some(g) = &self.groups else {
+            return;
+        };
+        let focused = self.focused_key().cloned();
+        let groups: Vec<Group> = (self.panes().iter())
+            .filter_map(|p| g.grid.get(*p).cloned())
+            .collect();
+        let Some(cfg) = preset.config(crate::arrange::deal(groups, preset.slots())) else {
+            return;
+        };
+        let grid = pane_grid::State::with_configuration(cfg);
+        let focus = (grid.iter())
+            .find(|(_, grp)| grp.key() == focused.as_ref())
+            .or_else(|| grid.iter().next())
+            .map(|(p, _)| *p);
+        if let Some(focus) = focus {
+            self.groups = Some(Groups { grid, focus });
+        }
+        self.sync_focus();
+    }
+
+    /// Every split at the share of the groups on each side (`arrange::span`).
+    fn even_sizes(&mut self) {
+        fn walk(n: &pane_grid::Node, out: &mut Vec<(pane_grid::Split, f32)>) {
+            if let pane_grid::Node::Split { id, axis, a, b, .. } = n {
+                let (wa, wb) = (
+                    crate::arrange::span(a, *axis),
+                    crate::arrange::span(b, *axis),
+                );
+                out.push((*id, wa as f32 / (wa + wb) as f32));
+                walk(a, out);
+                walk(b, out);
+            }
+        }
+        let Some(g) = &mut self.groups else {
+            return;
+        };
+        let mut splits = Vec::new();
+        walk(g.grid.layout(), &mut splits);
+        for (id, ratio) in splits {
+            g.grid.resize(id, ratio);
+        }
+    }
+
     // ——— сохранение раскладки (ui.json) ———
 
     /// The layout as ui.json keeps it: one tab entry holding the groups.
@@ -712,6 +789,41 @@ mod tests {
         assert!(ws.place(&p, &c, left, Zone::Right));
         assert_eq!(ws.focused_key(), Some(&c));
         assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
+    }
+
+    /// Presets rebuild the grid around the same terminals; a tab moves between groups and into
+    /// a new one; even sizes share by group count.
+    #[test]
+    fn layout_commands() {
+        use crate::arrange::{Cmd, Preset};
+        let p = ProjectKey::local("/p");
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(SessionKey::local);
+        let mut ws = Workspace::default();
+        for k in [&a, &b, &c, &d] {
+            ws.open(&p, k, None);
+        }
+        ws.run(Cmd::Arrange(Preset::Grid));
+        assert_eq!(ws.panes().len(), 4);
+        assert_eq!(ws.focused_key(), Some(&d), "the focused session stays");
+        assert_eq!(ws.terms.len(), 4, "terminals kept");
+        ws.run(Cmd::Arrange(Preset::Single));
+        assert_eq!(tabs(&ws).concat().len(), 4);
+        ws.run(Cmd::MoveTab(1));
+        assert_eq!(ws.panes().len(), 2, "past the last group: a new one");
+        ws.run(Cmd::Focus(0));
+        let first = ws.focused_key().cloned().expect("focused");
+        ws.run(Cmd::MoveTab(1));
+        assert_eq!(
+            ws.locate(&first).map(|(p, _)| p),
+            ws.panes().get(1).copied()
+        );
+        ws.run(Cmd::Arrange(Preset::Columns(3)));
+        ws.run(Cmd::EvenSizes);
+        let g = ws.groups.as_ref().expect("groups");
+        let pane_grid::Node::Split { ratio, .. } = g.grid.layout() else {
+            panic!("a split");
+        };
+        assert!((ratio - 1.0 / 3.0).abs() < 1e-3);
     }
 
     /// A tab dropped on the strip lands before the tab under it; on its own place nothing moves

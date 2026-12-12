@@ -61,6 +61,7 @@ impl App {
                 self.tab_drag.tab = None;
                 self.tab_drag.over = None;
                 self.tab_drag.menu = None;
+                self.tab_drag.at = None;
             }
         }
         Task::none()

@@ -11,6 +11,8 @@ pub struct TabDrag {
     pub over: Option<(pane_grid::Pane, Zone)>,
     /// the tab whose right-click menu is open
     pub menu: Option<(pane_grid::Pane, usize)>,
+    /// the cursor in the window while a session is dragged: its ghost follows it
+    pub at: Option<iced::Point>,
 }
 
 impl App {
@@ -45,8 +47,13 @@ pub enum PaneMsg {
     /// close a group's tabs but this one / all of them
     CloseOthers(pane_grid::Pane, usize),
     CloseGroup(pane_grid::Pane),
-    /// the wheel over an overflowing strip: its new slide
-    TabScroll(pane_grid::Pane, crate::strip::Slide),
+    /// the wheel over an overflowing strip laid out as the window: pixels of travel, positive
+    /// to the right
+    TabScroll(pane_grid::Pane, crate::strip::Window, f32),
+    /// a layout command (`arrange`); with a tab, it is brought forward first (its menu)
+    Layout(Option<(pane_grid::Pane, usize)>, crate::arrange::Cmd),
+    /// the cursor moved while a session is dragged
+    Pointer(iced::Point),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -124,13 +131,21 @@ impl App {
                 self.ws.close_group(pane);
                 self.after_close()
             }
-            PaneMsg::TabScroll(pane, slide) => {
-                // closed groups' slides go with the next one
-                let live: Vec<_> = (self.ws.groups.iter())
-                    .flat_map(|g| g.grid.iter().map(|(p, _)| *p))
-                    .collect();
-                self.tab_slides.retain(|p, _| live.contains(p));
-                self.tab_slides.insert(pane, slide);
+            PaneMsg::TabScroll(pane, win, px) => {
+                let alive: Vec<pane_grid::Pane> = self.ws.panes();
+                self.strips.scroll(pane, &win, px, |p| alive.contains(p));
+                Task::none()
+            }
+            PaneMsg::Layout(tab, cmd) => {
+                self.tab_drag.menu = None;
+                if let Some((pane, i)) = tab {
+                    self.ws.activate(pane, i);
+                }
+                self.ws.run(cmd);
+                Task::none()
+            }
+            PaneMsg::Pointer(p) => {
+                self.tab_drag.at = self.dragged().is_some().then_some(p);
                 Task::none()
             }
             PaneMsg::CycleTab(d) => {
