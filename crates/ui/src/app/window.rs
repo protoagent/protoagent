@@ -366,6 +366,14 @@ pub fn window_settings() -> iced::window::Settings {
 
 #[cfg(test)]
 mod tests {
+    /// Removes a test's temp dir when the test ends, failed assertions included.
+    struct RmDir(std::path::PathBuf);
+    impl Drop for RmDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     use super::installed;
 
     /// A daemon that reports its capabilities without `read_file` is not asked for the file:
@@ -375,6 +383,7 @@ mod tests {
         use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response};
         let dir = std::env::temp_dir().join(format!("pa-caps-read-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let _rm = RmDir(dir.clone());
         let sock = dir.join("d.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
@@ -401,7 +410,6 @@ mod tests {
         let mut out = std::fs::File::create(dir.join("out")).expect("out");
         let got = super::read_unless_lacking(&mut conn, "/f", &mut out).expect("read");
         assert_eq!(got, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
