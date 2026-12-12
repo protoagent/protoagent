@@ -390,7 +390,7 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
         menu,
         Msg::Fleet(FleetMsg::Menu(false)),
     );
-    let open_shell = Msg::Fleet(FleetMsg::Shell(app.node_target(id)));
+    let open_shell = Msg::Fleet(FleetMsg::ShellSession(id.clone()));
     let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
         .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
     let add_proj_msg = Msg::Fleet(FleetMsg::ProjectsOpenForNode(id.clone()));
@@ -602,7 +602,7 @@ fn node_menu<'a>(app: &'a App, id: &NodeId) -> El<'a> {
             "›_",
             "Open shell",
             id_text(format!("ssh {ssh}")).into(),
-            f(FleetMsg::Shell(ssh.clone())),
+            f(FleetMsg::ShellSession(id.clone())),
         ));
     }
     c = c.push(item(

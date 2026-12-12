@@ -54,6 +54,8 @@ pub enum FleetMsg {
     Menu(bool),
     /// `ssh <host>` in a terminal window
     Shell(String),
+    /// a `shell` session in the node's general project, in our terminal
+    ShellSession(NodeId),
     RestartDaemon(NodeId),
     /// the remove dialog
     Remove(NodeId),
@@ -379,6 +381,21 @@ impl App {
                 if let Err(e) = fleet::open_shell(&host) {
                     self.push_event(&format!("{e:#}"), None);
                 }
+            }
+            FleetMsg::ShellSession(id) => {
+                self.fl.menu = false;
+                let general = self
+                    .nodes
+                    .get(&id)
+                    .and_then(|n| n.home.cards.iter().find(|c| c.general));
+                let Some(c) = general else {
+                    self.push_event(&format!("{id}: no home project to open a shell in"), None);
+                    return Task::none();
+                };
+                return Task::done(Msg::Session(SessionMsg::NewAdhoc {
+                    project: c.key(),
+                    agent: "shell".into(),
+                }));
             }
             FleetMsg::RestartDaemon(id) => {
                 self.fl.menu = false;
