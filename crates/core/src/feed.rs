@@ -355,6 +355,11 @@ impl Feed {
                     _ => self.items.push(Item::Notice { text }),
                 }
             }
+            // the daemon's copy of a stderr line (`STDERR_TYPE`): the agent's own warnings,
+            // e.g. Claude ignoring an untrusted folder's `permissions.allow`
+            STDERR_TYPE => self.items.push(Item::Notice {
+                text: s(&ev["text"]),
+            }),
             "system" | "stream_event" | "control_response" | "rate_limit_event" => {}
             _ => self.items.push(Item::Unknown(line.to_string())),
         }
@@ -414,6 +419,22 @@ fn content_text(v: &Value) -> String {
 /// The `type` of the one line that carries a whole feed (`Stream::snapshot`): the daemon
 /// sends it in place of a headless session's raw log when a client attaches.
 pub const SNAPSHOT: &str = "protoagent_feed";
+
+/// The `type` of a line the daemon adds for each line a headless agent writes to stderr:
+/// the feed shows it as a notice.
+pub const STDERR_TYPE: &str = "protoagent_stderr";
+
+/// The output line that carries one stderr line (`STDERR_TYPE`), newline included.
+///
+/// ```
+/// let line = protoagent_core::feed::stderr_line(b"careful\n");
+/// assert_eq!(line, "{\"text\":\"careful\",\"type\":\"protoagent_stderr\"}\n");
+/// ```
+pub fn stderr_line(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let v = serde_json::json!({ "type": STDERR_TYPE, "text": text.trim_end() });
+    format!("{v}\n")
+}
 
 /// A feed fed raw output bytes: whole lines fold in, the line not yet ended waits. The
 /// daemon keeps one per headless session and the UI one per pane, so both read the stream
@@ -609,11 +630,12 @@ mod tests {
         assert_eq!(line_diff("", "x"), [l('+', "x")]);
     }
 
-    /// The CLI's replies to our control requests, success and error (shapes as sent by
-    /// claude for `interrupt`).
+    /// Compaction, API retries and the agent's stderr lines (as the daemon adds them).
     #[test]
     fn compaction_and_retries_are_notices() {
+        let warn = stderr_line(b"Ignoring 1 permissions.allow entry\n");
         let f = Feed::from_lines([
+            warn.trim_end(),
             r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded"}"#,
             r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1200,"error_status":529,"error":"overloaded"}"#,
             r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":167000,"post_tokens":12000}}"#,
@@ -621,6 +643,9 @@ mod tests {
         assert_eq!(
             f.items,
             [
+                Item::Notice {
+                    text: "Ignoring 1 permissions.allow entry".into()
+                },
                 Item::Notice {
                     text: "API error (overloaded 529), retry 2/10 in 2s".into()
                 },
@@ -631,6 +656,8 @@ mod tests {
         );
     }
 
+    /// The CLI's replies to our control requests, success and error (shapes as sent by
+    /// claude for `interrupt`).
     #[test]
     fn control_replies_carry_their_result() {
         let ok = serde_json::json!({"type": "control_response", "response":

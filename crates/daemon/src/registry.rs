@@ -75,9 +75,10 @@ pub struct Session {
     pub headless: bool,
     /// the agent family, for its capabilities (`AgentCaps`); spawn sets it from the profile
     pub kind: protoagent_core::agent::AgentKind,
-    /// headless input lines to echo into the output for an agent that does not echo them
-    /// (`AgentCaps::echoes_input`); `record_output` writes them at the next line boundary
-    pub echo: Mutex<Vec<u8>>,
+    /// whole lines the daemon adds to a headless output: input the agent does not echo
+    /// (`AgentCaps::echoes_input`) and its stderr lines; `record_output` writes them at the
+    /// next line boundary. Shared with the stderr reader, which starts before the session
+    pub echo: Arc<Mutex<Vec<u8>>>,
     /// the output so far ends with a whole line: an echo may go in without splitting one
     pub at_line_start: AtomicBool,
     /// `can_use_tool` request ids the headless agent waits on: each is answered once, and a
@@ -182,7 +183,7 @@ impl Session {
             detect_dir: String::new(),
             headless: false,
             kind: protoagent_core::agent::AgentKind::from_name(profile_name),
-            echo: Mutex::default(),
+            echo: Arc::default(),
             at_line_start: AtomicBool::new(true),
         }
     }
