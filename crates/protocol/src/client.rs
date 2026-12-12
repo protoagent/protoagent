@@ -534,6 +534,35 @@ impl Connection {
         Ok(())
     }
 
+    /// Creates and initializes a project on the node; returns the created path.
+    pub fn project_create(
+        &mut self,
+        parent: &str,
+        name: &str,
+        desc: &str,
+        init_git: bool,
+    ) -> Result<String> {
+        let resp = self.call(&Request::ProjectCreate {
+            parent: parent.into(),
+            name: name.into(),
+            desc: desc.into(),
+            init_git,
+        })?;
+        let data = resp
+            .data
+            .ok_or_else(|| anyhow::anyhow!("project_create returned no path"))?;
+        Ok(serde_json::from_value(data)?)
+    }
+
+    /// Lists subdirectories of `path` on the node; see `Request::ListDirs`.
+    pub fn list_dirs(&mut self, path: &str) -> Result<crate::DirListing> {
+        let resp = self.call(&Request::ListDirs { path: path.into() })?;
+        let data = resp
+            .data
+            .ok_or_else(|| anyhow::anyhow!("list_dirs returned no data"))?;
+        Ok(serde_json::from_value(data)?)
+    }
+
     /// Deletes a run with its step assignments.
     pub fn run_delete(&mut self, workdir: &str, run: &str) -> Result<()> {
         self.call(&Request::RunDelete {

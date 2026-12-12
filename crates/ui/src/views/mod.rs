@@ -110,7 +110,7 @@ pub fn shell(app: &App) -> El<'_> {
     } else {
         column![].into()
     };
-    main = main.push(
+    let mut work = Row::new().height(Length::Fill).push(
         container(column![notice, center])
             .width(Length::Fill)
             .height(Length::Fill),
@@ -126,9 +126,20 @@ pub fn shell(app: &App) -> El<'_> {
     ) || (matches!(app.screen, Screen::Home) && app.selected.is_none())
         || tab_wide;
     if app.layout.inspector_open && !wide {
-        main = main.push(drag_handle(false));
-        main = main.push(inspector(app));
+        work = work.push(drag_handle(false));
+        work = work.push(inspector(app));
     }
+    // the workspace is one plate on the darker window frame
+    main = main.push(
+        container(
+            container(work)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .style(|_| components::surface(theme::CANVAS, theme::LINE_2, theme::R_L)),
+        )
+        .padding(Padding::ZERO.right(theme::SP2).bottom(theme::SP2)),
+    );
     // обёртка постоянна (дерево виджетов не меняется); движение слушаем только во время перетаскивания
     let mut main =
         iced::widget::mouse_area(main).on_release(Msg::Layout(LayoutMsg::PanelDrag(None)));
@@ -137,11 +148,11 @@ pub fn shell(app: &App) -> El<'_> {
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_move(|p| Msg::Layout(LayoutMsg::Resize(p)));
     }
-    container(column![header(app), components::hline(), main,])
+    container(column![header(app), main])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(theme::CANVAS.into()),
+            background: Some(theme::DEPTH.into()),
             text_color: Some(theme::FG),
             ..Default::default()
         })

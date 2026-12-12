@@ -1703,6 +1703,7 @@ mod snapshots {
         let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsOpen));
         check("projects", &app);
         let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsCreateStep(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectMode(true)));
         let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectParent(
             "/home/mike/projects/mike".into(),
         )));

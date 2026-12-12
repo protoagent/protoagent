@@ -379,6 +379,19 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             manager.reg.projects_changed();
             wrap_ok(r.map(drop))
         }
+        Request::ProjectCreate {
+            parent,
+            name,
+            desc,
+            init_git,
+        } => {
+            let r = create_project(&manager.reg.home, &parent, &name, &desc, init_git);
+            if r.is_ok() {
+                manager.reg.projects_changed();
+            }
+            answer(r)
+        }
+        Request::ListDirs { path } => answer(list_dirs(&manager.reg.home, &path)),
         Request::Project {
             workdir,
             open,
@@ -576,6 +589,80 @@ fn read_chunk(path: &str, offset: u64, len: u32) -> anyhow::Result<protoagent_pr
         .read_to_end(&mut buf)
         .with_context(|| format!("read {path}"))?;
     Ok(protoagent_protocol::FileChunk::new(size, &buf))
+}
+
+fn expand_home(home: &std::path::Path, raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    }
+}
+
+fn create_project(
+    home: &std::path::Path,
+    parent: &str,
+    name: &str,
+    desc: &str,
+    init_git: bool,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        anyhow::bail!("invalid project folder name");
+    }
+    let parent_dir = expand_home(home, parent);
+    let full = parent_dir.join(name);
+    std::fs::create_dir_all(&full).with_context(|| format!("create folder {}", full.display()))?;
+    if init_git && !full.join(".git").exists() {
+        let out = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&full)
+            .output()
+            .context("run git init")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            anyhow::bail!("git init failed: {err}");
+        }
+    }
+    let full_str = full.to_string_lossy().to_string();
+    protoagent_core::store::project_init(&full_str, name, desc.trim())?;
+    let _ = protoagent_core::project::snapshot(home, &full_str, true);
+    Ok(full_str)
+}
+
+fn list_dirs(home: &std::path::Path, raw: &str) -> anyhow::Result<protoagent_protocol::DirListing> {
+    use anyhow::Context;
+    let target = expand_home(home, raw);
+    let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(&resolved)
+        .with_context(|| format!("read directory {}", resolved.display()))?
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.path().is_dir() {
+            dirs.push(name);
+        }
+    }
+    dirs.sort_by_key(|d| d.to_lowercase());
+    let parent = resolved
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty());
+    Ok(protoagent_protocol::DirListing {
+        path: resolved.to_string_lossy().to_string(),
+        parent,
+        dirs,
+    })
 }
 
 fn answer<T: serde::Serialize>(r: anyhow::Result<T>) -> Response {
@@ -1128,6 +1215,26 @@ mod tests {
             "stalled handshake did not time out promptly: {:?}",
             t0.elapsed()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_project_and_list_dirs() {
+        let dir = std::env::temp_dir().join(format!("pa-proj-srv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("projects/.hidden")).unwrap();
+        std::fs::create_dir_all(dir.join("projects/alpha")).unwrap();
+
+        let created = create_project(&dir, "~/projects", "beta", "Demo", true).unwrap();
+        let created_path = std::path::Path::new(&created);
+        assert!(created_path.join(".protoagent").is_dir());
+        assert!(created_path.join(".git").is_dir());
+
+        let listing = list_dirs(&dir, "~/projects").unwrap();
+        assert_eq!(listing.dirs, vec!["alpha", "beta"]);
+        assert!(listing.parent.is_some());
+
+        assert!(create_project(&dir, "~/projects", "../escape", "", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
