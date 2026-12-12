@@ -128,11 +128,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
                         .padding(Padding::from([SP1, SP3]).left(SP4 + SP4)),
                 );
             }
-            // a project is a borderless raised card: projects stay apart without box-in-box borders
+            // a project is an outlined card on the darker rail
             projects.push(
                 container(group)
                     .padding(SP1)
-                    .style(|_| components::surface(theme::RAISED, Color::TRANSPARENT, theme::R_L))
+                    .style(|_| components::surface(theme::CANVAS, theme::LINE, theme::R_L))
                     .into(),
             );
         }
@@ -381,7 +381,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     let tint = app.tab_color(&session).and_then(theme::tag_tint);
     let bg = match (tint, on) {
         (Some(c), _) => c,
-        // the project card is RAISED: a step above it
+        // the selected row steps above the project card
         (None, true) => theme::OVERLAY,
         (None, false) => Color::TRANSPARENT,
     };
