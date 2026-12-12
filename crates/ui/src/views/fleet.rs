@@ -569,6 +569,7 @@ fn session_table<'a>(app: &'a App, rows: &[(&'a HomeCard, &'a Assignment)], live
             on: false,
             num: None,
             show_num: false,
+            end: None,
             right: None,
             project: "",
             press: if live { select } else { Msg::Noop },

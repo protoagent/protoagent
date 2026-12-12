@@ -325,6 +325,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         app.states.get(&key),
         None,
     );
+    let (project, session) = (c.key(), c.key().session(&a.id));
     let row = session_row(
         &v,
         Var::Compact,
@@ -333,6 +334,8 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             on: false,
             num: (n < 10).then_some(n),
             show_num: app.digit_mods_held,
+            // an open session shows its group's number at the right, inside the hover tint
+            end: open_mark(app, &session),
             right: app
                 .prefs
                 .rail_details
@@ -346,7 +349,6 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         },
     );
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
-    let (project, session) = (c.key(), c.key().session(&a.id));
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
         .on_press(Msg::Drag(DragMsg::SessPress(session.clone())));
     // enter only while dragging: on every row the pointer crossed it ran an update and a view
@@ -391,11 +393,6 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         (None, false) => Color::TRANSPARENT,
     };
     let line = if on { SEL_LINE } else { Color::TRANSPARENT };
-    // an open session shows its group's number at the right
-    let row: El<'a> = match open_mark(app, &session) {
-        Some(m) => row![row, m].align_y(Alignment::Center).into(),
-        None => row,
-    };
     let row: El<'a> = container(row)
         .style(move |_| components::surface(bg, line, theme::R_M))
         .into();

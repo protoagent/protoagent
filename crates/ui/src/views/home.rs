@@ -56,6 +56,7 @@ pub(super) fn home(app: &App) -> El<'_> {
                     on: app.selected.as_ref() == Some(&(project.clone(), session.clone())),
                     num: None,
                     show_num: false,
+                    end: None,
                     right: None,
                     project: &c.name,
                     press: Msg::Session(SessionMsg::Select {

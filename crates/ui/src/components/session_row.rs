@@ -53,6 +53,8 @@ pub struct RowCtx<'a, M> {
     pub show_num: bool,
     /// Header: the right slot. Compact: a second line under the name, inside the row's hover area
     pub right: Option<Element<'a, M>>,
+    /// Compact: a mark at the row's right end, inside the row's hover area
+    pub end: Option<Element<'a, M>>,
     /// Queue: project name on the right
     pub project: &'a str,
     /// click on the row (not Header)
@@ -123,6 +125,10 @@ pub fn session_row<'a, M: Clone + 'a>(
                 ag(&s.agent),
                 num
             ]
+            .push(
+                cx.end
+                    .unwrap_or_else(|| space::horizontal().width(0).into()),
+            )
             .spacing(SP2)
             .align_y(Alignment::Center)
             .padding(Padding {
