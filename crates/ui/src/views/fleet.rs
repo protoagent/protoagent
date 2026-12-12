@@ -4,7 +4,7 @@
 use super::project::{launch_tags, pill};
 use super::*;
 use crate::app::{
-    AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, NEW_INPUT, PROJECTS_INPUT,
+    AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT, PROJECTS_INPUT,
     PROJECT_NAME_INPUT,
 };
 use crate::NodeId;
@@ -267,6 +267,7 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
     Some(match app.fl.dialog.as_ref()? {
         Dialog::Add(a) => add_dialog(app, a),
         Dialog::Remove(id) => remove_dialog(app, id),
+        Dialog::Look { id, label, icon } => look_dialog(id, label, icon),
         Dialog::NewSession { filter, sel, setup } => new_session(app, filter, *sel, *setup),
         Dialog::Projects {
             filter,
@@ -345,14 +346,32 @@ pub(super) fn hold<'a>(app: &'a App, node: &NodeId) -> Option<El<'a>> {
     )
 }
 
-/// `.where`: "gpu-box" (or "gpu-box · offline") in the pane header of a remote session.
-pub(super) fn where_text(app: &App, node: &NodeId) -> Option<String> {
+/// A remote node that is not live: its state word ("offline"), shown beside its glyph.
+pub(super) fn where_text(app: &App, node: &NodeId) -> Option<&'static str> {
     let v = app.fl.fleet.get(node)?;
-    Some(if v.live() {
-        node.to_string()
-    } else {
-        format!("{node} · {}", v.state.word())
-    })
+    (!v.live()).then(|| v.state.word())
+}
+
+/// A remote node's mark at `size`: its icon (`NODE_ICONS`), else its name's first letter.
+/// None on this machine.
+pub(crate) fn node_glyph<'a>(
+    app: &App,
+    node: &NodeId,
+    size: f32,
+    color: iced::Color,
+) -> Option<El<'a>> {
+    let n = &app.fl.fleet.get(node)?.node;
+    let mark: El = match components::node_icon(&n.icon) {
+        Some(svg) => components::icon(svg, size, color),
+        None => {
+            let name = if n.label.is_empty() { &n.id } else { &n.label };
+            let letter = name.chars().next().map(|c| c.to_uppercase().to_string());
+            t(letter.unwrap_or_default(), T_META, color)
+                .font(theme::MONO_SEMI)
+                .into()
+        }
+    };
+    Some(container(mark).center(size).into())
 }
 
 /// Header: "● 3 of 4 nodes"; a click sends `msg` (the halt popover, which leads to `worst_node`).

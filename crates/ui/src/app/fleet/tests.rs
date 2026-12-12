@@ -31,6 +31,7 @@ fn new_session_rows_keep_down_nodes_but_skip_them() {
             id: "gpu".into(),
             host: "mike@gpu".into(),
             socket: "/s".into(),
+            ..Default::default()
         },
         state: NodeState::offline("gone"),
         latency_ms: 0,

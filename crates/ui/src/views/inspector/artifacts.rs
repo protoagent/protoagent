@@ -58,11 +58,12 @@ pub(super) fn artifacts<'a>(
         } else {
             &a.worktree
         };
+        let glyph = crate::views::fleet::node_glyph(app, node, theme::ICON_BTN_S, FG_2);
         col = col.push(boxed_list(vec![list_row(
-            t("⌂", T_BODY, FG_2).into(),
+            glyph.unwrap_or_else(|| t("⌂", T_BODY, FG_2).into()),
             row![
                 t("Runs on", T_BODY, FG),
-                t(node.to_string(), T_BODY, FG).font(MONO)
+                t(app.node_host(node), T_BODY, FG).font(MONO)
             ]
             .spacing(SP_S)
             .into(),

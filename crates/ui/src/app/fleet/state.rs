@@ -54,6 +54,11 @@ pub enum FleetMsg {
     /// the remove dialog
     Remove(NodeId),
     RemoveConfirm(NodeId),
+    /// the name-and-icon dialog of a remote node
+    LookOpen(NodeId),
+    LookLabel(String),
+    LookIcon(String),
+    LookSave,
     AddOpen,
     AddHost(String),
     AddName(String),
@@ -111,6 +116,12 @@ pub enum FleetMsg {
 pub enum Dialog {
     Add(AddNode),
     Remove(NodeId),
+    /// a remote node's display name and icon, as typed
+    Look {
+        id: NodeId,
+        label: String,
+        icon: String,
+    },
     /// `setup`: the second step is open, with its focused row (`App::setup_rows`)
     NewSession {
         filter: String,
@@ -205,6 +216,7 @@ pub struct FleetUi {
 }
 
 pub const ADD_INPUT: &str = "add-node-host";
+pub const LOOK_INPUT: &str = "node-look-label";
 pub const NEW_INPUT: &str = "new-session-filter";
 pub const PROJECTS_INPUT: &str = "projects-filter";
 pub const PROJECT_NAME_INPUT: &str = "project-name";

@@ -298,6 +298,59 @@ pub(super) fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
     frame("Add node".into(), true, body.into(), foot, 560.0)
 }
 
+/// A remote node's display name and icon; the id (`--node`, tunnels) stays.
+pub(super) fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &str) -> El<'a> {
+    let f = Msg::Fleet;
+    let body = column![
+        semi("Name", T_META, FG_2),
+        input(id.as_str(), label, true)
+            .id(LOOK_INPUT)
+            .on_input(|s| Msg::Fleet(FleetMsg::LookLabel(s)))
+            .on_submit(f(FleetMsg::Enter)),
+        semi("Icon", T_META, FG_2),
+        // the chosen one is raised; a second press clears it
+        Row::with_children(components::NODE_ICONS.iter().map(|&(key, _, svg)| {
+            let on = icon == key;
+            let next = if on { String::new() } else { key.to_string() };
+            components::icon_btn_s(
+                svg,
+                if on { Kind::Normal } else { Kind::Quiet },
+                f(FleetMsg::LookIcon(next)),
+            )
+            .into()
+        }))
+        .spacing(SP1),
+        t(
+            "The icon marks this node in the rail and its sessions' tabs. No icon: the name's \
+             first letter. Empty name: the id.",
+            T_META,
+            FG_3
+        )
+        .wrapping(iced::widget::text::Wrapping::Word),
+    ]
+    .spacing(SP1);
+    let foot = row![
+        space::horizontal(),
+        btn(
+            "Cancel",
+            Kind::Quiet,
+            false,
+            Some("Esc"),
+            f(FleetMsg::DialogClose)
+        ),
+        btn(
+            "Save",
+            Kind::Primary,
+            false,
+            Some("Enter"),
+            f(FleetMsg::LookSave)
+        ),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    frame(format!("Node {id}"), false, body.into(), foot.into(), 460.0)
+}
+
 pub(super) fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {
     let n = node_sessions(app, id).len();
     let body = t(

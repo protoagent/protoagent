@@ -383,6 +383,13 @@ pub(super) fn node_menu<'a>(app: &'a App, id: &NodeId) -> El<'a> {
                 id_text(ssh.clone()).into(),
                 Msg::Window(WindowMsg::CopyText(ssh, "ssh target copied")),
             ))
+            .push(components::list_row(
+                t("✎", T_BODY, FG_2).into(),
+                t("Name and icon…", T_BODY, FG).into(),
+                None,
+                space::horizontal().width(0).into(),
+                f(FleetMsg::LookOpen(id.clone())),
+            ))
             .push(container(hline()).padding([SP1, 0.0]))
             .push(components::list_row(
                 t("−", T_BODY, FG_2).into(),

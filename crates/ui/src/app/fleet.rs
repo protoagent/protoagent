@@ -30,9 +30,16 @@ impl App {
 
     /// The host shown for `node`: this machine's name, a node's id.
     pub fn node_host(&self, node: &NodeId) -> String {
-        match node.is_local() {
-            true => fleet::hostname(),
-            false => node.to_string(),
+        if node.is_local() {
+            return fleet::hostname();
+        }
+        let Some(n) = self.fl.fleet.get(node).map(|v| &v.node) else {
+            return node.to_string();
+        };
+        if n.label.is_empty() {
+            n.id.clone()
+        } else {
+            n.label.clone()
         }
     }
 
@@ -225,6 +232,33 @@ impl App {
                     }
                     Err(e) => self.push_event(&format!("remove node: {e:#}"), None),
                 }
+            }
+            FleetMsg::LookOpen(id) => {
+                self.fl.menu = false;
+                let (label, icon) = (self.fl.fleet.get(&id))
+                    .map(|v| (v.node.label.clone(), v.node.icon.clone()))
+                    .unwrap_or_default();
+                self.fl.dialog = Some(Dialog::Look { id, label, icon });
+                return iced::widget::operation::focus(LOOK_INPUT);
+            }
+            FleetMsg::LookLabel(s) => {
+                if let Some(Dialog::Look { label, .. }) = &mut self.fl.dialog {
+                    *label = s;
+                }
+            }
+            FleetMsg::LookIcon(s) => {
+                if let Some(Dialog::Look { icon, .. }) = &mut self.fl.dialog {
+                    *icon = s;
+                }
+            }
+            FleetMsg::LookSave => {
+                let Some(Dialog::Look { id, label, icon }) = self.fl.dialog.take() else {
+                    return Task::none();
+                };
+                if let Err(e) = nodes::set_look(crate::home(), id.as_str(), &label, &icon) {
+                    self.push_event(&format!("node {id}: {e:#}"), None);
+                }
+                return self.fleet_tick();
             }
             FleetMsg::AddOpen => {
                 self.palette.close();
@@ -822,6 +856,7 @@ impl App {
                     return self.handle_fleet(FleetMsg::AddSave)
                 }
                 Some(Dialog::Add(_)) => return self.handle_fleet(FleetMsg::AddTest),
+                Some(Dialog::Look { .. }) => return self.handle_fleet(FleetMsg::LookSave),
                 Some(Dialog::Remove(id)) => {
                     let id = id.clone();
                     return self.handle_fleet(FleetMsg::RemoveConfirm(id));
