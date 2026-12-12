@@ -128,11 +128,11 @@ pub(super) fn rail(app: &App) -> El<'_> {
                         .padding(Padding::from([SP1, SP3]).left(SP4 + SP4)),
                 );
             }
-            // a project is a borderless raised card: projects stay apart without box-in-box borders
+            // a project is an outlined card on the darker rail
             projects.push(
                 container(group)
                     .padding(SP1)
-                    .style(|_| components::surface(theme::RAISED, Color::TRANSPARENT, theme::R_L))
+                    .style(|_| components::surface(theme::CANVAS, theme::LINE, theme::R_L))
                     .into(),
             );
         }
@@ -177,7 +177,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         components::icon_btn_s(
             components::ICON_PLUS,
             Kind::Quiet,
-            Msg::Nav(NavMsg::PickFolder)
+            Msg::Fleet(crate::FleetMsg::ProjectsOpen),
         ),
     ]
     .align_y(Alignment::Center)
@@ -249,6 +249,11 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
             SANS_SEMI
         ),
         badge,
+        if open {
+            space::horizontal().width(0).into()
+        } else {
+            folded_marks(app, c)
+        },
         glyph(
             if pinned {
                 components::ICON_STAR_ON
@@ -381,7 +386,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
     let tint = app.tab_color(&session).and_then(theme::tag_tint);
     let bg = match (tint, on) {
         (Some(c), _) => c,
-        // the project card is RAISED: a step above it
+        // the selected row steps above the project card
         (None, true) => theme::OVERLAY,
         (None, false) => Color::TRANSPARENT,
     };
@@ -435,24 +440,45 @@ fn details<'a>(v: &components::SessionView, prefs: &crate::persist::Prefs) -> Op
 
 /// An open session's group number: bright while its tab is on screen.
 fn open_mark<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
+    let (n, shown) = open_group(app, session)?;
+    Some(group_mark(n, shown))
+}
+
+/// Where a session is open: its group's number (reading order, from 1) and whether its tab is
+/// the one shown there.
+fn open_group(app: &App, session: &SessionKey) -> Option<(usize, bool)> {
     let (pane, i) = app.ws.locate(session)?;
     let n = app.ws.panes().iter().position(|p| *p == pane)? + 1;
-    let shown = app.ws.groups.as_ref()?.grid.get(pane)?.active == i;
+    Some((n, app.ws.groups.as_ref()?.grid.get(pane)?.active == i))
+}
+
+/// The marks of a folded project's open sessions: one per group, bright when it shows one.
+fn folded_marks<'a>(app: &'a App, c: &HomeCard) -> El<'a> {
+    let mut groups = std::collections::BTreeMap::<usize, bool>::new();
+    for a in &c.assignments {
+        if let Some((n, shown)) = open_group(app, &c.key().session(&a.id)) {
+            *groups.entry(n).or_default() |= shown;
+        }
+    }
+    // each mark carries its own right gap
+    row(groups.into_iter().map(|(n, shown)| group_mark(n, shown))).into()
+}
+
+/// A group number in a box (`open_mark`): bright while that group shows the session.
+fn group_mark<'a>(n: usize, shown: bool) -> El<'a> {
     let (fg, line) = if shown {
         (FG, theme::FG_3)
     } else {
         (FG_3, theme::LINE_2)
     };
-    Some(
-        container(
-            container(t(n.to_string(), T_META, fg))
-                .center_x(18)
-                .center_y(18)
-                .style(move |_| components::surface(Color::TRANSPARENT, line, theme::R_S)),
-        )
-        .padding(Padding::ZERO.right(SP2))
-        .into(),
+    container(
+        container(t(n.to_string(), T_META, fg))
+            .center_x(18)
+            .center_y(18)
+            .style(move |_| components::surface(Color::TRANSPARENT, line, theme::R_S)),
     )
+    .padding(Padding::ZERO.right(SP2))
+    .into()
 }
 
 #[cfg(test)]

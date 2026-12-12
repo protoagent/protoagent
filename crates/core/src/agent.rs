@@ -26,6 +26,9 @@ pub enum PromptArg {
     None,
     /// Positional argument before other args (Claude Code, `sh -c`).
     Positional,
+    /// Positional argument after the other args and `--` (Codex): a prompt starting with `-`
+    /// stays a prompt.
+    Trailing,
     /// Flag followed by the prompt value (e.g. Agy `-i <prompt>`).
     Flag(&'static str),
 }
@@ -129,7 +132,7 @@ const AGY_CAPS: AgentCaps = AgentCaps {
 
 /// OpenAI Codex CLI: effort goes as `-c model_reasoning_effort=<v>` (`LaunchOpts::args`).
 const CODEX_CAPS: AgentCaps = AgentCaps {
-    prompt_arg: PromptArg::Positional,
+    prompt_arg: PromptArg::Trailing,
     user_prompt: true,
     permissions: Some(PermissionFlags {
         accept_edits: ("--sandbox", "workspace-write"),

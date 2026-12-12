@@ -202,6 +202,19 @@ pub struct Health {
     pub halted: bool,
 }
 
+/// Subdirectories of one folder on a node (`Request::ListDirs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirListing {
+    /// Resolved path of the listed directory on the node.
+    pub path: String,
+    /// Parent directory, if any (`None` at filesystem root).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Sorted names of visible subdirectories inside `path`.
+    #[serde(default)]
+    pub dirs: Vec<String>,
+}
+
 /// The answer to [`Request::Machine`]. A value the OS does not give is 0.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
@@ -399,6 +412,22 @@ pub enum Request {
     /// and data stay, and opening it again brings it back. An old daemon rejects it.
     ProjectForget {
         workdir: String,
+    },
+    /// Creates a new project folder (`parent/name`), optionally runs `git init`, initializes
+    /// `.protoagent/`, and returns the created path. An old daemon rejects it.
+    ProjectCreate {
+        parent: String,
+        name: String,
+        #[serde(default)]
+        desc: String,
+        #[serde(default)]
+        init_git: bool,
+    },
+    /// Lists subdirectories of `path` on this node (empty or `~` means the daemon's home),
+    /// for browsing remote folders in the UI (`DirListing`). An old daemon rejects it.
+    ListDirs {
+        #[serde(default)]
+        path: String,
     },
     /// The assignments of one project as written (`core::store::Assignment` list), without
     /// the rest of `Project`: what a CLI command needs to find one. An old daemon rejects it.
@@ -1353,5 +1382,41 @@ mod frame_tests {
         let mut w = Slices(Vec::new());
         write_frame(&mut w, b"payload", false).unwrap();
         assert_eq!(w.0, [2]);
+    }
+
+    #[test]
+    fn project_create_and_list_dirs_wire_shape() {
+        let req = Request::ProjectCreate {
+            parent: "/home/mike/projects".into(),
+            name: "billing".into(),
+            desc: "API".into(),
+            init_git: true,
+        };
+        let v: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["action"], "project_create");
+        assert_eq!(v["parent"], "/home/mike/projects");
+        assert_eq!(v["name"], "billing");
+        assert_eq!(v["desc"], "API");
+        assert_eq!(v["init_git"], true);
+        let back: Request = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            back,
+            Request::ProjectCreate { init_git: true, .. }
+        ));
+
+        let list = Request::ListDirs {
+            path: "~/projects".into(),
+        };
+        let lv: serde_json::Value = serde_json::to_value(&list).unwrap();
+        assert_eq!(lv["action"], "list_dirs");
+        assert_eq!(lv["path"], "~/projects");
+        let listing = DirListing {
+            path: "/home/mike/projects".into(),
+            parent: Some("/home/mike".into()),
+            dirs: vec!["alpha".into(), "beta".into()],
+        };
+        let raw = serde_json::to_string(&listing).unwrap();
+        let parsed: DirListing = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, listing);
     }
 }

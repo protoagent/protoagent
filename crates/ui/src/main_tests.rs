@@ -1001,6 +1001,8 @@ mod snapshots {
         let bottom = workspace::Zone::Bottom;
         let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
         let _ = app.handle(Msg::Pane(PaneMsg::DropHover(right, bottom)));
+        // the ghost follows the cursor over the right group's lower half
+        let _ = app.handle(Msg::Pane(PaneMsg::Pointer(iced::Point::new(820.0, 600.0))));
         check("terminal-drop", &app);
         // released there: s leaves the left group, which closes, and sits under other
         let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
@@ -1064,8 +1066,58 @@ mod snapshots {
             t.conn = termworker::Conn::Connected;
         }
         let (pane, i) = app.ws.locate(&others[1]).expect("previewed");
+        let _ = app.handle(Msg::Pane(PaneMsg::Clicked(pane)));
         let _ = app.handle(Msg::Pane(PaneMsg::TabMenu(Some((pane, i)))));
         check("terminal-preview", &app);
+    }
+
+    /// Many tabs in a narrow group: the names shrink to share the strip, the active tab stays in
+    /// view; waiting tabs, shown or hidden, are marked.
+    #[test]
+    fn terminal_tabs_many() {
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        let keys: Vec<SessionKey> = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .take(6)
+            .collect();
+        for k in &keys[..5] {
+            let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+                project: p.clone(),
+                session: k.clone(),
+            }));
+        }
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p.clone(),
+            session: keys[5].clone(),
+            axis: pane_grid::Axis::Vertical,
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        // a hidden tab (0) and a shown inactive one (3) wait for the user
+        if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
+            let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+            for k in [&keys[0], &keys[3]] {
+                ds.retain(|i| i.name != k.id);
+                ds.push(protoagent_protocol::SessionInfo {
+                    name: k.id.clone(),
+                    assignment_id: Some(k.id.clone()),
+                    status: protoagent_protocol::Status::Running,
+                    waiting_since: "2026-11-28T11:55:00Z".into(),
+                    idle: true,
+                    ..Default::default()
+                });
+            }
+            // the project's copy comes from the same daemon watch (`set_sessions`)
+            let ds = node.live.daemon_status.clone();
+            if let Some(st) = app.states.get_mut(&p) {
+                st.daemon_status = ds;
+            }
+        }
+        // folded, the project shows its groups' marks in the header
+        let _ = app.handle(Msg::Session(SessionMsg::ToggleProject(p.clone())));
+        check("terminal-tabs-many", &app);
     }
 
     #[test]
@@ -1357,6 +1409,19 @@ mod snapshots {
             .expect("the busy session's rail card");
         app.selected = Some((p, SessionKey::local(id)));
         check("rail-details-select", &app);
+    }
+
+    #[test]
+    fn rail_agents() {
+        let mut app = live(Screen::Home);
+        // the fixture is all Claude: give every rail row a mix of agents
+        let agents = ["claude", "agy", "codex", "opencode", "shell"];
+        let cards = app.nodes.values_mut().flat_map(|n| &mut n.home.cards);
+        let rows = cards.flat_map(|c| c.assignments.iter_mut());
+        for (i, a) in rows.enumerate() {
+            a.agent = agents[i % agents.len()].into();
+        }
+        check("rail-agents", &app);
     }
 
     #[test]
@@ -1666,5 +1731,22 @@ mod snapshots {
         app.project_tab = ProjectTab::Pipelines;
         app.screen = Screen::Project(p);
         check("project-pipelines", &app);
+    }
+
+    /// The two-step Projects dialog (Ctrl Shift N): list step, then create-new step.
+    #[test]
+    fn projects_dialog() {
+        let mut app = live(Screen::Home);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsOpen));
+        check("projects", &app);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsCreateStep(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectMode(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectParent(
+            "/home/mike/projects/mike".into(),
+        )));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectName(
+            "billing-service".into(),
+        )));
+        check("projects-create", &app);
     }
 }

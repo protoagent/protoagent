@@ -3,6 +3,7 @@
 //! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
 
 mod app;
+mod arrange;
 mod daemon;
 mod data;
 mod fleet;
@@ -18,6 +19,7 @@ mod palette;
 mod persist;
 #[cfg(any(target_os = "macos", test))]
 mod shell_env;
+mod strip;
 mod termworker;
 mod views;
 mod w;
@@ -204,6 +206,8 @@ pub struct App {
     pending_split: Option<pane_grid::Axis>,
     /// a tab dragged over the groups
     pub tab_drag: app::TabDrag,
+    /// the tab strips' wheel state, by group (`strip::Strips`)
+    pub strips: strip::Strips<pane_grid::Pane>,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -271,6 +275,7 @@ impl Default for App {
             ws: Workspace::default(),
             pending_split: None,
             tab_drag: Default::default(),
+            strips: Default::default(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),
@@ -691,9 +696,17 @@ fn modal_focus() -> Task<Msg> {
 
 /// The native folder panel (NSOpenPanel); rfd runs it on the main thread for us.
 #[cfg(target_os = "macos")]
-async fn pick_folder() -> Result<String, String> {
-    rfd::AsyncFileDialog::new()
-        .set_title("Open project folder")
+async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<String, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .set_can_create_directories(true);
+    if let Some(dir) = start_dir {
+        let p = std::path::PathBuf::from(dir);
+        if p.is_dir() {
+            dialog = dialog.set_directory(p);
+        }
+    }
+    dialog
         .pick_folder()
         .await
         .map(|f| f.path().display().to_string())
@@ -701,11 +714,22 @@ async fn pick_folder() -> Result<String, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn pick_folder() -> Result<String, String> {
-    let out = tokio::task::spawn_blocking(|| {
-        std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory"])
-            .output()
+async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<String, String> {
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.args(["--file-selection", "--directory", "--title", title]);
+        if let Some(dir) = start_dir {
+            let p = std::path::Path::new(&dir);
+            if p.is_dir() {
+                let with_sep = if dir.ends_with('/') {
+                    dir
+                } else {
+                    format!("{dir}/")
+                };
+                cmd.arg(format!("--filename={with_sep}"));
+            }
+        }
+        cmd.output()
     })
     .await
     .map_err(|e| e.to_string())?;

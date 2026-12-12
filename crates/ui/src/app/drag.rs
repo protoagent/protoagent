@@ -206,6 +206,20 @@ mod tests {
         assert!(!app.rail.order.contains_key(&ProjectKey::local("/q")));
     }
 
+    /// A preview tab is kept by input into its feed (a draft) as by keys.
+    #[test]
+    fn feed_input_keeps_a_preview() {
+        let mut app = app(vec![card("/p", &["a"])]);
+        let (p, a) = (ProjectKey::local("/p"), SessionKey::local("a"));
+        let _ = app.handle(Msg::Session(SessionMsg::Preview {
+            project: p,
+            session: a.clone(),
+        }));
+        assert!(app.ws.is_preview(&a));
+        let _ = app.handle(Msg::Term(TermMsg::FeedDraft(a.clone(), "hi".into())));
+        assert!(!app.ws.is_preview(&a));
+    }
+
     /// A click opens a tab; with Shift held it opens beside the focused pane.
     #[test]
     fn a_shift_click_opens_the_session_beside() {
