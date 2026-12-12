@@ -50,6 +50,16 @@ fn nodes_file_lifecycle() {
     assert_eq!(nodes::list(&home).unwrap(), [node("a", "u@10.0.0.1")]);
     assert!(!std::fs::read_to_string(&file).unwrap().contains("label"));
 
+    // this machine's look lives beside the nodes and survives their writes
+    nodes::set_look(&home, nodes::LOCAL, "Laptop", "laptop").unwrap();
+    nodes::add(&home, node("c", "u@10.0.0.3")).unwrap();
+    assert!(nodes::remove(&home, "c").unwrap());
+    let l = nodes::local_look(&home);
+    assert_eq!((l.label.as_str(), l.icon.as_str()), ("Laptop", "laptop"));
+    assert_eq!(nodes::list(&home).unwrap(), [node("a", "u@10.0.0.1")]);
+    nodes::set_look(&home, nodes::LOCAL, "", "").unwrap();
+    assert_eq!(nodes::local_look(&home), nodes::Look::default());
+
     // a tampered entry fails closed and stays for inspection
     let good = std::fs::read_to_string(&file).unwrap();
     let bad = good.replace("u@10.0.0.1", "-oProxyCommand=x");
