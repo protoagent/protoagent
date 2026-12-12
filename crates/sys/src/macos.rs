@@ -333,6 +333,16 @@ pub fn uptime_s() -> u64 {
         .map_or(0, |d| d.as_secs().saturating_sub(boot.tv_sec as u64))
 }
 
+/// `renamex_np(RENAME_EXCL)`; EEXIST when `to` exists. See `crate::rename_noreplace`.
+pub(crate) fn rename_excl_raw(from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: both pointers are NUL-terminated C strings borrowed for the duration of the call.
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

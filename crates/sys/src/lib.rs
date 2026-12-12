@@ -181,8 +181,58 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Renames `from` to `to` unless `to` exists; an existing `to` (file, directory or dangling
+/// symlink) is `ErrorKind::AlreadyExists` and both paths are left untouched. Atomic where the
+/// OS and filesystem support it (Linux `renameat2(RENAME_NOREPLACE)`, macOS
+/// `renamex_np(RENAME_EXCL)`). Where they report the flag as unsupported (EINVAL, ENOSYS,
+/// ENOTSUP), falls back to check-then-rename: a `to` created between the check and the rename
+/// is overwritten.
+pub fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cstr = |p: &std::path::Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    match rename_excl_raw(&cstr(from)?, &cstr(to)?) {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) =>
+        {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rename_noreplace_refuses_an_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("pa-sys-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let err = super::rename_noreplace(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+        super::rename_noreplace(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&c).unwrap(), b"A");
+        let (d, e) = (dir.join("d"), dir.join("e"));
+        std::fs::create_dir(&d).unwrap();
+        super::rename_noreplace(&d, &e).unwrap();
+        assert!(!d.exists() && e.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn session_members_match_the_full_walk() {
         let me = std::process::id() as i32;

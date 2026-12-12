@@ -772,7 +772,8 @@ fn write_fs_file(
     anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
     anyhow::ensure!(p.parent().is_some(), "cannot write to filesystem root");
 
-    let bytes = protoagent_protocol::FileChunk::decode_b64(data_b64).context("decode file payload")?;
+    let bytes =
+        protoagent_protocol::FileChunk::decode_b64(data_b64).context("decode file payload")?;
     anyhow::ensure!(
         bytes.len() <= protoagent_protocol::MAX_WRITE_FILE,
         "file exceeds {} byte write limit",
@@ -865,11 +866,12 @@ fn rename_fs_path(from: &str, to: &str) -> anyhow::Result<()> {
     anyhow::ensure!(dst.is_absolute(), "not an absolute path: {to}");
     anyhow::ensure!(src.parent().is_some(), "cannot rename filesystem root");
     anyhow::ensure!(dst.parent().is_some(), "cannot rename to filesystem root");
-    anyhow::ensure!(
-        std::fs::symlink_metadata(dst).is_err(),
-        "destination already exists: {to}"
-    );
-    std::fs::rename(src, dst).with_context(|| format!("rename {from} -> {to}"))
+    match protoagent_sys::rename_noreplace(src, dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("destination already exists: {to}")
+        }
+        r => r.with_context(|| format!("rename {from} -> {to}")),
+    }
 }
 
 /// `DeletePath`: removes a file, symlink, or directory (`recursive` for non-empty dirs).
@@ -1502,7 +1504,28 @@ mod tests {
         // overwrite refused
         let other = dir.join("other");
         create_dir_path(other.to_str().unwrap()).unwrap();
-        assert!(rename_fs_path(renamed.to_str().unwrap(), other.to_str().unwrap()).is_err());
+        let err = rename_fs_path(renamed.to_str().unwrap(), other.to_str().unwrap()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("destination already exists: {}", other.display())
+        );
+        assert!(renamed.is_dir() && other.is_dir());
+
+        // a file onto an existing file: refused, both contents intact
+        let (fa, fb) = (dir.join("fa.txt"), dir.join("fb.txt"));
+        std::fs::write(&fa, b"A").unwrap();
+        std::fs::write(&fb, b"B").unwrap();
+        let err = rename_fs_path(fa.to_str().unwrap(), fb.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().starts_with("destination already exists"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&fa).unwrap(), b"A");
+        assert_eq!(std::fs::read(&fb).unwrap(), b"B");
+        let fc = dir.join("fc.txt");
+        rename_fs_path(fa.to_str().unwrap(), fc.to_str().unwrap()).unwrap();
+        assert!(!fa.exists());
+        assert_eq!(std::fs::read(&fc).unwrap(), b"A");
 
         // non-empty dir requires recursive = true
         std::fs::write(renamed.join("f.txt"), b"hi").unwrap();
