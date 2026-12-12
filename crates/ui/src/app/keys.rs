@@ -322,6 +322,7 @@ impl App {
             }
             Action::OpenSettings => Some(Msg::Modal(ModalMsg::OpenSettings)),
             Action::ToggleRail => Some(Msg::Layout(LayoutMsg::ToggleRail)),
+            Action::ToggleFiles => Some(Msg::Files(FilesMsg::Toggle)),
             Action::SplitRight => Some(Msg::Pane(PaneMsg::Split(Axis::Vertical))),
             Action::SplitDown => Some(Msg::Pane(PaneMsg::Split(Axis::Horizontal))),
             Action::ClosePane => Some(Msg::Pane(PaneMsg::Close(None))),
@@ -388,6 +389,9 @@ impl App {
         // Settings is capturing a chord: the press is the chord, no app key fires
         if let Some(r) = self.rebinding {
             return self.capture(r, &key, &typed, m, latin.as_ref());
+        }
+        if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
+            return Task::done(Msg::Files(FilesMsg::CancelDrag));
         }
         if self.palette.open {
             return match key {

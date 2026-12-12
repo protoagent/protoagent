@@ -19,6 +19,7 @@ protoagent-protocol = { path = "../protocol" }
 protoagent-sys = { path = "../sys" }
 protoagent-core = { path = "../core" }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced", "svg", "image", "markdown"] }
 # site icons of link artifacts: ICO and PNG; already in the tree through iced
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

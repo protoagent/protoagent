@@ -328,6 +328,12 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
         Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
+        Request::ListFiles {
+            path,
+            offset,
+            limit,
+        } => answer(list_files(&path, offset, limit)),
+        Request::StatFile { path } => answer(stat_file(&path)),
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
             let log = s.log.lock().unwrap();
             if s.headless {
@@ -589,6 +595,122 @@ fn read_chunk(path: &str, offset: u64, len: u32) -> anyhow::Result<protoagent_pr
         .read_to_end(&mut buf)
         .with_context(|| format!("read {path}"))?;
     Ok(protoagent_protocol::FileChunk::new(size, &buf))
+}
+
+/// Builds a [`protoagent_protocol::FileEntry`] from `lstat` (`symlink_metadata`) without
+/// following symlinks; for symlinks, reads the link target and probes whether it resolves to
+/// a directory or is broken.
+fn stat_entry(path: &std::path::Path) -> anyhow::Result<protoagent_protocol::FileEntry> {
+    use anyhow::Context;
+    use protoagent_protocol::{FileEntry, FileKind};
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let ft = meta.file_type();
+    let kind = if ft.is_symlink() {
+        FileKind::Symlink
+    } else if ft.is_dir() {
+        FileKind::Dir
+    } else if ft.is_file() {
+        FileKind::File
+    } else {
+        FileKind::Other
+    };
+    let (symlink_target, symlink_broken, symlink_is_dir) = if kind == FileKind::Symlink {
+        let target = std::fs::read_link(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        match std::fs::metadata(path) {
+            Ok(tm) => (target, Some(false), Some(tm.is_dir())),
+            Err(_) => (target, Some(true), Some(false)),
+        }
+    } else {
+        (None, None, None)
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let hidden = name.starts_with('.');
+    let is_dir_like = kind == FileKind::Dir || symlink_is_dir == Some(true);
+    let ext = if is_dir_like {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok(FileEntry {
+        name,
+        path: path.to_string_lossy().into_owned(),
+        kind,
+        size: meta.len(),
+        mode: meta.mode(),
+        mtime_ms,
+        ext,
+        hidden,
+        symlink_target,
+        symlink_broken,
+        symlink_is_dir,
+    })
+}
+
+/// `StatFile`: metadata for a single absolute path on the daemon machine.
+fn stat_file(path: &str) -> anyhow::Result<protoagent_protocol::FileEntry> {
+    let p = std::path::Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    stat_entry(p)
+}
+
+/// `ListFiles`: paginated directory listing for an absolute path on the daemon machine.
+/// Sorted deterministically (directories first, then case-insensitive name) before slicing so
+/// pagination pages stay consistent.
+fn list_files(
+    path: &str,
+    offset: u32,
+    limit: u32,
+) -> anyhow::Result<protoagent_protocol::FileListing> {
+    use anyhow::Context;
+    let p = std::path::Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    let rd = std::fs::read_dir(p).with_context(|| format!("read dir {path}"))?;
+    let mut entries = Vec::new();
+    for item in rd {
+        let Ok(de) = item else { continue };
+        if let Ok(entry) = stat_entry(&de.path()) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| {
+        (!a.is_dir_like())
+            .cmp(&(!b.is_dir_like()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let total = entries.len().min(u32::MAX as usize) as u32;
+    let cap = if limit == 0 {
+        protoagent_protocol::LIST_FILES_LIMIT
+    } else {
+        limit.min(protoagent_protocol::LIST_FILES_LIMIT)
+    } as usize;
+    let start = (offset as usize).min(entries.len());
+    let end = start.saturating_add(cap).min(entries.len());
+    let truncated = end < entries.len();
+    let page = entries.drain(start..end).collect();
+    let parent = p.parent().map(|pp| pp.to_string_lossy().into_owned());
+    Ok(protoagent_protocol::FileListing {
+        path: p.to_string_lossy().into_owned(),
+        parent,
+        entries: page,
+        total,
+        truncated,
+    })
 }
 
 fn expand_home(home: &std::path::Path, raw: &str) -> std::path::PathBuf {
@@ -1116,6 +1238,67 @@ mod tests {
             read_chunk("rel/path", 0, 1).is_err(),
             "a relative path is refused"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_files_and_stat_file_cover_metadata_symlinks_and_pagination() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("pa-listfiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("Alpha.RS"), b"fn main() {}").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        symlink(dir.join("sub"), dir.join("link_dir")).unwrap();
+        symlink(dir.join("missing"), dir.join("broken_link")).unwrap();
+
+        let p = dir.to_str().unwrap();
+        let all = list_files(p, 0, 0).unwrap();
+        assert_eq!(all.total, 5);
+        assert!(!all.truncated);
+        assert!(all.parent.is_some());
+        // dirs (including symlink-to-dir) come first, case-insensitive
+        assert_eq!(all.entries[0].name, "link_dir");
+        assert!(all.entries[0].is_dir_like());
+        assert_eq!(all.entries[0].kind, protoagent_protocol::FileKind::Symlink);
+        assert_eq!(all.entries[0].symlink_broken, Some(false));
+        assert_eq!(all.entries[1].name, "sub");
+        assert_eq!(all.entries[1].kind, protoagent_protocol::FileKind::Dir);
+
+        let alpha = all.entries.iter().find(|e| e.name == "Alpha.RS").unwrap();
+        assert_eq!(alpha.ext, "rs");
+        assert_eq!(alpha.size, 12);
+        assert!(!alpha.hidden);
+
+        let hidden = all.entries.iter().find(|e| e.name == ".hidden").unwrap();
+        assert!(hidden.hidden);
+        assert_eq!(hidden.ext, "");
+
+        let broken = all
+            .entries
+            .iter()
+            .find(|e| e.name == "broken_link")
+            .unwrap();
+        assert_eq!(broken.kind, protoagent_protocol::FileKind::Symlink);
+        assert_eq!(broken.symlink_broken, Some(true));
+        assert!(!broken.is_dir_like());
+
+        // pagination
+        let p1 = list_files(p, 0, 2).unwrap();
+        assert_eq!(p1.entries.len(), 2);
+        assert_eq!(p1.total, 5);
+        assert!(p1.truncated);
+        let p2 = list_files(p, 2, 10).unwrap();
+        assert_eq!(p2.entries.len(), 3);
+        assert!(!p2.truncated);
+
+        // stat_file + relative path rejection
+        let st = stat_file(dir.join("Alpha.RS").to_str().unwrap()).unwrap();
+        assert_eq!(st.name, "Alpha.RS");
+        assert_eq!(st.size, 12);
+        assert!(list_files("rel/dir", 0, 0).is_err());
+        assert!(stat_file("rel/file").is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

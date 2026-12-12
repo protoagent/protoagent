@@ -3,7 +3,7 @@ use super::*;
 use crate::data::SessionState;
 use components::{
     boxed, btn, edge, icon, icon_btn, mark, semi, state_mark, surface, t, Kind, MarkKind,
-    ICON_BRAND, ICON_GEAR, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
+    ICON_BRAND, ICON_FOLDER, ICON_GEAR, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
 };
 use iced::widget::{button, mouse_area};
 use iced::{Background, Color};
@@ -95,6 +95,11 @@ pub(super) fn header(app: &App) -> El<'_> {
                 ICON_PANEL_L,
                 Kind::Quiet,
                 Msg::Layout(LayoutMsg::ToggleRail)
+            ),
+            icon_btn(
+                ICON_FOLDER,
+                Kind::Quiet,
+                Msg::Files(crate::FilesMsg::Toggle)
             ),
             brand,
             container(search).padding(Padding::ZERO.left(SP4)),

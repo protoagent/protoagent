@@ -445,6 +445,28 @@ impl Connection {
         }
     }
 
+    /// Lists entries in the daemon machine's absolute directory `path`, paginated from `offset`
+    /// with at most `limit` entries (0 uses [`super::LIST_FILES_LIMIT`]).
+    pub fn list_files(
+        &mut self,
+        path: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<super::FileListing> {
+        let resp = self.call(&Request::ListFiles {
+            path: path.into(),
+            offset,
+            limit,
+        })?;
+        Self::data(resp)
+    }
+
+    /// Reads metadata for a single path on the daemon machine.
+    pub fn stat_file(&mut self, path: &str) -> Result<super::FileEntry> {
+        let resp = self.call(&Request::StatFile { path: path.into() })?;
+        Self::data(resp)
+    }
+
     /// The session's artifacts as raw JSON (`[]` if none).
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;

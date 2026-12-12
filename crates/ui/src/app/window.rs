@@ -14,6 +14,18 @@ pub(crate) fn set_clipboard(text: String) -> bool {
     cb.as_mut().is_some_and(|c| c.set_text(text).is_ok())
 }
 
+/// Puts local file paths on the OS clipboard (`NSURL` on macOS, `text/uri-list` on Linux) so
+/// they can be pasted directly into Finder, file managers, or other apps.
+pub(crate) fn set_clipboard_files(paths: &[std::path::PathBuf]) -> bool {
+    static CB: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut cb = CB.lock().unwrap();
+    if cb.is_none() {
+        *cb = arboard::Clipboard::new().ok();
+    }
+    cb.as_mut()
+        .is_some_and(|c| c.set().file_list(paths).is_ok())
+}
+
 /// A screenshot spec's project: `@<node>:<path>` on a node, else a local path.
 fn shot_key(spec: &str) -> ProjectKey {
     match spec.strip_prefix('@').and_then(|r| r.split_once(':')) {
