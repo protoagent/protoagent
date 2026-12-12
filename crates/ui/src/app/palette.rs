@@ -74,14 +74,21 @@ impl App {
     /// Group layout commands (`arrange::commands`), while terminals are open.
     fn palette_layout(&self, items: &mut Vec<palette::Item>) {
         let panes = self.ws.panes();
-        let focus = (self.ws.groups.as_ref())
-            .and_then(|g| panes.iter().position(|p| *p == g.focus))
+        let focus = (self.ws.focus_at())
+            .and_then(|f| panes.iter().position(|p| *p == f))
             .unwrap_or(0);
         for cmd in crate::arrange::commands(panes.len(), focus) {
             items.push(palette::Item {
                 section: "Layout",
                 label: cmd.label(panes.len()),
                 msg: Msg::Pane(PaneMsg::Layout(None, cmd)),
+            });
+        }
+        if let Some(at) = self.ws.focus_at() {
+            items.push(palette::Item {
+                section: "Layout",
+                label: "Move group to a new window".into(),
+                msg: Msg::Pane(PaneMsg::ToNewWindow(at)),
             });
         }
     }

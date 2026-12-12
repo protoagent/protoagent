@@ -59,7 +59,7 @@ pub fn shell(app: &App) -> El<'_> {
             Some(p) => project(app, p),
             None => loading(),
         },
-        Screen::Terminal => terminals(app),
+        Screen::Terminal => terminals(app, crate::workspace::Win::Main),
         Screen::Prs(project, session) => prs(app, project, session),
         Screen::Settings(page) => settings::settings(app, *page),
         Screen::Node(id) => fleet::node_screen(app, id),
@@ -158,6 +158,21 @@ pub fn shell(app: &App) -> El<'_> {
         });
     // always stacked: the tree stays the same when a drag starts (the terminals keep state)
     iced::widget::stack![shell, terminal::drag_ghost(app)].into()
+}
+
+/// An OS window a group was moved to (`app::windows`): its groups on the window frame, and the
+/// drag ghost.
+pub fn window_view(app: &App, win: crate::workspace::Win) -> El<'_> {
+    let body = container(terminals(app, win))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(theme::SP2)
+        .style(|_| container::Style {
+            background: Some(theme::DEPTH.into()),
+            text_color: Some(theme::FG),
+            ..Default::default()
+        });
+    iced::widget::stack![body, terminal::drag_ghost(app)].into()
 }
 
 /// Sort key of a PR state: inspector order, unknown last.

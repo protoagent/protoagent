@@ -1,6 +1,6 @@
 //! Groups and their tabs: switching, closing, resizing, dragging and splitting.
 
-use crate::workspace::Zone;
+use crate::workspace::{At, Win, Zone};
 use crate::*;
 
 /// The tab strips' pointer state: a tab being dragged (armed by a press on it), the zone under
@@ -8,9 +8,9 @@ use crate::*;
 #[derive(Debug, Default)]
 pub struct TabDrag {
     pub tab: Option<SessionKey>,
-    pub over: Option<(pane_grid::Pane, Zone)>,
+    pub over: Option<(At, Zone)>,
     /// the tab whose right-click menu is open
-    pub menu: Option<(pane_grid::Pane, usize)>,
+    pub menu: Option<(At, usize)>,
     /// the cursor in the window while a session is dragged: its ghost follows it
     pub at: Option<iced::Point>,
 }
@@ -34,30 +34,33 @@ impl App {
 pub enum PaneMsg {
     ShowTerminals,
     /// a press on a tab: bring it forward and arm its drag
-    TabPress(pane_grid::Pane, usize),
+    TabPress(At, usize),
     /// the cursor entered / left a group's drop zone while a session is dragged
-    DropHover(pane_grid::Pane, Zone),
-    DropLeave(pane_grid::Pane, Zone),
+    DropHover(At, Zone),
+    DropLeave(At, Zone),
     /// released over a drop zone
-    Drop(pane_grid::Pane, Zone),
+    Drop(At, Zone),
     /// a double click on a tab: it stops being the preview
-    PinTab(pane_grid::Pane, usize),
+    PinTab(At, usize),
     /// a tab's right-click menu: open on it, or closed
-    TabMenu(Option<(pane_grid::Pane, usize)>),
+    TabMenu(Option<(At, usize)>),
     /// close a group's tabs but this one / all of them
-    CloseOthers(pane_grid::Pane, usize),
-    CloseGroup(pane_grid::Pane),
+    CloseOthers(At, usize),
+    CloseGroup(At),
     /// the wheel over an overflowing strip laid out as the window: pixels of travel, positive
     /// to the right
-    TabScroll(pane_grid::Pane, crate::strip::Window, f32),
+    TabScroll(At, crate::strip::Window, f32),
     /// a layout command (`arrange`); with a tab, it is brought forward first (its menu)
-    Layout(Option<(pane_grid::Pane, usize)>, crate::arrange::Cmd),
+    Layout(Option<(At, usize)>, crate::arrange::Cmd),
     /// the cursor moved while a session is dragged
     Pointer(iced::Point),
     CycleTab(i32),
-    Clicked(pane_grid::Pane),
-    Resized(pane_grid::ResizeEvent),
-    Dragged(pane_grid::DragEvent),
+    Clicked(At),
+    /// a window's grid: a split resized, a group dragged by its title bar
+    Resized(Win, pane_grid::ResizeEvent),
+    Dragged(Win, pane_grid::DragEvent),
+    /// move a group into a new OS window (`App::os_windows`)
+    ToNewWindow(At),
     FocusAdjacent(pane_grid::Direction),
     Split(pane_grid::Axis),
     Close(Option<SessionKey>),
@@ -108,10 +111,7 @@ impl App {
                 Task::none()
             }
             PaneMsg::PinTab(pane, i) => {
-                let key = (self.ws.groups.as_ref())
-                    .and_then(|g| g.grid.get(pane))
-                    .and_then(|grp| grp.tabs.get(i))
-                    .cloned();
+                let key = (self.ws.get(pane)).and_then(|grp| grp.tabs.get(i)).cloned();
                 if let Some(k) = key {
                     self.ws.pin(&k);
                 }
@@ -132,7 +132,7 @@ impl App {
                 self.after_close()
             }
             PaneMsg::TabScroll(pane, win, px) => {
-                let alive: Vec<pane_grid::Pane> = self.ws.panes();
+                let alive = self.ws.all_panes();
                 self.strips.scroll(pane, &win, px, |p| alive.contains(p));
                 Task::none()
             }
@@ -156,25 +156,25 @@ impl App {
                 self.ws.focus(pane);
                 Task::none()
             }
-            PaneMsg::Resized(pane_grid::ResizeEvent { split, ratio }) => {
-                if let Some(g) = &mut self.ws.groups {
+            PaneMsg::Resized(win, pane_grid::ResizeEvent { split, ratio }) => {
+                if let Some(g) = self.ws.areas.get_mut(&win) {
                     g.grid.resize(split, ratio);
                 }
                 Task::none()
             }
-            PaneMsg::Dragged(ev) => {
+            PaneMsg::Dragged(win, ev) => {
                 if let (pane_grid::DragEvent::Dropped { pane, target }, Some(g)) =
-                    (ev, &mut self.ws.groups)
+                    (ev, self.ws.areas.get_mut(&win))
                 {
                     g.grid.drop(pane, target);
                 }
                 Task::none()
             }
+            PaneMsg::ToNewWindow(at) => self.move_to_new_window(at),
             PaneMsg::FocusAdjacent(dir) => {
-                if let Some(p) =
-                    (self.ws.groups.as_ref()).and_then(|g| g.grid.adjacent(g.focus, dir))
-                {
-                    self.ws.focus(p);
+                let win = self.ws.win;
+                if let Some(p) = (self.ws.area(win)).and_then(|g| g.grid.adjacent(g.focus, dir)) {
+                    self.ws.focus(At { win, pane: p });
                 }
                 Task::none()
             }

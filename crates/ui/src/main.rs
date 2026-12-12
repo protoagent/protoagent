@@ -207,7 +207,9 @@ pub struct App {
     /// a tab dragged over the groups
     pub tab_drag: app::TabDrag,
     /// the tab strips' wheel state, by group (`strip::Strips`)
-    pub strips: strip::Strips<pane_grid::Pane>,
+    pub strips: strip::Strips<workspace::At>,
+    /// the OS windows: the main one and those groups were moved to
+    pub os: app::OsWindows,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -276,6 +278,7 @@ impl Default for App {
             pending_split: None,
             tab_drag: Default::default(),
             strips: Default::default(),
+            os: Default::default(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),
@@ -381,6 +384,7 @@ impl App {
                 |_| Msg::Window(WindowMsg::ShotNow),
             ));
         }
+        tasks.push(App::open_main());
         (app, Task::batch(tasks))
     }
 
@@ -537,6 +541,10 @@ impl App {
             }
         }
         let mut task = self.handle(msg);
+        // a window whose groups are gone closes (`app::windows`)
+        if !self.os.open.is_empty() {
+            task = Task::batch([task, self.sync_windows()]);
+        }
         if tick {
             task = Task::batch([
                 task,
@@ -659,6 +667,14 @@ impl App {
             if s.visible != on {
                 s.visible = on;
             }
+        }
+    }
+
+    /// A window's view: the main one has the whole app, another its groups only.
+    fn view_window(&self, id: iced::window::Id) -> Element<'_, Msg> {
+        match self.os.win(id) {
+            workspace::Win::Main => self.view(),
+            win => views::window_view(self, win),
         }
     }
 
@@ -794,9 +810,10 @@ fn main() -> iced::Result {
         eprintln!("PANIC: {info}");
     }));
     protoagent_core::paths::ensure_home(home()).ok();
-    iced::application(App::boot, App::update, App::view)
-        .title("protoagent")
-        .theme(|_: &App| iced::Theme::Dark)
+    // a daemon: several OS windows (`app::windows`); `boot` opens the main one
+    iced::daemon(App::boot, App::update, App::view_window)
+        .title(App::window_title)
+        .theme(|_: &App, _| iced::Theme::Dark)
         .font(theme::FONT_REGULAR)
         .font(theme::FONT_MONO_BOLD)
         .font(theme::FONT_ITALIC)
@@ -804,8 +821,7 @@ fn main() -> iced::Result {
         .font(theme::FONTS_SANS[1])
         .default_font(theme::SANS)
         // UI scale: a setting (Settings → Interface size)
-        .scale_factor(|app: &App| app.prefs.scale as f32)
-        .window(app::window_settings())
+        .scale_factor(|app: &App, _| app.prefs.scale as f32)
         .subscription(App::subscription)
         .run()
 }

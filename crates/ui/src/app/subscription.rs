@@ -70,12 +70,22 @@ impl App {
             // (an unfocused window skips most Ticks, `App::update`)
             iced::time::every(std::time::Duration::from_secs(2))
                 .map(|_| Msg::Daemon(DaemonMsg::Tick)),
+            // the layout's width is the main window's
             iced::window::resize_events()
-                .map(|(_, size)| Msg::Layout(LayoutMsg::WindowResized(size.width))),
-            iced::window::close_requests().map(|_| Msg::Window(WindowMsg::Close)),
+                .with(self.os.main)
+                .filter_map(|(main, (id, size))| {
+                    (Some(id) == main).then_some(Msg::Layout(LayoutMsg::WindowResized(size.width)))
+                }),
+            iced::window::close_requests().map(|id| Msg::Window(WindowMsg::CloseRequested(id))),
             // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
             // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
+            iced::event::listen_with(|e, _, id| match e {
+                iced::Event::Window(iced::window::Event::Focused) => {
+                    Some(Msg::Window(WindowMsg::Focused(id)))
+                }
+                _ => None,
+            }),
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                     Some(Msg::View(ViewMsg::ModifiersChanged(m)))

@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::{At, Win};
 use components::{
     btn, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
 };
@@ -13,15 +14,17 @@ const HEAD_PAD: f32 = SP3;
 
 // ═══ terminal ═══
 
-pub(super) fn terminals(app: &App) -> El<'_> {
+/// A window's groups (`Win`): the main window's terminal screen, or a group's own window.
+pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
     let ws = &app.ws;
-    let Some(groups) = &ws.groups else {
+    let Some(groups) = ws.area(win) else {
         return loading();
     };
 
     // ——— группы ———
-    let grid = iced::widget::pane_grid(&groups.grid, |pane, grp, _maximized| {
+    let grid = iced::widget::pane_grid(&groups.grid, move |pane, grp, _maximized| {
         let focused = pane == groups.focus;
+        let pane = At { win, pane };
         let Some(id) = grp.key() else {
             return iced::widget::pane_grid::Content::new(loading());
         };
@@ -60,9 +63,9 @@ pub(super) fn terminals(app: &App) -> El<'_> {
     .width(Length::Fill)
     .height(Length::Fill)
     .spacing(SP2)
-    .on_click(|m| Msg::Pane(PaneMsg::Clicked(m)))
-    .on_drag(|m| Msg::Pane(PaneMsg::Dragged(m)))
-    .on_resize(10, |m| Msg::Pane(PaneMsg::Resized(m)));
+    .on_click(move |m| Msg::Pane(PaneMsg::Clicked(At { win, pane: m })))
+    .on_drag(move |m| Msg::Pane(PaneMsg::Dragged(win, m)))
+    .on_resize(10, move |m| Msg::Pane(PaneMsg::Resized(win, m)));
 
     // no tab strip and no margin: the room goes to the terminal; tabs switch on keys
     container(grid)
@@ -74,7 +77,7 @@ pub(super) fn terminals(app: &App) -> El<'_> {
 
 /// While a tab or a rail session is dragged: five zones over a group (VS Code's), the centre
 /// adds a tab, an edge splits; the hovered one shows where the session lands.
-fn drop_zones<'a>(app: &'a App, pane: iced::widget::pane_grid::Pane) -> El<'a> {
+fn drop_zones<'a>(app: &'a App, pane: At) -> El<'a> {
     use crate::workspace::Zone;
     if app.dragged().is_none() {
         return space::horizontal().into();
@@ -132,7 +135,7 @@ const TAB_H: f32 = 34.0;
 /// A group's title bar: its tab strip and the shown session's header.
 fn group_head<'a>(
     app: &'a App,
-    pane: iced::widget::pane_grid::Pane,
+    pane: At,
     grp: &'a crate::workspace::Group,
     focused: bool,
 ) -> El<'a> {
@@ -161,7 +164,7 @@ const STRIP: crate::strip::Metrics = crate::strip::Metrics {
 /// hidden (a click brings the next one forward), the wheel slides the window.
 fn tab_strip<'a>(
     app: &'a App,
-    pane: iced::widget::pane_grid::Pane,
+    pane: At,
     grp: &'a crate::workspace::Group,
     focused: bool,
     width: f32,
@@ -271,7 +274,7 @@ fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
 /// One tab: the session's state mark, its name, a close button on the shown one.
 fn group_tab<'a>(
     app: &'a App,
-    pane: iced::widget::pane_grid::Pane,
+    pane: At,
     i: usize,
     key: &'a SessionKey,
     on: bool,
@@ -358,7 +361,7 @@ fn group_tab<'a>(
 }
 
 /// A tab's right-click menu: keep a preview, close it, the others, or the whole group.
-fn tab_menu<'a>(app: &App, pane: iced::widget::pane_grid::Pane, i: usize, preview: bool) -> El<'a> {
+fn tab_menu<'a>(app: &App, pane: At, i: usize, preview: bool) -> El<'a> {
     let item = |l: &str, m: Msg| -> El<'a> {
         components::area(
             container(t(l.to_string(), T_BODY, FG)).padding([SP1, SP2]),
@@ -368,7 +371,7 @@ fn tab_menu<'a>(app: &App, pane: iced::widget::pane_grid::Pane, i: usize, previe
         .width(Length::Fill)
         .into()
     };
-    let mut c = iced::widget::column![].width(192).spacing(1);
+    let mut c = iced::widget::column![].width(224).spacing(1);
     if preview {
         c = c.push(item("Keep open", Msg::Pane(PaneMsg::PinTab(pane, i))));
     }
@@ -377,9 +380,13 @@ fn tab_menu<'a>(app: &App, pane: iced::widget::pane_grid::Pane, i: usize, previe
             "Close others",
             Msg::Pane(PaneMsg::CloseOthers(pane, i)),
         ))
-        .push(item("Close all", Msg::Pane(PaneMsg::CloseGroup(pane))));
+        .push(item("Close all", Msg::Pane(PaneMsg::CloseGroup(pane))))
+        .push(item(
+            "Move group to a new window",
+            Msg::Pane(PaneMsg::ToNewWindow(pane)),
+        ));
     // the tab's moves (`arrange::commands`): to the other groups, or a new one
-    let panes = app.ws.panes();
+    let panes = app.ws.panes_in(pane.win);
     let here = panes.iter().position(|p| *p == pane).unwrap_or(0);
     let moves = crate::arrange::commands(panes.len(), here)
         .into_iter()
