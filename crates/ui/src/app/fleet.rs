@@ -516,6 +516,9 @@ impl App {
                 return iced::widget::operation::focus(NEW_INPUT);
             }
             FleetMsg::NewFilter(f) => {
+                if let (Some(a), _) = self.split_new_query(&f) {
+                    self.new_agent = a;
+                }
                 if let Some(Dialog::NewSession { filter, sel, .. }) = &mut self.fl.dialog {
                     *filter = f;
                     *sel = 0;
@@ -1135,8 +1138,21 @@ impl App {
 
     /// "project on node" rows of the new-session dialog: this machine first, then the nodes;
     /// `filter` matches the project name, its path or the node.
+    /// Splits a leading agent name off the new-session query: `agy foo` → (`agy`, `foo`).
+    pub fn split_new_query<'a>(&self, filter: &'a str) -> (Option<String>, &'a str) {
+        let (word, rest) = filter.split_once(' ').unwrap_or((filter, ""));
+        let agent = self
+            .new_session_agents()
+            .into_iter()
+            .find(|a| a.eq_ignore_ascii_case(word));
+        match agent {
+            Some(a) => (Some(a), rest.trim_start()),
+            None => (None, filter),
+        }
+    }
+
     pub fn new_session_rows(&self, filter: &str) -> Vec<Where> {
-        let q = filter.to_lowercase();
+        let q = self.split_new_query(filter).1.to_lowercase();
         let mut out = Vec::new();
         for node in self.node_ids() {
             let (host, live) = (self.node_host(&node), self.node_live(&node));
@@ -1427,6 +1443,14 @@ mod tests {
         app.new_agent = "opencode".into();
         assert_eq!(app.setup_rows().len(), 1);
         assert_eq!(app.handle_fleet(FleetMsg::NewCycle(-1)).units(), 1);
+        app.new_agent = "claude".into();
+        // a leading agent name picks the agent; the rest searches projects
+        let _ = app.handle_fleet(FleetMsg::NewFilter("opencode al".into()));
+        assert_eq!(app.new_agent, "opencode");
+        assert_eq!(app.new_session_rows("opencode al").len(), 1);
+        assert_eq!(app.new_session_rows("opencode zz").len(), 0);
+        let _ = app.handle_fleet(FleetMsg::NewFilter("alp".into()));
+        assert_eq!(app.new_agent, "opencode", "a project query keeps the agent");
         app.new_agent = "claude".into();
         let _ = app.handle_fleet(FleetMsg::NewSetup(false));
         assert!(matches!(
