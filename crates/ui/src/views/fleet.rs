@@ -393,6 +393,15 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
     let open_shell = Msg::Fleet(FleetMsg::Shell(app.node_target(id)));
     let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
         .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
+    let add_proj_msg = Msg::Fleet(FleetMsg::ProjectsOpenForNode(id.clone()));
+    let add_proj = btn(
+        "Add project",
+        Kind::Normal,
+        false,
+        None,
+        add_proj_msg.clone(),
+    )
+    .on_press_maybe((lk.live || id.is_local()).then_some(add_proj_msg));
     // the node's work mode: its daemon runs sessions, or all are stopped until resumed
     let halted = app.node_halted(id);
     let mode = btn(
@@ -418,6 +427,7 @@ pub(super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> {
         sessions_chip(halted),
         id_text(sub),
         space::horizontal(),
+        add_proj,
         mode,
         shell,
         more,
@@ -1334,6 +1344,10 @@ pub fn toast(app: &App) -> Option<El<'_>> {
 
 /// Width of the two-step Projects dialog (matches `new_session`).
 const PROJECTS_DIALOG_W: f32 = 560.0;
+/// Cap on the project list height so actions and footer stay on screen with multiple nodes.
+const PROJECTS_LIST_MAX_H: f32 = 320.0;
+/// Cap on the inline remote folder browser list.
+const REMOTE_BROWSER_MAX_H: f32 = 180.0;
 
 fn folder_btn<'a>(label_text: &str, msg: Msg) -> El<'a> {
     iced::widget::button(
@@ -1369,7 +1383,7 @@ fn projects_dialog<'a>(
     create: Option<&'a NewProjectForm>,
 ) -> El<'a> {
     if let Some(form) = create {
-        return projects_create(form);
+        return projects_create(app, form);
     }
     let f = Msg::Fleet;
     let rows = app.project_dialog_rows(filter);
@@ -1439,10 +1453,22 @@ fn projects_dialog<'a>(
             Msg::Session(SessionMsg::PinProject(c.key())),
         )
         .into();
+        let title: El = if app.has_fleet() {
+            row![
+                semi(c.name.clone(), T_BODY, FG),
+                t("on", T_BODY, FG_3),
+                t(app.node_host(&c.node), T_BODY, FG_2).font(MONO),
+            ]
+            .spacing(SP_S)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            semi(c.name.clone(), T_BODY, FG).into()
+        };
         list.push(pick_row(
             star,
-            semi(c.name.clone(), T_BODY, FG).into(),
-            id_text(tilde(&c.path)).into(),
+            title,
+            id_text(tilde_remote(&c.path, &c.node)).into(),
             right.into(),
             i == sel,
             Some(f(FleetMsg::ProjectsPick(i))),
@@ -1484,12 +1510,19 @@ fn projects_dialog<'a>(
     ]
     .align_y(Alignment::Center);
 
+    let list_el: El = if list.len() > 6 {
+        container(components::scroll(components::boxed_list(list)))
+            .height(PROJECTS_LIST_MAX_H)
+            .into()
+    } else {
+        components::boxed_list(list)
+    };
     let body = column![
         input("Filter projects…", filter, false)
             .id(PROJECTS_INPUT)
             .on_input(|s| Msg::Fleet(FleetMsg::ProjectsFilter(s)))
             .on_submit(f(FleetMsg::Enter)),
-        components::boxed_list(list),
+        list_el,
         actions,
     ]
     .spacing(SP3);
@@ -1519,8 +1552,9 @@ fn projects_dialog<'a>(
     )
 }
 
-/// Step 2 of the Projects dialog: create a new local folder, optional `git init`, and open it.
-fn projects_create(form: &NewProjectForm) -> El<'_> {
+/// Step 2 of the Projects dialog: create a new folder (local or remote), optional `git init`,
+/// and open it; remote nodes also have an inline folder browser (`Request::ListDirs`).
+fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<'a> {
     let f = Msg::Fleet;
     let back = iced::widget::button(
         row![t("‹", T_TITLE, FG_3), semi("All projects", T_BODY, FG_2)]
@@ -1531,7 +1565,7 @@ fn projects_create(form: &NewProjectForm) -> El<'_> {
     .style(|_, _| iced::widget::button::Style::default())
     .on_press(f(FleetMsg::ProjectsCreateStep(false)));
 
-    let parent_shown = tilde(&form.parent);
+    let parent_shown = tilde_remote(&form.parent, &form.node);
     let mut name_col = column![input("my-service", &form.name, false)
         .id(PROJECT_NAME_INPUT)
         .on_input(|s| Msg::Fleet(FleetMsg::ProjectName(s)))
@@ -1544,7 +1578,31 @@ fn projects_create(form: &NewProjectForm) -> El<'_> {
             name_col.push(t(format!("→ {base}/{}", form.name.trim()), T_META, FG_3).font(MONO));
     }
 
-    let mut card = column![
+    let mut card = column![].spacing(SP3);
+    if app.has_fleet() {
+        let opts: Vec<(String, bool, Msg)> = app
+            .node_ids()
+            .into_iter()
+            .filter(|id| id.is_local() || app.node_live(id))
+            .map(|id| {
+                let label = app.node_host(&id);
+                let on = id == form.node;
+                (label, on, f(FleetMsg::ProjectNode(id)))
+            })
+            .collect();
+        if opts.len() > 1 {
+            card = card.push(
+                row![
+                    container(semi("Node", T_META, FG)).width(SETUP_LABEL_W),
+                    components::seg(opts),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    card = card.push(
         row![
             container(semi("Location", T_META, FG)).width(SETUP_LABEL_W),
             input("~/projects", &parent_shown, true)
@@ -1554,40 +1612,139 @@ fn projects_create(form: &NewProjectForm) -> El<'_> {
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),
-        row![
-            container(semi("Name", T_META, FG_3)).width(SETUP_LABEL_W),
-            name_col,
+    );
+
+    if let Some(b) = &form.browser {
+        let mut brow_head = row![
+            t(tilde_remote(&b.path, &form.node), T_META, FG_2).font(MONO),
+            space::horizontal(),
         ]
         .spacing(SP2)
-        .align_y(Alignment::Start),
-        row![
-            container(semi("Description", T_META, FG_3)).width(SETUP_LABEL_W),
-            input("Optional short note", &form.desc, false)
-                .on_input(|s| Msg::Fleet(FleetMsg::ProjectDesc(s)))
-                .on_submit(f(FleetMsg::ProjectCreateSubmit))
-                .width(Length::Fill),
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center),
-        row![
-            container(semi("Git repo", T_META, FG_3)).width(SETUP_LABEL_W),
-            components::seg(vec![
-                (
-                    "Init git".into(),
-                    form.init_git,
-                    f(FleetMsg::ProjectInitGit(true))
-                ),
-                (
-                    "None".into(),
-                    !form.init_git,
-                    f(FleetMsg::ProjectInitGit(false))
-                ),
-            ]),
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(SP3);
+        .align_y(Alignment::Center);
+        if let Some(up) = &b.parent {
+            brow_head = brow_head.push(btn(
+                "Up",
+                Kind::Quiet,
+                true,
+                None,
+                f(FleetMsg::ProjectRemoteBrowse(up.clone())),
+            ));
+        }
+        brow_head = brow_head.push(btn(
+            "Close",
+            Kind::Quiet,
+            true,
+            None,
+            f(FleetMsg::ProjectRemoteClose),
+        ));
+
+        let mut brow_col = column![brow_head].spacing(SP2);
+        if let Some(err) = &b.error {
+            brow_col = brow_col.push(node_word(err.clone(), NodeTone::Err));
+        } else if b.loading && b.dirs.is_empty() {
+            brow_col = brow_col.push(t("Loading folders…", T_META, FG_3));
+        } else {
+            let mut dir_rows: Vec<El> = Vec::new();
+            let base = b.path.trim_end_matches('/');
+            for d in &b.dirs {
+                let next = if base.is_empty() {
+                    format!("/{d}")
+                } else {
+                    format!("{base}/{d}")
+                };
+                dir_rows.push(
+                    area(
+                        row![
+                            components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, FG_3),
+                            t(d.clone(), T_BODY, FG),
+                        ]
+                        .spacing(SP2)
+                        .align_y(Alignment::Center)
+                        .padding([SP1, SP2]),
+                        false,
+                        f(FleetMsg::ProjectRemoteBrowse(next)),
+                    )
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+            if dir_rows.is_empty() {
+                dir_rows.push(
+                    container(t("No subfolders here", T_META, FG_3))
+                        .padding(SP2)
+                        .into(),
+                );
+            }
+            let dirs_el: El = if dir_rows.len() > 5 {
+                container(components::scroll(components::boxed_list(dir_rows)))
+                    .height(REMOTE_BROWSER_MAX_H)
+                    .into()
+            } else {
+                components::boxed_list(dir_rows)
+            };
+            brow_col = brow_col.push(dirs_el);
+            brow_col = brow_col.push(
+                row![
+                    btn(
+                        "Use as parent",
+                        Kind::Normal,
+                        true,
+                        None,
+                        f(FleetMsg::ProjectRemotePickParent(b.path.clone())),
+                    ),
+                    btn(
+                        "Open as project",
+                        Kind::Quiet,
+                        true,
+                        None,
+                        f(FleetMsg::ProjectRemoteOpenFolder(b.path.clone())),
+                    ),
+                ]
+                .spacing(SP2),
+            );
+        }
+        card = card.push(boxed(brow_col, RAISED, LINE_2, R_M).padding(SP2));
+    }
+
+    card = card
+        .push(
+            row![
+                container(semi("Name", T_META, FG_3)).width(SETUP_LABEL_W),
+                name_col,
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Start),
+        )
+        .push(
+            row![
+                container(semi("Description", T_META, FG_3)).width(SETUP_LABEL_W),
+                input("Optional short note", &form.desc, false)
+                    .on_input(|s| Msg::Fleet(FleetMsg::ProjectDesc(s)))
+                    .on_submit(f(FleetMsg::ProjectCreateSubmit))
+                    .width(Length::Fill),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        )
+        .push(
+            row![
+                container(semi("Git repo", T_META, FG_3)).width(SETUP_LABEL_W),
+                components::seg(vec![
+                    (
+                        "Init git".into(),
+                        form.init_git,
+                        f(FleetMsg::ProjectInitGit(true))
+                    ),
+                    (
+                        "None".into(),
+                        !form.init_git,
+                        f(FleetMsg::ProjectInitGit(false))
+                    ),
+                ]),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        );
 
     if let Some(err) = &form.error {
         card = card.push(node_word(err.clone(), NodeTone::Err));
