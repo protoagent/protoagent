@@ -118,12 +118,14 @@ kind = "agy"
 db = "{agy_db}"
 "#;
 
-/// OpenAI Codex CLI. Its session id is not known at launch, so nothing to resume.
+/// OpenAI Codex CLI. Its session id is not known at launch: a conversation resumes once its
+/// id is linked with `protoagent set-id`.
+// shortcut: the id is linked by hand; detect it when the PTY runner can identify the thread.
 pub const CODEX_TOML: &str = r#"
 name = "codex"
 description = "OpenAI Codex CLI"
 launch = "codex"
-resume = ""
+resume = "codex resume {session_id}"
 
 [detect]
 kind = "none"

@@ -102,6 +102,27 @@ Arch: `sudo pacman -S base-devel git curl libxkbcommon wayland`.
 - **Демон** поднимается сам при первом обращении; после обновления бинарей окно
   предложит перезапустить его (сессии продолжатся через resume).
 
+### OpenAI Codex через ChatGPT
+
+Профилю `codex` нужен установленный Codex CLI в `PATH`. Вход через аккаунт ChatGPT
+выполняется командой `codex login`. Проверить текущий вход можно через `codex login status`.
+
+В окне выберите `codex` при создании сессии. Для запуска из терминала выполните
+в папке проекта следующие команды.
+
+```sh
+protoagent init
+protoagent new -a codex -n chatgpt
+```
+
+Чтобы тот же разговор открывался и после остановки Codex, возьмите его ID из `/status`
+и один раз привяжите его к заданию.
+
+```sh
+protoagent set-id chatgpt <id-сессии-Codex>
+protoagent open chatgpt
+```
+
 ### macOS
 
 ```sh
