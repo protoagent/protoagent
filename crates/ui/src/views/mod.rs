@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub(crate) mod adapt;
 pub(crate) mod feed;
+pub(crate) mod files;
 mod fleet;
 mod header;
 mod history;
@@ -110,11 +111,30 @@ pub fn shell(app: &App) -> El<'_> {
     } else {
         column![].into()
     };
-    let mut work = Row::new().height(Length::Fill).push(
-        container(column![notice, center])
-            .width(Length::Fill)
-            .height(Length::Fill),
-    );
+    let mut work = Row::new().height(Length::Fill);
+    match app.files.dock {
+        crate::app::FilesDock::Split => {
+            work = work.push(files::panel(app)).push(files_drag_handle()).push(
+                container(column![notice, center])
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
+        }
+        crate::app::FilesDock::Full => {
+            work = work.push(
+                container(column![notice, files::panel(app)])
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
+        }
+        crate::app::FilesDock::Closed => {
+            work = work.push(
+                container(column![notice, center])
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
+        }
+    }
     // Settings, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6).
     // On Today, hide the empty inspector until a session is selected.
     // On Project, the inspector belongs only to Sessions (SYSTEM.md §6).
@@ -143,7 +163,7 @@ pub fn shell(app: &App) -> El<'_> {
     // обёртка постоянна (дерево виджетов не меняется); движение слушаем только во время перетаскивания
     let mut main =
         iced::widget::mouse_area(main).on_release(Msg::Layout(LayoutMsg::PanelDrag(None)));
-    if app.layout.panel_drag.is_some() {
+    if app.layout.panel_drag.is_some() || app.layout.files_drag {
         main = main
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_move(|p| Msg::Layout(LayoutMsg::Resize(p)));
@@ -157,7 +177,12 @@ pub fn shell(app: &App) -> El<'_> {
             ..Default::default()
         });
     // always stacked: the tree stays the same when a drag starts (the terminals keep state)
-    iced::widget::stack![shell, terminal::drag_ghost(app)].into()
+    iced::widget::stack![
+        shell,
+        terminal::drag_ghost(app),
+        files::file_drag_ghost(app)
+    ]
+    .into()
 }
 
 /// An OS window a group was moved to (`app::windows`): its groups on the window frame, and the
@@ -192,6 +217,18 @@ fn drag_handle<'a>(left: bool) -> El<'a> {
     )
     .interaction(iced::mouse::Interaction::ResizingHorizontally)
     .on_press(Msg::Layout(LayoutMsg::PanelDrag(Some(left))))
+    .into()
+}
+
+/// Resize handle between the docked file browser and the workspace center.
+fn files_drag_handle<'a>() -> El<'a> {
+    iced::widget::mouse_area(
+        container(components::vline())
+            .center_x(5)
+            .height(Length::Fill),
+    )
+    .interaction(iced::mouse::Interaction::ResizingHorizontally)
+    .on_press(Msg::Layout(LayoutMsg::FilesDrag(true)))
     .into()
 }
 

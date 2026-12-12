@@ -38,6 +38,13 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             .interaction(iced::mouse::Interaction::Pointer),
         space::horizontal(),
         btn(
+            "Files",
+            Kind::Quiet,
+            false,
+            None,
+            Msg::Files(crate::FilesMsg::OpenAt(p.node.clone(), p.path.clone()))
+        ),
+        btn(
             "Open folder",
             Kind::Quiet,
             false,

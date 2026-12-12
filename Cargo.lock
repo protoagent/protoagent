@@ -3522,6 +3522,7 @@ dependencies = [
  "serde",
  "serde_json",
  "swash",
+ "thiserror 1.0.69",
  "tokio",
  "ttf-parser",
 ]

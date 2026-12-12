@@ -154,6 +154,34 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     crate::spawn_detached(std::process::Command::new("xdg-open").arg(url))
 }
 
+/// Opens a local file or directory with its default application.
+pub fn open_path(path: &str) -> std::io::Result<()> {
+    crate::spawn_detached(std::process::Command::new("xdg-open").arg(path))
+}
+
+/// Reveals a local file or directory in the desktop file manager via Freedesktop FileManager1,
+/// falling back to opening its parent directory with `xdg-open`.
+pub fn reveal_path(path: &str) -> std::io::Result<()> {
+    let uri = format!("file://{path}");
+    let dbus = crate::spawn_detached(std::process::Command::new("dbus-send").args([
+        "--session",
+        "--dest=org.freedesktop.FileManager1",
+        "--type=method_call",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems",
+        &format!("array:string:{uri}"),
+        "string:",
+    ]));
+    if dbus.is_ok() {
+        return Ok(());
+    }
+    let parent = std::path::Path::new(path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or(path);
+    crate::spawn_detached(std::process::Command::new("xdg-open").arg(parent))
+}
+
 /// Desktop notification; no notification daemon or no `notify-send` just means no popup.
 pub fn notify(summary: &str) {
     let _ = crate::spawn_detached(

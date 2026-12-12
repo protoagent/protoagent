@@ -322,6 +322,7 @@ impl App {
             }
             Action::OpenSettings => Some(Msg::Modal(ModalMsg::OpenSettings)),
             Action::ToggleRail => Some(Msg::Layout(LayoutMsg::ToggleRail)),
+            Action::ToggleFiles => Some(Msg::Files(FilesMsg::Toggle)),
             Action::SplitRight => Some(Msg::Pane(PaneMsg::Split(Axis::Vertical))),
             Action::SplitDown => Some(Msg::Pane(PaneMsg::Split(Axis::Horizontal))),
             Action::ClosePane => Some(Msg::Pane(PaneMsg::Close(None))),
@@ -388,6 +389,15 @@ impl App {
         // Settings is capturing a chord: the press is the chord, no app key fires
         if let Some(r) = self.rebinding {
             return self.capture(r, &key, &typed, m, latin.as_ref());
+        }
+        if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
+            return Task::done(Msg::Files(FilesMsg::CancelDrag));
+        }
+        // Full-width file browser owns navigation keys (Split mode keeps keys on the terminal)
+        if self.files.dock == crate::app::FilesDock::Full && self.modal.is_none() {
+            if let Some(m) = files_full_key(self, &key, m) {
+                return Task::done(m);
+            }
         }
         if self.palette.open {
             return match key {
@@ -528,6 +538,45 @@ fn option_key(
         }
         Key::Character(_) if m.alt() => (typed, m.difference(keyboard::Modifiers::ALT)),
         _ => (typed, m),
+    }
+}
+
+/// Navigation keys owned by the file browser when open in `FilesDock::Full`.
+fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
+    let cmd = m.command() || m.control();
+    if cmd && !m.alt() && !m.shift() {
+        return match key {
+            Key::Character(c) if c.eq_ignore_ascii_case("c") => app
+                .files
+                .model
+                .selection
+                .iter()
+                .next()
+                .cloned()
+                .map(|p| Msg::Files(FilesMsg::CopyPath(p))),
+            Key::Character(c) if c.eq_ignore_ascii_case("r") => Some(Msg::Files(FilesMsg::Refresh)),
+            _ => None,
+        };
+    }
+    if m.control() || m.command() || m.alt() {
+        return None;
+    }
+    match key {
+        Key::Named(Named::ArrowDown) => Some(Msg::Files(FilesMsg::Step(1))),
+        Key::Named(Named::ArrowUp) => Some(Msg::Files(FilesMsg::Step(-1))),
+        Key::Named(Named::Enter) => Some(Msg::Files(FilesMsg::OpenSelected)),
+        Key::Named(Named::Backspace) => Some(Msg::Files(FilesMsg::Up)),
+        Key::Named(Named::F5) => Some(Msg::Files(FilesMsg::Refresh)),
+        Key::Named(Named::Escape) => {
+            if app.files.inline.is_some() {
+                Some(Msg::Files(FilesMsg::InlineCancel))
+            } else if app.files.menu.is_some() {
+                Some(Msg::Files(FilesMsg::Menu(None)))
+            } else {
+                Some(Msg::Files(FilesMsg::SetDock(crate::app::FilesDock::Split)))
+            }
+        }
+        _ => None,
     }
 }
 
