@@ -70,6 +70,10 @@ pub enum FleetMsg {
     NewFilter(String),
     NewPick(usize),
     NewStart,
+    /// Tab / Esc in the new-session dialog: to the setup step and back
+    NewSetup(bool),
+    /// ←→ on the new-session setup step: the focused row's next or previous option
+    NewCycle(i32),
     /// ↑↓ in a dialog
     Move(i32),
     /// Enter in a dialog
@@ -85,8 +89,24 @@ pub enum FleetMsg {
 pub enum Dialog {
     Add(AddNode),
     Remove(NodeId),
-    NewSession { filter: String, sel: usize },
+    /// `setup`: the second step is open, with its focused row (`App::setup_rows`)
+    NewSession {
+        filter: String,
+        sel: usize,
+        setup: Option<usize>,
+    },
 }
+
+/// One row of the new-session setup step: its title, the options with what each one sends,
+/// and which one is on.
+pub struct SetupRow {
+    pub title: &'static str,
+    pub opts: Vec<(String, Msg)>,
+    pub cur: usize,
+}
+
+/// The agents of the new-session dialog, in this order; others follow by name.
+const AGENT_ORDER: [&str; 5] = ["claude", "agy", "codex", "opencode", "shell"];
 
 #[derive(Debug, Clone, Default)]
 pub struct AddNode {
@@ -433,11 +453,12 @@ impl App {
                 self.fl.dialog = Some(Dialog::NewSession {
                     filter: String::new(),
                     sel,
+                    setup: None,
                 });
                 return iced::widget::operation::focus(NEW_INPUT);
             }
             FleetMsg::NewFilter(f) => {
-                if let Some(Dialog::NewSession { filter, sel }) = &mut self.fl.dialog {
+                if let Some(Dialog::NewSession { filter, sel, .. }) = &mut self.fl.dialog {
                     *filter = f;
                     *sel = 0;
                 }
@@ -448,7 +469,7 @@ impl App {
                 }
             }
             FleetMsg::NewStart => {
-                let Some(Dialog::NewSession { filter, sel }) = &self.fl.dialog else {
+                let Some(Dialog::NewSession { filter, sel, .. }) = &self.fl.dialog else {
                     return Task::none();
                 };
                 let rows = self.new_session_rows(filter);
@@ -462,6 +483,38 @@ impl App {
                 self.fl.dialog = None;
                 return Task::done(msg);
             }
+            FleetMsg::NewSetup(open) => {
+                let live = self.new_session_pick().is_some();
+                if let Some(Dialog::NewSession { setup, .. }) = &mut self.fl.dialog {
+                    match (open, setup.is_some()) {
+                        (true, false) if live => *setup = Some(0),
+                        (false, true) => {
+                            *setup = None;
+                            return iced::widget::operation::focus(NEW_INPUT);
+                        }
+                        (false, false) => self.fl.dialog = None,
+                        _ => {}
+                    }
+                }
+            }
+            FleetMsg::NewCycle(d) => {
+                let Some(Dialog::NewSession {
+                    setup: Some(at), ..
+                }) = self.fl.dialog
+                else {
+                    return Task::none();
+                };
+                let mut rows = self.setup_rows();
+                // a narrower agent picked with the mouse leaves `at` past its rows
+                let at = at.min(rows.len() - 1);
+                if let Some(row) = rows.get_mut(at) {
+                    let to = (row.cur as i32 + d).clamp(0, row.opts.len() as i32 - 1) as usize;
+                    if to != row.cur {
+                        let msg = row.opts.swap_remove(to).1;
+                        return Task::done(msg);
+                    }
+                }
+            }
             FleetMsg::Move(d) => match &self.fl.dialog {
                 Some(Dialog::Add(a)) => {
                     let n = a.suggestions.len() as i32;
@@ -474,7 +527,16 @@ impl App {
                         }
                     }
                 }
-                Some(Dialog::NewSession { filter, sel }) => {
+                Some(Dialog::NewSession {
+                    setup: Some(at), ..
+                }) => {
+                    let n = self.setup_rows().len() as i32;
+                    let to = ((*at as i32).min(n - 1) + d).clamp(0, n - 1) as usize;
+                    if let Some(Dialog::NewSession { setup, .. }) = &mut self.fl.dialog {
+                        *setup = Some(to);
+                    }
+                }
+                Some(Dialog::NewSession { filter, sel, .. }) => {
                     // unreachable nodes stay visible but are skipped
                     let live: Vec<usize> = (self.new_session_rows(filter).iter().enumerate())
                         .filter(|(_, w)| w.live)
@@ -531,6 +593,88 @@ impl App {
     /// `host` is a node already (the add dialog greys it out).
     pub fn is_node(&self, host: &str) -> bool {
         self.fl.fleet.nodes.iter().any(|v| v.node.host == host)
+    }
+
+    /// The live "project on node" row the new-session dialog points at.
+    pub fn new_session_pick(&self) -> Option<Where> {
+        let Some(Dialog::NewSession { filter, sel, .. }) = &self.fl.dialog else {
+            return None;
+        };
+        self.new_session_rows(filter)
+            .into_iter()
+            .nth(*sel)
+            .filter(|w| w.live)
+    }
+
+    /// The pickable agents of every project, and the current one, in `AGENT_ORDER`.
+    pub fn new_session_agents(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .states
+            .values()
+            .flat_map(|p| {
+                p.profiles
+                    .iter()
+                    .filter(|x| x.pickable)
+                    .map(|x| x.name.clone())
+            })
+            .chain([self.new_agent.clone()])
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let rank = |n: &String| {
+            AGENT_ORDER
+                .iter()
+                .position(|x| x == n)
+                .unwrap_or(usize::MAX)
+        };
+        names.sort_by_key(|n| (rank(n), n.clone()));
+        names
+    }
+
+    /// Rows of the setup step: the agent, the launch settings it takes, and the view.
+    pub fn setup_rows(&self) -> Vec<SetupRow> {
+        let agents = self.new_session_agents();
+        let mut rows = vec![SetupRow {
+            title: "Agent",
+            cur: agents
+                .iter()
+                .position(|a| *a == self.new_agent)
+                .unwrap_or(0),
+            opts: agents
+                .into_iter()
+                .map(|a| (a.clone(), Msg::View(ViewMsg::SetAgent(a))))
+                .collect(),
+        }];
+        let set = |o| Msg::View(ViewMsg::SetLaunch(o));
+        for f in crate::modal::launch_fields(
+            &self.new_agent,
+            &self.launch,
+            &self.agy_models,
+            &self.agy_custom_agents,
+        ) {
+            rows.push(SetupRow {
+                title: f.title,
+                cur: f.cur,
+                opts: f.opts.into_iter().map(|(l, o)| (l, set(o))).collect(),
+            });
+        }
+        if persist::agent_caps(&self.new_agent).headless {
+            let view = |headless| {
+                set(persist::LaunchOpts {
+                    headless,
+                    ..self.launch.clone()
+                })
+            };
+            rows.push(SetupRow {
+                title: "View",
+                cur: usize::from(self.launch.headless),
+                opts: vec![
+                    ("Terminal".into(), view(false)),
+                    ("Feed".into(), view(true)),
+                ],
+            });
+        }
+        rows
     }
 
     /// "project on node" rows of the new-session dialog: this machine first, then the nodes;
@@ -637,6 +781,7 @@ mod tests {
         app.fl.dialog = Some(Dialog::NewSession {
             filter: String::new(),
             sel: 0,
+            setup: None,
         });
         let _ = app.handle_fleet(FleetMsg::Move(1));
         assert!(matches!(
@@ -647,9 +792,63 @@ mod tests {
         app.fl.dialog = Some(Dialog::NewSession {
             filter: String::new(),
             sel: 1,
+            setup: None,
         });
         let _ = app.handle_fleet(FleetMsg::NewStart);
         assert!(app.fl.dialog.is_some());
+    }
+
+    /// Tab opens the setup step, ↓ and → change the focused setting, Esc goes back, then closes.
+    #[test]
+    fn new_session_setup_keys() {
+        let mut app = App::default();
+        app.local_node().ok = true;
+        app.local_node().home.cards = vec![card(&NodeId::local(), "/a", "alpha")];
+        app.new_agent = "claude".into();
+        app.launch.effort = String::new();
+        app.fl.dialog = Some(Dialog::NewSession {
+            filter: String::new(),
+            sel: 0,
+            setup: None,
+        });
+        let _ = app.handle_fleet(FleetMsg::NewSetup(true));
+        let titles: Vec<_> = app.setup_rows().iter().map(|r| r.title).collect();
+        assert_eq!(titles, ["Agent", "Model", "Effort", "Permissions", "View"]);
+        let _ = app.handle_fleet(FleetMsg::Move(2));
+        assert!(matches!(
+            app.fl.dialog,
+            Some(Dialog::NewSession { setup: Some(2), .. })
+        ));
+        let task = app.handle_fleet(FleetMsg::NewCycle(1));
+        assert_eq!(task.units(), 1, "sends the next effort");
+        let rows = app.setup_rows();
+        let Msg::View(ViewMsg::SetLaunch(o)) = &rows[2].opts[1].1 else {
+            panic!("effort options set the launch settings");
+        };
+        assert_eq!(o.effort, "low");
+        // a narrower agent picked with the mouse: the arrows act on its last row, the agent
+        let profile = |name: &str| data::ProfileInfo {
+            name: name.into(),
+            mem_max: None,
+            detects: true,
+            forks: false,
+            pickable: true,
+        };
+        app.states
+            .entry(ProjectKey::local("/a"))
+            .or_default()
+            .profiles = vec![profile("claude"), profile("opencode")];
+        app.new_agent = "opencode".into();
+        assert_eq!(app.setup_rows().len(), 1);
+        assert_eq!(app.handle_fleet(FleetMsg::NewCycle(-1)).units(), 1);
+        app.new_agent = "claude".into();
+        let _ = app.handle_fleet(FleetMsg::NewSetup(false));
+        assert!(matches!(
+            app.fl.dialog,
+            Some(Dialog::NewSession { setup: None, .. })
+        ));
+        let _ = app.handle_fleet(FleetMsg::NewSetup(false));
+        assert!(app.fl.dialog.is_none());
     }
 
     #[test]

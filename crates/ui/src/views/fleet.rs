@@ -9,7 +9,7 @@ use components::{
     area, boxed, btn, gauge, hline, kbd, label, node_mark, node_word, notice, semi, session_row,
     step, t, Kind, NodeTone, Part, RowCtx, Var,
 };
-use iced::widget::{column, mouse_area, opaque, pick_list, text_input};
+use iced::widget::{column, mouse_area, opaque, text_input};
 use protoagent_core::client::nodes::{NodeState, Step};
 use protoagent_protocol::Machine;
 use theme::{
@@ -743,7 +743,7 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
     Some(match app.fl.dialog.as_ref()? {
         Dialog::Add(a) => add_dialog(app, a),
         Dialog::Remove(id) => remove_dialog(app, id),
-        Dialog::NewSession { filter, sel } => new_session(app, filter, *sel),
+        Dialog::NewSession { filter, sel, setup } => new_session(app, filter, *sel, *setup),
     })
 }
 
@@ -977,7 +977,10 @@ fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {
     )
 }
 
-fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
+fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize, setup: Option<usize>) -> El<'a> {
+    if let Some(at) = setup {
+        return new_session_setup(app, at);
+    }
     let f = Msg::Fleet;
     let rows = app.new_session_rows(filter);
     let mut list: Vec<El> = Vec::new();
@@ -1034,30 +1037,36 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
                 .into(),
         );
     }
-    let names: Vec<String> = app
-        .states
-        .values()
-        .flat_map(|p| {
-            p.profiles
-                .iter()
-                .filter(|x| x.pickable)
-                .map(|x| x.name.clone())
-        })
-        .chain([app.new_agent.clone()])
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let agent = pick_list(names, Some(app.new_agent.clone()), |a| {
-        Msg::View(ViewMsg::SetAgent(a))
-    })
-    .text_size(T_BODY)
-    .padding([SP_S, SP3])
-    .width(132)
-    .style(|_, s| components::picker_style(s));
     let mut lsum = Row::new().spacing(SP1);
     for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
         lsum = lsum.push(pill(l, risk));
     }
+    let agent = row![
+        components::ag(&app.new_agent),
+        t(app.new_agent.clone(), T_BODY, FG),
+    ]
+    .spacing(SP1)
+    .align_y(Alignment::Center);
+    let settings = iced::widget::button(
+        row![agent, lsum, t("Settings ›", T_META, FG_3)]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2])
+    .style(|_, s| iced::widget::button::Style {
+        background: matches!(s, iced::widget::button::Status::Hovered)
+            .then_some(iced::Background::Color(theme::HOVER)),
+        border: iced::Border {
+            radius: theme::R_S.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .on_press_maybe(
+        rows.get(sel)
+            .filter(|w| w.live)
+            .map(|_| f(FleetMsg::NewSetup(true))),
+    );
     let body = column![
         input("Filter projects and nodes", filter, false)
             .id(NEW_INPUT)
@@ -1065,22 +1074,107 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
             .on_submit(f(FleetMsg::Enter)),
         // shortcut: no scroll, the list grows with the projects; a scrollable here fills the window
         components::boxed_list(list),
-        row![agent, lsum].spacing(SP2).align_y(Alignment::Center),
+        settings,
     ]
     .spacing(SP3);
     let pick = rows.get(sel).filter(|w| w.live);
-    let start = btn(
-        &pick.map_or_else(|| "Start".to_string(), |w| format!("Start on {}", w.host)),
+    let foot = row![
+        hints(&[("↑↓", "where"), ("Tab", "settings")]),
+        space::horizontal(),
+        start_btn(pick.map(|w| w.host.as_str()))
+    ]
+    .align_y(Alignment::Center);
+    frame("New session".into(), true, body.into(), foot.into(), 560.0)
+}
+
+/// The new-session dialog's Start button; `host` is the picked live row's.
+fn start_btn<'a>(host: Option<&str>) -> El<'a> {
+    let f = Msg::Fleet;
+    btn(
+        &host.map_or_else(|| "Start".to_string(), |h| format!("Start on {h}")),
         Kind::Primary,
         false,
         Some("Enter"),
         f(FleetMsg::NewStart),
     )
-    .on_press_maybe(pick.map(|_| f(FleetMsg::NewStart)));
+    .on_press_maybe(host.map(|_| f(FleetMsg::NewStart)))
+    .into()
+}
+
+/// Width of the setup step's row titles.
+const SETUP_LABEL_W: f32 = 96.0;
+
+/// The second step of the new-session dialog: the agent as cards, then its settings as
+/// segmented controls; `at` is the row the arrows change.
+fn new_session_setup(app: &App, at: usize) -> El<'_> {
+    let f = Msg::Fleet;
+    let pick = app.new_session_pick();
+    let back = iced::widget::button(
+        row![
+            t("‹", T_TITLE, FG_3),
+            column![
+                row![
+                    semi(
+                        pick.as_ref().map_or(String::new(), |w| w.name.clone()),
+                        T_BODY,
+                        FG
+                    ),
+                    t("on", T_BODY, FG_3),
+                    t(
+                        pick.as_ref().map_or(String::new(), |w| w.host.clone()),
+                        T_BODY,
+                        FG_2
+                    )
+                    .font(MONO),
+                ]
+                .spacing(SP_S),
+                id_text(pick.as_ref().map_or(String::new(), |w| {
+                    tilde_remote(&w.project.path, &w.project.node)
+                })),
+            ]
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(|_, _| iced::widget::button::Style::default())
+    .on_press(f(FleetMsg::NewSetup(false)));
+    let rows = app.setup_rows();
+    let at = at.min(rows.len() - 1);
+    let mut card = column![].spacing(SP3);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i == 0 {
+            let mut cards = Row::new().spacing(SP2);
+            for (j, (name, msg)) in r.opts.into_iter().enumerate() {
+                cards = cards.push(components::agent_card(&name, j == r.cur, msg));
+            }
+            let title = semi(r.title, T_META, if i == at { FG } else { FG_3 });
+            card = card.push(column![title, cards].spacing(SP2));
+            continue;
+        }
+        let title = semi(r.title, T_META, if i == at { FG } else { FG_3 });
+        let seg = components::seg(
+            r.opts
+                .into_iter()
+                .enumerate()
+                .map(|(j, (l, m))| (l, j == r.cur, m))
+                .collect(),
+        );
+        card = card.push(
+            row![container(title).width(SETUP_LABEL_W), seg]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+        );
+    }
+    let body = column![
+        back,
+        components::boxed_list(vec![container(card).padding(SP3).into()]),
+    ]
+    .spacing(SP3);
     let foot = row![
-        hints(&[("↑↓", "where"), ("Tab", "agent")]),
+        hints(&[("↑↓", "setting"), ("←→", "change"), ("Esc", "back")]),
         space::horizontal(),
-        start
+        start_btn(pick.as_ref().map(|w| w.host.as_str()))
     ]
     .align_y(Alignment::Center);
     frame("New session".into(), true, body.into(), foot.into(), 560.0)

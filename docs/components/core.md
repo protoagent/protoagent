@@ -43,7 +43,7 @@ regex, libc; блокировка индекса — `std::fs::File::lock`
 ## Профили агентов (TOML, слои)
 
 ```
-builtin (в бинаре: claude, agy, opencode, shell, sh)
+builtin (в бинаре: claude, agy, codex, opencode, shell, sh)
   ← ~/.protoagent/agents.d/*.toml
   ← <dir>/.protoagent/agents.d/*.toml
 ```
@@ -63,7 +63,8 @@ struct Profile {
 `--model`/`--effort`, headless, OSC 7501) сосредоточены в `agent.rs` (`AgentKind` / `AgentCaps`).
 
 `agy` — Antigravity CLI (`launch = "agy"`, `resume = "agy --resume {session_id}"`, `AGY_CLI_OSC7501=on`,
-detect `agy` по `conversation_summaries.db`). `shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
+detect `agy` по `conversation_summaries.db`). `codex` — OpenAI Codex CLI (`launch = "codex"`, detect `none`:
+id разговора при запуске неизвестен, продолжить нечего); effort уходит как `-c model_reasoning_effort=<v>`. `shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
 открывает новый шелл). `sh` — только шаги-команды pipeline (`sh -c`), его не выбрать для сессии или
 роли (`profiles::pickable`).
 

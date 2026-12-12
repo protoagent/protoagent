@@ -13,6 +13,8 @@ pub const OVERLAY: Color = color(0x25, 0x25, 0x29);
 pub const HOVER: Color = white(0.045);
 /// Where a dragged tab will land (`views/terminal.rs` drop zones): neutral, like a selection.
 pub const DROP: Color = white(0.10);
+/// the picked option of a segmented control (`components::seg`)
+pub const PICKED: Color = white(0.10);
 pub const LINE: Color = white(0.06);
 pub const LINE_2: Color = white(0.105);
 /// decoration only, never text

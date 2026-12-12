@@ -105,6 +105,7 @@ actions! {
     SendCiLog = "send_ci_log",
     OpenPr = "open_pr",
     NewTerminal = "new_terminal",
+    NewSession = "new_session",
     Search = "search",
     KeySheet = "key_sheet",
     OpenSettings = "open_settings",
@@ -149,6 +150,7 @@ impl Action {
             SendCiLog => "send CI log to agent",
             OpenPr => "open",
             NewTerminal => "new terminal in this project",
+            NewSession => "new session: agent and settings",
             Search => "search",
             KeySheet => "this list",
             OpenSettings => "settings & shortcuts",
@@ -176,7 +178,7 @@ impl Action {
             OpenPeek | OpenTerminal | ToggleInspector | Close => Group::Selected,
             PickAnswer | SendReply => Group::Peek,
             Merge | Review | SendCiLog | OpenPr => Group::Pr,
-            NewTerminal | Search | KeySheet => Group::App,
+            NewTerminal | NewSession | Search | KeySheet => Group::App,
             OpenSettings | ToggleRail => Group::Window,
             SplitRight | SplitDown | ClosePane | TabNext | TabPrev | FocusLeft | FocusRight
             | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy | Paste => {
@@ -189,7 +191,7 @@ impl Action {
     pub fn ctxs(self) -> &'static [Ctx] {
         match self {
             SessionByNumber | NextNeedsMe | PrevNeedsMe | Queue | SessionPrs | ToggleInspector
-            | NewTerminal | Search => EVERYWHERE,
+            | NewTerminal | NewSession | Search => EVERYWHERE,
             SessionPrev | SessionNext | Close | KeySheet => OFF_TERMINAL,
             OpenPeek | OpenTerminal => ON_SCREEN,
             PickAnswer | SendReply => &[InPeek],
@@ -229,6 +231,7 @@ impl Action {
             SendCiLog => &["L"],
             OpenPr => &["Enter"],
             NewTerminal => &["Ctrl+T"],
+            NewSession => &["Ctrl+N"],
             Search => &["Ctrl+P"],
             KeySheet => &["?"],
             OpenSettings => &["Ctrl+,"],
@@ -1261,13 +1264,13 @@ mod tests {
         let (k, w) = Keymap::from_config(&cfg(
             "linux",
             &[
-                ("new_terminal", &["Ctrl+N", "Ctrl+Shift+T"]),
+                ("new_terminal", &["Ctrl+G", "Ctrl+Shift+T"]),
                 ("key_sheet", &[]),
             ],
         ));
         assert_eq!(w, Vec::<String>::new());
         let p = |s| Chord::parse(s).unwrap();
-        assert_eq!(k.chords(NewTerminal), [p("Ctrl+N"), p("Ctrl+Shift+T")]);
+        assert_eq!(k.chords(NewTerminal), [p("Ctrl+G"), p("Ctrl+Shift+T")]);
         assert_eq!(k.chords(KeySheet), []);
         assert_eq!(k.chords(Search), Keymap::linux().chords(Search));
         let (k, _) = Keymap::from_config(&cfg("macos", &[]));
@@ -1304,9 +1307,9 @@ mod tests {
         // two overrides on one chord: the later in the table gives way
         let (k, w) = Keymap::from_config(&cfg(
             "linux",
-            &[("new_terminal", &["Ctrl+N"]), ("toggle_rail", &["Ctrl+N"])],
+            &[("new_terminal", &["Ctrl+G"]), ("toggle_rail", &["Ctrl+G"])],
         ));
-        assert_eq!(k.chords(NewTerminal), [Chord::parse("Ctrl+N").unwrap()]);
+        assert_eq!(k.chords(NewTerminal), [Chord::parse("Ctrl+G").unwrap()]);
         assert_eq!(k.chords(ToggleRail), Keymap::linux().chords(ToggleRail));
         assert_eq!(w.len(), 1);
         assert_eq!(k.conflicts(), []);
