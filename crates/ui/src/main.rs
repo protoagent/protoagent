@@ -18,6 +18,7 @@ mod palette;
 mod persist;
 #[cfg(any(target_os = "macos", test))]
 mod shell_env;
+mod strip;
 mod termworker;
 mod views;
 mod w;
@@ -204,6 +205,8 @@ pub struct App {
     pending_split: Option<pane_grid::Axis>,
     /// a tab dragged over the groups
     pub tab_drag: app::TabDrag,
+    /// overflowing tab strips slid by the wheel, by group (`strip::Slide`)
+    pub tab_slides: std::collections::HashMap<pane_grid::Pane, strip::Slide>,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -271,6 +274,7 @@ impl Default for App {
             ws: Workspace::default(),
             pending_split: None,
             tab_drag: Default::default(),
+            tab_slides: Default::default(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),

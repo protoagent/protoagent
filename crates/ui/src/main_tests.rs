@@ -1069,7 +1069,8 @@ mod snapshots {
         check("terminal-preview", &app);
     }
 
-    /// Many tabs in a narrow group: the names shrink to share the strip.
+    /// Many tabs in a narrow group: the names shrink to share the strip, the active tab stays in
+    /// view; waiting tabs, shown or hidden, are marked.
     #[test]
     fn terminal_tabs_many() {
         let mut app = live(Screen::Home);
@@ -1085,12 +1086,32 @@ mod snapshots {
             }));
         }
         let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
-            project: p,
+            project: p.clone(),
             session: keys[5].clone(),
             axis: pane_grid::Axis::Vertical,
         }));
         for t in app.ws.terms.values_mut() {
             t.conn = termworker::Conn::Connected;
+        }
+        // a hidden tab (0) and a shown inactive one (3) wait for the user
+        if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
+            let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+            for k in [&keys[0], &keys[3]] {
+                ds.retain(|i| i.name != k.id);
+                ds.push(protoagent_protocol::SessionInfo {
+                    name: k.id.clone(),
+                    assignment_id: Some(k.id.clone()),
+                    status: protoagent_protocol::Status::Running,
+                    waiting_since: "2026-11-28T11:55:00Z".into(),
+                    idle: true,
+                    ..Default::default()
+                });
+            }
+            // the project's copy comes from the same daemon watch (`set_sessions`)
+            let ds = node.live.daemon_status.clone();
+            if let Some(st) = app.states.get_mut(&p) {
+                st.daemon_status = ds;
+            }
         }
         check("terminal-tabs-many", &app);
     }
