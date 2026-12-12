@@ -356,6 +356,42 @@ pub fn window_settings() -> iced::window::Settings {
 mod tests {
     use super::installed;
 
+    /// A daemon that reports its capabilities without `read_file` is not asked for the file:
+    /// the download falls back to `ssh cat` without a request it would reject (#625).
+    #[test]
+    fn download_skips_the_request_a_daemon_lacks() {
+        use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response};
+        let dir = std::env::temp_dir().join(format!("pa-caps-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _: Hello = read_json(&mut s).expect("hello");
+            let ack = HelloAck {
+                proto: protoagent_protocol::PROTO_VERSION,
+                server: "new".into(),
+                caps: Some(vec![protoagent_protocol::cap::LINEAR.into()]),
+            };
+            write_json(&mut s, &ack).expect("ack");
+            // any request that arrives is one the client should have skipped
+            if let Ok::<serde_json::Value, _>(req) = read_json(&mut s) {
+                let err = Response {
+                    id: req["id"].as_u64().unwrap_or(0),
+                    error: Some("read_file was asked of a daemon that lacks it".into()),
+                    ..Default::default()
+                };
+                let _ = write_json(&mut s, &err);
+            }
+        });
+        let mut conn = protoagent_protocol::client::Connection::connect_to(&sock).expect("connect");
+        let mut out = std::fs::File::create(dir.join("out")).expect("out");
+        let got = super::read_unless_lacking(&mut conn, "/f", &mut out).expect("read");
+        assert_eq!(got, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn relaunch_runs_the_replaced_binary() {
         let p = |s: &str| std::path::PathBuf::from(s);
@@ -384,13 +420,7 @@ fn fetch_remote(
         .and_then(|mut f| {
             let read = crate::daemon::Daemon::for_node(node)
                 .connect()
-                .and_then(|mut c| {
-                    // None: the daemon lacks ReadFile, copy over ssh
-                    if c.lacks(protoagent_protocol::cap::READ_FILE) {
-                        return Ok(None);
-                    }
-                    c.read_file(path, &mut f).map(Some)
-                });
+                .and_then(|mut c| read_unless_lacking(&mut c, path, &mut f));
             match read {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => ssh_cat(host, path, f),
@@ -408,6 +438,20 @@ fn fetch_remote(
             Err(format!("fetch {path} failed: {e}"))
         }
     }
+}
+
+/// Reads `path` over the daemon connection into `out`; `Ok(None)`: the daemon lacks ReadFile,
+/// copy over ssh.
+fn read_unless_lacking(
+    c: &mut protoagent_protocol::client::Connection,
+    path: &str,
+    out: &mut std::fs::File,
+) -> anyhow::Result<Option<u64>> {
+    // None: the daemon lacks ReadFile, copy over ssh
+    if c.lacks(protoagent_protocol::cap::READ_FILE) {
+        return Ok(None);
+    }
+    c.read_file(path, out).map(Some)
 }
 
 /// `ssh <host> cat <path>` into `out`, for a node daemon without `ReadFile`. Not scp: its SFTP
