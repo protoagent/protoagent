@@ -516,6 +516,7 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                 on: false,
                 num: None,
                 show_num: false,
+                end: None,
                 right,
                 project: "",
                 press: Msg::Noop,
