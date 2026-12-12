@@ -313,6 +313,7 @@ impl App {
             Action::SendReply => Some(Msg::Queue(QueueMsg::Submit)),
             Action::NewTerminal => Some(self.new_terminal_msg()),
             Action::NewSession => Some(Msg::Fleet(FleetMsg::NewOpen)),
+            Action::Projects => Some(Msg::Fleet(FleetMsg::ProjectsOpen)),
             Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
             Action::Search => Some(Msg::Palette(PaletteMsg::Open)),
             Action::KeySheet => Some(Msg::Modal(ModalMsg::ToggleKeys)),
@@ -405,6 +406,12 @@ impl App {
         }
         if let Some(crate::app::Dialog::NewSession { setup, .. }) = &self.fl.dialog {
             return match new_session_key(&key, setup.is_some()) {
+                Some(m) => Task::done(Msg::Fleet(m)),
+                None => Task::none(),
+            };
+        }
+        if let Some(crate::app::Dialog::Projects { create, .. }) = &self.fl.dialog {
+            return match projects_key(&key, create.is_some()) {
                 Some(m) => Task::done(Msg::Fleet(m)),
                 None => Task::none(),
             };
@@ -533,6 +540,17 @@ fn new_session_key(key: &Key, on_setup: bool) -> Option<FleetMsg> {
         Key::Named(Named::ArrowLeft) if on_setup => FleetMsg::NewCycle(-1),
         Key::Named(Named::ArrowDown) => FleetMsg::Move(1),
         Key::Named(Named::ArrowUp) => FleetMsg::Move(-1),
+        Key::Named(Named::Enter) => FleetMsg::Enter,
+        _ => return None,
+    })
+}
+
+fn projects_key(key: &Key, on_create: bool) -> Option<FleetMsg> {
+    Some(match key {
+        Key::Named(Named::Escape) => FleetMsg::ProjectsCreateStep(false),
+        Key::Named(Named::Tab) if !on_create => FleetMsg::ProjectsCreateStep(true),
+        Key::Named(Named::ArrowDown) if !on_create => FleetMsg::Move(1),
+        Key::Named(Named::ArrowUp) if !on_create => FleetMsg::Move(-1),
         Key::Named(Named::Enter) => FleetMsg::Enter,
         _ => return None,
     })
@@ -872,6 +890,25 @@ mod tests {
     }
 
     #[test]
+    fn projects_dialog_keys() {
+        let app = editor();
+        let c = keys_table::Chord::parse("Ctrl+Shift+N").expect("chord");
+        let n = Key::Character("n".into());
+        assert_eq!(
+            app.key_hit(&n, &n, c.mods, None).map(|h| h.action),
+            Some(Action::Projects)
+        );
+        let k = |n| Key::Named(n);
+        let m = |key, on| format!("{:?}", projects_key(&k(key), on));
+        assert_eq!(m(Named::Tab, false), "Some(ProjectsCreateStep(true))");
+        assert_eq!(m(Named::Tab, true), "None");
+        assert_eq!(m(Named::Escape, true), "Some(ProjectsCreateStep(false))");
+        assert_eq!(m(Named::ArrowDown, false), "Some(Move(1))");
+        assert_eq!(m(Named::ArrowDown, true), "None");
+        assert_eq!(m(Named::Enter, true), "Some(Enter)");
+    }
+
+    #[test]
     fn a_taken_chord_is_refused() {
         let mut app = editor();
         let before = app.keys.clone();
@@ -948,20 +985,20 @@ mod tests {
     fn bind_keeps_only_differences() {
         let mut app = editor();
         let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
-        let _ = press(&mut app, "Ctrl+Shift+N");
+        let _ = press(&mut app, "Ctrl+Shift+M");
         assert_eq!(app.rebinding, None);
         assert_eq!(
             app.prefs.keys.bind.get("new_terminal"),
-            Some(&vec!["Ctrl+Shift+N".to_string()])
+            Some(&vec!["Ctrl+Shift+M".to_string()])
         );
-        assert_eq!(words(&app).label(Action::NewTerminal), "Ctrl ⇧ N");
+        assert_eq!(words(&app).label(Action::NewTerminal), "Ctrl ⇧ M");
         // the preset's chord again: no override left
         let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
         let _ = press(&mut app, "Ctrl+T");
         assert!(app.prefs.keys.bind.is_empty());
         // Reset, then Reset all
         let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, None));
-        let _ = press(&mut app, "Ctrl+Shift+N");
+        let _ = press(&mut app, "Ctrl+Shift+M");
         let _ = app.handle_keys(KeysMsg::Reset(Action::NewTerminal));
         assert!(app.prefs.keys.bind.is_empty());
         let _ = app.handle_keys(KeysMsg::Remove(Action::TabNext, 1));

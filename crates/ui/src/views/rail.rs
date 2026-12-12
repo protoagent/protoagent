@@ -177,7 +177,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         components::icon_btn_s(
             components::ICON_PLUS,
             Kind::Quiet,
-            Msg::Nav(NavMsg::PickFolder)
+            Msg::Fleet(crate::FleetMsg::ProjectsOpen),
         ),
     ]
     .align_y(Alignment::Center)

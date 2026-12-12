@@ -106,6 +106,7 @@ actions! {
     OpenPr = "open_pr",
     NewTerminal = "new_terminal",
     NewSession = "new_session",
+    Projects = "projects",
     Search = "search",
     KeySheet = "key_sheet",
     OpenSettings = "open_settings",
@@ -151,6 +152,7 @@ impl Action {
             OpenPr => "open",
             NewTerminal => "new terminal in this project",
             NewSession => "new session: agent and settings",
+            Projects => "projects: open, browse or create",
             Search => "search",
             KeySheet => "this list",
             OpenSettings => "settings & shortcuts",
@@ -178,7 +180,7 @@ impl Action {
             OpenPeek | OpenTerminal | ToggleInspector | Close => Group::Selected,
             PickAnswer | SendReply => Group::Peek,
             Merge | Review | SendCiLog | OpenPr => Group::Pr,
-            NewTerminal | NewSession | Search | KeySheet => Group::App,
+            NewTerminal | NewSession | Projects | Search | KeySheet => Group::App,
             OpenSettings | ToggleRail => Group::Window,
             SplitRight | SplitDown | ClosePane | TabNext | TabPrev | FocusLeft | FocusRight
             | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy | Paste => {
@@ -191,7 +193,7 @@ impl Action {
     pub fn ctxs(self) -> &'static [Ctx] {
         match self {
             SessionByNumber | NextNeedsMe | PrevNeedsMe | Queue | SessionPrs | ToggleInspector
-            | NewTerminal | NewSession | Search => EVERYWHERE,
+            | NewTerminal | NewSession | Projects | Search => EVERYWHERE,
             SessionPrev | SessionNext | Close | KeySheet => OFF_TERMINAL,
             OpenPeek | OpenTerminal => ON_SCREEN,
             PickAnswer | SendReply => &[InPeek],
@@ -232,6 +234,7 @@ impl Action {
             OpenPr => &["Enter"],
             NewTerminal => &["Ctrl+T"],
             NewSession => &["Ctrl+N"],
+            Projects => &["Ctrl+Shift+N"],
             Search => &["Ctrl+P"],
             KeySheet => &["?"],
             OpenSettings => &["Ctrl+,"],
