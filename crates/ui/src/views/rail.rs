@@ -446,7 +446,12 @@ fn open_mark<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
 /// whether its tab is the one shown there.
 fn open_group(app: &App, session: &SessionKey) -> Option<(usize, bool)> {
     let (at, i) = app.ws.locate(session)?;
-    let n = app.ws.all_panes().iter().position(|p| *p == at)? + 1;
+    let panes = app.ws.all_panes();
+    // one group: its number says nothing
+    if panes.len() < 2 {
+        return None;
+    }
+    let n = panes.iter().position(|p| *p == at)? + 1;
     Some((n, app.ws.get(at)?.active == i))
 }
 
@@ -489,5 +494,18 @@ mod tests {
         let nm = [("a", Ready), ("b", Waiting), ("c", Error), ("d", Waiting)];
         assert_eq!(tally(&nm), [(Waiting, 2), (Error, 1), (Ready, 1)]);
         assert!(tally::<&str>(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_lone_group_shows_no_number() {
+        let mut app = App::default();
+        let p = ProjectKey::local("/p");
+        let (a, b) = (SessionKey::local("a"), SessionKey::local("b"));
+        app.ws.open(&p, &a, None);
+        assert_eq!(open_group(&app, &a), None);
+        app.ws
+            .open(&p, &b, Some(iced::widget::pane_grid::Axis::Vertical));
+        assert_eq!(open_group(&app, &a), Some((1, true)));
+        assert_eq!(open_group(&app, &b), Some((2, true)));
     }
 }
