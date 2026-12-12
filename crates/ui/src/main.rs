@@ -691,9 +691,17 @@ fn modal_focus() -> Task<Msg> {
 
 /// The native folder panel (NSOpenPanel); rfd runs it on the main thread for us.
 #[cfg(target_os = "macos")]
-async fn pick_folder() -> Result<String, String> {
-    rfd::AsyncFileDialog::new()
-        .set_title("Open project folder")
+async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<String, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .set_can_create_directories(true);
+    if let Some(dir) = start_dir {
+        let p = std::path::PathBuf::from(dir);
+        if p.is_dir() {
+            dialog = dialog.set_directory(p);
+        }
+    }
+    dialog
         .pick_folder()
         .await
         .map(|f| f.path().display().to_string())
@@ -701,11 +709,22 @@ async fn pick_folder() -> Result<String, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn pick_folder() -> Result<String, String> {
-    let out = tokio::task::spawn_blocking(|| {
-        std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory"])
-            .output()
+async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<String, String> {
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.args(["--file-selection", "--directory", "--title", title]);
+        if let Some(dir) = start_dir {
+            let p = std::path::Path::new(&dir);
+            if p.is_dir() {
+                let with_sep = if dir.ends_with('/') {
+                    dir
+                } else {
+                    format!("{dir}/")
+                };
+                cmd.arg(format!("--filename={with_sep}"));
+            }
+        }
+        cmd.output()
     })
     .await
     .map_err(|e| e.to_string())?;

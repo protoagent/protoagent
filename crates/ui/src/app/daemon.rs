@@ -51,6 +51,8 @@ pub struct NodeView {
     /// the last project generation the watch pushed; None — the daemon is down or too old to
     /// push it, so its projects are polled every tick
     pub projects_gen: Option<u64>,
+    /// the colours this window kept locally went to the node's watch (`push_local_colors`)
+    pub colors_pushed: bool,
 }
 
 /// Ticks (2 s each) between safety reloads of a daemon that pushes changes: 30 s.
@@ -60,6 +62,31 @@ pub const SAFETY_TICKS: u32 = 15;
 pub const BG_TICKS: u32 = 5;
 
 impl App {
+    /// Colours picked before the node kept them (or while it could not) live only in this
+    /// window's `ui.json`: once per watch, the ones the node lacks go to it.
+    fn push_local_colors(&mut self, node: &NodeId) -> Task<Msg> {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return Task::none();
+        };
+        if n.colors_pushed || !n.ok {
+            return Task::none();
+        }
+        n.colors_pushed = true;
+        let tasks = (n.sessions.iter())
+            .filter_map(|i| {
+                let c = *self.rail.tab_colors.get(&i.name)?;
+                (i.color != Some(c)).then(|| (i.name.clone(), c))
+            })
+            .map(|(id, c)| {
+                let key = SessionKey {
+                    node: node.clone(),
+                    id,
+                };
+                super::sessions::send_color(key, Some(c))
+            });
+        Task::batch(tasks.collect::<Vec<_>>())
+    }
+
     /// The node a key names. Only the local node exists yet; a key of a node the window does
     /// not hold reads as a node that is down and empty.
     pub fn node(&self, id: &NodeId) -> &NodeView {
@@ -170,6 +197,7 @@ impl App {
                 n.ok = list.is_some();
                 if list.is_none() {
                     n.projects_gen = None; // the next watch counts from its own start
+                    n.colors_pushed = false; // a restarted daemon may be a newer one
                 }
                 if let Some(l) = &list {
                     for id in crate::termworker::newly_running(&n.sessions, l) {
@@ -195,7 +223,7 @@ impl App {
                 for st in states.map(|(_, st)| st).chain([&mut n.live]) {
                     st.set_sessions(&n.sessions);
                 }
-                Task::none()
+                self.push_local_colors(&node)
             }
             DaemonMsg::HomeLoaded(node, h) => {
                 if let Some(n) = self.nodes.get_mut(&node) {
@@ -292,6 +320,28 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_colours_go_to_the_node_once_per_watch() {
+        let mut app = App::default();
+        app.rail.tab_colors.insert("a".into(), 2);
+        app.rail.tab_colors.insert("b".into(), 3);
+        let info = |name: &str, color| protoagent_protocol::SessionInfo {
+            name: name.into(),
+            color,
+            ..Default::default()
+        };
+        // "b" the node has already; "c" has no local colour
+        let list = vec![info("a", None), info("b", Some(3)), info("c", None)];
+        let local = NodeId::local();
+        let first = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list.clone())));
+        assert_eq!(first.units(), 1, "only the colour the node lacks");
+        let again = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list.clone())));
+        assert_eq!(again.units(), 0, "once per watch");
+        let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), None));
+        let back = app.handle_daemon(DaemonMsg::Sessions(local, Some(list)));
+        assert_eq!(back.units(), 1, "a new watch sends again");
+    }
 
     #[test]
     fn a_node_going_down_marks_only_itself() {
