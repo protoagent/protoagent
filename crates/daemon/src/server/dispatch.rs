@@ -1,0 +1,388 @@
+//! `dispatch`: a control request routed to its domain's handler. Each handler answers the
+//! requests it owns and hands any other back, so a new variant lands in exactly one of them.
+
+use super::*;
+use crate::fs::{
+    create_dir_path, create_project, delete_fs_path, list_dirs, list_files, read_chunk,
+    rename_fs_path, stat_file, write_fs_file,
+};
+use std::ops::ControlFlow;
+
+/// One domain's handler: `Break` with the answer to a request it owns, `Continue` with any other.
+type Handler = fn(&Arc<Manager>, Request) -> ControlFlow<Response, Request>;
+
+const HANDLERS: [Handler; 7] = [
+    sessions,
+    fs,
+    assignments,
+    projects,
+    integrations,
+    pipelines,
+    moves,
+];
+
+pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
+    let mut req = req;
+    for handler in HANDLERS {
+        match handler(manager, req) {
+            ControlFlow::Break(resp) => return resp,
+            ControlFlow::Continue(other) => req = other,
+        }
+    }
+    err(0, "misplaced action on control connection")
+}
+
+/// Session lifecycle, input and screen; daemon health and machine stats.
+fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::List => json_ok(manager.list()),
+        Request::Health => json_ok(manager.reg.health(manager.daemon_pid)),
+        Request::Create {
+            name,
+            profile,
+            workdir,
+            env,
+        } => answer(manager.create(&name, &profile, &workdir, None, env)),
+        Request::Ensure {
+            name,
+            profile,
+            workdir,
+            session_id,
+            env,
+            fork_from,
+        } => answer(match fork_from {
+            Some(from) => manager.fork(&name, &profile, &workdir, &from, env),
+            None => manager.ensure(&name, &profile, &workdir, session_id, env),
+        }),
+        Request::Stop { name } => wrap_ok(manager.user_stop(&name)),
+        Request::SetColor { name, color } => wrap_ok(manager.set_color(&name, color)),
+        Request::Halt { on } => {
+            let r = manager.halt(on);
+            dinfo!("daemon", "halt {on}: {}", outcome(&r));
+            wrap_ok(r)
+        }
+        Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
+        Request::AnswerPermission {
+            name,
+            request_id,
+            response,
+        } => wrap_ok(manager.answer_permission(&name, &request_id, response)),
+        Request::Control { name, request } => match manager.control(&name, request) {
+            Ok(data) => json_ok(data),
+            Err(e) => error_response(&e),
+        },
+        Request::Notify {
+            name,
+            kind,
+            message,
+            worker,
+        } => wrap_ok(manager.notify(&name, kind, &message, worker)),
+        Request::Hook { name, raw } => wrap_ok(manager.hook(&name, &raw)),
+        Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
+        Request::Artifacts { name } => answer(manager.artifacts(&name)),
+        Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
+            let log = s.log.lock().unwrap();
+            if s.headless {
+                plain_tail(&log.tail(crate::registry::SCREEN_TAIL), lines as usize)
+            } else {
+                s.screen_locked(&log).styled_tail(lines as usize)
+            }
+        })),
+        Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),
+        Request::Restart { name, profile } => {
+            let r = manager.restart(&name, profile);
+            dinfo!("daemon", "restart {name}: {}", outcome(&r));
+            wrap_ok(r)
+        }
+        Request::Delete { name } => wrap_ok(manager.delete(&name)),
+        Request::Machine => json_ok(machine(manager)),
+        Request::Handoff { name, blocked } => wrap_ok(manager.handoff(&name, blocked)),
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
+
+/// File-system requests of the file browser and the project picker (`crate::fs`).
+fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
+        Request::WriteFile {
+            path,
+            data,
+            expected_mtime_ms,
+        } => answer(write_fs_file(&path, &data, expected_mtime_ms)),
+        Request::ListFiles {
+            path,
+            offset,
+            limit,
+        } => answer(list_files(&path, offset, limit)),
+        Request::StatFile { path } => answer(stat_file(&path)),
+        Request::CreateDir { path } => wrap_ok(create_dir_path(&path)),
+        Request::RenamePath { from, to } => wrap_ok(rename_fs_path(&from, &to)),
+        Request::DeletePath { path, recursive } => {
+            wrap_ok(delete_fs_path(&manager.reg.home, &path, recursive))
+        }
+        Request::ListDirs { path } => answer(list_dirs(&manager.reg.home, &path)),
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
+
+/// Assignment create / open / update / delete and their order.
+fn assignments(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::AssignmentNew {
+            workdir,
+            spec,
+            start,
+            fork_from,
+        } => wrap_assignment(
+            manager,
+            manager.assignment_new(&workdir, spec, start, fork_from),
+        ),
+        Request::AssignmentOpen { workdir, key } => {
+            let r = manager.assignment_open(&workdir, &key);
+            // a UI Restart arrives here; without this line a lost click is invisible
+            dinfo!("daemon", "open {key} in {workdir}: {}", outcome(&r));
+            wrap_assignment(manager, r)
+        }
+        Request::AssignmentUpdate {
+            workdir,
+            key,
+            patch,
+        } => wrap_assignment(manager, manager.assignment_update(&workdir, &key, patch)),
+        Request::AssignmentDelete { workdir, key } => {
+            wrap_assignment(manager, manager.assignment_delete(&workdir, &key))
+        }
+        Request::AssignmentOrder { workdir, ids } => {
+            let r = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)
+                .and_then(|s| s.set_order(&ids));
+            manager.reg.projects_changed();
+            wrap_ok(r)
+        }
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
+
+/// Project list, snapshot and creation; project roles and budgets.
+fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
+        Request::ProjectForget { workdir } => {
+            let r = protoagent_core::store::recent_remove(&manager.reg.home, &workdir);
+            manager.reg.projects_changed();
+            wrap_ok(r.map(drop))
+        }
+        Request::ProjectCreate {
+            parent,
+            name,
+            desc,
+            init_git,
+        } => {
+            let r = create_project(&manager.reg.home, &parent, &name, &desc, init_git);
+            if r.is_ok() {
+                manager.reg.projects_changed();
+            }
+            answer(r)
+        }
+        Request::Project {
+            workdir,
+            open,
+            summarize,
+        } => {
+            let home = &manager.reg.home;
+            if summarize {
+                // a project that cannot be read answers its error below
+                if let Ok(jobs) = protoagent_core::project::summary_jobs(home, &workdir) {
+                    manager.summarizer.offer(jobs);
+                }
+            }
+            answer(protoagent_core::project::snapshot(home, &workdir, open))
+        }
+        Request::Activity { workdir, key } => answer(protoagent_core::project::activity(
+            &manager.reg.home,
+            &workdir,
+            &key,
+        )),
+        Request::Assignments { workdir } => answer(protoagent_core::project::assignments(
+            &manager.reg.home,
+            &workdir,
+        )),
+        Request::RoleSave { workdir, role } => {
+            let r = (|| -> anyhow::Result<String> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                let role: protoagent_core::roles::Role = serde_json::from_value(role)?;
+                let id = protoagent_core::roles::save(&wd, role)?;
+                manager.reg.projects_changed();
+                Ok(id)
+            })();
+            answer(r)
+        }
+        Request::RoleDelete { workdir, role_id } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::roles::delete(&wd, &role_id)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
+        Request::RoleStar { workdir, role_id } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::roles::toggle_star(&wd, &role_id)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
+        Request::RoleMarkRun { workdir, role_id } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::roles::mark_run(&wd, &role_id)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
+        Request::BudgetSet {
+            workdir,
+            agent,
+            high,
+            max,
+        } => {
+            let r = (|| -> anyhow::Result<()> {
+                let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                    .workdir
+                    .to_string_lossy()
+                    .into_owned();
+                protoagent_core::profiles::write_project_budget(&wd, &agent, &high, &max)?;
+                manager.reg.projects_changed();
+                Ok(())
+            })();
+            wrap_ok(r)
+        }
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
+
+/// GitHub and Linear polls and PR actions.
+fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::Github {
+            urls,
+            heads,
+            focused,
+        } => json_ok(github::poll(
+            &manager.github,
+            &manager.reg.home,
+            &urls,
+            &heads,
+            focused,
+        )),
+        Request::Linear { items } => {
+            json_ok(protoagent_core::linear::poll(&manager.linear, &items))
+        }
+        Request::GithubPr { url } => {
+            gh_answer(with_github(manager, |c| github::pr_detail(c, &url)))
+        }
+        Request::GithubMerge { url, head_oid } => {
+            let r = with_github(manager, |c| {
+                let mut d = github::pr_detail(c, &url)?;
+                // pin the head the user confirmed: GitHub refuses if commits landed since
+                d.head_oid = head_oid;
+                github::merge(c, &d)
+            });
+            if r.is_ok() {
+                github::invalidate(&manager.github, &url);
+            }
+            gh_answer(r.map(|()| serde_json::Value::Null))
+        }
+        Request::GithubCiLog { url, lines } => gh_answer(with_github(manager, |c| {
+            github::ci_log(c, &url, lines as usize)
+        })),
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
+
+/// Pipelines and their runs.
+fn pipelines(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::Pipelines { workdir } => answer(manager.pipelines(&workdir)),
+        Request::RunStart {
+            workdir,
+            pipeline,
+            task,
+            trust,
+            headless,
+        } => answer(manager.run_start(&workdir, &pipeline, &task, trust, headless)),
+        Request::Runs { workdir } => answer(manager.runs(&workdir)),
+        Request::RunAction {
+            workdir,
+            run,
+            verb,
+            reason,
+        } => wrap_ok(manager.run_action(&workdir, &run, verb, &reason)),
+        Request::RunDelete { workdir, run } => wrap_ok(manager.run_delete(&workdir, &run)),
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
+
+/// Moving an assignment between nodes.
+fn moves(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+    let resp = match req {
+        Request::MovePlan { workdir, key } => answer(manager.move_plan(&workdir, &key)),
+        Request::MoveExport { workdir, key, to } => {
+            let r = manager.move_export(&workdir, &key, &to);
+            dinfo!("daemon", "move {key} in {workdir} to {to}: {}", outcome(&r));
+            manager.reg.projects_changed();
+            answer(r)
+        }
+        Request::MoveRead { token, name, off } => {
+            answer(manager.move_read(&token, &name, off, protoagent_protocol::MOVE_CHUNK))
+        }
+        Request::MoveReadPacked { token, name, off } => {
+            let r = manager.move_read(&token, &name, off, protoagent_protocol::MOVE_CHUNK_PACKED);
+            answer(r.map(|b| protoagent_protocol::pack_chunk(&b)))
+        }
+        Request::MoveWritePacked {
+            token,
+            name,
+            off,
+            data,
+        } => {
+            let r = protoagent_protocol::unpack_chunk(&data)
+                .and_then(|d| manager.move_write(&token, &name, off, &d));
+            wrap_ok(r)
+        }
+        Request::MoveWrite {
+            token,
+            name,
+            off,
+            data,
+        } => wrap_ok(manager.move_write(&token, &name, off, &data)),
+        Request::MoveImport { workdir, package } => {
+            let r = manager.move_import(&workdir, package);
+            dinfo!("daemon", "move into {workdir}: {}", outcome(&r));
+            wrap_assignment(manager, r)
+        }
+        other => return ControlFlow::Continue(other),
+    };
+    ControlFlow::Break(resp)
+}
