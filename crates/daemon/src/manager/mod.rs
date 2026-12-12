@@ -37,7 +37,7 @@ pub struct Manager {
     pub daemon_pid: i32,
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// check-then-spawn в create/ensure атомарен: два open (UI+CLI) ≠ два агента.
-    spawn_lock: Mutex<()>,
+    spawn_lock: crate::lock_order::Ranked<(), { crate::lock_order::SPAWN }>,
     /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery); holds
     /// the `(workdir, name)` of assignments whose worktree is being added outside the lock
     pub(crate) assign_lock: Arc<Mutex<std::collections::HashSet<(PathBuf, String)>>>,
@@ -60,7 +60,7 @@ impl Manager {
             shutdown: Arc::clone(&reg.shutdown),
             reg,
             daemon_pid,
-            spawn_lock: Mutex::new(()),
+            spawn_lock: crate::lock_order::Ranked::new(()),
             assign_lock: Arc::default(),
             github: Mutex::default(),
             linear: Mutex::default(),
