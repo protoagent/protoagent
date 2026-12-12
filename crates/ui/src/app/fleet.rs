@@ -76,16 +76,25 @@ pub enum FleetMsg {
     NewCycle(i32),
     /// Open the two-step Projects dialog (list / browse / create)
     ProjectsOpen,
+    /// Open step 2 (New project) directly for a specific node (from the Node screen)
+    ProjectsOpenForNode(NodeId),
     ProjectsFilter(String),
     ProjectsPick(usize),
     ProjectsOpenSelected,
     /// Open the native folder picker from the Projects dialog
     ProjectsBrowse,
-    /// Tab / Esc in the Projects dialog: to the create step and back
+    /// Tab / Esc in the Projects dialog: to the add/create step and back
     ProjectsCreateStep(bool),
+    ProjectMode(bool),
+    ProjectNode(NodeId),
     ProjectParent(String),
     ProjectBrowseParent,
     ProjectParentPicked(Result<String, String>),
+    ProjectRemoteBrowse(String),
+    ProjectRemoteListed(NodeId, Result<protoagent_protocol::DirListing, String>),
+    ProjectRemoteClose,
+    ProjectRemotePickParent(String),
+    ProjectRemoteOpenFolder(String),
     ProjectName(String),
     ProjectDesc(String),
     ProjectInitGit(bool),
@@ -120,13 +129,27 @@ pub enum Dialog {
     },
 }
 
-/// State of step 2 (Create new project) inside `Dialog::Projects`.
+/// State of the inline remote directory browser inside step 2 of `Dialog::Projects`.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteBrowser {
+    pub loading: bool,
+    pub path: String,
+    pub parent: Option<String>,
+    pub dirs: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// State of step 2 (Add / Create project) inside `Dialog::Projects`.
 #[derive(Debug, Clone, Default)]
 pub struct NewProjectForm {
+    pub node: NodeId,
+    /// false = open an existing folder on `node`; true = create `parent/name`
+    pub create_new: bool,
     pub parent: String,
     pub name: String,
     pub desc: String,
     pub init_git: bool,
+    pub browser: Option<RemoteBrowser>,
     pub error: Option<String>,
 }
 
@@ -566,6 +589,26 @@ impl App {
                 });
                 return iced::widget::operation::focus(PROJECTS_INPUT);
             }
+            FleetMsg::ProjectsOpenForNode(node) => {
+                self.palette.close();
+                self.modal = None;
+                let parent = self.default_project_parent_for(&node);
+                self.fl.dialog = Some(Dialog::Projects {
+                    filter: String::new(),
+                    sel: 0,
+                    create: Some(NewProjectForm {
+                        node,
+                        create_new: false,
+                        parent,
+                        name: String::new(),
+                        desc: String::new(),
+                        init_git: true,
+                        browser: None,
+                        error: None,
+                    }),
+                });
+                return iced::widget::operation::focus(PROJECT_NAME_INPUT);
+            }
             FleetMsg::ProjectsFilter(f) => {
                 if let Some(Dialog::Projects { filter, sel, .. }) = &mut self.fl.dialog {
                     *filter = f;
@@ -585,7 +628,7 @@ impl App {
                 let Some(card) = rows.get(*sel) else {
                     return Task::none();
                 };
-                let msg = if card.general {
+                let msg = if card.general && card.node.is_local() {
                     Msg::Nav(NavMsg::General)
                 } else {
                     Msg::Nav(NavMsg::OpenProject(card.key()))
@@ -598,25 +641,64 @@ impl App {
                 return Task::done(Msg::Nav(NavMsg::PickFolder));
             }
             FleetMsg::ProjectsCreateStep(open) => {
-                let parent = self.default_project_parent();
+                let default_node = match &self.screen {
+                    Screen::Node(n) => n.clone(),
+                    _ => self
+                        .current_project()
+                        .map(|p| p.node)
+                        .unwrap_or_else(NodeId::local),
+                };
+                let parent = self.default_project_parent_for(&default_node);
                 if let Some(Dialog::Projects { create, .. }) = &mut self.fl.dialog {
                     match (open, create.is_some()) {
                         (true, false) => {
                             *create = Some(NewProjectForm {
+                                node: default_node,
+                                create_new: false,
                                 parent,
                                 name: String::new(),
                                 desc: String::new(),
                                 init_git: true,
+                                browser: None,
                                 error: None,
                             });
                             return iced::widget::operation::focus(PROJECT_NAME_INPUT);
                         }
                         (false, true) => {
+                            if let Some(form) = create.as_mut() {
+                                if form.browser.is_some() {
+                                    form.browser = None;
+                                    return Task::none();
+                                }
+                            }
                             *create = None;
                             return iced::widget::operation::focus(PROJECTS_INPUT);
                         }
                         (false, false) => self.fl.dialog = None,
                         _ => {}
+                    }
+                }
+            }
+            FleetMsg::ProjectMode(create_new) => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    form.create_new = create_new;
+                    form.error = None;
+                }
+            }
+            FleetMsg::ProjectNode(node) => {
+                let parent = self.default_project_parent_for(&node);
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    if form.node != node {
+                        form.node = node;
+                        form.parent = parent;
+                        form.browser = None;
+                        form.error = None;
                     }
                 }
             }
@@ -630,11 +712,20 @@ impl App {
                 }
             }
             FleetMsg::ProjectBrowseParent => {
-                let start = match &self.fl.dialog {
-                    Some(Dialog::Projects {
-                        create: Some(form), ..
-                    }) if !form.parent.trim().is_empty() => Some(expand_tilde(form.parent.trim())),
-                    _ => Some(self.default_project_parent()),
+                let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &self.fl.dialog
+                else {
+                    return Task::none();
+                };
+                if !form.node.is_local() {
+                    let p = form.parent.trim().to_string();
+                    return self.handle_fleet(FleetMsg::ProjectRemoteBrowse(p));
+                }
+                let start = if !form.parent.trim().is_empty() {
+                    Some(expand_tilde(form.parent.trim()))
+                } else {
+                    Some(self.default_project_parent())
                 };
                 return Task::perform(pick_folder("Choose parent folder", start), |r| {
                     Msg::Fleet(FleetMsg::ProjectParentPicked(r))
@@ -653,6 +744,113 @@ impl App {
                 if e != "cancelled" {
                     self.push_event(&e, None);
                 }
+            }
+            FleetMsg::ProjectRemoteBrowse(path) => {
+                let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                else {
+                    return Task::none();
+                };
+                let node = form.node.clone();
+                form.browser = Some(RemoteBrowser {
+                    loading: true,
+                    path: path.clone(),
+                    parent: form.browser.as_ref().and_then(|b| b.parent.clone()),
+                    dirs: form
+                        .browser
+                        .as_ref()
+                        .map(|b| b.dirs.clone())
+                        .unwrap_or_default(),
+                    error: None,
+                });
+                let d = Daemon::for_node(&node);
+                let node_for_msg = node.clone();
+                return Task::perform(
+                    tokio::task::spawn_blocking(move || {
+                        d.with_conn(|c| c.list_dirs(&path)).map_err(|e| {
+                            if protoagent_protocol::is_unknown_request(&e) {
+                                "this daemon cannot browse folders yet: update and restart it"
+                                    .to_string()
+                            } else {
+                                format!("{e:#}")
+                            }
+                        })
+                    }),
+                    move |r| {
+                        let res = match r {
+                            Ok(inner) => inner,
+                            Err(e) => Err(e.to_string()),
+                        };
+                        Msg::Fleet(FleetMsg::ProjectRemoteListed(node_for_msg, res))
+                    },
+                );
+            }
+            FleetMsg::ProjectRemoteListed(node, res) => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    if form.node != node {
+                        return Task::none();
+                    }
+                    match res {
+                        Ok(listing) => {
+                            form.browser = Some(RemoteBrowser {
+                                loading: false,
+                                path: listing.path,
+                                parent: listing.parent,
+                                dirs: listing.dirs,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            form.browser = Some(RemoteBrowser {
+                                loading: false,
+                                path: form
+                                    .browser
+                                    .as_ref()
+                                    .map(|b| b.path.clone())
+                                    .unwrap_or_else(|| form.parent.clone()),
+                                parent: None,
+                                dirs: Vec::new(),
+                                error: Some(e),
+                            });
+                        }
+                    }
+                }
+            }
+            FleetMsg::ProjectRemoteClose => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    form.browser = None;
+                }
+            }
+            FleetMsg::ProjectRemotePickParent(path) => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    form.parent = path;
+                    form.browser = None;
+                    form.error = None;
+                }
+            }
+            FleetMsg::ProjectRemoteOpenFolder(path) => {
+                let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &self.fl.dialog
+                else {
+                    return Task::none();
+                };
+                let project = ProjectKey {
+                    node: form.node.clone(),
+                    path,
+                };
+                self.fl.dialog = None;
+                return Task::done(Msg::Nav(NavMsg::OpenProject(project)));
             }
             FleetMsg::ProjectName(s) => {
                 if let Some(Dialog::Projects {
@@ -687,18 +885,54 @@ impl App {
                 else {
                     return Task::none();
                 };
-                let parent = expand_tilde(form.parent.trim());
+                let node = form.node.clone();
+                let raw_parent = form.parent.trim().to_string();
+                if !form.create_new {
+                    if raw_parent.is_empty() {
+                        form.error = Some("Enter or browse a project folder".to_string());
+                        return Task::none();
+                    }
+                    let path = if node.is_local() {
+                        expand_tilde(&raw_parent)
+                    } else {
+                        raw_parent
+                    };
+                    self.fl.dialog = None;
+                    return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey { node, path })));
+                }
                 let name = form.name.trim().to_string();
                 let desc = form.desc.trim().to_string();
                 let init_git = form.init_git;
-                if let Some(err) = validate_new_project(&parent, &name) {
+                if let Some(err) = validate_new_project(&raw_parent, &name) {
                     form.error = Some(err.to_string());
                     return Task::none();
                 }
-                let full = std::path::PathBuf::from(&parent).join(&name);
+                if node.is_local() {
+                    let parent = expand_tilde(&raw_parent);
+                    let full = std::path::PathBuf::from(&parent).join(&name);
+                    return Task::perform(
+                        tokio::task::spawn_blocking(move || {
+                            create_project_on_disk(&full, &name, &desc, init_git)
+                        }),
+                        |r| match r {
+                            Ok(res) => Msg::Fleet(FleetMsg::ProjectCreateResult(res)),
+                            Err(e) => Msg::Fleet(FleetMsg::ProjectCreateResult(Err(e.to_string()))),
+                        },
+                    );
+                }
+                let d = Daemon::for_node(&node);
                 return Task::perform(
                     tokio::task::spawn_blocking(move || {
-                        create_project_on_disk(&full, &name, &desc, init_git)
+                        d.with_conn(|c| c.project_create(&raw_parent, &name, &desc, init_git))
+                            .map(|path| ProjectKey { node, path })
+                            .map_err(|e| {
+                                if protoagent_protocol::is_unknown_request(&e) {
+                                    "this daemon cannot create projects yet: update and restart it"
+                                        .to_string()
+                                } else {
+                                    format!("{e:#}")
+                                }
+                            })
                     }),
                     |r| match r {
                         Ok(res) => Msg::Fleet(FleetMsg::ProjectCreateResult(res)),
@@ -923,7 +1157,7 @@ impl App {
         out
     }
 
-    /// Projects shown in step 1 of `Dialog::Projects`, filtered by name or path.
+    /// Projects shown in step 1 of `Dialog::Projects`, filtered by name, path, or node.
     pub fn project_dialog_rows(&self, filter: &str) -> Vec<&data::HomeCard> {
         let q = filter.trim().to_lowercase();
         let mut out: Vec<&data::HomeCard> = self
@@ -933,10 +1167,42 @@ impl App {
                 q.is_empty()
                     || c.name.to_lowercase().contains(&q)
                     || c.path.to_lowercase().contains(&q)
+                    || self.node_host(&c.node).to_lowercase().contains(&q)
             })
             .collect();
-        out.sort_by_key(|c| !c.general);
+        out.sort_by_key(|c| (!c.node.is_local(), !c.general));
         out
+    }
+
+    /// Suggested parent directory for creating or browsing a new project on `node`.
+    pub fn default_project_parent_for(&self, node: &NodeId) -> String {
+        if node.is_local() {
+            return self.default_project_parent();
+        }
+        let parent_of = |p: &str| {
+            std::path::Path::new(p)
+                .parent()
+                .map(|x| x.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(cur) = self.current_project() {
+            if cur.node == *node {
+                if let Some(p) = parent_of(&cur.path) {
+                    return p;
+                }
+            }
+        }
+        if let Some(nv) = self.nodes.get(node) {
+            if let Some(c) = nv.home.cards.iter().find(|c| !c.general) {
+                if let Some(p) = parent_of(&c.path) {
+                    return p;
+                }
+            }
+            if let Some(c) = nv.home.cards.iter().find(|c| c.general) {
+                return c.path.clone();
+            }
+        }
+        "~".into()
     }
 
     /// Suggested parent directory for creating or browsing a new local project.
