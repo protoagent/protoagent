@@ -148,15 +148,16 @@ pub fn shell(app: &App) -> El<'_> {
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_move(|p| Msg::Layout(LayoutMsg::Resize(p)));
     }
-    container(column![header(app), main])
+    let shell = container(column![header(app), main])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
             background: Some(theme::DEPTH.into()),
             text_color: Some(theme::FG),
             ..Default::default()
-        })
-        .into()
+        });
+    // always stacked: the tree stays the same when a drag starts (the terminals keep state)
+    iced::widget::stack![shell, terminal::drag_ghost(app)].into()
 }
 
 /// Sort key of a PR state: inspector order, unknown last.

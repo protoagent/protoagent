@@ -153,7 +153,7 @@ const STRIP: crate::strip::Metrics = crate::strip::Metrics {
     chrome: 2.0 + 2.0 * SP3 + theme::MARK + 2.0 * SP2 + theme::H_CTL_S + 1.0,
     name_min: 48.0,
     name_max: 180.0,
-    more: 36.0,
+    more: 28.0,
 };
 
 /// A group's tabs in `width` (`strip::Window`): the names shrink to fit (VS Code's "shrink");
@@ -167,8 +167,18 @@ fn tab_strip<'a>(
     width: f32,
 ) -> El<'a> {
     // shortcut: a remote tab's where-pill is not counted, so such a strip may clip a little
-    let slide = app.tab_slides.get(&pane).copied();
-    let win = crate::strip::Window::new(STRIP, width, grp.tabs.len(), grp.active, slide);
+    let slide = app.strips.slide(&pane);
+    let names: Vec<(f32, f32)> = (grp.tabs.iter())
+        .map(|k| {
+            let (name, font) = tab_label(app, k);
+            let cut = components::cut(&name, STRIP.name_min, T_BODY, font);
+            (
+                components::text_width(&name, T_BODY, font),
+                components::text_width(&cut, T_BODY, font),
+            )
+        })
+        .collect();
+    let win = crate::strip::Window::new(STRIP, width, &names, grp.active, slide);
     let (first, last) = (win.first, win.last);
     let waits = |r: std::ops::Range<usize>| {
         (grp.tabs[r].iter())
@@ -233,15 +243,29 @@ fn tab_strip<'a>(
     // the wheel (either axis) slides the window one tab
     iced::widget::mouse_area(strip)
         .on_scroll(move |d| {
+            // a wheel notch is a whole tab; a touchpad's pixels add up (`strip::Strips`)
             let (x, y) = match d {
-                iced::mouse::ScrollDelta::Lines { x, y }
-                | iced::mouse::ScrollDelta::Pixels { x, y } => (x, y),
+                iced::mouse::ScrollDelta::Lines { x, y } => {
+                    (x * crate::strip::WHEEL_STEP, y * crate::strip::WHEEL_STEP)
+                }
+                iced::mouse::ScrollDelta::Pixels { x, y } => (x, y),
             };
+            // down or left moves the window right
             let v = if y != 0.0 { y } else { x };
-            let by = if v < 0.0 { 1 } else { -1 };
-            Msg::Pane(PaneMsg::TabScroll(pane, win.slide(by)))
+            Msg::Pane(PaneMsg::TabScroll(pane, win, -v))
         })
         .into()
+}
+
+/// A tab's name and its font: a preview tab's is italic.
+fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
+    let name = view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name);
+    let font = if app.ws.is_preview(key) {
+        theme::ITALIC
+    } else {
+        SANS
+    };
+    (name, font)
 }
 
 /// One tab: the session's state mark, its name, a close button on the shown one.
@@ -255,11 +279,8 @@ fn group_tab<'a>(
     room: f32,
 ) -> El<'a> {
     let v = view_of(app, key);
-    let name = v
-        .as_ref()
-        .map_or_else(|| key.id.clone(), |v| v.name.clone());
     let preview = app.ws.is_preview(key);
-    let font = if preview { theme::ITALIC } else { SANS };
+    let (name, font) = tab_label(app, key);
     let name = components::cut(&name, room, T_BODY, font);
     let mark: El = match &v {
         Some(v) => components::state_mark(v.state),
@@ -332,12 +353,12 @@ fn group_tab<'a>(
             .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, z)))
             .on_release(Msg::Pane(PaneMsg::Drop(pane, z)));
     }
-    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(pane, i, preview));
+    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(app, pane, i, preview));
     crate::w::popover(tab, menu, Msg::Pane(PaneMsg::TabMenu(None)))
 }
 
 /// A tab's right-click menu: keep a preview, close it, the others, or the whole group.
-fn tab_menu<'a>(pane: iced::widget::pane_grid::Pane, i: usize, preview: bool) -> El<'a> {
+fn tab_menu<'a>(app: &App, pane: iced::widget::pane_grid::Pane, i: usize, preview: bool) -> El<'a> {
     let item = |l: &str, m: Msg| -> El<'a> {
         components::area(
             container(t(l.to_string(), T_BODY, FG)).padding([SP1, SP2]),
@@ -357,7 +378,47 @@ fn tab_menu<'a>(pane: iced::widget::pane_grid::Pane, i: usize, preview: bool) ->
             Msg::Pane(PaneMsg::CloseOthers(pane, i)),
         ))
         .push(item("Close all", Msg::Pane(PaneMsg::CloseGroup(pane))));
+    // the tab's moves (`arrange::commands`): to the other groups, or a new one
+    let panes = app.ws.panes();
+    let here = panes.iter().position(|p| *p == pane).unwrap_or(0);
+    let moves = crate::arrange::commands(panes.len(), here)
+        .into_iter()
+        .filter(|c| matches!(c, crate::arrange::Cmd::MoveTab(_)));
+    for cmd in moves {
+        let m = Msg::Pane(PaneMsg::Layout(Some((pane, i)), cmd));
+        c = c.push(item(&cmd.label(panes.len()), m));
+    }
     components::boxed(c, OVERLAY, LINE, R_L).padding(SP1).into()
+}
+
+/// The dragged session's chip under the cursor (VS Code's drag image): its state mark and
+/// name; nothing while no session is dragged.
+pub(crate) fn drag_ghost<'a>(app: &'a App) -> El<'a> {
+    let (Some(key), Some(at)) = (app.dragged(), app.tab_drag.at) else {
+        return space::horizontal().width(0).into();
+    };
+    let v = view_of(app, key);
+    let name = v
+        .as_ref()
+        .map_or_else(|| key.id.clone(), |v| v.name.clone());
+    let mark: El = match &v {
+        Some(v) => components::state_mark(v.state),
+        None => space::horizontal().width(0).into(),
+    };
+    let chip = row![
+        mark,
+        t(components::cut(&name, 220.0, T_BODY, SANS), T_BODY, FG)
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    let chip = components::boxed(container(chip).padding([SP1, SP2]), OVERLAY, LINE_2, R_L);
+    // below-right of the pointer, so the drop zone under it stays visible
+    iced::widget::pin(chip)
+        .x(at.x + SP3)
+        .y(at.y + SP3)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 /// The row model of the session, None when no node lists it (yet).

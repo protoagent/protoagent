@@ -64,6 +64,40 @@ type CutKey = (String, u32, u32, Font);
 
 thread_local! {
     static CUT_CACHE: RefCell<HashMap<CutKey, String>> = RefCell::new(HashMap::new());
+    static WIDTH_CACHE: RefCell<HashMap<(String, u32, Font), f32>> = RefCell::new(HashMap::new());
+}
+
+/// The width `s` takes on one line, in px. Cached like `cut`: layout asks on every frame.
+pub fn text_width(s: &str, size: f32, font: Font) -> f32 {
+    let key = (s.to_string(), size.to_bits(), font);
+    WIDTH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(w) = c.get(&key) {
+            return *w;
+        }
+        if c.len() >= CUT_CACHE_MAX {
+            c.clear();
+        }
+        let w = measure(s, size, font);
+        c.insert(key, w);
+        w
+    })
+}
+
+fn measure(s: &str, size: f32, font: Font) -> f32 {
+    use iced::advanced::text::{self as at, Paragraph as _};
+    <iced::Renderer as at::Renderer>::Paragraph::with_text(at::Text {
+        content: s,
+        bounds: iced::Size::INFINITE,
+        size: size.into(),
+        line_height: Default::default(),
+        font,
+        align_x: Default::default(),
+        align_y: iced::alignment::Vertical::Top,
+        shaping: at::Shaping::Advanced,
+        wrapping: at::Wrapping::None,
+    })
+    .min_width()
 }
 
 /// `s` as is when it fits `max` px, else its longest prefix + "…" that does. Cached: layout
@@ -85,21 +119,7 @@ pub fn cut(s: &str, max: f32, size: f32, font: Font) -> String {
 }
 
 fn cut_measured(s: &str, max: f32, size: f32, font: Font) -> String {
-    use iced::advanced::text::{self as at, Paragraph as _};
-    let width = |t: &str| {
-        <iced::Renderer as at::Renderer>::Paragraph::with_text(at::Text {
-            content: t,
-            bounds: iced::Size::INFINITE,
-            size: size.into(),
-            line_height: Default::default(),
-            font,
-            align_x: Default::default(),
-            align_y: iced::alignment::Vertical::Top,
-            shaping: at::Shaping::Advanced,
-            wrapping: at::Wrapping::None,
-        })
-        .min_width()
-    };
+    let width = |t: &str| measure(t, size, font);
     if width(s) <= max {
         return s.to_string();
     }
