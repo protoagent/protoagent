@@ -159,9 +159,9 @@ const STRIP: crate::strip::Metrics = crate::strip::Metrics {
     more: 28.0,
 };
 
-/// A group's tabs in `width` (`strip::Window`): the names shrink to fit (VS Code's "shrink");
-/// past the minimum the tabs around the active one show, counters at the ends say how many are
-/// hidden (a click brings the next one forward), the wheel slides the window.
+/// A group's tabs in `width` (`strip::Layout`): the names shrink to fit (VS Code's "shrink");
+/// past the minimum the strip scrolls by the pixel (wheel, touchpad), the active tab kept in
+/// view; counters over the ends say how many are hidden (a click brings the next one forward).
 fn tab_strip<'a>(
     app: &'a App,
     pane: At,
@@ -170,7 +170,6 @@ fn tab_strip<'a>(
     width: f32,
 ) -> El<'a> {
     // shortcut: a remote tab's where-pill is not counted, so such a strip may clip a little
-    let slide = app.strips.slide(&pane);
     let names: Vec<(f32, f32)> = (grp.tabs.iter())
         .map(|k| {
             let (name, font) = tab_label(app, k);
@@ -181,8 +180,8 @@ fn tab_strip<'a>(
             )
         })
         .collect();
-    let win = crate::strip::Window::new(STRIP, width, &names, grp.active, slide);
-    let (first, last) = (win.first, win.last);
+    let lay = crate::strip::Layout::new(STRIP, width, &names);
+    let offset = app.strips.offset(&pane, &lay, grp.active);
     let waits = |r: std::ops::Range<usize>| {
         (grp.tabs[r].iter())
             .find_map(|k| view_of(app, k).and_then(|v| components::wait_ring(v.state)))
@@ -197,27 +196,22 @@ fn tab_strip<'a>(
             format!("{count}›")
         };
         // a hidden tab that waits for the user colours its side's counter
-        let fg = waits(win.hidden(left)).unwrap_or(FG_3);
+        let fg = waits(lay.hidden(offset, left)).unwrap_or(FG_3);
         components::area(
             container(t(label, T_META, fg))
                 .width(STRIP.more)
                 .height(TAB_H)
                 .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .style(|_| surface(CANVAS, iced::Color::TRANSPARENT, 0.0)),
             false,
             Msg::Pane(PaneMsg::TabPress(pane, to)),
         )
         .into()
     };
     let tabs = (grp.tabs.iter().enumerate())
-        .skip(first)
-        .take(last - first)
-        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused, win.name));
-    let mut tabs = row![more(first, true, first.saturating_sub(1))]
-        .extend(tabs)
-        .push(more(grp.tabs.len() - last, false, last))
-        .spacing(1.0)
-        .height(TAB_H);
+        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused, lay.name));
+    let mut tabs = row![].extend(tabs).spacing(1.0).height(TAB_H);
     if app.dragged().is_some() {
         // the strip's empty end: a dragged session lands last
         let z = crate::workspace::Zone::Tab(grp.tabs.len());
@@ -239,14 +233,25 @@ fn tab_strip<'a>(
                 .on_release(Msg::Pane(PaneMsg::Drop(pane, z))),
         );
     }
-    let strip = container(tabs).clip(true);
-    if !win.overflows() {
-        return strip.into();
+    if !lay.overflows() {
+        return container(tabs).clip(true).into();
     }
-    // the wheel (either axis) slides the window one tab
+    // the tabs slid left by the scroll, clipped by the strip; the counters over its ends
+    let slid = container(iced::widget::pin(tabs).x(-offset))
+        .width(Length::Fill)
+        .height(TAB_H)
+        .clip(true);
+    let (left, right) = (lay.hidden(offset, true), lay.hidden(offset, false));
+    let ends = row![
+        more(left.len(), true, left.end.saturating_sub(1)),
+        space::horizontal().width(Length::Fill),
+        more(right.len(), false, right.start),
+    ];
+    let strip = iced::widget::stack![slid, ends];
+    // the wheel (either axis) scrolls the strip
     iced::widget::mouse_area(strip)
         .on_scroll(move |d| {
-            // a wheel notch is a whole tab; a touchpad's pixels add up (`strip::Strips`)
+            // a wheel notch is `WHEEL_STEP` px, a touchpad sends its own pixels
             let (x, y) = match d {
                 iced::mouse::ScrollDelta::Lines { x, y } => {
                     (x * crate::strip::WHEEL_STEP, y * crate::strip::WHEEL_STEP)
@@ -255,7 +260,7 @@ fn tab_strip<'a>(
             };
             // down or left moves the window right
             let v = if y != 0.0 { y } else { x };
-            Msg::Pane(PaneMsg::TabScroll(pane, win, -v))
+            Msg::Pane(PaneMsg::TabScroll(pane, lay.clone(), grp.active, -v))
         })
         .into()
 }
