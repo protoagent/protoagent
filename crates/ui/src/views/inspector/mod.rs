@@ -122,7 +122,16 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     ];
     let pane: El = match app.insp.tab {
         InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
-        InspectorTab::Resources => resources(p, a),
+        InspectorTab::Resources => {
+            // a remote session: the round trip to its node
+            let node = &p.key().node;
+            let latency = (!node.is_local())
+                .then(|| app.fl.fleet.get(node))
+                .flatten()
+                .filter(|v| v.live())
+                .map(|v| v.latency_ms);
+            resources(p, a, latency)
+        }
         InspectorTab::Activity => activity(app, &p.key().session(&a.id)),
     };
     // the summary takes the header's place: the row in the table and the rail already name the

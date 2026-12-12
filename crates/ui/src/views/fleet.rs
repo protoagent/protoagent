@@ -1249,11 +1249,11 @@ pub(super) fn hold<'a>(app: &'a App, node: &NodeId) -> Option<El<'a>> {
     )
 }
 
-/// `.where`: "gpu-box · 64 ms" in the pane header of a remote session.
+/// `.where`: "gpu-box" (or "gpu-box · offline") in the pane header of a remote session.
 pub(super) fn where_text(app: &App, node: &NodeId) -> Option<String> {
     let v = app.fl.fleet.get(node)?;
     Some(if v.live() {
-        format!("{node} · {} ms", v.latency_ms)
+        node.to_string()
     } else {
         format!("{node} · {}", v.state.word())
     })
