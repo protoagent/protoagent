@@ -1153,21 +1153,27 @@ impl App {
 
     pub fn new_session_rows(&self, filter: &str) -> Vec<Where> {
         let q = self.split_new_query(filter).1.to_lowercase();
+        let nodes: std::collections::HashMap<NodeId, (String, bool)> = self
+            .node_ids()
+            .into_iter()
+            .map(|n| (n.clone(), (self.node_host(&n), self.node_live(&n))))
+            .collect();
+        // one pass over rail_cards() (already in node order), not one per node
         let mut out = Vec::new();
-        for node in self.node_ids() {
-            let (host, live) = (self.node_host(&node), self.node_live(&node));
-            for c in self.rail_cards().into_iter().filter(|c| c.node == node) {
-                let hit = [&c.name, &c.path, &host]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&q));
-                if hit {
-                    out.push(Where {
-                        project: c.key(),
-                        name: c.name.clone(),
-                        host: host.clone(),
-                        live,
-                    });
-                }
+        for c in self.rail_cards() {
+            let Some((host, live)) = nodes.get(&c.node) else {
+                continue;
+            };
+            let hit = [&c.name, &c.path, host]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q));
+            if hit {
+                out.push(Where {
+                    project: c.key(),
+                    name: c.name.clone(),
+                    host: host.clone(),
+                    live: *live,
+                });
             }
         }
         out
