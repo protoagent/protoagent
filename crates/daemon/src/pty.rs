@@ -12,7 +12,10 @@ pub struct PtyChild {
     terminate: Signal,
     force_kill: Signal,
     /// the reader saw EOF and the session is finalized (`set_done`, `wait_done`)
-    done: (Mutex<bool>, std::sync::Condvar),
+    done: (
+        crate::lock_order::Ranked<bool, { crate::lock_order::SIGNAL }>,
+        std::sync::Condvar,
+    ),
     /// None once `close_input` dropped a pipe stdin
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     io: Io,
@@ -175,10 +178,8 @@ impl PtyChild {
     /// Waits up to `timeout` for `set_done`; true once it happened.
     pub fn wait_done(&self, timeout: std::time::Duration) -> bool {
         let done = self.done.0.lock().unwrap();
-        *self
-            .done
-            .1
-            .wait_timeout_while(done, timeout, |d| !*d)
+        *done
+            .wait_timeout_while(&self.done.1, timeout, |d| !*d)
             .unwrap()
             .0
     }

@@ -1,33 +1,50 @@
-//! Ranked mutexes for `Session`: debug builds check the lock order documented on `Registry`.
+//! Ranked mutexes for the daemon: debug builds check the lock order documented on `Registry`.
 //!
 //! Each `Ranked<T, R>` carries its rank as a const parameter. In debug builds every thread
 //! keeps the ranks of the ranked locks it holds; taking a lock whose rank is not above every
 //! held rank panics with both lock names, before blocking. Release builds compile the check
 //! out: the wrapper is a plain `Mutex` and the guard a plain `MutexGuard`.
+//!
+//! A `Condvar` wait releases the lock while it blocks: `RankedGuard::wait` and
+//! `RankedGuard::wait_timeout_while` drop the rank from the held set for the wait and put it
+//! back once the lock is reacquired.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LockResult, Mutex, MutexGuard, PoisonError, WaitTimeoutResult};
+use std::time::Duration;
 
+/// `Manager::spawn_lock`
+pub const SPAWN: u8 = 1;
+/// `Registry::persist_lock`
+pub const PERSIST: u8 = 2;
+/// `Registry::sessions`
+pub const SESSIONS: u8 = 3;
 /// `Session::turn`
-pub const TURN: u8 = 1;
+pub const TURN: u8 = 4;
 /// `Session::info`
-pub const INFO: u8 = 2;
+pub const INFO: u8 = 5;
 /// `Session::child`
-pub const CHILD: u8 = 3;
+pub const CHILD: u8 = 6;
 /// `Session::log`
-pub const LOG: u8 = 4;
+pub const LOG: u8 = 7;
 /// `Session::screen`
-pub const SCREEN: u8 = 5;
+pub const SCREEN: u8 = 8;
 /// `Session::feed`
-pub const FEED: u8 = 6;
+pub const FEED: u8 = 9;
 /// `Session::echo`
-pub const ECHO: u8 = 7;
+pub const ECHO: u8 = 10;
 /// Leaves: `Session::asks`, `replies`, `scope`, `loop_scan`. Two leaves are never nested.
-pub const LEAF: u8 = 8;
+pub const LEAF: u8 = 11;
+/// Condvar leaves: `Registry::exits`, `Registry::changes`, `PtyChild::done`. Never nested,
+/// and no other ranked lock is taken under them.
+pub const SIGNAL: u8 = 12;
 
 /// The name of a rank, for the panic message.
 pub fn rank_name(rank: u8) -> &'static str {
     match rank {
+        SPAWN => "Manager::spawn_lock",
+        PERSIST => "Registry::persist_lock",
+        SESSIONS => "Registry::sessions",
         TURN => "Session::turn",
         INFO => "Session::info",
         CHILD => "Session::child",
@@ -36,6 +53,7 @@ pub fn rank_name(rank: u8) -> &'static str {
         FEED => "Session::feed",
         ECHO => "Session::echo",
         LEAF => "a Session leaf lock (asks/replies/scope/loop_scan)",
+        SIGNAL => "a condvar leaf lock (Registry::exits/changes, PtyChild::done)",
         _ => "unknown rank",
     }
 }
@@ -60,7 +78,25 @@ fn check(rank: u8) {
     });
 }
 
-/// A mutex with a place in the `Session` lock order.
+/// Adds `rank` to this thread's held set.
+#[cfg(debug_assertions)]
+fn push(rank: u8) {
+    HELD.with(|h| h.borrow_mut().push(rank));
+}
+
+/// Removes the latest entry of `rank` from this thread's held set.
+#[cfg(debug_assertions)]
+fn pop(rank: u8) {
+    // guards may drop out of order: remove the latest entry of this rank
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        if let Some(i) = h.iter().rposition(|&r| r == rank) {
+            h.remove(i);
+        }
+    });
+}
+
+/// A mutex with a place in the daemon lock order.
 #[derive(Default)]
 pub struct Ranked<T, const R: u8>(Mutex<T>);
 
@@ -75,7 +111,7 @@ impl<T, const R: u8> Ranked<T, R> {
         check(R);
         let r = self.0.lock();
         #[cfg(debug_assertions)]
-        HELD.with(|h| h.borrow_mut().push(R));
+        push(R);
         match r {
             Ok(g) => Ok(RankedGuard(g)),
             Err(e) => Err(PoisonError::new(RankedGuard(e.into_inner()))),
@@ -102,13 +138,62 @@ impl<T, const R: u8> DerefMut for RankedGuard<'_, T, R> {
 #[cfg(debug_assertions)]
 impl<T, const R: u8> Drop for RankedGuard<'_, T, R> {
     fn drop(&mut self) {
-        // guards may drop out of order: remove the latest entry of this rank
-        HELD.with(|h| {
-            let mut h = h.borrow_mut();
-            if let Some(i) = h.iter().rposition(|&r| r == R) {
-                h.remove(i);
+        pop(R);
+    }
+}
+
+impl<'a, T, const R: u8> RankedGuard<'a, T, R> {
+    /// The std guard, with the rank left in the held set (no `Drop` runs).
+    fn into_inner(self) -> MutexGuard<'a, T> {
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never used or dropped again, so the guard is moved out exactly once.
+        unsafe { std::ptr::read(&me.0) }
+    }
+
+    /// Runs a `Condvar` wait on the std guard. The lock is released during the wait, so the
+    /// rank leaves the held set for it and returns once the lock is held again.
+    fn waiting<X>(
+        self,
+        wait: impl FnOnce(MutexGuard<'a, T>) -> LockResult<(MutexGuard<'a, T>, X)>,
+    ) -> LockResult<(Self, X)> {
+        let g = self.into_inner();
+        #[cfg(debug_assertions)]
+        pop(R);
+        let r = wait(g);
+        // the reacquire happened inside the wait: check the order as `lock` would
+        #[cfg(debug_assertions)]
+        {
+            check(R);
+            push(R);
+        }
+        match r {
+            Ok((g, x)) => Ok((RankedGuard(g), x)),
+            Err(e) => {
+                let (g, x) = e.into_inner();
+                Err(PoisonError::new((RankedGuard(g), x)))
             }
-        });
+        }
+    }
+
+    /// `Condvar::wait` on this guard.
+    pub fn wait(self, cv: &Condvar) -> LockResult<Self> {
+        match self.waiting(|g| match cv.wait(g) {
+            Ok(g) => Ok((g, ())),
+            Err(e) => Err(PoisonError::new((e.into_inner(), ()))),
+        }) {
+            Ok((g, ())) => Ok(g),
+            Err(e) => Err(PoisonError::new(e.into_inner().0)),
+        }
+    }
+
+    /// `Condvar::wait_timeout_while` on this guard.
+    pub fn wait_timeout_while(
+        self,
+        cv: &Condvar,
+        timeout: Duration,
+        condition: impl FnMut(&mut T) -> bool,
+    ) -> LockResult<(Self, WaitTimeoutResult)> {
+        self.waiting(|g| cv.wait_timeout_while(g, timeout, condition))
     }
 }
 
@@ -145,6 +230,64 @@ mod tests {
         }));
         assert!(r.is_err(), "log is still held: info must panic");
         drop(l);
+    }
+
+    #[test]
+    fn wait_releases_the_rank_and_takes_it_back() {
+        use std::sync::Arc;
+        let pair = Arc::new((Ranked::<bool, SIGNAL>::new(false), Condvar::new()));
+        let p = Arc::clone(&pair);
+        let t = std::thread::spawn(move || {
+            *p.0.lock().unwrap() = true;
+            p.1.notify_all();
+        });
+        let mut g = pair.0.lock().unwrap();
+        while !*g {
+            g = g.wait(&pair.1).unwrap();
+        }
+        t.join().unwrap();
+        HELD.with(|h| assert_eq!(*h.borrow(), vec![SIGNAL], "held again after the wait"));
+        drop(g);
+        HELD.with(|h| assert!(h.borrow().is_empty()));
+    }
+
+    #[test]
+    fn wait_timeout_while_keeps_outer_ranks_and_restores_its_own() {
+        let sessions = Ranked::<(), SESSIONS>::new(());
+        let pair = (Ranked::<u8, SIGNAL>::new(0), Condvar::new());
+        let _s = sessions.lock().unwrap();
+        let g = pair.0.lock().unwrap();
+        let (g, r) = g
+            .wait_timeout_while(&pair.1, Duration::from_millis(10), |v| *v == 0)
+            .unwrap();
+        assert!(r.timed_out());
+        HELD.with(|h| assert_eq!(*h.borrow(), vec![SESSIONS, SIGNAL]));
+        drop(g);
+        HELD.with(|h| assert_eq!(*h.borrow(), vec![SESSIONS]));
+    }
+
+    #[test]
+    fn the_rank_is_out_of_the_held_set_during_the_wait() {
+        let pair = (Ranked::<u8, SIGNAL>::new(0), Condvar::new());
+        let g = pair.0.lock().unwrap();
+        let mut seen = None;
+        let _ = g
+            .wait_timeout_while(&pair.1, Duration::ZERO, |_| {
+                // the condition runs under the lock: the rank is not pushed back yet
+                seen.get_or_insert_with(|| HELD.with(|h| h.borrow().clone()));
+                false
+            })
+            .unwrap();
+        assert_eq!(seen, Some(vec![]));
+    }
+
+    #[test]
+    #[should_panic(expected = "taking Registry::sessions while holding Session::info")]
+    fn registry_ranks_sit_above_session_ranks() {
+        let info = Ranked::<u8, INFO>::new(0);
+        let sessions = Ranked::<u8, SESSIONS>::new(0);
+        let _i = info.lock().unwrap();
+        let _s = sessions.lock().unwrap();
     }
 
     #[test]
