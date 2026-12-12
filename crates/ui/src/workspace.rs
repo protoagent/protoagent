@@ -106,6 +106,8 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
     Center,
+    /// a tab of the group, before its `n`th tab (`tabs.len()`: last)
+    Tab(usize),
     Left,
     Right,
     Top,
@@ -125,7 +127,7 @@ impl Zone {
     fn region(self) -> Option<pane_grid::Region> {
         use pane_grid::{Edge, Region};
         Some(Region::Edge(match self {
-            Zone::Center => return None,
+            Zone::Center | Zone::Tab(_) => return None,
             Zone::Left => Edge::Left,
             Zone::Right => Edge::Right,
             Zone::Top => Edge::Top,
@@ -242,14 +244,30 @@ impl Workspace {
         pane: Pane,
         zone: Zone,
     ) -> bool {
+        let here = self.locate(session);
+        // dropped back on its own place (a plain click on a tab): no move, a preview stays one
+        if let (Zone::Tab(at), Some((from, i))) = (zone, here) {
+            if from == pane && (at == i || at == i + 1) {
+                self.activate(pane, i);
+                return false;
+            }
+        }
         self.pin(session);
         let Some(target) = self.groups.as_ref().and_then(|g| g.grid.get(pane)) else {
             return false;
         };
-        if let Some((from, i)) = self.locate(session) {
-            if from == pane && (zone == Zone::Center || target.tabs.len() == 1) {
+        let mut at = match zone {
+            Zone::Tab(at) => Some(at),
+            _ => None,
+        };
+        if let Some((from, i)) = here {
+            let lone = target.tabs.len() == 1;
+            if from == pane && (zone == Zone::Center || lone) {
                 self.activate(pane, i);
                 return false;
+            }
+            if from == pane {
+                at = at.map(|a| if a > i { a - 1 } else { a });
             }
             // `from != pane`, or `from` keeps other tabs: `pane` survives the detach
             self.detach(from, i);
@@ -260,7 +278,7 @@ impl Workspace {
         match zone.region() {
             None => {
                 if let Some(grp) = g.grid.get_mut(pane) {
-                    let at = (grp.active + 1).min(grp.tabs.len());
+                    let at = at.unwrap_or(grp.active + 1).min(grp.tabs.len());
                     grp.tabs.insert(at, session.clone());
                     grp.active = at;
                 }
@@ -694,6 +712,30 @@ mod tests {
         assert!(ws.place(&p, &c, left, Zone::Right));
         assert_eq!(ws.focused_key(), Some(&c));
         assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
+    }
+
+    /// A tab dropped on the strip lands before the tab under it; on its own place nothing moves
+    /// and a preview stays one.
+    #[test]
+    fn tabs_reorder() {
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        let mut ws = Workspace::default();
+        for k in [&a, &b] {
+            ws.open(&p, k, None);
+        }
+        ws.preview(&p, &c);
+        let (pane, _) = ws.locate(&a).expect("a is open");
+        ws.place(&p, &c, pane, Zone::Tab(2));
+        assert!(ws.is_preview(&c), "dropped on itself: still a preview");
+        ws.place(&p, &c, pane, Zone::Tab(0));
+        assert_eq!(tabs(&ws), [vec!["c", "a", "b"]]);
+        assert!(!ws.is_preview(&c), "a moved tab is kept");
+        ws.place(&p, &c, pane, Zone::Tab(3));
+        assert_eq!(tabs(&ws), [vec!["a", "b", "c"]]);
+        ws.place(&p, &a, pane, Zone::Tab(2));
+        assert_eq!(tabs(&ws), [vec!["b", "a", "c"]]);
+        assert_eq!(ws.focused_key(), Some(&a));
     }
 
     /// Rail clicks share one preview tab; an open, a drag or a double click keeps it; the

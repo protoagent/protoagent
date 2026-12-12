@@ -1064,8 +1064,35 @@ mod snapshots {
             t.conn = termworker::Conn::Connected;
         }
         let (pane, i) = app.ws.locate(&others[1]).expect("previewed");
+        let _ = app.handle(Msg::Pane(PaneMsg::Clicked(pane)));
         let _ = app.handle(Msg::Pane(PaneMsg::TabMenu(Some((pane, i)))));
         check("terminal-preview", &app);
+    }
+
+    /// Many tabs in a narrow group: the names shrink to share the strip.
+    #[test]
+    fn terminal_tabs_many() {
+        let mut app = live(Screen::Home);
+        let (p, _) = busiest(&app);
+        let keys: Vec<SessionKey> = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .take(6)
+            .collect();
+        for k in &keys[..5] {
+            let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+                project: p.clone(),
+                session: k.clone(),
+            }));
+        }
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p,
+            session: keys[5].clone(),
+            axis: pane_grid::Axis::Vertical,
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        check("terminal-tabs-many", &app);
     }
 
     #[test]

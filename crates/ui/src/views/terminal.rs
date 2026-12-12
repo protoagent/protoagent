@@ -39,14 +39,13 @@ pub(super) fn terminals(app: &App) -> El<'_> {
         };
         let ring = view_of(app, id).and_then(|v| components::wait_ring(v.state));
         let outline = ring.unwrap_or(if solo { TERM_BG } else { line });
-        // a lone pane fills the centre edge to edge: no corners to round
-        let radius = if solo { 0.0 } else { R_L };
+        // square groups: their tab strips are flat (VS Code's)
+        let radius = 0.0;
         // always stacked, so the terminal keeps its widget state when a drag starts
         let body = iced::widget::stack![body, drop_zones(app, pane)];
         iced::widget::pane_grid::Content::new(body)
             .title_bar(
                 iced::widget::pane_grid::TitleBar::new(group_head(app, pane, grp, focused))
-                    .padding([0.0, SP3])
                     // the bar's bottom edge is the line under the header
                     .style(move |_| container::Style {
                         border: iced::Border {
@@ -105,6 +104,10 @@ fn drop_zones<'a>(app: &'a App, pane: iced::widget::pane_grid::Pane) -> El<'a> {
     let Some((_, over)) = app.tab_drag.over.filter(|(p, _)| *p == pane) else {
         return zones.into();
     };
+    if let Zone::Tab(_) = over {
+        // the strip shows it (`group_tab`)
+        return zones.into();
+    }
     // the half (or the whole) the session will take; neutral, like a selection
     let fill = || {
         container(space::horizontal())
@@ -114,7 +117,7 @@ fn drop_zones<'a>(app: &'a App, pane: iced::widget::pane_grid::Pane) -> El<'a> {
     let shade = || -> El<'a> { fill().style(|_| surface(theme::DROP, FG_3, R_L)).into() };
     let gap = || -> El<'a> { fill().into() };
     let preview: El = match over {
-        Zone::Center => shade(),
+        Zone::Center | Zone::Tab(_) => shade(),
         Zone::Left => row![shade(), gap()].into(),
         Zone::Right => row![gap(), shade()].into(),
         Zone::Top => iced::widget::column![shade(), gap()].into(),
@@ -136,16 +139,97 @@ fn group_head<'a>(
     let Some(key) = grp.key() else {
         return space::horizontal().into();
     };
+    let strip =
+        iced::widget::responsive(move |size| tab_strip(app, pane, grp, focused, size.width));
+    let strip = container(strip).height(TAB_H);
+    // the strip starts at the group's edge; the header keeps its inset
+    let head = container(pane_head(app, key)).padding([0.0, SP3]);
+    iced::widget::column![strip, head].into()
+}
+
+/// A tab's width besides its name: the drop bar, padding, state mark, gaps, close button.
+const TAB_CHROME: f32 = 2.0 + 2.0 * SP3 + theme::MARK + 2.0 * SP2 + theme::H_CTL_S + 1.0;
+/// The narrowest name: below it the strip shows a window of tabs around the active one.
+const TAB_NAME_MIN: f32 = 48.0;
+/// The widest name.
+const TAB_NAME_MAX: f32 = 180.0;
+/// Room for the `‹N` / `N›` counters of hidden tabs.
+const TAB_MORE_W: f32 = 36.0;
+
+/// A group's tabs in `width`: the names shrink to fit (VS Code's "shrink"); when even
+/// `TAB_NAME_MIN` does not fit, the tabs around the active one show and counters at the ends
+/// say how many are hidden, a click brings the next hidden one forward.
+fn tab_strip<'a>(
+    app: &'a App,
+    pane: iced::widget::pane_grid::Pane,
+    grp: &'a crate::workspace::Group,
+    focused: bool,
+    width: f32,
+) -> El<'a> {
+    let n = grp.tabs.len().max(1);
+    // shortcut: a remote tab's where-pill is not counted, so such a strip may clip a little
+    let room = (width / n as f32 - TAB_CHROME).clamp(TAB_NAME_MIN, TAB_NAME_MAX);
+    let fit = ((width - 2.0 * TAB_MORE_W) / (TAB_CHROME + TAB_NAME_MIN)).floor() as usize;
+    let (first, last) = if width / n as f32 - TAB_CHROME >= TAB_NAME_MIN {
+        (0, n)
+    } else {
+        let fit = fit.max(1);
+        let first = (grp.active + 1)
+            .saturating_sub(fit)
+            .min(n.saturating_sub(fit));
+        (first, (first + fit).min(n))
+    };
+    let more = |count: usize, left: bool, to: usize| -> El<'a> {
+        if count == 0 {
+            return space::horizontal().width(0).into();
+        }
+        let label = if left {
+            format!("‹{count}")
+        } else {
+            format!("{count}›")
+        };
+        components::area(
+            container(t(label, T_META, FG_3))
+                .width(TAB_MORE_W)
+                .height(TAB_H)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            false,
+            Msg::Pane(PaneMsg::TabPress(pane, to)),
+        )
+        .into()
+    };
     let tabs = (grp.tabs.iter().enumerate())
-        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused));
-    let strip = iced::widget::scrollable(row(tabs).spacing(1.0).height(TAB_H)).direction(
-        iced::widget::scrollable::Direction::Horizontal(
-            iced::widget::scrollable::Scrollbar::new()
-                .width(0)
-                .scroller_width(0),
-        ),
-    );
-    iced::widget::column![strip, pane_head(app, key)].into()
+        .skip(first)
+        .take(last - first)
+        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused, room));
+    let mut tabs = row![more(first, true, first.saturating_sub(1))]
+        .extend(tabs)
+        .push(more(n - last, false, last))
+        .spacing(1.0)
+        .height(TAB_H);
+    if app.dragged().is_some() {
+        // the strip's empty end: a dragged session lands last
+        let z = crate::workspace::Zone::Tab(grp.tabs.len());
+        let over = app.tab_drag.over == Some((pane, z));
+        let end = container(space::horizontal())
+            .width(2)
+            .height(TAB_H)
+            .style(move |_| {
+                surface(
+                    if over { FG } else { CANVAS },
+                    iced::Color::TRANSPARENT,
+                    0.0,
+                )
+            });
+        tabs = tabs.push(
+            iced::widget::mouse_area(row![end, space::horizontal().width(Length::Fill)])
+                .on_enter(Msg::Pane(PaneMsg::DropHover(pane, z)))
+                .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, z)))
+                .on_release(Msg::Pane(PaneMsg::Drop(pane, z))),
+        );
+    }
+    container(tabs).clip(true).into()
 }
 
 /// One tab: the session's state mark, its name, a close button on the shown one.
@@ -156,36 +240,44 @@ fn group_tab<'a>(
     key: &'a SessionKey,
     on: bool,
     focused: bool,
+    room: f32,
 ) -> El<'a> {
     let v = view_of(app, key);
     let name = v
         .as_ref()
         .map_or_else(|| key.id.clone(), |v| v.name.clone());
-    let name = components::cut(&name, 180.0, T_BODY, SANS);
+    let preview = app.ws.is_preview(key);
+    let font = if preview { theme::ITALIC } else { SANS };
+    let name = components::cut(&name, room, T_BODY, font);
     let mark: El = match &v {
         Some(v) => components::state_mark(v.state),
         None => space::horizontal().width(0).into(),
     };
-    // a preview tab (the next rail click replaces it) has its name dimmed, as VS Code's italic
-    let preview = app.ws.is_preview(key);
+    // a preview tab (the next rail click replaces it): its name dimmed and italic (VS Code's)
     let fg = match (on, preview) {
-        (true, false) => FG,
         (true, true) => theme::FG_2,
+        (true, false) => FG,
         (false, _) => FG_3,
     };
-    let mut r = row![mark, t(name, T_BODY, fg)]
-        .spacing(SP2)
-        .align_y(Alignment::Center);
+    let label: El = if preview {
+        iced::widget::text(name)
+            .size(T_BODY)
+            .font(theme::ITALIC)
+            .color(fg)
+            .into()
+    } else {
+        t(name, T_BODY, fg).into()
+    };
+    let mut r = row![mark, label].spacing(SP2).align_y(Alignment::Center);
     if let Some(w) = super::fleet::where_text(app, &key.node) {
         r = r.push(components::where_pill(w));
     }
-    if on {
-        r = r.push(icon_btn_s(
-            components::ICON_CLOSE,
-            Kind::Quiet,
-            Msg::Pane(PaneMsg::Close(Some(key.clone()))),
-        ));
-    }
+    // every tab closes; the shown one's cross is brighter
+    r = r.push(icon_btn_s(
+        components::ICON_CLOSE,
+        Kind::Quiet,
+        Msg::Pane(PaneMsg::Close(Some(key.clone()))),
+    ));
     let face = container(r)
         .height(TAB_H)
         .padding([0.0, SP3])
@@ -195,16 +287,33 @@ fn group_tab<'a>(
     // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
     // focused group
     let bg = if on { TERM_BG } else { CANVAS };
+    let line = if on { accent } else { bg };
     let top = container(space::horizontal())
         .width(Length::Fill)
         .height(2)
-        .style(move |_| surface(if on { accent } else { bg }, iced::Color::TRANSPARENT, 0.0));
+        .style(move |_| surface(line, iced::Color::TRANSPARENT, 0.0));
     let body = container(iced::widget::stack![face, top])
         .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
-    let tab = iced::widget::mouse_area(body)
+    // a dragged session over this tab lands before it: a bar on its left edge
+    let over = app.dragged().is_some()
+        && app.tab_drag.over == Some((pane, crate::workspace::Zone::Tab(i)));
+    let bar = container(space::horizontal())
+        .width(2)
+        .height(TAB_H)
+        .style(move |_| surface(if over { FG } else { bg }, iced::Color::TRANSPARENT, 0.0));
+    let body = row![bar, body];
+    let mut tab = iced::widget::mouse_area(body)
         .on_press(select)
+        .on_middle_press(Msg::Pane(PaneMsg::Close(Some(key.clone()))))
         .on_double_click(Msg::Pane(PaneMsg::PinTab(pane, i)))
         .on_right_press(Msg::Pane(PaneMsg::TabMenu(Some((pane, i)))));
+    if app.dragged().is_some() {
+        let z = crate::workspace::Zone::Tab(i);
+        tab = tab
+            .on_enter(Msg::Pane(PaneMsg::DropHover(pane, z)))
+            .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, z)))
+            .on_release(Msg::Pane(PaneMsg::Drop(pane, z)));
+    }
     let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(pane, i, preview));
     crate::w::popover(tab, menu, Msg::Pane(PaneMsg::TabMenu(None)))
 }
