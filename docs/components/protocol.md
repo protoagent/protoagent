@@ -23,6 +23,14 @@ Handshake первым фреймом: клиент шлёт `Hello{proto, clien
 отвечает `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack с
 `server: "incompatible (want 2)"` и закрытие коннекта. `auth` пока игнорируется (M6).
 
+`HelloAck.caps` (optional, since #614): the names of the requests this daemon knows, from
+`protoagent_protocol::cap` — `assignments`, `linear`, `hook`, `read_file`. Absent (an older
+daemon) means "unknown": the client sends the request and falls back on `is_unknown_request`.
+Present, a missing name means the daemon lacks the request: `Connection::lacks(cap)` lets the
+client take its fallback without sending it. Only requests with a client fallback get a name;
+the `is_unknown_request` fallbacks stay for daemons without the field. A new request with a
+fallback adds a `cap` constant and its name to `cap::ALL` (pinned by `hello_ack_caps_wire_shape`).
+
 ## Фактические сообщения (v2, `crates/protocol/src/lib.rs`)
 
 Запрос — JSON-фрейм `{"id": N, "action": "<snake_case>", ...params}`:
