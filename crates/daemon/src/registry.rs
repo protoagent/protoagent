@@ -401,15 +401,22 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 /// - `exits`, `changes`, `PersistWorker::state`, `PtyChild::done` and the `PtyChild`
 ///   writer/master locks are leaves.
 ///
-/// The `Session` locks are `lock_order::Ranked`: debug builds panic on an acquire against
-/// this order, as the total order turn → info → child → log → screen → feed → echo → the
-/// leaves (`asks`, `replies`, `scope`, `loop_scan`).
+/// These locks are `lock_order::Ranked`: debug builds panic on an acquire against this
+/// order, as the total order `spawn_lock` → `persist_lock` → `sessions` → turn → info →
+/// child → log → screen → feed → echo → the `Session` leaves (`asks`, `replies`, `scope`,
+/// `loop_scan`) → the condvar leaves (`exits`, `changes`, `PtyChild::done`). A condvar wait
+/// (`RankedGuard::wait_timeout_while`) lets go of the rank while the lock is released.
+/// `assign_lock`, `watch_cache`, `PersistWorker` and the `PtyChild` writer/master are not
+/// ranked.
 #[derive(Clone)]
 pub struct Registry {
-    pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    pub sessions: Arc<Ranked<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>>,
     /// pid → exit code. Пишет reaper-поток, читает ридер сессии при EOF.
     /// The condvar wakes readers waiting for a code (`record_exit`, `wait_exit`).
-    pub exits: Arc<(Mutex<HashMap<i32, i32>>, std::sync::Condvar)>,
+    pub exits: Arc<(
+        Ranked<HashMap<i32, i32>, { lock_order::SIGNAL }>,
+        std::sync::Condvar,
+    )>,
     /// protoagent home this daemon serves: sessions.json, logs, the index, agents.d, projects,
     /// recents, General and the GitHub cache all derive from it
     pub home: PathBuf,
@@ -418,10 +425,10 @@ pub struct Registry {
     /// остаются running, чтобы следующий старт их поднял (resume-on-start).
     pub shutdown: Arc<AtomicBool>,
     /// снимок+запись sessions.json по одному — поздний снимок не затирается ранним.
-    persist_lock: Arc<Mutex<()>>,
+    persist_lock: Arc<Ranked<(), { lock_order::PERSIST }>>,
     persist_worker: Arc<PersistWorker>,
     /// generation of the session list; watchers wait on it (`notify`, `wait_change`)
-    changes: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    changes: Arc<(Ranked<u64, { lock_order::SIGNAL }>, std::sync::Condvar)>,
     /// generation of project data clients cache (`SessionsUpdate::projects_gen`)
     projects_gen: Arc<AtomicU64>,
 }
@@ -463,8 +470,8 @@ impl Drop for PersistWorker {
 }
 
 fn write_sessions_snapshot(
-    sessions: &Mutex<HashMap<String, Arc<Session>>>,
-    persist_lock: &Mutex<()>,
+    sessions: &Ranked<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>,
+    persist_lock: &Ranked<(), { lock_order::PERSIST }>,
     home: &std::path::Path,
     worker: &PersistWorker,
 ) {
@@ -486,12 +493,12 @@ fn write_sessions_snapshot(
 impl Registry {
     pub fn new(home: PathBuf) -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Ranked::new(HashMap::new())),
             exits: Arc::default(),
             logs_dir: protoagent_core::paths::logs_dir(&home),
             home,
             shutdown: Arc::new(AtomicBool::new(false)),
-            persist_lock: Arc::new(Mutex::new(())),
+            persist_lock: Arc::new(Ranked::new(())),
             persist_worker: Arc::new(PersistWorker::new()),
             changes: Arc::default(),
             projects_gen: Arc::default(),
@@ -518,8 +525,8 @@ impl Registry {
     pub fn wait_exit(&self, pid: i32, timeout: std::time::Duration) -> Option<i32> {
         let (exits, cv) = &*self.exits;
         let exits = exits.lock().unwrap();
-        let exits = cv
-            .wait_timeout_while(exits, timeout, |e| !e.contains_key(&pid))
+        let exits = exits
+            .wait_timeout_while(cv, timeout, |e| !e.contains_key(&pid))
             .unwrap()
             .0;
         exits.get(&pid).copied()
@@ -539,7 +546,7 @@ impl Registry {
     pub fn wait_change(&self, seen: u64, timeout: std::time::Duration) -> u64 {
         let (gen, cv) = &*self.changes;
         let g = gen.lock().unwrap();
-        *cv.wait_timeout_while(g, timeout, |g| *g == seen).unwrap().0
+        *g.wait_timeout_while(cv, timeout, |g| *g == seen).unwrap().0
     }
 
     /// sessions.json (формат v1). Во время shutdown не пишется (см. `shutdown`).

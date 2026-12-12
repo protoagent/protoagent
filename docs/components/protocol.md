@@ -42,6 +42,12 @@ list | health
 create  {name, profile, workdir, env}
 ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
 stop | delete | artifacts {name}
+read_file {path, offset, len}        // кусок файла ноды до READ_CHUNK (1 МБ), base64 (`FileChunk`)
+list_files {path, offset?, limit?}   // записи каталога ноды с метаданными (`FileListing`, лимит `LIST_FILES_LIMIT = 2000`)
+stat_file {path}                     // метаданные одного пути на ноде (`FileEntry`, через `symlink_metadata`)
+create_dir {path}                    // создать папку на ноде
+rename_path {from, to}               // переименовать/перенести (без перезаписи существующего `to`)
+delete_path {path, recursive?}       // удалить файл/симлинк/папку (отказывает на `/` и `$HOME`)
 halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}
@@ -71,6 +77,8 @@ move_plan {workdir, key}             // перенос, шаг 1 на исход
 move_export {workdir, key, to}       // шаг 2: стоп, WIP-коммит грязного worktree, пакет → MovePackage
 move_read {token, name, off}         // ≤ MOVE_CHUNK (512 КБ) байт файла пакета: Vec<u8>, пусто в конце
 move_write {token, name, off, data}  // запись куска файла пакета на целевой ноде
+move_read_packed {token, name, off}  // ≤ MOVE_CHUNK_PACKED (2 МБ) байт файла пакета: deflate + base64 (pack_chunk)
+move_write_packed {token, name, off, data} // move_write с data из pack_chunk (cap `move_read_packed`)
 move_import {workdir, package}       // последний шаг на целевой: распаковка, старт; новое задание
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода

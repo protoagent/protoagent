@@ -355,6 +355,31 @@ pub fn get(home: &Path, id: &str) -> Result<Node> {
 struct NodesFile {
     version: u32,
     nodes: Vec<Node>,
+    /// this machine's name and icon: it has no entry in `nodes`
+    #[serde(default, skip_serializing_if = "Look::is_empty")]
+    local: Look,
+}
+
+/// This machine's display name and icon, as `Node::label` and `Node::icon` are for a remote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+}
+
+impl Look {
+    fn is_empty(&self) -> bool {
+        self.label.is_empty() && self.icon.is_empty()
+    }
+}
+
+/// This machine's look from `nodes.json`; default when the file is missing or unreadable.
+pub fn local_look(home: &Path) -> Look {
+    crate::paths::read_json_or_set_aside::<NodesFile>(&crate::paths::nodes_file(home))
+        .map(|f| f.local)
+        .unwrap_or_default()
 }
 
 /// A node id: 1–64 of `A-Za-z0-9-_.`, not `local`, not starting with `-` or `.` (it names the
@@ -412,10 +437,16 @@ pub fn list(home: &Path) -> Result<Vec<Node>> {
     Ok(file.nodes)
 }
 
+/// Writes `nodes`; this machine's look stays as it is.
 fn write(home: &Path, nodes: Vec<Node>) -> Result<()> {
+    write_with(home, nodes, local_look(home))
+}
+
+fn write_with(home: &Path, nodes: Vec<Node>, local: Look) -> Result<()> {
     let file = NodesFile {
         version: VERSION,
         nodes,
+        local,
     };
     crate::paths::atomic_write(
         &crate::paths::nodes_file(home),
@@ -460,10 +491,17 @@ pub fn rename(home: &Path, id: &str, new_id: &str) -> Result<()> {
     write(home, nodes)
 }
 
-/// Sets node `id`'s display name and icon (empty: the id, no icon).
+/// Sets node `id`'s display name and icon (empty: the id, no icon); `LOCAL` is this machine.
 pub fn set_look(home: &Path, id: &str, label: &str, icon: &str) -> Result<()> {
     let _lock = lock(home)?;
     let mut nodes = list(home)?;
+    if id == LOCAL {
+        let look = Look {
+            label: label.trim().into(),
+            icon: icon.trim().into(),
+        };
+        return write_with(home, nodes, look);
+    }
     let n = (nodes.iter_mut().find(|n| n.id == id)).with_context(|| format!("no node {id:?}"))?;
     (n.label, n.icon) = (label.trim().into(), icon.trim().into());
     write(home, nodes)

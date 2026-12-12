@@ -99,9 +99,8 @@ impl App {
             }
             FleetMsg::LookOpen(id) => {
                 self.fl.menu = false;
-                let (label, icon) = (self.fl.fleet.get(&id))
-                    .map(|v| (v.node.label.clone(), v.node.icon.clone()))
-                    .unwrap_or_default();
+                let (label, icon) = self.node_look(&id);
+                let (label, icon) = (label.to_string(), icon.to_string());
                 self.fl.dialog = Some(Dialog::Look { id, label, icon });
                 return iced::widget::operation::focus(LOOK_INPUT);
             }
@@ -532,13 +531,30 @@ impl App {
                         form.error = Some("Enter or browse a project folder".to_string());
                         return Task::none();
                     }
-                    let path = if node.is_local() {
-                        expand_tilde(&raw_parent)
-                    } else {
-                        raw_parent
-                    };
-                    self.fl.dialog = None;
-                    return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey { node, path })));
+                    if node.is_local() {
+                        let path = expand_tilde(&raw_parent);
+                        self.fl.dialog = None;
+                        return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey {
+                            node,
+                            path,
+                        })));
+                    }
+                    // the node's daemon validates the folder: its error stays in the form
+                    let (d, summarize) = (Daemon::for_node(&node), self.prefs.summaries);
+                    return Task::perform(
+                        tokio::task::spawn_blocking(move || {
+                            crate::data::open_project(&d, &raw_parent, summarize)
+                                .map(|_| ProjectKey {
+                                    node,
+                                    path: raw_parent,
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                        }),
+                        |r| match r {
+                            Ok(res) => Msg::Fleet(FleetMsg::ProjectCreateResult(res)),
+                            Err(e) => Msg::Fleet(FleetMsg::ProjectCreateResult(Err(e.to_string()))),
+                        },
+                    );
                 }
                 let name = form.name.trim().to_string();
                 let desc = form.desc.trim().to_string();

@@ -50,6 +50,8 @@ pub struct Fleet {
     nodes_key: Option<Option<(std::time::SystemTime, u64)>>,
     /// this machine's gauges, read while its node screen is open
     pub local_machine: Option<Machine>,
+    /// this machine's name and icon, from `nodes.json`
+    pub local: nodes::Look,
 }
 
 impl Fleet {
@@ -73,6 +75,7 @@ impl Fleet {
         let fresh = file_changed(&mut self.nodes_key, key).then(|| nodes::list(crate::home()));
         // an unreadable file keeps what runs: a typo there must not drop every tunnel
         if let Some(Ok(list)) = fresh {
+            self.local = nodes::local_look(crate::home());
             self.nodes.retain(|v| {
                 // a new label or icon keeps the tunnel
                 let keep = list.iter().any(|n| n.same_link(&v.node));

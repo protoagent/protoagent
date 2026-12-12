@@ -248,18 +248,21 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
     ];
+    // snapshots pin the screen: the default sits in the OS temp folder, another path per OS
+    let cache_default = if cfg!(test) {
+        "/tmp/protoagent-remote".to_string()
+    } else {
+        app.prefs.remote_cache().display().to_string()
+    };
     let cache_rows = vec![
         line(
             "Folder for files opened from nodes",
-            iced::widget::text_input(
-                &app.prefs.remote_cache().display().to_string(),
-                &app.prefs.remote_cache_dir,
-            )
-            .on_input(|d| Msg::Pref(PrefMsg::SetRemoteCacheDir(d)))
-            .size(T_BODY)
-            .font(theme::MONO)
-            .width(280)
-            .style(|_, s| components::input_style(s)),
+            iced::widget::text_input(&cache_default, &app.prefs.remote_cache_dir)
+                .on_input(|d| Msg::Pref(PrefMsg::SetRemoteCacheDir(d)))
+                .size(T_BODY)
+                .font(theme::MONO)
+                .width(280)
+                .style(|_, s| components::input_style(s)),
         ),
         line(
             "Delete copies older than",

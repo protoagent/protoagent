@@ -31,17 +31,20 @@ struct Session {                    // registry.rs; name = assignment id
   extracted_path, stats_path,       // <workdir>/.protoagent/assignments/<id>.{extracted,stats}.json
 }
 struct Registry {                   // Clone, Arc внутри
-  sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
-  exits: Arc<(Mutex<HashMap<i32, i32>>, Condvar)>,  // pid → код, пишет reaper
-  changes: Arc<(Mutex<u64>, Condvar)>,   // поколение списка для Watch
+  sessions: Arc<Ranked<HashMap<String, Arc<Session>>, SESSIONS>>,
+  exits: Arc<(Ranked<HashMap<i32, i32>, SIGNAL>, Condvar)>,  // pid → exit code, the reaper writes it
+  changes: Arc<(Ranked<u64, SIGNAL>, Condvar)>,   // list generation for Watch
   persist_lock, shutdown,
 }
 ```
 
-Порядок локов — doc-комментарий `Registry` (registry.rs). Локи `Session` — `lock_order::Ranked`
-с рангом: в debug-сборке взятие лока не выше уже удержанного паникует с именами обоих
-(`turn` → `info` → `child` → `log` → `screen` → `feed` → `echo` → листья); в release —
-обычный `Mutex`. Файлы заданий
+Lock order: the `Registry` doc comment (registry.rs). `Manager::spawn_lock`,
+`Registry::persist_lock`, `sessions`, `exits`, `changes`, the `Session` locks and
+`PtyChild::done` are `lock_order::Ranked`: in a debug build taking a lock not above every
+held one panics with both names (`spawn_lock` → `persist_lock` → `sessions` → `turn` →
+`info` → `child` → `log` → `screen` → `feed` → `echo` → `Session` leaves → condvar leaves
+`exits`/`changes`/`done`); a condvar wait (`RankedGuard::wait_timeout_while`) drops the rank
+while the lock is released. In release they are a plain `Mutex`. Файлы заданий
 (`assignments.rs`) меняются только под `Manager::assign_lock`; check-then-spawn
 в create/ensure/fork — под `Manager::spawn_lock`.
 

@@ -411,6 +411,26 @@ fn md_style() -> markdown::Style {
     }
 }
 
+/// Markdown's spans with `**strong**` in the loaded Geist SemiBold: iced asks for Bold, a face
+/// the UI does not load, and each OS then substitutes a system font of its own.
+fn spans(
+    text: &markdown::Text,
+    style: markdown::Style,
+) -> Vec<iced::widget::text::Span<'static, markdown::Uri>> {
+    text.spans(style)
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if let Some(f) = s.font.as_mut().filter(|f| f.family == theme::SANS.family) {
+                if f.weight == iced::font::Weight::Bold {
+                    f.weight = iced::font::Weight::Semibold;
+                }
+            }
+            s
+        })
+        .collect()
+}
+
 /// The assistant's Markdown as house widgets. Built from `markdown::Item`s rather than with
 /// `markdown::view`, which borrows the items: here they sit behind the feed's lock.
 fn blocks<'a>(items: &[markdown::Item]) -> El<'a> {
@@ -423,7 +443,7 @@ fn blocks<'a>(items: &[markdown::Item]) -> El<'a> {
 fn block<'a>(item: &markdown::Item) -> El<'a> {
     let style = md_style();
     let rich = |text: &markdown::Text, size: f32| {
-        rich_text(text.spans(style))
+        rich_text(spans(text, style))
             .size(size)
             .color(FG)
             .wrapping(Wrapping::Word)

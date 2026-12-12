@@ -1,0 +1,4 @@
+# `block` 0.1.6 (macOS: iced -> wgpu 27 -> metal) triggers a future-incompat
+# note on every build; it goes away once iced moves to a newer wgpu.
+[future-incompat-report]
+frequency = "never"

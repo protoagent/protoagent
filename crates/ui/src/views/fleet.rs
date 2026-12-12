@@ -352,20 +352,23 @@ pub(super) fn where_text(app: &App, node: &NodeId) -> Option<&'static str> {
     (!v.live()).then(|| v.state.word())
 }
 
-/// A remote node's mark at `size`: its icon (`NODE_ICONS`), else its name's first letter.
-/// None on this machine.
+/// A node's mark at `size`: its icon (`NODE_ICONS`), else a remote's first letter of its name.
+/// None on this machine without an icon, and on an unknown node.
 pub(crate) fn node_glyph<'a>(
     app: &App,
     node: &NodeId,
     size: f32,
     color: iced::Color,
 ) -> Option<El<'a>> {
-    let n = &app.fl.fleet.get(node)?.node;
-    let mark: El = match components::node_icon(&n.icon) {
+    if !node.is_local() {
+        app.fl.fleet.get(node)?;
+    }
+    let (_, icon) = app.node_look(node);
+    let mark: El = match components::node_icon(icon) {
         Some(svg) => components::icon(svg, size, color),
+        None if node.is_local() => return None,
         None => {
-            let name = if n.label.is_empty() { &n.id } else { &n.label };
-            let letter = name.chars().next().map(|c| c.to_uppercase().to_string());
+            let letter = (app.node_host(node).chars().next()).map(|c| c.to_uppercase().to_string());
             t(letter.unwrap_or_default(), T_META, color)
                 .font(theme::MONO_SEMI)
                 .into()

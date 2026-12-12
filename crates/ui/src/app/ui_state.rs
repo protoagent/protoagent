@@ -16,14 +16,24 @@ impl App {
         for w in &key_warnings {
             eprintln!("[keys] {w}");
         }
+        let mut files = app::FilesUi::default();
+        files.model.view = match ui.files_view.as_str() {
+            "tree" => protoagent_ui_lib::files_model::ViewMode::Tree,
+            "grid" => protoagent_ui_lib::files_model::ViewMode::Grid,
+            "columns" => protoagent_ui_lib::files_model::ViewMode::Columns,
+            _ => protoagent_ui_lib::files_model::ViewMode::Table,
+        };
+        files.model.show_hidden = ui.files_hidden;
         App {
             layout: app::Layout {
                 rail_open: ui.rail_open,
                 inspector_open: ui.inspector_open,
                 rail_w: ui.rail_w.clamp(160.0, 520.0),
                 insp_w: ui.insp_w.clamp(220.0, 640.0),
+                files_w: ui.files_w.clamp(240.0, 960.0),
                 ..Default::default()
             },
+            files,
             new_agent: ui.new_agent.clone(),
             launch: ui.launch.clone(),
             rail: app::RailUi {
@@ -82,6 +92,15 @@ impl App {
             launch: self.launch.clone(),
             rail_w: self.layout.rail_w,
             insp_w: self.layout.insp_w,
+            files_w: self.layout.files_w,
+            files_view: match self.files.model.view {
+                protoagent_ui_lib::files_model::ViewMode::Table => "",
+                protoagent_ui_lib::files_model::ViewMode::Tree => "tree",
+                protoagent_ui_lib::files_model::ViewMode::Grid => "grid",
+                protoagent_ui_lib::files_model::ViewMode::Columns => "columns",
+            }
+            .to_string(),
+            files_hidden: self.files.model.show_hidden,
             order: (self.rail.order.iter())
                 .filter(|(k, _)| k.node.is_local())
                 .map(|(k, ids)| (k.path.clone(), ids.clone()))

@@ -170,16 +170,28 @@ pub(super) fn delete_conversation_body<'a>(
     .into()
 }
 
+/// Where a move goes: the picked node, the nodes to pick from and the picked node's projects.
+pub(super) struct MoveTarget<'k> {
+    pub to: &'k NodeId,
+    pub targets: &'k [(NodeId, String)],
+    pub projects: &'k [(String, String)],
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn move_body<'a>(
     project: &ProjectKey,
     session: &SessionKey,
     name: &str,
+    target: MoveTarget,
     plan: Option<&protoagent_protocol::MovePlan>,
     step: &Option<(usize, String)>,
     error: &Option<String>,
     f: &Fields,
 ) -> Element<'a, Msg> {
     let node = project.node.to_string();
+    let host = (target.targets.iter())
+        .find(|(n, _)| n == target.to)
+        .map_or_else(|| target.to.to_string(), |(_, h)| h.clone());
     // progress replaces the form: the steps in a RAISED card with a progress bar
     if let Some((cur, detail)) = step {
         let steps_col = column(MOVE_STEPS.iter().enumerate().map(|(i, s)| {
@@ -237,8 +249,9 @@ pub(super) fn move_body<'a>(
                     R_L
                 )),
             para(vec![(
-                "You can close this; the move goes on and the session opens here when it starts."
-                    .into(),
+                format!(
+                    "You can close this; the move goes on and the session opens on {host} when it starts."
+                ),
                 FG_3,
             )]),
             buttons("Hide", iced::widget::space::horizontal().width(0).into()),
@@ -248,7 +261,7 @@ pub(super) fn move_body<'a>(
     }
     let mut what = vec![
         (name.to_string(), FG),
-        (format!(" stops on {node} and continues here. "), FG_2),
+        (format!(" stops on {node} and continues on {host}. "), FG_2),
     ];
     match plan {
         None => what.push(("Checking what it carries…".into(), FG_3)),
@@ -279,25 +292,65 @@ pub(super) fn move_body<'a>(
     let submit = Msg::Session(SessionMsg::Move {
         project: project.clone(),
         session: session.clone(),
+        to: target.to.clone(),
         dest: f.name.trim().to_string(),
     });
     let ok = plan.is_some() && !f.name.trim().is_empty();
+    let nodes = row(target.targets.iter().map(|(n, h)| {
+        components::chip(
+            h,
+            None,
+            n == target.to,
+            Msg::Modal(ModalMsg::MoveTo(n.clone())),
+        )
+    }))
+    .spacing(SP1)
+    .wrap();
+    let picked = f.name.trim();
+    let projects = column(target.projects.iter().map(|(pname, path)| {
+        let on = path == picked;
+        components::list_row(
+            t(
+                if on { "●" } else { "○" },
+                T_BODY,
+                if on { FG } else { FG_3 },
+            )
+            .into(),
+            t(pname.clone(), T_BODY, FG).into(),
+            Some(t(path.clone(), T_META, FG_3).into()),
+            space::horizontal().width(0).into(),
+            Msg::Modal(ModalMsg::Name(path.clone())),
+        )
+    }))
+    .spacing(2);
     let mut c = column![
-        semi("Move to this machine?", T_TITLE, FG),
+        semi("Move session", T_TITLE, FG),
         para(what),
+        column![label("To node"), nodes].spacing(SP1),
+    ]
+    .spacing(SP3);
+    if !target.projects.is_empty() {
+        c = c.push(
+            column![
+                label("Into project"),
+                container(scrollable(projects)).max_height(220.0)
+            ]
+            .spacing(SP1),
+        );
+    }
+    c = c.push(
         column![
             label(&if repo.is_empty() {
-                "Local folder to continue in".to_string()
+                format!("Folder on {host} to continue in")
             } else {
-                format!("Local clone of {repo}")
+                format!("Clone of {repo} on {host}")
             }),
             input("/path/to/repo", &f.name, |m| Msg::Modal(ModalMsg::Name(m)))
                 .id(INPUT_ID)
                 .on_submit_maybe(ok.then(|| submit.clone())),
         ]
         .spacing(SP1),
-    ]
-    .spacing(SP3);
+    );
     if let Some(e) = error {
         c = c.push(para(vec![(format!("Move failed: {e}"), FG)]));
     }

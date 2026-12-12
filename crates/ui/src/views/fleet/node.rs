@@ -169,7 +169,11 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
             .then(|| Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted))),
     );
     let title = row![
-        semi(host.clone(), T_PAGE, FG).font(MONO_SEMI),
+        row![]
+            .push(node_glyph(app, id, T_PAGE, FG))
+            .push(semi(host.clone(), T_PAGE, FG).font(MONO_SEMI))
+            .spacing(SP2)
+            .align_y(Alignment::Center),
         row![node_mark(lk.tone), t(lk.word.clone(), T_BODY, FG_2)]
             .spacing(SP_S)
             .align_y(Alignment::Center),
@@ -359,6 +363,13 @@ pub(super) fn node_menu<'a>(app: &'a App, id: &NodeId) -> El<'a> {
             f(FleetMsg::ShellSession(id.clone())),
         ));
     }
+    c = c.push(components::list_row(
+        t("✎", T_BODY, FG_2).into(),
+        t("Name and icon…", T_BODY, FG).into(),
+        None,
+        space::horizontal().width(0).into(),
+        f(FleetMsg::LookOpen(id.clone())),
+    ));
     c = c.push(item(
         "↻",
         "Restart daemon",
@@ -383,13 +394,6 @@ pub(super) fn node_menu<'a>(app: &'a App, id: &NodeId) -> El<'a> {
                 "Copy ssh target",
                 id_text(ssh.clone()).into(),
                 Msg::Window(WindowMsg::CopyText(ssh, "ssh target copied")),
-            ))
-            .push(components::list_row(
-                t("✎", T_BODY, FG_2).into(),
-                t("Name and icon…", T_BODY, FG).into(),
-                None,
-                space::horizontal().width(0).into(),
-                f(FleetMsg::LookOpen(id.clone())),
             ))
             .push(container(hline()).padding([SP1, 0.0]))
             .push(components::list_row(

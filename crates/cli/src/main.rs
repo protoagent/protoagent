@@ -218,11 +218,8 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
                 name: name.clone(),
                 raw: raw.clone(),
             };
-            if !conn.lacks(protoagent_protocol::cap::HOOK) {
-                match conn.call(&hook) {
-                    Err(e) if protoagent_protocol::is_unknown_request(&e) => {}
-                    r => return r.map(drop),
-                }
+            if let Some(r) = send_hook(&mut conn, &hook) {
+                return r;
             }
             match hook_fallback(&raw) {
                 Some((kind, message, worker)) => notify_request(name, kind, message, worker),
@@ -234,6 +231,18 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
     // a daemon older than Notify rejects it: nothing to do about it
     conn.call(&request?)?;
     Ok(())
+}
+
+/// Sends the hook to a daemon that takes it; `None`: it lacks `Hook` (by its capabilities or
+/// by rejecting the request), so the caller falls back to `Notify`.
+fn send_hook(conn: &mut Connection, hook: &protoagent_protocol::Request) -> Option<Result<()>> {
+    if !conn.lacks(protoagent_protocol::cap::HOOK) {
+        match conn.call(hook) {
+            Err(e) if protoagent_protocol::is_unknown_request(&e) => {}
+            r => return Some(r.map(drop)),
+        }
+    }
+    None
 }
 
 fn notify_request(
@@ -336,6 +345,45 @@ fn hook_fallback(raw: &str) -> Option<(&'static str, String, bool)> {
 #[cfg(test)]
 mod hook_tests {
     use super::hook_fallback;
+
+    /// A daemon that reports its capabilities without `hook` is not sent the hook: `notify`
+    /// falls back to `Notify` without a request the daemon would reject (#625).
+    #[test]
+    fn hook_skips_the_request_a_daemon_lacks() {
+        use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response};
+        let dir = std::env::temp_dir().join(format!("pa-caps-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _: Hello = read_json(&mut s).expect("hello");
+            let ack = HelloAck {
+                proto: protoagent_protocol::PROTO_VERSION,
+                server: "new".into(),
+                caps: Some(vec![protoagent_protocol::cap::LINEAR.into()]),
+            };
+            write_json(&mut s, &ack).expect("ack");
+            // any request that arrives is one the client should have skipped: accept it, so
+            // sending it shows up as a handled hook
+            if let Ok::<serde_json::Value, _>(req) = read_json(&mut s) {
+                let ok = Response {
+                    id: req["id"].as_u64().unwrap_or(0),
+                    ok: true,
+                    ..Default::default()
+                };
+                let _ = write_json(&mut s, &ok);
+            }
+        });
+        let mut conn = super::Connection::connect_to(&sock).expect("connect");
+        let hook = protoagent_protocol::Request::Hook {
+            name: "s".into(),
+            raw: "{}".into(),
+        };
+        assert!(super::send_hook(&mut conn, &hook).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_old_daemon_gets_what_notify_can_say() {
@@ -475,6 +523,13 @@ fn move_cmd(
             eprintln!("copying {} KB of {} KB", done / 1024, total / 1024)
         }
         MovePhase::Copying { .. } => {}
+        MovePhase::Copied(s) => eprintln!(
+            "copied {} KB in {:.1}s: {} KB read, {} KB written",
+            s.bytes / 1024,
+            s.ms as f64 / 1000.0,
+            s.read_wire / 1024,
+            s.write_wire / 1024
+        ),
         MovePhase::Starting => eprintln!("starting in {dest}…"),
     })?;
     println!("moved {} from {from} into {dest} as {}", a.name, moved.id);

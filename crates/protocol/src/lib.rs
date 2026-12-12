@@ -79,9 +79,12 @@ pub mod cap {
     pub const HOOK: &str = "hook";
     /// `Request::ReadFile`; without it the UI copies the file over `ssh cat`.
     pub const READ_FILE: &str = "read_file";
+    /// `Request::MoveReadPacked` and `Request::MoveWritePacked`; without them a move copies with
+    /// `MoveRead` / `MoveWrite`.
+    pub const MOVE_PACKED: &str = "move_read_packed";
 
     /// Everything this build's daemon reports.
-    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE];
+    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE, MOVE_PACKED];
 }
 
 /// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
@@ -331,6 +334,37 @@ pub enum Request {
         path: String,
         offset: u64,
         len: u32,
+    },
+    /// Directory entries of the daemon machine's absolute `path`, paginated from `offset`
+    /// with at most `limit` entries (capped at [`LIST_FILES_LIMIT`]). An old daemon rejects it.
+    ListFiles {
+        path: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Metadata for a single file or directory at the daemon machine's absolute `path`.
+    /// An old daemon rejects it.
+    StatFile {
+        path: String,
+    },
+    /// Creates a directory at the daemon machine's absolute `path`. An old daemon rejects it.
+    CreateDir {
+        path: String,
+    },
+    /// Renames or moves `from` to `to` on the daemon machine (refuses to overwrite an existing
+    /// destination). An old daemon rejects it.
+    RenamePath {
+        from: String,
+        to: String,
+    },
+    /// Deletes `path` on the daemon machine (`recursive` required for non-empty directories;
+    /// refuses filesystem root and home). An old daemon rejects it.
+    DeletePath {
+        path: String,
+        #[serde(default)]
+        recursive: bool,
     },
     Signal {
         name: String,
@@ -702,6 +736,38 @@ pub enum Request {
         off: u64,
         data: Vec<u8>,
     },
+    /// [`Request::MoveRead`] with up to [`MOVE_CHUNK_PACKED`] bytes, deflated and base64'd
+    /// ([`pack_chunk`]); empty at the end. A JSON array costs up to 4 bytes per byte.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveReadPacked { token: "t1".into(), name: "repo.bundle".into(), off: 0 };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_read_packed", "token": "t1", "name": "repo.bundle", "off": 0})
+    /// );
+    /// ```
+    MoveReadPacked {
+        token: String,
+        name: String,
+        off: u64,
+    },
+    /// [`Request::MoveWrite`] with `data` from [`pack_chunk`].
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveWritePacked { token: "t1".into(), name: "repo.bundle".into(), off: 0, data: "AQ==".into() };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_write_packed", "token": "t1", "name": "repo.bundle", "off": 0, "data": "AQ=="})
+    /// );
+    /// ```
+    MoveWritePacked {
+        token: String,
+        name: String,
+        off: u64,
+        data: String,
+    },
     /// Move, last step on the target: unpacks `package` (its files sent with `MoveWrite`) into
     /// project `workdir` and starts the session; answers the new assignment.
     ///
@@ -798,6 +864,42 @@ pub enum Request {
 /// Largest [`Request::MoveRead`] answer, in bytes: as a JSON array a byte takes up to 4, so a
 /// chunk stays well under [`MAX_FRAME`].
 pub const MOVE_CHUNK: usize = 512 * 1024;
+
+/// Largest [`Request::MoveReadPacked`] chunk, in bytes before packing: deflate adds little to
+/// incompressible bytes and base64 a third, still under [`MAX_FRAME`].
+pub const MOVE_CHUNK_PACKED: usize = 2 * 1024 * 1024;
+
+/// A move chunk for the wire: deflated (fast level: transcripts shrink, a git bundle is
+/// already packed) and base64'd.
+///
+/// ```
+/// let s = protoagent_protocol::pack_chunk(&[7; 1000]);
+/// assert!(s.len() < 100);
+/// assert_eq!(protoagent_protocol::unpack_chunk(&s).unwrap(), vec![7; 1000]);
+/// ```
+pub fn pack_chunk(bytes: &[u8]) -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    // writing into a Vec cannot fail
+    z.write_all(bytes).expect("deflate into memory");
+    let z = z.finish().expect("deflate into memory");
+    base64::engine::general_purpose::STANDARD.encode(z)
+}
+
+/// The bytes of a [`pack_chunk`] string; more than [`MOVE_CHUNK_PACKED`] of them is an error
+/// (the string comes from another node).
+pub fn unpack_chunk(s: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine;
+    use std::io::Read;
+    let z = base64::engine::general_purpose::STANDARD.decode(s)?;
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(&z[..])
+        .take(MOVE_CHUNK_PACKED as u64 + 1)
+        .read_to_end(&mut out)?;
+    anyhow::ensure!(out.len() <= MOVE_CHUNK_PACKED, "move chunk too large");
+    Ok(out)
+}
 
 /// The answer to [`Request::MovePlan`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1288,6 +1390,128 @@ fn format_epoch(secs: u64) -> String {
 /// whatever the file's size.
 pub const READ_CHUNK: u32 = 1 << 20;
 
+/// Maximum directory entries returned in one `ListFiles` reply, keeping the JSON payload well
+/// below [`MAX_FRAME`].
+pub const LIST_FILES_LIMIT: u32 = 2_000;
+
+/// Kind of a filesystem entry as reported by `lstat` (`symlink_metadata`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One filesystem entry returned by [`Request::ListFiles`] or [`Request::StatFile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FileKind,
+    pub size: u64,
+    /// Raw POSIX `st_mode` bits (file type + permission bits).
+    pub mode: u32,
+    /// Modification time in milliseconds since the Unix epoch (0 if unavailable).
+    pub mtime_ms: i64,
+    /// Lowercased file extension without leading dot (empty for directories or files without one).
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_broken: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_is_dir: Option<bool>,
+}
+
+impl FileEntry {
+    /// True for a directory or a non-broken symlink whose target is a directory.
+    pub fn is_dir_like(&self) -> bool {
+        self.kind == FileKind::Dir || self.symlink_is_dir == Some(true)
+    }
+}
+
+/// A paginated [`Request::ListFiles`] reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListing {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub entries: Vec<FileEntry>,
+    /// Total number of entries in `path` before pagination.
+    pub total: u32,
+    /// True when more entries exist past `offset + entries.len()`.
+    pub truncated: bool,
+}
+
+/// Formats POSIX `st_mode` bits into a 10-character `ls -l` string (e.g. `drwxr-xr-x`).
+pub fn format_mode(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o010000 => 'p',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o140000 => 's',
+        _ => '-',
+    };
+    let bit = |mask: u32, ch: char| if mode & mask != 0 { ch } else { '-' };
+    let ux = match (mode & 0o100 != 0, mode & 0o4000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let gx = match (mode & 0o010 != 0, mode & 0o2000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let ox = match (mode & 0o001 != 0, mode & 0o1000 != 0) {
+        (true, true) => 't',
+        (false, true) => 'T',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let chars = [
+        kind,
+        bit(0o400, 'r'),
+        bit(0o200, 'w'),
+        ux,
+        bit(0o040, 'r'),
+        bit(0o020, 'w'),
+        gx,
+        bit(0o004, 'r'),
+        bit(0o002, 'w'),
+        ox,
+    ];
+    chars.into_iter().collect()
+}
+
+/// Formats a byte count into a compact human-readable string (`512 B`, `1.4 KB`, `24.8 MB`).
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
 /// A `ReadFile` reply: the file's whole size and this chunk's bytes, base64 (the wire is JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChunk {
@@ -1349,6 +1573,16 @@ mod frame_tests {
         );
     }
 
+    /// A chunk from another node that inflates past the limit is refused, not read whole.
+    #[test]
+    fn unpack_chunk_refuses_an_oversized_chunk() {
+        let big = pack_chunk(&vec![0; MOVE_CHUNK_PACKED + 1]);
+        assert!(big.len() < 64 * 1024, "zeros deflate small");
+        assert!(unpack_chunk(&big).is_err());
+        let max = vec![1; MOVE_CHUNK_PACKED];
+        assert_eq!(unpack_chunk(&pack_chunk(&max)).unwrap(), max);
+    }
+
     #[test]
     fn hello_ack_caps_wire_shape() {
         let ack = HelloAck {
@@ -1359,10 +1593,18 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "move_read_packed"]})
         );
         // each name is the request's own action tag
         for (c, req) in [
+            (
+                cap::MOVE_PACKED,
+                serde_json::to_value(Request::MoveReadPacked {
+                    token: "t".into(),
+                    name: "n".into(),
+                    off: 0,
+                }),
+            ),
             (
                 cap::ASSIGNMENTS,
                 serde_json::to_value(Request::Assignments {
@@ -1411,6 +1653,84 @@ mod frame_tests {
             serde_json::json!({"size": 9, "data": "AP9wbmc="})
         );
         assert_eq!(c.bytes().unwrap(), b"\x00\xffpng");
+    }
+
+    #[test]
+    fn list_files_and_stat_wire_shape() {
+        let v = serde_json::to_value(Request::ListFiles {
+            path: "/tmp".into(),
+            offset: 10,
+            limit: 200,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"action": "list_files", "path": "/tmp", "offset": 10, "limit": 200})
+        );
+        let s = serde_json::to_value(Request::StatFile {
+            path: "/tmp/a.rs".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s,
+            serde_json::json!({"action": "stat_file", "path": "/tmp/a.rs"})
+        );
+        let entry = FileEntry {
+            name: "a.rs".into(),
+            path: "/tmp/a.rs".into(),
+            kind: FileKind::File,
+            size: 123,
+            mode: 0o100644,
+            mtime_ms: 1_700_000_000_000,
+            ext: "rs".into(),
+            hidden: false,
+            symlink_target: None,
+            symlink_broken: None,
+            symlink_is_dir: None,
+        };
+        let listing = FileListing {
+            path: "/tmp".into(),
+            parent: Some("/".into()),
+            entries: vec![entry.clone()],
+            total: 1,
+            truncated: false,
+        };
+        let back: FileListing =
+            serde_json::from_value(serde_json::to_value(&listing).unwrap()).unwrap();
+        assert_eq!(back, listing);
+        assert_eq!(format_mode(0o040755), "drwxr-xr-x");
+        assert_eq!(format_mode(0o100644), "-rw-r--r--");
+        assert_eq!(format_mode(0o120777), "lrwxrwxrwx");
+        assert_eq!(format_mode(0o104755), "-rwsr-xr-x");
+        assert_eq!(format_mode(0o041777), "drwxrwxrwt");
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
+
+        assert_eq!(
+            serde_json::to_value(Request::CreateDir {
+                path: "/tmp/new".into()
+            })
+            .unwrap(),
+            serde_json::json!({"action": "create_dir", "path": "/tmp/new"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::RenamePath {
+                from: "/tmp/a".into(),
+                to: "/tmp/b".into()
+            })
+            .unwrap(),
+            serde_json::json!({"action": "rename_path", "from": "/tmp/a", "to": "/tmp/b"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::DeletePath {
+                path: "/tmp/b".into(),
+                recursive: true
+            })
+            .unwrap(),
+            serde_json::json!({"action": "delete_path", "path": "/tmp/b", "recursive": true})
+        );
     }
 
     #[test]

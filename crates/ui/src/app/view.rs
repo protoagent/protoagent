@@ -62,6 +62,7 @@ impl App {
             ViewMsg::ModifiersChanged(m) => {
                 self.digit_mods_held = self.keys.digit_mods() == Some(m);
                 self.shift_held = m.shift();
+                self.cmd_held = m.command() || m.control();
                 Task::none()
             }
             ViewMsg::WindowFocused(on) => {
@@ -69,6 +70,7 @@ impl App {
                 // a chord half typed elsewhere is not this window's
                 if !on {
                     self.rebinding = None;
+                    self.files.drag = super::files::FileDrag::Idle;
                 }
                 // another window on the same daemon may have resized these PTYs to its panes;
                 // the focused window sends its sizes again, or its grid and the PTY disagree
