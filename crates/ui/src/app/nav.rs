@@ -33,6 +33,7 @@ impl App {
                 Task::none()
             }
             NavMsg::ForgetOpen(project, name) => {
+                self.fl.dialog = None;
                 self.modal = Some(modal::Kind::Forget { project, name });
                 Task::none()
             }
@@ -107,7 +108,10 @@ impl App {
                 Task::none()
             }
             NavMsg::PickFolder => {
-                Task::perform(pick_folder(), |r| Msg::Nav(NavMsg::FolderPicked(r)))
+                let start = self.default_project_parent();
+                Task::perform(pick_folder("Open project folder", Some(start)), |r| {
+                    Msg::Nav(NavMsg::FolderPicked(r))
+                })
             }
             // a folder of this machine
             NavMsg::FolderPicked(Ok(path)) => {

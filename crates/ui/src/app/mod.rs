@@ -26,7 +26,10 @@ mod window;
 
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
-pub(crate) use fleet::{AddNode, Dialog, FleetMsg, FleetUi, ADD_INPUT, NEW_INPUT};
+pub(crate) use fleet::{
+    AddNode, Dialog, FleetMsg, FleetUi, NewProjectForm, ADD_INPUT, NEW_INPUT, PROJECTS_INPUT,
+    PROJECT_NAME_INPUT,
+};
 pub(crate) use gh::Gh;
 pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
 pub(crate) use layout::{Layout, LayoutMsg};

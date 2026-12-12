@@ -1634,4 +1634,20 @@ mod snapshots {
         app.screen = Screen::Project(p);
         check("project-pipelines", &app);
     }
+
+    /// The two-step Projects dialog (Ctrl Shift N): list step, then create-new step.
+    #[test]
+    fn projects_dialog() {
+        let mut app = live(Screen::Home);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsOpen));
+        check("projects", &app);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsCreateStep(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectParent(
+            "/home/mike/projects/mike".into(),
+        )));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectName(
+            "billing-service".into(),
+        )));
+        check("projects-create", &app);
+    }
 }
