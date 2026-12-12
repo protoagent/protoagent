@@ -4,7 +4,7 @@
 use super::project::{launch_tags, pill};
 use super::*;
 use crate::app::{
-    AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, NEW_INPUT, PROJECTS_INPUT,
+    AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT, PROJECTS_INPUT,
     PROJECT_NAME_INPUT,
 };
 use crate::NodeId;
@@ -630,6 +630,13 @@ fn node_menu<'a>(app: &'a App, id: &NodeId) -> El<'a> {
                 id_text(ssh.clone()).into(),
                 Msg::Window(WindowMsg::CopyText(ssh, "ssh target copied")),
             ))
+            .push(components::list_row(
+                t("✎", T_BODY, FG_2).into(),
+                t("Name and icon…", T_BODY, FG).into(),
+                None,
+                space::horizontal().width(0).into(),
+                f(FleetMsg::LookOpen(id.clone())),
+            ))
             .push(container(hline()).padding([SP1, 0.0]))
             .push(components::list_row(
                 t("−", T_BODY, FG_2).into(),
@@ -757,6 +764,7 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
     Some(match app.fl.dialog.as_ref()? {
         Dialog::Add(a) => add_dialog(app, a),
         Dialog::Remove(id) => remove_dialog(app, id),
+        Dialog::Look { id, label, icon } => look_dialog(id, label, icon),
         Dialog::NewSession { filter, sel, setup } => new_session(app, filter, *sel, *setup),
         Dialog::Projects {
             filter,
@@ -953,6 +961,59 @@ fn add_dialog<'a>(app: &'a App, a: &'a AddNode) -> El<'a> {
         .into()
     };
     frame("Add node".into(), true, body.into(), foot, 560.0)
+}
+
+/// A remote node's display name and icon; the id (`--node`, tunnels) stays.
+fn look_dialog<'a>(id: &NodeId, label: &'a str, icon: &str) -> El<'a> {
+    let f = Msg::Fleet;
+    let body = column![
+        semi("Name", T_META, FG_2),
+        input(id.as_str(), label, true)
+            .id(LOOK_INPUT)
+            .on_input(|s| Msg::Fleet(FleetMsg::LookLabel(s)))
+            .on_submit(f(FleetMsg::Enter)),
+        semi("Icon", T_META, FG_2),
+        // the chosen one is raised; a second press clears it
+        Row::with_children(components::NODE_ICONS.iter().map(|&(key, _, svg)| {
+            let on = icon == key;
+            let next = if on { String::new() } else { key.to_string() };
+            components::icon_btn_s(
+                svg,
+                if on { Kind::Normal } else { Kind::Quiet },
+                f(FleetMsg::LookIcon(next)),
+            )
+            .into()
+        }))
+        .spacing(SP1),
+        t(
+            "The icon marks this node in the rail and its sessions' tabs. No icon: the name's \
+             first letter. Empty name: the id.",
+            T_META,
+            FG_3
+        )
+        .wrapping(iced::widget::text::Wrapping::Word),
+    ]
+    .spacing(SP1);
+    let foot = row![
+        space::horizontal(),
+        btn(
+            "Cancel",
+            Kind::Quiet,
+            false,
+            Some("Esc"),
+            f(FleetMsg::DialogClose)
+        ),
+        btn(
+            "Save",
+            Kind::Primary,
+            false,
+            Some("Enter"),
+            f(FleetMsg::LookSave)
+        ),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    frame(format!("Node {id}"), false, body.into(), foot.into(), 460.0)
 }
 
 fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {
@@ -1275,14 +1336,32 @@ pub(super) fn hold<'a>(app: &'a App, node: &NodeId) -> Option<El<'a>> {
     )
 }
 
-/// `.where`: "gpu-box" (or "gpu-box · offline") in the pane header of a remote session.
-pub(super) fn where_text(app: &App, node: &NodeId) -> Option<String> {
+/// A remote node that is not live: its state word ("offline"), shown beside its glyph.
+pub(super) fn where_text(app: &App, node: &NodeId) -> Option<&'static str> {
     let v = app.fl.fleet.get(node)?;
-    Some(if v.live() {
-        node.to_string()
-    } else {
-        format!("{node} · {}", v.state.word())
-    })
+    (!v.live()).then(|| v.state.word())
+}
+
+/// A remote node's mark at `size`: its icon (`NODE_ICONS`), else its name's first letter.
+/// None on this machine.
+pub(crate) fn node_glyph<'a>(
+    app: &App,
+    node: &NodeId,
+    size: f32,
+    color: iced::Color,
+) -> Option<El<'a>> {
+    let n = &app.fl.fleet.get(node)?.node;
+    let mark: El = match components::node_icon(&n.icon) {
+        Some(svg) => components::icon(svg, size, color),
+        None => {
+            let name = if n.label.is_empty() { &n.id } else { &n.label };
+            let letter = name.chars().next().map(|c| c.to_uppercase().to_string());
+            t(letter.unwrap_or_default(), T_META, color)
+                .font(theme::MONO_SEMI)
+                .into()
+        }
+    };
+    Some(container(mark).center(size).into())
 }
 
 /// Header: "● 3 of 4 nodes"; a click sends `msg` (the halt popover, which leads to `worst_node`).

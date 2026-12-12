@@ -74,7 +74,8 @@ impl Fleet {
         // an unreadable file keeps what runs: a typo there must not drop every tunnel
         if let Some(Ok(list)) = fresh {
             self.nodes.retain(|v| {
-                let keep = list.contains(&v.node);
+                // a new label or icon keeps the tunnel
+                let keep = list.iter().any(|n| n.same_link(&v.node));
                 if !keep {
                     daemon::set_tunnel(&v.id(), None);
                     out.removed.push(v.id());
@@ -83,7 +84,9 @@ impl Fleet {
             });
             for n in list {
                 let id = NodeId::new(&n.id);
-                if self.get(&id).is_none() {
+                if let Some(v) = self.get_mut(&id) {
+                    v.node = n;
+                } else {
                     daemon::set_tunnel(&id, Some(Tunnel::start(crate::home(), n.clone(), true)));
                     self.nodes.push(Remote {
                         node: n,
