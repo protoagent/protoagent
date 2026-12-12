@@ -96,12 +96,13 @@ impl PtyChild {
 
     /// `sh -c <cmd_line>` with stdin/stdout pipes: a headless agent speaks NDJSON, and a PTY
     /// would echo its input and turn `\n` into `\r\n`. Its own session, like a PTY child.
-    /// Its stderr goes to `stderr` (the session's `<name>.stderr`), apart from the NDJSON.
+    /// Each line of its stderr, apart from the NDJSON, goes to `on_stderr` on a thread of its
+    /// own until the agent closes it.
     pub fn spawn_pipes(
         cmd_line: &str,
         workdir: &str,
         env: &BTreeMap<String, String>,
-        stderr: std::fs::File,
+        mut on_stderr: impl FnMut(&[u8]) + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         use std::os::unix::process::CommandExt;
         let mut cmd = std::process::Command::new("sh");
@@ -110,7 +111,7 @@ impl PtyChild {
             .current_dir(workdir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(stderr);
+            .stderr(std::process::Stdio::piped());
         for k in protoagent_protocol::foreign_session_vars() {
             cmd.env_remove(k);
         }
@@ -129,6 +130,18 @@ impl PtyChild {
         let pid = child.id() as i32;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        std::thread::Builder::new()
+            .name(format!("stderr-{pid}"))
+            .spawn(move || {
+                use std::io::BufRead;
+                let mut r = std::io::BufReader::new(stderr);
+                let mut line = Vec::new();
+                while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                    on_stderr(&line);
+                    line.clear();
+                }
+            })?;
         // the registry reaps the pid (`wait_exit`); dropping `child` does not wait on it
         drop(child);
         let (terminate, force_kill) = signals(pid);
@@ -242,8 +255,7 @@ mod tests {
     /// ends it (how a headless agent stops cleanly).
     #[test]
     fn a_pipe_child_ends_when_its_input_closes() {
-        let child =
-            PtyChild::spawn_pipes("cat", "/", &BTreeMap::new(), dev_null()).expect("spawn cat");
+        let child = PtyChild::spawn_pipes("cat", "/", &BTreeMap::new(), |_| {}).expect("spawn cat");
         let sid = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(child.pid))).unwrap();
         assert_eq!(sid.as_raw(), child.pid, "its own session");
         let mut r = child.take_reader().expect("stdout");
@@ -260,9 +272,5 @@ mod tests {
     fn agents_get_a_colour_terminal() {
         assert!(output(&[]).contains("xterm-256color|truecolor"));
         assert!(output(&[("TERM", "dumb"), ("COLORTERM", "")]).contains("dumb|"));
-    }
-
-    fn dev_null() -> std::fs::File {
-        std::fs::File::create("/dev/null").expect("open /dev/null")
     }
 }

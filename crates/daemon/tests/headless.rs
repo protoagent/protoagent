@@ -1,6 +1,6 @@
 //! A headless session runs over pipes: its first message goes to stdin as one stream-json
 //! line, what it prints is the session output, input reaches it, and Stop ends it by closing
-//! stdin (no signal needed).
+//! stdin (no signal needed). Its stderr lines join the output as notice lines.
 
 mod common;
 
@@ -23,10 +23,11 @@ fn a_headless_session_talks_over_pipes() {
     std::fs::create_dir_all(&agents).unwrap();
     // a "claude" agent (headless is for those only) that echoes its stdin; the stream-json
     // flags land in `sh -c`'s positional parameters and are ignored. It ignores SIGTERM (the
-    // disposition survives exec), so only end of input ends it before the 5 s SIGKILL
+    // disposition survives exec), so only end of input ends it before the 5 s SIGKILL. It
+    // warns on stderr first
     std::fs::write(
         agents.join("claude-echo.toml"),
-        "name = \"claude-echo\"\nlaunch = \"sh -c 'trap \\\"\\\" TERM; exec cat' --\"\n\n[detect]\nkind = \"none\"\n",
+        "name = \"claude-echo\"\nlaunch = \"sh -c 'trap \\\"\\\" TERM; echo careful >&2; exec cat' --\"\n\n[detect]\nkind = \"none\"\n",
     )
     .unwrap();
     let wd = proj.to_str().unwrap().to_string();
@@ -50,6 +51,12 @@ fn a_headless_session_talks_over_pipes() {
     common::wait_for("input echoed", Duration::from_secs(10), || {
         screen(&mut conn).contains(r#"\"type\":\"ping\""#)
     });
+    // added at a line boundary, by the time the agent's next line comes at the latest
+    assert!(
+        screen(&mut conn).contains(r#"{\"text\":\"careful\",\"type\":\"protoagent_stderr\"}"#),
+        "{}",
+        screen(&mut conn)
+    );
 
     conn.call_stop(&a.id).unwrap();
     let info = conn
