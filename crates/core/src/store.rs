@@ -78,12 +78,14 @@ impl Assignment {
     }
 
     /// The quoted tail of the agent command for `sh -c`; `fresh` is a start from scratch (not
-    /// resume/fork). The prompt goes before the args: a variadic option such as Claude's
-    /// `--add-dir <dirs...>` would take a prompt after it as one more value.
+    /// resume/fork). A positional prompt goes before the args: a variadic option such as
+    /// Claude's `--add-dir <dirs...>` would take a prompt after it as one more value.
     pub fn cmd_suffix(&self, fresh: bool) -> String {
         let mut out = String::new();
-        if fresh && !self.prompt.trim().is_empty() {
-            match crate::agent::AgentKind::prompt_arg_for(&self.agent) {
+        let prompt_arg = crate::agent::AgentKind::prompt_arg_for(&self.agent);
+        let has_prompt = fresh && !self.prompt.trim().is_empty();
+        if has_prompt {
+            match prompt_arg {
                 crate::agent::PromptArg::Positional => {
                     out.push(' ');
                     out.push_str(&crate::budgets::shell_quote(&self.prompt));
@@ -101,12 +103,16 @@ impl Assignment {
                     out.push(' ');
                     out.push_str(&crate::budgets::shell_quote(&self.prompt));
                 }
-                crate::agent::PromptArg::None => {}
+                crate::agent::PromptArg::None | crate::agent::PromptArg::Trailing => {}
             }
         }
         for a in &self.args {
             out.push(' ');
             out.push_str(&crate::budgets::shell_quote(a));
+        }
+        if has_prompt && prompt_arg == crate::agent::PromptArg::Trailing {
+            out.push_str(" -- ");
+            out.push_str(&crate::budgets::shell_quote(&self.prompt));
         }
         out
     }
