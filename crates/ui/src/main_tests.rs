@@ -1007,7 +1007,10 @@ mod snapshots {
         // released there: s leaves the left group, which closes, and sits under other
         let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
         assert_eq!(app.ws.focused_key(), Some(&s));
-        assert_eq!(app.ws.groups.as_ref().map(|g| g.grid.len()), Some(2));
+        assert_eq!(
+            app.ws.area(workspace::Win::Main).map(|g| g.grid.len()),
+            Some(2)
+        );
         assert!(app.dragged().is_none() && app.tab_drag.over.is_none());
     }
 
@@ -1118,6 +1121,43 @@ mod snapshots {
         // folded, the project shows its groups' marks in the header
         let _ = app.handle(Msg::Session(SessionMsg::ToggleProject(p.clone())));
         check("terminal-tabs-many", &app);
+    }
+
+    /// A group moved to its own OS window: the window shows its groups only, the main window
+    /// keeps the rest.
+    #[test]
+    fn group_window() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let other = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .find(|k| *k != s)
+            .expect("a second session");
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: s.clone(),
+        }));
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p,
+            session: other.clone(),
+            axis: pane_grid::Axis::Vertical,
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        // what `WindowMsg::Opened` does once the OS window is there
+        let id = iced::window::Id::unique();
+        let (at, _) = app.ws.locate(&other).expect("other is open");
+        let _ = app.handle(Msg::Pane(PaneMsg::ToNewWindow(at)));
+        let _ = app.window_opened_for_test(id, at);
+        let win = workspace::Win::Os(id);
+        assert_eq!(app.ws.locate(&other).map(|(at, _)| at.win), Some(win));
+        assert_eq!(app.ws.panes_in(workspace::Win::Main).len(), 1);
+        check_el(
+            "group-window",
+            (900.0, 640.0),
+            views::window_view(&app, win),
+        );
     }
 
     #[test]

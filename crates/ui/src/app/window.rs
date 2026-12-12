@@ -39,6 +39,14 @@ pub enum WindowMsg {
     RestartUi,
     /// the window's close button: the tunnels end first (`daemon::drop_tunnels`)
     Close,
+    /// the main window opened at start
+    MainOpened(iced::window::Id),
+    /// a group's window opened (`App::move_to_new_window`)
+    Opened(iced::window::Id),
+    /// a window's close button (`App::window_close`)
+    CloseRequested(iced::window::Id),
+    /// a window got the OS focus
+    Focused(iced::window::Id),
 }
 
 impl App {
@@ -278,8 +286,8 @@ impl App {
                     }
                 }
             }
-            WindowMsg::ShotTake => iced::window::latest()
-                .and_then(iced::window::screenshot)
+            WindowMsg::ShotTake => (self.os.main)
+                .map_or_else(Task::none, iced::window::screenshot)
                 .map(|m| Msg::Window(WindowMsg::Shot(m))),
             WindowMsg::Shot(s) => {
                 if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
@@ -288,6 +296,16 @@ impl App {
                 self.save_ui();
                 crate::daemon::drop_tunnels();
                 iced::exit()
+            }
+            WindowMsg::MainOpened(id) => {
+                self.os.main = Some(id);
+                Task::none()
+            }
+            WindowMsg::Opened(id) => self.window_opened(id),
+            WindowMsg::CloseRequested(id) => self.window_close(id),
+            WindowMsg::Focused(id) => {
+                self.window_focused(id);
+                Task::none()
             }
             WindowMsg::Close => {
                 self.save_ui();

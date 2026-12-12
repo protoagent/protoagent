@@ -444,12 +444,12 @@ fn open_mark<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
     Some(group_mark(n, shown))
 }
 
-/// Where a session is open: its group's number (reading order, from 1) and whether its tab is
-/// the one shown there.
+/// Where a session is open: its group's number (`Workspace::all_panes` order, from 1) and
+/// whether its tab is the one shown there.
 fn open_group(app: &App, session: &SessionKey) -> Option<(usize, bool)> {
-    let (pane, i) = app.ws.locate(session)?;
-    let n = app.ws.panes().iter().position(|p| *p == pane)? + 1;
-    Some((n, app.ws.groups.as_ref()?.grid.get(pane)?.active == i))
+    let (at, i) = app.ws.locate(session)?;
+    let n = app.ws.all_panes().iter().position(|p| *p == at)? + 1;
+    Some((n, app.ws.get(at)?.active == i))
 }
 
 /// The marks of a folded project's open sessions: one per group, bright when it shows one.
