@@ -407,4 +407,42 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A daemon that reports its capabilities without `linear` is not asked: the links stay
+    /// plain and no request it would reject goes out (#625).
+    #[test]
+    fn linear_skips_the_request_a_daemon_lacks() {
+        let dir = std::env::temp_dir().join(format!("pa-caps-linear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _: Hello = read_json(&mut s).expect("hello");
+            let ack = HelloAck {
+                proto: PROTO_VERSION,
+                server: "new".into(),
+                caps: Some(vec![protoagent_protocol::cap::ASSIGNMENTS.into()]),
+            };
+            write_json(&mut s, &ack).expect("ack");
+            // any request that arrives is one the client should have skipped
+            if let Ok::<serde_json::Value, _>(req) = read_json(&mut s) {
+                let err = Response {
+                    id: req["id"].as_u64().unwrap_or(0),
+                    error: Some("linear was asked of a daemon that lacks it".into()),
+                    ..Default::default()
+                };
+                let _ = write_json(&mut s, &err);
+            }
+        });
+        let mut conn = Connection::connect_to(&sock).expect("connect");
+        assert!(conn.lacks(protoagent_protocol::cap::LINEAR));
+        let got = linear(&mut conn, Vec::new()).expect("linear");
+        assert_eq!(
+            serde_json::to_value(got).expect("json"),
+            serde_json::to_value(crate::linear::View::default()).expect("json")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
