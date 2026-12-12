@@ -1387,6 +1387,19 @@ mod snapshots {
     }
 
     #[test]
+    fn rail_agents() {
+        let mut app = live(Screen::Home);
+        // the fixture is all Claude: give every rail row a mix of agents
+        let agents = ["claude", "agy", "codex", "opencode", "shell"];
+        let cards = app.nodes.values_mut().flat_map(|n| &mut n.home.cards);
+        let rows = cards.flat_map(|c| c.assignments.iter_mut());
+        for (i, a) in rows.enumerate() {
+            a.agent = agents[i % agents.len()].into();
+        }
+        check("rail-agents", &app);
+    }
+
+    #[test]
     fn rail_tags() {
         let mut app = live(Screen::Home);
         let (p, _) = busiest(&app);
@@ -1660,5 +1673,21 @@ mod snapshots {
         app.project_tab = ProjectTab::Pipelines;
         app.screen = Screen::Project(p);
         check("project-pipelines", &app);
+    }
+
+    /// The two-step Projects dialog (Ctrl Shift N): list step, then create-new step.
+    #[test]
+    fn projects_dialog() {
+        let mut app = live(Screen::Home);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsOpen));
+        check("projects", &app);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsCreateStep(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectParent(
+            "/home/mike/projects/mike".into(),
+        )));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectName(
+            "billing-service".into(),
+        )));
+        check("projects-create", &app);
     }
 }

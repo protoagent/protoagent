@@ -13,7 +13,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Var {
-    /// rail: mark, name, age while it needs you, Ctrl number
+    /// rail: mark, name, age while it needs you, agent emblem, Ctrl number
     Compact,
     /// table: every slot
     Standard,
@@ -120,6 +120,7 @@ pub fn session_row<'a, M: Clone + 'a>(
                 fit(s.name.clone(), T_BODY, FG, SANS),
                 badges(s),
                 t(age.to_string(), T_META, FG_2),
+                ag(&s.agent),
                 num
             ]
             .spacing(SP2)

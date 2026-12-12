@@ -64,7 +64,8 @@ struct Profile {
 
 `agy` — Antigravity CLI (`launch = "agy"`, `resume = "agy --resume {session_id}"`, `AGY_CLI_OSC7501=on`,
 detect `agy` по `conversation_summaries.db`). `codex` — OpenAI Codex CLI (`launch = "codex"`, detect `none`:
-id разговора при запуске неизвестен, продолжить нечего); effort уходит как `-c model_reasoning_effort=<v>`. `shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
+id разговора при запуске неизвестен; `resume = "codex resume {session_id}"` работает после привязки
+id через `protoagent set-id`, id вида `--last` отклоняется; первый промпт идёт после флагов и `--`); effort уходит как `-c model_reasoning_effort=<v>`. `shell` — login-шелл пользователя (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, рестарт
 открывает новый шелл). `sh` — только шаги-команды pipeline (`sh -c`), его не выбрать для сессии или
 роли (`profiles::pickable`).
 

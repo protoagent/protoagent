@@ -172,6 +172,11 @@ impl App {
         use palette::Item;
         items.push(Item {
             section: "Actions",
+            label: "Projects (open, browse or create)".into(),
+            msg: Msg::Fleet(FleetMsg::ProjectsOpen),
+        });
+        items.push(Item {
+            section: "Actions",
             label: "Add project (system dialog)".into(),
             msg: Msg::Nav(NavMsg::PickFolder),
         });

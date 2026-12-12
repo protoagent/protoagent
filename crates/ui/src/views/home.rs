@@ -191,7 +191,7 @@ pub(super) fn home(app: &App) -> El<'_> {
             Kind::Normal,
             false,
             None,
-            Msg::Nav(NavMsg::PickFolder)
+            Msg::Fleet(crate::FleetMsg::ProjectsOpen),
         ),
     ]
     .spacing(SP3)
