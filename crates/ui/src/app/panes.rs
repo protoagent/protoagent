@@ -50,9 +50,9 @@ pub enum PaneMsg {
     /// close a group's tabs but this one / all of them
     CloseOthers(At, usize),
     CloseGroup(At),
-    /// the wheel over an overflowing strip laid out as the window: pixels of travel, positive
-    /// to the right
-    TabScroll(At, crate::strip::Window, f32),
+    /// the wheel over an overflowing strip, laid out as shown with its active tab: pixels of
+    /// travel, positive to the right
+    TabScroll(At, crate::strip::Layout, usize, f32),
     /// a layout command (`arrange`); with a tab, it is brought forward first (its menu)
     Layout(Option<(At, usize)>, crate::arrange::Cmd),
     /// the cursor moved while a session is dragged
@@ -134,9 +134,9 @@ impl App {
                 self.ws.close_group(pane);
                 self.after_close()
             }
-            PaneMsg::TabScroll(pane, win, px) => {
+            PaneMsg::TabScroll(pane, lay, active, px) => {
                 let alive = self.ws.all_panes();
-                self.strips.scroll(pane, &win, px, |p| alive.contains(p));
+                (self.strips).scroll(pane, &lay, active, px, |p| alive.contains(p));
                 Task::none()
             }
             PaneMsg::Layout(tab, cmd) => {
