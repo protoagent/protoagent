@@ -113,41 +113,44 @@ impl<T, const R: u8> Ranked<T, R> {
         #[cfg(debug_assertions)]
         push(R);
         match r {
-            Ok(g) => Ok(RankedGuard(g)),
-            Err(e) => Err(PoisonError::new(RankedGuard(e.into_inner()))),
+            Ok(g) => Ok(RankedGuard::new(g)),
+            Err(e) => Err(PoisonError::new(RankedGuard::new(e.into_inner()))),
         }
     }
 }
 
 /// The guard of a `Ranked` lock; drops its rank from the thread's held set.
-pub struct RankedGuard<'a, T, const R: u8>(MutexGuard<'a, T>);
-
-impl<T, const R: u8> Deref for RankedGuard<'_, T, R> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
+pub struct RankedGuard<'a, T, const R: u8> {
+    g: MutexGuard<'a, T>,
+    rank: Held<R>,
 }
 
-impl<T, const R: u8> DerefMut for RankedGuard<'_, T, R> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
+/// The rank a guard holds: zero-sized, it leaves the held set when dropped (debug builds).
+struct Held<const R: u8>;
 
 #[cfg(debug_assertions)]
-impl<T, const R: u8> Drop for RankedGuard<'_, T, R> {
+impl<const R: u8> Drop for Held<R> {
     fn drop(&mut self) {
         pop(R);
     }
 }
 
+impl<T, const R: u8> Deref for RankedGuard<'_, T, R> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.g
+    }
+}
+
+impl<T, const R: u8> DerefMut for RankedGuard<'_, T, R> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.g
+    }
+}
+
 impl<'a, T, const R: u8> RankedGuard<'a, T, R> {
-    /// The std guard, with the rank left in the held set (no `Drop` runs).
-    fn into_inner(self) -> MutexGuard<'a, T> {
-        let me = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `me` is never used or dropped again, so the guard is moved out exactly once.
-        unsafe { std::ptr::read(&me.0) }
+    fn new(g: MutexGuard<'a, T>) -> Self {
+        RankedGuard { g, rank: Held }
     }
 
     /// Runs a `Condvar` wait on the std guard. The lock is released during the wait, so the
@@ -156,9 +159,8 @@ impl<'a, T, const R: u8> RankedGuard<'a, T, R> {
         self,
         wait: impl FnOnce(MutexGuard<'a, T>) -> LockResult<(MutexGuard<'a, T>, X)>,
     ) -> LockResult<(Self, X)> {
-        let g = self.into_inner();
-        #[cfg(debug_assertions)]
-        pop(R);
+        let RankedGuard { g, rank } = self;
+        drop(rank);
         let r = wait(g);
         // the reacquire happened inside the wait: check the order as `lock` would
         #[cfg(debug_assertions)]
@@ -167,10 +169,10 @@ impl<'a, T, const R: u8> RankedGuard<'a, T, R> {
             push(R);
         }
         match r {
-            Ok((g, x)) => Ok((RankedGuard(g), x)),
+            Ok((g, x)) => Ok((RankedGuard::new(g), x)),
             Err(e) => {
                 let (g, x) = e.into_inner();
-                Err(PoisonError::new((RankedGuard(g), x)))
+                Err(PoisonError::new((RankedGuard::new(g), x)))
             }
         }
     }
