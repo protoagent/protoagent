@@ -41,8 +41,13 @@ pub enum SavedNode {
         a: Box<SavedNode>,
         b: Box<SavedNode>,
     },
-    /// an editor group: its tabs (`Pane`s) and the shown one
-    Group { tabs: Vec<SavedNode>, active: usize },
+    /// an editor group: its tabs (`Pane`s), the shown one and the preview tab's session id
+    Group {
+        tabs: Vec<SavedNode>,
+        active: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

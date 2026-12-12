@@ -344,6 +344,10 @@ impl App {
                 Task::none()
             }
             TermMsg::Key(bytes) => {
+                // typing keeps a preview tab
+                if let Some(k) = self.ws.focused_key().cloned() {
+                    self.ws.pin(&k);
+                }
                 if let Some(t) = self.ws.focused() {
                     // ввод — к живому экрану, а не к прокрученной истории; выделение снимается
                     let mut s = t.shared.lock().unwrap();

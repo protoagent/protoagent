@@ -357,6 +357,11 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         project,
         session: session.clone(),
     }));
+    // a double click keeps the session open: it stops being the preview
+    drag = drag.on_double_click(Msg::Session(SessionMsg::OpenTerminal {
+        project: c.key(),
+        session: session.clone(),
+    }));
     let at = (session.clone(), crate::app::MenuAt::Rail);
     drag = drag.on_right_press(Msg::View(ViewMsg::RowMenu(Some(at.clone()))));
     // the menu needs the loaded project; the rail's copy of a remote one has no state yet
@@ -381,6 +386,11 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
         (None, false) => Color::TRANSPARENT,
     };
     let line = if on { SEL_LINE } else { Color::TRANSPARENT };
+    // an open session shows its group's number at the right
+    let row: El<'a> = match open_mark(app, &session) {
+        Some(m) => row![row, m].align_y(Alignment::Center).into(),
+        None => row,
+    };
     let row: El<'a> = container(row)
         .style(move |_| components::surface(bg, line, theme::R_M))
         .into();
@@ -421,6 +431,28 @@ fn details<'a>(v: &components::SessionView, prefs: &crate::persist::Prefs) -> Op
             ..iced::Padding::ZERO
         });
     Some(r.into())
+}
+
+/// An open session's group number: bright while its tab is on screen.
+fn open_mark<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
+    let (pane, i) = app.ws.locate(session)?;
+    let n = app.ws.panes().iter().position(|p| *p == pane)? + 1;
+    let shown = app.ws.groups.as_ref()?.grid.get(pane)?.active == i;
+    let (fg, line) = if shown {
+        (FG, theme::FG_3)
+    } else {
+        (FG_3, theme::LINE_2)
+    };
+    Some(
+        container(
+            container(t(n.to_string(), T_META, fg))
+                .center_x(18)
+                .center_y(18)
+                .style(move |_| components::surface(Color::TRANSPARENT, line, theme::R_S)),
+        )
+        .padding(Padding::ZERO.right(SP2))
+        .into(),
+    )
 }
 
 #[cfg(test)]
