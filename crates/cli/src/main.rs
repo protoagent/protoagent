@@ -344,6 +344,14 @@ fn hook_fallback(raw: &str) -> Option<(&'static str, String, bool)> {
 
 #[cfg(test)]
 mod hook_tests {
+    /// Removes a test's temp dir when the test ends, failed assertions included.
+    struct RmDir(std::path::PathBuf);
+    impl Drop for RmDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     use super::hook_fallback;
 
     /// A daemon that reports its capabilities without `hook` is not sent the hook: `notify`
@@ -353,6 +361,7 @@ mod hook_tests {
         use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response};
         let dir = std::env::temp_dir().join(format!("pa-caps-hook-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let _rm = RmDir(dir.clone());
         let sock = dir.join("d.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
@@ -382,7 +391,6 @@ mod hook_tests {
             raw: "{}".into(),
         };
         assert!(super::send_hook(&mut conn, &hook).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

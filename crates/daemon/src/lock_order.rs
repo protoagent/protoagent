@@ -188,14 +188,23 @@ impl<'a, T, const R: u8> RankedGuard<'a, T, R> {
         }
     }
 
-    /// `Condvar::wait_timeout_while` on this guard.
+    /// `Condvar::wait_timeout_while` on this guard. The condition runs with the lock held, so
+    /// the rank is in the held set while it runs: a lock it takes is checked against it.
     pub fn wait_timeout_while(
         self,
         cv: &Condvar,
         timeout: Duration,
-        condition: impl FnMut(&mut T) -> bool,
+        mut condition: impl FnMut(&mut T) -> bool,
     ) -> LockResult<(Self, WaitTimeoutResult)> {
-        self.waiting(|g| cv.wait_timeout_while(g, timeout, condition))
+        self.waiting(|g| {
+            cv.wait_timeout_while(g, timeout, |v| {
+                #[cfg(debug_assertions)]
+                push(R);
+                // pops the rank when the condition returns or unwinds
+                let _held = Held::<R>;
+                condition(v)
+            })
+        })
     }
 }
 
@@ -269,18 +278,32 @@ mod tests {
     }
 
     #[test]
-    fn the_rank_is_out_of_the_held_set_during_the_wait() {
+    fn the_condition_runs_with_the_rank_held() {
         let pair = (Ranked::<u8, SIGNAL>::new(0), Condvar::new());
         let g = pair.0.lock().unwrap();
         let mut seen = None;
         let _ = g
             .wait_timeout_while(&pair.1, Duration::ZERO, |_| {
-                // the condition runs under the lock: the rank is not pushed back yet
+                // the condition runs under the lock: its rank counts as held
                 seen.get_or_insert_with(|| HELD.with(|h| h.borrow().clone()));
                 false
             })
             .unwrap();
-        assert_eq!(seen, Some(vec![]));
+        assert_eq!(seen, Some(vec![SIGNAL]));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "taking Session::info while holding a condvar leaf lock (Registry::exits/changes, PtyChild::done)"
+    )]
+    fn a_lock_taken_in_the_condition_is_checked() {
+        let pair = (Ranked::<u8, SIGNAL>::new(0), Condvar::new());
+        let info = Ranked::<u8, INFO>::new(0);
+        let g = pair.0.lock().unwrap();
+        let _ = g.wait_timeout_while(&pair.1, Duration::ZERO, |_| {
+            drop(info.lock().unwrap());
+            false
+        });
     }
 
     #[test]
