@@ -8,6 +8,8 @@ use iced::{font, Color, Font};
 /// behind the app (the gallery strip; mockup `--page`)
 pub const PAGE: Color = color(0x0c, 0x0c, 0x0d);
 pub const CANVAS: Color = color(0x13, 0x13, 0x15);
+/// The window frame under the header and the rail; the workspace plate sits on it.
+pub const DEPTH: Color = color(0x0c, 0x0c, 0x0e);
 pub const RAISED: Color = color(0x1b, 0x1b, 0x1e);
 pub const OVERLAY: Color = color(0x25, 0x25, 0x29);
 pub const HOVER: Color = white(0.045);
