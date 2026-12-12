@@ -27,7 +27,6 @@ impl App {
         self.dragged().is_some()
             || self.rail.drag.proj.is_some()
             || self.layout.panel_drag.is_some()
-            || self.layout.files_drag
             || !self.files.drag.is_idle()
     }
 }
@@ -101,8 +100,8 @@ impl App {
                 let Some(session) = dragged else {
                     return Task::none();
                 };
-                let project = match self.ws.terms.get(&session) {
-                    Some(t) => t.project.clone(),
+                let project = match self.ws.project_of(&session) {
+                    Some(p) => p,
                     None => match self.find(&session) {
                         Some((p, _)) => p.key(),
                         None => return Task::none(),
@@ -196,7 +195,12 @@ impl App {
             }
             PaneMsg::Close(session) => {
                 let session = session.or_else(|| self.ws.focused_key().cloned());
-                if let Some(session) = session {
+                // the file browser's tab has no agent to detach from
+                if let Some(files) = session.as_ref().filter(|s| s.is_files()) {
+                    self.ws.close_session(files);
+                    return self.after_close();
+                }
+                if let Some(session) = session.filter(|s| !s.is_files()) {
                     let name = self.name_of(&session);
                     self.ws.close_session(&session);
                     self.push_event(

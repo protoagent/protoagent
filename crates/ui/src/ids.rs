@@ -78,4 +78,18 @@ impl SessionKey {
             id: id.into(),
         }
     }
+
+    /// The file browser's workspace tab: a tab without a terminal. One per window set; the
+    /// node it lists is `FilesUi::node`.
+    pub fn files() -> Self {
+        Self::local(FILES_TAB)
+    }
+
+    /// This key is the file browser's tab (`files`).
+    pub fn is_files(&self) -> bool {
+        self.id == FILES_TAB && self.node.is_local()
+    }
 }
+
+/// The id of the file browser's tab; no agent session id starts with `:`.
+pub const FILES_TAB: &str = ":files";

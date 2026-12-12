@@ -464,6 +464,29 @@ impl Connection {
         }
     }
 
+    /// Atomically writes `bytes` (at most [`super::MAX_WRITE_FILE`]) to `path` on the daemon
+    /// machine, failing with [`super::ERR_CONFLICT`] if `expected_mtime_ms` does not match disk.
+    pub fn write_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        expected_mtime_ms: Option<i64>,
+    ) -> Result<super::FileEntry> {
+        use base64::Engine;
+        anyhow::ensure!(
+            bytes.len() <= super::MAX_WRITE_FILE,
+            "file exceeds {} byte write limit",
+            super::MAX_WRITE_FILE
+        );
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let resp = self.call(&Request::WriteFile {
+            path: path.into(),
+            data,
+            expected_mtime_ms,
+        })?;
+        Self::data(resp)
+    }
+
     /// Lists entries in the daemon machine's absolute directory `path`, paginated from `offset`
     /// with at most `limit` entries (0 uses [`super::LIST_FILES_LIMIT`]).
     pub fn list_files(

@@ -30,7 +30,6 @@ impl App {
                 inspector_open: ui.inspector_open,
                 rail_w: ui.rail_w.clamp(160.0, 520.0),
                 insp_w: ui.insp_w.clamp(220.0, 640.0),
-                files_w: ui.files_w.clamp(240.0, 960.0),
                 ..Default::default()
             },
             files,
@@ -63,9 +62,7 @@ impl App {
             s => s,
         };
         let screen = match screen {
-            Screen::Home | Screen::Settings(_) | Screen::Node(_) | Screen::Files => {
-                SavedScreen::Home
-            }
+            Screen::Home | Screen::Settings(_) | Screen::Node(_) => SavedScreen::Home,
             // shortcut: ui.json holds local paths only, so a node's screens reopen as Home;
             // give its entries a node field when reopening them matters
             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) if !p.node.is_local() => {
@@ -94,7 +91,6 @@ impl App {
             launch: self.launch.clone(),
             rail_w: self.layout.rail_w,
             insp_w: self.layout.insp_w,
-            files_w: self.layout.files_w,
             files_view: match self.files.model.view {
                 protoagent_ui_lib::files_model::ViewMode::Table => "",
                 protoagent_ui_lib::files_model::ViewMode::Tree => "tree",

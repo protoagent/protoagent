@@ -335,6 +335,16 @@ pub enum Request {
         offset: u64,
         len: u32,
     },
+    /// Atomically writes `data` (base64, decoded length at most [`MAX_WRITE_FILE`]) to the daemon
+    /// machine's absolute `path`. When `expected_mtime_ms` is set and the existing file's
+    /// modification timestamp differs, rejects with [`ERR_CONFLICT`]. Returns the updated
+    /// [`FileEntry`]. An old daemon rejects it.
+    WriteFile {
+        path: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_mtime_ms: Option<i64>,
+    },
     /// Directory entries of the daemon machine's absolute `path`, paginated from `offset`
     /// with at most `limit` entries (capped at [`LIST_FILES_LIMIT`]). An old daemon rejects it.
     ListFiles {
@@ -1147,6 +1157,8 @@ pub const ERR_NOT_FOUND: &str = "not_found";
 pub const ERR_UNTRUSTED: &str = "untrusted";
 /// `Response::code`: the caller may not do this. Reserved for the remote ACL; not sent yet.
 pub const ERR_DENIED: &str = "denied";
+/// `Response::code`: `WriteFile` saw a different `mtime_ms` on disk than `expected_mtime_ms`.
+pub const ERR_CONFLICT: &str = "conflict";
 
 /// An error the daemon answered with; `code` tells kinds apart without reading the message.
 #[derive(Debug, thiserror::Error)]
@@ -1169,6 +1181,12 @@ impl DaemonError {
 pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<DaemonError>()
         .is_some_and(|d| d.code.as_deref() == Some(ERR_NOT_FOUND))
+}
+
+/// The daemon rejected a write because the file changed on disk since it was read.
+pub fn is_conflict(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.as_deref() == Some(ERR_CONFLICT))
 }
 
 /// The daemon could not parse the request: an older build that does not know this action.
@@ -1390,6 +1408,10 @@ fn format_epoch(secs: u64) -> String {
 /// whatever the file's size.
 pub const READ_CHUNK: u32 = 1 << 20;
 
+/// Maximum decoded bytes accepted by [`Request::WriteFile`]: 2 MiB raw (~2.7 MiB base64 JSON),
+/// well below [`MAX_FRAME`].
+pub const MAX_WRITE_FILE: usize = 2 * 1024 * 1024;
+
 /// Maximum directory entries returned in one `ListFiles` reply, keeping the JSON payload well
 /// below [`MAX_FRAME`].
 pub const LIST_FILES_LIMIT: u32 = 2_000;
@@ -1529,8 +1551,13 @@ impl FileChunk {
     }
 
     pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Self::decode_b64(&self.data)
+    }
+
+    /// Decodes standard base64 file bytes (used by `ReadFile` and `WriteFile`).
+    pub fn decode_b64(data: &str) -> anyhow::Result<Vec<u8>> {
         use base64::Engine;
-        Ok(base64::engine::general_purpose::STANDARD.decode(&self.data)?)
+        Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
     }
 }
 
@@ -1708,6 +1735,33 @@ mod frame_tests {
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
 
+        assert_eq!(
+            serde_json::to_value(Request::WriteFile {
+                path: "/tmp/a.rs".into(),
+                data: "aGk=".into(),
+                expected_mtime_ms: Some(1_700_000_000_000),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "action": "write_file",
+                "path": "/tmp/a.rs",
+                "data": "aGk=",
+                "expected_mtime_ms": 1_700_000_000_000_i64
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Request::WriteFile {
+                path: "/tmp/a.rs".into(),
+                data: "aGk=".into(),
+                expected_mtime_ms: None,
+            })
+            .unwrap(),
+            serde_json::json!({
+                "action": "write_file",
+                "path": "/tmp/a.rs",
+                "data": "aGk="
+            })
+        );
         assert_eq!(
             serde_json::to_value(Request::CreateDir {
                 path: "/tmp/new".into()

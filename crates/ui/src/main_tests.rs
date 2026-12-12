@@ -1607,20 +1607,47 @@ mod snapshots {
         check("palette", &app);
     }
 
+    /// The browser's tab in a group beside a session's: the rail's Files row shows its group.
     #[test]
     fn files_browser_split() {
         let mut app = live(Screen::Home);
-        app.files.dock = crate::app::FilesDock::Split;
+        let (p, s) = busiest(&app);
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: s.clone(),
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        let (pane, _) = app.ws.locate(&s).expect("s is open");
+        let _ = app.handle(Msg::Files(FilesMsg::OpenNode(NodeId::local())));
+        let files = SessionKey::files();
+        assert_eq!(app.screen, Screen::Terminal);
+        assert!(
+            !app.ws.terms.contains_key(&files),
+            "the browser's tab has no terminal"
+        );
+        // into its own group on the right, like any tab
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 1)));
+        let _ = app.handle(Msg::Pane(PaneMsg::Drop(
+            pane,
+            crate::workspace::Zone::Right,
+        )));
+        assert_eq!(
+            app.ws.all_panes().len(),
+            2,
+            "the browser has a group of its own"
+        );
         files_listing(&mut app);
         check("files-browser-split", &app);
     }
 
-    /// The Files screen with a fleet: a Files row under each node in the rail, the shown node's
-    /// row selected, and the node picker in the toolbar.
+    /// The browser's tab alone, with a fleet: a Files row under each node in the rail, the
+    /// shown node's selected, and the node picker in the toolbar.
     #[test]
     fn files_screen() {
         use protoagent_core::client::nodes::{Node, NodeState};
-        let mut app = live(Screen::Files);
+        let mut app = live(Screen::Home);
         app.fl.fleet.nodes.push(fleet::Remote {
             node: Node {
                 id: "gpu".into(),
@@ -1635,8 +1662,28 @@ mod snapshots {
             busy: false,
         });
         app.nodes.entry(NodeId::new("gpu")).or_default();
+        let _ = app.handle(Msg::Files(FilesMsg::OpenNode(NodeId::local())));
         files_listing(&mut app);
         check("files-screen", &app);
+    }
+
+    /// Closing the browser's tab leaves the workspace; it is saved and restored like a tab.
+    #[test]
+    fn files_tab_closes_and_restores() {
+        let mut app = live(Screen::Home);
+        let _ = app.handle(Msg::Files(FilesMsg::Toggle));
+        let files = SessionKey::files();
+        assert!(app.ws.locate(&files).is_some());
+        let saved = app.ws.save();
+        let mut again = crate::Workspace::default();
+        again.restore(&saved, 0, |_, _, _| false);
+        assert!(
+            again.locate(&files).is_some(),
+            "restored without a valid session"
+        );
+        let _ = app.handle(Msg::Files(FilesMsg::Toggle));
+        assert!(app.ws.locate(&files).is_none());
+        assert_ne!(app.screen, Screen::Terminal);
     }
 
     /// A loaded listing of `/work/protoagent` with `Cargo.toml` selected.

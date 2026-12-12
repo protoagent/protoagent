@@ -64,7 +64,6 @@ pub fn shell(app: &App) -> El<'_> {
         Screen::Prs(project, session) => prs(app, project, session),
         Screen::Settings(page) => settings::settings(app, *page),
         Screen::Node(id) => fleet::node_screen(app, id),
-        Screen::Files => files::panel(app),
         Screen::Run(path, run) => match app.states.get(path) {
             Some(p) => run::run_screen(app, p, run),
             None => loading(),
@@ -112,28 +111,11 @@ pub fn shell(app: &App) -> El<'_> {
     } else {
         column![].into()
     };
-    let mut work = Row::new().height(Length::Fill);
-    // the Files screen is the browser itself: no split dock beside it
-    let dock = match app.screen {
-        Screen::Files => crate::app::FilesDock::Closed,
-        _ => app.files.dock,
-    };
-    match dock {
-        crate::app::FilesDock::Split => {
-            work = work.push(files::panel(app)).push(files_drag_handle()).push(
-                container(column![notice, center])
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
-        }
-        crate::app::FilesDock::Closed => {
-            work = work.push(
-                container(column![notice, center])
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
-        }
-    }
+    let mut work = Row::new().height(Length::Fill).push(
+        container(column![notice, center])
+            .width(Length::Fill)
+            .height(Length::Fill),
+    );
     // Settings, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6).
     // On Today, hide the empty inspector until a session is selected.
     // On Project, the inspector belongs only to Sessions (SYSTEM.md §6).
@@ -141,11 +123,7 @@ pub fn shell(app: &App) -> El<'_> {
         matches!(app.screen, Screen::Project(_)) && app.project_tab != crate::ProjectTab::Sessions;
     let wide = matches!(
         app.screen,
-        Screen::Settings(_)
-            | Screen::Node(_)
-            | Screen::Prs(_, _)
-            | Screen::Run(_, _)
-            | Screen::Files
+        Screen::Settings(_) | Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
     ) || (matches!(app.screen, Screen::Home) && app.selected.is_none())
         || tab_wide;
     if app.layout.inspector_open && !wide {
@@ -166,7 +144,7 @@ pub fn shell(app: &App) -> El<'_> {
     // обёртка постоянна (дерево виджетов не меняется); движение слушаем только во время перетаскивания
     let mut main =
         iced::widget::mouse_area(main).on_release(Msg::Layout(LayoutMsg::PanelDrag(None)));
-    if app.layout.panel_drag.is_some() || app.layout.files_drag {
+    if app.layout.panel_drag.is_some() {
         main = main
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_move(|p| Msg::Layout(LayoutMsg::Resize(p)));
@@ -220,18 +198,6 @@ fn drag_handle<'a>(left: bool) -> El<'a> {
     )
     .interaction(iced::mouse::Interaction::ResizingHorizontally)
     .on_press(Msg::Layout(LayoutMsg::PanelDrag(Some(left))))
-    .into()
-}
-
-/// Resize handle between the docked file browser and the workspace center.
-fn files_drag_handle<'a>() -> El<'a> {
-    iced::widget::mouse_area(
-        container(components::vline())
-            .center_x(5)
-            .height(Length::Fill),
-    )
-    .interaction(iced::mouse::Interaction::ResizingHorizontally)
-    .on_press(Msg::Layout(LayoutMsg::FilesDrag(true)))
     .into()
 }
 

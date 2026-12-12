@@ -212,14 +212,19 @@ pub(super) fn rail(app: &App) -> El<'_> {
     .into()
 }
 
-/// The node's file browser, a tab of the rail under its name: opens `Screen::Files` there.
-fn files_row<'a>(app: &App, id: &NodeId) -> El<'a> {
-    let on = app.screen == Screen::Files && app.files.node == *id;
+/// The node's file browser under its name: opens the browser's workspace tab on that node.
+/// Selected while that tab is focused on this node; open, it shows its group's number.
+fn files_row<'a>(app: &'a App, id: &NodeId) -> El<'a> {
+    let files = SessionKey::files();
+    let here = app.files.node == *id;
+    let on = here && app.screen == Screen::Terminal && app.ws.focused_key() == Some(&files);
     let fg = if on { FG } else { FG_2 };
     let r = row![
         components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, fg),
         t("Files", T_BODY, fg),
+        space::horizontal(),
     ]
+    .push(here.then(|| open_mark(app, &files)).flatten())
     .spacing(SP2)
     .align_y(Alignment::Center);
     let r = container(r)

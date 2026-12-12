@@ -84,11 +84,6 @@ pub struct UiState {
     pub rail_w: f32,
     #[serde(default = "default_insp_w")]
     pub insp_w: f32,
-    #[serde(
-        default = "default_files_w",
-        skip_serializing_if = "is_default_files_w"
-    )]
-    pub files_w: f32,
     /// file browser view mode: "" (table) | "tree" | "grid" | "columns"
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub files_view: String,
@@ -310,12 +305,6 @@ fn is_default_remote_cache_days(n: &u32) -> bool {
 fn default_insp_w() -> f32 {
     310.0
 }
-fn default_files_w() -> f32 {
-    460.0
-}
-fn is_default_files_w(w: &f32) -> bool {
-    (*w - default_files_w()).abs() < f32::EPSILON
-}
 
 fn default_rail_w() -> f32 {
     300.0
@@ -531,7 +520,6 @@ impl Default for UiState {
             launch: Default::default(),
             rail_w: default_rail_w(),
             insp_w: default_insp_w(),
-            files_w: default_files_w(),
             files_view: String::new(),
             files_hidden: false,
             order: HashMap::new(),
