@@ -44,7 +44,11 @@ fn h5<'a>(s: &str, first: bool) -> El<'a> {
         .into()
 }
 
-pub(super) fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
+pub(super) fn resources<'a>(
+    p: &'a ProjectState,
+    a: &'a Assignment,
+    latency_ms: Option<u64>,
+) -> El<'a> {
     let live = p.info_of(&a.id);
     let running = live.filter(|i| i.status == protoagent_protocol::Status::Running);
     let peak = p.peaks.get(&a.id).copied().unwrap_or(0);
@@ -66,6 +70,9 @@ pub(super) fn resources<'a>(p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     match running {
         Some(i) => col = running_rows(col, i, limit.as_deref(), limit_kb, peak),
         None => col = col.push(t("not running", T_BODY, FG_3)),
+    }
+    if let Some(ms) = latency_ms {
+        col = col.push(kv("Node latency", format!("{ms} ms")));
     }
 
     // ── totals of the session

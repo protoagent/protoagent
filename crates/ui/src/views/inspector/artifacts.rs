@@ -48,14 +48,11 @@ pub(super) fn artifacts<'a>(
     // a remote session: where it runs is the first artifact (FLEET-DESIGN decision 5)
     let node = &p.key().node;
     if !node.is_local() {
-        let state = app
-            .fl
-            .fleet
-            .get(node)
-            .map_or("removed".into(), |v| match v.live() {
-                true => format!("{} ms", v.latency_ms),
-                false => v.state.word().to_string(),
-            });
+        // a live node needs no word; its latency is in Resources
+        let state = match app.fl.fleet.get(node) {
+            None => Some("removed"),
+            Some(v) => (!v.live()).then(|| v.state.word()),
+        };
         let wd = if a.worktree.is_empty() {
             a.cwd()
         } else {
@@ -70,12 +67,11 @@ pub(super) fn artifacts<'a>(
             .spacing(SP_S)
             .into(),
             Some(
-                row![
-                    t(state, T_META, FG_3),
-                    fit(wd.to_string(), T_META, FG_3, MONO)
-                ]
-                .spacing(SP2)
-                .into(),
+                row![]
+                    .push(state.map(|s| t(s, T_META, FG_3)))
+                    .push(fit(wd.to_string(), T_META, FG_3, MONO))
+                    .spacing(SP2)
+                    .into(),
             ),
             t("›", T_BODY, FG_3).into(),
             Msg::Fleet(crate::FleetMsg::Open(node.clone())),
