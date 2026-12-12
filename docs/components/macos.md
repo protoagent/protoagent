@@ -77,7 +77,6 @@ pub fn open_url(url: &str) -> std::io::Result<()>  // xdg-open / open
 pub fn notify(summary: &str)                       // notify-send / osascript
 pub fn cpu_ticks() -> Option<(u64, u64)>; pub fn memory() -> (u64, u64);
 pub fn load1() -> f32; pub fn uptime_s() -> u64    // запрос `machine`
-pub(crate) fn rename_excl_raw(from, to)            // renameat2(RENAME_NOREPLACE) / renamex_np(RENAME_EXCL)
 ```
 
 Чего в `sys` нет:
