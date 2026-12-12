@@ -920,6 +920,7 @@ fn project_gitignore_keeps_local_state_out() {
 }
 
 /// The sqlite detect reads the profile's own `db`, not the global opencode path (#216).
+#[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_detect_reads_profile_db() {
     let home = temp_home("sqlite-db");
