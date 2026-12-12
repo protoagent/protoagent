@@ -1,4 +1,4 @@
-//! File browser panel (`FilesDock::Split` / `FilesDock::Full`):
+//! File browser panel (`Screen::Files` full width, or the `FilesDock::Split` dock):
 //! toolbar, breadcrumbs, filter, 4 display modes (Table, Tree, Grid with thumbnails,
 //! Miller columns), row context menu, and cursor-following drag ghost.
 
@@ -23,7 +23,7 @@ fn mono<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> iced::widget
     t(s, size, color).font(MONO)
 }
 
-/// Main file browser panel rendered either in `Split` width or `Full` width.
+/// Main file browser panel: full width on `Screen::Files`, else the `Split` dock width.
 pub(super) fn panel(app: &App) -> El<'_> {
     let f = &app.files;
     let m = &f.model;
@@ -71,10 +71,10 @@ pub(super) fn panel(app: &App) -> El<'_> {
 
     let footer = status_footer(app);
 
-    let width = match f.dock {
-        FilesDock::Full => Length::Fill,
-        FilesDock::Split => Length::Fixed(app.layout.files_w),
-        FilesDock::Closed => Length::Fixed(0.0),
+    let width = match (app.screen == Screen::Files, f.dock) {
+        (true, _) => Length::Fill,
+        (false, FilesDock::Split) => Length::Fixed(app.layout.files_w),
+        (false, FilesDock::Closed) => Length::Fixed(0.0),
     };
 
     container(column![
@@ -98,7 +98,10 @@ pub(super) fn panel(app: &App) -> El<'_> {
 fn toolbar(app: &App) -> El<'_> {
     let f = &app.files;
     let m = &f.model;
-    let node_badge: El = if f.node.is_local() {
+    // with a fleet the node is a choice; alone, a remote node still names itself
+    let node_badge: El = if app.has_fleet() {
+        node_picker(app)
+    } else if f.node.is_local() {
         space::horizontal().width(0).into()
     } else {
         boxed(
@@ -127,10 +130,11 @@ fn toolbar(app: &App) -> El<'_> {
             .into()
     };
 
-    let next_dock = if f.dock == FilesDock::Full {
-        FilesDock::Split
+    // the screen docks beside the workspace; the dock widens into the screen
+    let resize = if app.screen == Screen::Files {
+        Msg::Files(FilesMsg::SetDock(FilesDock::Split))
     } else {
-        FilesDock::Full
+        Msg::Files(FilesMsg::Expand)
     };
 
     container(
@@ -150,16 +154,8 @@ fn toolbar(app: &App) -> El<'_> {
             ),
             icon_btn(ICON_UP, Kind::Quiet, Msg::Files(FilesMsg::Up)),
             icon_btn(ICON_RESTART, Kind::Quiet, Msg::Files(FilesMsg::Refresh)),
-            icon_btn(
-                ICON_EXPAND,
-                Kind::Quiet,
-                Msg::Files(FilesMsg::SetDock(next_dock))
-            ),
-            icon_btn(
-                ICON_CLOSE,
-                Kind::Quiet,
-                Msg::Files(FilesMsg::SetDock(FilesDock::Closed))
-            ),
+            icon_btn(ICON_EXPAND, Kind::Quiet, resize),
+            icon_btn(ICON_CLOSE, Kind::Quiet, Msg::Files(FilesMsg::Close)),
         ]
         .spacing(SP1)
         .align_y(Alignment::Center),
@@ -168,6 +164,37 @@ fn toolbar(app: &App) -> El<'_> {
     .height(34.0)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// A node of the fleet in the browser's node picker.
+#[derive(Debug, Clone, PartialEq)]
+struct NodeChoice {
+    id: crate::NodeId,
+    host: String,
+}
+
+impl std::fmt::Display for NodeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.host)
+    }
+}
+
+/// Which node the browser lists: picking another reopens it there.
+fn node_picker(app: &App) -> El<'_> {
+    let choices: Vec<NodeChoice> = app
+        .node_ids()
+        .into_iter()
+        .map(|id| NodeChoice {
+            host: app.node_host(&id),
+            id,
+        })
+        .collect();
+    let on = choices.iter().find(|c| c.id == app.files.node).cloned();
+    iced::widget::pick_list(choices, on, |c| Msg::Files(FilesMsg::OpenNode(c.id)))
+        .text_size(T_META)
+        .padding([2.0, SP2])
+        .style(|_, s| components::picker_style(s))
+        .into()
 }
 
 fn breadcrumbs_bar(app: &App) -> El<'_> {
@@ -370,10 +397,10 @@ fn status_footer(app: &App) -> El<'_> {
 // ═══ Mode 1: Table ═══
 
 fn table_cols(app: &App) -> (bool, bool) {
-    let w = match app.files.dock {
-        FilesDock::Full => app.layout.window_w,
-        FilesDock::Split => app.layout.files_w,
-        FilesDock::Closed => 0.0,
+    let w = match (app.screen == Screen::Files, app.files.dock) {
+        (true, _) => app.layout.window_w,
+        (false, FilesDock::Split) => app.layout.files_w,
+        (false, FilesDock::Closed) => 0.0,
     };
     (w >= 440.0, w >= 580.0)
 }

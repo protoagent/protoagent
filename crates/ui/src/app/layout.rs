@@ -2,13 +2,13 @@
 
 use crate::*;
 
-/// File browser dock mode: hidden, split beside the workspace, or full-width.
+/// File browser dock beside the workspace: hidden or split. Full width is its own screen,
+/// `Screen::Files`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FilesDock {
     #[default]
     Closed,
     Split,
-    Full,
 }
 
 /// Layout messages, `Msg::Layout`.

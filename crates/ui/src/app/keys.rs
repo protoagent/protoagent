@@ -393,8 +393,8 @@ impl App {
         if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
             return Task::done(Msg::Files(FilesMsg::CancelDrag));
         }
-        // Full-width file browser owns navigation keys (Split mode keeps keys on the terminal)
-        if self.files.dock == crate::app::FilesDock::Full && self.modal.is_none() {
+        // the Files screen owns navigation keys (the Split dock keeps keys on the terminal)
+        if self.screen == Screen::Files && self.modal.is_none() {
             if let Some(m) = files_full_key(self, &key, m) {
                 return Task::done(m);
             }
@@ -541,7 +541,7 @@ fn option_key(
     }
 }
 
-/// Navigation keys owned by the file browser when open in `FilesDock::Full`.
+/// Navigation keys owned by the file browser on `Screen::Files`.
 fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
     let cmd = m.command() || m.control();
     if cmd && !m.alt() && !m.shift() {
@@ -573,7 +573,7 @@ fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
             } else if app.files.menu.is_some() {
                 Some(Msg::Files(FilesMsg::Menu(None)))
             } else {
-                Some(Msg::Files(FilesMsg::SetDock(crate::app::FilesDock::Split)))
+                None
             }
         }
         _ => None,
