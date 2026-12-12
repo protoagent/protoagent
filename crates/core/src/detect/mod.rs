@@ -6,6 +6,7 @@
 mod agy;
 mod claude;
 mod live;
+#[cfg(feature = "sqlite")]
 mod opencode;
 
 use anyhow::Result;
@@ -52,8 +53,15 @@ pub struct AgentSession {
 pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::session_exists(profile, workdir, session_id),
+        #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::session_exists(&profile.detect.db, session_id),
+        #[cfg(feature = "sqlite")]
         DetectKind::Agy => agy::session_exists(&profile.detect.db, session_id),
+        #[cfg(not(feature = "sqlite"))]
+        DetectKind::Sqlite | DetectKind::Agy => {
+            warn_no_sqlite(profile);
+            false
+        }
         DetectKind::None => true,
     }
 }
@@ -61,8 +69,15 @@ pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> boo
 pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::snapshot(profile, workdir),
+        #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::snapshot(&profile.detect.db, workdir),
+        #[cfg(feature = "sqlite")]
         DetectKind::Agy => agy::snapshot(&profile.detect.db, workdir),
+        #[cfg(not(feature = "sqlite"))]
+        DetectKind::Sqlite | DetectKind::Agy => {
+            warn_no_sqlite(profile);
+            Marker::default()
+        }
         DetectKind::None => Marker::default(),
     }
 }
@@ -133,8 +148,15 @@ pub fn discover_until(
 fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::probe(profile, workdir, before),
+        #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::probe(workdir, before),
+        #[cfg(feature = "sqlite")]
         DetectKind::Agy => agy::probe(workdir, before),
+        #[cfg(not(feature = "sqlite"))]
+        DetectKind::Sqlite | DetectKind::Agy => {
+            let _ = (workdir, before);
+            Err(no_sqlite(profile))
+        }
         DetectKind::None => Ok(None),
     }
 }
@@ -143,8 +165,15 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
 pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let mut out = match profile.detect.kind {
         DetectKind::FileGlob => claude::list_sessions(profile, workdir),
+        #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::list_sessions(&profile.detect.db, workdir),
+        #[cfg(feature = "sqlite")]
         DetectKind::Agy => agy::list_sessions(&profile.detect.db, workdir),
+        #[cfg(not(feature = "sqlite"))]
+        DetectKind::Sqlite | DetectKind::Agy => {
+            warn_no_sqlite(profile);
+            Vec::new()
+        }
         DetectKind::None => Vec::new(),
     };
     let live = live_sessions();
@@ -169,7 +198,10 @@ pub fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> 
     );
     match profile.detect.kind {
         DetectKind::FileGlob => claude::delete_session(profile, workdir, id),
+        #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::delete_session(&profile.detect.db, workdir, id),
+        #[cfg(not(feature = "sqlite"))]
+        DetectKind::Sqlite => Err(no_sqlite(profile)),
         DetectKind::Agy => agy::delete_session(id),
         DetectKind::None => anyhow::bail!("{} keeps no conversation store", profile.name),
     }
@@ -180,10 +212,34 @@ pub fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> 
 pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::session_titles(profile, sessions),
+        #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::session_titles(&profile.detect.db, sessions),
+        #[cfg(feature = "sqlite")]
         DetectKind::Agy => agy::session_titles(&profile.detect.db, sessions),
+        #[cfg(not(feature = "sqlite"))]
+        DetectKind::Sqlite | DetectKind::Agy => {
+            warn_no_sqlite(profile);
+            Vec::new()
+        }
         DetectKind::None => Vec::new(),
     }
+}
+
+/// The error for a SQLite-backed `profile` when core is built without the `sqlite` feature.
+#[cfg(not(feature = "sqlite"))]
+fn no_sqlite(profile: &Profile) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: {:?} session detection needs protoagent-core's `sqlite` feature",
+        profile.name,
+        profile.detect.kind
+    )
+}
+
+/// Prints [`no_sqlite`] to stderr once per process, for calls that return no error.
+#[cfg(not(feature = "sqlite"))]
+fn warn_no_sqlite(profile: &Profile) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("protoagent: {}", no_sqlite(profile)));
 }
 
 /// Transcript path of a session for `profile`, if this backend stores a readable transcript.

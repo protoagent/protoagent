@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "sqlite")]
 use super::{live_sessions, AgentSession, Marker};
 
 /// A deduplicated model family reported by `agy models` (e.g. `id = "Gemini 4 Neon"`,
@@ -163,6 +164,7 @@ pub struct AgySubagent {
     pub is_swarm: bool,
 }
 
+#[cfg(feature = "sqlite")]
 /// Child (subagent and `/swarm` worker) conversations of `parent_id` in
 /// `conversation_summaries.db`, oldest first.
 pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
@@ -294,6 +296,7 @@ pub fn agy_data_dir_from_db(db: &str) -> PathBuf {
     crate::paths::agy_data_dir()
 }
 
+#[cfg(feature = "sqlite")]
 /// Copies an `agy` conversation SQLite DB to `dst` as a single self-contained file via
 /// `VACUUM INTO` (folding any `-wal` journal), falling back to a plain file copy.
 pub fn agy_snapshot_db(src: &Path, dst: &Path) -> Result<()> {
@@ -311,6 +314,7 @@ pub fn agy_snapshot_db(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 /// Exports the `conversation_summaries` metadata row for `sid` so a cross-node move can
 /// re-index it on the target node with the new `workspace_uris`.
 pub fn agy_export_summary(db: &Path, sid: &str) -> Option<serde_json::Value> {
@@ -337,6 +341,7 @@ pub fn agy_export_summary(db: &Path, sid: &str) -> Option<serde_json::Value> {
     .ok()
 }
 
+#[cfg(feature = "sqlite")]
 /// Best-effort upsert of a moved conversation's metadata row into the target node's
 /// `conversation_summaries.db`, rewriting `workspace_uris` to point at `cwd`.
 pub fn agy_import_summary(db: &Path, sid: &str, cwd: &str, summary: &serde_json::Value) {
@@ -388,6 +393,7 @@ pub fn agy_import_summary(db: &Path, sid: &str, cwd: &str, summary: &serde_json:
     );
 }
 
+#[cfg(feature = "sqlite")]
 fn path_to_file_uri(path: &str) -> String {
     let mut out = String::from("file://");
     for b in path.bytes() {
@@ -401,6 +407,7 @@ fn path_to_file_uri(path: &str) -> String {
     out
 }
 
+#[cfg(feature = "sqlite")]
 /// Best-effort title/preview from `conversation_summaries.db` for fallback summaries.
 pub fn agy_summary_text(db: &str, conversation_id: &str) -> Option<String> {
     let conn = open_ro(db)?;
@@ -415,6 +422,7 @@ pub fn agy_summary_text(db: &str, conversation_id: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+#[cfg(feature = "sqlite")]
 fn open_ro(db: &str) -> Option<rusqlite::Connection> {
     let conn =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -423,6 +431,7 @@ fn open_ro(db: &str) -> Option<rusqlite::Connection> {
     Some(conn)
 }
 
+#[cfg(feature = "sqlite")]
 /// Checks whether a session exists either in `conversation_summaries.db` or as a per-conversation
 /// database `conversations/<id>.db` next to it.
 pub(super) fn session_exists(db: &str, session_id: &str) -> bool {
@@ -444,6 +453,7 @@ pub(super) fn session_exists(db: &str, session_id: &str) -> bool {
         .is_some_and(|p| p.is_file())
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn snapshot(db_path: &str, workdir: &str) -> Marker {
     let mut m = Marker {
         kind: "agy".into(),
@@ -481,6 +491,7 @@ pub(super) fn snapshot(db_path: &str, workdir: &str) -> Marker {
     m
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
     if before.kind != "agy" {
         return Ok(None);
@@ -517,6 +528,7 @@ pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
     Ok(newest.map(|(id, _, _)| id))
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     let Some(conn) = open_ro(db) else {
         return Vec::new();
@@ -558,6 +570,7 @@ pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
         .collect()
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
     if sessions.is_empty() {
         return Vec::new();
@@ -608,6 +621,7 @@ pub(super) fn delete_session(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn pick_title(title: &str, preview: &str) -> String {
     let t = title.trim();
     if !t.is_empty() {
@@ -617,17 +631,20 @@ fn pick_title(title: &str, preview: &str) -> String {
     p.lines().next().unwrap_or(p).trim().to_string()
 }
 
+#[cfg(feature = "sqlite")]
 struct NormPath {
     raw: String,
     canon: Option<PathBuf>,
 }
 
+#[cfg(feature = "sqlite")]
 fn normalize_path(p: &str) -> NormPath {
     let raw = trim_trailing_slash(p).to_string();
     let canon = std::fs::canonicalize(p).ok();
     NormPath { raw, canon }
 }
 
+#[cfg(feature = "sqlite")]
 fn trim_trailing_slash(p: &str) -> &str {
     if p == "/" {
         p
@@ -636,6 +653,7 @@ fn trim_trailing_slash(p: &str) -> &str {
     }
 }
 
+#[cfg(feature = "sqlite")]
 /// Matches a JSON array of `file://` URIs (e.g. `["file:///Users/mike/proj"]`) against `workdir`.
 fn matches_workdir(workspace_uris_json: &str, wd: &NormPath) -> bool {
     let Ok(uris) = serde_json::from_str::<Vec<String>>(workspace_uris_json) else {
@@ -659,6 +677,7 @@ fn matches_workdir(workspace_uris_json: &str, wd: &NormPath) -> bool {
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -677,6 +696,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(feature = "sqlite")]
 fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -686,12 +706,47 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
+/// Without the `sqlite` feature there is no `conversation_summaries.db` reader: no subagents.
+#[cfg(not(feature = "sqlite"))]
+pub fn agy_subagents(_db: &str, _parent_id: &str) -> Vec<AgySubagent> {
+    Vec::new()
+}
+
+/// Without the `sqlite` feature the DB cannot be vacuumed: a plain file copy.
+#[cfg(not(feature = "sqlite"))]
+pub fn agy_snapshot_db(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// Without the `sqlite` feature there is no metadata row to export.
+#[cfg(not(feature = "sqlite"))]
+pub fn agy_export_summary(_db: &Path, _sid: &str) -> Option<serde_json::Value> {
+    None
+}
+
+/// Without the `sqlite` feature the metadata row is not imported.
+#[cfg(not(feature = "sqlite"))]
+pub fn agy_import_summary(_db: &Path, _sid: &str, _cwd: &str, _summary: &serde_json::Value) {}
+
+/// Without the `sqlite` feature there is no title to read.
+#[cfg(not(feature = "sqlite"))]
+pub fn agy_summary_text(_db: &str, _conversation_id: &str) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sqlite")]
     use crate::detect;
+    #[cfg(feature = "sqlite")]
     use crate::profiles::{DetectKind, Profile};
 
+    #[cfg(feature = "sqlite")]
     fn make_db(tag: &str) -> (PathBuf, Profile) {
         let dir = std::env::temp_dir().join(format!("pa-agy-detect-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -719,6 +774,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "sqlite")]
     fn insert_row(
         db: &str,
         id: &str,
@@ -748,6 +804,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn snapshot_probe_list_titles_and_exists() {
         let (dir, profile) = make_db("full");
@@ -947,6 +1004,7 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn swarm_workers_by_group_id_appear_in_agy_subagents() {
         let dir = std::env::temp_dir().join(format!("pa-agy-swarm-{}", std::process::id()));
@@ -987,6 +1045,7 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn agy_move_helpers_vacuum_db_and_rewrite_summary_workspace_uri() {
         let dir = std::env::temp_dir().join(format!("pa-agy-move-db-{}", std::process::id()));

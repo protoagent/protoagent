@@ -21,11 +21,14 @@ impl App {
         self.tab_drag.tab.as_ref().or(self.rail.drag.sess.as_ref())
     }
 
-    /// Whether any pointer drag is on: a session (tab or rail row), a project, a panel edge.
+    /// Whether any pointer drag is on: a session (tab or rail row), a project, a panel edge,
+    /// or files from the file browser.
     pub(crate) fn dragging(&self) -> bool {
         self.dragged().is_some()
             || self.rail.drag.proj.is_some()
             || self.layout.panel_drag.is_some()
+            || self.layout.files_drag
+            || !self.files.drag.is_idle()
     }
 }
 

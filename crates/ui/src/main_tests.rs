@@ -1498,6 +1498,7 @@ mod snapshots {
                 id: "gpu".into(),
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
+                ..Default::default()
             },
             state: NodeState::Connected,
             latency_ms: 0,
@@ -1524,6 +1525,7 @@ mod snapshots {
                 id: "gpu".into(),
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
+                ..Default::default()
             },
             state: NodeState::Connected,
             latency_ms: 0,
@@ -1592,6 +1594,98 @@ mod snapshots {
         check("palette", &app);
     }
 
+    #[test]
+    fn files_browser_split() {
+        use protoagent_protocol::{FileEntry, FileKind, FileListing};
+        let mut app = live(Screen::Home);
+        app.files.dock = crate::app::FilesDock::Split;
+        app.files.model = protoagent_ui_lib::files_model::FileBrowserModel::new("/work/protoagent");
+        let g = app.files.model.begin_load("/work/protoagent", true);
+        app.files.model.apply_listing(
+            "/work/protoagent",
+            g,
+            false,
+            FileListing {
+                path: "/work/protoagent".into(),
+                parent: Some("/work".into()),
+                total: 5,
+                truncated: false,
+                entries: vec![
+                    FileEntry {
+                        name: "crates".into(),
+                        path: "/work/protoagent/crates".into(),
+                        kind: FileKind::Dir,
+                        size: 0,
+                        mode: 0o040755,
+                        mtime_ms: 1_765_400_000_000,
+                        ext: String::new(),
+                        hidden: false,
+                        symlink_target: None,
+                        symlink_broken: None,
+                        symlink_is_dir: None,
+                    },
+                    FileEntry {
+                        name: "Cargo.toml".into(),
+                        path: "/work/protoagent/Cargo.toml".into(),
+                        kind: FileKind::File,
+                        size: 916,
+                        mode: 0o100644,
+                        mtime_ms: 1_765_410_000_000,
+                        ext: "toml".into(),
+                        hidden: false,
+                        symlink_target: None,
+                        symlink_broken: None,
+                        symlink_is_dir: None,
+                    },
+                    FileEntry {
+                        name: "README.md".into(),
+                        path: "/work/protoagent/README.md".into(),
+                        kind: FileKind::File,
+                        size: 12_905,
+                        mode: 0o100644,
+                        mtime_ms: 1_765_420_000_000,
+                        ext: "md".into(),
+                        hidden: false,
+                        symlink_target: None,
+                        symlink_broken: None,
+                        symlink_is_dir: None,
+                    },
+                    FileEntry {
+                        name: "logo.png".into(),
+                        path: "/work/protoagent/logo.png".into(),
+                        kind: FileKind::File,
+                        size: 48_128,
+                        mode: 0o100644,
+                        mtime_ms: 1_765_430_000_000,
+                        ext: "png".into(),
+                        hidden: false,
+                        symlink_target: None,
+                        symlink_broken: None,
+                        symlink_is_dir: None,
+                    },
+                    FileEntry {
+                        name: "current".into(),
+                        path: "/work/protoagent/current".into(),
+                        kind: FileKind::Symlink,
+                        size: 12,
+                        mode: 0o120777,
+                        mtime_ms: 1_765_440_000_000,
+                        ext: String::new(),
+                        hidden: false,
+                        symlink_target: Some("crates/ui".into()),
+                        symlink_broken: Some(false),
+                        symlink_is_dir: Some(true),
+                    },
+                ],
+            },
+        );
+        app.files
+            .model
+            .selection
+            .insert("/work/protoagent/Cargo.toml".into());
+        check("files-browser-split", &app);
+    }
+
     /// The busiest project's sessions as if they ran on node gpu: a session with a branch.
     fn on_gpu(app: &mut App) -> (ProjectKey, SessionKey) {
         let (lp, _) = busiest(app);
@@ -1611,7 +1705,7 @@ mod snapshots {
         (gp, s)
     }
 
-    /// A session on node gpu: its tab and Runs on name the node only, Resources shows its latency.
+    /// A session on node gpu: its tab shows the node's icon, Runs on its name, Resources its latency.
     #[test]
     fn remote_session() {
         use protoagent_core::client::nodes::{Node, NodeState};
@@ -1622,6 +1716,8 @@ mod snapshots {
                 id: "gpu".into(),
                 host: "192.168.31.63".into(),
                 socket: "/s".into(),
+                label: "GPU box".into(),
+                icon: "server".into(),
             },
             state: NodeState::Connected,
             latency_ms: 4,
@@ -1639,9 +1735,12 @@ mod snapshots {
         app.selected = Some((p.clone(), s));
         app.insp.tab = InspectorTab::Resources;
         check("remote-session", &app);
-        // Artifacts: "Runs on gpu" leads, without the latency
+        // Artifacts: "Runs on GPU box" leads, with the server icon, without the latency
         app.insp.tab = InspectorTab::Artifacts;
         check("remote-session-artifacts", &app);
+        // the node's Name and icon dialog, filled from nodes.json
+        let _ = app.handle(Msg::Fleet(crate::FleetMsg::LookOpen(NodeId::new("gpu"))));
+        check("node-look", &app);
     }
 
     /// Move to this machine…: the dialog with a matched clone, then its progress.

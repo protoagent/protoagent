@@ -38,6 +38,13 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             .interaction(iced::mouse::Interaction::Pointer),
         space::horizontal(),
         btn(
+            "Files",
+            Kind::Quiet,
+            false,
+            None,
+            Msg::Files(crate::FilesMsg::OpenAt(p.node.clone(), p.path.clone()))
+        ),
+        btn(
             "Open folder",
             Kind::Quiet,
             false,
@@ -694,6 +701,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             on,
             num: None,
             show_num: false,
+            end: None,
             right: None,
             project: "",
             press: Msg::Session(SessionMsg::Select {

@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 protoagent-protocol = { path = "../protocol" }
-protoagent-core = { path = "../core" }
+protoagent-core = { path = "../core", default-features = false }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 clap = { version = "4", features = ["derive"] }

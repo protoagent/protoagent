@@ -448,6 +448,7 @@ mod tests {
         assert!(parse_agy_response(br#"{"status":"SUCCESS","response":"   "}"#).is_err());
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn agy_db_fallback_reads_title_from_conversation_summaries() {
         let root = std::env::temp_dir().join(format!("pa-agy-sum-{}", std::process::id()));

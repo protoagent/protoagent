@@ -42,19 +42,21 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель), `moves.rs` (перенос сессии между нодами)
 
 **daemon** (`crates/daemon/src/`)
-- `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
+- `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`, для локов `Session` проверяется в debug через `lock_order.rs`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
 - `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров; `moves.rs` — перенос сессии (пакет, распаковка); `summarizer.rs` — очередь резюме сессий
 - `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
 
 **ui** (`crates/ui/src/`)
-- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet`, `keys`, `panes`, `term`, `subscription`, `ui_state` …)
-- `views/` — экраны (`home`, `project`, `rail`, `inspector/`, `prs`, `run`, `queue`, `settings`, `fleet`, `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
+- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `queries`, `new_project`), `files`, `keys`, `panes`, `term`, `subscription`, `ui_state` …)
+- `views/` — экраны (`home`, `project`, `rail`, `files`, `inspector/`, `prs`, `run`, `queue`, `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
+- `files_model.rs` — чистая модель файлового браузера (без iced): LRU-кэш каталогов, генерации загрузки, сортировка/фильтр, мультивыбор, плоское дерево и цепочка Miller-колонок
 - `components/` — библиотека B4 (StateMark, SessionRow, PrRow, PipelineGraph, primitives, text)
 - `theme.rs` — токены дизайн-системы; `model.rs` — модель состояний B4; `keys_table.rs` — таблица клавиш
 - `daemon.rs` — единственное место, где UI открывает коннект к демону (`Daemon::for_node`)
-- `termw.rs` + `termw/` (`gpu`, `frame`, `boxdraw`, `input`, `color`, `prof`), `termworker.rs` — терминал; `workspace.rs` — вкладки × панели; `strip.rs` — геометрия ленты вкладок (ширина имён, пиксельная прокрутка при переполнении); `app/windows.rs` — окна ОС (главное и окна групп, `iced::daemon`); `arrange.rs` — команды раскладки групп (пресеты, ровные размеры, фокус и перенос вкладки)
+- `termw.rs` + `termw/` (`gpu` + `gpu/` (`encode`, `atlas`, `pipeline`), `frame`, `boxdraw`, `input`, `color`, `prof`), `termworker.rs` — терминал; `workspace.rs` — вкладки × панели; `strip.rs` — геометрия ленты вкладок (ширина имён, пиксельная прокрутка при переполнении); `app/windows.rs` — окна ОС (главное и окна групп, `iced::daemon`); `arrange.rs` — команды раскладки групп (пресеты, ровные размеры, фокус и перенос вкладки)
 - `views/feed.rs` — лента headless-сессии Claude вместо терминала: сообщения, tool-вызовы с диффом, карточки разрешений (Allow / Always / Deny → `AnswerPermission`), строка ввода, Stop хода (`interrupt` через `Control`); данные — `TermShared::feed` (`core::feed`) из того же потока вывода
+- `modal.rs` + `modal/` (`session`, `project`, `launch`) — модалки: тела по экранам, ящик роли и запуск сессии
 - `persist.rs` — `ui.json`; `ids.rs` — типизированные ключи `NodeId`/`ProjectKey`/`SessionKey`
 - `examples/b4/` — галерея компонентов
 
@@ -64,6 +66,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 
 | Тема | Документ |
 |---|---|
+| Установка и быстрый старт (англ. / рус.) | `../README.md`, `../README.ru.md` |
 | Видение, принципы, спецификация, форматы данных, milestones | `PLAN.md` |
 | Правила разработки (сводно) | `ARCHITECTURE.md` |
 | Фабрика (план) | `FACTORY.md` |
@@ -84,11 +87,11 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 ## Команды
 
 ```sh
-./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, тяжёлые инварианты
+./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, сборка без sqlite, тяжёлые инварианты
 cargo test --workspace               # быстрый прогон (тяжёлые инварианты #[ignore])
 ./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
 scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
 ./scripts/install.sh                 # release-сборка и установка
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets` и `cargo test --workspace` на Linux и macOS.
+GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets`, `cargo test --workspace`, а также clippy `protoagent-core --no-default-features` и `cargo test -p protoagent-cli` (сборка без `sqlite`) на Linux и macOS.

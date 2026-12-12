@@ -23,6 +23,16 @@ Handshake первым фреймом: клиент шлёт `Hello{proto, clien
 отвечает `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack с
 `server: "incompatible (want 2)"` и закрытие коннекта. `auth` пока игнорируется (M6).
 
+`HelloAck.caps` (optional, since #614): which of the requests named in
+`protoagent_protocol::cap` this daemon knows — today `assignments`, `linear`, `hook`,
+`read_file`. Absent (an older daemon) means "unknown": the client sends the request and falls
+back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
+`Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
+only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
+fallbacks (e.g. `client/moves.rs`, the UI's `list_dirs`) have no name and keep
+try-then-fallback. Wrapping a new request in `lacks()` requires adding its `cap` constant and its
+name to `cap::ALL` first (pinned by `hello_ack_caps_wire_shape`).
+
 ## Фактические сообщения (v2, `crates/protocol/src/lib.rs`)
 
 Запрос — JSON-фрейм `{"id": N, "action": "<snake_case>", ...params}`:
@@ -32,6 +42,12 @@ list | health
 create  {name, profile, workdir, env}
 ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
 stop | delete | artifacts {name}
+read_file {path, offset, len}        // кусок файла ноды до READ_CHUNK (1 МБ), base64 (`FileChunk`)
+list_files {path, offset?, limit?}   // записи каталога ноды с метаданными (`FileListing`, лимит `LIST_FILES_LIMIT = 2000`)
+stat_file {path}                     // метаданные одного пути на ноде (`FileEntry`, через `symlink_metadata`)
+create_dir {path}                    // создать папку на ноде
+rename_path {from, to}               // переименовать/перенести (без перезаписи существующего `to`)
+delete_path {path, recursive?}       // удалить файл/симлинк/папку (отказывает на `/` и `$HOME`)
 halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}

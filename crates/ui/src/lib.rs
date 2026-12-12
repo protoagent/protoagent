@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 pub mod components;
+pub mod files_model;
 pub mod model;
 pub mod pipeline_view;
 pub mod termw;

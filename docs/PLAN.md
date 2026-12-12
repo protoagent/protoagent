@@ -570,7 +570,7 @@ Health-API: на сессию — RSS (cgroup `memory.current`), oom-счётч�
 - [x] Этап 4: туннель — `protoagent node add/rm/ls`, ssh на ноду, `Connection` по пути, `--node`
       (#114, доводка #116); позже — имя ноды и `node rename` (#325).
 - [x] Этап 5: UI — рельс нод, экран ноды, деградация одной карточки (#185,
-      `crates/ui/src/views/fleet.rs`); рефакторинг A1–A3 перед ним сделан.
+      `crates/ui/src/views/fleet.rs`, экран ноды — `views/fleet/node.rs`); рефакторинг A1–A3 перед ним сделан.
 - [x] Этап 6: статистика машины — бэкенд (`machine`, `protoagent node info`, #115) и гейджи
       на экране ноды (#185).
 - [x] ~~Cursor-attach~~ уже есть (`after_off`).

@@ -234,6 +234,16 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     crate::spawn_detached(std::process::Command::new("open").arg(url))
 }
 
+/// Opens a local file or directory with its default application.
+pub fn open_path(path: &str) -> std::io::Result<()> {
+    crate::spawn_detached(std::process::Command::new("open").arg(path))
+}
+
+/// Reveals a local file or directory in Finder (`open -R`).
+pub fn reveal_path(path: &str) -> std::io::Result<()> {
+    crate::spawn_detached(std::process::Command::new("open").args(["-R", path]))
+}
+
 /// Notification Center banner through `osascript`; failure just means no banner.
 pub fn notify(summary: &str) {
     let text = summary.replace('\\', "\\\\").replace('"', "\\\"");

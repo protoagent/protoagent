@@ -3,6 +3,7 @@ pub mod dlog;
 pub mod assignments;
 pub mod hooks;
 pub mod hub;
+pub mod lock_order;
 pub mod log;
 pub mod manager;
 pub mod moves;

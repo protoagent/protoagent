@@ -26,8 +26,8 @@ mod w;
 mod workspace;
 
 use app::{
-    DaemonMsg, DragMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg, PrMsg, RoleMsg,
-    RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
+    DaemonMsg, DragMsg, FilesMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg,
+    PrMsg, RoleMsg, RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
 };
 use daemon::Daemon;
 use data::{HomeData, ProjectState};
@@ -141,6 +141,8 @@ pub enum Msg {
     View(ViewMsg),
     /// side panels and their widths, handled by `App::handle_layout`
     Layout(LayoutMsg),
+    /// file browser dock, listing, clipboard and drag-to-session, handled by `App::handle_files`
+    Files(FilesMsg),
     /// rail drag-and-drop, handled by `App::handle_drag`
     Drag(DragMsg),
     /// terminal output, widget events and input, handled by `App::handle_term`
@@ -220,6 +222,10 @@ pub struct App {
     pub digit_mods_held: bool,
     /// Shift is held: a click on a session opens it beside the focused pane
     pub shift_held: bool,
+    /// Cmd (macOS) or Ctrl is held: multi-select toggle in the file browser
+    pub cmd_held: bool,
+    /// file browser state, cache, thumbnails and drag-to-session
+    pub files: app::FilesUi,
     /// The effective key table
     pub keys: keys_table::Keymap,
     /// What `prefs.keys` had that could not apply; shown in Settings
@@ -285,6 +291,8 @@ impl Default for App {
             layout: app::Layout::default(),
             digit_mods_held: false,
             shift_held: false,
+            cmd_held: false,
+            files: app::FilesUi::default(),
             keys: keys_table::Keymap::default(),
             key_warnings: Vec::new(),
             rebinding: None,
@@ -612,6 +620,7 @@ impl App {
             Msg::Session(m) => self.handle_sessions(m),
             Msg::View(m) => self.handle_view(m),
             Msg::Layout(m) => self.handle_layout(m),
+            Msg::Files(m) => self.handle_files(m),
             Msg::Drag(m) => self.handle_drag(m),
             Msg::Term(m) => self.handle_term(m),
             Msg::Pane(m) => self.handle_panes(m),

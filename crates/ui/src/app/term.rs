@@ -487,7 +487,7 @@ impl App {
 /// Saves a clipboard image as a PNG where the session's agent can read it (on its node),
 /// then pastes the path: agents attach a pasted image path as the image.
 /// Single-quotes a path that has a space or a quote, so the agent reads it as one path.
-fn quote_path(p: &str) -> String {
+pub(crate) fn quote_path(p: &str) -> String {
     if p.contains([' ', '\'', '"']) {
         format!("'{}'", p.replace('\'', "'\\''"))
     } else {

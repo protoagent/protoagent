@@ -189,6 +189,8 @@ pub fn restart_daemon() -> Result<Connection> {
 pub struct Connection {
     stream: UnixStream,
     next: u64,
+    /// [`HelloAck::caps`] of the daemon.
+    caps: Option<Vec<String>>,
 }
 
 impl Connection {
@@ -226,7 +228,11 @@ impl Connection {
         let stream = UnixStream::connect(sock).context("daemon connect")?;
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
-        let mut conn = Connection { stream, next: 0 };
+        let mut conn = Connection {
+            stream,
+            next: 0,
+            caps: None,
+        };
         let hello = Hello {
             proto: PROTO_VERSION,
             client: format!("cli/{}", crate::VERSION),
@@ -237,9 +243,22 @@ impl Connection {
         if ack.proto != PROTO_VERSION {
             bail!("daemon proto {} != our {}", ack.proto, PROTO_VERSION);
         }
+        conn.caps = ack.caps;
         conn.stream.set_read_timeout(None)?;
         conn.stream.set_write_timeout(None)?;
         Ok(conn)
+    }
+
+    /// Whether the daemon knows capability `cap` (a [`crate::cap`] name): `None` for a daemon
+    /// that reports no capabilities (older than [`HelloAck::caps`]), whose support is unknown.
+    pub fn supports(&self, cap: &str) -> Option<bool> {
+        self.caps.as_ref().map(|c| c.iter().any(|x| x == cap))
+    }
+
+    /// The daemon reported its capabilities and `cap` is not among them: skip the request and
+    /// take the fallback directly. False for a daemon without the list (try, then fall back).
+    pub fn lacks(&self, cap: &str) -> bool {
+        self.supports(cap) == Some(false)
     }
 
     fn send(&mut self, req: &Request) -> Result<u64> {
@@ -443,6 +462,52 @@ impl Connection {
                 return Ok(offset);
             }
         }
+    }
+
+    /// Lists entries in the daemon machine's absolute directory `path`, paginated from `offset`
+    /// with at most `limit` entries (0 uses [`super::LIST_FILES_LIMIT`]).
+    pub fn list_files(
+        &mut self,
+        path: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<super::FileListing> {
+        let resp = self.call(&Request::ListFiles {
+            path: path.into(),
+            offset,
+            limit,
+        })?;
+        Self::data(resp)
+    }
+
+    /// Reads metadata for a single path on the daemon machine.
+    pub fn stat_file(&mut self, path: &str) -> Result<super::FileEntry> {
+        let resp = self.call(&Request::StatFile { path: path.into() })?;
+        Self::data(resp)
+    }
+
+    /// Creates a directory at `path` on the daemon machine.
+    pub fn create_dir(&mut self, path: &str) -> Result<()> {
+        self.call(&Request::CreateDir { path: path.into() })?;
+        Ok(())
+    }
+
+    /// Renames `from` to `to` on the daemon machine.
+    pub fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        self.call(&Request::RenamePath {
+            from: from.into(),
+            to: to.into(),
+        })?;
+        Ok(())
+    }
+
+    /// Deletes `path` on the daemon machine.
+    pub fn delete_path(&mut self, path: &str, recursive: bool) -> Result<()> {
+        self.call(&Request::DeletePath {
+            path: path.into(),
+            recursive,
+        })?;
+        Ok(())
     }
 
     /// The session's artifacts as raw JSON (`[]` if none).
@@ -850,7 +915,11 @@ mod tests {
                 },
             )
         });
-        let mut conn = Connection { stream, next: 0 };
+        let mut conn = Connection {
+            stream,
+            next: 0,
+            caps: None,
+        };
         let e = conn.screen("s", 5).unwrap_err();
         assert!(e.to_string().contains("unknown variant"));
     }
@@ -869,7 +938,11 @@ mod tests {
             };
             write_json(&mut daemon, &resp)
         });
-        Connection { stream, next: 0 }
+        Connection {
+            stream,
+            next: 0,
+            caps: None,
+        }
     }
 
     #[test]

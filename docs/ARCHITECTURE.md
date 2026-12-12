@@ -79,8 +79,9 @@
 
 ## 6. Процесс
 
-1. Перед PR: `./scripts/ci.sh` (fmt, clippy `--all-targets -D warnings`, тесты, тяжёлые инварианты).
-   В GitHub Actions (`.github/workflows/ci.yml`) те же `fmt` / `clippy --all-targets` / `test`
+1. Перед PR: `./scripts/ci.sh` (fmt, clippy `--all-targets -D warnings`, тесты, сборка без `sqlite`, тяжёлые
+   инварианты). В GitHub Actions (`.github/workflows/ci.yml`) те же `fmt` / `clippy --all-targets` /
+   `test` / сборка без `sqlite`
    гоняются на `ubuntu-latest` и `macos-latest`.
 2. Ветка на задачу: `fix/issue-N-…`, `docs/…`, `refactor/…`, `test/…`; мёрж через PR в `main`.
 3. Изменил поведение — поправь профильный документ в `docs/` в том же PR; добавил модуль или
