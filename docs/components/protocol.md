@@ -71,6 +71,8 @@ move_plan {workdir, key}             // перенос, шаг 1 на исход
 move_export {workdir, key, to}       // шаг 2: стоп, WIP-коммит грязного worktree, пакет → MovePackage
 move_read {token, name, off}         // ≤ MOVE_CHUNK (512 КБ) байт файла пакета: Vec<u8>, пусто в конце
 move_write {token, name, off, data}  // запись куска файла пакета на целевой ноде
+move_read_b64 {token, name, off}     // ≤ MOVE_CHUNK_B64 (2 МБ) байт файла пакета: строка base64
+move_write_b64 {token, name, off, data} // то же, что move_write, data — base64 (cap `move_read_b64`)
 move_import {workdir, package}       // последний шаг на целевой: распаковка, старт; новое задание
 watch                                // коннект → поток SessionsUpdate
 attach  {name, after_off}            // коннект → поток вывода

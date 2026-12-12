@@ -79,9 +79,12 @@ pub mod cap {
     pub const HOOK: &str = "hook";
     /// `Request::ReadFile`; without it the UI copies the file over `ssh cat`.
     pub const READ_FILE: &str = "read_file";
+    /// `Request::MoveReadB64` and `Request::MoveWriteB64`; without them a move copies with
+    /// `MoveRead` / `MoveWrite`.
+    pub const MOVE_B64: &str = "move_read_b64";
 
     /// Everything this build's daemon reports.
-    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE];
+    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE, MOVE_B64];
 }
 
 /// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
@@ -702,6 +705,38 @@ pub enum Request {
         off: u64,
         data: Vec<u8>,
     },
+    /// [`Request::MoveRead`] with the bytes as base64 and up to [`MOVE_CHUNK_B64`] of them:
+    /// answers a base64 string, empty at the end. A JSON array costs up to 4 bytes per byte.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveReadB64 { token: "t1".into(), name: "repo.bundle".into(), off: 0 };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_read_b64", "token": "t1", "name": "repo.bundle", "off": 0})
+    /// );
+    /// ```
+    MoveReadB64 {
+        token: String,
+        name: String,
+        off: u64,
+    },
+    /// [`Request::MoveWrite`] with `data` as base64.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::MoveWriteB64 { token: "t1".into(), name: "repo.bundle".into(), off: 0, data: "AQ==".into() };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "move_write_b64", "token": "t1", "name": "repo.bundle", "off": 0, "data": "AQ=="})
+    /// );
+    /// ```
+    MoveWriteB64 {
+        token: String,
+        name: String,
+        off: u64,
+        data: String,
+    },
     /// Move, last step on the target: unpacks `package` (its files sent with `MoveWrite`) into
     /// project `workdir` and starts the session; answers the new assignment.
     ///
@@ -798,6 +833,10 @@ pub enum Request {
 /// Largest [`Request::MoveRead`] answer, in bytes: as a JSON array a byte takes up to 4, so a
 /// chunk stays well under [`MAX_FRAME`].
 pub const MOVE_CHUNK: usize = 512 * 1024;
+
+/// Largest [`Request::MoveReadB64`] answer, in bytes: base64 makes it 4/3 larger, still under
+/// [`MAX_FRAME`].
+pub const MOVE_CHUNK_B64: usize = 2 * 1024 * 1024;
 
 /// The answer to [`Request::MovePlan`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1359,10 +1398,18 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "move_read_b64"]})
         );
         // each name is the request's own action tag
         for (c, req) in [
+            (
+                cap::MOVE_B64,
+                serde_json::to_value(Request::MoveReadB64 {
+                    token: "t".into(),
+                    name: "n".into(),
+                    off: 0,
+                }),
+            ),
             (
                 cap::ASSIGNMENTS,
                 serde_json::to_value(Request::Assignments {

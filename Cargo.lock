@@ -3449,6 +3449,7 @@ name = "protoagent-core"
 version = "0.6.4"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "protoagent-protocol",
  "protoagent-sys",
@@ -3467,6 +3468,7 @@ version = "0.6.4"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64 0.22.1",
  "crossbeam-channel",
  "libc",
  "nix 0.29.0",

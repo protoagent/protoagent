@@ -101,6 +101,134 @@ fn same_remote(a: &str, b: &str) -> bool {
     }
 }
 
+/// One chunk read from the source: file index, offset, bytes.
+type Chunk = (usize, u64, Vec<u8>);
+
+/// Chunks read ahead of the writes: the source reads while the target writes.
+const READ_AHEAD: usize = 4;
+
+/// Copies the package's files from `src` to `dst`: one thread reads, this one writes, so each
+/// side's round trips overlap the other's. Base64 chunks where the daemon has them.
+fn copy_package(
+    src: &mut Connection,
+    dst: &mut Connection,
+    pkg: &MovePackage,
+    m: &MoveReq,
+    total: u64,
+    progress: &mut impl FnMut(MovePhase),
+) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Chunk>>(READ_AHEAD);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut b64 = !src.lacks(protoagent_protocol::cap::MOVE_B64);
+            for (i, f) in pkg.files.iter().enumerate() {
+                let mut off = 0;
+                while off < f.size {
+                    let r =
+                        read_chunk(src, &mut b64, &pkg.token, &f.name, off, m.from).and_then(|d| {
+                            anyhow::ensure!(!d.is_empty(), "{}: {} ended early", m.from, f.name);
+                            Ok(d)
+                        });
+                    let n = r.as_ref().map_or(0, |d| d.len() as u64);
+                    let failed = r.is_err();
+                    // the writer stopped (it failed): nothing more to read
+                    if tx.send(r.map(|d| (i, off, d))).is_err() || failed {
+                        return;
+                    }
+                    off += n;
+                }
+            }
+        });
+        let mut b64 = !dst.lacks(protoagent_protocol::cap::MOVE_B64);
+        let mut done = 0;
+        // ends when the reader is done and drops `tx`; an error returns and drops `rx`
+        for chunk in rx {
+            let (i, off, data) = chunk?;
+            write_chunk(
+                dst,
+                &mut b64,
+                &pkg.token,
+                &pkg.files[i].name,
+                off,
+                &data,
+                m.to,
+            )?;
+            done += data.len() as u64;
+            progress(MovePhase::Copying { done, total });
+        }
+        Ok(())
+    })
+}
+
+/// A chunk of package file `name` from `off`: `MoveReadB64` while `b64`, else (or once the
+/// daemon turns out not to know it) `MoveRead`.
+fn read_chunk(
+    src: &mut Connection,
+    b64: &mut bool,
+    token: &str,
+    name: &str,
+    off: u64,
+    node: &str,
+) -> Result<Vec<u8>> {
+    use base64::Engine;
+    if *b64 {
+        let req = Request::MoveReadB64 {
+            token: token.into(),
+            name: name.into(),
+            off,
+        };
+        match src.call(&req) {
+            Err(e) if protoagent_protocol::is_unknown_request(&e) => *b64 = false,
+            r => {
+                let s: String = serde_json::from_value(r?.data.unwrap_or_default())?;
+                return Ok(base64::engine::general_purpose::STANDARD.decode(s)?);
+            }
+        }
+    }
+    let req = Request::MoveRead {
+        token: token.into(),
+        name: name.into(),
+        off,
+    };
+    call_as(src, &req, node)
+}
+
+/// Writes a chunk at `off` of package file `name`: `MoveWriteB64` while `b64`, else `MoveWrite`.
+fn write_chunk(
+    dst: &mut Connection,
+    b64: &mut bool,
+    token: &str,
+    name: &str,
+    off: u64,
+    data: &[u8],
+    node: &str,
+) -> Result<()> {
+    use base64::Engine;
+    if *b64 {
+        let req = Request::MoveWriteB64 {
+            token: token.into(),
+            name: name.into(),
+            off,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+        };
+        match dst.call(&req) {
+            Err(e) if protoagent_protocol::is_unknown_request(&e) => *b64 = false,
+            r => return r.map(drop),
+        }
+    }
+    // a MoveWrite frame holds a JSON array: up to 4 bytes a byte, so legacy chunks stay small
+    for (k, part) in data.chunks(protoagent_protocol::MOVE_CHUNK).enumerate() {
+        let req = Request::MoveWrite {
+            token: token.into(),
+            name: name.into(),
+            off: off + (k * protoagent_protocol::MOVE_CHUNK) as u64,
+            data: part.to_vec(),
+        };
+        call_as::<serde_json::Value>(dst, &req, node)?;
+    }
+    Ok(())
+}
+
 /// Moves the session and returns the target's new assignment. The source is stopped by the
 /// export; if a later step fails it stays stopped there and unmarked, and Start resumes it.
 pub fn move_session(
@@ -117,31 +245,8 @@ pub fn move_session(
     };
     let pkg: MovePackage = call_as(src, &export, m.from)?;
     let total = pkg.files.iter().map(|f| f.size).sum();
-    let mut done = 0;
-    progress(MovePhase::Copying { done, total });
-    for f in &pkg.files {
-        let mut off = 0;
-        while off < f.size {
-            let read = Request::MoveRead {
-                token: pkg.token.clone(),
-                name: f.name.clone(),
-                off,
-            };
-            let data: Vec<u8> = call_as(src, &read, m.from)?;
-            anyhow::ensure!(!data.is_empty(), "{}: {} ended early", m.from, f.name);
-            let n = data.len() as u64;
-            let write = Request::MoveWrite {
-                token: pkg.token.clone(),
-                name: f.name.clone(),
-                off,
-                data,
-            };
-            call_as::<serde_json::Value>(dst, &write, m.to)?;
-            off += n;
-            done += n;
-            progress(MovePhase::Copying { done, total });
-        }
-    }
+    progress(MovePhase::Copying { done: 0, total });
+    copy_package(src, dst, &pkg, m, total, &mut progress)?;
     progress(MovePhase::Starting);
     let import = Request::MoveImport {
         workdir: m.dest.into(),

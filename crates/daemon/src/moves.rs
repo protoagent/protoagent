@@ -13,7 +13,7 @@ use protoagent_core::detect::{
 };
 use protoagent_core::profiles::{DetectKind, Profile};
 use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
-use protoagent_protocol::{now_rfc3339, MoveFile, MovePackage, MovePlan, MOVE_CHUNK};
+use protoagent_protocol::{now_rfc3339, MoveFile, MovePackage, MovePlan};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -103,11 +103,18 @@ impl Manager {
         })
     }
 
-    pub fn move_read(&self, token: &str, name: &str, off: u64) -> anyhow::Result<Vec<u8>> {
+    /// Up to `chunk` bytes of package file `name` from `off`; empty at the end.
+    pub fn move_read(
+        &self,
+        token: &str,
+        name: &str,
+        off: u64,
+        chunk: usize,
+    ) -> anyhow::Result<Vec<u8>> {
         let mut f = std::fs::File::open(self.package_file(token, name)?)?;
         f.seek(SeekFrom::Start(off))?;
         let mut buf = Vec::new();
-        f.take(MOVE_CHUNK as u64).read_to_end(&mut buf)?;
+        f.take(chunk as u64).read_to_end(&mut buf)?;
         Ok(buf)
     }
 
