@@ -316,6 +316,11 @@ fn palette_view(items: &mut Vec<palette::Item>) {
     });
     items.push(Item {
         section: "View",
+        label: "Files: show / hide file browser".into(),
+        msg: Msg::Files(FilesMsg::Toggle),
+    });
+    items.push(Item {
+        section: "View",
         label: "Inspector: show / hide".into(),
         msg: Msg::Layout(LayoutMsg::ToggleInspector),
     });

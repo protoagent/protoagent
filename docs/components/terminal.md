@@ -6,7 +6,7 @@ canvas-оверлей), swash (растр глифов в атлас), arboard; 
 
 Код: `crates/ui/src/termw.rs` (`TermShared`, виджет, мышь/выделение/ссылки),
 `termw/frame.rs` (снимок видимых ячеек и стилизованные строки для кадра), `termw/gpu.rs`
-(рендер, атлас, шейдер), `termw/boxdraw.rs` (рамки/блоки), `termw/input.rs` (клавиши),
+(рендер; в `termw/gpu/`: `encode.rs`, атлас `atlas.rs`, шейдер `pipeline.rs`), `termw/boxdraw.rs` (рамки/блоки), `termw/input.rs` (клавиши),
 `termworker.rs` (поток панели).
 
 ## Назначение
@@ -90,7 +90,7 @@ Synchronized output (DEC 2026): BSU…ESU применяется целиком;
 
 - Unit: клавиши → байты, app-cursor и paste (`termw/input.rs`); sync output, ссылки
   (в т.ч. перенесённые), выделение, mouse reports, 256-палитра (`termw.rs`); кадр GPU —
-  фоны/глифы/подчёркивание/курсор (`termw/gpu.rs`); boxdraw-маски.
+  фоны/глифы/подчёркивание/курсор (`termw/gpu/tests.rs`); boxdraw-маски.
 - Снимок экрана демона → replay (`daemon/screen.rs`).
 - Perf-тест (500МБ вывода `yes`-подобного агента) — не автоматизирован.
 - Ручная приёмка M4: opencode/claude полный цикл (PLAN DoD).

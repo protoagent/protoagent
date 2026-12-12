@@ -335,6 +335,37 @@ pub enum Request {
         offset: u64,
         len: u32,
     },
+    /// Directory entries of the daemon machine's absolute `path`, paginated from `offset`
+    /// with at most `limit` entries (capped at [`LIST_FILES_LIMIT`]). An old daemon rejects it.
+    ListFiles {
+        path: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Metadata for a single file or directory at the daemon machine's absolute `path`.
+    /// An old daemon rejects it.
+    StatFile {
+        path: String,
+    },
+    /// Creates a directory at the daemon machine's absolute `path`. An old daemon rejects it.
+    CreateDir {
+        path: String,
+    },
+    /// Renames or moves `from` to `to` on the daemon machine (refuses to overwrite an existing
+    /// destination). An old daemon rejects it.
+    RenamePath {
+        from: String,
+        to: String,
+    },
+    /// Deletes `path` on the daemon machine (`recursive` required for non-empty directories;
+    /// refuses filesystem root and home). An old daemon rejects it.
+    DeletePath {
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+    },
     Signal {
         name: String,
         sig: i32,
@@ -1359,6 +1390,128 @@ fn format_epoch(secs: u64) -> String {
 /// whatever the file's size.
 pub const READ_CHUNK: u32 = 1 << 20;
 
+/// Maximum directory entries returned in one `ListFiles` reply, keeping the JSON payload well
+/// below [`MAX_FRAME`].
+pub const LIST_FILES_LIMIT: u32 = 2_000;
+
+/// Kind of a filesystem entry as reported by `lstat` (`symlink_metadata`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One filesystem entry returned by [`Request::ListFiles`] or [`Request::StatFile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FileKind,
+    pub size: u64,
+    /// Raw POSIX `st_mode` bits (file type + permission bits).
+    pub mode: u32,
+    /// Modification time in milliseconds since the Unix epoch (0 if unavailable).
+    pub mtime_ms: i64,
+    /// Lowercased file extension without leading dot (empty for directories or files without one).
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_broken: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_is_dir: Option<bool>,
+}
+
+impl FileEntry {
+    /// True for a directory or a non-broken symlink whose target is a directory.
+    pub fn is_dir_like(&self) -> bool {
+        self.kind == FileKind::Dir || self.symlink_is_dir == Some(true)
+    }
+}
+
+/// A paginated [`Request::ListFiles`] reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListing {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub entries: Vec<FileEntry>,
+    /// Total number of entries in `path` before pagination.
+    pub total: u32,
+    /// True when more entries exist past `offset + entries.len()`.
+    pub truncated: bool,
+}
+
+/// Formats POSIX `st_mode` bits into a 10-character `ls -l` string (e.g. `drwxr-xr-x`).
+pub fn format_mode(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o010000 => 'p',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o140000 => 's',
+        _ => '-',
+    };
+    let bit = |mask: u32, ch: char| if mode & mask != 0 { ch } else { '-' };
+    let ux = match (mode & 0o100 != 0, mode & 0o4000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let gx = match (mode & 0o010 != 0, mode & 0o2000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let ox = match (mode & 0o001 != 0, mode & 0o1000 != 0) {
+        (true, true) => 't',
+        (false, true) => 'T',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let chars = [
+        kind,
+        bit(0o400, 'r'),
+        bit(0o200, 'w'),
+        ux,
+        bit(0o040, 'r'),
+        bit(0o020, 'w'),
+        gx,
+        bit(0o004, 'r'),
+        bit(0o002, 'w'),
+        ox,
+    ];
+    chars.into_iter().collect()
+}
+
+/// Formats a byte count into a compact human-readable string (`512 B`, `1.4 KB`, `24.8 MB`).
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
 /// A `ReadFile` reply: the file's whole size and this chunk's bytes, base64 (the wire is JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChunk {
@@ -1500,6 +1653,84 @@ mod frame_tests {
             serde_json::json!({"size": 9, "data": "AP9wbmc="})
         );
         assert_eq!(c.bytes().unwrap(), b"\x00\xffpng");
+    }
+
+    #[test]
+    fn list_files_and_stat_wire_shape() {
+        let v = serde_json::to_value(Request::ListFiles {
+            path: "/tmp".into(),
+            offset: 10,
+            limit: 200,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"action": "list_files", "path": "/tmp", "offset": 10, "limit": 200})
+        );
+        let s = serde_json::to_value(Request::StatFile {
+            path: "/tmp/a.rs".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s,
+            serde_json::json!({"action": "stat_file", "path": "/tmp/a.rs"})
+        );
+        let entry = FileEntry {
+            name: "a.rs".into(),
+            path: "/tmp/a.rs".into(),
+            kind: FileKind::File,
+            size: 123,
+            mode: 0o100644,
+            mtime_ms: 1_700_000_000_000,
+            ext: "rs".into(),
+            hidden: false,
+            symlink_target: None,
+            symlink_broken: None,
+            symlink_is_dir: None,
+        };
+        let listing = FileListing {
+            path: "/tmp".into(),
+            parent: Some("/".into()),
+            entries: vec![entry.clone()],
+            total: 1,
+            truncated: false,
+        };
+        let back: FileListing =
+            serde_json::from_value(serde_json::to_value(&listing).unwrap()).unwrap();
+        assert_eq!(back, listing);
+        assert_eq!(format_mode(0o040755), "drwxr-xr-x");
+        assert_eq!(format_mode(0o100644), "-rw-r--r--");
+        assert_eq!(format_mode(0o120777), "lrwxrwxrwx");
+        assert_eq!(format_mode(0o104755), "-rwsr-xr-x");
+        assert_eq!(format_mode(0o041777), "drwxrwxrwt");
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
+
+        assert_eq!(
+            serde_json::to_value(Request::CreateDir {
+                path: "/tmp/new".into()
+            })
+            .unwrap(),
+            serde_json::json!({"action": "create_dir", "path": "/tmp/new"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::RenamePath {
+                from: "/tmp/a".into(),
+                to: "/tmp/b".into()
+            })
+            .unwrap(),
+            serde_json::json!({"action": "rename_path", "from": "/tmp/a", "to": "/tmp/b"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::DeletePath {
+                path: "/tmp/b".into(),
+                recursive: true
+            })
+            .unwrap(),
+            serde_json::json!({"action": "delete_path", "path": "/tmp/b", "recursive": true})
+        );
     }
 
     #[test]
