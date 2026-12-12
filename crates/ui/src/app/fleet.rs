@@ -746,14 +746,20 @@ impl App {
                     if node.is_local() {
                         let path = expand_tilde(&raw_parent);
                         self.fl.dialog = None;
-                        return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey { node, path })));
+                        return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey {
+                            node,
+                            path,
+                        })));
                     }
                     // the node's daemon validates the folder: its error stays in the form
                     let (d, summarize) = (Daemon::for_node(&node), self.prefs.summaries);
                     return Task::perform(
                         tokio::task::spawn_blocking(move || {
                             crate::data::open_project(&d, &raw_parent, summarize)
-                                .map(|_| ProjectKey { node, path: raw_parent })
+                                .map(|_| ProjectKey {
+                                    node,
+                                    path: raw_parent,
+                                })
                                 .map_err(|e| format!("{e:#}"))
                         }),
                         |r| match r {
