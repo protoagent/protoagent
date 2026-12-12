@@ -86,9 +86,9 @@ impl App {
             push("New session on a node…".into(), F::NewOpen);
         }
         for v in &self.fl.fleet.nodes {
-            let (id, host) = (v.id(), v.node.host.clone());
+            let id = v.id();
             push(format!("Node {id}"), F::Open(id.clone()));
-            push(format!("Open shell on {id}"), F::Shell(host));
+            push(format!("Open shell on {id}"), F::ShellSession(id.clone()));
             push(
                 format!("Restart daemon on {id}"),
                 F::RestartDaemon(id.clone()),
