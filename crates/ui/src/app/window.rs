@@ -71,7 +71,7 @@ impl App {
                                 let age = std::time::Duration::from_secs(u64::from(days) * 86400);
                                 prune(&root, std::time::SystemTime::now(), age);
                             }
-                            fetch_remote(&host, &path, &dest)
+                            fetch_remote(&node, &host, &path, &dest)
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
@@ -346,28 +346,59 @@ mod tests {
     }
 }
 
-/// Copies `path` from ssh `host` to `dest`; the `file://` URL of the copy.
-fn fetch_remote(host: &str, path: &str, dest: &std::path::Path) -> Result<String, String> {
+/// Copies the node's file `path` to `dest`; the local path of the copy (`open` and `xdg-open`
+/// take a path, a `file://` URL would need percent-encoding). The node's daemon serves it over
+/// the tunnel the window already has; a daemon from before `ReadFile`: `ssh <host> cat`.
+fn fetch_remote(
+    node: &NodeId,
+    host: &str,
+    path: &str,
+    dest: &std::path::Path,
+) -> Result<String, String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    // `ssh … cat`, not scp: scp's SFTP mode (OpenSSH 9+) takes the quotes as part of the name
-    let part = dest.with_extension("part");
-    let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-    let out = std::process::Command::new("ssh")
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let r = std::fs::File::create(&part)
+        .map_err(|e| format!("{}: {e}", part.display()))
+        .and_then(|mut f| {
+            let read = crate::daemon::Daemon::for_node(node)
+                .connect()
+                .and_then(|mut c| c.read_file(path, &mut f));
+            match read {
+                Ok(_) => Ok(()),
+                Err(e) if protoagent_protocol::is_unknown_request(&e) => ssh_cat(host, path, f),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        })
+        .and_then(|()| {
+            std::fs::rename(&part, dest).map_err(|e| format!("{}: {e}", dest.display()))
+        });
+    match r {
+        Ok(()) => Ok(dest.display().to_string()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(format!("fetch {path} failed: {e}"))
+        }
+    }
+}
+
+/// `ssh <host> cat <path>` into `out`, for a node daemon without `ReadFile`. Not scp: its SFTP
+/// mode (OpenSSH 9+) passes the quoted path to no shell, so the quotes became part of the name.
+fn ssh_cat(host: &str, path: &str, out: std::fs::File) -> Result<(), String> {
+    let r = std::process::Command::new("ssh")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host])
         .arg(format!("cat -- {}", remote_arg(path)))
         .stdin(std::process::Stdio::null())
-        .stdout(file)
+        .stdout(out)
         .output()
         .map_err(|e| format!("ssh: {e}"))?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&part);
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("fetch {path} failed: {}", err.trim()));
+    match r.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&r.stderr).trim().to_string()),
     }
-    std::fs::rename(&part, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(format!("file://{}", dest.display()))
 }
 
 /// Deletes files under `dir` last modified more than `age` before `now`, then the folders
