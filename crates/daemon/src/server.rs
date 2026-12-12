@@ -334,6 +334,11 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
             limit,
         } => answer(list_files(&path, offset, limit)),
         Request::StatFile { path } => answer(stat_file(&path)),
+        Request::CreateDir { path } => wrap_ok(create_dir_path(&path)),
+        Request::RenamePath { from, to } => wrap_ok(rename_fs_path(&from, &to)),
+        Request::DeletePath { path, recursive } => {
+            wrap_ok(delete_fs_path(&manager.reg.home, &path, recursive))
+        }
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
             let log = s.log.lock().unwrap();
             if s.headless {
@@ -711,6 +716,53 @@ fn list_files(
         total,
         truncated,
     })
+}
+
+/// `CreateDir`: creates a single directory at an absolute path on the daemon machine.
+fn create_dir_path(path: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let p = std::path::Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    anyhow::ensure!(p.parent().is_some(), "cannot create filesystem root");
+    std::fs::create_dir(p).with_context(|| format!("create dir {path}"))
+}
+
+/// `RenamePath`: renames `from` to `to`, refusing to overwrite an existing destination.
+fn rename_fs_path(from: &str, to: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let src = std::path::Path::new(from);
+    let dst = std::path::Path::new(to);
+    anyhow::ensure!(src.is_absolute(), "not an absolute path: {from}");
+    anyhow::ensure!(dst.is_absolute(), "not an absolute path: {to}");
+    anyhow::ensure!(src.parent().is_some(), "cannot rename filesystem root");
+    anyhow::ensure!(dst.parent().is_some(), "cannot rename to filesystem root");
+    anyhow::ensure!(
+        std::fs::symlink_metadata(dst).is_err(),
+        "destination already exists: {to}"
+    );
+    std::fs::rename(src, dst).with_context(|| format!("rename {from} -> {to}"))
+}
+
+/// `DeletePath`: removes a file, symlink, or directory (`recursive` for non-empty dirs).
+/// Refuses filesystem root and the daemon user's home directory.
+fn delete_fs_path(home: &std::path::Path, path: &str, recursive: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let p = std::path::Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    anyhow::ensure!(p.parent().is_some(), "cannot delete filesystem root");
+    if let (Ok(cp), Ok(ch)) = (std::fs::canonicalize(p), std::fs::canonicalize(home)) {
+        anyhow::ensure!(cp != ch, "cannot delete home directory");
+    }
+    let meta = std::fs::symlink_metadata(p).with_context(|| format!("stat {path}"))?;
+    if meta.file_type().is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(p).with_context(|| format!("remove dir {path}"))
+        } else {
+            std::fs::remove_dir(p).with_context(|| format!("remove dir {path}"))
+        }
+    } else {
+        std::fs::remove_file(p).with_context(|| format!("remove file {path}"))
+    }
 }
 
 fn expand_home(home: &std::path::Path, raw: &str) -> std::path::PathBuf {
@@ -1298,6 +1350,40 @@ mod tests {
         assert_eq!(st.size, 12);
         assert!(list_files("rel/dir", 0, 0).is_err());
         assert!(stat_file("rel/file").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_mutations_create_rename_delete_and_guard_unsafe_paths() {
+        let dir = std::env::temp_dir().join(format!("pa-fsmut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sub = dir.join("folder");
+        create_dir_path(sub.to_str().unwrap()).unwrap();
+        assert!(sub.is_dir());
+
+        let renamed = dir.join("folder2");
+        rename_fs_path(sub.to_str().unwrap(), renamed.to_str().unwrap()).unwrap();
+        assert!(!sub.exists() && renamed.is_dir());
+
+        // overwrite refused
+        let other = dir.join("other");
+        create_dir_path(other.to_str().unwrap()).unwrap();
+        assert!(rename_fs_path(renamed.to_str().unwrap(), other.to_str().unwrap()).is_err());
+
+        // non-empty dir requires recursive = true
+        std::fs::write(renamed.join("f.txt"), b"hi").unwrap();
+        assert!(delete_fs_path(&dir, renamed.to_str().unwrap(), false).is_err());
+        delete_fs_path(&dir, renamed.to_str().unwrap(), true).unwrap();
+        assert!(!renamed.exists());
+
+        // safety guards: root, home, relative paths
+        assert!(delete_fs_path(&dir, "/", true).is_err());
+        assert!(delete_fs_path(&dir, dir.to_str().unwrap(), true).is_err());
+        assert!(create_dir_path("rel/dir").is_err());
+        assert!(rename_fs_path("rel/a", "/tmp/b").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

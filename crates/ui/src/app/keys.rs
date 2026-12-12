@@ -568,7 +568,9 @@ fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
         Key::Named(Named::Backspace) => Some(Msg::Files(FilesMsg::Up)),
         Key::Named(Named::F5) => Some(Msg::Files(FilesMsg::Refresh)),
         Key::Named(Named::Escape) => {
-            if app.files.menu.is_some() {
+            if app.files.inline.is_some() {
+                Some(Msg::Files(FilesMsg::InlineCancel))
+            } else if app.files.menu.is_some() {
                 Some(Msg::Files(FilesMsg::Menu(None)))
             } else {
                 Some(Msg::Files(FilesMsg::SetDock(crate::app::FilesDock::Split)))

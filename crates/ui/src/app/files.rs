@@ -34,6 +34,23 @@ pub struct TextPreview {
     pub truncated: bool,
 }
 
+/// Inline prompt bar active inside the file browser (create folder, rename, or confirm delete).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineAction {
+    NewFolder {
+        name: String,
+    },
+    Rename {
+        path: String,
+        name: String,
+    },
+    ConfirmDelete {
+        path: String,
+        name: String,
+        is_dir: bool,
+    },
+}
+
 /// Cache key for image thumbnails: invalidated automatically when `mtime_ms` changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ThumbKey {
@@ -137,6 +154,8 @@ pub struct FilesUi {
     pub thumbs: ThumbCache,
     /// Inline text preview of the selected file in `ViewMode::Columns`.
     pub preview: Option<TextPreview>,
+    /// Active inline create/rename/delete prompt bar, if any.
+    pub inline: Option<InlineAction>,
     last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -151,6 +170,7 @@ impl Default for FilesUi {
             menu: None,
             thumbs: ThumbCache::default(),
             preview: None,
+            inline: None,
             last_click: None,
         }
     }
@@ -183,6 +203,13 @@ pub enum FilesMsg {
     CopyFile(String),
     InsertIntoSession(String),
     Menu(Option<String>),
+    PromptNewFolder,
+    PromptRename(String),
+    PromptDelete(String),
+    InlineInput(String),
+    InlineSubmit,
+    InlineCancel,
+    Mutated(Result<String, String>),
     Loaded {
         node: NodeId,
         path: String,
@@ -467,6 +494,135 @@ impl App {
                 self.files.menu = target;
                 Task::none()
             }
+            FilesMsg::PromptNewFolder => {
+                self.files.menu = None;
+                self.files.inline = Some(InlineAction::NewFolder {
+                    name: String::new(),
+                });
+                Task::none()
+            }
+            FilesMsg::PromptRename(path) => {
+                self.files.menu = None;
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.files.inline = Some(InlineAction::Rename { path, name });
+                Task::none()
+            }
+            FilesMsg::PromptDelete(path) => {
+                self.files.menu = None;
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                let is_dir = self
+                    .files
+                    .model
+                    .find_entry(&path)
+                    .is_some_and(|e| e.kind == protoagent_protocol::FileKind::Dir);
+                self.files.inline = Some(InlineAction::ConfirmDelete { path, name, is_dir });
+                Task::none()
+            }
+            FilesMsg::InlineInput(s) => {
+                match &mut self.files.inline {
+                    Some(InlineAction::NewFolder { name })
+                    | Some(InlineAction::Rename { name, .. }) => *name = s,
+                    _ => {}
+                }
+                Task::none()
+            }
+            FilesMsg::InlineCancel => {
+                self.files.inline = None;
+                Task::none()
+            }
+            FilesMsg::InlineSubmit => {
+                let Some(action) = self.files.inline.take() else {
+                    return Task::none();
+                };
+                let d = Daemon::for_node(&self.files.node);
+                match action {
+                    InlineAction::NewFolder { name } => {
+                        let name = name.trim().to_string();
+                        if name.is_empty()
+                            || name.contains('/')
+                            || name.contains('\\')
+                            || name == "."
+                            || name == ".."
+                        {
+                            self.push_event("invalid folder name", None);
+                            return Task::none();
+                        }
+                        let target = std::path::Path::new(&self.files.model.cwd)
+                            .join(&name)
+                            .to_string_lossy()
+                            .into_owned();
+                        perform(
+                            move || match d.with_conn(|c| c.create_dir(&target)) {
+                                Ok(()) => Ok(format!("created folder {name}")),
+                                Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                    Err(FilesError::UnsupportedDaemon.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                        )
+                    }
+                    InlineAction::Rename { path, name } => {
+                        let name = name.trim().to_string();
+                        if name.is_empty()
+                            || name.contains('/')
+                            || name.contains('\\')
+                            || name == "."
+                            || name == ".."
+                        {
+                            self.push_event("invalid name", None);
+                            return Task::none();
+                        }
+                        let Some(parent) = std::path::Path::new(&path).parent() else {
+                            return Task::none();
+                        };
+                        let to = parent.join(&name).to_string_lossy().into_owned();
+                        if to == path {
+                            return Task::none();
+                        }
+                        perform(
+                            move || match d.with_conn(|c| c.rename_path(&path, &to)) {
+                                Ok(()) => Ok(format!("renamed to {name}")),
+                                Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                    Err(FilesError::UnsupportedDaemon.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                        )
+                    }
+                    InlineAction::ConfirmDelete { path, name, is_dir } => {
+                        self.files.model.selection.remove(&path);
+                        perform(
+                            move || match d.with_conn(|c| c.delete_path(&path, is_dir)) {
+                                Ok(()) => Ok(format!("deleted {name}")),
+                                Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                    Err(FilesError::UnsupportedDaemon.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                        )
+                    }
+                }
+            }
+            FilesMsg::Mutated(res) => match res {
+                Ok(note) => {
+                    self.push_event(&note, None);
+                    let cwd = self.files.model.cwd.clone();
+                    self.fetch_dir(cwd, 0, false, true)
+                }
+                Err(e) => {
+                    self.push_event(&e, None);
+                    Task::none()
+                }
+            },
             FilesMsg::Loaded {
                 node,
                 path,

@@ -3,12 +3,12 @@
 //! Miller columns), row context menu, and cursor-following drag ghost.
 
 use super::*;
-use crate::app::{FileDrag, FilesDock, FilesMsg, ThumbKey};
+use crate::app::{FileDrag, FilesDock, FilesMsg, InlineAction, ThumbKey};
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, semi, surface, t, vline, Kind, ICON_CLOSE, ICON_COPY,
     ICON_EXPAND, ICON_EYE, ICON_FILE, ICON_FILE_ARCHIVE, ICON_FILE_CODE, ICON_FILE_IMAGE,
-    ICON_FOLDER, ICON_MORE, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS, ICON_VIEW_GRID,
-    ICON_VIEW_TABLE, ICON_VIEW_TREE,
+    ICON_FOLDER, ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS,
+    ICON_VIEW_GRID, ICON_VIEW_TABLE, ICON_VIEW_TREE,
 };
 use iced::widget::{button, column, container, mouse_area, scrollable, text_input, Column, Row};
 use iced::{Alignment, Length};
@@ -30,6 +30,7 @@ pub(super) fn panel(app: &App) -> El<'_> {
     let header_bar = toolbar(app);
     let crumbs = breadcrumbs_bar(app);
     let filter_bar = filter_row(app);
+    let inline_bar = inline_action_bar(app);
 
     let body: El = match m.cache.get(&m.cwd) {
         None | Some(DirState::Loading(_)) if m.cache.get_ready(&m.cwd).is_none() => {
@@ -81,6 +82,7 @@ pub(super) fn panel(app: &App) -> El<'_> {
         hline(),
         crumbs,
         filter_bar,
+        inline_bar,
         hline(),
         body,
         hline(),
@@ -141,6 +143,11 @@ fn toolbar(app: &App) -> El<'_> {
             mode_btn(ViewMode::Tree, ICON_VIEW_TREE),
             mode_btn(ViewMode::Grid, ICON_VIEW_GRID),
             mode_btn(ViewMode::Columns, ICON_VIEW_COLS),
+            icon_btn(
+                ICON_PLUS,
+                Kind::Quiet,
+                Msg::Files(FilesMsg::PromptNewFolder)
+            ),
             icon_btn(ICON_UP, Kind::Quiet, Msg::Files(FilesMsg::Up)),
             icon_btn(ICON_RESTART, Kind::Quiet, Msg::Files(FilesMsg::Refresh)),
             icon_btn(
@@ -221,6 +228,96 @@ fn filter_row(app: &App) -> El<'_> {
     .height(H_CTL + SP1)
     .align_y(Alignment::Center)
     .into()
+}
+
+fn inline_action_bar(app: &App) -> El<'_> {
+    let Some(action) = &app.files.inline else {
+        return space::horizontal().width(0).into();
+    };
+    let bar: El = match action {
+        InlineAction::NewFolder { name } => row![
+            text_input("New folder name…", name)
+                .on_input(|s| Msg::Files(FilesMsg::InlineInput(s)))
+                .on_submit(Msg::Files(FilesMsg::InlineSubmit))
+                .size(T_META)
+                .padding([4.0, SP2])
+                .width(Length::Fill),
+            btn(
+                "Create",
+                Kind::Primary,
+                false,
+                None,
+                Msg::Files(FilesMsg::InlineSubmit)
+            ),
+            btn(
+                "Cancel",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Files(FilesMsg::InlineCancel)
+            ),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into(),
+        InlineAction::Rename { name, .. } => row![
+            text_input("New name…", name)
+                .on_input(|s| Msg::Files(FilesMsg::InlineInput(s)))
+                .on_submit(Msg::Files(FilesMsg::InlineSubmit))
+                .size(T_META)
+                .padding([4.0, SP2])
+                .width(Length::Fill),
+            btn(
+                "Rename",
+                Kind::Primary,
+                false,
+                None,
+                Msg::Files(FilesMsg::InlineSubmit)
+            ),
+            btn(
+                "Cancel",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Files(FilesMsg::InlineCancel)
+            ),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into(),
+        InlineAction::ConfirmDelete { name, is_dir, .. } => {
+            let prompt = if *is_dir {
+                format!("Delete folder \"{name}\" and contents?")
+            } else {
+                format!("Delete \"{name}\"?")
+            };
+            row![
+                components::fit(prompt, T_META, FG, theme::SANS),
+                btn(
+                    "Delete",
+                    Kind::Primary,
+                    false,
+                    None,
+                    Msg::Files(FilesMsg::InlineSubmit)
+                ),
+                btn(
+                    "Cancel",
+                    Kind::Quiet,
+                    false,
+                    None,
+                    Msg::Files(FilesMsg::InlineCancel)
+                ),
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    };
+    container(bar)
+        .padding([SP1, SP2])
+        .width(Length::Fill)
+        .style(|_| surface(RAISED, LINE, 0.0))
+        .into()
 }
 
 fn status_footer(app: &App) -> El<'_> {
@@ -814,6 +911,15 @@ fn entry_menu<'a>(app: &'a App, e: &'a FileEntry) -> El<'a> {
     c = c.push(item(
         "Insert path into session",
         Msg::Files(FilesMsg::InsertIntoSession(e.path.clone())),
+    ));
+    c = c.push(hline());
+    c = c.push(item(
+        "Rename…",
+        Msg::Files(FilesMsg::PromptRename(e.path.clone())),
+    ));
+    c = c.push(item(
+        "Delete…",
+        Msg::Files(FilesMsg::PromptDelete(e.path.clone())),
     ));
     if app.files.node.is_local() {
         c = c.push(hline());

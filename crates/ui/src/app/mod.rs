@@ -29,7 +29,7 @@ pub(crate) use windows::OsWindows;
 
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
-pub(crate) use files::{FileDrag, FilesMsg, FilesUi, ThumbKey};
+pub(crate) use files::{FileDrag, FilesMsg, FilesUi, InlineAction, ThumbKey};
 pub(crate) use fleet::{
     AddNode, Dialog, FleetMsg, FleetUi, NewProjectForm, ADD_INPUT, NEW_INPUT, PROJECTS_INPUT,
     PROJECT_NAME_INPUT,

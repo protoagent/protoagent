@@ -467,6 +467,30 @@ impl Connection {
         Self::data(resp)
     }
 
+    /// Creates a directory at `path` on the daemon machine.
+    pub fn create_dir(&mut self, path: &str) -> Result<()> {
+        self.call(&Request::CreateDir { path: path.into() })?;
+        Ok(())
+    }
+
+    /// Renames `from` to `to` on the daemon machine.
+    pub fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        self.call(&Request::RenamePath {
+            from: from.into(),
+            to: to.into(),
+        })?;
+        Ok(())
+    }
+
+    /// Deletes `path` on the daemon machine.
+    pub fn delete_path(&mut self, path: &str, recursive: bool) -> Result<()> {
+        self.call(&Request::DeletePath {
+            path: path.into(),
+            recursive,
+        })?;
+        Ok(())
+    }
+
     /// The session's artifacts as raw JSON (`[]` if none).
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;

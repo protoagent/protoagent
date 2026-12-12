@@ -321,6 +321,23 @@ pub enum Request {
     StatFile {
         path: String,
     },
+    /// Creates a directory at the daemon machine's absolute `path`. An old daemon rejects it.
+    CreateDir {
+        path: String,
+    },
+    /// Renames or moves `from` to `to` on the daemon machine (refuses to overwrite an existing
+    /// destination). An old daemon rejects it.
+    RenamePath {
+        from: String,
+        to: String,
+    },
+    /// Deletes `path` on the daemon machine (`recursive` required for non-empty directories;
+    /// refuses filesystem root and home). An old daemon rejects it.
+    DeletePath {
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+    },
     Signal {
         name: String,
         sig: i32,
@@ -1518,6 +1535,30 @@ mod frame_tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
+
+        assert_eq!(
+            serde_json::to_value(Request::CreateDir {
+                path: "/tmp/new".into()
+            })
+            .unwrap(),
+            serde_json::json!({"action": "create_dir", "path": "/tmp/new"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::RenamePath {
+                from: "/tmp/a".into(),
+                to: "/tmp/b".into()
+            })
+            .unwrap(),
+            serde_json::json!({"action": "rename_path", "from": "/tmp/a", "to": "/tmp/b"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::DeletePath {
+                path: "/tmp/b".into(),
+                recursive: true
+            })
+            .unwrap(),
+            serde_json::json!({"action": "delete_path", "path": "/tmp/b", "recursive": true})
+        );
     }
 
     #[test]
