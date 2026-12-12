@@ -48,7 +48,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
 
 **ui** (`crates/ui/src/`)
-- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `queries`, `new_project`), `keys`, `panes`, `term`, `subscription`, `ui_state` …)
+- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` — `FleetMsg` по диалогам, `queries`, `new_project`), `keys`, `panes`, `term`, `subscription`, `ui_state` …)
 - `views/` — экраны (`home`, `project`, `rail`, `inspector/`, `prs`, `run`, `queue`, `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
 - `components/` — библиотека B4 (StateMark, SessionRow, PrRow, PipelineGraph, primitives, text)
 - `theme.rs` — токены дизайн-системы; `model.rs` — модель состояний B4; `keys_table.rs` — таблица клавиш
