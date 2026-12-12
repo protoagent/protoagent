@@ -204,9 +204,13 @@ Backlog: TLS и pairing для нод без SSH (Р2, Р6 и бывший эт�
    `WIP: moved to <to>` (`--no-verify`, без подписи); ветка — `git bundle` сверх `origin`;
    для Claude — transcript и папка сабагентов, для `agy` — снимок `conversations/<id>.db` через
    `VACUUM INTO`, каталог `brain/<id>/` и метаданные строки из `conversation_summaries.db`.
-3. Файлы пакета кусками по 2 МБ в base64: `move_read_b64` у исходной → `move_write_b64` у целевой
-   (демон без capability `move_read_b64` — старые `move_read`/`move_write` по 512 КБ). Чтение идёт
-   в отдельном потоке на 4 куска вперёд, так что обмены с обеими нодами перекрываются.
+3. Файлы пакета кусками по 2 МБ, сжатыми deflate (быстрый уровень) и в base64:
+   `move_read_packed` у исходной → `move_write_packed` у целевой; если обе умеют, сжатый кусок
+   идёт дальше как есть. Демон без capability `move_read_packed` — старые `move_read`/`move_write`
+   по 512 КБ. Чтение идёт в отдельном потоке на 4 куска вперёд, так что обмены с обеими нодами
+   перекрываются. Итог копирования (байты, байты по каждому проводу, время) — строка в Activity UI
+   и в выводе CLI; демоны пишут в лог время шагов export (stop, wip commit, bundle, conversation)
+   и import (fetch origin, branch, worktree, conversation, start).
 4. `move_import` на целевой: недостающие коммиты — `git fetch origin` (без запроса пароля),
    ветка из bundle под тем же именем (git откажет, если она здесь есть с другими коммитами или
    checked out), новый worktree в `<repo>-wt/<slug>`, разговор распаковывается в хранилище агента

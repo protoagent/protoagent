@@ -10,7 +10,6 @@ name = "protoagentd"
 path = "src/main.rs"
 
 [dependencies]
-base64 = { workspace = true }
 alacritty_terminal = "0.26"
 protoagent-protocol = { path = "../protocol" }
 protoagent-sys = { path = "../sys" }

@@ -475,6 +475,13 @@ fn move_cmd(
             eprintln!("copying {} KB of {} KB", done / 1024, total / 1024)
         }
         MovePhase::Copying { .. } => {}
+        MovePhase::Copied(s) => eprintln!(
+            "copied {} KB in {:.1}s: {} KB read, {} KB written",
+            s.bytes / 1024,
+            s.ms as f64 / 1000.0,
+            s.read_wire / 1024,
+            s.write_wire / 1024
+        ),
         MovePhase::Starting => eprintln!("starting in {dest}…"),
     })?;
     println!("moved {} from {from} into {dest} as {}", a.name, moved.id);

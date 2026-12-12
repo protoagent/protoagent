@@ -17,7 +17,7 @@ use protoagent_protocol::{now_rfc3339, MoveFile, MovePackage, MovePlan};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The branch as a git bundle; absent when the branch has nothing beyond `origin`.
 const BUNDLE: &str = "repo.bundle";
@@ -42,6 +42,35 @@ enum ConvoSource {
     },
 }
 
+/// How long each step of a move took, for one daemon log line: `stop 0.10s, bundle 0.31s`.
+struct Laps {
+    at: Instant,
+    done: Vec<String>,
+}
+
+impl Laps {
+    fn new() -> Self {
+        Laps {
+            at: Instant::now(),
+            done: Vec::new(),
+        }
+    }
+
+    /// Ends step `name` now.
+    fn lap(&mut self, name: &str) {
+        let now = Instant::now();
+        let secs = (now - self.at).as_secs_f64();
+        self.done.push(format!("{name} {secs:.2}s"));
+        self.at = now;
+    }
+}
+
+impl std::fmt::Display for Laps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.done.join(", "))
+    }
+}
+
 impl Manager {
     pub fn move_plan(&self, workdir: &str, key: &str) -> anyhow::Result<MovePlan> {
         let (_, a, src) = self.movable(workdir, key)?;
@@ -49,6 +78,7 @@ impl Manager {
     }
 
     pub fn move_export(&self, workdir: &str, key: &str, to: &str) -> anyhow::Result<MovePackage> {
+        let mut laps = Laps::new();
         let (_, a, src) = self.movable(workdir, key)?;
         if self
             .reg
@@ -57,6 +87,7 @@ impl Manager {
         {
             self.stop(&a.id)?;
         }
+        laps.lap("stop");
         let plan = plan_of(&a, &src)?;
         let token = new_id();
         let dir = self.moves_dir().join(&token);
@@ -70,6 +101,7 @@ impl Manager {
                 let msg = format!("WIP: moved to {to}");
                 let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "--no-verify"];
                 git(wt, &[&commit[..], &["-m", &msg]].concat())?;
+                laps.lap("wip commit");
             }
             head = git(wt, &["rev-parse", "HEAD"])?;
             let bundle = dir.join(BUNDLE).to_string_lossy().to_string();
@@ -82,8 +114,10 @@ impl Manager {
                 Err(e) if format!("{e:#}").contains("empty bundle") => {}
                 r => drop(r?),
             }
+            laps.lap("bundle");
         }
         export_convo(&src, &a.agent_session_id, &dir.join(CONVO))?;
+        laps.lap("conversation");
         let files = walk(&dir)
             .into_iter()
             .map(|f| -> anyhow::Result<MoveFile> {
@@ -93,7 +127,13 @@ impl Manager {
                     size: std::fs::metadata(&f)?.len(),
                 })
             })
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let bytes: u64 = files.iter().map(|f| f.size).sum();
+        dinfo!(
+            "daemon",
+            "move export {key}: {laps}; package {} KB",
+            bytes / 1024
+        );
         Ok(MovePackage {
             token,
             assignment: serde_json::to_value(&a)?,
@@ -151,6 +191,7 @@ impl Manager {
     }
 
     pub fn move_import(&self, workdir: &str, pkg: MovePackage) -> anyhow::Result<Assignment> {
+        let mut laps = Laps::new();
         let store = Store::open_in(&self.reg.home, workdir)?;
         let src: Assignment = serde_json::from_value(pkg.assignment.clone())?;
         let profile = self.resolve_profile(&store.workdir.to_string_lossy(), &src.agent)?;
@@ -181,10 +222,11 @@ impl Manager {
         );
         ensure_target_absent(&profile, &cwd, sid)?;
         if let Some((p, _)) = &path {
-            import_branch(&store.workdir, &dir, &pkg, p)
+            import_branch(&store.workdir, &dir, &pkg, p, &mut laps)
                 .map_err(|e| anyhow::anyhow!("branch {branch}: {e:#}"))?;
         }
         import_convo(&profile, &cwd, sid, &dir.join(CONVO))?;
+        laps.lap("conversation");
         let creating = self.assign_lock.lock().unwrap();
         let taken =
             |n: &str| store.name_taken(n) || creating.contains(&(store.workdir.clone(), n.into()));
@@ -210,7 +252,10 @@ impl Manager {
         store.save(&a)?;
         drop(creating);
         let _ = std::fs::remove_dir_all(&dir);
-        self.assignment_open(workdir, &a.id)
+        let r = self.assignment_open(workdir, &a.id);
+        laps.lap("start");
+        dinfo!("daemon", "move import into {workdir}: {laps}");
+        r
     }
 
     /// The assignment, its store and its conversation files, once the checks every move needs pass.
@@ -483,7 +528,13 @@ fn valid_session_id(sid: &str) -> bool {
 /// Brings `pkg.plan.branch` at `pkg.head` into the repo of `workdir` and checks it out in a
 /// new worktree at `path`. Fetches `origin` only when the bundle's prerequisites (or the head,
 /// without a bundle) are missing; git refuses a branch that exists here with other commits.
-fn import_branch(workdir: &Path, dir: &Path, pkg: &MovePackage, path: &Path) -> anyhow::Result<()> {
+fn import_branch(
+    workdir: &Path,
+    dir: &Path,
+    pkg: &MovePackage,
+    path: &Path,
+    laps: &mut Laps,
+) -> anyhow::Result<()> {
     let b = &pkg.plan.branch;
     let bundle = dir.join(BUNDLE);
     let bundle_s = bundle.to_string_lossy().to_string();
@@ -509,6 +560,7 @@ fn import_branch(workdir: &Path, dir: &Path, pkg: &MovePackage, path: &Path) -> 
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_SSH_COMMAND", ssh),
         );
+        laps.lap("fetch origin");
     }
     if bundle.exists() {
         git(workdir, &["fetch", "-q", &bundle_s, &format!("{b}:{b}")])?;
@@ -526,10 +578,12 @@ fn import_branch(workdir: &Path, dir: &Path, pkg: &MovePackage, path: &Path) -> 
             Err(_) => drop(git(workdir, &["branch", b, &pkg.head])?),
         }
     }
+    laps.lap("branch");
     git(
         workdir,
         &["worktree", "add", "-q", &path.to_string_lossy(), b],
     )?;
+    laps.lap("worktree");
     Ok(())
 }
 

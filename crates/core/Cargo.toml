@@ -13,7 +13,6 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
-base64 = { workspace = true }
 protoagent-protocol = { path = "../protocol" }
 protoagent-sys = { path = "../sys" }
 serde = { workspace = true }

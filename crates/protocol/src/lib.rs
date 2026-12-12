@@ -79,12 +79,12 @@ pub mod cap {
     pub const HOOK: &str = "hook";
     /// `Request::ReadFile`; without it the UI copies the file over `ssh cat`.
     pub const READ_FILE: &str = "read_file";
-    /// `Request::MoveReadB64` and `Request::MoveWriteB64`; without them a move copies with
+    /// `Request::MoveReadPacked` and `Request::MoveWritePacked`; without them a move copies with
     /// `MoveRead` / `MoveWrite`.
-    pub const MOVE_B64: &str = "move_read_b64";
+    pub const MOVE_PACKED: &str = "move_read_packed";
 
     /// Everything this build's daemon reports.
-    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE, MOVE_B64];
+    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE, MOVE_PACKED];
 }
 
 /// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
@@ -705,33 +705,33 @@ pub enum Request {
         off: u64,
         data: Vec<u8>,
     },
-    /// [`Request::MoveRead`] with the bytes as base64 and up to [`MOVE_CHUNK_B64`] of them:
-    /// answers a base64 string, empty at the end. A JSON array costs up to 4 bytes per byte.
+    /// [`Request::MoveRead`] with up to [`MOVE_CHUNK_PACKED`] bytes, deflated and base64'd
+    /// ([`pack_chunk`]); empty at the end. A JSON array costs up to 4 bytes per byte.
     ///
     /// ```
     /// # use protoagent_protocol::Request;
-    /// let r = Request::MoveReadB64 { token: "t1".into(), name: "repo.bundle".into(), off: 0 };
+    /// let r = Request::MoveReadPacked { token: "t1".into(), name: "repo.bundle".into(), off: 0 };
     /// assert_eq!(
     ///     serde_json::to_value(r).unwrap(),
-    ///     serde_json::json!({"action": "move_read_b64", "token": "t1", "name": "repo.bundle", "off": 0})
+    ///     serde_json::json!({"action": "move_read_packed", "token": "t1", "name": "repo.bundle", "off": 0})
     /// );
     /// ```
-    MoveReadB64 {
+    MoveReadPacked {
         token: String,
         name: String,
         off: u64,
     },
-    /// [`Request::MoveWrite`] with `data` as base64.
+    /// [`Request::MoveWrite`] with `data` from [`pack_chunk`].
     ///
     /// ```
     /// # use protoagent_protocol::Request;
-    /// let r = Request::MoveWriteB64 { token: "t1".into(), name: "repo.bundle".into(), off: 0, data: "AQ==".into() };
+    /// let r = Request::MoveWritePacked { token: "t1".into(), name: "repo.bundle".into(), off: 0, data: "AQ==".into() };
     /// assert_eq!(
     ///     serde_json::to_value(r).unwrap(),
-    ///     serde_json::json!({"action": "move_write_b64", "token": "t1", "name": "repo.bundle", "off": 0, "data": "AQ=="})
+    ///     serde_json::json!({"action": "move_write_packed", "token": "t1", "name": "repo.bundle", "off": 0, "data": "AQ=="})
     /// );
     /// ```
-    MoveWriteB64 {
+    MoveWritePacked {
         token: String,
         name: String,
         off: u64,
@@ -834,9 +834,41 @@ pub enum Request {
 /// chunk stays well under [`MAX_FRAME`].
 pub const MOVE_CHUNK: usize = 512 * 1024;
 
-/// Largest [`Request::MoveReadB64`] answer, in bytes: base64 makes it 4/3 larger, still under
-/// [`MAX_FRAME`].
-pub const MOVE_CHUNK_B64: usize = 2 * 1024 * 1024;
+/// Largest [`Request::MoveReadPacked`] chunk, in bytes before packing: deflate adds little to
+/// incompressible bytes and base64 a third, still under [`MAX_FRAME`].
+pub const MOVE_CHUNK_PACKED: usize = 2 * 1024 * 1024;
+
+/// A move chunk for the wire: deflated (fast level: transcripts shrink, a git bundle is
+/// already packed) and base64'd.
+///
+/// ```
+/// let s = protoagent_protocol::pack_chunk(&[7; 1000]);
+/// assert!(s.len() < 100);
+/// assert_eq!(protoagent_protocol::unpack_chunk(&s).unwrap(), vec![7; 1000]);
+/// ```
+pub fn pack_chunk(bytes: &[u8]) -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    // writing into a Vec cannot fail
+    z.write_all(bytes).expect("deflate into memory");
+    let z = z.finish().expect("deflate into memory");
+    base64::engine::general_purpose::STANDARD.encode(z)
+}
+
+/// The bytes of a [`pack_chunk`] string; more than [`MOVE_CHUNK_PACKED`] of them is an error
+/// (the string comes from another node).
+pub fn unpack_chunk(s: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine;
+    use std::io::Read;
+    let z = base64::engine::general_purpose::STANDARD.decode(s)?;
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(&z[..])
+        .take(MOVE_CHUNK_PACKED as u64 + 1)
+        .read_to_end(&mut out)?;
+    anyhow::ensure!(out.len() <= MOVE_CHUNK_PACKED, "move chunk too large");
+    Ok(out)
+}
 
 /// The answer to [`Request::MovePlan`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1388,6 +1420,16 @@ mod frame_tests {
         );
     }
 
+    /// A chunk from another node that inflates past the limit is refused, not read whole.
+    #[test]
+    fn unpack_chunk_refuses_an_oversized_chunk() {
+        let big = pack_chunk(&vec![0; MOVE_CHUNK_PACKED + 1]);
+        assert!(big.len() < 64 * 1024, "zeros deflate small");
+        assert!(unpack_chunk(&big).is_err());
+        let max = vec![1; MOVE_CHUNK_PACKED];
+        assert_eq!(unpack_chunk(&pack_chunk(&max)).unwrap(), max);
+    }
+
     #[test]
     fn hello_ack_caps_wire_shape() {
         let ack = HelloAck {
@@ -1398,13 +1440,13 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "move_read_b64"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "move_read_packed"]})
         );
         // each name is the request's own action tag
         for (c, req) in [
             (
-                cap::MOVE_B64,
-                serde_json::to_value(Request::MoveReadB64 {
+                cap::MOVE_PACKED,
+                serde_json::to_value(Request::MoveReadPacked {
                     token: "t".into(),
                     name: "n".into(),
                     off: 0,

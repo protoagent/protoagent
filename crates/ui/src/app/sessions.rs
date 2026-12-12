@@ -459,6 +459,20 @@ impl App {
             }
             SessionMsg::MoveStep(session, phase) => {
                 use protoagent_core::client::moves::MovePhase;
+                if let MovePhase::Copied(st) = phase {
+                    let name = self.name_of(&session);
+                    self.push_event(
+                        &format!(
+                            "move {name}: copied {} KB in {:.1}s ({} KB read, {} KB written)",
+                            st.bytes / 1024,
+                            st.ms as f64 / 1000.0,
+                            st.read_wire / 1024,
+                            st.write_wire / 1024
+                        ),
+                        None,
+                    );
+                    return Task::none();
+                }
                 if let Some(modal::Kind::Move {
                     session: s, step, ..
                 }) = &mut self.modal
@@ -471,6 +485,7 @@ impl App {
                                 format!("{} / {} MB", done >> 20, total.div_ceil(1 << 20)),
                             ),
                             MovePhase::Starting => (2, String::new()),
+                            MovePhase::Copied(_) => (1, String::new()),
                         });
                     }
                 }

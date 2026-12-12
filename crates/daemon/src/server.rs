@@ -481,21 +481,17 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::MoveRead { token, name, off } => {
             answer(manager.move_read(&token, &name, off, protoagent_protocol::MOVE_CHUNK))
         }
-        Request::MoveReadB64 { token, name, off } => {
-            use base64::Engine;
-            let r = manager.move_read(&token, &name, off, protoagent_protocol::MOVE_CHUNK_B64);
-            answer(r.map(|b| base64::engine::general_purpose::STANDARD.encode(b)))
+        Request::MoveReadPacked { token, name, off } => {
+            let r = manager.move_read(&token, &name, off, protoagent_protocol::MOVE_CHUNK_PACKED);
+            answer(r.map(|b| protoagent_protocol::pack_chunk(&b)))
         }
-        Request::MoveWriteB64 {
+        Request::MoveWritePacked {
             token,
             name,
             off,
             data,
         } => {
-            use base64::Engine;
-            let r = base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(anyhow::Error::from)
+            let r = protoagent_protocol::unpack_chunk(&data)
                 .and_then(|d| manager.move_write(&token, &name, off, &d));
             wrap_ok(r)
         }
