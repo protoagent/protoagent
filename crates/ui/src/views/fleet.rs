@@ -1139,14 +1139,17 @@ fn new_session_setup(app: &App, at: usize) -> El<'_> {
     .padding(0)
     .style(|_, _| iced::widget::button::Style::default())
     .on_press(f(FleetMsg::NewSetup(false)));
+    let rows = app.setup_rows();
+    let at = at.min(rows.len() - 1);
     let mut card = column![].spacing(SP3);
-    for (i, r) in app.setup_rows().into_iter().enumerate() {
+    for (i, r) in rows.into_iter().enumerate() {
         if i == 0 {
             let mut cards = Row::new().spacing(SP2);
             for (j, (name, msg)) in r.opts.into_iter().enumerate() {
                 cards = cards.push(components::agent_card(&name, j == r.cur, msg));
             }
-            card = card.push(cards);
+            let title = semi(r.title, T_META, if i == at { FG } else { FG_3 });
+            card = card.push(column![title, cards].spacing(SP2));
             continue;
         }
         let title = semi(r.title, T_META, if i == at { FG } else { FG_3 });

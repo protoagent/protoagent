@@ -404,18 +404,10 @@ impl App {
             };
         }
         if let Some(crate::app::Dialog::NewSession { setup, .. }) = &self.fl.dialog {
-            let on_setup = setup.is_some();
-            let m = match key {
-                Key::Named(Named::Escape) => FleetMsg::NewSetup(false),
-                Key::Named(Named::Tab) => FleetMsg::NewSetup(!on_setup),
-                Key::Named(Named::ArrowRight) if on_setup => FleetMsg::NewCycle(1),
-                Key::Named(Named::ArrowLeft) if on_setup => FleetMsg::NewCycle(-1),
-                Key::Named(Named::ArrowDown) => FleetMsg::Move(1),
-                Key::Named(Named::ArrowUp) => FleetMsg::Move(-1),
-                Key::Named(Named::Enter) => FleetMsg::Enter,
-                _ => return Task::none(),
+            return match new_session_key(&key, setup.is_some()) {
+                Some(m) => Task::done(Msg::Fleet(m)),
+                None => Task::none(),
             };
-            return Task::done(Msg::Fleet(m));
         }
         if self.fl.dialog.is_some() {
             let m = match key {
@@ -530,6 +522,20 @@ fn option_key(
         Key::Character(_) if m.alt() => (typed, m.difference(keyboard::Modifiers::ALT)),
         _ => (typed, m),
     }
+}
+
+/// A key in the new-session dialog; `on_setup`: its second step is open.
+fn new_session_key(key: &Key, on_setup: bool) -> Option<FleetMsg> {
+    Some(match key {
+        Key::Named(Named::Escape) => FleetMsg::NewSetup(false),
+        Key::Named(Named::Tab) => FleetMsg::NewSetup(!on_setup),
+        Key::Named(Named::ArrowRight) if on_setup => FleetMsg::NewCycle(1),
+        Key::Named(Named::ArrowLeft) if on_setup => FleetMsg::NewCycle(-1),
+        Key::Named(Named::ArrowDown) => FleetMsg::Move(1),
+        Key::Named(Named::ArrowUp) => FleetMsg::Move(-1),
+        Key::Named(Named::Enter) => FleetMsg::Enter,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -843,6 +849,26 @@ mod tests {
             KeyName::Digit => Key::Character("5".into()),
         };
         app.handle_key(key.clone(), key, c.mods, None)
+    }
+
+    /// Ctrl N is the new-session dialog's; in it Tab and Esc walk the steps, and ←→ change a
+    /// setting only on the setup step (on the first they move the filter's cursor).
+    #[test]
+    fn new_session_keys() {
+        let app = editor();
+        let c = keys_table::Chord::parse("Ctrl+N").expect("chord");
+        let n = Key::Character("n".into());
+        assert_eq!(
+            app.key_hit(&n, &n, c.mods, None).map(|h| h.action),
+            Some(Action::NewSession)
+        );
+        let k = |n| Key::Named(n);
+        let m = |key, on| format!("{:?}", new_session_key(&k(key), on));
+        assert_eq!(m(Named::Tab, false), "Some(NewSetup(true))");
+        assert_eq!(m(Named::Tab, true), "Some(NewSetup(false))");
+        assert_eq!(m(Named::Escape, true), "Some(NewSetup(false))");
+        assert_eq!(m(Named::ArrowRight, true), "Some(NewCycle(1))");
+        assert_eq!(m(Named::ArrowLeft, false), "None");
     }
 
     #[test]

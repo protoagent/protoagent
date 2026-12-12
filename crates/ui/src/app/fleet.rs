@@ -505,6 +505,8 @@ impl App {
                     return Task::none();
                 };
                 let mut rows = self.setup_rows();
+                // a narrower agent picked with the mouse leaves `at` past its rows
+                let at = at.min(rows.len() - 1);
                 if let Some(row) = rows.get_mut(at) {
                     let to = (row.cur as i32 + d).clamp(0, row.opts.len() as i32 - 1) as usize;
                     if to != row.cur {
@@ -529,7 +531,7 @@ impl App {
                     setup: Some(at), ..
                 }) => {
                     let n = self.setup_rows().len() as i32;
-                    let to = (*at as i32 + d).clamp(0, n - 1) as usize;
+                    let to = ((*at as i32).min(n - 1) + d).clamp(0, n - 1) as usize;
                     if let Some(Dialog::NewSession { setup, .. }) = &mut self.fl.dialog {
                         *setup = Some(to);
                     }
@@ -824,6 +826,22 @@ mod tests {
             panic!("effort options set the launch settings");
         };
         assert_eq!(o.effort, "low");
+        // a narrower agent picked with the mouse: the arrows act on its last row, the agent
+        let profile = |name: &str| data::ProfileInfo {
+            name: name.into(),
+            mem_max: None,
+            detects: true,
+            forks: false,
+            pickable: true,
+        };
+        app.states
+            .entry(ProjectKey::local("/a"))
+            .or_default()
+            .profiles = vec![profile("claude"), profile("opencode")];
+        app.new_agent = "opencode".into();
+        assert_eq!(app.setup_rows().len(), 1);
+        assert_eq!(app.handle_fleet(FleetMsg::NewCycle(-1)).units(), 1);
+        app.new_agent = "claude".into();
         let _ = app.handle_fleet(FleetMsg::NewSetup(false));
         assert!(matches!(
             app.fl.dialog,
