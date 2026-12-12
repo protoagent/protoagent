@@ -1506,6 +1506,36 @@ mod snapshots {
         (gp, s)
     }
 
+    /// A session on node gpu: its tab names the node only, Resources shows the node's latency.
+    #[test]
+    fn remote_session() {
+        use protoagent_core::client::nodes::{Node, NodeState};
+        let mut app = live(Screen::Home);
+        let (p, s) = on_gpu(&mut app);
+        app.fl.fleet.nodes.push(fleet::Remote {
+            node: Node {
+                id: "gpu".into(),
+                host: "192.168.31.63".into(),
+                socket: "/s".into(),
+            },
+            state: NodeState::Connected,
+            latency_ms: 4,
+            machine: None,
+            seen: 0,
+            busy: false,
+        });
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: s.clone(),
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        app.selected = Some((p.clone(), s));
+        app.insp.tab = InspectorTab::Resources;
+        check("remote-session", &app);
+    }
+
     /// Move to this machine…: the dialog with a matched clone, then its progress.
     #[test]
     fn move_dialog() {
