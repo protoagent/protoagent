@@ -92,10 +92,7 @@ impl App {
                 _ => None,
             }),
         ];
-        if self.dragged().is_some()
-            || self.rail.drag.proj.is_some()
-            || self.layout.panel_drag.is_some()
-        {
+        if self.dragging() {
             // a release a widget captured (the feed editor) misses the shell's `on_release`;
             // widgets' messages of the same event are handled first, so a drop still lands
             subs.push(iced::event::listen_with(|e, _, _| match e {

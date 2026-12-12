@@ -11,15 +11,19 @@ pub struct TabDrag {
     pub over: Option<(pane_grid::Pane, Zone)>,
     /// the tab whose right-click menu is open
     pub menu: Option<(pane_grid::Pane, usize)>,
-    /// an overflowing strip slid by the wheel: (first shown tab, active tab, tab count); it
-    /// holds while the active tab and the count stay
-    pub scroll: std::collections::HashMap<pane_grid::Pane, (usize, usize, usize)>,
 }
 
 impl App {
     /// The session being dragged onto the groups: a tab, or a rail row.
     pub(crate) fn dragged(&self) -> Option<&SessionKey> {
         self.tab_drag.tab.as_ref().or(self.rail.drag.sess.as_ref())
+    }
+
+    /// Whether any pointer drag is on: a session (tab or rail row), a project, a panel edge.
+    pub(crate) fn dragging(&self) -> bool {
+        self.dragged().is_some()
+            || self.rail.drag.proj.is_some()
+            || self.layout.panel_drag.is_some()
     }
 }
 
@@ -41,8 +45,8 @@ pub enum PaneMsg {
     /// close a group's tabs but this one / all of them
     CloseOthers(pane_grid::Pane, usize),
     CloseGroup(pane_grid::Pane),
-    /// the wheel over an overflowing strip: (group, first shown tab, active tab, tab count)
-    TabScroll(pane_grid::Pane, usize, usize, usize),
+    /// the wheel over an overflowing strip: its new slide
+    TabScroll(pane_grid::Pane, crate::strip::Slide),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -120,8 +124,13 @@ impl App {
                 self.ws.close_group(pane);
                 self.after_close()
             }
-            PaneMsg::TabScroll(pane, first, active, len) => {
-                self.tab_drag.scroll.insert(pane, (first, active, len));
+            PaneMsg::TabScroll(pane, slide) => {
+                // closed groups' slides go with the next one
+                let live: Vec<_> = (self.ws.groups.iter())
+                    .flat_map(|g| g.grid.iter().map(|(p, _)| *p))
+                    .collect();
+                self.tab_slides.retain(|p, _| live.contains(p));
+                self.tab_slides.insert(pane, slide);
                 Task::none()
             }
             PaneMsg::CycleTab(d) => {

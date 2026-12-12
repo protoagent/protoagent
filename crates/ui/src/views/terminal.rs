@@ -147,18 +147,18 @@ fn group_head<'a>(
     iced::widget::column![strip, head].into()
 }
 
-/// A tab's width besides its name: the drop bar, padding, state mark, gaps, close button.
-const TAB_CHROME: f32 = 2.0 + 2.0 * SP3 + theme::MARK + 2.0 * SP2 + theme::H_CTL_S + 1.0;
-/// The narrowest name: below it the strip shows a window of tabs around the active one.
-const TAB_NAME_MIN: f32 = 48.0;
-/// The widest name.
-const TAB_NAME_MAX: f32 = 180.0;
-/// Room for the `‹N` / `N›` counters of hidden tabs.
-const TAB_MORE_W: f32 = 36.0;
+/// The strip's sizes: a tab's chrome (the drop bar, padding, state mark, gaps, close button),
+/// its name's range, a hidden-tabs counter.
+const STRIP: crate::strip::Metrics = crate::strip::Metrics {
+    chrome: 2.0 + 2.0 * SP3 + theme::MARK + 2.0 * SP2 + theme::H_CTL_S + 1.0,
+    name_min: 48.0,
+    name_max: 180.0,
+    more: 36.0,
+};
 
-/// A group's tabs in `width`: the names shrink to fit (VS Code's "shrink"); when even
-/// `TAB_NAME_MIN` does not fit, the tabs around the active one show and counters at the ends
-/// say how many are hidden, a click brings the next hidden one forward.
+/// A group's tabs in `width` (`strip::Window`): the names shrink to fit (VS Code's "shrink");
+/// past the minimum the tabs around the active one show, counters at the ends say how many are
+/// hidden (a click brings the next one forward), the wheel slides the window.
 fn tab_strip<'a>(
     app: &'a App,
     pane: iced::widget::pane_grid::Pane,
@@ -166,24 +166,10 @@ fn tab_strip<'a>(
     focused: bool,
     width: f32,
 ) -> El<'a> {
-    let n = grp.tabs.len().max(1);
     // shortcut: a remote tab's where-pill is not counted, so such a strip may clip a little
-    let room = (width / n as f32 - TAB_CHROME).clamp(TAB_NAME_MIN, TAB_NAME_MAX);
-    let fit = ((width - 2.0 * TAB_MORE_W) / (TAB_CHROME + TAB_NAME_MIN)).floor() as usize;
-    let overflow = width / n as f32 - TAB_CHROME < TAB_NAME_MIN;
-    let fit = fit.max(1);
-    let max_first = n.saturating_sub(fit);
-    let (first, last) = if !overflow {
-        (0, n)
-    } else {
-        // the wheel's window while the active tab and the count stay; else around the active tab
-        let first = match app.tab_drag.scroll.get(&pane) {
-            Some(&(f, a, len)) if a == grp.active && len == grp.tabs.len() => f,
-            _ => (grp.active + 1).saturating_sub(fit),
-        }
-        .min(max_first);
-        (first, (first + fit).min(n))
-    };
+    let slide = app.tab_slides.get(&pane).copied();
+    let win = crate::strip::Window::new(STRIP, width, grp.tabs.len(), grp.active, slide);
+    let (first, last) = (win.first, win.last);
     let waits = |r: std::ops::Range<usize>| {
         (grp.tabs[r].iter())
             .find_map(|k| view_of(app, k).and_then(|v| components::wait_ring(v.state)))
@@ -198,11 +184,10 @@ fn tab_strip<'a>(
             format!("{count}›")
         };
         // a hidden tab that waits for the user colours its side's counter
-        let hidden = if left { 0..first } else { last..grp.tabs.len() };
-        let fg = waits(hidden).unwrap_or(FG_3);
+        let fg = waits(win.hidden(left)).unwrap_or(FG_3);
         components::area(
             container(t(label, T_META, fg))
-                .width(TAB_MORE_W)
+                .width(STRIP.more)
                 .height(TAB_H)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
@@ -214,10 +199,10 @@ fn tab_strip<'a>(
     let tabs = (grp.tabs.iter().enumerate())
         .skip(first)
         .take(last - first)
-        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused, room));
+        .map(|(i, k)| group_tab(app, pane, i, k, i == grp.active, focused, win.name));
     let mut tabs = row![more(first, true, first.saturating_sub(1))]
         .extend(tabs)
-        .push(more(n - last, false, last))
+        .push(more(grp.tabs.len() - last, false, last))
         .spacing(1.0)
         .height(TAB_H);
     if app.dragged().is_some() {
@@ -242,11 +227,10 @@ fn tab_strip<'a>(
         );
     }
     let strip = container(tabs).clip(true);
-    if !overflow {
+    if !win.overflows() {
         return strip.into();
     }
     // the wheel (either axis) slides the window one tab
-    let (active, len) = (grp.active, grp.tabs.len());
     iced::widget::mouse_area(strip)
         .on_scroll(move |d| {
             let (x, y) = match d {
@@ -254,12 +238,8 @@ fn tab_strip<'a>(
                 | iced::mouse::ScrollDelta::Pixels { x, y } => (x, y),
             };
             let v = if y != 0.0 { y } else { x };
-            let to = if v < 0.0 {
-                (first + 1).min(max_first)
-            } else {
-                first.saturating_sub(1)
-            };
-            Msg::Pane(PaneMsg::TabScroll(pane, to, active, len))
+            let by = if v < 0.0 { 1 } else { -1 };
+            Msg::Pane(PaneMsg::TabScroll(pane, win.slide(by)))
         })
         .into()
 }
