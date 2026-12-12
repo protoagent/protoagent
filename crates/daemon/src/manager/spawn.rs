@@ -74,6 +74,7 @@ impl Manager {
             .is_empty()
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
+        let echo = Arc::<std::sync::Mutex<Vec<u8>>>::default();
         let child = if headless {
             if matches!(
                 protoagent_core::agent::AgentKind::for_profile(profile),
@@ -87,8 +88,16 @@ impl Manager {
                 );
             }
             std::fs::create_dir_all(&self.reg.logs_dir)?;
-            let stderr = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
-            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, stderr)?
+            let mut file = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
+            let lines = Arc::clone(&echo);
+            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, move |line| {
+                use std::io::Write;
+                // shortcut: a stderr line waits for the agent's next stdout line to show,
+                // fine while every warning comes before a reply; flush on a timer if not
+                let _ = file.write_all(line);
+                let ndjson = protoagent_core::feed::stderr_line(line);
+                lines.lock().unwrap().extend_from_slice(ndjson.as_bytes());
+            })?
         } else {
             PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?
         };
@@ -130,6 +139,7 @@ impl Manager {
             detect_dir: profile.detect.dir.clone(),
             headless,
             kind: protoagent_core::agent::AgentKind::for_profile(profile),
+            echo,
             ..Session::new(
                 name,
                 &profile.name,

@@ -77,7 +77,9 @@ stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
 
 **Headless (experimental)** — `Assignment.headless`, для агентов с `AgentCaps::headless` (Claude и
 `agy`). Тот же путь, но `PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout —
-pipes, stderr — в `logs/<имя>.stderr`; у Claude ещё
+pipes, stderr — в `logs/<имя>.stderr` и построчно в вывод строкой `{"type":"protoagent_stderr","text":…}`
+(`feed::stderr_line`, на границе строк, как эхо ввода): лента показывает её как Notice — например,
+Claude игнорирует `permissions.allow` недоверенной папки; у Claude ещё
 `CLAUDE_CODE_ENTRYPOINT=sdk-protoagent`. К команде добавляются флаги `AgentKind::headless_interactive_args`
 (для Claude — `-p --input-format stream-json --output-format stream-json --verbose
 --replay-user-messages --include-partial-messages --permission-prompt-tool stdio`, для `agy` — `--input-format stream-json
