@@ -306,6 +306,14 @@ pub fn budget_set(
 
 #[cfg(test)]
 mod tests {
+    /// Removes a test's temp dir when the test ends, failed assertions included.
+    struct RmDir(std::path::PathBuf);
+    impl Drop for RmDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     use super::*;
     use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response, PROTO_VERSION};
 
@@ -315,6 +323,7 @@ mod tests {
     fn assignments_fall_back_to_the_project_on_an_older_daemon() {
         let dir = std::env::temp_dir().join(format!("pa-old-daemon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let _rm = RmDir(dir.clone());
         let sock = dir.join("d.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
@@ -357,7 +366,6 @@ mod tests {
             got.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["a1"]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A daemon that reports its capabilities without `assignments` is asked for the project
@@ -366,6 +374,7 @@ mod tests {
     fn assignments_skip_the_request_a_daemon_lacks() {
         let dir = std::env::temp_dir().join(format!("pa-caps-daemon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let _rm = RmDir(dir.clone());
         let sock = dir.join("d.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
@@ -405,7 +414,6 @@ mod tests {
             got.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["a1"]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A daemon that reports its capabilities without `linear` is not asked: the links stay
@@ -414,6 +422,7 @@ mod tests {
     fn linear_skips_the_request_a_daemon_lacks() {
         let dir = std::env::temp_dir().join(format!("pa-caps-linear-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let _rm = RmDir(dir.clone());
         let sock = dir.join("d.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
@@ -443,6 +452,5 @@ mod tests {
             serde_json::to_value(got).expect("json"),
             serde_json::to_value(crate::linear::View::default()).expect("json")
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
