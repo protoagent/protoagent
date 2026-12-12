@@ -1651,7 +1651,7 @@ mod snapshots {
         check("node-look", &app);
     }
 
-    /// Move to this machine…: the dialog with a matched clone, then its progress.
+    /// Move to…: a gpu session to this machine, the dialog with a matched clone, then its progress.
     #[test]
     fn move_dialog() {
         let mut app = live(Screen::Home);

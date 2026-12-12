@@ -721,6 +721,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
                 &a.effective_status(&p.daemon_status),
                 app.tab_color(&session),
                 true,
+                app.node_ids().len() > 1,
             )
         }),
         Msg::View(ViewMsg::RowMenu(None)),
@@ -749,6 +750,8 @@ pub(super) fn row_menu<'a>(
     color: Option<u8>,
     // false on the pane header: Close and Delete are its own buttons there
     full: bool,
+    // another node is known: Move to… has somewhere to go
+    has_other_node: bool,
 ) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
     let item = |l: &str, ic: Option<&'static str>, danger: bool, m: Msg| -> El<'a> {
@@ -841,9 +844,9 @@ pub(super) fn row_menu<'a>(
         ]
         .spacing(1),
     );
-    if !project.node.is_local() {
+    if has_other_node {
         c = c.push(item(
-            "Move to this machine…",
+            "Move to…",
             Some(components::ICON_ARROW_RIGHT),
             false,
             Msg::Modal(ModalMsg::Move {

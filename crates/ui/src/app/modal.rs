@@ -29,11 +29,13 @@ pub enum ModalMsg {
         project: ProjectKey,
         session: SessionKey,
     },
-    /// Move to this machine… on a remote session
+    /// Move to… on a session
     Move {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// the Move dialog's target node
+    MoveTo(NodeId),
     Name(String),
     Desc(String),
     Close,
@@ -45,6 +47,38 @@ pub enum ModalMsg {
 }
 
 impl App {
+    /// The nodes a session of `from` can move to, with their host names: every node but `from`.
+    pub(crate) fn move_targets(&self, from: &NodeId) -> Vec<(NodeId, String)> {
+        (self.node_ids().into_iter())
+            .filter(|n| n != from)
+            .map(|n| (self.node_host(&n), n))
+            .map(|(h, n)| (n, h))
+            .collect()
+    }
+
+    /// The projects of `node` a session can move into: (name, path), General left out.
+    pub(crate) fn move_projects(&self, node: &NodeId) -> Vec<(String, String)> {
+        (self.rail_cards().into_iter())
+            .filter(|c| c.node == *node && !c.general)
+            .map(|c| (c.name.clone(), c.path.clone()))
+            .collect()
+    }
+
+    /// The project of `to` that `project` most likely is there: the one with the same folder
+    /// name; empty if none. The local target is refined by its `origin` when the plan comes.
+    fn move_guess(&self, project: &ProjectKey, to: &NodeId) -> String {
+        let base = |p: &str| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+        };
+        let want = base(&project.path);
+        (self.move_projects(to).into_iter())
+            .map(|(_, path)| path)
+            .find(|path| want.is_some() && base(path) == want)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn handle_modal(&mut self, msg: ModalMsg) -> Task<Msg> {
         match msg {
             ModalMsg::Pin { project, session } => {
@@ -92,11 +126,26 @@ impl App {
                 else {
                     return Task::none();
                 };
-                self.fields = modal::Fields::default();
+                let targets = self.move_targets(&session.node);
+                // a remote session comes here by default, a local one goes to the first node
+                let Some(to) = (targets.iter().map(|(n, _)| n))
+                    .find(|n| n.is_local())
+                    .or(targets.first().map(|(n, _)| n))
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                self.fields = modal::Fields {
+                    name: self.move_guess(&project, &to),
+                    ..Default::default()
+                };
                 self.modal = Some(modal::Kind::Move {
                     name,
                     project: project.clone(),
                     session: session.clone(),
+                    projects: self.move_projects(&to),
+                    to,
+                    targets,
                     plan: None,
                     step: None,
                     error: None,
@@ -122,6 +171,26 @@ impl App {
                     },
                 );
                 Task::batch([modal_focus(), plan])
+            }
+            ModalMsg::MoveTo(node) => {
+                let projects = self.move_projects(&node);
+                let Some(modal::Kind::Move {
+                    project,
+                    to,
+                    projects: list,
+                    error,
+                    step: None,
+                    ..
+                }) = &mut self.modal
+                else {
+                    return Task::none();
+                };
+                *list = projects;
+                *to = node;
+                *error = None;
+                let (project, to) = (project.clone(), to.clone());
+                self.fields.name = self.move_guess(&project, &to);
+                Task::none()
             }
             ModalMsg::Delete {
                 project,

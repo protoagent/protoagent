@@ -10,7 +10,8 @@ use protoagent_ui_lib::theme::{
 };
 
 use crate::{
-    ModalMsg, Msg, NavMsg, PrMsg, ProjectKey, RoleMsg, RunMsg, SessionKey, SessionMsg, ViewMsg,
+    ModalMsg, Msg, NavMsg, NodeId, PrMsg, ProjectKey, RoleMsg, RunMsg, SessionKey, SessionMsg,
+    ViewMsg,
 };
 use protoagent_protocol::RunVerb;
 
@@ -73,7 +74,7 @@ pub enum Kind {
     /// confirm an irreversible merge
     Merge {
         /// the node that merges
-        node: crate::NodeId,
+        node: NodeId,
         url: String,
         number: u32,
         title: String,
@@ -101,11 +102,17 @@ pub enum Kind {
         project: ProjectKey,
         run: String,
     },
-    /// Move to this machine… on a remote session; the local path is `Fields::name`
+    /// Move to… on a session; the target project's path on `to` is `Fields::name`
     Move {
         project: ProjectKey,
         session: SessionKey,
         name: String,
+        /// the target node
+        to: NodeId,
+        /// the nodes it can go to (every node but the source's), with their host names
+        targets: Vec<(NodeId, String)>,
+        /// the projects of `to`: (name, path)
+        projects: Vec<(String, String)>,
         /// what the move carries; None while the source answers
         plan: Option<protoagent_protocol::MovePlan>,
         /// None: not started; Some((i, detail)): `MOVE_STEPS[i]` is running
@@ -244,10 +251,26 @@ pub fn view<'a>(
             project,
             session,
             name,
+            to,
+            targets,
+            projects,
             plan,
             step,
             error,
-        } => move_body(project, session, name, plan.as_ref(), step, error, f),
+        } => move_body(
+            project,
+            session,
+            name,
+            MoveTarget {
+                to,
+                targets,
+                projects,
+            },
+            plan.as_ref(),
+            step,
+            error,
+            f,
+        ),
     };
 
     let card = boxed(body, OVERLAY, LINE, R_L)

@@ -67,10 +67,11 @@ pub enum SessionMsg {
         conversation: String,
         title: String,
     },
-    /// move a remote session into the local clone at `dest`
+    /// move a session into the project at `dest` on node `to`
     Move {
         project: ProjectKey,
         session: SessionKey,
+        to: NodeId,
         dest: String,
     },
     /// what moving `session` carries, and the local project of its origin
@@ -80,8 +81,8 @@ pub enum SessionMsg {
     ),
     /// the move of `session` reached a phase
     MoveStep(SessionKey, protoagent_core::client::moves::MovePhase),
-    /// the move of `session` ended: the new local (project path, assignment id)
-    Moved(SessionKey, Result<(String, String), String>),
+    /// the move of `session` ended: the new (project, assignment id) on the target
+    Moved(SessionKey, Result<(ProjectKey, String), String>),
     /// stop if running and hide from the lists; data stays, History reopens it
     Close {
         project: ProjectKey,
@@ -423,6 +424,7 @@ impl App {
             SessionMsg::MovePlanned(session, r) => {
                 if let Some(modal::Kind::Move {
                     session: s,
+                    to,
                     plan,
                     error,
                     ..
@@ -432,7 +434,8 @@ impl App {
                         match r {
                             Ok((p, dest)) => {
                                 *plan = Some(p);
-                                if self.fields.name.is_empty() {
+                                // `dest` is the local clone of its origin
+                                if to.is_local() && self.fields.name.is_empty() {
                                     self.fields.name = dest.unwrap_or_default();
                                 }
                             }
@@ -445,13 +448,14 @@ impl App {
             SessionMsg::Move {
                 project,
                 session,
+                to,
                 dest,
             } => {
                 if let Some(modal::Kind::Move { step, error, .. }) = &mut self.modal {
                     *step = Some((0, String::new()));
                     *error = None;
                 }
-                move_task(project, session, dest)
+                move_task(project, session, to, dest)
             }
             SessionMsg::MoveStep(session, phase) => {
                 use protoagent_core::client::moves::MovePhase;
@@ -475,18 +479,18 @@ impl App {
             SessionMsg::Moved(session, r) => {
                 let open = matches!(&self.modal, Some(modal::Kind::Move { session: s, .. }) if *s == session);
                 match r {
-                    Ok((path, id)) => {
+                    Ok((dest, id)) => {
                         if open {
                             self.modal = None;
                         }
                         let name = self.name_of(&session);
-                        self.push_event(&format!("moved {name} to this machine"), None);
-                        let local = ProjectKey::local(path);
+                        let host = self.node_host(&dest.node);
+                        self.push_event(&format!("moved {name} to {host}"), None);
                         Task::batch([
-                            self.refresh_unpushed(&local),
+                            self.refresh_unpushed(&dest),
                             self.handle(Msg::Session(SessionMsg::Created {
-                                session: local.session(id),
-                                project: local,
+                                session: dest.session(id),
+                                project: dest,
                                 after: None,
                             })),
                         ])
@@ -784,8 +788,8 @@ pub(crate) fn new_adhoc_session(
 
 /// Задание для существующего разговора агента: имя — из его заголовка.
 /// Тот же session id уже привязан → открываем существующее задание.
-/// Moves a remote session here off the UI thread: each phase is a message, then the result.
-fn move_task(project: ProjectKey, session: SessionKey, dest: String) -> Task<Msg> {
+/// Moves a session to node `to` off the UI thread: each phase is a message, then the result.
+fn move_task(project: ProjectKey, session: SessionKey, to: NodeId, dest: String) -> Task<Msg> {
     Task::run(
         iced::stream::channel(
             8,
@@ -796,22 +800,30 @@ fn move_task(project: ProjectKey, session: SessionKey, dest: String) -> Task<Msg
                 std::thread::spawn(move || {
                     let s = session.clone();
                     let tx2 = tx.clone();
-                    let r = (|| -> anyhow::Result<(String, String)> {
+                    let r = (|| -> anyhow::Result<(ProjectKey, String)> {
                         let mut src = Daemon::for_node(&s.node).connect()?;
-                        let mut dst = Daemon::local().connect_or_start()?;
-                        let from = s.node.to_string();
-                        let to = moves::this_node_name();
+                        let mut dst = Daemon::for_node(&to).connect_or_start()?;
+                        // the names the source's mark and the WIP commit show
+                        let name = |n: &NodeId| match n.is_local() {
+                            true => moves::this_node_name(),
+                            false => n.to_string(),
+                        };
+                        let (from, to_name) = (name(&s.node), name(&to));
                         let m = moves::MoveReq {
                             workdir: &project.path,
                             key: &s.id,
                             dest: &dest,
                             from: &from,
-                            to: &to,
+                            to: &to_name,
                         };
                         let a = moves::move_session(&mut src, &mut dst, &m, |ph| {
                             let _ = tx2.send(Msg::Session(SessionMsg::MoveStep(s.clone(), ph)));
                         })?;
-                        Ok((a.workdir, a.id))
+                        let key = ProjectKey {
+                            node: to.clone(),
+                            path: a.workdir,
+                        };
+                        Ok((key, a.id))
                     })();
                     let _ = tx.send(Msg::Session(SessionMsg::Moved(
                         session,
@@ -1052,6 +1064,9 @@ mod tests {
             project,
             session: session.clone(),
             name: "a".into(),
+            to: NodeId::local(),
+            targets: vec![(NodeId::local(), "here".into())],
+            projects: Vec::new(),
             plan: None,
             step: Some((1, String::new())),
             error: None,

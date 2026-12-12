@@ -383,6 +383,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
                 &a.effective_status(&p.daemon_status),
                 app.tab_color(&session),
                 true,
+                app.node_ids().len() > 1,
             )
         });
     // a colour tag keeps its tint when selected; the selection is a frame around the row
