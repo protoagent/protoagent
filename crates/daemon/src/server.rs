@@ -327,6 +327,7 @@ fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
         Request::Hook { name, raw } => wrap_ok(manager.hook(&name, &raw)),
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
+        Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
             let log = s.log.lock().unwrap();
             if s.headless {
@@ -558,6 +559,25 @@ fn gh_answer<T: serde::Serialize>(r: Result<T, String>) -> Response {
 }
 
 /// A request's value as the answer's data, or its error with the error's code.
+/// `ReadFile`: a chunk of the file at the absolute `path`. The socket is the user's own, and a
+/// client can already run anything in a session, so any file the user can read is served.
+fn read_chunk(path: &str, offset: u64, len: u32) -> anyhow::Result<protoagent_protocol::FileChunk> {
+    use anyhow::Context;
+    use std::io::{Read, Seek, SeekFrom};
+    anyhow::ensure!(
+        std::path::Path::new(path).is_absolute(),
+        "not an absolute path: {path}"
+    );
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
+    let size = f.metadata()?.len();
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    f.take(u64::from(len.min(protoagent_protocol::READ_CHUNK)))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {path}"))?;
+    Ok(protoagent_protocol::FileChunk::new(size, &buf))
+}
+
 fn answer<T: serde::Serialize>(r: anyhow::Result<T>) -> Response {
     match r {
         Ok(v) => json_ok(v),
@@ -981,6 +1001,36 @@ fn machine(manager: &Manager) -> protoagent_protocol::Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file past one chunk comes back whole over several `ReadFile` replies, then empty.
+    #[test]
+    fn read_chunk_pages_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("pa-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a b.bin");
+        let data: Vec<u8> = (0..protoagent_protocol::READ_CHUNK as usize + 3)
+            .map(|i| i as u8)
+            .collect();
+        std::fs::write(&f, &data).unwrap();
+        let p = f.to_str().unwrap();
+        let (mut got, mut off) = (Vec::new(), 0);
+        loop {
+            let c = read_chunk(p, off, u32::MAX).unwrap();
+            assert_eq!(c.size, data.len() as u64);
+            let b = c.bytes().unwrap();
+            if b.is_empty() {
+                break;
+            }
+            off += b.len() as u64;
+            got.extend(b);
+        }
+        assert_eq!(got, data);
+        assert!(
+            read_chunk("rel/path", 0, 1).is_err(),
+            "a relative path is refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The second of two calls at once answers the last value, not about 0 % (#318).
     #[test]

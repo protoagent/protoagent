@@ -287,6 +287,13 @@ pub enum Request {
     Artifacts {
         name: String,
     },
+    /// Up to `len` bytes (at most [`READ_CHUNK`]) of the daemon machine's file `path` from
+    /// `offset`: a client on another machine reads a node's file artifact in chunks.
+    ReadFile {
+        path: String,
+        offset: u64,
+        len: u32,
+    },
     Signal {
         name: String,
         sig: i32,
@@ -1223,6 +1230,32 @@ fn format_epoch(secs: u64) -> String {
     format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}+00:00")
 }
 
+/// The most bytes one `ReadFile` reply carries; it keeps every reply far below the line limit
+/// whatever the file's size.
+pub const READ_CHUNK: u32 = 1 << 20;
+
+/// A `ReadFile` reply: the file's whole size and this chunk's bytes, base64 (the wire is JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChunk {
+    pub size: u64,
+    pub data: String,
+}
+
+impl FileChunk {
+    pub fn new(size: u64, bytes: &[u8]) -> Self {
+        use base64::Engine;
+        Self {
+            size,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+
+    pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        use base64::Engine;
+        Ok(base64::engine::general_purpose::STANDARD.decode(&self.data)?)
+    }
+}
+
 #[cfg(test)]
 mod frame_tests {
     use super::*;
@@ -1246,6 +1279,26 @@ mod frame_tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn read_file_wire_shape() {
+        let v = serde_json::to_value(Request::ReadFile {
+            path: "/tmp/a.png".into(),
+            offset: 5,
+            len: READ_CHUNK,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"action": "read_file", "path": "/tmp/a.png", "offset": 5, "len": 1 << 20})
+        );
+        let c = FileChunk::new(9, b"\x00\xffpng");
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({"size": 9, "data": "AP9wbmc="})
+        );
+        assert_eq!(c.bytes().unwrap(), b"\x00\xffpng");
     }
 
     #[test]

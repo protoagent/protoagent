@@ -3,15 +3,19 @@
 
 use super::project::{launch_tags, pill};
 use super::*;
-use crate::app::{AddNode, Dialog, FleetMsg, ADD_INPUT, NEW_INPUT};
+use crate::app::{
+    AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, NEW_INPUT, PROJECTS_INPUT,
+    PROJECT_NAME_INPUT,
+};
 use crate::NodeId;
 use components::{
     area, boxed, btn, gauge, hline, kbd, label, node_mark, node_word, notice, semi, session_row,
     step, t, Kind, NodeTone, Part, RowCtx, Var,
 };
-use iced::widget::{column, mouse_area, opaque, pick_list, text_input};
+use iced::widget::{column, mouse_area, opaque, text_input};
 use protoagent_core::client::nodes::{NodeState, Step};
 use protoagent_protocol::Machine;
+use protoagent_ui_lib::model::SessionState;
 use theme::{
     CANVAS, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M, SP1,
     SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
@@ -743,7 +747,12 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
     Some(match app.fl.dialog.as_ref()? {
         Dialog::Add(a) => add_dialog(app, a),
         Dialog::Remove(id) => remove_dialog(app, id),
-        Dialog::NewSession { filter, sel } => new_session(app, filter, *sel),
+        Dialog::NewSession { filter, sel, setup } => new_session(app, filter, *sel, *setup),
+        Dialog::Projects {
+            filter,
+            sel,
+            create,
+        } => projects_dialog(app, filter, *sel, create.as_ref()),
     })
 }
 
@@ -977,7 +986,10 @@ fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {
     )
 }
 
-fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
+fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize, setup: Option<usize>) -> El<'a> {
+    if let Some(at) = setup {
+        return new_session_setup(app, at);
+    }
     let f = Msg::Fleet;
     let rows = app.new_session_rows(filter);
     let mut list: Vec<El> = Vec::new();
@@ -1034,30 +1046,36 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
                 .into(),
         );
     }
-    let names: Vec<String> = app
-        .states
-        .values()
-        .flat_map(|p| {
-            p.profiles
-                .iter()
-                .filter(|x| x.pickable)
-                .map(|x| x.name.clone())
-        })
-        .chain([app.new_agent.clone()])
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let agent = pick_list(names, Some(app.new_agent.clone()), |a| {
-        Msg::View(ViewMsg::SetAgent(a))
-    })
-    .text_size(T_BODY)
-    .padding([SP_S, SP3])
-    .width(132)
-    .style(|_, s| components::picker_style(s));
     let mut lsum = Row::new().spacing(SP1);
     for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
         lsum = lsum.push(pill(l, risk));
     }
+    let agent = row![
+        components::ag(&app.new_agent),
+        t(app.new_agent.clone(), T_BODY, FG),
+    ]
+    .spacing(SP1)
+    .align_y(Alignment::Center);
+    let settings = iced::widget::button(
+        row![agent, lsum, t("Settings ›", T_META, FG_3)]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2])
+    .style(|_, s| iced::widget::button::Style {
+        background: matches!(s, iced::widget::button::Status::Hovered)
+            .then_some(iced::Background::Color(theme::HOVER)),
+        border: iced::Border {
+            radius: theme::R_S.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .on_press_maybe(
+        rows.get(sel)
+            .filter(|w| w.live)
+            .map(|_| f(FleetMsg::NewSetup(true))),
+    );
     let body = column![
         input("Filter projects and nodes", filter, false)
             .id(NEW_INPUT)
@@ -1065,22 +1083,107 @@ fn new_session<'a>(app: &'a App, filter: &'a str, sel: usize) -> El<'a> {
             .on_submit(f(FleetMsg::Enter)),
         // shortcut: no scroll, the list grows with the projects; a scrollable here fills the window
         components::boxed_list(list),
-        row![agent, lsum].spacing(SP2).align_y(Alignment::Center),
+        settings,
     ]
     .spacing(SP3);
     let pick = rows.get(sel).filter(|w| w.live);
-    let start = btn(
-        &pick.map_or_else(|| "Start".to_string(), |w| format!("Start on {}", w.host)),
+    let foot = row![
+        hints(&[("↑↓", "where"), ("Tab", "settings")]),
+        space::horizontal(),
+        start_btn(pick.map(|w| w.host.as_str()))
+    ]
+    .align_y(Alignment::Center);
+    frame("New session".into(), true, body.into(), foot.into(), 560.0)
+}
+
+/// The new-session dialog's Start button; `host` is the picked live row's.
+fn start_btn<'a>(host: Option<&str>) -> El<'a> {
+    let f = Msg::Fleet;
+    btn(
+        &host.map_or_else(|| "Start".to_string(), |h| format!("Start on {h}")),
         Kind::Primary,
         false,
         Some("Enter"),
         f(FleetMsg::NewStart),
     )
-    .on_press_maybe(pick.map(|_| f(FleetMsg::NewStart)));
+    .on_press_maybe(host.map(|_| f(FleetMsg::NewStart)))
+    .into()
+}
+
+/// Width of the setup step's row titles.
+const SETUP_LABEL_W: f32 = 96.0;
+
+/// The second step of the new-session dialog: the agent as cards, then its settings as
+/// segmented controls; `at` is the row the arrows change.
+fn new_session_setup(app: &App, at: usize) -> El<'_> {
+    let f = Msg::Fleet;
+    let pick = app.new_session_pick();
+    let back = iced::widget::button(
+        row![
+            t("‹", T_TITLE, FG_3),
+            column![
+                row![
+                    semi(
+                        pick.as_ref().map_or(String::new(), |w| w.name.clone()),
+                        T_BODY,
+                        FG
+                    ),
+                    t("on", T_BODY, FG_3),
+                    t(
+                        pick.as_ref().map_or(String::new(), |w| w.host.clone()),
+                        T_BODY,
+                        FG_2
+                    )
+                    .font(MONO),
+                ]
+                .spacing(SP_S),
+                id_text(pick.as_ref().map_or(String::new(), |w| {
+                    tilde_remote(&w.project.path, &w.project.node)
+                })),
+            ]
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(|_, _| iced::widget::button::Style::default())
+    .on_press(f(FleetMsg::NewSetup(false)));
+    let rows = app.setup_rows();
+    let at = at.min(rows.len() - 1);
+    let mut card = column![].spacing(SP3);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i == 0 {
+            let mut cards = Row::new().spacing(SP2);
+            for (j, (name, msg)) in r.opts.into_iter().enumerate() {
+                cards = cards.push(components::agent_card(&name, j == r.cur, msg));
+            }
+            let title = semi(r.title, T_META, if i == at { FG } else { FG_3 });
+            card = card.push(column![title, cards].spacing(SP2));
+            continue;
+        }
+        let title = semi(r.title, T_META, if i == at { FG } else { FG_3 });
+        let seg = components::seg(
+            r.opts
+                .into_iter()
+                .enumerate()
+                .map(|(j, (l, m))| (l, j == r.cur, m))
+                .collect(),
+        );
+        card = card.push(
+            row![container(title).width(SETUP_LABEL_W), seg]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+        );
+    }
+    let body = column![
+        back,
+        components::boxed_list(vec![container(card).padding(SP3).into()]),
+    ]
+    .spacing(SP3);
     let foot = row![
-        hints(&[("↑↓", "where"), ("Tab", "agent")]),
+        hints(&[("↑↓", "setting"), ("←→", "change"), ("Esc", "back")]),
         space::horizontal(),
-        start
+        start_btn(pick.as_ref().map(|w| w.host.as_str()))
     ]
     .align_y(Alignment::Center);
     frame("New session".into(), true, body.into(), foot.into(), 560.0)
@@ -1227,4 +1330,292 @@ pub fn toast(app: &App) -> Option<El<'_>> {
         text.clone(),
         Msg::Fleet(FleetMsg::ToastClose),
     ))
+}
+
+/// Width of the two-step Projects dialog (matches `new_session`).
+const PROJECTS_DIALOG_W: f32 = 560.0;
+
+fn folder_btn<'a>(label_text: &str, msg: Msg) -> El<'a> {
+    iced::widget::button(
+        row![
+            components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, FG_2),
+            t(label_text.to_string(), T_BODY, FG),
+        ]
+        .spacing(SP_S)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP3])
+    .height(H_CTL)
+    .style(|_, s| iced::widget::button::Style {
+        background: Some(iced::Background::Color(
+            if matches!(s, iced::widget::button::Status::Hovered) {
+                theme::HOVER
+            } else {
+                theme::BTN_BG
+            },
+        )),
+        border: components::edge(LINE_2, R_M),
+        ..Default::default()
+    })
+    .on_press(msg)
+    .into()
+}
+
+/// The two-step Projects dialog (Ctrl Shift N / Cmd Shift N): list + browse + create.
+fn projects_dialog<'a>(
+    app: &'a App,
+    filter: &'a str,
+    sel: usize,
+    create: Option<&'a NewProjectForm>,
+) -> El<'a> {
+    if let Some(form) = create {
+        return projects_create(form);
+    }
+    let f = Msg::Fleet;
+    let rows = app.project_dialog_rows(filter);
+    let mut list: Vec<El> = Vec::new();
+    for (i, c) in rows.iter().enumerate() {
+        let pinned = app.rail.pinned.contains(&c.key());
+        let live = &app.node(&c.key().node).live;
+        let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
+        let mut any = false;
+        for k in [
+            SessionState::Waiting,
+            SessionState::Error,
+            SessionState::Ready,
+            SessionState::Running,
+        ] {
+            let n = c
+                .assignments
+                .iter()
+                .filter(|a| live.dot_status(a) == k)
+                .count();
+            if n > 0 {
+                any = true;
+                marks = marks.push(
+                    row![components::state_mark(k), t(n.to_string(), T_META, FG_2)]
+                        .spacing(SP1)
+                        .align_y(Alignment::Center),
+                );
+            }
+        }
+        if !any {
+            let l = match c.assignments.len() {
+                0 => "no sessions".to_string(),
+                n => format!("{n} {}", SessionState::Done.label()),
+            };
+            marks = marks.push(t(l, T_META, FG_3));
+        }
+        let removable = !c.general
+            && !c.assignments.iter().any(|a| {
+                live.info_of(&a.id).is_some_and(|info| {
+                    matches!(
+                        info.status,
+                        protoagent_protocol::Status::Running
+                            | protoagent_protocol::Status::Restarting
+                    )
+                })
+            });
+        let mut right = row![marks].spacing(SP2).align_y(Alignment::Center);
+        if removable {
+            let forget = Msg::Nav(NavMsg::ForgetOpen(c.key(), c.name.clone()));
+            right = right.push(components::icon_btn_s(
+                components::ICON_TRASH,
+                Kind::Quiet,
+                forget,
+            ));
+        }
+        let star: El = area(
+            components::icon(
+                if pinned {
+                    components::ICON_STAR_ON
+                } else {
+                    components::ICON_STAR
+                },
+                13.0,
+                if pinned { FG_2 } else { FG_3 },
+            ),
+            false,
+            Msg::Session(SessionMsg::PinProject(c.key())),
+        )
+        .into();
+        list.push(pick_row(
+            star,
+            semi(c.name.clone(), T_BODY, FG).into(),
+            id_text(tilde(&c.path)).into(),
+            right.into(),
+            i == sel,
+            Some(f(FleetMsg::ProjectsPick(i))),
+        ));
+    }
+    if list.is_empty() {
+        list.push(
+            container(t(format!("No project matches “{filter}”"), T_BODY, FG_2))
+                .padding(SP3)
+                .into(),
+        );
+    }
+
+    let create_btn = iced::widget::button(
+        row![
+            components::icon(components::ICON_PLUS, theme::ICON_BTN_S, FG_2),
+            t("Create new project", T_BODY, FG),
+            t("›", T_META, FG_3),
+        ]
+        .spacing(SP_S)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2])
+    .style(|_, s| iced::widget::button::Style {
+        background: matches!(s, iced::widget::button::Status::Hovered)
+            .then_some(iced::Background::Color(theme::HOVER)),
+        border: iced::Border {
+            radius: theme::R_S.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .on_press(f(FleetMsg::ProjectsCreateStep(true)));
+
+    let actions = row![
+        folder_btn("Open folder…", f(FleetMsg::ProjectsBrowse)),
+        space::horizontal(),
+        create_btn,
+    ]
+    .align_y(Alignment::Center);
+
+    let body = column![
+        input("Filter projects…", filter, false)
+            .id(PROJECTS_INPUT)
+            .on_input(|s| Msg::Fleet(FleetMsg::ProjectsFilter(s)))
+            .on_submit(f(FleetMsg::Enter)),
+        components::boxed_list(list),
+        actions,
+    ]
+    .spacing(SP3);
+
+    let picked = rows.get(sel);
+    let open_label = picked.map_or_else(|| "Open".to_string(), |c| format!("Open {}", c.name));
+    let open_btn = btn(
+        &open_label,
+        Kind::Primary,
+        false,
+        Some("Enter"),
+        f(FleetMsg::ProjectsOpenSelected),
+    )
+    .on_press_maybe(picked.map(|_| f(FleetMsg::ProjectsOpenSelected)));
+    let foot = row![
+        hints(&[("↑↓", "select"), ("Tab", "create new")]),
+        space::horizontal(),
+        open_btn,
+    ]
+    .align_y(Alignment::Center);
+    frame(
+        "Projects".into(),
+        true,
+        body.into(),
+        foot.into(),
+        PROJECTS_DIALOG_W,
+    )
+}
+
+/// Step 2 of the Projects dialog: create a new local folder, optional `git init`, and open it.
+fn projects_create(form: &NewProjectForm) -> El<'_> {
+    let f = Msg::Fleet;
+    let back = iced::widget::button(
+        row![t("‹", T_TITLE, FG_3), semi("All projects", T_BODY, FG_2)]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(|_, _| iced::widget::button::Style::default())
+    .on_press(f(FleetMsg::ProjectsCreateStep(false)));
+
+    let parent_shown = tilde(&form.parent);
+    let mut name_col = column![input("my-service", &form.name, false)
+        .id(PROJECT_NAME_INPUT)
+        .on_input(|s| Msg::Fleet(FleetMsg::ProjectName(s)))
+        .on_submit(f(FleetMsg::ProjectCreateSubmit)),]
+    .spacing(SP1)
+    .width(Length::Fill);
+    if !form.name.trim().is_empty() && !parent_shown.trim().is_empty() {
+        let base = parent_shown.trim_end_matches('/');
+        name_col =
+            name_col.push(t(format!("→ {base}/{}", form.name.trim()), T_META, FG_3).font(MONO));
+    }
+
+    let mut card = column![
+        row![
+            container(semi("Location", T_META, FG)).width(SETUP_LABEL_W),
+            input("~/projects", &parent_shown, true)
+                .on_input(|s| Msg::Fleet(FleetMsg::ProjectParent(s)))
+                .width(Length::Fill),
+            folder_btn("Browse…", f(FleetMsg::ProjectBrowseParent)),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+        row![
+            container(semi("Name", T_META, FG_3)).width(SETUP_LABEL_W),
+            name_col,
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Start),
+        row![
+            container(semi("Description", T_META, FG_3)).width(SETUP_LABEL_W),
+            input("Optional short note", &form.desc, false)
+                .on_input(|s| Msg::Fleet(FleetMsg::ProjectDesc(s)))
+                .on_submit(f(FleetMsg::ProjectCreateSubmit))
+                .width(Length::Fill),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+        row![
+            container(semi("Git repo", T_META, FG_3)).width(SETUP_LABEL_W),
+            components::seg(vec![
+                (
+                    "Init git".into(),
+                    form.init_git,
+                    f(FleetMsg::ProjectInitGit(true))
+                ),
+                (
+                    "None".into(),
+                    !form.init_git,
+                    f(FleetMsg::ProjectInitGit(false))
+                ),
+            ]),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(SP3);
+
+    if let Some(err) = &form.error {
+        card = card.push(node_word(err.clone(), NodeTone::Err));
+    }
+
+    let body = column![
+        back,
+        components::boxed_list(vec![container(card).padding(SP3).into()]),
+    ]
+    .spacing(SP3);
+
+    let can_submit = !form.parent.trim().is_empty() && !form.name.trim().is_empty();
+    let create_btn = btn(
+        "Create & open",
+        Kind::Primary,
+        false,
+        Some("Enter"),
+        f(FleetMsg::ProjectCreateSubmit),
+    )
+    .on_press_maybe(can_submit.then(|| f(FleetMsg::ProjectCreateSubmit)));
+
+    let foot = row![hints(&[("Esc", "back")]), space::horizontal(), create_btn,]
+        .align_y(Alignment::Center);
+    frame(
+        "New project".into(),
+        true,
+        body.into(),
+        foot.into(),
+        PROJECTS_DIALOG_W,
+    )
 }

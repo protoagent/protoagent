@@ -3,11 +3,14 @@
 use crate::workspace::Zone;
 use crate::*;
 
-/// A group's tab being dragged: armed by a press on it, the zone under the cursor.
+/// The tab strips' pointer state: a tab being dragged (armed by a press on it), the zone under
+/// the cursor, a tab's open menu.
 #[derive(Debug, Default)]
 pub struct TabDrag {
     pub tab: Option<SessionKey>,
     pub over: Option<(pane_grid::Pane, Zone)>,
+    /// the tab whose right-click menu is open
+    pub menu: Option<(pane_grid::Pane, usize)>,
 }
 
 impl App {
@@ -28,6 +31,13 @@ pub enum PaneMsg {
     DropLeave(pane_grid::Pane, Zone),
     /// released over a drop zone
     Drop(pane_grid::Pane, Zone),
+    /// a double click on a tab: it stops being the preview
+    PinTab(pane_grid::Pane, usize),
+    /// a tab's right-click menu: open on it, or closed
+    TabMenu(Option<(pane_grid::Pane, usize)>),
+    /// close a group's tabs but this one / all of them
+    CloseOthers(pane_grid::Pane, usize),
+    CloseGroup(pane_grid::Pane),
     CycleTab(i32),
     Clicked(pane_grid::Pane),
     Resized(pane_grid::ResizeEvent),
@@ -80,6 +90,30 @@ impl App {
                     return self.attached(project, session);
                 }
                 Task::none()
+            }
+            PaneMsg::PinTab(pane, i) => {
+                let key = (self.ws.groups.as_ref())
+                    .and_then(|g| g.grid.get(pane))
+                    .and_then(|grp| grp.tabs.get(i))
+                    .cloned();
+                if let Some(k) = key {
+                    self.ws.pin(&k);
+                }
+                Task::none()
+            }
+            PaneMsg::TabMenu(at) => {
+                self.tab_drag.menu = at;
+                Task::none()
+            }
+            PaneMsg::CloseOthers(pane, i) => {
+                self.tab_drag.menu = None;
+                self.ws.close_others(pane, i);
+                self.after_close()
+            }
+            PaneMsg::CloseGroup(pane) => {
+                self.tab_drag.menu = None;
+                self.ws.close_group(pane);
+                self.after_close()
             }
             PaneMsg::CycleTab(d) => {
                 self.ws.cycle_tab(d);

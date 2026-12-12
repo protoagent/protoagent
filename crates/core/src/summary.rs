@@ -171,6 +171,7 @@ pub fn command() -> std::process::Command {
 /// `agy -p` for one summary: print mode, fast flash model, slash commands disabled, bounded time.
 pub fn agy_command(prompt: &str) -> std::process::Command {
     let mut c = std::process::Command::new("agy");
+    crate::detect::strip_agy_env(&mut c);
     c.args([
         "-p",
         prompt,
@@ -213,20 +214,19 @@ fn parse_agy_response(stdout: &[u8]) -> Result<(String, Option<String>)> {
 
 fn run_claude(prompt: &str) -> Result<String> {
     use std::io::Write;
-    let mut child = command()
-        // a folder of its own: the project's CLAUDE.md and hooks are not the summary's business
-        .current_dir(std::env::temp_dir())
+    let mut cmd = command();
+    // a folder of its own: the project's CLAUDE.md and hooks are not the summary's business
+    cmd.current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("cannot start claude")?;
-    child
-        .stdin
-        .take()
-        .context("no stdin")?
-        .write_all(prompt.as_bytes())?;
-    let out = child.wait_with_output()?;
+        .stderr(std::process::Stdio::null());
+    let out = protoagent_sys::spawn_own(&mut cmd, |mut child| {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(prompt.as_bytes())?;
+        }
+        child.wait_with_output()
+    })
+    .context("cannot start claude")?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).context("claude answer")?;
     let text = v["result"].as_str().unwrap_or_default().trim();
     if v["is_error"] == true || text.is_empty() {
@@ -245,6 +245,7 @@ fn run_agy(prompt: &str) -> Result<String> {
     let (text, cid) = parse_agy_response(&out.stdout)?;
     if let Some(cid) = cid {
         let mut clean = std::process::Command::new("agy");
+        crate::detect::strip_agy_env(&mut clean);
         clean.args(["conversations", "clean", "--yes", &cid]);
         let _ = protoagent_sys::output(&mut clean);
     }

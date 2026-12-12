@@ -41,8 +41,13 @@ pub enum SavedNode {
         a: Box<SavedNode>,
         b: Box<SavedNode>,
     },
-    /// an editor group: its tabs (`Pane`s) and the shown one
-    Group { tabs: Vec<SavedNode>, active: usize },
+    /// an editor group: its tabs (`Pane`s), the shown one and the preview tab's session id
+    Group {
+        tabs: Vec<SavedNode>,
+        active: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -428,6 +433,16 @@ impl LaunchOpts {
                 o.effort = it.next().cloned().unwrap_or_default();
                 continue;
             }
+            let codex_effort = it
+                .peek()
+                .and_then(|v| v.strip_prefix("model_reasoning_effort="));
+            if a == "-c" && AgentKind::from_name(agent) == AgentKind::Codex {
+                if let Some(v) = codex_effort {
+                    o.effort = v.to_string();
+                    it.next();
+                    continue;
+                }
+            }
             rest.push(a.as_str());
         }
         o.extra_args = rest.join(" ");
@@ -463,7 +478,14 @@ impl LaunchOpts {
             a.extend(["--model".into(), self.model.clone()]);
         }
         if caps.supports_effort && !self.effort.is_empty() {
-            a.extend(["--effort".into(), self.effort.clone()]);
+            if AgentKind::from_name(agent) == AgentKind::Codex {
+                a.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort={}", self.effort),
+                ]);
+            } else {
+                a.extend(["--effort".into(), self.effort.clone()]);
+            }
         }
         a.extend(self.extra_args.split_whitespace().map(String::from));
         a
@@ -595,7 +617,22 @@ mod tests {
             };
             assert_eq!(LaunchOpts::from_args(&bare.args("claude"), "claude"), bare);
             assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
+            assert_eq!(LaunchOpts::from_args(&o.args("codex"), "codex"), o);
         }
+        // codex takes effort as a config override
+        let codex = LaunchOpts {
+            perm: Perm::Bypass,
+            effort: "high".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            codex.args("codex"),
+            [
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "model_reasoning_effort=high"
+            ]
+        );
         // agy supports auto mode, sandbox, and custom --agent; claude falls back safely
         let agy_auto = LaunchOpts {
             perm: Perm::Auto,

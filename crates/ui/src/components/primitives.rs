@@ -3,8 +3,8 @@
 use super::text::{label, semi, t};
 use crate::theme::{
     AGENT_AGY, AGENT_CLAUDE, AGENT_OPENCODE, BTN_BG, CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3,
-    HOVER, H_CTL, H_CTL_S, ICON_BTN, ICON_BTN_S, LINE, LINE_2, MONO, OVERLAY, RAISED, R_M, R_PILL,
-    R_S, SP1, SP2, SP3, T_BODY, T_META,
+    HOVER, H_CTL, H_CTL_S, ICON_BTN, ICON_BTN_S, LINE, LINE_2, MONO, OVERLAY, PICKED, RAISED, R_M,
+    R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
 };
 use iced::widget::{button, container, pick_list, row, space, svg, text_input, Button, Container};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
@@ -293,8 +293,76 @@ fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
         AgentKind::Claude => (ICON_AGENT_CLAUDE, AGENT_CLAUDE, true),
         AgentKind::Agy => (ICON_AGENT_AGY, AGENT_AGY, true),
         AgentKind::Opencode => (ICON_AGENT_OPENCODE, AGENT_OPENCODE, true),
-        AgentKind::Generic => (ICON_AGENT_GENERIC, FG_2, false),
+        AgentKind::Codex | AgentKind::Generic => (ICON_AGENT_GENERIC, FG_2, false),
     }
+}
+
+/// Segmented control: joined options on a sunken track, the picked one lit.
+pub fn seg<'a, M: Clone + 'a>(items: Vec<(String, bool, M)>) -> Element<'a, M> {
+    let mut r = row![].spacing(2);
+    for (label, on, msg) in items {
+        r = r.push(
+            button(
+                container(t(label, T_META, if on { FG } else { FG_2 }))
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center),
+            )
+            .height(H_CTL_S - 4.0)
+            .padding([0.0, SP2])
+            .style(move |_, s| {
+                let hot = matches!(s, button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if on {
+                        PICKED
+                    } else if hot {
+                        HOVER
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    text_color: FG,
+                    border: edge(if on { DECOR } else { Color::TRANSPARENT }, R_S),
+                    ..Default::default()
+                }
+            })
+            .on_press(msg),
+        );
+    }
+    container(r)
+        .padding(2)
+        .style(|_| surface(CANVAS, LINE, R_S + 2.0))
+        .into()
+}
+
+/// Agent card of the new-session dialog: emblem over the name, the picked one raised.
+pub fn agent_card<'a, M: Clone + 'a>(agent: &str, on: bool, msg: M) -> Element<'a, M> {
+    button(
+        iced::widget::column![
+            ag(agent),
+            t(agent.to_string(), T_META, if on { FG } else { FG_2 })
+        ]
+        .spacing(SP1)
+        .align_x(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding([SP2, SP1])
+    .width(Length::Fill)
+    .style(move |_, s| {
+        let hot = matches!(s, button::Status::Hovered);
+        button::Style {
+            background: Some(Background::Color(if on {
+                OVERLAY
+            } else if hot {
+                HOVER
+            } else {
+                CANVAS
+            })),
+            text_color: FG,
+            border: edge(if on { FG_3 } else { LINE }, R_M),
+            ..Default::default()
+        }
+    })
+    .on_press(msg)
+    .into()
 }
 
 /// Agent emblem (18x18 borderless badge with bespoke SVG glyph and subtle brand tint).

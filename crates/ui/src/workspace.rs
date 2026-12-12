@@ -82,6 +82,8 @@ pub struct Group {
     /// the keys in `Workspace::terms`, in tab order
     pub tabs: Vec<SessionKey>,
     pub active: usize,
+    /// the preview tab (VS Code's): the next rail click replaces it; pinned on any other open
+    pub preview: Option<SessionKey>,
 }
 
 impl Group {
@@ -89,6 +91,7 @@ impl Group {
         Group {
             tabs: vec![session],
             active: 0,
+            preview: None,
         }
     }
 
@@ -179,6 +182,24 @@ impl Workspace {
         })
     }
 
+    /// The groups in reading order: left to right, top to bottom.
+    pub fn panes(&self) -> Vec<Pane> {
+        fn walk(n: &pane_grid::Node, out: &mut Vec<Pane>) {
+            match n {
+                pane_grid::Node::Pane(p) => out.push(*p),
+                pane_grid::Node::Split { a, b, .. } => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(g) = &self.groups {
+            walk(g.grid.layout(), &mut out);
+        }
+        out
+    }
+
     /// The sessions on screen: every group's active tab.
     pub fn shown(&self) -> impl Iterator<Item = &SessionKey> {
         (self.groups.iter())
@@ -195,6 +216,7 @@ impl Workspace {
         session: &SessionKey,
         split: Option<Axis>,
     ) -> bool {
+        self.pin(session);
         let Some(focus) = self.groups.as_ref().map(|g| g.focus) else {
             let (grid, focus) = pane_grid::State::new(Group::new(session.clone()));
             self.groups = Some(Groups { grid, focus });
@@ -220,6 +242,7 @@ impl Workspace {
         pane: Pane,
         zone: Zone,
     ) -> bool {
+        self.pin(session);
         let Some(target) = self.groups.as_ref().and_then(|g| g.grid.get(pane)) else {
             return false;
         };
@@ -276,7 +299,10 @@ impl Workspace {
         let Some(grp) = g.grid.get_mut(pane) else {
             return;
         };
-        grp.tabs.remove(i);
+        let gone = grp.tabs.remove(i);
+        if grp.preview.as_ref() == Some(&gone) {
+            grp.preview = None;
+        }
         if !grp.tabs.is_empty() {
             if grp.active > i || grp.active == grp.tabs.len() {
                 grp.active -= 1;
@@ -290,6 +316,56 @@ impl Workspace {
                 }
             }
             None => self.groups = None,
+        }
+    }
+
+    /// A rail click (VS Code's preview): open already — its tab comes forward; else it takes the
+    /// focused group's preview tab, closing the session previewed there. true: a new terminal.
+    pub fn preview(&mut self, project: &ProjectKey, session: &SessionKey) -> bool {
+        if let Some((pane, i)) = self.locate(session) {
+            self.activate(pane, i);
+            return false;
+        }
+        let old = self.group().and_then(|g| g.preview.clone());
+        let fresh = self.open(project, session, None);
+        if let Some(old) = old {
+            self.close_session(&old);
+        }
+        if let Some(grp) = self.groups.as_mut().and_then(|g| g.grid.get_mut(g.focus)) {
+            grp.preview = Some(session.clone());
+        }
+        fresh
+    }
+
+    /// Keep a session's tab: it stops being its group's preview.
+    pub fn pin(&mut self, session: &SessionKey) {
+        for (_, grp) in self.groups.iter_mut().flat_map(|g| g.grid.iter_mut()) {
+            if grp.preview.as_ref() == Some(session) {
+                grp.preview = None;
+            }
+        }
+    }
+
+    /// Whether a session's tab is a preview.
+    pub fn is_preview(&self, session: &SessionKey) -> bool {
+        (self.groups.iter())
+            .flat_map(|g| g.grid.iter())
+            .any(|(_, grp)| grp.preview.as_ref() == Some(session))
+    }
+
+    /// Close a group's tabs but the `i`th (the agents stay in the daemon).
+    pub fn close_others(&mut self, pane: Pane, i: usize) {
+        let others: Vec<SessionKey> = (self.groups.as_ref())
+            .and_then(|g| g.grid.get(pane))
+            .map(|grp| {
+                (grp.tabs.iter().enumerate())
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, k)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for k in &others {
+            self.close_session(k);
         }
     }
 
@@ -393,6 +469,7 @@ impl Workspace {
                         .map(|k| self.save_pane(k))
                         .collect(),
                     active: grp.map_or(0, |g| g.active),
+                    preview: grp.and_then(|g| g.preview.as_ref()).map(|k| k.id.clone()),
                 }
             }
             pane_grid::Node::Split {
@@ -466,12 +543,23 @@ impl Workspace {
                 let key = self.restore_pane(node, valid, opened)?;
                 Some(Configuration::Pane(Group::new(key)))
             }
-            SavedNode::Group { tabs, active } => {
+            SavedNode::Group {
+                tabs,
+                active,
+                preview,
+            } => {
                 let tabs: Vec<SessionKey> = (tabs.iter())
                     .filter_map(|t| self.restore_pane(t, valid, opened))
                     .collect();
                 let active = (*active).min(tabs.len().checked_sub(1)?);
-                Some(Configuration::Pane(Group { tabs, active }))
+                let preview = (tabs.iter())
+                    .find(|k| Some(&k.id) == preview.as_ref())
+                    .cloned();
+                Some(Configuration::Pane(Group {
+                    tabs,
+                    active,
+                    preview,
+                }))
             }
             SavedNode::Split {
                 vertical,
@@ -606,6 +694,34 @@ mod tests {
         assert!(ws.place(&p, &c, left, Zone::Right));
         assert_eq!(ws.focused_key(), Some(&c));
         assert_eq!(ws.groups.as_ref().expect("groups").grid.len(), 2);
+    }
+
+    /// Rail clicks share one preview tab; an open, a drag or a double click keeps it; the
+    /// preview survives a save; "close others" leaves one tab.
+    #[test]
+    fn preview_tabs() {
+        let p = ProjectKey::local("/p");
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(SessionKey::local);
+        let mut ws = Workspace::default();
+        assert!(ws.preview(&p, &a));
+        assert!(ws.preview(&p, &b), "b replaces the previewed a");
+        assert_eq!(tabs(&ws), [vec!["b"]]);
+        assert!(!ws.terms.contains_key(&a), "a's terminal is closed");
+        ws.pin(&b);
+        ws.preview(&p, &c);
+        assert_eq!(tabs(&ws), [vec!["b", "c"]]);
+        assert!(ws.is_preview(&c) && !ws.is_preview(&b));
+        assert!(!ws.preview(&p, &b), "open already: only comes forward");
+        assert_eq!(ws.focused_key(), Some(&b));
+        ws.open(&p, &d, None);
+        assert!(!ws.is_preview(&d), "an explicit open is kept");
+        let saved = ws.save();
+        let mut back = Workspace::default();
+        back.restore(&saved, 0, |_, _, _| true);
+        assert!(back.is_preview(&c), "the preview survives ui.json");
+        let (pane, i) = ws.locate(&d).expect("d is open");
+        ws.close_others(pane, i);
+        assert_eq!(tabs(&ws), [vec!["d"]]);
     }
 
     #[test]

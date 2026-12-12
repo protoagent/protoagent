@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.9"
+version = "0.5.11"
 edition = "2021"
 # File::lock / try_lock
 rust-version = "1.89"
@@ -18,6 +18,7 @@ libc = "0.2"
 regex = "1"
 toml = "0.8"
 crossbeam-channel = "0.5"
+base64 = "0.22"
 
 # зависимости (iced/wgpu/cosmic-text/alacritty) в debug в разы медленнее — оптимизируем их, свой код собирается быстро
 [profile.dev.package."*"]

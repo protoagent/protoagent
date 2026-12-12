@@ -74,6 +74,7 @@ impl Manager {
             .is_empty()
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
+        let echo = Arc::<std::sync::Mutex<Vec<u8>>>::default();
         let child = if headless {
             if matches!(
                 protoagent_core::agent::AgentKind::for_profile(profile),
@@ -87,8 +88,16 @@ impl Manager {
                 );
             }
             std::fs::create_dir_all(&self.reg.logs_dir)?;
-            let stderr = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
-            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, stderr)?
+            let mut file = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
+            let lines = Arc::clone(&echo);
+            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, move |line| {
+                use std::io::Write;
+                // shortcut: a stderr line waits for the agent's next stdout line to show,
+                // fine while every warning comes before a reply; flush on a timer if not
+                let _ = file.write_all(line);
+                let ndjson = protoagent_core::feed::stderr_line(line);
+                lines.lock().unwrap().extend_from_slice(ndjson.as_bytes());
+            })?
         } else {
             PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?
         };
@@ -130,6 +139,7 @@ impl Manager {
             detect_dir: profile.detect.dir.clone(),
             headless,
             kind: protoagent_core::agent::AgentKind::for_profile(profile),
+            echo,
             ..Session::new(
                 name,
                 &profile.name,
@@ -254,6 +264,12 @@ fn build_command(
     assignment: Option<&Assignment>,
     session_exists: impl Fn(&str) -> bool,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    let kind = protoagent_core::agent::AgentKind::for_profile(profile);
+    // `codex resume <id>`: an id like `--last` would be read as a flag
+    anyhow::ensure!(
+        kind != protoagent_core::agent::AgentKind::Codex || !session_id.starts_with('-'),
+        "invalid Codex session id: {session_id:?}"
+    );
     let (session_id, mut cmdline, fresh) = match fork_from {
         // форк: новый id даст агент, его найдёт discovery
         Some(from) => {
@@ -290,7 +306,6 @@ fn build_command(
             (sid, cmd, !resume)
         }
     };
-    let kind = protoagent_core::agent::AgentKind::for_profile(profile);
     let headless = assignment.filter(|a| a.headless);
     for arg in headless
         .map(|_| kind.headless_interactive_args())
@@ -429,6 +444,28 @@ mod tests {
             cmd,
             wrapped(&p, &format!("claude --resume 'abc' {}", claude_hooks()))
         );
+    }
+
+    /// From #576 (wadguk): a literal prompt after `--`, resume by a linked id, no flag-like id.
+    #[test]
+    fn codex_starts_with_a_literal_prompt_and_resumes_by_id() {
+        let p = Profile::builtin("codex").expect("builtin codex profile");
+        let a = Assignment {
+            agent: "codex".into(),
+            args: vec!["--no-alt-screen".into()],
+            prompt: "-v review".into(),
+            ..Default::default()
+        };
+        let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+        assert_eq!(cmd, wrapped(&p, "codex '--no-alt-screen' -- '-v review'"));
+        assert!(first.is_none());
+
+        let (_, cmd, _) = build_command(&p, "saved-id", None, Some(&a), |_| true).unwrap();
+        assert_eq!(
+            cmd,
+            wrapped(&p, "codex resume 'saved-id' '--no-alt-screen'")
+        );
+        assert!(build_command(&p, "--last", None, Some(&a), |_| true).is_err());
     }
 
     #[test]

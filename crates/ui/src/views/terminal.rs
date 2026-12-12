@@ -166,7 +166,13 @@ fn group_tab<'a>(
         Some(v) => components::state_mark(v.state),
         None => space::horizontal().width(0).into(),
     };
-    let fg = if on { FG } else { FG_3 };
+    // a preview tab (the next rail click replaces it) has its name dimmed, as VS Code's italic
+    let preview = app.ws.is_preview(key);
+    let fg = match (on, preview) {
+        (true, false) => FG,
+        (true, true) => theme::FG_2,
+        (false, _) => FG_3,
+    };
     let mut r = row![mark, t(name, T_BODY, fg)]
         .spacing(SP2)
         .align_y(Alignment::Center);
@@ -195,7 +201,36 @@ fn group_tab<'a>(
         .style(move |_| surface(if on { accent } else { bg }, iced::Color::TRANSPARENT, 0.0));
     let body = container(iced::widget::stack![face, top])
         .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
-    iced::widget::mouse_area(body).on_press(select).into()
+    let tab = iced::widget::mouse_area(body)
+        .on_press(select)
+        .on_double_click(Msg::Pane(PaneMsg::PinTab(pane, i)))
+        .on_right_press(Msg::Pane(PaneMsg::TabMenu(Some((pane, i)))));
+    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(pane, i, preview));
+    crate::w::popover(tab, menu, Msg::Pane(PaneMsg::TabMenu(None)))
+}
+
+/// A tab's right-click menu: keep a preview, close it, the others, or the whole group.
+fn tab_menu<'a>(pane: iced::widget::pane_grid::Pane, i: usize, preview: bool) -> El<'a> {
+    let item = |l: &str, m: Msg| -> El<'a> {
+        components::area(
+            container(t(l.to_string(), T_BODY, FG)).padding([SP1, SP2]),
+            false,
+            m,
+        )
+        .width(Length::Fill)
+        .into()
+    };
+    let mut c = iced::widget::column![].width(192).spacing(1);
+    if preview {
+        c = c.push(item("Keep open", Msg::Pane(PaneMsg::PinTab(pane, i))));
+    }
+    c = c
+        .push(item(
+            "Close others",
+            Msg::Pane(PaneMsg::CloseOthers(pane, i)),
+        ))
+        .push(item("Close all", Msg::Pane(PaneMsg::CloseGroup(pane))));
+    components::boxed(c, OVERLAY, LINE, R_L).padding(SP1).into()
 }
 
 /// The row model of the session, None when no node lists it (yet).

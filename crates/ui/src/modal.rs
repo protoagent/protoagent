@@ -568,13 +568,14 @@ fn move_body<'a>(
     if let Some(e) = error {
         c = c.push(para(vec![(format!("Move failed: {e}"), FG)]));
     }
-    c.push(buttons(
-        "Cancel",
-        btn("Move", B::Primary, false, None, Msg::Noop)
-            .on_press_maybe(ok.then_some(submit))
-            .into(),
-    ))
-    .into()
+    c.push(hline())
+        .push(buttons(
+            "Cancel",
+            btn("Move", B::Primary, false, None, Msg::Noop)
+                .on_press_maybe(ok.then_some(submit))
+                .into(),
+        ))
+        .into()
 }
 
 fn trust_body<'a>(project: &ProjectKey, pipeline: &str, commands: &str) -> Element<'a, Msg> {
@@ -648,7 +649,12 @@ fn reject_body<'a>(project: &ProjectKey, run: &str, f: &Fields) -> Element<'a, M
 
 fn forget_body<'a>(project: &ProjectKey, name: &str) -> Element<'a, Msg> {
     column![
-        semi("Remove project?", T_TITLE, FG),
+        row![
+            components::icon(components::ICON_TRASH, 15.0, FG_2),
+            semi("Remove project?", T_TITLE, FG),
+        ]
+        .spacing(SP2)
+        .align_y(iced::Alignment::Center),
         para(vec![
             (name.to_string(), FG),
             (
@@ -657,6 +663,7 @@ fn forget_body<'a>(project: &ProjectKey, name: &str) -> Element<'a, Msg> {
                 FG_2
             ),
         ]),
+        hline(),
         buttons(
             "Cancel",
             btn(
@@ -998,23 +1005,46 @@ fn model_chips(
             }
             out
         }
+        AgentKind::Codex => pairs(&[
+            ("", "Default"),
+            ("gpt-5-codex", "GPT-5 Codex"),
+            ("gpt-5", "GPT-5"),
+        ]),
         AgentKind::Opencode | AgentKind::Generic => Vec::new(),
     }
 }
 
-/// Model, effort, permissions, sandbox, and custom `--agent`: the launch popover and role editor.
-fn agent_fields<'a>(
+/// One launch setting: its title, the options with the settings each one gives, and which one
+/// is on now.
+pub(crate) struct LaunchField {
+    pub title: &'static str,
+    pub opts: Vec<(String, crate::persist::LaunchOpts)>,
+    pub cur: usize,
+}
+
+/// Model, effort, permissions, sandbox, and custom `--agent` that `agent` takes.
+pub(crate) fn launch_fields(
     agent: &str,
     launch: &crate::persist::LaunchOpts,
     agy_models: &[(String, String)],
     custom_agents: &[String],
-    on: fn(crate::persist::LaunchOpts) -> Msg,
-    field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
-) -> Element<'a, Msg> {
-    use crate::persist::{AgentKind, Perm};
+) -> Vec<LaunchField> {
+    use crate::persist::{AgentKind, LaunchOpts, Perm};
     let kind = AgentKind::from_name(agent);
     let caps = kind.caps();
-    let chips = |opts: &[(&str, &str)], cur: &str, set| launch_chips(launch, opts, cur, set, on);
+    let field =
+        |title, opts: &[(&str, &str)], cur: &str, set: fn(&mut LaunchOpts, String)| LaunchField {
+            title,
+            opts: opts
+                .iter()
+                .map(|(val, label)| {
+                    let mut n = launch.clone();
+                    set(&mut n, (*val).to_string());
+                    ((*label).to_string(), n)
+                })
+                .collect(),
+            cur: opts.iter().position(|(v, _)| *v == cur).unwrap_or(0),
+        };
     let perm = match launch.perm {
         Perm::Ask => "ask",
         Perm::AcceptEdits => "edits",
@@ -1027,34 +1057,34 @@ fn agent_fields<'a>(
         }
         Perm::Bypass => "bypass",
     };
-    let mut c = column![].spacing(SP3);
+    let mut out = Vec::new();
     let models = model_chips(kind, agy_models);
     if caps.supports_model && !models.is_empty() {
         let refs: Vec<(&str, &str)> = models
             .iter()
             .map(|(v, l)| (v.as_str(), l.as_str()))
             .collect();
-        c = c.push(field(
-            "Model",
-            chips(&refs, &launch.model, |o, v| o.model = v),
-        ));
+        out.push(field("Model", &refs, &launch.model, |o, v| o.model = v));
     }
     if caps.supports_effort {
-        c = c.push(field(
-            "Effort",
-            chips(
-                &[
-                    ("", "Auto"),
-                    ("low", "Low"),
-                    ("medium", "Med"),
-                    ("high", "High"),
-                    ("xhigh", "XHigh"),
-                    ("max", "Max"),
-                ],
-                &launch.effort,
-                |o, v| o.effort = v,
-            ),
-        ));
+        let opts: &[(&str, &str)] = if kind == AgentKind::Codex {
+            &[
+                ("", "Auto"),
+                ("low", "Low"),
+                ("medium", "Med"),
+                ("high", "High"),
+            ]
+        } else {
+            &[
+                ("", "Auto"),
+                ("low", "Low"),
+                ("medium", "Med"),
+                ("high", "High"),
+                ("xhigh", "XHigh"),
+                ("max", "Max"),
+            ]
+        };
+        out.push(field("Effort", opts, &launch.effort, |o, v| o.effort = v));
     }
     if let Some(perms) = caps.permissions {
         let perm_opts: &[(&str, &str)] = if perms.auto_mode.is_some() {
@@ -1071,26 +1101,21 @@ fn agent_fields<'a>(
                 ("bypass", "⚠ Bypass"),
             ]
         };
-        c = c.push(field(
-            "Permissions",
-            chips(perm_opts, perm, |o, v| {
-                o.perm = match v.as_str() {
-                    "ask" => Perm::Ask,
-                    "edits" => Perm::AcceptEdits,
-                    "auto" => Perm::Auto,
-                    _ => Perm::Bypass,
-                }
-            }),
-        ));
+        out.push(field("Permissions", perm_opts, perm, |o, v| {
+            o.perm = match v.as_str() {
+                "ask" => Perm::Ask,
+                "edits" => Perm::AcceptEdits,
+                "auto" => Perm::Auto,
+                _ => Perm::Bypass,
+            }
+        }));
     }
     if caps.supports_sandbox {
-        c = c.push(field(
+        out.push(field(
             "Sandbox",
-            chips(
-                &[("off", "Off"), ("on", "Sandbox")],
-                if launch.sandbox { "on" } else { "off" },
-                |o, v| o.sandbox = v == "on",
-            ),
+            &[("off", "Off"), ("on", "Sandbox")],
+            if launch.sandbox { "on" } else { "off" },
+            |o, v| o.sandbox = v == "on",
         ));
     }
     if caps.supports_custom_agent && !custom_agents.is_empty() {
@@ -1098,10 +1123,32 @@ fn agent_fields<'a>(
         for name in custom_agents {
             opts.push((name.as_str(), name.as_str()));
         }
-        c = c.push(field(
+        out.push(field(
             "Agent profile",
-            chips(&opts, &launch.custom_agent, |o, v| o.custom_agent = v),
+            &opts,
+            &launch.custom_agent,
+            |o, v| o.custom_agent = v,
         ));
+    }
+    out
+}
+
+/// `launch_fields` as chips: the launch popover and role editor.
+fn agent_fields<'a>(
+    agent: &str,
+    launch: &crate::persist::LaunchOpts,
+    agy_models: &[(String, String)],
+    custom_agents: &[String],
+    on: fn(crate::persist::LaunchOpts) -> Msg,
+    field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
+) -> Element<'a, Msg> {
+    let mut c = column![].spacing(SP3);
+    for f in launch_fields(agent, launch, agy_models, custom_agents) {
+        let mut r = row![].spacing(SP1);
+        for (i, (label, n)) in f.opts.into_iter().enumerate() {
+            r = r.push(components::chip(&label, None, i == f.cur, on(n)));
+        }
+        c = c.push(field(f.title, r.wrap().vertical_spacing(SP1).into()));
     }
     c.into()
 }

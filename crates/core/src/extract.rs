@@ -940,13 +940,25 @@ impl Scan {
     fn end(&mut self, st: FileScan, answers: bool) {
         if let Some((text, at)) = st.last_text.filter(|_| answers) {
             self.answer(&text, &at);
+            self.shown(&st.shown, &at);
+        }
+    }
+
+    /// Images the agent looked at right before its answer: it showed them to the user.
+    fn shown(&mut self, files: &[String], ts: &str) {
+        for f in files {
+            self.add("file", format!("file://{f}"), f, ts, false);
         }
     }
 
     /// Lines of one file, in order; `st` carries over to the lines appended after them.
     fn lines(&mut self, data: &str, st: &mut FileScan, answers: bool) {
         let FileScan {
-            calls, last_text, ..
+            calls,
+            last_text,
+            shown,
+            shown_last,
+            ..
         } = st;
         for line in data.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -976,17 +988,31 @@ impl Scan {
                     Some("text") => {
                         if let Some((text, at)) = last_text.take().filter(|_| answers) {
                             self.answer(&text, &at);
+                            self.shown(shown, &at);
                         }
+                        shown.clear();
+                        *shown_last = false;
                     }
                     Some("tool_use") => {
                         *last_text = None;
                         let name = b["name"].as_str().unwrap_or_default();
                         let input = &b["input"];
-                        if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
-                            let f = input["file_path"].as_str();
-                            if let Some(f) = f.or(input["notebook_path"].as_str()) {
-                                self.add("file", format!("file://{f}"), f, ts, false);
+                        let image = input["file_path"]
+                            .as_str()
+                            .filter(|f| name == "Read" && IMAGE_EXT.iter().any(|e| f.ends_with(e)));
+                        if let Some(f) = image {
+                            if !*shown_last {
+                                shown.clear(); // a new run replaces the earlier one
                             }
+                            shown.push(f.to_string());
+                        }
+                        *shown_last = image.is_some();
+                        // a relative path is the session's cwd (`Path::join` keeps an absolute one)
+                        let cwd = std::path::Path::new(v["cwd"].as_str().unwrap_or_default());
+                        for f in file_args(name, input) {
+                            let p = cwd.join(f);
+                            let p = p.to_string_lossy();
+                            self.add("file", format!("file://{p}"), &p, ts, false);
                         }
                         // only what the result is read with: a shell command or a PR tool's
                         // arguments, not the whole input (a Write carries the file)
@@ -1023,6 +1049,30 @@ impl Scan {
     }
 }
 
+/// File endings `Read` shows as an image.
+const IMAGE_EXT: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
+
+/// Tools whose input names files the agent made or handed to the user, and the keys that
+/// hold them: a string path or an array of them. A new tool is one row.
+const FILE_ARGS: &[(&str, &str)] = &[
+    ("Write", "file_path"),
+    ("Edit", "file_path"),
+    ("MultiEdit", "file_path"),
+    ("NotebookEdit", "notebook_path"),
+    ("SendUserFile", "files"),
+];
+
+/// The file paths `input` of a call to `tool` names, per [`FILE_ARGS`].
+fn file_args<'a>(tool: &'a str, input: &'a serde_json::Value) -> impl Iterator<Item = &'a str> {
+    FILE_ARGS
+        .iter()
+        .filter(move |(t, _)| *t == tool)
+        .flat_map(move |(_, k)| match &input[*k] {
+            serde_json::Value::Array(a) => a.iter().filter_map(|f| f.as_str()).collect(),
+            f => f.as_str().into_iter().collect::<Vec<_>>(),
+        })
+}
+
 /// `tool_use` input fields read when the result comes (`Scan::shell`, `Scan::mcp`).
 const CALL_KEYS: [&str; 6] = [
     "command",
@@ -1042,6 +1092,10 @@ struct FileScan {
     agy_cmds: std::collections::VecDeque<String>,
     /// the agent's last text so far, ts: the answer if no tool call follows
     last_text: Option<(String, String)>,
+    /// images of the turn's last run of image `Read`s: shown to the user with the answer
+    shown: Vec<String>,
+    /// the last tool call was an image `Read`
+    shown_last: bool,
 }
 
 /// Transcript format parsed by [`Transcript`].
@@ -1126,6 +1180,10 @@ impl Scan {
                                 self.shell(&cmd, "", content, code != 0, &ts);
                                 continue;
                             }
+                        } else if content.contains("Tool is running as a background task")
+                            || content.contains("Encountered error in tool execution")
+                        {
+                            let _ = st.agy_cmds.pop_front();
                         }
                         self.pushed(content, &ts);
                     }
@@ -1343,6 +1401,55 @@ mod transcript_tests {
                     msg: String::new(),
                 }),
             ]
+        );
+    }
+
+    /// A file sent with SendUserFile is an artifact; a relative path is resolved against cwd.
+    #[test]
+    fn sent_files_are_artifacts() {
+        let f = std::env::temp_dir().join(format!("pa-send-{}.jsonl", std::process::id()));
+        let line = r#"{"type":"assistant","cwd":"/w","timestamp":"t","message":{"content":[{"type":"tool_use","id":"1","name":"SendUserFile","input":{"files":["/s/a.png","b.html"]}}]}}"#;
+        std::fs::write(&f, format!("{line}\n")).unwrap();
+        let urls: Vec<_> = transcript_artifacts(&f)
+            .into_iter()
+            .map(|a| a.url)
+            .collect();
+        let _ = std::fs::remove_file(&f);
+        assert!(urls.contains(&"file:///s/a.png".to_string()), "{urls:?}");
+        assert!(urls.contains(&"file:///w/b.html".to_string()), "{urls:?}");
+    }
+
+    /// Images `Read` in the last run before the answer are artifacts; an earlier run is not.
+    #[test]
+    fn images_read_before_the_answer_are_artifacts() {
+        let f = std::env::temp_dir().join(format!("pa-shown-{}.jsonl", std::process::id()));
+        let call = |name: &str, input: &str| {
+            format!(
+                r#"{{"type":"assistant","cwd":"/w","timestamp":"t","message":{{"content":[{{"type":"tool_use","id":"x","name":"{name}","input":{input}}}]}}}}"#
+            )
+        };
+        let read = |p: &str| call("Read", &format!(r#"{{"file_path":"{p}"}}"#));
+        let lines = [
+            r#"{"type":"user","timestamp":"t","message":{"content":"show it"}}"#.to_string(),
+            read("/s/old.png"),
+            call("Bash", r#"{"command":"true"}"#),
+            read("/s/a.png"),
+            read("/s/b.jpg"),
+            read("/s/notes.md"),
+            read("/s/c.png"),
+            call("Bash", r#"{"command":"xdg-open /s/c.png"}"#),
+            r#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"text","text":"done"}]}}"#.to_string(),
+        ];
+        std::fs::write(&f, lines.join("\n") + "\n").unwrap();
+        let urls: Vec<_> = transcript_artifacts(&f)
+            .into_iter()
+            .map(|a| a.url)
+            .collect();
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(
+            urls,
+            ["file:///s/c.png"],
+            "only the last run before the answer"
         );
     }
 

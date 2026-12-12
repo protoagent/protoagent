@@ -14,6 +14,12 @@ pub enum SessionMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// a single click on a row: the session in the focused group's preview tab, replacing
+    /// the one previewed there (`Workspace::preview`)
+    Preview {
+        project: ProjectKey,
+        session: SessionKey,
+    },
     /// open a session in a split beside the focused pane (a new tab when no tab is open)
     OpenBeside {
         project: ProjectKey,
@@ -120,6 +126,21 @@ pub enum SessionMsg {
     },
 }
 
+/// Hands the session's colour to its node; once it has it, the local copy goes.
+pub(crate) fn send_color(session: SessionKey, c: Option<u8>) -> Task<Msg> {
+    let d = Daemon::for_node(&session.node);
+    let id = session.id.clone();
+    perform(
+        move || d.with_conn(|conn| conn.set_color(&id, c)),
+        move |r| match r {
+            Ok(()) => Msg::Session(SessionMsg::ColorSaved(session, c)),
+            // an old daemon: the local copy stays
+            Err(e) if protoagent_protocol::is_unknown_request(&e) => Msg::Noop,
+            Err(e) => done(Err(e), None),
+        },
+    )
+}
+
 impl App {
     /// A click on a session: its terminal, or beside the focused pane while Shift is held.
     pub(crate) fn open_click(&self, project: ProjectKey, session: SessionKey) -> Msg {
@@ -130,7 +151,7 @@ impl App {
                 axis: pane_grid::Axis::Vertical,
             }
         } else {
-            SessionMsg::OpenTerminal { project, session }
+            SessionMsg::Preview { project, session }
         })
     }
 
@@ -193,6 +214,12 @@ impl App {
             } => {
                 self.pending_split = Some(axis);
                 self.handle(Msg::Session(SessionMsg::OpenTerminal { project, session }))
+            }
+            SessionMsg::Preview { project, session } => {
+                self.set_overlay(Overlay::Closed);
+                self.screen = Screen::Terminal;
+                self.ws.preview(&project, &session);
+                self.attached(project, session)
             }
             SessionMsg::OpenTerminal { project, session } => {
                 self.set_overlay(Overlay::Closed);
@@ -640,17 +667,7 @@ impl App {
                     None => self.rail.tab_colors.remove(&session.id),
                 };
                 self.rail.row_menu = None;
-                let d = Daemon::for_node(&session.node);
-                let id = session.id.clone();
-                perform(
-                    move || d.with_conn(|conn| conn.set_color(&id, c)),
-                    move |r| match r {
-                        Ok(()) => Msg::Session(SessionMsg::ColorSaved(session, c)),
-                        // an old daemon: the local copy stays
-                        Err(e) if protoagent_protocol::is_unknown_request(&e) => Msg::Noop,
-                        Err(e) => done(Err(e), None),
-                    },
-                )
+                send_color(session, c)
             }
             SessionMsg::ColorSaved(session, c) => {
                 // a later pick is still on its way: its own reply drops it

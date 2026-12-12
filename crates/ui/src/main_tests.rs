@@ -1030,9 +1030,71 @@ mod snapshots {
         assert!(app.rail.drag.sess.is_none());
     }
 
+    /// A rail click previews (dim name, replaced by the next click); the rail marks open
+    /// sessions with their group's number; a tab's right-click menu.
+    #[test]
+    fn terminal_preview() {
+        let mut app = live(Screen::Home);
+        let (p, s) = busiest(&app);
+        let others: Vec<SessionKey> = (app.states[&p].assignments.iter())
+            .map(|a| p.session(&a.id))
+            .filter(|k| *k != s)
+            .take(3)
+            .collect();
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: s.clone(),
+        }));
+        for k in [&others[0], &others[1]] {
+            let _ = app.handle(Msg::Session(SessionMsg::Preview {
+                project: p.clone(),
+                session: k.clone(),
+            }));
+        }
+        assert!(
+            app.ws.locate(&others[0]).is_none(),
+            "the second click replaced the first"
+        );
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p,
+            session: others[2].clone(),
+            axis: pane_grid::Axis::Vertical,
+        }));
+        for t in app.ws.terms.values_mut() {
+            t.conn = termworker::Conn::Connected;
+        }
+        let (pane, i) = app.ws.locate(&others[1]).expect("previewed");
+        let _ = app.handle(Msg::Pane(PaneMsg::TabMenu(Some((pane, i)))));
+        check("terminal-preview", &app);
+    }
+
     #[test]
     fn home_screen() {
         check("home", &live(Screen::Home));
+    }
+
+    /// The new-session dialog (Ctrl N): the project step, then the setup step of agy, whose
+    /// profile the fixture's machine lacks; codex is added the same way.
+    #[test]
+    fn new_session_dialog() {
+        let mut app = live(Screen::Home);
+        for st in app.states.values_mut() {
+            for name in ["agy", "codex"] {
+                st.profiles.push(data::ProfileInfo {
+                    name: name.into(),
+                    mem_max: None,
+                    detects: true,
+                    forks: false,
+                    pickable: true,
+                });
+            }
+        }
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::NewOpen));
+        check("new-session", &app);
+        app.new_agent = "agy".into();
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::NewSetup(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::Move(2)));
+        check("new-session-setup", &app);
     }
 
     /// The halt popover while sessions run.
@@ -1584,5 +1646,21 @@ mod snapshots {
         app.project_tab = ProjectTab::Pipelines;
         app.screen = Screen::Project(p);
         check("project-pipelines", &app);
+    }
+
+    /// The two-step Projects dialog (Ctrl Shift N): list step, then create-new step.
+    #[test]
+    fn projects_dialog() {
+        let mut app = live(Screen::Home);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsOpen));
+        check("projects", &app);
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsCreateStep(true)));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectParent(
+            "/home/mike/projects/mike".into(),
+        )));
+        let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectName(
+            "billing-service".into(),
+        )));
+        check("projects-create", &app);
     }
 }
