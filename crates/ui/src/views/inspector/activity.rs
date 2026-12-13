@@ -286,13 +286,13 @@ fn subagents(a: &Activity) -> Option<El<'_>> {
         if s.files > 0 {
             what.push(format!(
                 "{} +{} −{}",
-                n(s.files, "file", "files"),
+                count(s.files, "file", "files"),
                 s.added,
                 s.removed
             ));
         }
         if s.commands > 0 {
-            what.push(n(s.commands, "cmd", "cmds"));
+            what.push(count(s.commands, "cmd", "cmds"));
         }
         if s.failed > 0 {
             what.push(format!("{} failed", s.failed));
@@ -354,10 +354,6 @@ fn tokens(n: u64) -> String {
     }
 }
 
-fn n(k: usize, one: &str, many: &str) -> String {
-    format!("{k} {}", if k == 1 { one } else { many })
-}
-
 /// Per turn, newest first: only what changed, failed, asked or shipped; the rest as counts.
 fn digest<'a>(turns: &[&'a Turn]) -> El<'a> {
     let mut col = column![].spacing(SP3);
@@ -393,10 +389,10 @@ fn digest<'a>(turns: &[&'a Turn]) -> El<'a> {
         c = c.push(facts);
         let mut counts = vec![];
         if cmds > 0 {
-            counts.push(n(cmds, "command", "commands"));
+            counts.push(count(cmds, "command", "commands"));
         }
         if reads > 0 {
-            counts.push(n(reads, "read", "reads"));
+            counts.push(count(reads, "read", "reads"));
         }
         if !counts.is_empty() {
             c = c.push(t(counts.join(" · "), T_META, FG_3));
@@ -464,7 +460,7 @@ fn summary<'a>(a: &'a Activity, turns: &[&'a Turn]) -> Vec<El<'a>> {
     if !files.is_empty() {
         let (a, r) = files.iter().fold((0, 0), |(a, r), f| (a + f.1, r + f.2));
         let mut col = column![sec_head(
-            format!("Changed {}", n(files.len(), "file", "files")),
+            format!("Changed {}", count(files.len(), "file", "files")),
             Some(diff(a, r, false)),
         )]
         .spacing(SP_XS);
