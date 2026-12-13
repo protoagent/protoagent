@@ -852,6 +852,31 @@ fn large_text_body<'a>(
         .into()
 }
 
+fn code_editor_with_lsp(doc: &TextDoc) -> El<'_> {
+    let base = doc
+        .editor
+        .view()
+        .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
+    if doc.lsp_server.is_some()
+        && (doc.lsp_overlay.hover_visible || doc.lsp_overlay.completion_visible)
+    {
+        let overlay = iced_code_editor::view_lsp_overlay(
+            &doc.lsp_overlay,
+            &doc.editor,
+            &iced::Theme::Dark,
+            doc.editor.font_size(),
+            doc.editor.line_height(),
+            |m| Msg::Files(FilesMsg::Editor(EditorMsg::LspOverlay(m))),
+        );
+        iced::widget::stack![base, overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        base
+    }
+}
+
 fn text_doc_body<'a>(app: &'a App, doc: &'a TextDoc) -> El<'a> {
     if let Some(overlay) = &doc.diff_view {
         return diff_overlay_view(overlay);
@@ -863,14 +888,10 @@ fn text_doc_body<'a>(app: &'a App, doc: &'a TextDoc) -> El<'a> {
                 let left_p = (app.files.editor.md_split_ratio * 100.0).round() as u16;
                 let left_p = left_p.clamp(25, 75);
                 let right_p = 100 - left_p;
-                let left = container(
-                    doc.editor
-                        .view()
-                        .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
-                )
-                .width(Length::FillPortion(left_p))
-                .height(Length::Fill)
-                .clip(true);
+                let left = container(code_editor_with_lsp(doc))
+                    .width(Length::FillPortion(left_p))
+                    .height(Length::Fill)
+                    .clip(true);
                 let right = container(render_md_doc(doc))
                     .width(Length::FillPortion(right_p))
                     .height(Length::Fill)
@@ -880,26 +901,18 @@ fn text_doc_body<'a>(app: &'a App, doc: &'a TextDoc) -> El<'a> {
                     .height(Length::Fill)
                     .into()
             }
-            MdMode::Source => container(
-                doc.editor
-                    .view()
-                    .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
-            )
+            MdMode::Source => container(code_editor_with_lsp(doc))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .into(),
+        }
+    } else {
+        container(code_editor_with_lsp(doc))
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
-            .into(),
-        }
-    } else {
-        container(
-            doc.editor
-                .view()
-                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true)
-        .into()
+            .into()
     }
 }
 
@@ -1102,19 +1115,25 @@ fn editor_status_bar(tab: &OpenFileTab) -> El<'_> {
                     .push(mono(summary, T_CAP, FG));
             }
 
-            row![
-                left_row,
-                space::horizontal(),
-                vim_pill,
-                mono(doc.editor.syntax_name(), T_CAP, FG_2),
-                t("·", T_CAP, FG_3),
-                mono(format_size(doc.size), T_CAP, FG_3),
-                t("·", T_CAP, FG_3),
-                mono("UTF-8", T_CAP, FG_3),
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center)
-            .into()
+            let mut right_row = Row::new().spacing(SP2).align_y(Alignment::Center);
+            if let Some(srv) = doc.lsp_server {
+                right_row = right_row.push(
+                    boxed(mono(format!("LSP: {srv}"), T_CAP, FG_2), RAISED, LINE, R_S)
+                        .padding([1.0, SP1]),
+                );
+            }
+            right_row = right_row
+                .push(vim_pill)
+                .push(mono(doc.editor.syntax_name(), T_CAP, FG_2))
+                .push(t("·", T_CAP, FG_3))
+                .push(mono(format_size(doc.size), T_CAP, FG_3))
+                .push(t("·", T_CAP, FG_3))
+                .push(mono("UTF-8", T_CAP, FG_3));
+
+            row![left_row, space::horizontal(), right_row]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+                .into()
         }
         TabBody::LargeText { total_size, .. } => row![
             t("Read-only (paged)", T_CAP, FG_2),

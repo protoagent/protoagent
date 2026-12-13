@@ -17,6 +17,7 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Ctrl Shift F", "search across project files"),
     ("Ctrl G", "go to line in editor"),
     ("Shift Alt F", "format JSON / TOML in editor"),
+    ("Ctrl Space / F12", "LSP completions / go to definition (when LSP enabled)"),
     ("Ctrl B / Ctrl Shift E", "toggle file explorer sidebar"),
     ("Ctrl Shift M", "cycle Markdown Preview / Split / Source"),
     ("Ctrl W", "close active file tab in editor"),
@@ -438,6 +439,16 @@ impl App {
                 )));
             }
             if self.files.editor.has_editor_focus() {
+                if m.is_empty() && key == Key::Named(Named::F12) {
+                    return Task::done(Msg::Files(FilesMsg::Editor(
+                        crate::app::EditorMsg::LspGotoDefinition,
+                    )));
+                }
+                if cmd && !m.alt() && !m.shift() && key == Key::Named(Named::Space) {
+                    return Task::done(Msg::Files(FilesMsg::Editor(
+                        crate::app::EditorMsg::LspRequestCompletion,
+                    )));
+                }
                 if m.shift() && m.alt() && !cmd && is_ch("f") {
                     return Task::done(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Format)));
                 }

@@ -9,10 +9,14 @@
 //!   focus/tab switch, rename/delete tab sync, resizable splits, and dirty-close guards.
 
 use super::diff::{parse_unified_diff, unified_diff_rows, DiffOverlay};
+use super::lsp::{file_uri_to_path, LspHub};
 use super::validate::{format_config, validate_config};
 use super::*;
 use iced::widget::image::Handle as ImageHandle;
-use iced_code_editor::{CodeEditor, Diagnostic, IndentStyle, Message as CodeMsg, VirtualText};
+use iced_code_editor::{
+    CodeEditor, Diagnostic, IndentStyle, LspEvent, LspOverlayMessage, LspOverlayState,
+    Message as CodeMsg, VirtualText,
+};
 use protoagent_protocol::{FileEntry, GitFileDiffResult, GitLineKind, READ_CHUNK};
 use protoagent_ui_lib::components::markdown::toggle_task_in_source;
 use protoagent_ui_lib::components::MdDoc;
@@ -78,6 +82,10 @@ pub struct TextDoc {
     pub git_diff: Option<GitFileDiffResult>,
     /// Active inline diff overlay (conflict with disk or git diff vs `HEAD`).
     pub diff_view: Option<DiffOverlay>,
+    /// Attached local LSP server name (e.g. `"rust-analyzer"`), if active.
+    pub lsp_server: Option<&'static str>,
+    /// Hover tooltip & completion menu state for the attached local LSP server.
+    pub lsp_overlay: LspOverlayState,
 }
 
 impl std::fmt::Debug for TextDoc {
@@ -186,6 +194,8 @@ impl TextDoc {
             save_error: None,
             git_diff: None,
             diff_view: None,
+            lsp_server: None,
+            lsp_overlay: LspOverlayState::new(),
         }
     }
 
@@ -382,6 +392,8 @@ pub struct EditorTabs {
     pub confirm_close: Option<usize>,
     /// Confirmation guard when closing the entire `Files` workspace tab while tabs are dirty.
     pub confirm_close_all: bool,
+    /// Optional local-node LSP server manager (`prefs.editor.lsp_enabled`).
+    pub lsp: LspHub,
     ext_check_in_flight: bool,
     next_gen: u64,
 }
@@ -399,6 +411,7 @@ impl Default for EditorTabs {
             tab_menu: None,
             confirm_close: None,
             confirm_close_all: false,
+            lsp: LspHub::default(),
             ext_check_in_flight: false,
             next_gen: 1,
         }
@@ -723,6 +736,12 @@ pub enum EditorMsg {
     Event(CodeMsg),
     /// Reads the system clipboard and dispatches `CodeMsg::Paste` (used for non-Latin `Ctrl+V`).
     PasteClipboard,
+    /// Interaction with the local LSP hover / completion overlay.
+    LspOverlay(LspOverlayMessage),
+    /// Requests LSP completions at the cursor (`Ctrl+Space`).
+    LspRequestCompletion,
+    /// Requests LSP Go to Definition at the cursor (`F12`).
+    LspGotoDefinition,
     Save {
         force: bool,
     },
@@ -924,6 +943,7 @@ impl App {
                             doc.editor.request_focus();
                         }
                         self.files.editor.tabs[idx].body = TabBody::Text(Box::new(doc));
+                        self.attach_lsp_for_tab(idx);
                         let mut tasks = vec![
                             self.request_md_images(idx),
                             self.fetch_git_diff(key),
@@ -1134,6 +1154,74 @@ impl App {
                     _ => Task::none(),
                 }
             }
+            EditorMsg::LspOverlay(omsg) => {
+                let Some(idx) = self.files.editor.active else {
+                    return Task::none();
+                };
+                let mut insert_text: Option<String> = None;
+                if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                    match omsg {
+                        LspOverlayMessage::HoverEntered => {
+                            doc.lsp_overlay.hover_interactive = true;
+                        }
+                        LspOverlayMessage::HoverExited => {
+                            doc.lsp_overlay.clear_hover();
+                        }
+                        LspOverlayMessage::CompletionClosed => {
+                            doc.lsp_overlay.clear_completions();
+                        }
+                        LspOverlayMessage::CompletionNavigateUp => {
+                            doc.lsp_overlay.navigate(-1);
+                        }
+                        LspOverlayMessage::CompletionNavigateDown => {
+                            doc.lsp_overlay.navigate(1);
+                        }
+                        LspOverlayMessage::CompletionSelected(i) => {
+                            if let Some(item) = doc.lsp_overlay.completion_items.get(i).cloned() {
+                                insert_text = Some(item);
+                            }
+                            doc.lsp_overlay.clear_completions();
+                        }
+                        LspOverlayMessage::CompletionConfirm => {
+                            if let Some(item) = doc.lsp_overlay.selected_item().map(str::to_string)
+                            {
+                                insert_text = Some(item);
+                            }
+                            doc.lsp_overlay.clear_completions();
+                        }
+                    }
+                }
+                if let Some(text) = insert_text {
+                    return self.handle_editor(EditorMsg::Event(CodeMsg::Paste(text)));
+                }
+                Task::none()
+            }
+            EditorMsg::LspRequestCompletion => {
+                if let Some(doc) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                {
+                    if doc.lsp_server.is_some() {
+                        doc.editor.lsp_request_completion();
+                    }
+                }
+                self.pump_lsp_events()
+            }
+            EditorMsg::LspGotoDefinition => {
+                if let Some(doc) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                {
+                    if doc.lsp_server.is_some() {
+                        doc.editor.lsp_request_definition();
+                    }
+                }
+                self.pump_lsp_events()
+            }
             EditorMsg::Event(ev) => {
                 if matches!(ev, CodeMsg::WriteRequested) {
                     return self.save_active_tab(false, false);
@@ -1165,6 +1253,12 @@ impl App {
                 if let Some(TabBody::Text(doc)) =
                     self.files.editor.tabs.get_mut(idx).map(|t| &mut t.body)
                 {
+                    if let CodeMsg::MouseHover(pt) = ev {
+                        if doc.lsp_server.is_some() {
+                            doc.lsp_overlay.set_hover_position(pt);
+                            doc.editor.lsp_request_hover_at(pt);
+                        }
+                    }
                     tasks.push(
                         doc.editor
                             .update(&ev)
@@ -1205,6 +1299,9 @@ impl App {
                 if need_md_images {
                     tasks.push(self.request_md_images(idx));
                 }
+                if self.prefs.editor.lsp_enabled {
+                    tasks.push(self.pump_lsp_events());
+                }
                 Task::batch(tasks)
             }
             EditorMsg::Save { force } => self.save_active_tab(force, false),
@@ -1228,6 +1325,9 @@ impl App {
                             doc.mtime_ms = Some(entry.mtime_ms);
                             doc.size = entry.size;
                             doc.editor.mark_saved();
+                            if doc.lsp_server.is_some() {
+                                doc.editor.lsp_did_save();
+                            }
                         }
                         self.push_event(&format!("saved {name}"), None);
                         if close_after {
@@ -1726,13 +1826,144 @@ impl App {
         }
     }
 
-    /// Applies live [`crate::persist::EditorPrefs`] changes to every open `CodeEditor` tab.
+    /// Applies live [`crate::persist::EditorPrefs`] changes to every open `CodeEditor` tab,
+    /// attaching or detaching optional local LSP servers when `lsp_enabled` changes.
     pub(crate) fn apply_editor_prefs(&mut self) {
+        let lsp_on = self.prefs.editor.lsp_enabled;
         for tab in &mut self.files.editor.tabs {
             if let TabBody::Text(doc) = &mut tab.body {
                 doc.apply_prefs(&self.prefs.editor);
+                if !lsp_on && doc.lsp_server.is_some() {
+                    doc.editor.detach_lsp();
+                    doc.lsp_server = None;
+                    doc.lsp_overlay.clear_hover();
+                    doc.lsp_overlay.clear_completions();
+                }
             }
         }
+        if !lsp_on {
+            self.files.editor.lsp.shutdown_all();
+        } else {
+            let n = self.files.editor.tabs.len();
+            for i in 0..n {
+                self.attach_lsp_for_tab(i);
+            }
+        }
+    }
+
+    /// Attaches a local LSP process to tab `idx` when `prefs.editor.lsp_enabled` is on and the
+    /// file lives on the local node with a supported language server installed.
+    fn attach_lsp_for_tab(&mut self, idx: usize) {
+        if !self.prefs.editor.lsp_enabled {
+            return;
+        }
+        let Some(tab) = self.files.editor.tabs.get(idx) else {
+            return;
+        };
+        if !tab.key.node.is_local() {
+            return;
+        }
+        let already = tab.text_doc().is_some_and(|d| d.lsp_server.is_some());
+        if already || !matches!(tab.body, TabBody::Text(_)) {
+            return;
+        }
+        let path = tab.key.path.clone();
+        let root = self.files.model.root.clone();
+        if let Some((client, doc_info, server_key)) =
+            self.files.editor.lsp.ensure_for_file(&root, &path)
+        {
+            if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                doc.editor.set_lsp_enabled(true);
+                doc.editor.attach_lsp(client, doc_info);
+                doc.lsp_server = Some(server_key);
+            }
+        }
+    }
+
+    /// Drains non-blocking `LspEvent` notifications from all running local LSP servers.
+    pub(crate) fn pump_lsp_events(&mut self) -> Task<Msg> {
+        let events = self.files.editor.lsp.drain_events();
+        if events.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for ev in events {
+            match ev {
+                LspEvent::Diagnostics { uri, diagnostics } => {
+                    if let Some(path) = file_uri_to_path(&uri) {
+                        let key = FileTabKey {
+                            node: NodeId::local(),
+                            path: path.clone(),
+                        };
+                        if let Some(idx) = self.files.editor.find_tab(&key) {
+                            if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                                let mut merged = validate_config(&path, &doc.editor.content());
+                                merged.extend(diagnostics);
+                                doc.editor.set_diagnostics(merged.clone());
+                                doc.diagnostics = merged;
+                            }
+                        }
+                    }
+                }
+                LspEvent::Hover { text } => {
+                    if let Some(doc) = self
+                        .files
+                        .editor
+                        .active_tab_mut()
+                        .and_then(OpenFileTab::text_doc_mut)
+                    {
+                        if text.trim().is_empty() {
+                            doc.lsp_overlay.clear_hover();
+                        } else {
+                            doc.lsp_overlay.show_hover(text);
+                        }
+                    }
+                }
+                LspEvent::Completion { items } => {
+                    if let Some(doc) = self
+                        .files
+                        .editor
+                        .active_tab_mut()
+                        .and_then(OpenFileTab::text_doc_mut)
+                    {
+                        if items.is_empty() {
+                            doc.lsp_overlay.clear_completions();
+                        } else {
+                            let (line, col) = doc.editor.cursor_position();
+                            let x = 64.0 + (col as f32) * doc.editor.char_width();
+                            let y = ((line + 1) as f32) * doc.editor.line_height()
+                                - doc.editor.viewport_scroll();
+                            doc.lsp_overlay
+                                .set_completions(items, iced::Point::new(x.max(48.0), y.max(24.0)));
+                        }
+                    }
+                }
+                LspEvent::Definition { uri, range } => {
+                    if let Some(path) = file_uri_to_path(&uri) {
+                        tasks.push(self.open_file_at_line(
+                            path,
+                            range.start.line as usize,
+                            range.start.character as usize,
+                        ));
+                    }
+                }
+                LspEvent::Formatting { uri, edits } => {
+                    if let Some(path) = file_uri_to_path(&uri) {
+                        let key = FileTabKey {
+                            node: NodeId::local(),
+                            path,
+                        };
+                        if let Some(idx) = self.files.editor.find_tab(&key) {
+                            if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                                doc.editor.apply_lsp_text_edits(&edits);
+                            }
+                        }
+                    }
+                }
+                LspEvent::Progress { .. } | LspEvent::Log { .. } => {}
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// Restores previously open file tabs from `ui.json` without hijacking the active screen.

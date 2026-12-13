@@ -1934,6 +1934,7 @@ dependencies = [
  "iced_font_awesome",
  "regex",
  "rust-i18n",
+ "serde_json",
  "syntect",
  "two-face 0.5.3+bat-0.27.0",
  "unicode-width",

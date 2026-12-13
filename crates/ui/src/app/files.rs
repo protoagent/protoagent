@@ -29,6 +29,7 @@ mod diff;
 mod editor;
 mod handler;
 mod helpers;
+mod lsp;
 mod state;
 mod validate;
 pub use diff::*;

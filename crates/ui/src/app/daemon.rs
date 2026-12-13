@@ -187,6 +187,9 @@ impl App {
                     && self.ws.shown().any(|k| k.is_files())
                 {
                     tasks.push(self.check_active_tab_external());
+                    if self.prefs.editor.lsp_enabled {
+                        tasks.push(self.pump_lsp_events());
+                    }
                 }
                 Task::batch(tasks)
             }

@@ -22,7 +22,7 @@ protoagent-core = { path = "../core", features = ["sqlite"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced", "svg", "image", "markdown"] }
-iced-code-editor = { version = "0.7", features = ["two-face"] }
+iced-code-editor = { version = "0.7", features = ["two-face", "lsp-process"] }
 pulldown-cmark = { version = "0.12", default-features = false }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
