@@ -526,39 +526,34 @@ mod tests {
     /// Views take colours and text sizes from this module only.
     #[test]
     fn views_have_no_colour_or_text_size_literals() {
-        let views = [
-            ("header.rs", include_str!("views/header.rs")),
-            ("files_editor.rs", include_str!("views/files_editor.rs")),
-            ("history.rs", include_str!("views/history.rs")),
-            ("home.rs", include_str!("views/home.rs")),
-            (
-                "inspector/artifacts.rs",
-                include_str!("views/inspector/artifacts.rs"),
-            ),
-            (
-                "inspector/error.rs",
-                include_str!("views/inspector/error.rs"),
-            ),
-            (
-                "inspector/activity.rs",
-                include_str!("views/inspector/activity.rs"),
-            ),
-            ("inspector/mod.rs", include_str!("views/inspector/mod.rs")),
-            ("inspector/prs.rs", include_str!("views/inspector/prs.rs")),
-            (
-                "inspector/resources.rs",
-                include_str!("views/inspector/resources.rs"),
-            ),
-            ("mod.rs", include_str!("views/mod.rs")),
-            ("project.rs", include_str!("views/project.rs")),
-            ("rail.rs", include_str!("views/rail.rs")),
-            ("terminal.rs", include_str!("views/terminal.rs")),
-            ("../modal.rs", include_str!("modal.rs")),
-            ("../modal/launch.rs", include_str!("modal/launch.rs")),
-            ("../modal/project.rs", include_str!("modal/project.rs")),
-            ("../modal/session.rs", include_str!("modal/session.rs")),
-            ("../palette.rs", include_str!("palette.rs")),
-        ];
+        // every view file, found by walking the tree: a module split into files stays audited
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![];
+        rs_files(&src.join("views"), &mut files);
+        rs_files(&src.join("modal"), &mut files);
+        files.push(src.join("modal.rs"));
+        files.push(src.join("palette.rs"));
+        // colours that are not design tokens by nature: a terminal's own palette (the peek
+        // renders it) and a translucent tint of a token
+        let exempt = ["views/queue.rs", "views/inspector/preview.rs"];
+        let views: Vec<(String, String)> = (files.into_iter())
+            .map(|p| {
+                let rel = (p.strip_prefix(&src).expect("file is under src"))
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (
+                    rel,
+                    std::fs::read_to_string(&p).expect("source is readable"),
+                )
+            })
+            .filter(|(rel, _)| !rel.ends_with("_tests.rs") && !exempt.contains(&rel.as_str()))
+            .collect();
+        assert!(
+            views
+                .iter()
+                .any(|(rel, _)| rel == "views/files_editor/body.rs"),
+            "the walk finds files in view subdirectories"
+        );
         let banned = [
             "Color::from_",
             "Color::new(",
@@ -567,12 +562,16 @@ mod tests {
             "Color {",
             ".size(1",
         ];
-        for (file, src) in views {
-            for (n, line) in src.lines().enumerate() {
+        let mut bad = vec![];
+        for (file, text) in &views {
+            for (n, line) in text.lines().enumerate() {
                 for b in banned {
-                    assert!(!line.contains(b), "views/{file}:{}: literal `{b}`", n + 1);
+                    if line.contains(b) {
+                        bad.push(format!("{file}:{}: literal `{b}`", n + 1));
+                    }
                 }
             }
         }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
