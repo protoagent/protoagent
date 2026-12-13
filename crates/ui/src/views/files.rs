@@ -7,8 +7,8 @@ use crate::app::{EditorDivider, EditorMsg, FileDrag, FilesMsg, InlineAction, Thu
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, semi, surface, t, vline, Kind, ICON_CLOSE, ICON_COPY,
     ICON_EDIT, ICON_EYE, ICON_FILE, ICON_FILE_ARCHIVE, ICON_FILE_CODE, ICON_FILE_IMAGE,
-    ICON_FOLDER, ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS,
-    ICON_VIEW_GRID, ICON_VIEW_TABLE, ICON_VIEW_TREE,
+    ICON_FOLDER, ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SEARCH, ICON_SYMLINK, ICON_UP,
+    ICON_VIEW_COLS, ICON_VIEW_GRID, ICON_VIEW_TABLE, ICON_VIEW_TREE,
 };
 use iced::widget::{button, column, container, mouse_area, scrollable, text_input, Column, Row};
 use iced::{Alignment, Length};
@@ -46,6 +46,9 @@ pub(super) fn panel(app: &App) -> El<'_> {
 }
 
 fn browser_column(app: &App, width: Length) -> El<'_> {
+    if app.files.search.open {
+        return search_sidebar(app, width);
+    }
     let f = &app.files;
     let m = &f.model;
     let header_bar = toolbar(app);
@@ -165,6 +168,11 @@ fn toolbar(app: &App) -> El<'_> {
             .push(mode_btn(ViewMode::Columns, ICON_VIEW_COLS));
     }
     bar = bar
+        .push(icon_btn(
+            ICON_SEARCH,
+            Kind::Quiet,
+            Msg::Files(FilesMsg::OpenProjectSearch),
+        ))
         .push(icon_btn(
             ICON_EDIT,
             Kind::Quiet,
@@ -1081,6 +1089,146 @@ pub(crate) fn file_drag_ghost(app: &App) -> El<'_> {
         .y(at.y + SP3)
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+}
+
+fn search_sidebar(app: &App, width: Length) -> El<'_> {
+    let s = &app.files.search;
+    let root = app.files.model.root.trim_end_matches('/');
+
+    let head = container(
+        row![
+            icon(ICON_SEARCH, 14.0, FG_2),
+            semi("Search", T_BODY, FG),
+            space::horizontal(),
+            icon_btn(
+                ICON_CLOSE,
+                Kind::Quiet,
+                Msg::Files(FilesMsg::CloseProjectSearch),
+            ),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2])
+    .height(34.0)
+    .align_y(Alignment::Center);
+
+    let input = text_input("Search in project…", &s.query)
+        .id(s.input_id.clone())
+        .size(T_META)
+        .padding([SP1, SP2])
+        .on_input(|q| Msg::Files(FilesMsg::SearchQuery(q)))
+        .on_submit(Msg::Files(FilesMsg::SearchSubmit));
+
+    let case_btn = btn(
+        "Aa",
+        if s.case_sensitive {
+            Kind::Primary
+        } else {
+            Kind::Quiet
+        },
+        false,
+        None,
+        Msg::Files(FilesMsg::SearchToggleCase),
+    );
+    let controls = container(
+        row![input, case_btn]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2]);
+
+    let mut summary_text = if s.loading {
+        "Searching…".to_string()
+    } else if let Some(err) = &s.error {
+        format!("Error: {err}")
+    } else if s.query.trim().is_empty() {
+        format!("Root: {}", super::tilde(root))
+    } else {
+        let mut files_count = 0usize;
+        let mut prev_path = "";
+        for m in &s.matches {
+            if m.path != prev_path {
+                files_count += 1;
+                prev_path = &m.path;
+            }
+        }
+        if s.truncated {
+            format!("{}+ matches in {files_count} files", s.matches.len())
+        } else {
+            format!("{} matches in {files_count} files", s.matches.len())
+        }
+    };
+    if summary_text.len() > 80 {
+        summary_text = super::short(&summary_text, 80);
+    }
+    let summary = container(t(summary_text, T_CAP, FG_3)).padding([2.0, SP2]);
+
+    let mut list = Column::new().spacing(1).padding(SP1);
+    let mut last_file: Option<&str> = None;
+    for m in &s.matches {
+        if last_file != Some(m.path.as_str()) {
+            last_file = Some(m.path.as_str());
+            let rel = m
+                .path
+                .strip_prefix(root)
+                .map(|r| r.trim_start_matches('/'))
+                .unwrap_or(&m.path);
+            list = list.push(
+                container(
+                    row![
+                        icon(ICON_FILE_CODE, 12.0, FG_3),
+                        components::fit(rel.to_string(), T_CAP, FG_2, MONO),
+                    ]
+                    .spacing(SP1)
+                    .align_y(Alignment::Center),
+                )
+                .padding([SP1, SP1]),
+            );
+        }
+        let path = m.path.clone();
+        let line = m.line.saturating_sub(1) as usize;
+        let col = m.col as usize;
+        let row_el = button(
+            row![
+                mono(format!("{:>4}", m.line), T_CAP, FG_3),
+                components::fit(m.text.trim().to_string(), T_META, FG, MONO),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([3.0, SP2])
+        .style(|_, st| button::Style {
+            background: Some(
+                if matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                    RAISED
+                } else {
+                    CANVAS
+                }
+                .into(),
+            ),
+            border: edge(CANVAS, R_S),
+            ..Default::default()
+        })
+        .on_press(Msg::Files(FilesMsg::Editor(EditorMsg::OpenAtLine {
+            path,
+            line,
+            col,
+        })));
+        list = list.push(row_el);
+    }
+
+    let body = scrollable(list)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    container(column![head, hline(), controls, summary, hline(), body])
+        .width(width)
+        .height(Length::Fill)
+        .clip(true)
+        .style(|_| surface(CANVAS, CANVAS, 0.0))
         .into()
 }
 

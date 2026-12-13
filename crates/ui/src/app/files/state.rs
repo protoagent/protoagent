@@ -136,6 +136,45 @@ impl FileDrag {
     }
 }
 
+/// Cached recursive project file list for project-wide Quick Open (`Ctrl+P`).
+#[derive(Debug, Clone)]
+pub struct ProjectFileIndex {
+    pub node: NodeId,
+    pub root: String,
+    pub files: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Sidebar project-wide text search (`Ctrl+Shift+F`) backed by `Request::SearchFiles`.
+#[derive(Debug, Clone)]
+pub struct ProjectSearch {
+    pub open: bool,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub loading: bool,
+    pub matches: Vec<protoagent_protocol::FileSearchMatch>,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub gen: u64,
+    pub input_id: iced::widget::Id,
+}
+
+impl Default for ProjectSearch {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            case_sensitive: false,
+            loading: false,
+            matches: Vec::new(),
+            truncated: false,
+            error: None,
+            gen: 0,
+            input_id: iced::widget::Id::unique(),
+        }
+    }
+}
+
 /// Complete file browser UI state owned by [`App`].
 #[derive(Debug)]
 pub struct FilesUi {
@@ -151,6 +190,11 @@ pub struct FilesUi {
     pub inline: Option<InlineAction>,
     /// Open file tabs, code editor, Markdown preview, and divider drag state.
     pub editor: EditorTabs,
+    /// Cached recursive project files for Quick Open.
+    pub project_files: Option<ProjectFileIndex>,
+    pub project_files_loading: bool,
+    /// Project-wide full-text search state (`Ctrl+Shift+F`).
+    pub search: ProjectSearch,
     pub(super) last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -166,6 +210,9 @@ impl Default for FilesUi {
             preview: None,
             inline: None,
             editor: EditorTabs::default(),
+            project_files: None,
+            project_files_loading: false,
+            search: ProjectSearch::default(),
             last_click: None,
         }
     }
@@ -214,6 +261,21 @@ pub enum FilesMsg {
         effect: MutationEffect,
     },
     FileCreated(Result<String, String>),
+    /// Opens the project-wide text search sidebar (`Ctrl+Shift+F`).
+    OpenProjectSearch,
+    CloseProjectSearch,
+    SearchQuery(String),
+    SearchToggleCase,
+    SearchSubmit,
+    SearchLoaded {
+        gen: u64,
+        res: Result<protoagent_protocol::SearchFilesResult, String>,
+    },
+    ProjectFilesLoaded {
+        node: NodeId,
+        root: String,
+        res: Result<protoagent_protocol::FindFilesResult, String>,
+    },
     Editor(EditorMsg),
     Loaded {
         node: NodeId,

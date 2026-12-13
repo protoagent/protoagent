@@ -14,6 +14,7 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Esc", "close palette / dialog"),
     ("Ctrl S", "save active file in editor"),
     ("Ctrl F / H", "find / replace in editor"),
+    ("Ctrl Shift F", "search across project files"),
     ("Ctrl G", "go to line in editor"),
     ("Ctrl W", "close active file tab in editor"),
 ];
@@ -396,6 +397,19 @@ impl App {
         }
         if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
             return Task::done(Msg::Files(FilesMsg::CancelDrag));
+        }
+        // Global project text search (Ctrl+Shift+F / Cmd+Shift+F) when no modal/palette is open
+        let cmd_shift = (m.command() || m.control()) && m.shift() && !m.alt();
+        if self.modal.is_none()
+            && !self.palette.open
+            && self.fl.dialog.is_none()
+            && cmd_shift
+            && [Some(&key), latin.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case("f")))
+        {
+            return Task::done(Msg::Files(FilesMsg::OpenProjectSearch));
         }
         // the file browser's tab, focused, owns navigation keys (unless its code editor owns them)
         let files_on = self.ws.focused_key().is_some_and(|k| k.is_files());

@@ -469,6 +469,81 @@ impl App {
                     Task::none()
                 }
             },
+            FilesMsg::OpenProjectSearch => {
+                let mut tasks = Vec::new();
+                let files = SessionKey::files();
+                if self.screen != crate::Screen::Terminal
+                    || self.ws.focused_key() != Some(&files)
+                {
+                    let (node, path) = self.default_files_root();
+                    tasks.push(self.open_files_at(node, path));
+                }
+                self.files.editor.blur_active();
+                self.files.editor.sidebar_open = true;
+                self.files.search.open = true;
+                tasks.push(iced::widget::operation::focus(
+                    self.files.search.input_id.clone(),
+                ));
+                Task::batch(tasks)
+            }
+            FilesMsg::CloseProjectSearch => {
+                self.files.search.open = false;
+                Task::none()
+            }
+            FilesMsg::SearchQuery(q) => {
+                self.files.search.query = q;
+                if self.files.search.query.trim().len() >= 2
+                    || self.files.search.query.trim().is_empty()
+                {
+                    self.run_project_search()
+                } else {
+                    Task::none()
+                }
+            }
+            FilesMsg::SearchToggleCase => {
+                self.files.search.case_sensitive = !self.files.search.case_sensitive;
+                if !self.files.search.query.trim().is_empty() {
+                    self.run_project_search()
+                } else {
+                    Task::none()
+                }
+            }
+            FilesMsg::SearchSubmit => self.run_project_search(),
+            FilesMsg::SearchLoaded { gen, res } => {
+                if gen != self.files.search.gen {
+                    return Task::none();
+                }
+                self.files.search.loading = false;
+                match res {
+                    Ok(r) => {
+                        self.files.search.matches = r.matches;
+                        self.files.search.truncated = r.truncated;
+                        self.files.search.error = None;
+                    }
+                    Err(e) => {
+                        self.files.search.matches.clear();
+                        self.files.search.truncated = false;
+                        self.files.search.error = Some(e);
+                    }
+                }
+                Task::none()
+            }
+            FilesMsg::ProjectFilesLoaded { node, root, res } => {
+                self.files.project_files_loading = false;
+                if let Ok(r) = res {
+                    self.files.project_files = Some(ProjectFileIndex {
+                        node,
+                        root,
+                        files: r.files,
+                        truncated: r.truncated,
+                    });
+                    if self.palette.open {
+                        let items = self.palette_items();
+                        self.palette.update_items(&items);
+                    }
+                }
+                Task::none()
+            }
             FilesMsg::Editor(em) => self.handle_editor(em),
             FilesMsg::Loaded {
                 node,

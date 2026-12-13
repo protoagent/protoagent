@@ -18,7 +18,11 @@ impl App {
         match msg {
             PaletteMsg::Open => {
                 self.palette.open(&self.palette_items());
-                iced::widget::operation::focus(palette::INPUT_ID)
+                let (node, root) = self.default_files_root();
+                Task::batch([
+                    iced::widget::operation::focus(palette::INPUT_ID),
+                    self.ensure_project_files(node, root),
+                ])
             }
             PaletteMsg::Close => {
                 self.palette.close();
@@ -73,7 +77,8 @@ impl App {
         items
     }
 
-    /// Quick Open entries for open file tabs and cached entries in the current browser directory.
+    /// Quick Open entries for open file tabs, recursive project files (when indexed), and
+    /// fallback cached entries in the current browser directory.
     fn palette_files(&self, items: &mut Vec<palette::Item>) {
         use std::collections::HashSet;
         let mut seen = HashSet::new();
@@ -89,6 +94,43 @@ impl App {
                 ),
                 msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::SelectTab(idx))),
             });
+        }
+        items.push(palette::Item {
+            section: "Files",
+            label: "Search in project files (Ctrl+Shift+F)".into(),
+            msg: Msg::Files(FilesMsg::OpenProjectSearch),
+        });
+        if let Some(index) = &self.files.project_files {
+            let q = self.palette.query.trim().to_lowercase();
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            let mut added = 0usize;
+            for rel in &index.files {
+                if !tokens.is_empty() {
+                    let rl = rel.to_lowercase();
+                    if !tokens.iter().all(|tok| rl.contains(tok)) {
+                        continue;
+                    }
+                }
+                let full = format!("{}/{}", index.root.trim_end_matches('/'), rel);
+                if !seen.insert(full.clone()) {
+                    continue;
+                }
+                items.push(palette::Item {
+                    section: "Files",
+                    label: format!("File: {rel}"),
+                    msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Open {
+                        path: full,
+                        edit: false,
+                    })),
+                });
+                added += 1;
+                if added >= 80 {
+                    break;
+                }
+            }
+            if added > 0 {
+                return;
+            }
         }
         let cwd = &self.files.model.cwd;
         for entry in self.files.model.visible_entries(cwd).into_iter().take(60) {

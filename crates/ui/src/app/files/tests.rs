@@ -336,3 +336,73 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
     assert!(!doc.saving);
     assert!(doc.save_error.is_some());
 }
+
+#[test]
+fn project_quick_open_and_global_search_jump_to_line() {
+    use protoagent_protocol::{FileSearchMatch, FindFilesResult, SearchFilesResult};
+
+    let mut app = App::default();
+    let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
+        node: NodeId::local(),
+        root: "/proj".into(),
+        res: Ok(FindFilesResult {
+            root: "/proj".into(),
+            files: vec!["src/main.rs".into(), "crates/ui/src/app.rs".into()],
+            truncated: false,
+        }),
+    });
+
+    app.palette.query = "ui app".into();
+    let items = app.palette_items();
+    assert!(items
+        .iter()
+        .any(|i| i.section == "Files" && i.label == "File: crates/ui/src/app.rs"));
+    assert!(!items
+        .iter()
+        .any(|i| i.section == "Files" && i.label == "File: src/main.rs"));
+
+    // Open project search & deliver hits
+    let _ = app.handle_files(FilesMsg::OpenProjectSearch);
+    assert!(app.files.search.open);
+    let gen = app.files.search.gen;
+    let _ = app.handle_files(FilesMsg::SearchLoaded {
+        gen,
+        res: Ok(SearchFilesResult {
+            matches: vec![FileSearchMatch {
+                path: "/proj/src/main.rs".into(),
+                line: 3,
+                col: 4,
+                offset: 20,
+                text: "    let target = 42;".into(),
+            }],
+            truncated: false,
+        }),
+    });
+    assert_eq!(app.files.search.matches.len(), 1);
+
+    // OpenAtLine sets pending_jump until Loaded completes, then moves cursor to (line, col)
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenAtLine {
+        path: "/proj/src/main.rs".into(),
+        line: 2,
+        col: 4,
+    }));
+    let tab = app.files.editor.active_tab().unwrap();
+    assert_eq!(tab.pending_jump, Some((2, 4)));
+    let key = tab.key.clone();
+    let tgen = tab.gen;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen: tgen,
+        edit: true,
+        res: Ok(LoadedFile::Text {
+            text: "fn a() {}\nfn b() {}\n    let target = 42;\n".into(),
+            mtime_ms: Some(1),
+            size: 42,
+            can_write: true,
+        }),
+    }));
+    let tab = app.files.editor.active_tab().unwrap();
+    assert_eq!(tab.pending_jump, None);
+    let (ln, col) = tab.text_doc().unwrap().editor.cursor_position();
+    assert_eq!((ln, col), (2, 4));
+}

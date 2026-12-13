@@ -260,6 +260,8 @@ pub struct OpenFileTab {
     pub name: String,
     pub gen: LoadGen,
     pub body: TabBody,
+    /// Deferred `(0-based line, 0-based col)` jump applied as soon as the file finishes loading.
+    pub pending_jump: Option<(usize, usize)>,
 }
 
 impl OpenFileTab {
@@ -540,6 +542,12 @@ pub enum EditorMsg {
         path: String,
         edit: bool,
     },
+    /// Opens `path` and jumps cursor to 0-based `(line, col)`.
+    OpenAtLine {
+        path: String,
+        line: usize,
+        col: usize,
+    },
     /// Explicitly opens `path` with the OS default application (or remote download).
     OpenExternal(String),
     SelectTab(usize),
@@ -617,6 +625,9 @@ impl App {
     pub(crate) fn handle_editor(&mut self, msg: EditorMsg) -> Task<Msg> {
         match msg {
             EditorMsg::Open { path, edit } => self.open_file_in_editor(path, edit),
+            EditorMsg::OpenAtLine { path, line, col } => {
+                self.open_file_at_line(path, line, col)
+            }
             EditorMsg::OpenExternal(path) => self.open_file_externally(path),
             EditorMsg::SelectTab(idx) => {
                 if idx < self.files.editor.tabs.len() {
@@ -732,10 +743,24 @@ impl App {
                             doc.editor.request_focus();
                         }
                         self.files.editor.tabs[idx].body = TabBody::Text(Box::new(doc));
-                        return Task::batch([
+                        let mut tasks = vec![
                             self.request_md_images(idx),
                             self.fetch_git_diff(key),
-                        ]);
+                        ];
+                        if let Some((line, col)) = self.files.editor.tabs[idx].pending_jump.take() {
+                            if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                                if doc.is_markdown && doc.md_mode == MdMode::Preview {
+                                    doc.md_mode = MdMode::Split;
+                                }
+                                doc.editor.request_focus();
+                                tasks.push(
+                                    doc.editor
+                                        .update(&CodeMsg::GotoPosition(line, col))
+                                        .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
+                                );
+                            }
+                        }
+                        return Task::batch(tasks);
                     }
                     Ok(LoadedFile::LargeText {
                         text,
@@ -1365,9 +1390,36 @@ impl App {
             name,
             gen,
             body: TabBody::Loading,
+            pending_jump: None,
         });
         self.files.editor.active = Some(self.files.editor.tabs.len() - 1);
         self.fetch_file_for_tab(key, gen, edit)
+    }
+
+    /// Opens `path` (or activates its existing tab) and jumps the cursor to 0-based `(line, col)`.
+    pub(crate) fn open_file_at_line(
+        &mut self,
+        path: String,
+        line: usize,
+        col: usize,
+    ) -> Task<Msg> {
+        let task = self.open_file_in_editor(path, true);
+        let Some(idx) = self.files.editor.active else {
+            return task;
+        };
+        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+            if doc.is_markdown && doc.md_mode == MdMode::Preview {
+                doc.md_mode = MdMode::Split;
+            }
+            doc.editor.request_focus();
+            let jump = doc
+                .editor
+                .update(&CodeMsg::GotoPosition(line, col))
+                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
+            return Task::batch([task, jump]);
+        }
+        self.files.editor.tabs[idx].pending_jump = Some((line, col));
+        task
     }
 
     pub(crate) fn open_file_externally(&mut self, path: String) -> Task<Msg> {
