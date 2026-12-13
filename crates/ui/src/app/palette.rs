@@ -29,7 +29,10 @@ impl App {
                 Task::none()
             }
             PaletteMsg::Query(q) => {
-                self.palette.query(q, &self.palette_items());
+                // Quick Open filters project files by the query: store it before the items
+                self.palette.query = q.clone();
+                let items = self.palette_items();
+                self.palette.query(q, &items);
                 Task::none()
             }
             PaletteMsg::Move(d) => {
@@ -118,9 +121,10 @@ impl App {
                 items.push(palette::Item {
                     section: "Files",
                     label: format!("File: {rel}"),
-                    msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Open {
+                    // the index's node, which need not be the browser's
+                    msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::OpenOn {
+                        node: index.node.clone(),
                         path: full,
-                        edit: false,
                     })),
                 });
                 added += 1;

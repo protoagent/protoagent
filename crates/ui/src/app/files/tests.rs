@@ -349,6 +349,7 @@ fn project_quick_open_and_global_search_jump_to_line() {
     use protoagent_protocol::{FileSearchMatch, FindFilesResult, SearchFilesResult};
 
     let mut app = App::default();
+    let _ = app.ensure_project_files(NodeId::local(), "/proj".into());
     let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
         node: NodeId::local(),
         root: "/proj".into(),
@@ -496,10 +497,14 @@ fn stage_f_markdown_scroll_links_large_page_alignment_and_russian_shortcuts() {
 
     // 3. Large-file page alignment trims partial first/last lines and split UTF-8 bytes
     let raw = b"artial\nfirst complete\n\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\ntrail";
-    let (off, text, len) = align_large_page(raw, 100, 10_000);
+    let (off, text, len) = align_large_page(raw, 100, 10_000, false);
     assert_eq!(off, 107);
     assert_eq!(text, "first complete\nПривет\n");
     assert_eq!(len, text.len());
+    // a page that starts right after a newline (Next, a search hit) keeps its first line
+    let (off, text, _) = align_large_page(b"hit line\nnext\ntrail", 100, 10_000, true);
+    assert_eq!(off, 100);
+    assert_eq!(text, "hit line\nnext\n");
 
     // 4. Russian-layout Ctrl shortcuts translate cleanly while ASCII keys stay None
     let ru_save = crate::app::keys::non_latin_editor_shortcut(
@@ -540,4 +545,116 @@ fn stage_f_markdown_scroll_links_large_page_alignment_and_russian_shortcuts() {
         Modifiers::CTRL,
     )
     .is_none());
+}
+
+/// The index answer for the asked-about root, delivered as `ensure_project_files` asks for it.
+fn load_index(app: &mut App, node: NodeId, root: &str, files: Vec<String>) {
+    let _ = app.ensure_project_files(node.clone(), root.into());
+    let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
+        node,
+        root: root.into(),
+        res: Ok(protoagent_protocol::FindFilesResult {
+            root: root.into(),
+            files,
+            truncated: false,
+        }),
+    });
+}
+
+/// Quick Open filters the index by the query being typed, not the one before it: a file past
+/// the first 80 still shows.
+#[test]
+fn quick_open_filters_by_the_new_query() {
+    let mut app = App::default();
+    let mut files: Vec<String> = (0..200).map(|i| format!("src/f{i}.rs")).collect();
+    files.push("crates/daemon/src/fs.rs".into());
+    load_index(&mut app, NodeId::local(), "/proj", files);
+    let _ = app.handle(Msg::Palette(PaletteMsg::Open));
+    let _ = app.handle(Msg::Palette(PaletteMsg::Query("fs.rs".into())));
+    assert!(
+        (app.palette.shown.iter()).any(|i| i.label == "File: crates/daemon/src/fs.rs"),
+        "the match past the first 80 files is listed"
+    );
+}
+
+/// A slower index answer for a root asked about earlier does not replace the current one,
+/// and a picked entry opens on the index's node.
+#[test]
+fn quick_open_keeps_the_index_of_the_current_root() {
+    let mut app = App::default();
+    let gpu = NodeId::new("gpu");
+    let _ = app.ensure_project_files(NodeId::local(), "/old".into());
+    load_index(&mut app, gpu.clone(), "/proj", vec!["a.rs".into()]);
+    let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
+        node: NodeId::local(),
+        root: "/old".into(),
+        res: Ok(protoagent_protocol::FindFilesResult {
+            root: "/old".into(),
+            files: vec!["stale.rs".into()],
+            truncated: false,
+        }),
+    });
+    let index = app.files.project_files.as_ref().expect("indexed");
+    assert_eq!(
+        (index.node.clone(), index.root.as_str()),
+        (gpu.clone(), "/proj")
+    );
+
+    app.palette.query = "a.rs".into();
+    let item = (app.palette_items().into_iter())
+        .find(|i| i.label == "File: a.rs")
+        .expect("listed");
+    let _ = app.handle(item.msg);
+    assert_eq!(
+        app.files.editor.tabs[0].key.node, gpu,
+        "opened on the index's node"
+    );
+}
+
+/// Text typed while a save is in flight is not on disk: the tab stays dirty after the
+/// answer, and a save-and-close keeps it open.
+#[test]
+fn typing_during_a_save_keeps_the_tab_dirty() {
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/a.rs", "fn a() {}\n", false);
+    let key = app.files.editor.tabs[0].key.clone();
+    let saved = |close_after| {
+        FilesMsg::Editor(EditorMsg::Saved {
+            key: key.clone(),
+            close_after,
+            res: Ok(protoagent_protocol::FileEntry {
+                name: "a.rs".into(),
+                path: "/proj/a.rs".into(),
+                kind: protoagent_protocol::FileKind::File,
+                size: 12,
+                mode: 0o100644,
+                mtime_ms: 1_700_000_000_001,
+                ext: "rs".into(),
+                hidden: false,
+                symlink_target: None,
+                symlink_broken: None,
+                symlink_is_dir: None,
+            }),
+        })
+    };
+    let type_text = |app: &mut App| {
+        let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(
+            iced_code_editor::Message::Paste("// more\n".into()),
+        )));
+    };
+
+    type_text(&mut app);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
+    type_text(&mut app);
+    let _ = app.handle_files(saved(true));
+    assert_eq!(app.files.editor.tabs.len(), 1, "not closed");
+    assert!(
+        app.files.editor.tabs[0].is_dirty(),
+        "the later text is unsaved"
+    );
+
+    // a save with nothing typed meanwhile leaves the tab clean
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
+    let _ = app.handle_files(saved(false));
+    assert!(!app.files.editor.tabs[0].is_dirty());
 }

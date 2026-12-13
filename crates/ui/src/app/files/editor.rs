@@ -74,6 +74,8 @@ pub struct TextDoc {
     pub mtime_ms: Option<i64>,
     pub size: u64,
     pub saving: bool,
+    /// hash of the text a save in flight writes: the tab is clean after it only if unchanged
+    pub saving_hash: Option<u64>,
     pub can_write: bool,
     pub conflict: Option<String>,
     pub deleted_on_disk: bool,
@@ -188,6 +190,7 @@ impl TextDoc {
             mtime_ms,
             size,
             saving: false,
+            saving_hash: None,
             can_write,
             conflict: None,
             deleted_on_disk: false,
@@ -686,6 +689,11 @@ pub enum EditorMsg {
         path: String,
         edit: bool,
     },
+    /// Opens `path` on `node` (Quick Open: the project's node, not the browser's).
+    OpenOn {
+        node: NodeId,
+        path: String,
+    },
     /// Opens `path` into the reusable preview tab (italic title); pins if already open.
     OpenPreview(String),
     /// Opens `path` and jumps cursor to 0-based `(line, col)`.
@@ -793,6 +801,7 @@ impl App {
     pub(crate) fn handle_editor(&mut self, msg: EditorMsg) -> Task<Msg> {
         match msg {
             EditorMsg::Open { path, edit } => self.open_file_in_editor(path, edit),
+            EditorMsg::OpenOn { node, path } => self.open_file_on(node, path, false),
             EditorMsg::OpenPreview(path) => self.open_file_preview(path),
             EditorMsg::OpenAtLine { path, line, col } => self.open_file_at_line(path, line, col),
             EditorMsg::OpenExternal(path) => self.open_file_externally(path),
@@ -1309,23 +1318,29 @@ impl App {
                     return Task::none();
                 };
                 let name = self.files.editor.tabs[idx].name.clone();
+                let mut unchanged = true;
                 match res {
                     Ok(entry) => {
                         if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
                             doc.saving = false;
+                            // text typed while the write was in flight is not on disk
+                            unchanged =
+                                doc.saving_hash.take() == Some(text_hash(&doc.editor.content()));
                             doc.conflict = None;
                             doc.diff_view = None;
                             doc.deleted_on_disk = false;
                             doc.save_error = None;
                             doc.mtime_ms = Some(entry.mtime_ms);
                             doc.size = entry.size;
-                            doc.editor.mark_saved();
+                            if unchanged {
+                                doc.editor.mark_saved();
+                            }
                             if doc.lsp_server.is_some() {
                                 doc.editor.lsp_did_save();
                             }
                         }
                         self.push_event(&format!("saved {name}"), None);
-                        if close_after {
+                        if close_after && unchanged {
                             self.files.editor.remove_tab(idx);
                         }
                         let mut tasks = Vec::new();
@@ -2016,9 +2031,15 @@ impl App {
     }
 
     pub(crate) fn open_file_in_editor(&mut self, path: String, edit: bool) -> Task<Msg> {
+        let node = self.files.node.clone();
+        self.open_file_on(node, path, edit)
+    }
+
+    /// `open_file_in_editor` for a file on `node`.
+    pub(crate) fn open_file_on(&mut self, node: NodeId, path: String, edit: bool) -> Task<Msg> {
         self.focus_files_workspace_tab();
         let key = FileTabKey {
-            node: self.files.node.clone(),
+            node,
             path: path.clone(),
         };
         if let Some(existing) = self.files.editor.find_tab(&key) {
@@ -2271,6 +2292,7 @@ impl App {
             doc.mtime_ms
         };
         doc.saving = true;
+        doc.saving_hash = Some(text_hash(&content));
         doc.save_error = None;
         if force {
             doc.conflict = None;
@@ -2383,7 +2405,7 @@ fn open_large_or_binary(d: &Daemon, path: &str, size: u64) -> Result<LoadedFile,
         });
     }
     let total_size = total.max(size);
-    let (aligned_off, text, page_len) = align_large_page(&bytes, 0, total_size);
+    let (aligned_off, text, page_len) = align_large_page(&bytes, 0, total_size, true);
     Ok(LoadedFile::LargeText {
         text,
         offset: aligned_off,
@@ -2397,26 +2419,38 @@ fn read_large_page(
     path: &str,
     offset: u64,
 ) -> Result<(u64, String, u64, usize), String> {
+    // one byte before `offset` tells whether the page starts on a line of its own
+    let before = u64::from(offset > 0);
     d.with_conn(|c| {
         let resp = c.call(&protoagent_protocol::Request::ReadFile {
             path: path.into(),
-            offset,
-            len: LARGE_FILE_PAGE_BYTES,
+            offset: offset - before,
+            len: LARGE_FILE_PAGE_BYTES + before as u32,
         })?;
         let chunk: protoagent_protocol::FileChunk = serde_json::from_value(
             resp.data
                 .ok_or_else(|| anyhow::anyhow!("empty ReadFile reply"))?,
         )?;
         let bytes = chunk.bytes()?;
-        let (aligned_off, text, page_len) = align_large_page(&bytes, offset, chunk.size);
+        let (line_start, bytes) = match bytes.split_first() {
+            Some((b, rest)) if before == 1 => (*b == b'\n', rest),
+            _ => (true, &bytes[..]),
+        };
+        let (aligned_off, text, page_len) = align_large_page(bytes, offset, chunk.size, line_start);
         Ok((aligned_off, text, chunk.size, page_len))
     })
     .map_err(|e| e.to_string())
 }
 
 /// Aligns a raw 64 KiB slice to clean newline and UTF-8 character boundaries so paged large-file
-/// viewing never splits a line or multi-byte codepoint across page edges.
-pub(crate) fn align_large_page(bytes: &[u8], offset: u64, total_size: u64) -> (u64, String, usize) {
+/// viewing never splits a line or multi-byte codepoint across page edges. `line_start`: the byte
+/// before `offset` is a newline (or there is none), so the first line is whole and stays.
+pub(crate) fn align_large_page(
+    bytes: &[u8],
+    offset: u64,
+    total_size: u64,
+    line_start: bool,
+) -> (u64, String, usize) {
     if bytes.is_empty() {
         return (offset, String::new(), 0);
     }
@@ -2425,7 +2459,7 @@ pub(crate) fn align_large_page(bytes: &[u8], offset: u64, total_size: u64) -> (u
 
     // When starting mid-file, skip any partial first line (bounded to 2 KiB so very long
     // minified lines still display cleanly) and ensure we start on a UTF-8 lead byte.
-    if offset > 0 {
+    if offset > 0 && !line_start {
         let probe = end.min(2048);
         if let Some(nl) = bytes[..probe].iter().position(|&b| b == b'\n') {
             if nl + 1 < end {
@@ -2543,4 +2577,12 @@ fn decode_full_image(raw: &[u8]) -> Option<(ImageHandle, u32, u32)> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((ImageHandle::from_rgba(w, h, rgba.into_raw()), w, h))
+}
+
+/// A cheap fingerprint of a buffer's text, to tell whether it changed since a save began.
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }

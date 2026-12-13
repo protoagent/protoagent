@@ -88,8 +88,28 @@ fn record_live() {
     std::fs::write(fixture(), json).expect("fixture is written");
 }
 
+/// The fonts the app ships, as the snapshot renderer loads them.
+fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
+    vec![
+        theme::FONT_REGULAR.into(),
+        theme::FONT_MONO_BOLD.into(),
+        theme::FONT_ITALIC.into(),
+        theme::FONTS_SANS[0].into(),
+        theme::FONTS_SANS[1].into(),
+    ]
+}
+
 /// The app as it was when the fixture was recorded, on `screen`.
 fn live(screen: Screen) -> App {
+    // the code editor measures its glyphs when built, before the first render loads the
+    // fonts: without them a test run alone measured a fallback face
+    let mut system = iced::advanced::graphics::text::font_system()
+        .write()
+        .expect("font system lock");
+    for font in fonts() {
+        system.load_font(font);
+    }
+    drop(system);
     let text = std::fs::read_to_string(fixture()).expect("tests/fixtures/live.json exists");
     let live: Live = serde_json::from_str(&text).expect("fixture parses");
     data::NOW.with(|n| n.set(Some(live.now)));
@@ -123,13 +143,7 @@ fn check(name: &str, app: &App) {
 fn check_el(name: &str, size: (f32, f32), el: iced::Element<'_, Msg>) {
     std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
     let settings = iced::Settings {
-        fonts: vec![
-            theme::FONT_REGULAR.into(),
-            theme::FONT_MONO_BOLD.into(),
-            theme::FONT_ITALIC.into(),
-            theme::FONTS_SANS[0].into(),
-            theme::FONTS_SANS[1].into(),
-        ],
+        fonts: fonts(),
         default_font: theme::SANS,
         ..Default::default()
     };

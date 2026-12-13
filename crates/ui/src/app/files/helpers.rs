@@ -17,7 +17,7 @@ impl App {
             self.files.model = FileBrowserModel::new(path);
             self.files.thumbs.clear();
             self.files.project_files = None;
-            self.files.project_files_loading = false;
+            self.files.project_files_loading = None;
         } else {
             self.files.model.root = path.clone();
             self.files.model.navigate(path);
@@ -38,10 +38,11 @@ impl App {
             .project_files
             .as_ref()
             .is_some_and(|p| p.node == node && p.root == root);
-        if same || self.files.project_files_loading {
+        let want = Some((node.clone(), root.clone()));
+        if same || self.files.project_files_loading == want {
             return Task::none();
         }
-        self.files.project_files_loading = true;
+        self.files.project_files_loading = want;
         let d = Daemon::for_node(&node);
         let req_root = root.clone();
         perform(

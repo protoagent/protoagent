@@ -588,6 +588,20 @@ pub(crate) fn search_files(
     case_sensitive: bool,
     limit: u32,
 ) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
+    search_files_listing(root, query, case_sensitive, limit, SEARCH_LIST_LIMIT)
+}
+
+/// Files a project search reads at most: the rest makes the result `truncated`.
+const SEARCH_LIST_LIMIT: u32 = 10_000;
+
+/// `search_files` over at most `list_limit` files of a directory.
+fn search_files_listing(
+    root: &str,
+    query: &str,
+    case_sensitive: bool,
+    limit: u32,
+    list_limit: u32,
+) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
     use std::path::Path;
 
     let root_path = Path::new(root);
@@ -630,7 +644,9 @@ pub(crate) fn search_files(
         max_file_bytes: Some(protoagent_protocol::MAX_WRITE_FILE as u64),
         cap,
     };
-    let listed = find_files(root, 10_000)?;
+    let listed = find_files(root, list_limit)?;
+    // files past the listing limit were not searched
+    truncated |= listed.truncated;
     for rel in listed.files {
         if matches.len() >= cap {
             truncated = true;
@@ -1053,6 +1069,24 @@ mod tests {
         let untracked = git_file_diff(dir.join("src/new.rs").to_str().unwrap()).unwrap();
         assert!(!untracked.tracked);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files past the listing limit are not searched: the result says it is incomplete.
+    #[test]
+    fn search_past_the_listing_limit_is_truncated() {
+        let dir = std::env::temp_dir().join(format!("pa-fstrunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "nothing here\n").unwrap();
+        }
+        let root = dir.to_str().unwrap();
+        let r = search_files_listing(root, "NEEDLE", false, 0, 2).unwrap();
+        assert!(r.matches.is_empty());
+        assert!(r.truncated, "one file was never read");
+        let all = search_files_listing(root, "NEEDLE", false, 0, 100).unwrap();
+        assert!(!all.truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

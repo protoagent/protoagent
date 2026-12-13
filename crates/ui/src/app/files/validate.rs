@@ -18,14 +18,9 @@ pub fn format_config(path: &str, text: &str) -> Option<Result<String, String>> {
             return Some(Ok(String::new()));
         }
         return Some(
-            serde_json::from_str::<serde_json::Value>(text)
-                .and_then(|v| serde_json::to_string_pretty(&v))
-                .map(|mut s| {
-                    if !s.ends_with('\n') {
-                        s.push('\n');
-                    }
-                    s
-                })
+            // checked by serde, re-indented token by token: keys keep their order
+            serde_json::from_str::<serde::de::IgnoredAny>(text)
+                .map(|_| pretty_json(text))
                 .map_err(|e| e.to_string()),
         );
     }
@@ -34,12 +29,7 @@ pub fn format_config(path: &str, text: &str) -> Option<Result<String, String>> {
             text.parse::<toml_edit::DocumentMut>()
                 .map(|mut doc| {
                     format_toml_table(doc.as_table_mut());
-                    let mut out: String = doc
-                        .to_string()
-                        .lines()
-                        .map(str::trim_end)
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let mut out = trim_toml_lines(&doc.to_string());
                     if !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
@@ -49,6 +39,118 @@ pub fn format_config(path: &str, text: &str) -> Option<Result<String, String>> {
         );
     }
     None
+}
+
+/// Valid JSON `text` pretty-printed like `serde_json::to_string_pretty` (two spaces,
+/// `"key": value`, empty `{}` / `[]`), with keys in their original order.
+fn pretty_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push('"');
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' | '[' => {
+                out.push(c);
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+                if matches!(chars.peek(), Some('}' | ']')) {
+                    out.extend(chars.next());
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// Trailing whitespace trimmed from each line of a TOML document, except on lines that start
+/// or end inside a multi-line string (`"""` or `'''`), whose text is the value.
+fn trim_toml_lines(doc: &str) -> String {
+    let mut open: Option<&str> = None;
+    let mut lines = Vec::new();
+    for line in doc.lines() {
+        let started_inside = open.is_some();
+        let mut rest = line;
+        loop {
+            if let Some(delim) = open {
+                match rest.find(delim) {
+                    Some(i) => {
+                        rest = &rest[i + 3..];
+                        open = None;
+                    }
+                    None => break,
+                }
+            } else {
+                // the next string or comment outside a multi-line string
+                let Some(i) = rest.find(['"', '\'', '#']) else {
+                    break;
+                };
+                let tail = &rest[i..];
+                if tail.starts_with('#') {
+                    break;
+                }
+                if tail.starts_with("\"\"\"") || tail.starts_with("'''") {
+                    open = Some(&tail[..3]);
+                    rest = &tail[3..];
+                    continue;
+                }
+                let quote = &tail[..1];
+                let mut end = None;
+                let mut esc = false;
+                for (j, c) in tail[1..].char_indices() {
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' && quote == "\"" {
+                        esc = true;
+                    } else if tail[1 + j..].starts_with(quote) {
+                        end = Some(j + 2);
+                        break;
+                    }
+                }
+                match end {
+                    Some(e) => rest = &tail[e..],
+                    None => break,
+                }
+            }
+        }
+        if started_inside || open.is_some() {
+            lines.push(line.to_string());
+        } else {
+            lines.push(line.trim_end().to_string());
+        }
+    }
+    lines.join("\n")
 }
 
 fn format_toml_table(table: &mut toml_edit::Table) {
@@ -467,13 +569,29 @@ mod tests {
         let json_out = format_config("/p/data.json", r#"{"b":2,"a":1}"#)
             .unwrap()
             .unwrap();
-        assert_eq!(json_out, "{\n  \"a\": 1,\n  \"b\": 2\n}\n");
+        assert_eq!(
+            json_out, "{\n  \"b\": 2,\n  \"a\": 1\n}\n",
+            "keys keep their order"
+        );
+        let nested = r#"{"z":{"y":[1, 2,{}],"x":"a:,{\"b"},"e":[ ]}"#;
+        let got = format_config("/p/n.json", nested).unwrap().unwrap();
+        assert_eq!(
+            got,
+            "{\n  \"z\": {\n    \"y\": [\n      1,\n      2,\n      {}\n    ],\n    \"x\": \"a:,{\\\"b\"\n  },\n  \"e\": []\n}\n"
+        );
 
         let toml_out = format_config("/p/a.toml", "# keep comment\n[pkg]\nname=\"demo\"   \n")
             .unwrap()
             .unwrap();
         assert!(toml_out.contains("# keep comment"));
         assert!(toml_out.contains("name = \"demo\""));
+        assert!(!toml_out.contains("\"demo\" "), "trailing spaces trimmed");
+        // inside a multi-line string the spaces are part of the value
+        let src = "body = \"\"\"\nhard break  \nnext\"\"\"\nlit = '''\nx  \n'''\n";
+        let out = format_config("/p/a.toml", src).unwrap().unwrap();
+        let v: toml::Table = out.parse().unwrap();
+        assert_eq!(v["body"].as_str(), Some("hard break  \nnext"));
+        assert_eq!(v["lit"].as_str(), Some("x  \n"));
     }
 
     #[test]

@@ -539,7 +539,11 @@ impl App {
                 Task::none()
             }
             FilesMsg::ProjectFilesLoaded { node, root, res } => {
-                self.files.project_files_loading = false;
+                // a slower answer for a root asked about before the current one
+                if self.files.project_files_loading != Some((node.clone(), root.clone())) {
+                    return Task::none();
+                }
+                self.files.project_files_loading = None;
                 if let Ok(r) = res {
                     self.files.project_files = Some(ProjectFileIndex {
                         node,

@@ -192,7 +192,8 @@ pub struct FilesUi {
     pub editor: EditorTabs,
     /// Cached recursive project files for Quick Open.
     pub project_files: Option<ProjectFileIndex>,
-    pub project_files_loading: bool,
+    /// the `(node, root)` whose index is being loaded; an answer for another is dropped
+    pub project_files_loading: Option<(NodeId, String)>,
     /// Project-wide full-text search state (`Ctrl+Shift+F`).
     pub search: ProjectSearch,
     pub(super) last_click: Option<(String, std::time::Instant)>,
@@ -211,7 +212,7 @@ impl Default for FilesUi {
             inline: None,
             editor: EditorTabs::default(),
             project_files: None,
-            project_files_loading: false,
+            project_files_loading: None,
             search: ProjectSearch::default(),
             last_click: None,
         }
