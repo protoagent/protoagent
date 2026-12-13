@@ -314,7 +314,14 @@ fn tab_strip<'a>(
 /// A tab's name and its font: a preview tab's is italic.
 fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
     let name = match key.is_files() {
-        true => format!("Files · {}", app.node_host(&app.files.node)),
+        true => {
+            let dot = if app.files.editor.is_any_dirty() {
+                " ●"
+            } else {
+                ""
+            };
+            format!("Files · {}{dot}", app.node_host(&app.files.node))
+        }
         false => view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name),
     };
     let font = if app.ws.is_preview(key) {

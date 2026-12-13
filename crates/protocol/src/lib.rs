@@ -79,12 +79,21 @@ pub mod cap {
     pub const HOOK: &str = "hook";
     /// `Request::ReadFile`; without it the UI copies the file over `ssh cat`.
     pub const READ_FILE: &str = "read_file";
+    /// `Request::WriteFile`; without it the UI keeps files read-only on older remote daemons.
+    pub const WRITE_FILE: &str = "write_file";
     /// `Request::MoveReadPacked` and `Request::MoveWritePacked`; without them a move copies with
     /// `MoveRead` / `MoveWrite`.
     pub const MOVE_PACKED: &str = "move_read_packed";
 
     /// Everything this build's daemon reports.
-    pub const ALL: &[&str] = &[ASSIGNMENTS, LINEAR, HOOK, READ_FILE, MOVE_PACKED];
+    pub const ALL: &[&str] = &[
+        ASSIGNMENTS,
+        LINEAR,
+        HOOK,
+        READ_FILE,
+        WRITE_FILE,
+        MOVE_PACKED,
+    ];
 }
 
 /// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
@@ -375,6 +384,56 @@ pub enum Request {
         path: String,
         #[serde(default)]
         recursive: bool,
+    },
+    /// Recursively lists project file paths under absolute directory `root` (respecting
+    /// `.gitignore` inside git repositories and skipping common build/VCS directories).
+    /// Returns [`FindFilesResult`]. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::FindFiles { root: "/repo".into(), limit: 500 }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "find_files", "root": "/repo", "limit": 500}));
+    /// ```
+    FindFiles {
+        root: String,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Searches UTF-8 text files under absolute directory `root` (or inside a single file when
+    /// `root` points to a regular file) for substring `query`. Returns [`SearchFilesResult`].
+    /// An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::SearchFiles {
+    ///     root: "/repo".into(),
+    ///     query: "needle".into(),
+    ///     case_sensitive: false,
+    ///     limit: 200,
+    /// }).unwrap();
+    /// assert_eq!(
+    ///     v,
+    ///     serde_json::json!({"action": "search_files", "root": "/repo", "query": "needle", "case_sensitive": false, "limit": 200})
+    /// );
+    /// ```
+    SearchFiles {
+        root: String,
+        query: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Computes per-line git working-tree changes against `HEAD` for the absolute file `path`.
+    /// Returns [`GitFileDiffResult`]. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GitFileDiff { path: "/repo/a.rs".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "git_file_diff", "path": "/repo/a.rs"}));
+    /// ```
+    GitFileDiff {
+        path: String,
     },
     Signal {
         name: String,
@@ -1561,6 +1620,82 @@ impl FileChunk {
     }
 }
 
+/// Default cap for [`Request::FindFiles`] when `limit == 0`.
+pub const FIND_FILES_LIMIT: u32 = 5_000;
+/// Default cap for [`Request::SearchFiles`] when `limit == 0`.
+pub const SEARCH_FILES_LIMIT: u32 = 500;
+
+/// Reply to [`Request::FindFiles`]: relative paths under `root`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindFilesResult {
+    pub root: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One matching line returned by [`Request::SearchFiles`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchMatch {
+    /// Absolute path of the matched file.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u32,
+    /// 0-based character column of the first match on this line.
+    pub col: u32,
+    /// Byte offset of the start of this line in the file (useful for paged large-file views).
+    #[serde(default)]
+    pub offset: u64,
+    /// Trimmed/bounded line preview.
+    pub text: String,
+}
+
+/// Reply to [`Request::SearchFiles`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilesResult {
+    #[serde(default)]
+    pub matches: Vec<FileSearchMatch>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Kind of working-tree change on a file line relative to `HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitLineKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One changed line marker returned by [`Request::GitFileDiff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLineChange {
+    /// 1-based line number in the current working-tree file.
+    pub line: u32,
+    pub kind: GitLineKind,
+}
+
+/// Reply to [`Request::GitFileDiff`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFileDiffResult {
+    /// `true` when the file is inside a git repository and tracked against `HEAD`.
+    #[serde(default)]
+    pub tracked: bool,
+    #[serde(default)]
+    pub lines: Vec<GitLineChange>,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub modified: u32,
+    #[serde(default)]
+    pub deleted: u32,
+    /// Bounded unified diff (`git diff HEAD -- <path>`), empty when clean or untracked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unified: String,
+}
+
 #[cfg(test)]
 mod frame_tests {
     use super::*;
@@ -1620,7 +1755,7 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "move_read_packed"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed"]})
         );
         // each name is the request's own action tag
         for (c, req) in [
@@ -1655,6 +1790,14 @@ mod frame_tests {
                     path: "/f".into(),
                     offset: 0,
                     len: 1,
+                }),
+            ),
+            (
+                cap::WRITE_FILE,
+                serde_json::to_value(Request::WriteFile {
+                    path: "/f".into(),
+                    data: String::new(),
+                    expected_mtime_ms: None,
                 }),
             ),
         ] {

@@ -25,10 +25,17 @@ const MAX_TEXT_PREVIEW_BYTES: u32 = 16 * 1024;
 /// Maximum lines displayed in the inline text preview.
 const MAX_TEXT_PREVIEW_LINES: usize = 24;
 
+mod diff;
+mod editor;
 mod handler;
 mod helpers;
+mod lsp;
 mod state;
+mod validate;
+pub use diff::*;
+pub use editor::*;
 pub use state::*;
+pub use validate::can_format_config;
 
 #[cfg(test)]
 mod tests;

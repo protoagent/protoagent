@@ -16,12 +16,69 @@ impl App {
             self.files.node = node;
             self.files.model = FileBrowserModel::new(path);
             self.files.thumbs.clear();
+            self.files.project_files = None;
+            self.files.project_files_loading = None;
         } else {
             self.files.model.root = path.clone();
             self.files.model.navigate(path);
         }
         let cwd = self.files.model.cwd.clone();
-        self.fetch_dir(cwd, 0, false, false)
+        let node = self.files.node.clone();
+        let root = self.files.model.root.clone();
+        Task::batch([
+            self.fetch_dir(cwd, 0, false, false),
+            self.ensure_project_files(node, root),
+        ])
+    }
+
+    /// Loads recursive project file paths for Quick Open if not already cached for `(node, root)`.
+    pub(crate) fn ensure_project_files(&mut self, node: NodeId, root: String) -> Task<Msg> {
+        let same = self
+            .files
+            .project_files
+            .as_ref()
+            .is_some_and(|p| p.node == node && p.root == root);
+        let want = Some((node.clone(), root.clone()));
+        if same || self.files.project_files_loading == want {
+            return Task::none();
+        }
+        self.files.project_files_loading = want;
+        let d = Daemon::for_node(&node);
+        let req_root = root.clone();
+        perform(
+            move || {
+                d.with_conn(|c| c.find_files(&req_root, 0))
+                    .map_err(|e| e.to_string())
+            },
+            move |res| Msg::Files(FilesMsg::ProjectFilesLoaded { node, root, res }),
+        )
+    }
+
+    /// Runs `Request::SearchFiles` across the current browser root directory.
+    pub(super) fn run_project_search(&mut self) -> Task<Msg> {
+        let query = self.files.search.query.trim().to_string();
+        self.files.search.gen = self.files.search.gen.saturating_add(1);
+        let gen = self.files.search.gen;
+        if query.is_empty() {
+            self.files.search.loading = false;
+            self.files.search.matches.clear();
+            self.files.search.truncated = false;
+            self.files.search.error = None;
+            return Task::none();
+        }
+        self.files.search.loading = true;
+        self.files.search.error = None;
+        let node = self.files.node.clone();
+        let root = self.files.model.root.clone();
+        let case_sensitive = self.files.search.case_sensitive;
+        let d = Daemon::for_node(&node);
+        perform(
+            move || {
+                d.with_conn(|c| c.search_files(&root, &query, case_sensitive, 0))
+                    .map_err(|e| e.to_string())
+            },
+            move |res| Msg::Files(FilesMsg::SearchLoaded { gen, res }),
+        )
     }
 
     /// Where the browser opens on a node: its current project there, else its first project on
@@ -39,7 +96,7 @@ impl App {
         }
     }
 
-    pub(super) fn default_files_root(&self) -> (NodeId, String) {
+    pub(crate) fn default_files_root(&self) -> (NodeId, String) {
         if let Some(p) = self.current_project() {
             return (p.node, p.path);
         }

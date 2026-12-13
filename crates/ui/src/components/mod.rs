@@ -4,6 +4,7 @@
 
 mod blocks;
 mod fleet;
+pub mod markdown;
 mod pipeline;
 mod pr;
 mod primitives;
@@ -13,6 +14,7 @@ mod text;
 
 pub use blocks::*;
 pub use fleet::*;
+pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading};
 pub use pipeline::*;
 pub use pr::*;
 pub use primitives::*;

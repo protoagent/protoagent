@@ -7,11 +7,23 @@ use keyboard::key::Named;
 use keyboard::Key;
 use pane_grid::{Axis, Direction};
 
-/// Shown in Settings after the link click; handled elsewhere (terminal widget, palette,
+/// Shown in Settings after the link click; handled elsewhere (terminal widget, editor, palette,
 /// modal).
 const OTHER_KEYS: &[(&str, &str)] = &[
     ("Shift drag", "select text while the TUI uses the mouse"),
     ("Esc", "close palette / dialog"),
+    ("Ctrl S", "save active file in editor"),
+    ("Ctrl F / H", "find / replace in editor"),
+    ("Ctrl Shift F", "search across project files"),
+    ("Ctrl G", "go to line in editor"),
+    ("Shift Alt F", "format JSON / TOML in editor"),
+    (
+        "Ctrl Space / F12",
+        "LSP completions / go to definition (when LSP enabled)",
+    ),
+    ("Ctrl B / Ctrl Shift E", "toggle file explorer sidebar"),
+    ("Ctrl Shift M", "cycle Markdown Preview / Split / Source"),
+    ("Ctrl W", "close active file tab in editor"),
 ];
 
 /// Reference rows of the Settings shortcuts page, below the editable table: the keys that
@@ -393,10 +405,84 @@ impl App {
         if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
             return Task::done(Msg::Files(FilesMsg::CancelDrag));
         }
-        // the file browser's tab, focused, owns navigation keys
+        // Global project text search (Ctrl+Shift+F / Cmd+Shift+F) when no modal/palette is open
+        let cmd_shift = (m.command() || m.control()) && m.shift() && !m.alt();
+        if self.modal.is_none()
+            && !self.palette.open
+            && self.fl.dialog.is_none()
+            && cmd_shift
+            && [Some(&key), latin.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case("f")))
+        {
+            return Task::done(Msg::Files(FilesMsg::OpenProjectSearch));
+        }
+        // the file browser's tab, focused, owns navigation keys (unless its code editor owns them)
         let files_on = self.ws.focused_key().is_some_and(|k| k.is_files());
         if self.screen == Screen::Terminal && files_on && self.modal.is_none() {
-            if let Some(m) = files_full_key(self, &key, m) {
+            let cmd = m.command() || m.control();
+            let is_ch = |ch: &str| {
+                [Some(&key), latin.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case(ch)))
+            };
+            if self.files.editor.has_tabs()
+                && ((cmd && !m.alt() && !m.shift() && is_ch("b"))
+                    || (cmd && m.shift() && !m.alt() && is_ch("e")))
+            {
+                return Task::done(Msg::Files(FilesMsg::Editor(
+                    crate::app::EditorMsg::ToggleSidebar,
+                )));
+            }
+            if self.files.editor.has_tabs() && cmd && m.shift() && !m.alt() && is_ch("m") {
+                return Task::done(Msg::Files(FilesMsg::Editor(
+                    crate::app::EditorMsg::CycleMdMode,
+                )));
+            }
+            if self.files.editor.has_editor_focus() {
+                if m.is_empty() && key == Key::Named(Named::F12) {
+                    return Task::done(Msg::Files(FilesMsg::Editor(
+                        crate::app::EditorMsg::LspGotoDefinition,
+                    )));
+                }
+                if cmd && !m.alt() && !m.shift() && key == Key::Named(Named::Space) {
+                    return Task::done(Msg::Files(FilesMsg::Editor(
+                        crate::app::EditorMsg::LspRequestCompletion,
+                    )));
+                }
+                if m.shift() && m.alt() && !cmd && is_ch("f") {
+                    return Task::done(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Format)));
+                }
+                if cmd && !m.alt() && !m.shift() {
+                    match &key {
+                        _ if is_ch("w") => {
+                            if let Some(idx) = self.files.editor.active {
+                                return Task::done(Msg::Files(FilesMsg::Editor(
+                                    crate::app::EditorMsg::CloseTab(idx),
+                                )));
+                            }
+                        }
+                        Key::Named(Named::PageDown) => {
+                            return Task::done(Msg::Files(FilesMsg::Editor(
+                                crate::app::EditorMsg::CycleTab(1),
+                            )));
+                        }
+                        Key::Named(Named::PageUp) => {
+                            return Task::done(Msg::Files(FilesMsg::Editor(
+                                crate::app::EditorMsg::CycleTab(-1),
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                // iced-code-editor matches ASCII letters on `key`/`modified_key`; on non-Latin
+                // layouts (e.g. Russian), translate Ctrl/Cmd + physical Latin key to editor msgs.
+                if let Some(msg) = non_latin_editor_shortcut(&key, latin.as_ref(), m) {
+                    return Task::done(msg);
+                }
+            } else if let Some(m) = files_full_key(self, &key, latin.as_ref(), m) {
                 return Task::done(m);
             }
         }
@@ -542,11 +628,87 @@ fn option_key(
     }
 }
 
+/// Translates `Ctrl/Cmd` + non-Latin key presses (e.g. Russian keyboard layout) into
+/// `iced_code_editor::Message` when `CodeEditor` is focused. English/ASCII presses return `None`
+/// so `CodeEditor`'s own canvas shortcut handler runs without double-firing.
+pub(crate) fn non_latin_editor_shortcut(
+    key: &Key,
+    latin: Option<&Key>,
+    m: keyboard::Modifiers,
+) -> Option<Msg> {
+    let cmd = m.command() || m.control();
+    if !cmd || m.alt() {
+        return None;
+    }
+    // Only translate when the logical key is non-ASCII (e.g. Cyrillic 'с', 'м', 'я', 'ы').
+    let is_non_ascii = matches!(key, Key::Character(c) if !c.is_ascii());
+    if !is_non_ascii {
+        return None;
+    }
+    let Key::Character(lat) = latin? else {
+        return None;
+    };
+    let ch = lat.as_str().to_ascii_lowercase();
+    use crate::app::EditorMsg as E;
+    use iced_code_editor::Message as C;
+    let em = if m.shift() {
+        match ch.as_str() {
+            "z" => E::Event(C::Redo),
+            _ => return None,
+        }
+    } else {
+        match ch.as_str() {
+            "s" => E::Save { force: false },
+            "c" => E::Event(C::Copy),
+            "x" => E::Event(C::Cut),
+            "v" => E::PasteClipboard,
+            "a" => E::Event(C::SelectAll),
+            "z" => E::Event(C::Undo),
+            "y" => E::Event(C::Redo),
+            "f" => E::Event(C::OpenSearch),
+            "h" => E::Event(C::OpenSearchReplace),
+            "g" => E::Event(C::OpenGotoLine),
+            _ => return None,
+        }
+    };
+    Some(Msg::Files(FilesMsg::Editor(em)))
+}
+
 /// Navigation keys owned by the file browser's tab while it is focused.
-fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
+fn files_full_key(
+    app: &App,
+    key: &Key,
+    latin: Option<&Key>,
+    m: keyboard::Modifiers,
+) -> Option<Msg> {
     let cmd = m.command() || m.control();
     if cmd && !m.alt() && !m.shift() {
-        return match key {
+        let eff = match key {
+            Key::Character(c) if !c.is_ascii() => latin.unwrap_or(key),
+            _ => key,
+        };
+        return match eff {
+            Key::Character(c) if c.eq_ignore_ascii_case("s") && app.files.editor.has_tabs() => {
+                Some(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Save {
+                    force: false,
+                })))
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("w") && app.files.editor.has_tabs() => app
+                .files
+                .editor
+                .active
+                .map(|idx| Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::CloseTab(idx)))),
+            Key::Character(c) if c.eq_ignore_ascii_case("f") && app.files.editor.has_tabs() => {
+                Some(Msg::Files(FilesMsg::Editor(
+                    crate::app::EditorMsg::OpenSearch,
+                )))
+            }
+            Key::Named(Named::PageDown) if app.files.editor.has_tabs() => Some(Msg::Files(
+                FilesMsg::Editor(crate::app::EditorMsg::CycleTab(1)),
+            )),
+            Key::Named(Named::PageUp) if app.files.editor.has_tabs() => Some(Msg::Files(
+                FilesMsg::Editor(crate::app::EditorMsg::CycleTab(-1)),
+            )),
             Key::Character(c) if c.eq_ignore_ascii_case("c") => app
                 .files
                 .model

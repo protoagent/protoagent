@@ -276,8 +276,90 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
     ];
+    let ed = &app.prefs.editor;
+    let ed_font = [12.0, 13.0, 14.0, 15.0, 17.0]
+        .into_iter()
+        .find(|x| near(f64::from(*x), f64::from(ed.font_size)))
+        .unwrap_or(ed.font_size);
+    let editor_rows = vec![
+        line(
+            "Editor font size",
+            choice(
+                ed_font,
+                &[
+                    (12.0, "12 px"),
+                    (13.0, "13 px"),
+                    (14.0, "14 px"),
+                    (15.0, "15 px"),
+                    (17.0, "17 px"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetEditorFont(x)),
+            ),
+        ),
+        line(
+            "Indentation",
+            choice(
+                ed.indent.as_str(),
+                &[
+                    ("spaces_2", "2 spaces"),
+                    ("spaces_4", "4 spaces"),
+                    ("tabs", "Tabs"),
+                ],
+                |s| Msg::Pref(PrefMsg::SetEditorIndent(s.to_string())),
+            ),
+        ),
+        line(
+            "Default Markdown view",
+            choice(
+                ed.md_default.as_str(),
+                &[
+                    ("preview", "Preview"),
+                    ("split", "Split"),
+                    ("source", "Source"),
+                ],
+                |m| Msg::Pref(PrefMsg::SetEditorMdDefault(m.to_string())),
+            ),
+        ),
+        line(
+            "Show whitespace characters",
+            toggle(
+                ed.show_whitespace,
+                Msg::Pref(PrefMsg::ToggleEditorWhitespace),
+            ),
+        ),
+        line(
+            "Indent guides",
+            toggle(
+                ed.indent_guides,
+                Msg::Pref(PrefMsg::ToggleEditorIndentGuides),
+            ),
+        ),
+        line(
+            "Sticky scroll headers",
+            toggle(
+                ed.sticky_scroll,
+                Msg::Pref(PrefMsg::ToggleEditorStickyScroll),
+            ),
+        ),
+        line(
+            "Rainbow bracket pairs",
+            toggle(
+                ed.rainbow_brackets,
+                Msg::Pref(PrefMsg::ToggleEditorRainbowBrackets),
+            ),
+        ),
+        line(
+            "Vim mode by default",
+            toggle(ed.vim_default, Msg::Pref(PrefMsg::ToggleEditorVimDefault)),
+        ),
+        line(
+            "Local LSP servers (rust-analyzer, TS, pyright)",
+            toggle(ed.lsp_enabled, Msg::Pref(PrefMsg::ToggleEditorLsp)),
+        ),
+    ];
     let groups = [
         section("Appearance & terminal", appearance),
+        section("Editor", editor_rows),
         section("Rail", rail_rows),
         section("Resource warnings", alert_rows),
         section("Files from nodes", cache_rows),

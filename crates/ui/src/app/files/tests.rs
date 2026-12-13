@@ -92,3 +92,569 @@ fn step_moves_selection_across_visible_entries() {
     let _ = app.handle_files(FilesMsg::Step(-1));
     assert!(app.files.model.selection.contains("/proj/a.rs"));
 }
+
+fn load_text_tab(app: &mut App, path: &str, text: &str, edit: bool) {
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Open {
+        path: path.into(),
+        edit,
+    }));
+    let idx = app.files.editor.active.expect("tab opened");
+    let key = app.files.editor.tabs[idx].key.clone();
+    let gen = app.files.editor.tabs[idx].gen;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen,
+        edit,
+        res: Ok(LoadedFile::Text {
+            text: text.into(),
+            mtime_ms: Some(1_700_000_000_000),
+            size: text.len() as u64,
+            can_write: true,
+        }),
+    }));
+}
+
+#[test]
+fn editor_divider_clamps_sidebar_and_split_ratio() {
+    let mut app = App::default();
+    app.layout.window_w = 1440.0;
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerDrag(Some(
+        EditorDivider::Sidebar,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        300.0, 0.0,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        350.0, 0.0,
+    ))));
+    assert!((app.files.editor.sidebar_w - 330.0).abs() < 0.5);
+
+    // Extreme drag clamps cleanly to [MIN_SIDEBAR_W, MAX_SIDEBAR_W]
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        2000.0, 0.0,
+    ))));
+    assert!((app.files.editor.sidebar_w - MAX_SIDEBAR_W).abs() < 0.5);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerDrag(None)));
+    assert_eq!(app.files.editor.dragging_divider, None);
+
+    // Split ratio clamps to [0.25, 0.75]
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerDrag(Some(
+        EditorDivider::MdSplit,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        500.0, 0.0,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        5000.0, 0.0,
+    ))));
+    assert!((app.files.editor.md_split_ratio - 0.75).abs() < 0.01);
+}
+
+#[test]
+fn editor_syncs_rename_delete_external_conflict_and_dirty_workspace_close() {
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/cfg.json", "{\"a\": }", false);
+
+    // Live JSON validation attaches a diagnostic immediately
+    let doc = app.files.editor.tabs[0].text_doc().expect("text doc");
+    assert_eq!(doc.diagnostics.len(), 1);
+
+    // Renaming updates path, display name, syntax, and diagnostics
+    let _ = app.handle_files(FilesMsg::Mutated {
+        res: Ok("renamed".into()),
+        effect: MutationEffect::Renamed {
+            node: NodeId::local(),
+            from: "/proj/cfg.json".into(),
+            to: "/proj/notes.txt".into(),
+        },
+    });
+    assert_eq!(app.files.editor.tabs[0].key.path, "/proj/notes.txt");
+    assert_eq!(app.files.editor.tabs[0].name, "notes.txt");
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .expect("doc")
+        .diagnostics
+        .is_empty());
+
+    // Edit makes tab dirty -> closing Files workspace asks confirmation
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(
+        iced_code_editor::Message::Paste("hello".into()),
+    )));
+    assert!(app.files.editor.is_any_dirty());
+    let _ = app.handle_files(FilesMsg::Close);
+    assert!(app.files.editor.confirm_close_all);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CancelCloseWorkspace));
+    assert!(!app.files.editor.confirm_close_all);
+
+    // External stat change on a dirty tab surfaces the conflict banner immediately
+    let key = app.files.editor.tabs[0].key.clone();
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ExternalChecked {
+        key: key.clone(),
+        stat: ExternalStat::Entry(protoagent_protocol::FileEntry {
+            name: "notes.txt".into(),
+            path: "/proj/notes.txt".into(),
+            kind: protoagent_protocol::FileKind::File,
+            size: 10,
+            mode: 0o100644,
+            mtime_ms: 1_700_000_099_000,
+            ext: "txt".into(),
+            hidden: false,
+            symlink_target: None,
+            symlink_broken: None,
+            symlink_is_dir: None,
+        }),
+    }));
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .expect("doc")
+        .conflict
+        .is_some());
+
+    // Deleting on disk marks the open tab as deleted
+    let _ = app.handle_files(FilesMsg::Mutated {
+        res: Ok("deleted".into()),
+        effect: MutationEffect::Deleted {
+            node: NodeId::local(),
+            path: "/proj/notes.txt".into(),
+        },
+    });
+    assert!(
+        app.files.editor.tabs[0]
+            .text_doc()
+            .expect("doc")
+            .deleted_on_disk
+    );
+}
+
+#[test]
+fn markdown_task_checkbox_toggle_and_tab_cycling_and_quick_open() {
+    use protoagent_ui_lib::components::markdown::MdBlock;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/a.rs", "fn main() {}\n", false);
+    load_text_tab(
+        &mut app,
+        "/proj/TODO.md",
+        "# Plan\n\n- [ ] Ship editor\n- [x] Done\n",
+        true,
+    );
+    assert_eq!(app.files.editor.active, Some(1));
+
+    // Toggle the first task checkbox directly from rendered Markdown
+    let task_range = {
+        let md = app.files.editor.tabs[1]
+            .text_doc()
+            .and_then(|d| d.md_doc.as_ref())
+            .expect("parsed md");
+        let MdBlock::List { items, .. } = &md.blocks[1] else {
+            panic!("expected list block");
+        };
+        items[0].task_range.clone().expect("task range")
+    };
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ToggleMdTask(task_range)));
+    let doc = app.files.editor.tabs[1].text_doc().expect("md doc");
+    assert!(doc.is_dirty());
+    assert!(doc.editor.content().contains("- [x] Ship editor"));
+
+    // CycleTab wraps across open tabs
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CycleTab(1)));
+    assert_eq!(app.files.editor.active, Some(0));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CycleTab(-1)));
+    assert_eq!(app.files.editor.active, Some(1));
+
+    // Command palette Quick Open surfaces open tabs under "Files" and focuses the Files tab
+    let items = app.palette_items();
+    assert!(items
+        .iter()
+        .any(|i| i.section == "Files" && i.label.contains("TODO.md")));
+
+    app.screen = crate::Screen::Home;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SelectTab(0)));
+    assert_eq!(app.screen, crate::Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+}
+
+#[test]
+fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
+    use protoagent_protocol::{GitFileDiffResult, GitLineChange, GitLineKind};
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/lib.rs", "fn a() {}\nfn b() {}\n", false);
+    let key = app.files.editor.tabs[0].key.clone();
+
+    // 1. GitDiffLoaded installs virtual text markers and toggles Git diff overlay
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::GitDiffLoaded {
+        key: key.clone(),
+        diff: Some(GitFileDiffResult {
+            tracked: true,
+            lines: vec![GitLineChange {
+                line: 2,
+                kind: GitLineKind::Modified,
+            }],
+            added: 0,
+            modified: 1,
+            deleted: 0,
+            unified: "@@ -2,1 +2,1 @@\n-fn b() {}\n+fn b2() {}\n".into(),
+        }),
+    }));
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert_eq!(doc.editor.virtual_text("git").len(), 1);
+    assert_eq!(doc.editor.virtual_text("git")[0].line, 1);
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ShowGitDiff));
+    let overlay = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .as_ref()
+        .expect("git diff overlay opened");
+    assert!(!overlay.is_conflict);
+    assert!(overlay.rows.iter().any(|r| r.tag == DiffTag::Insert));
+
+    // 2. ConflictDiffLoaded computes disk-vs-buffer diff overlay
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
+        key: key.clone(),
+        disk: Ok("fn a() {}\nfn disk_version() {}\n".into()),
+    }));
+    let overlay = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .as_ref()
+        .expect("conflict diff overlay");
+    assert!(overlay.is_conflict);
+    assert!(overlay
+        .rows
+        .iter()
+        .any(|r| r.text == "fn disk_version() {}"));
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseDiff));
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .is_none());
+
+    // 3. When daemon lacks write_file capability, Save fails locally without starting a write
+    app.files.editor.tabs[0].text_doc_mut().unwrap().can_write = false;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert!(!doc.saving);
+    assert!(doc.save_error.is_some());
+}
+
+#[test]
+fn project_quick_open_and_global_search_jump_to_line() {
+    use protoagent_protocol::{FileSearchMatch, FindFilesResult, SearchFilesResult};
+
+    let mut app = App::default();
+    let _ = app.ensure_project_files(NodeId::local(), "/proj".into());
+    let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
+        node: NodeId::local(),
+        root: "/proj".into(),
+        res: Ok(FindFilesResult {
+            root: "/proj".into(),
+            files: vec!["src/main.rs".into(), "crates/ui/src/app.rs".into()],
+            truncated: false,
+        }),
+    });
+
+    app.palette.query = "ui app".into();
+    let items = app.palette_items();
+    assert!(items
+        .iter()
+        .any(|i| i.section == "Files" && i.label == "File: crates/ui/src/app.rs"));
+    assert!(!items
+        .iter()
+        .any(|i| i.section == "Files" && i.label == "File: src/main.rs"));
+
+    // Open project search & deliver hits
+    let _ = app.handle_files(FilesMsg::OpenProjectSearch);
+    assert!(app.files.search.open);
+    let gen = app.files.search.gen;
+    let _ = app.handle_files(FilesMsg::SearchLoaded {
+        gen,
+        res: Ok(SearchFilesResult {
+            matches: vec![FileSearchMatch {
+                path: "/proj/src/main.rs".into(),
+                line: 3,
+                col: 4,
+                offset: 20,
+                text: "    let target = 42;".into(),
+            }],
+            truncated: false,
+        }),
+    });
+    assert_eq!(app.files.search.matches.len(), 1);
+
+    // OpenAtLine sets pending_jump until Loaded completes, then moves cursor to (line, col)
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenAtLine {
+        path: "/proj/src/main.rs".into(),
+        line: 2,
+        col: 4,
+    }));
+    let tab = app.files.editor.active_tab().unwrap();
+    assert_eq!(tab.pending_jump, Some((2, 4)));
+    let key = tab.key.clone();
+    let tgen = tab.gen;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen: tgen,
+        edit: true,
+        res: Ok(LoadedFile::Text {
+            text: "fn a() {}\nfn b() {}\n    let target = 42;\n".into(),
+            mtime_ms: Some(1),
+            size: 42,
+            can_write: true,
+        }),
+    }));
+    let tab = app.files.editor.active_tab().unwrap();
+    assert_eq!(tab.pending_jump, None);
+    let (ln, col) = tab.text_doc().unwrap().editor.cursor_position();
+    assert_eq!((ln, col), (2, 4));
+}
+
+#[test]
+fn preview_tab_replaces_and_pins_and_tab_ergonomics_and_prefs_persist() {
+    let mut app = App::default();
+
+    // Opening in preview creates one preview tab; next preview replaces it
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenPreview("/p/a.rs".into())));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert!(app.files.editor.tabs[0].preview);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenPreview("/p/b.rs".into())));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.tabs[0].key.path, "/p/b.rs");
+    assert!(app.files.editor.tabs[0].preview);
+
+    // Pinning keeps it so the next preview opens a second tab
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::PinTab(0)));
+    assert!(!app.files.editor.tabs[0].preview);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenPreview("/p/c.rs".into())));
+    assert_eq!(app.files.editor.tabs.len(), 2);
+
+    // MoveTab reorders tabs and tracks active index
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::MoveTab(1, -1)));
+    assert_eq!(app.files.editor.tabs[0].key.path, "/p/c.rs");
+    assert_eq!(app.files.editor.active, Some(0));
+
+    // CloseOtherTabs keeps only target (and any dirty tabs)
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseOtherTabs(0)));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.tabs[0].key.path, "/p/c.rs");
+
+    // EditorPrefs round-trip through ui_state and apply live to open CodeEditor
+    load_text_tab(&mut app, "/p/d.rs", "fn d() {}\n", false);
+    let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorFont(15.5)));
+    let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorIndent(
+        "spaces_2".into(),
+    )));
+    let _ = app.update(Msg::Pref(crate::persist::PrefMsg::ToggleEditorStickyScroll));
+    let doc = app.files.editor.active_tab().unwrap().text_doc().unwrap();
+    assert!((doc.editor.font_size() - 15.5).abs() < 0.05);
+    assert_eq!(
+        doc.editor.indent_style(),
+        iced_code_editor::IndentStyle::Spaces(2)
+    );
+    assert!(doc.editor.sticky_scroll_enabled());
+
+    let ui = app.ui_state();
+    assert_eq!(ui.files_tabs.len(), 2);
+    assert_eq!(ui.prefs.editor.indent, "spaces_2");
+}
+
+#[test]
+fn stage_f_markdown_scroll_links_large_page_alignment_and_russian_shortcuts() {
+    use iced::keyboard::{Key, Modifiers};
+    use protoagent_ui_lib::components::MdDoc;
+
+    // 1. Weighted Markdown scroll fraction advances monotonically across tall blocks
+    let md = MdDoc::parse(
+        "# Title\n\n![hero](a.png)\n\n```rust\nfn a() {}\nfn b() {}\nfn c() {}\n```\n\n## End\n\nlast line\n",
+    );
+    let f0 = md.scroll_fraction_for_line(0);
+    let f_mid = md.scroll_fraction_for_line(5);
+    let f_end = md.scroll_fraction_for_line(md.total_lines);
+    assert_eq!(f0, 0.0);
+    assert!(f_mid > 0.3 && f_mid < 0.95, "f_mid={f_mid}");
+    assert_eq!(f_end, 1.0);
+
+    // 2. Smart link line parser handles #L42, #L10-L20, and :42
+    assert_eq!(
+        split_link_path_and_line("src/lib.rs#L42"),
+        ("src/lib.rs", Some(42))
+    );
+    assert_eq!(
+        split_link_path_and_line("src/lib.rs#L10-L20"),
+        ("src/lib.rs", Some(10))
+    );
+    assert_eq!(
+        split_link_path_and_line("src/lib.rs:7"),
+        ("src/lib.rs", Some(7))
+    );
+    assert_eq!(split_link_path_and_line("docs/"), ("docs/", None));
+
+    // 3. Large-file page alignment trims partial first/last lines and split UTF-8 bytes
+    let raw = b"artial\nfirst complete\n\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\ntrail";
+    let (off, text, len) = align_large_page(raw, 100, 10_000, false);
+    assert_eq!(off, 107);
+    assert_eq!(text, "first complete\nПривет\n");
+    assert_eq!(len, text.len());
+    // a page that starts right after a newline (Next, a search hit) keeps its first line
+    let (off, text, _) = align_large_page(b"hit line\nnext\ntrail", 100, 10_000, true);
+    assert_eq!(off, 100);
+    assert_eq!(text, "hit line\nnext\n");
+
+    // 4. Russian-layout Ctrl shortcuts translate cleanly while ASCII keys stay None
+    let ru_save = crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("ы".into()),
+        Some(&Key::Character("s".into())),
+        Modifiers::CTRL,
+    );
+    assert!(matches!(
+        ru_save,
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::Save {
+            force: false
+        })))
+    ));
+    let ru_paste = crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("м".into()),
+        Some(&Key::Character("v".into())),
+        Modifiers::CTRL,
+    );
+    assert!(matches!(
+        ru_paste,
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::PasteClipboard)))
+    ));
+    let ru_redo = crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("Я".into()),
+        Some(&Key::Character("z".into())),
+        Modifiers::CTRL | Modifiers::SHIFT,
+    );
+    assert!(matches!(
+        ru_redo,
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::Event(
+            iced_code_editor::Message::Redo
+        ))))
+    ));
+    // English ASCII key returns None so CodeEditor handles it directly without double-firing
+    assert!(crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("c".into()),
+        Some(&Key::Character("c".into())),
+        Modifiers::CTRL,
+    )
+    .is_none());
+}
+
+/// The index answer for the asked-about root, delivered as `ensure_project_files` asks for it.
+fn load_index(app: &mut App, node: NodeId, root: &str, files: Vec<String>) {
+    let _ = app.ensure_project_files(node.clone(), root.into());
+    let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
+        node,
+        root: root.into(),
+        res: Ok(protoagent_protocol::FindFilesResult {
+            root: root.into(),
+            files,
+            truncated: false,
+        }),
+    });
+}
+
+/// Quick Open filters the index by the query being typed, not the one before it: a file past
+/// the first 80 still shows.
+#[test]
+fn quick_open_filters_by_the_new_query() {
+    let mut app = App::default();
+    let mut files: Vec<String> = (0..200).map(|i| format!("src/f{i}.rs")).collect();
+    files.push("crates/daemon/src/fs.rs".into());
+    load_index(&mut app, NodeId::local(), "/proj", files);
+    let _ = app.handle(Msg::Palette(PaletteMsg::Open));
+    let _ = app.handle(Msg::Palette(PaletteMsg::Query("fs.rs".into())));
+    assert!(
+        (app.palette.shown.iter()).any(|i| i.label == "File: crates/daemon/src/fs.rs"),
+        "the match past the first 80 files is listed"
+    );
+}
+
+/// A slower index answer for a root asked about earlier does not replace the current one,
+/// and a picked entry opens on the index's node.
+#[test]
+fn quick_open_keeps_the_index_of_the_current_root() {
+    let mut app = App::default();
+    let gpu = NodeId::new("gpu");
+    let _ = app.ensure_project_files(NodeId::local(), "/old".into());
+    load_index(&mut app, gpu.clone(), "/proj", vec!["a.rs".into()]);
+    let _ = app.handle_files(FilesMsg::ProjectFilesLoaded {
+        node: NodeId::local(),
+        root: "/old".into(),
+        res: Ok(protoagent_protocol::FindFilesResult {
+            root: "/old".into(),
+            files: vec!["stale.rs".into()],
+            truncated: false,
+        }),
+    });
+    let index = app.files.project_files.as_ref().expect("indexed");
+    assert_eq!(
+        (index.node.clone(), index.root.as_str()),
+        (gpu.clone(), "/proj")
+    );
+
+    app.palette.query = "a.rs".into();
+    let item = (app.palette_items().into_iter())
+        .find(|i| i.label == "File: a.rs")
+        .expect("listed");
+    let _ = app.handle(item.msg);
+    assert_eq!(
+        app.files.editor.tabs[0].key.node, gpu,
+        "opened on the index's node"
+    );
+}
+
+/// Text typed while a save is in flight is not on disk: the tab stays dirty after the
+/// answer, and a save-and-close keeps it open.
+#[test]
+fn typing_during_a_save_keeps_the_tab_dirty() {
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/a.rs", "fn a() {}\n", false);
+    let key = app.files.editor.tabs[0].key.clone();
+    let saved = |close_after| {
+        FilesMsg::Editor(EditorMsg::Saved {
+            key: key.clone(),
+            close_after,
+            res: Ok(protoagent_protocol::FileEntry {
+                name: "a.rs".into(),
+                path: "/proj/a.rs".into(),
+                kind: protoagent_protocol::FileKind::File,
+                size: 12,
+                mode: 0o100644,
+                mtime_ms: 1_700_000_000_001,
+                ext: "rs".into(),
+                hidden: false,
+                symlink_target: None,
+                symlink_broken: None,
+                symlink_is_dir: None,
+            }),
+        })
+    };
+    let type_text = |app: &mut App| {
+        let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(
+            iced_code_editor::Message::Paste("// more\n".into()),
+        )));
+    };
+
+    type_text(&mut app);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
+    type_text(&mut app);
+    let _ = app.handle_files(saved(true));
+    assert_eq!(app.files.editor.tabs.len(), 1, "not closed");
+    assert!(
+        app.files.editor.tabs[0].is_dirty(),
+        "the later text is unsaved"
+    );
+
+    // a save with nothing typed meanwhile leaves the tab clean
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
+    let _ = app.handle_files(saved(false));
+    assert!(!app.files.editor.tabs[0].is_dirty());
+}

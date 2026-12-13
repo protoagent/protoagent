@@ -25,7 +25,7 @@ Handshake первым фреймом: клиент шлёт `Hello{proto, clien
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — today `assignments`, `linear`, `hook`,
-`read_file`. Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`. Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -43,11 +43,15 @@ create  {name, profile, workdir, env}
 ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
 stop | delete | artifacts {name}
 read_file {path, offset, len}        // кусок файла ноды до READ_CHUNK (1 МБ), base64 (`FileChunk`)
+write_file {path, data, expected_mtime_ms?} // атомарная запись файла ноды до MAX_WRITE_FILE (2 МБ), base64, возвращает `FileEntry`; при расхождении mtime — `ERR_CONFLICT`
 list_files {path, offset?, limit?}   // записи каталога ноды с метаданными (`FileListing`, лимит `LIST_FILES_LIMIT = 2000`)
 stat_file {path}                     // метаданные одного пути на ноде (`FileEntry`, через `symlink_metadata`)
 create_dir {path}                    // создать папку на ноде
 rename_path {from, to}               // переименовать/перенести (без перезаписи существующего `to`)
 delete_path {path, recursive?}       // удалить файл/симлинк/папку (отказывает на `/` и `$HOME`)
+find_files {root, limit?}            // рекурсивный список файлов проекта (`FindFilesResult`, учитывает `.gitignore`)
+search_files {root, query, case_sensitive?, limit?} // поиск подстроки по проекту или внутри одного большого файла (`SearchFilesResult`)
+git_file_diff {path}                 // изменённые строки файла относительно `HEAD` и unified diff (`GitFileDiffResult`)
 halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}
@@ -95,9 +99,10 @@ attach  {name, after_off}            // коннект → поток вывод
 `Vec<core::store::Assignment>`; для `pipelines` — pipelines с ошибками разбора, для `runs` —
 `Vec<core::pipeline::Run>`, для `run_start` — `Run` (форматы — pipeline.md); для `machine` — `Machine {cpu_pct, cores, mem_used, mem_total, disk_used, disk_total, disk_path, load1, uptime_s, agents}` (байты; `cpu_pct` 0..100 по всей машине, среднее с прошлого `machine`, на первом — за ~1 с; `disk_path` — PROTOAGENT_HOME ноды; `agents` — запущенные сессии; чего ОС не даёт — 0); ошибка GitHub — текстом в
 `error`. Токен по протоколу не ходит ни в одну сторону. `code` — машиночитаемый вид ошибки,
-клиенты не парсят текст: `ERR_NOT_FOUND = "not_found"` (сессии нет) и `ERR_UNTRUSTED =
+клиенты не парсят текст: `ERR_NOT_FOUND = "not_found"` (сессии нет), `ERR_UNTRUSTED =
 "untrusted"` (`run_start` pipeline, чьи команды человек не подтвердил: текст перечисляет команды,
-повтор — с `trust: true`); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
+повтор — с `trust: true`) и `ERR_CONFLICT = "conflict"` (`write_file`, если `mtime_ms` файла на
+диске изменился с момента открытия); на клиенте — `DaemonError` / `is_not_found()` / `is_conflict()`. Неразбираемый
 запрос → ответ с `id: 0`.
 
 Перенос сессии (fleet.md, «Перенос сессии») идёт через клиента: демоны друг к другу не ходят.

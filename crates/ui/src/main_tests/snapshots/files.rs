@@ -167,3 +167,84 @@ fn files_listing(app: &mut App) {
         .selection
         .insert("/work/protoagent/Cargo.toml".into());
 }
+
+/// Opening code and Markdown files inside the Files tab: edit tracking, dirty-close guard,
+/// live Markdown split preview, and visual snapshot.
+#[test]
+fn files_editor_tabs_dirty_guard_and_markdown_split() {
+    use crate::app::{EditorMsg, TabBody};
+    use protoagent_ui_lib::files_model::MdMode;
+
+    let mut app = live(Screen::Home);
+    let _ = app.handle(Msg::Files(FilesMsg::OpenNode(NodeId::local())));
+    files_listing(&mut app);
+
+    let _ = app.handle(Msg::Files(FilesMsg::OpenEntry(
+        "/work/protoagent/Cargo.toml".into(),
+    )));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    let key = app.files.editor.tabs[0].key.clone();
+    let gen = app.files.editor.tabs[0].gen;
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen,
+        edit: false,
+        res: Ok(crate::app::LoadedFile::Text {
+            text: "[workspace]\nmembers = [\"crates/*\"]\n".into(),
+            mtime_ms: Some(1_765_400_000_000),
+            size: 33,
+            can_write: true,
+        }),
+    })));
+    assert!(!app.files.editor.tabs[0].is_dirty());
+
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::Event(
+        iced_code_editor::Message::Paste("# comment\n".into()),
+    ))));
+    assert!(app.files.editor.tabs[0].is_dirty());
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::CloseTab(0))));
+    assert_eq!(app.files.editor.confirm_close, Some(0));
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::CancelClose)));
+
+    let _ = app.handle(Msg::Files(FilesMsg::OpenEntry(
+        "/work/protoagent/README.md".into(),
+    )));
+    let md_key = app.files.editor.tabs[1].key.clone();
+    let md_gen = app.files.editor.tabs[1].gen;
+    let md_src = "# protoagent\n\nBuilt-in **editor** and `Markdown` preview.\n\n- [x] Syntax highlighting\n- [ ] Ship release\n\n| Feature | Status |\n| --- | --- |\n| Syntax | Ready |\n| Tables | Ready |\n\n```toml\n[package]\nname = \"protoagent\"\n```\n";
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::Loaded {
+        key: md_key,
+        gen: md_gen,
+        edit: true,
+        res: Ok(crate::app::LoadedFile::Text {
+            text: md_src.into(),
+            mtime_ms: Some(1_765_400_000_000),
+            size: md_src.len() as u64,
+            can_write: true,
+        }),
+    })));
+    if let TabBody::Text(doc) = &app.files.editor.tabs[1].body {
+        assert!(doc.is_markdown);
+        assert_eq!(doc.md_mode, MdMode::Split);
+        assert!(doc.md_doc.is_some());
+    } else {
+        panic!("expected Text tab body for README.md");
+    }
+
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::Event(
+        iced_code_editor::Message::Paste("## Live\n\n".into()),
+    ))));
+    if let TabBody::Text(doc) = &app.files.editor.tabs[1].body {
+        let md = doc.md_doc.as_ref().expect("md_doc populated");
+        assert!(matches!(
+            md.blocks.first(),
+            Some(protoagent_ui_lib::components::markdown::MdBlock::Heading { level: 2, .. })
+        ));
+    }
+
+    check("files-editor-markdown-split", &app);
+
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::ConfirmDiscard(1))));
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::ConfirmDiscard(0))));
+    assert!(!app.files.editor.has_tabs());
+}
