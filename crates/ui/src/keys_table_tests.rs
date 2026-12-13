@@ -1,4 +1,7 @@
 use super::*;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Key, Modifiers};
+use Action::*;
 
 const CTXS: [Ctx; 5] = [InTerm, InScreen, InQueue, InPeek, InPr];
 
