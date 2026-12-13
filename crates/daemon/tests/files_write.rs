@@ -71,4 +71,18 @@ fn write_file_roundtrip_conflict_and_force_over_socket() {
         .file_type()
         .is_symlink());
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "via_link = 1\n");
+
+    // 6. New daemon reports write_file capability and serves find_files / search_files / git_file_diff
+    assert!(conn.supports_write_file());
+    let found = conn.find_files(work.to_str().unwrap(), 0).unwrap();
+    assert!(found.files.iter().any(|f| f == "settings.toml"));
+
+    let search = conn
+        .search_files(work.to_str().unwrap(), "via_link", true, 0)
+        .unwrap();
+    assert_eq!(search.matches.len(), 1);
+    assert_eq!(search.matches[0].line, 1);
+
+    let git_diff = conn.git_file_diff(&cfg_str).unwrap();
+    assert!(!git_diff.tracked);
 }

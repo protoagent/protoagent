@@ -370,6 +370,436 @@ pub(crate) fn list_dirs(
     })
 }
 
+/// Directory names skipped during fallback recursive project walks.
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+];
+
+/// `FindFiles`: recursively lists project file paths under absolute directory `root`.
+/// Uses `git ls-files` inside git repositories so `.gitignore` rules are respected automatically;
+/// falls back to a bounded breadth-first walk skipping common VCS/build folders.
+pub(crate) fn find_files(
+    root: &str,
+    limit: u32,
+) -> anyhow::Result<protoagent_protocol::FindFilesResult> {
+    use std::collections::VecDeque;
+    use std::path::Path;
+
+    let root_path = Path::new(root);
+    anyhow::ensure!(root_path.is_absolute(), "not an absolute path: {root}");
+    anyhow::ensure!(root_path.is_dir(), "not a directory: {root}");
+
+    let cap = if limit == 0 {
+        protoagent_protocol::FIND_FILES_LIMIT
+    } else {
+        limit.min(20_000)
+    } as usize;
+
+    // Fast path: git repository (`--cached --others --exclude-standard` honors .gitignore).
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root_path)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .output()
+    {
+        if out.status.success() {
+            let mut files = Vec::new();
+            let mut truncated = false;
+            for chunk in out.stdout.split(|&b| b == 0) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let rel = String::from_utf8_lossy(chunk).into_owned();
+                // Skip tracked files that were deleted in the working tree.
+                if !root_path.join(&rel).is_file() {
+                    continue;
+                }
+                if files.len() >= cap {
+                    truncated = true;
+                    break;
+                }
+                files.push(rel);
+            }
+            return Ok(protoagent_protocol::FindFilesResult {
+                root: root.to_string(),
+                files,
+                truncated,
+            });
+        }
+    }
+
+    // Fallback: bounded breadth-first walk skipping common VCS and build directories.
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut queue = VecDeque::new();
+    queue.push_back(root_path.to_path_buf());
+    while let Some(dir) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = rd.filter_map(Result::ok).collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name_s.as_ref()) {
+                    queue.push_back(entry.path());
+                }
+            } else if ft.is_file() {
+                if let Ok(rel) = entry.path().strip_prefix(root_path) {
+                    if files.len() >= cap {
+                        truncated = true;
+                        break;
+                    }
+                    files.push(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    Ok(protoagent_protocol::FindFilesResult {
+        root: root.to_string(),
+        files,
+        truncated,
+    })
+}
+
+/// Truncates a line preview to at most `max_chars` Unicode scalar values.
+fn clip_preview(line: &str, max_chars: usize) -> String {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+struct SearchOpts<'a> {
+    query_exact: &'a str,
+    query_lower: &'a str,
+    case_sensitive: bool,
+    max_file_bytes: Option<u64>,
+    cap: usize,
+}
+
+/// Scans one file line by line, pushing matches into `out` up to `opts.cap`.
+fn search_one_file(
+    path: &std::path::Path,
+    opts: &SearchOpts<'_>,
+    out: &mut Vec<protoagent_protocol::FileSearchMatch>,
+    truncated: &mut bool,
+) {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    if opts.max_file_bytes.is_some_and(|max_b| meta.len() > max_b) {
+        return;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return;
+    };
+    // Skip binary files by checking the first 4 KiB for NUL bytes.
+    let mut probe = [0u8; 4096];
+    let n = f.read(&mut probe).unwrap_or(0);
+    if probe[..n].contains(&0) {
+        return;
+    }
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return;
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    let mut reader = BufReader::new(f);
+    let mut buf = Vec::new();
+    let mut line_no: u32 = 0;
+    let mut offset: u64 = 0;
+    loop {
+        buf.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        line_no = line_no.saturating_add(1);
+        let line_str = String::from_utf8_lossy(&buf);
+        let matched_col = if opts.case_sensitive {
+            line_str
+                .find(opts.query_exact)
+                .map(|byte_idx| line_str[..byte_idx].chars().count() as u32)
+        } else {
+            let lower = line_str.to_lowercase();
+            lower
+                .find(opts.query_lower)
+                .map(|byte_idx| lower[..byte_idx].chars().count() as u32)
+        };
+        if let Some(col) = matched_col {
+            if out.len() >= opts.cap {
+                *truncated = true;
+                break;
+            }
+            out.push(protoagent_protocol::FileSearchMatch {
+                path: path_str.clone(),
+                line: line_no,
+                col,
+                offset,
+                text: clip_preview(&line_str, 200),
+            });
+        }
+        offset = offset.saturating_add(read as u64);
+    }
+}
+
+/// `SearchFiles`: searches UTF-8 text files under absolute directory `root` (or streams a single
+/// file when `root` points to a regular file, including files larger than 2 MiB).
+pub(crate) fn search_files(
+    root: &str,
+    query: &str,
+    case_sensitive: bool,
+    limit: u32,
+) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
+    use std::path::Path;
+
+    let root_path = Path::new(root);
+    anyhow::ensure!(root_path.is_absolute(), "not an absolute path: {root}");
+    if query.is_empty() {
+        return Ok(protoagent_protocol::SearchFilesResult::default());
+    }
+
+    let cap = if limit == 0 {
+        protoagent_protocol::SEARCH_FILES_LIMIT
+    } else {
+        limit.min(2_000)
+    } as usize;
+    let query_lower = if case_sensitive {
+        String::new()
+    } else {
+        query.to_lowercase()
+    };
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    if root_path.is_file() {
+        let opts = SearchOpts {
+            query_exact: query,
+            query_lower: &query_lower,
+            case_sensitive,
+            max_file_bytes: None,
+            cap,
+        };
+        search_one_file(root_path, &opts, &mut matches, &mut truncated);
+        return Ok(protoagent_protocol::SearchFilesResult { matches, truncated });
+    }
+
+    anyhow::ensure!(root_path.is_dir(), "not a file or directory: {root}");
+    let opts = SearchOpts {
+        query_exact: query,
+        query_lower: &query_lower,
+        case_sensitive,
+        max_file_bytes: Some(protoagent_protocol::MAX_WRITE_FILE as u64),
+        cap,
+    };
+    let listed = find_files(root, 10_000)?;
+    for rel in listed.files {
+        if matches.len() >= cap {
+            truncated = true;
+            break;
+        }
+        search_one_file(&root_path.join(&rel), &opts, &mut matches, &mut truncated);
+    }
+
+    Ok(protoagent_protocol::SearchFilesResult { matches, truncated })
+}
+
+/// Parses `git diff -U0` hunk headers into per-line [`protoagent_protocol::GitLineChange`] entries.
+fn parse_git_hunks(diff_u0: &str) -> (Vec<protoagent_protocol::GitLineChange>, u32, u32, u32) {
+    use protoagent_protocol::{GitLineChange, GitLineKind};
+
+    fn parse_range(spec: &str) -> Option<(u32, u32)> {
+        if let Some((start_s, count_s)) = spec.split_once(',') {
+            Some((start_s.parse().ok()?, count_s.parse().ok()?))
+        } else {
+            Some((spec.parse().ok()?, 1))
+        }
+    }
+
+    let mut lines = Vec::new();
+    let (mut added, mut modified, mut deleted) = (0u32, 0u32, 0u32);
+    for raw in diff_u0.lines() {
+        let Some(rest) = raw.strip_prefix("@@ -") else {
+            continue;
+        };
+        let Some((header, _)) = rest.split_once(" @@") else {
+            continue;
+        };
+        let Some((old_spec, new_spec)) = header.split_once(" +") else {
+            continue;
+        };
+        let (Some((_, old_count)), Some((new_start, new_count))) =
+            (parse_range(old_spec), parse_range(new_spec))
+        else {
+            continue;
+        };
+        if old_count == 0 && new_count > 0 {
+            for i in 0..new_count {
+                lines.push(GitLineChange {
+                    line: new_start.saturating_add(i),
+                    kind: GitLineKind::Added,
+                });
+            }
+            added = added.saturating_add(new_count);
+        } else if new_count == 0 && old_count > 0 {
+            lines.push(GitLineChange {
+                line: new_start.max(1),
+                kind: GitLineKind::Deleted,
+            });
+            deleted = deleted.saturating_add(old_count);
+        } else if old_count > 0 && new_count > 0 {
+            let mod_count = old_count.min(new_count);
+            for i in 0..mod_count {
+                lines.push(GitLineChange {
+                    line: new_start.saturating_add(i),
+                    kind: GitLineKind::Modified,
+                });
+            }
+            modified = modified.saturating_add(mod_count);
+            if new_count > old_count {
+                let extra = new_count - old_count;
+                for i in 0..extra {
+                    lines.push(GitLineChange {
+                        line: new_start.saturating_add(mod_count).saturating_add(i),
+                        kind: GitLineKind::Added,
+                    });
+                }
+                added = added.saturating_add(extra);
+            } else if old_count > new_count {
+                deleted = deleted.saturating_add(old_count - new_count);
+            }
+        }
+    }
+    (lines, added, modified, deleted)
+}
+
+/// `GitFileDiff`: computes per-line working-tree diff markers against `HEAD` for absolute `path`.
+pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::GitFileDiffResult> {
+    use std::path::Path;
+
+    let p = Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    let Some(parent) = p.parent() else {
+        return Ok(protoagent_protocol::GitFileDiffResult::default());
+    };
+    let Some(file_name) = p.file_name() else {
+        return Ok(protoagent_protocol::GitFileDiffResult::default());
+    };
+    if !parent.is_dir() {
+        return Ok(protoagent_protocol::GitFileDiffResult::default());
+    }
+
+    let in_repo = std::process::Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !in_repo {
+        return Ok(protoagent_protocol::GitFileDiffResult::default());
+    }
+
+    let tracked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(file_name)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !tracked {
+        return Ok(protoagent_protocol::GitFileDiffResult::default());
+    }
+
+    let diff_u0 = std::process::Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["diff", "--no-color", "-U0", "HEAD", "--"])
+        .arg(file_name)
+        .output();
+    let Ok(out) = diff_u0 else {
+        return Ok(protoagent_protocol::GitFileDiffResult {
+            tracked: true,
+            ..Default::default()
+        });
+    };
+    if !out.status.success() {
+        return Ok(protoagent_protocol::GitFileDiffResult {
+            tracked: true,
+            ..Default::default()
+        });
+    }
+    let u0_text = String::from_utf8_lossy(&out.stdout);
+    let (lines, added, modified, deleted) = parse_git_hunks(&u0_text);
+
+    let unified = if added > 0 || modified > 0 || deleted > 0 {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(parent)
+            .args(["diff", "--no-color", "-U3", "HEAD", "--"])
+            .arg(file_name)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                const MAX_UNIFIED_BYTES: usize = 128 * 1024;
+                if text.len() <= MAX_UNIFIED_BYTES {
+                    text.into_owned()
+                } else {
+                    let mut end = MAX_UNIFIED_BYTES;
+                    while !text.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    format!("{}\n... (diff truncated)\n", &text[..end])
+                }
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    Ok(protoagent_protocol::GitFileDiffResult {
+        tracked: true,
+        lines,
+        added,
+        modified,
+        deleted,
+        unified,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +967,83 @@ mod tests {
         assert!(listing.parent.is_some());
 
         assert!(create_project(&dir, "~/projects", "../escape", "", false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_search_and_git_file_diff_work_end_to_end() {
+        use protoagent_protocol::GitLineKind;
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("pa-fssearch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(dir.join(".gitignore"), "target/\nignored.txt\n").unwrap();
+        std::fs::write(dir.join("target/out.txt"), "needle in target\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "needle ignored\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(dir.join("src/bin.dat"), b"needle\0binary\n").unwrap();
+        git(&["add", ".gitignore", "src/main.rs"]);
+        git(&["commit", "-m", "init"]);
+
+        // Modify line2, delete line4, add line5
+        std::fs::write(dir.join("src/main.rs"), "line1\nline2_NEEDLE\nline3\nline5_added\n")
+            .unwrap();
+
+        let found = find_files(dir.to_str().unwrap(), 0).unwrap();
+        assert!(!found.truncated);
+        assert!(found.files.iter().any(|f| f == "src/main.rs"));
+        assert!(!found.files.iter().any(|f| f.contains("target")));
+        assert!(!found.files.iter().any(|f| f == "ignored.txt"));
+
+        // Case-insensitive directory search skips binary & ignored files
+        let hits = search_files(dir.to_str().unwrap(), "needle", false, 0).unwrap();
+        assert_eq!(hits.matches.len(), 1);
+        assert_eq!(hits.matches[0].line, 2);
+        assert_eq!(hits.matches[0].col, 6);
+        assert_eq!(hits.matches[0].offset, 6);
+
+        // Case-sensitive search misses lowercase
+        let none = search_files(dir.to_str().unwrap(), "needle", true, 0).unwrap();
+        assert!(none.matches.is_empty());
+
+        // Single-file search works directly on a file path
+        let single =
+            search_files(dir.join("src/main.rs").to_str().unwrap(), "added", true, 0).unwrap();
+        assert_eq!(single.matches.len(), 1);
+        assert_eq!(single.matches[0].line, 4);
+
+        // Git file diff detects modified + added/deleted lines and produces unified diff
+        let diff = git_file_diff(dir.join("src/main.rs").to_str().unwrap()).unwrap();
+        assert!(diff.tracked);
+        assert!(diff
+            .lines
+            .iter()
+            .any(|l| l.line == 2 && l.kind == GitLineKind::Modified));
+        assert!(diff.modified >= 1);
+        assert!(diff.unified.contains("+line2_NEEDLE"));
+
+        // Untracked file returns tracked = false
+        std::fs::write(dir.join("src/new.rs"), "hello\n").unwrap();
+        let untracked = git_file_diff(dir.join("src/new.rs").to_str().unwrap()).unwrap();
+        assert!(!untracked.tracked);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
