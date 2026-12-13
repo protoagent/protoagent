@@ -1,6 +1,7 @@
 #[macro_use]
 pub mod dlog;
 pub mod assignments;
+pub mod fs;
 pub mod hooks;
 pub mod hub;
 pub mod lock_order;

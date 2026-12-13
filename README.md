@@ -7,7 +7,7 @@ views over a unix socket. Sessions outlive the window: close it, reopen it, and 
 live session with its output history. On top of sessions: pipelines of steps
 (agent → check → human decision) and remote nodes over SSH.
 
-Written in Rust. The root `Cargo.toml` declares the MIT license. The design docs in [`docs/`](docs/) are in Russian;
+Written in Rust. MIT license, see [`LICENSE`](LICENSE). The design docs in [`docs/`](docs/) are in Russian;
 [README.ru.md](README.ru.md) is the longer Russian readme.
 
 ## Platforms

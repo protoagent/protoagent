@@ -1,0 +1,514 @@
+//! `FilesMsg` handler: `App::handle_files`.
+
+use super::*;
+
+impl App {
+    pub(crate) fn handle_files(&mut self, msg: FilesMsg) -> Task<Msg> {
+        match msg {
+            FilesMsg::Toggle => {
+                let files = SessionKey::files();
+                if self.screen == crate::Screen::Terminal && self.ws.focused_key() == Some(&files) {
+                    return self.handle_files(FilesMsg::Close);
+                }
+                let (node, path) = self.default_files_root();
+                self.open_files_at(node, path)
+            }
+            FilesMsg::OpenAt(node, path) => self.open_files_at(node, path),
+            FilesMsg::OpenNode(node) => {
+                let path = self.node_files_root(&node);
+                self.open_files_at(node, path)
+            }
+            FilesMsg::Close => {
+                self.files.menu = None;
+                self.files.drag = FileDrag::Idle;
+                self.ws.close_session(&SessionKey::files());
+                self.after_close()
+            }
+            FilesMsg::Navigate(path) => {
+                self.files.menu = None;
+                self.files.model.navigate(path);
+                let cwd = self.files.model.cwd.clone();
+                let mut tasks = vec![self.fetch_dir(cwd, 0, false, false)];
+                if self.files.model.view == ViewMode::Columns {
+                    tasks.push(self.ensure_columns_loaded());
+                }
+                Task::batch(tasks)
+            }
+            FilesMsg::Up => {
+                let Some(parent) = self.files.model.parent_of_cwd() else {
+                    return Task::none();
+                };
+                self.handle_files(FilesMsg::Navigate(parent))
+            }
+            FilesMsg::Refresh => {
+                self.files.menu = None;
+                let cwd = self.files.model.cwd.clone();
+                self.fetch_dir(cwd, 0, false, true)
+            }
+            FilesMsg::LoadMore => {
+                let cwd = self.files.model.cwd.clone();
+                let offset = self
+                    .files
+                    .model
+                    .cache
+                    .get_ready(&cwd)
+                    .map_or(0, |d| d.entries.len() as u32);
+                self.fetch_dir(cwd, offset, true, false)
+            }
+            FilesMsg::SetView(view) => {
+                self.files.menu = None;
+                self.files.model.view = view;
+                match view {
+                    ViewMode::Columns => {
+                        self.files.model.rebuild_columns();
+                        self.ensure_columns_loaded()
+                    }
+                    ViewMode::Grid => self.request_visible_thumbs(),
+                    ViewMode::Table | ViewMode::Tree => Task::none(),
+                }
+            }
+            FilesMsg::Sort(by) => {
+                self.files.model.sort.toggle(by);
+                Task::none()
+            }
+            FilesMsg::ToggleHidden => {
+                self.files.model.show_hidden = !self.files.model.show_hidden;
+                Task::none()
+            }
+            FilesMsg::Filter(q) => {
+                self.files.model.filter = q;
+                Task::none()
+            }
+            FilesMsg::ToggleExpand(path) => {
+                if self.files.model.toggle_expand(&path) {
+                    self.fetch_dir(path, 0, false, true)
+                } else {
+                    Task::none()
+                }
+            }
+            FilesMsg::OpenColumn(col_idx, path) => {
+                self.files.menu = None;
+                self.files.model.open_in_column(col_idx, path);
+                let cwd = self.files.model.cwd.clone();
+                self.fetch_dir(cwd, 0, false, false)
+            }
+            FilesMsg::RowPress(path) => {
+                self.files.menu = None;
+                let now = std::time::Instant::now();
+                let is_double = self.files.last_click.as_ref().is_some_and(|(p, t)| {
+                    p == &path && now.duration_since(*t).as_millis() <= DOUBLE_CLICK_MS
+                });
+                if is_double {
+                    self.files.last_click = None;
+                    self.files.drag = FileDrag::Idle;
+                    return self.handle_files(FilesMsg::OpenEntry(path));
+                }
+                self.files.last_click = Some((path.clone(), now));
+
+                let order = self.visible_paths_for_selection();
+                let mode = if self.shift_held {
+                    SelectMode::Range
+                } else if self.cmd_held {
+                    SelectMode::Toggle
+                } else {
+                    SelectMode::Single
+                };
+                self.files.model.select(&path, mode, &order);
+
+                let drag_paths = self.files.model.action_paths(&path);
+                self.files.drag = FileDrag::Pending {
+                    origin: None,
+                    node: self.files.node.clone(),
+                    paths: drag_paths,
+                };
+                if self.files.model.view == ViewMode::Columns {
+                    return self.request_selected_preview();
+                }
+                Task::none()
+            }
+            FilesMsg::Step(delta) => {
+                let order = self.visible_paths_for_selection();
+                if order.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .files
+                    .model
+                    .anchor
+                    .as_deref()
+                    .or_else(|| self.files.model.selection.iter().next().map(String::as_str))
+                    .and_then(|p| order.iter().position(|x| x == p));
+                let next_idx = match cur {
+                    None => {
+                        if delta < 0 {
+                            order.len() - 1
+                        } else {
+                            0
+                        }
+                    }
+                    Some(i) => (i as isize + delta).clamp(0, (order.len() - 1) as isize) as usize,
+                };
+                let next_path = order[next_idx].clone();
+                self.files
+                    .model
+                    .select(&next_path, SelectMode::Single, &order);
+                if self.files.model.view == ViewMode::Columns {
+                    return self.request_selected_preview();
+                }
+                Task::none()
+            }
+            FilesMsg::OpenSelected => {
+                let Some(path) = self
+                    .files
+                    .model
+                    .anchor
+                    .clone()
+                    .or_else(|| self.files.model.selection.iter().next().cloned())
+                else {
+                    return Task::none();
+                };
+                self.handle_files(FilesMsg::OpenEntry(path))
+            }
+            FilesMsg::OpenEntry(path) => {
+                self.files.menu = None;
+                if let Some(entry) = self.files.model.find_entry(&path) {
+                    if entry.is_dir_like() {
+                        return self.handle_files(FilesMsg::Navigate(path));
+                    }
+                }
+                if self.files.node.is_local() {
+                    if let Err(e) = protoagent_sys::open_path(&path) {
+                        self.push_event(&format!("open failed: {e}"), None);
+                    }
+                    Task::none()
+                } else {
+                    self.handle(Msg::Window(WindowMsg::OpenRemote(
+                        self.files.node.clone(),
+                        path,
+                    )))
+                }
+            }
+            FilesMsg::Reveal(path) => {
+                self.files.menu = None;
+                if !self.files.node.is_local() {
+                    self.push_event(&FilesError::LocalOnly.to_string(), None);
+                    return Task::none();
+                }
+                if let Err(e) = protoagent_sys::reveal_path(&path) {
+                    self.push_event(&format!("reveal failed: {e}"), None);
+                }
+                Task::none()
+            }
+            FilesMsg::CopyPath(path) => {
+                self.files.menu = None;
+                let paths = self.files.model.action_paths(&path);
+                let text = paths.join("\n");
+                let ok = super::super::window::set_clipboard(text);
+                let note = if ok {
+                    if paths.len() > 1 {
+                        format!("copied {} paths", paths.len())
+                    } else {
+                        "path copied".into()
+                    }
+                } else {
+                    "clipboard unavailable".into()
+                };
+                self.push_event(&note, None);
+                Task::none()
+            }
+            FilesMsg::CopyFile(path) => {
+                self.files.menu = None;
+                if !self.files.node.is_local() {
+                    self.push_event(&FilesError::LocalOnly.to_string(), None);
+                    return Task::none();
+                }
+                let paths: Vec<std::path::PathBuf> = self
+                    .files
+                    .model
+                    .action_paths(&path)
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .collect();
+                let ok = super::super::window::set_clipboard_files(&paths);
+                let note = if ok {
+                    if paths.len() > 1 {
+                        format!("copied {} files to clipboard", paths.len())
+                    } else {
+                        "file copied to clipboard".into()
+                    }
+                } else {
+                    "clipboard file copy unavailable".into()
+                };
+                self.push_event(&note, None);
+                Task::none()
+            }
+            FilesMsg::InsertIntoSession(path) => {
+                self.files.menu = None;
+                let Some(t) = self.ws.focused() else {
+                    self.push_event("no active session to insert path into", None);
+                    return Task::none();
+                };
+                let target_session = t.session.clone();
+                let paths = self.files.model.action_paths(&path);
+                self.paste_paths_into_session(&target_session, &self.files.node.clone(), &paths);
+                Task::none()
+            }
+            FilesMsg::Menu(target) => {
+                self.files.menu = target;
+                Task::none()
+            }
+            FilesMsg::PromptNewFolder => {
+                self.files.menu = None;
+                self.files.inline = Some(InlineAction::NewFolder {
+                    name: String::new(),
+                });
+                Task::none()
+            }
+            FilesMsg::PromptRename(path) => {
+                self.files.menu = None;
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.files.inline = Some(InlineAction::Rename { path, name });
+                Task::none()
+            }
+            FilesMsg::PromptDelete(path) => {
+                self.files.menu = None;
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                let is_dir = self
+                    .files
+                    .model
+                    .find_entry(&path)
+                    .is_some_and(|e| e.kind == protoagent_protocol::FileKind::Dir);
+                self.files.inline = Some(InlineAction::ConfirmDelete { path, name, is_dir });
+                Task::none()
+            }
+            FilesMsg::InlineInput(s) => {
+                match &mut self.files.inline {
+                    Some(InlineAction::NewFolder { name })
+                    | Some(InlineAction::Rename { name, .. }) => *name = s,
+                    _ => {}
+                }
+                Task::none()
+            }
+            FilesMsg::InlineCancel => {
+                self.files.inline = None;
+                Task::none()
+            }
+            FilesMsg::InlineSubmit => {
+                let Some(action) = self.files.inline.take() else {
+                    return Task::none();
+                };
+                let d = Daemon::for_node(&self.files.node);
+                match action {
+                    InlineAction::NewFolder { name } => {
+                        let name = name.trim().to_string();
+                        if name.is_empty()
+                            || name.contains('/')
+                            || name.contains('\\')
+                            || name == "."
+                            || name == ".."
+                        {
+                            self.push_event("invalid folder name", None);
+                            return Task::none();
+                        }
+                        let target = std::path::Path::new(&self.files.model.cwd)
+                            .join(&name)
+                            .to_string_lossy()
+                            .into_owned();
+                        perform(
+                            move || match d.with_conn(|c| c.create_dir(&target)) {
+                                Ok(()) => Ok(format!("created folder {name}")),
+                                Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                    Err(FilesError::UnsupportedDaemon.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                        )
+                    }
+                    InlineAction::Rename { path, name } => {
+                        let name = name.trim().to_string();
+                        if name.is_empty()
+                            || name.contains('/')
+                            || name.contains('\\')
+                            || name == "."
+                            || name == ".."
+                        {
+                            self.push_event("invalid name", None);
+                            return Task::none();
+                        }
+                        let Some(parent) = std::path::Path::new(&path).parent() else {
+                            return Task::none();
+                        };
+                        let to = parent.join(&name).to_string_lossy().into_owned();
+                        if to == path {
+                            return Task::none();
+                        }
+                        perform(
+                            move || match d.with_conn(|c| c.rename_path(&path, &to)) {
+                                Ok(()) => Ok(format!("renamed to {name}")),
+                                Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                    Err(FilesError::UnsupportedDaemon.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                        )
+                    }
+                    InlineAction::ConfirmDelete { path, name, is_dir } => {
+                        self.files.model.selection.remove(&path);
+                        perform(
+                            move || match d.with_conn(|c| c.delete_path(&path, is_dir)) {
+                                Ok(()) => Ok(format!("deleted {name}")),
+                                Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                    Err(FilesError::UnsupportedDaemon.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                        )
+                    }
+                }
+            }
+            FilesMsg::Mutated(res) => match res {
+                Ok(note) => {
+                    self.push_event(&note, None);
+                    let cwd = self.files.model.cwd.clone();
+                    self.fetch_dir(cwd, 0, false, true)
+                }
+                Err(e) => {
+                    self.push_event(&e, None);
+                    Task::none()
+                }
+            },
+            FilesMsg::Loaded {
+                node,
+                path,
+                gen,
+                append,
+                res,
+            } => {
+                if node != self.files.node {
+                    return Task::none();
+                }
+                match res {
+                    Ok(listing) => {
+                        let applied = self.files.model.apply_listing(&path, gen, append, listing);
+                        if applied && self.files.model.view == ViewMode::Grid {
+                            return self.request_visible_thumbs();
+                        }
+                    }
+                    Err(err) => {
+                        self.files.model.apply_error(&path, gen, err);
+                    }
+                }
+                Task::none()
+            }
+            FilesMsg::ThumbLoaded { key, bytes } => {
+                let (handle, len) = match bytes {
+                    Some(raw) => {
+                        let len = raw.len();
+                        (super::helpers::decode_thumb(&raw), len)
+                    }
+                    None => (None, 0),
+                };
+                self.files.thumbs.insert(key, handle, len);
+                if self.files.model.view == ViewMode::Grid {
+                    return self.request_visible_thumbs();
+                }
+                Task::none()
+            }
+            FilesMsg::PreviewLoaded { key, text } => {
+                // ignore stale previews if selection moved away
+                let still_selected = self
+                    .files
+                    .model
+                    .selection
+                    .iter()
+                    .next()
+                    .is_some_and(|p| p == &key.path)
+                    && self.files.node == key.node;
+                if !still_selected {
+                    return Task::none();
+                }
+                self.files.preview = text.map(|s| {
+                    let all: Vec<&str> = s.lines().collect();
+                    let truncated = all.len() > MAX_TEXT_PREVIEW_LINES;
+                    let lines = all
+                        .into_iter()
+                        .take(MAX_TEXT_PREVIEW_LINES)
+                        .map(|l| l.chars().take(120).collect())
+                        .collect();
+                    TextPreview {
+                        key,
+                        lines,
+                        truncated,
+                    }
+                });
+                Task::none()
+            }
+            FilesMsg::Pointer(pos) => {
+                match &mut self.files.drag {
+                    FileDrag::Idle => {}
+                    FileDrag::Pending {
+                        origin,
+                        node,
+                        paths,
+                    } => match origin {
+                        None => *origin = Some(pos),
+                        Some(start) => {
+                            let dx = pos.x - start.x;
+                            let dy = pos.y - start.y;
+                            if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+                                let node = node.clone();
+                                let paths = paths.clone();
+                                self.files.drag = FileDrag::Active {
+                                    at: pos,
+                                    node,
+                                    paths,
+                                    over: None,
+                                };
+                            }
+                        }
+                    },
+                    FileDrag::Active { at, .. } => *at = pos,
+                }
+                Task::none()
+            }
+            FilesMsg::DropHover(pane) => {
+                if let FileDrag::Active { over, .. } = &mut self.files.drag {
+                    *over = Some(pane);
+                }
+                Task::none()
+            }
+            FilesMsg::DropLeave(pane) => {
+                if let FileDrag::Active { over, .. } = &mut self.files.drag {
+                    if *over == Some(pane) {
+                        *over = None;
+                    }
+                }
+                Task::none()
+            }
+            FilesMsg::DropOnPane(pane) => {
+                let drag = std::mem::replace(&mut self.files.drag, FileDrag::Idle);
+                let FileDrag::Active { node, paths, .. } = drag else {
+                    return Task::none();
+                };
+                let Some(session) = self.ws.get(pane).and_then(|g| g.key()).cloned() else {
+                    return Task::none();
+                };
+                self.paste_paths_into_session(&session, &node, &paths);
+                Task::none()
+            }
+            FilesMsg::CancelDrag => {
+                self.files.drag = FileDrag::Idle;
+                Task::none()
+            }
+        }
+    }
+}

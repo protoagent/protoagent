@@ -42,13 +42,13 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель), `moves.rs` (перенос сессии между нодами)
 
 **daemon** (`crates/daemon/src/`)
-- `server.rs` — коннекты и запросы; `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`, для локов `Session` проверяется в debug через `lock_order.rs`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
+- `server.rs` — коннекты и запросы; `server/dispatch.rs` — разбор управляющего запроса по доменам (сессии, fs, задания, проекты, GitHub/Linear, конвейеры, перенос): каждый обработчик отвечает на свои варианты `Request` и возвращает чужие; `fs.rs` — файловые хелперы файлового браузера и выбора проекта (`read_chunk`, `list_files`, `write_fs_file`, `list_dirs`, `create_project`, …); `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`, для локов `Session` проверяется в debug через `lock_order.rs`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
 - `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров; `moves.rs` — перенос сессии (пакет, распаковка); `summarizer.rs` — очередь резюме сессий
 - `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
 
 **ui** (`crates/ui/src/`)
-- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` — `FleetMsg` по диалогам, `queries`, `new_project`), `files`, `keys`, `panes`, `term`, `subscription`, `ui_state` …)
+- `main.rs`, `app/` — `App::handle` по доменам (`sessions`, `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` — `FleetMsg` по диалогам, `queries`, `new_project`), `files` + `files/` (`state`, `handler` — `FilesMsg`, `helpers`, `tests`), `keys`, `panes`, `term`, `subscription`, `ui_state` …)
 - `views/` — экраны (`home`, `project`, `rail`, `files`, `inspector/`, `prs`, `run`, `queue`, `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
 - `files_model.rs` — чистая модель файлового браузера (без iced): LRU-кэш каталогов, генерации загрузки, сортировка/фильтр, мультивыбор, плоское дерево и цепочка Miller-колонок
 - `components/` — библиотека B4 (StateMark, SessionRow, PrRow, PipelineGraph, primitives, text)
@@ -92,6 +92,10 @@ cargo test --workspace               # быстрый прогон (тяжёлы
 ./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
 scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
 ./scripts/install.sh                 # release-сборка и установка
+cargo deny check                     # лицензии, advisories, дубли версий, источники (deny.toml; нужна сеть)
 ```
+
+`cargo deny check` не входит в CI: проверка advisories тянет базу RustSec из сети, и новое advisory
+роняет сборку без изменений в коде. Запускать вручную (`cargo install cargo-deny --locked`).
 
 GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets`, `cargo test --workspace`, а также clippy `protoagent-core --no-default-features` и `cargo test -p protoagent-cli` (сборка без `sqlite`) на Linux и macOS.

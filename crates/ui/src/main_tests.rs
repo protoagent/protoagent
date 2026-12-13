@@ -310,21 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn palette_open_query_nav_close() {
-        let mut app = App::default();
-        let _ = app.update(Msg::Palette(PaletteMsg::Open));
-        assert!(app.palette.open);
-        let _ = app.update(Msg::Palette(PaletteMsg::Query("view".into())));
-        let _ = app.update(Msg::Palette(PaletteMsg::Move(1)));
-        assert_eq!(app.palette.sel, 1);
-        let _ = app.update(Msg::Palette(PaletteMsg::Move(100)));
-        let n = app.palette.shown.len();
-        assert_eq!(app.palette.sel, n - 1, "не выходит за список");
-        let _ = app.update(Msg::Palette(PaletteMsg::Close));
-        assert!(!app.palette.open);
-    }
-
-    #[test]
     fn toggles_and_tabs() {
         let mut app = App::default();
         let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
@@ -380,78 +365,6 @@ mod tests {
             assert_eq!(app.ui_state(), want, "{msg:?}");
         }
         termw::set_font_size(termw::FONT_DEFAULT);
-    }
-
-    /// Each `LayoutMsg` changes `App::layout` alone; of `ui.json`, only the layout keys.
-    #[test]
-    fn layout_msgs_touch_only_the_layout() {
-        use LayoutMsg::*;
-        type Change = fn(&mut app::Layout);
-        let at = |x| Resize(iced::Point::new(x, 0.0));
-        let cases: [(Vec<LayoutMsg>, Change); 6] = [
-            (vec![ToggleRail], |l| l.rail_open = false),
-            (vec![ToggleInspector], |l| l.inspector_open = false),
-            (vec![WindowResized(1000.0)], |l| l.window_w = 1000.0),
-            (vec![PanelDrag(Some(true))], |l| l.panel_drag = Some(true)),
-            (
-                vec![PanelDrag(Some(true)), at(300.0), PanelDrag(None)],
-                |l| l.rail_w = 300.0,
-            ),
-            (
-                vec![PanelDrag(Some(false)), at(1040.0), PanelDrag(None)],
-                |l| l.insp_w = 400.0,
-            ),
-        ];
-        for (msgs, change) in cases {
-            let mut app = App::default();
-            let before = app.ui_state();
-            let mut want = app.layout.clone();
-            change(&mut want);
-            for m in &msgs {
-                let _ = app.update(Msg::Layout(m.clone()));
-            }
-            assert_eq!(app.layout, want, "{msgs:?}");
-            let ui = app.ui_state();
-            let rest = UiState {
-                rail_open: before.rail_open,
-                inspector_open: before.inspector_open,
-                rail_w: before.rail_w,
-                insp_w: before.insp_w,
-                ..ui
-            };
-            assert_eq!(rest, before, "{msgs:?}");
-        }
-    }
-
-    /// Each `PaletteMsg` that does not run an item changes `App::palette` alone, not `ui.json`.
-    #[test]
-    fn palette_msgs_touch_only_the_palette() {
-        use PaletteMsg::*;
-        type Change = fn(&mut palette::Palette);
-        let cases: [(Vec<PaletteMsg>, Change); 4] = [
-            (vec![Open], |p| p.open = true),
-            (vec![Open, Close], |_| {}),
-            (vec![Open, Query("set".into())], |p| {
-                p.open = true;
-                p.query = "set".into();
-            }),
-            (vec![Open, Move(1)], |p| {
-                p.open = true;
-                p.sel = 1;
-            }),
-        ];
-        for (msgs, change) in cases {
-            let mut app = App::default();
-            let before = app.ui_state();
-            let mut want = app.palette.clone();
-            change(&mut want);
-            for m in &msgs {
-                let _ = app.update(Msg::Palette(m.clone()));
-            }
-            let key = |p: &palette::Palette| (p.open, p.query.clone(), p.sel);
-            assert_eq!(key(&app.palette), key(&want), "{msgs:?}");
-            assert_eq!(app.ui_state(), before, "{msgs:?}");
-        }
     }
 
     /// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it

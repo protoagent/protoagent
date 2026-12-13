@@ -372,4 +372,50 @@ mod tests {
         assert_eq!(run.label, label);
         assert!(!app.palette.open, "and the palette closes");
     }
+
+    #[test]
+    fn palette_open_query_nav_close() {
+        let mut app = App::default();
+        let _ = app.update(Msg::Palette(PaletteMsg::Open));
+        assert!(app.palette.open);
+        let _ = app.update(Msg::Palette(PaletteMsg::Query("view".into())));
+        let _ = app.update(Msg::Palette(PaletteMsg::Move(1)));
+        assert_eq!(app.palette.sel, 1);
+        let _ = app.update(Msg::Palette(PaletteMsg::Move(100)));
+        let n = app.palette.shown.len();
+        assert_eq!(app.palette.sel, n - 1, "не выходит за список");
+        let _ = app.update(Msg::Palette(PaletteMsg::Close));
+        assert!(!app.palette.open);
+    }
+
+    /// Each `PaletteMsg` that does not run an item changes `App::palette` alone, not `ui.json`.
+    #[test]
+    fn palette_msgs_touch_only_the_palette() {
+        use PaletteMsg::*;
+        type Change = fn(&mut palette::Palette);
+        let cases: [(Vec<PaletteMsg>, Change); 4] = [
+            (vec![Open], |p| p.open = true),
+            (vec![Open, Close], |_| {}),
+            (vec![Open, Query("set".into())], |p| {
+                p.open = true;
+                p.query = "set".into();
+            }),
+            (vec![Open, Move(1)], |p| {
+                p.open = true;
+                p.sel = 1;
+            }),
+        ];
+        for (msgs, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = app.palette.clone();
+            change(&mut want);
+            for m in &msgs {
+                let _ = app.update(Msg::Palette(m.clone()));
+            }
+            let key = |p: &palette::Palette| (p.open, p.query.clone(), p.sel);
+            assert_eq!(key(&app.palette), key(&want), "{msgs:?}");
+            assert_eq!(app.ui_state(), before, "{msgs:?}");
+        }
+    }
 }
