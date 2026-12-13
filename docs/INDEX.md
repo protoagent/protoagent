@@ -92,6 +92,10 @@ cargo test --workspace               # быстрый прогон (тяжёлы
 ./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
 scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
 ./scripts/install.sh                 # release-сборка и установка
+cargo deny check                     # лицензии, advisories, дубли версий, источники (deny.toml; нужна сеть)
 ```
+
+`cargo deny check` не входит в CI: проверка advisories тянет базу RustSec из сети, и новое advisory
+роняет сборку без изменений в коде. Запускать вручную (`cargo install cargo-deny --locked`).
 
 GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets`, `cargo test --workspace`, а также clippy `protoagent-core --no-default-features` и `cargo test -p protoagent-cli` (сборка без `sqlite`) на Linux и macOS.
