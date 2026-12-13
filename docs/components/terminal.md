@@ -4,7 +4,7 @@ Milestone: M4. Самый сложный компонент — здесь жи�
 Зависимости: alacritty_terminal (VT-парсер + сетка), iced 0.14 (`shader`-виджет на wgpu +
 canvas-оверлей), swash (растр глифов в атлас), arboard; ввод — xterm-последовательности
 
-Код: `crates/ui/src/termw.rs` (`TermShared`, виджет, мышь/выделение/ссылки),
+Код: `crates/ui/src/termw.rs` (фасад), `termw/shared.rs` (`TermShared`, подача вывода), `termw/widget.rs` (виджет, мышь/выделение/ссылки), `termw/metrics.rs` (шрифт и размер ячейки),
 `termw/frame.rs` (снимок видимых ячеек и стилизованные строки для кадра), `termw/gpu.rs`
 (рендер; в `termw/gpu/`: `encode.rs`, атлас `atlas.rs`, шейдер `pipeline.rs`), `termw/boxdraw.rs` (рамки/блоки), `termw/input.rs` (клавиши),
 `termworker.rs` (поток панели).
