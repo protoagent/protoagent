@@ -1126,9 +1126,15 @@ pub struct Transcript {
     offset: u64,
     /// inode of the main file: a new one is a rewrite (write + rename), read from the start
     ino: u64,
+    /// the first bytes of the main file consumed (up to `HEAD_LEN`): an in-place rewrite that
+    /// keeps the inode and does not shrink the file, but changes them, is read from the start
+    head: Vec<u8>,
     /// when `scan.repos` (`git remote` per folder) was last emptied: a changed remote shows
     repos_at: Option<std::time::Instant>,
 }
+
+/// How many leading bytes of a transcript `Transcript::head` keeps.
+const HEAD_LEN: usize = 1024;
 
 /// How long a folder's `owner/repo` is trusted before `git remote` is asked again.
 const REPOS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1221,9 +1227,14 @@ impl Transcript {
         let mut tail = Vec::new();
         let read = std::fs::File::open(path).and_then(|mut f| {
             let md = f.metadata()?;
-            // shortcut: an in-place rewrite to the same or a longer length keeps the inode and
-            // goes unnoticed; Claude appends, and a replace (write + rename) changes the inode.
-            if md.len() < self.offset || md.ino() != self.ino {
+            // an in-place rewrite keeps the inode; one to the same or a longer length shows by
+            // its first bytes. shortcut: a rewrite that keeps them is still missed.
+            let head_changed = !self.head.is_empty() && {
+                use std::os::unix::fs::FileExt;
+                let mut h = vec![0; self.head.len()];
+                f.read_exact_at(&mut h, 0).is_err() || h != self.head
+            };
+            if md.len() < self.offset || md.ino() != self.ino || head_changed {
                 let repos_at = self.repos_at;
                 let format = self.format;
                 *self = Self::for_format(format); // rewritten, not appended to
@@ -1240,6 +1251,9 @@ impl Transcript {
         }
         // a line still being written waits for its newline before it joins the checkpoint
         let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        // below `HEAD_LEN` the head is the whole consumed part, so `tail` continues it
+        let more = HEAD_LEN.saturating_sub(self.head.len()).min(done);
+        self.head.extend_from_slice(&tail[..more]);
         let feed_chunk = |scan: &mut Scan, st: &mut FileScan, chunk: &str| match self.format {
             TranscriptFormat::Claude => scan.lines(chunk, st, true),
             TranscriptFormat::Agy => scan.agy_lines(chunk, st),
@@ -1346,6 +1360,35 @@ mod transcript_tests {
         t.update(file);
         assert!(t.scan.repos.is_empty(), "expired entry dropped");
         let _ = std::fs::remove_file(file);
+    }
+
+    /// An in-place rewrite (same inode) to a longer file is read from the start.
+    #[test]
+    fn an_in_place_rewrite_to_a_longer_file_is_read_again() {
+        let edit = |file: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"assistant","timestamp":"t","message":{"content":[
+                    {"type":"tool_use","id":file,"name":"Edit","input":{"file_path":file}}]}})
+            )
+        };
+        let files = |a: Vec<Artifact>| -> Vec<String> {
+            a.into_iter()
+                .filter(|a| a.kind == "file")
+                .map(|a| a.text)
+                .collect()
+        };
+        let path = std::env::temp_dir().join(format!("pa-inplace-{}.jsonl", std::process::id()));
+        std::fs::write(&path, edit("/a")).unwrap();
+        let mut t = Transcript::default();
+        assert_eq!(files(t.update(&path)), ["/a"]);
+        let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+        // `fs::write` truncates the same file: the inode stays
+        std::fs::write(&path, edit("/b") + &edit("/c")).unwrap();
+        let same = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+        assert_eq!(ino, same);
+        assert_eq!(files(t.update(&path)), ["/b", "/c"]);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A file named by its path in the answer is an artifact if it exists; a missing one is not.
