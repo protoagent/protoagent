@@ -264,6 +264,10 @@ pub enum TabBody {
         total_size: u64,
         page_len: usize,
         loading_page: bool,
+        search_query: String,
+        search_loading: bool,
+        search_matches: Vec<protoagent_protocol::FileSearchMatch>,
+        search_error: Option<String>,
     },
     Image {
         handle: ImageHandle,
@@ -337,6 +341,8 @@ pub enum LoadedFile {
         reason: String,
         size: u64,
     },
+    /// Path turned out to be a directory (e.g. clicked from a Markdown link): navigate Explorer.
+    Directory(String),
 }
 
 /// Typed save failure distinguishing optimistic-lock conflicts from general daemon errors.
@@ -705,10 +711,18 @@ pub enum EditorMsg {
     LargePage(u64),
     LargePageLoaded {
         key: FileTabKey,
-        offset: u64,
-        res: Result<(String, u64, usize), String>,
+        res: Result<(u64, String, u64, usize), String>,
+    },
+    /// In-file search inside a `TabBody::LargeText` (>2 MiB) file via streaming `SearchFiles`.
+    LargeSearchQuery(String),
+    LargeSearchSubmit,
+    LargeSearchLoaded {
+        key: FileTabKey,
+        res: Result<protoagent_protocol::SearchFilesResult, String>,
     },
     Event(CodeMsg),
+    /// Reads the system clipboard and dispatches `CodeMsg::Paste` (used for non-Latin `Ctrl+V`).
+    PasteClipboard,
     Save {
         force: bool,
     },
@@ -941,6 +955,10 @@ impl App {
                             total_size,
                             page_len,
                             loading_page: false,
+                            search_query: String::new(),
+                            search_loading: false,
+                            search_matches: Vec::new(),
+                            search_error: None,
                         };
                     }
                     Ok(LoadedFile::Image { bytes, size }) => match decode_full_image(&bytes) {
@@ -961,6 +979,12 @@ impl App {
                     },
                     Ok(LoadedFile::Unsupported { reason, size }) => {
                         self.files.editor.tabs[idx].body = TabBody::Unsupported { reason, size };
+                    }
+                    Ok(LoadedFile::Directory(dir_path)) => {
+                        self.files.editor.remove_tab(idx);
+                        self.files.editor.sidebar_open = true;
+                        self.files.search.open = false;
+                        return self.handle_files(FilesMsg::Navigate(dir_path));
                     }
                     Err(e) => {
                         self.files.editor.tabs[idx].body = TabBody::Error(e.to_string());
@@ -989,29 +1013,33 @@ impl App {
                     return perform(
                         move || read_large_page(&d, &req_path, clamped),
                         move |res| {
-                            Msg::Files(FilesMsg::Editor(EditorMsg::LargePageLoaded {
-                                key,
-                                offset: clamped,
-                                res,
-                            }))
+                            Msg::Files(FilesMsg::Editor(EditorMsg::LargePageLoaded { key, res }))
                         },
                     );
                 }
                 Task::none()
             }
-            EditorMsg::LargePageLoaded { key, offset, res } => {
+            EditorMsg::LargePageLoaded { key, res } => {
                 let Some(idx) = self.files.editor.find_tab(&key) else {
                     return Task::none();
                 };
                 match res {
-                    Ok((text, total_size, page_len)) => {
-                        self.files.editor.tabs[idx].body = TabBody::LargeText {
-                            text,
-                            offset,
-                            total_size,
-                            page_len,
-                            loading_page: false,
-                        };
+                    Ok((aligned_offset, text, total_size, page_len)) => {
+                        if let TabBody::LargeText {
+                            text: cur_text,
+                            offset: cur_off,
+                            total_size: cur_total,
+                            page_len: cur_len,
+                            loading_page,
+                            ..
+                        } = &mut self.files.editor.tabs[idx].body
+                        {
+                            *cur_text = text;
+                            *cur_off = aligned_offset;
+                            *cur_total = total_size;
+                            *cur_len = page_len;
+                            *loading_page = false;
+                        }
                     }
                     Err(e) => {
                         if let TabBody::LargeText { loading_page, .. } =
@@ -1023,6 +1051,88 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            EditorMsg::LargeSearchQuery(q) => {
+                if let Some(TabBody::LargeText { search_query, .. }) =
+                    self.files.editor.active_tab_mut().map(|t| &mut t.body)
+                {
+                    *search_query = q;
+                }
+                Task::none()
+            }
+            EditorMsg::LargeSearchSubmit => {
+                let Some(tab) = self.files.editor.active_tab_mut() else {
+                    return Task::none();
+                };
+                let key = tab.key.clone();
+                let query = match &mut tab.body {
+                    TabBody::LargeText {
+                        search_query,
+                        search_loading,
+                        search_matches,
+                        search_error,
+                        ..
+                    } => {
+                        let q = search_query.trim().to_string();
+                        if q.is_empty() {
+                            *search_loading = false;
+                            search_matches.clear();
+                            *search_error = None;
+                            return Task::none();
+                        }
+                        *search_loading = true;
+                        *search_error = None;
+                        q
+                    }
+                    _ => return Task::none(),
+                };
+                let d = Daemon::for_node(&key.node);
+                let req_path = key.path.clone();
+                perform(
+                    move || {
+                        d.with_conn(|c| c.search_files(&req_path, &query, false, 100))
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| {
+                        Msg::Files(FilesMsg::Editor(EditorMsg::LargeSearchLoaded { key, res }))
+                    },
+                )
+            }
+            EditorMsg::LargeSearchLoaded { key, res } => {
+                let Some(idx) = self.files.editor.find_tab(&key) else {
+                    return Task::none();
+                };
+                if let TabBody::LargeText {
+                    search_loading,
+                    search_matches,
+                    search_error,
+                    ..
+                } = &mut self.files.editor.tabs[idx].body
+                {
+                    *search_loading = false;
+                    match res {
+                        Ok(r) => {
+                            *search_matches = r.matches;
+                            *search_error = None;
+                        }
+                        Err(e) => {
+                            search_matches.clear();
+                            *search_error = Some(e);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            EditorMsg::PasteClipboard => {
+                let text = arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.get_text())
+                    .ok();
+                match text {
+                    Some(s) if !s.is_empty() => {
+                        self.handle_editor(EditorMsg::Event(CodeMsg::Paste(s)))
+                    }
+                    _ => Task::none(),
+                }
             }
             EditorMsg::Event(ev) => {
                 if matches!(ev, CodeMsg::WriteRequested) {
@@ -1036,7 +1146,7 @@ impl App {
                     return Task::none();
                 }
                 let scroll_sync = match &ev {
-                    CodeMsg::Scrolled(vp) => Some(vp.relative_offset().y),
+                    CodeMsg::Scrolled(vp) => Some((vp.absolute_offset().y, vp.relative_offset().y)),
                     _ => None,
                 };
                 let check_edits = !matches!(
@@ -1060,13 +1170,20 @@ impl App {
                             .update(&ev)
                             .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
                     );
-                    if let Some(rel_y) = scroll_sync {
+                    if let Some((abs_y, rel_y)) = scroll_sync {
                         if doc.is_markdown && doc.md_mode == MdMode::Split {
+                            let target_y = if let Some(md) = &doc.md_doc {
+                                let lh = doc.editor.line_height().max(1.0);
+                                let top_line = (abs_y / lh).max(0.0) as usize;
+                                md.scroll_fraction_for_line(top_line)
+                            } else {
+                                rel_y.clamp(0.0, 1.0)
+                            };
                             tasks.push(iced::widget::operation::snap_to(
                                 doc.md_scroll_id.clone(),
                                 iced::widget::scrollable::RelativeOffset {
                                     x: 0.0,
-                                    y: rel_y.clamp(0.0, 1.0),
+                                    y: target_y,
                                 },
                             ));
                         }
@@ -1342,8 +1459,14 @@ impl App {
                     if doc.is_markdown && doc.md_mode == MdMode::Preview {
                         doc.md_mode = MdMode::Split;
                     }
-                    let total_lines = doc.editor.content().lines().count().max(1);
-                    let frac = (line as f32 / total_lines as f32).clamp(0.0, 1.0);
+                    let frac = doc
+                        .md_doc
+                        .as_ref()
+                        .map(|md| md.scroll_fraction_for_line(line))
+                        .unwrap_or_else(|| {
+                            let total_lines = doc.editor.content().lines().count().max(1);
+                            (line as f32 / total_lines as f32).clamp(0.0, 1.0)
+                        });
                     let t1 = doc
                         .editor
                         .update(&CodeMsg::GotoPosition(line, 0))
@@ -1488,7 +1611,16 @@ impl App {
                 let Some(base) = self.files.editor.active_tab().map(|t| t.key.path.clone()) else {
                     return Task::none();
                 };
-                if let Some(target) = resolve_relative_path(&base, &href) {
+                let (link_path, line_opt) = split_link_path_and_line(&href);
+                if let Some(target) = resolve_relative_path(&base, link_path) {
+                    if link_path.ends_with('/') {
+                        self.files.editor.sidebar_open = true;
+                        self.files.search.open = false;
+                        return self.handle_files(FilesMsg::Navigate(target));
+                    }
+                    if let Some(line_1based) = line_opt {
+                        return self.open_file_at_line(target, line_1based.saturating_sub(1), 0);
+                    }
                     return self.open_file_in_editor(target, false);
                 }
                 Task::none()
@@ -1814,9 +1946,7 @@ impl App {
                 };
                 if let Some(m) = meta.as_ref() {
                     if m.is_dir_like() {
-                        return Err(FilesError::Daemon(
-                            "cannot open a directory as a file".into(),
-                        ));
+                        return Ok(LoadedFile::Directory(req_path));
                     }
                     if image_candidate && m.size > MAX_IMAGE_VIEW_BYTES {
                         return Ok(LoadedFile::Unsupported {
@@ -2029,17 +2159,21 @@ fn open_large_or_binary(d: &Daemon, path: &str, size: u64) -> Result<LoadedFile,
             size: total.max(size),
         });
     }
-    let page_len = bytes.len();
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let total_size = total.max(size);
+    let (aligned_off, text, page_len) = align_large_page(&bytes, 0, total_size);
     Ok(LoadedFile::LargeText {
         text,
-        offset: 0,
-        total_size: total.max(size),
+        offset: aligned_off,
+        total_size,
         page_len,
     })
 }
 
-fn read_large_page(d: &Daemon, path: &str, offset: u64) -> Result<(String, u64, usize), String> {
+fn read_large_page(
+    d: &Daemon,
+    path: &str,
+    offset: u64,
+) -> Result<(u64, String, u64, usize), String> {
     d.with_conn(|c| {
         let resp = c.call(&protoagent_protocol::Request::ReadFile {
             path: path.into(),
@@ -2051,11 +2185,85 @@ fn read_large_page(d: &Daemon, path: &str, offset: u64) -> Result<(String, u64, 
                 .ok_or_else(|| anyhow::anyhow!("empty ReadFile reply"))?,
         )?;
         let bytes = chunk.bytes()?;
-        let page_len = bytes.len();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok((text, chunk.size, page_len))
+        let (aligned_off, text, page_len) = align_large_page(&bytes, offset, chunk.size);
+        Ok((aligned_off, text, chunk.size, page_len))
     })
     .map_err(|e| e.to_string())
+}
+
+/// Aligns a raw 64 KiB slice to clean newline and UTF-8 character boundaries so paged large-file
+/// viewing never splits a line or multi-byte codepoint across page edges.
+pub(crate) fn align_large_page(bytes: &[u8], offset: u64, total_size: u64) -> (u64, String, usize) {
+    if bytes.is_empty() {
+        return (offset, String::new(), 0);
+    }
+    let mut start = 0usize;
+    let mut end = bytes.len();
+
+    // When starting mid-file, skip any partial first line (bounded to 2 KiB so very long
+    // minified lines still display cleanly) and ensure we start on a UTF-8 lead byte.
+    if offset > 0 {
+        let probe = end.min(2048);
+        if let Some(nl) = bytes[..probe].iter().position(|&b| b == b'\n') {
+            if nl + 1 < end {
+                start = nl + 1;
+            }
+        } else {
+            while start < end && (bytes[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+        }
+    }
+
+    // When more bytes follow, trim back to the last newline (within 2 KiB) or a valid UTF-8 boundary.
+    let at_eof = offset.saturating_add(bytes.len() as u64) >= total_size;
+    if !at_eof && end > start {
+        let min_pos = end.saturating_sub(2048).max(start);
+        if let Some(rel) = bytes[min_pos..end].iter().rposition(|&b| b == b'\n') {
+            let cut = min_pos + rel + 1;
+            if cut > start {
+                end = cut;
+            }
+        } else {
+            // Trim trailing incomplete UTF-8 sequence (at most 3 bytes).
+            let mut trim = end;
+            let floor = end.saturating_sub(4).max(start);
+            while trim > floor && std::str::from_utf8(&bytes[start..trim]).is_err() {
+                trim -= 1;
+            }
+            if trim > start {
+                end = trim;
+            }
+        }
+    }
+
+    let slice = &bytes[start..end];
+    let text = String::from_utf8_lossy(slice).into_owned();
+    (offset.saturating_add(start as u64), text, slice.len())
+}
+
+/// Splits a Markdown relative href into `(path_part, Option<1-based line number>)`.
+/// Supports `file.rs#L42`, `file.rs#L42-L50`, and `file.rs:42`.
+pub(crate) fn split_link_path_and_line(href: &str) -> (&str, Option<usize>) {
+    if let Some((p, frag)) = href.split_once('#') {
+        let line = frag
+            .strip_prefix('L')
+            .or_else(|| frag.strip_prefix('l'))
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        return (p, line);
+    }
+    if let Some((p, tail)) = href.rsplit_once(':') {
+        if !p.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = tail.parse::<usize>() {
+                if n > 0 {
+                    return (p, Some(n));
+                }
+            }
+        }
+    }
+    (href, None)
 }
 
 /// Reads a file from `d` chunk by chunk, returning `Ok(None)` if it exceeds `max_bytes`.

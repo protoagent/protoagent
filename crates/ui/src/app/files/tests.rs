@@ -457,3 +457,74 @@ fn preview_tab_replaces_and_pins_and_tab_ergonomics_and_prefs_persist() {
     assert_eq!(ui.files_tabs.len(), 2);
     assert_eq!(ui.prefs.editor.indent, "spaces_2");
 }
+
+#[test]
+fn stage_f_markdown_scroll_links_large_page_alignment_and_russian_shortcuts() {
+    use iced::keyboard::{Key, Modifiers};
+    use protoagent_ui_lib::components::MdDoc;
+
+    // 1. Weighted Markdown scroll fraction advances monotonically across tall blocks
+    let md = MdDoc::parse(
+        "# Title\n\n![hero](a.png)\n\n```rust\nfn a() {}\nfn b() {}\nfn c() {}\n```\n\n## End\n\nlast line\n",
+    );
+    let f0 = md.scroll_fraction_for_line(0);
+    let f_mid = md.scroll_fraction_for_line(5);
+    let f_end = md.scroll_fraction_for_line(md.total_lines);
+    assert_eq!(f0, 0.0);
+    assert!(f_mid > 0.3 && f_mid < 0.95, "f_mid={f_mid}");
+    assert_eq!(f_end, 1.0);
+
+    // 2. Smart link line parser handles #L42, #L10-L20, and :42
+    assert_eq!(split_link_path_and_line("src/lib.rs#L42"), ("src/lib.rs", Some(42)));
+    assert_eq!(
+        split_link_path_and_line("src/lib.rs#L10-L20"),
+        ("src/lib.rs", Some(10))
+    );
+    assert_eq!(split_link_path_and_line("src/lib.rs:7"), ("src/lib.rs", Some(7)));
+    assert_eq!(split_link_path_and_line("docs/"), ("docs/", None));
+
+    // 3. Large-file page alignment trims partial first/last lines and split UTF-8 bytes
+    let raw = b"artial\nfirst complete\n\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\ntrail";
+    let (off, text, len) = align_large_page(raw, 100, 10_000);
+    assert_eq!(off, 107);
+    assert_eq!(text, "first complete\nПривет\n");
+    assert_eq!(len, text.len());
+
+    // 4. Russian-layout Ctrl shortcuts translate cleanly while ASCII keys stay None
+    let ru_save = crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("ы".into()),
+        Some(&Key::Character("s".into())),
+        Modifiers::CTRL,
+    );
+    assert!(matches!(
+        ru_save,
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: false })))
+    ));
+    let ru_paste = crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("м".into()),
+        Some(&Key::Character("v".into())),
+        Modifiers::CTRL,
+    );
+    assert!(matches!(
+        ru_paste,
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::PasteClipboard)))
+    ));
+    let ru_redo = crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("Я".into()),
+        Some(&Key::Character("z".into())),
+        Modifiers::CTRL | Modifiers::SHIFT,
+    );
+    assert!(matches!(
+        ru_redo,
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::Event(
+            iced_code_editor::Message::Redo
+        ))))
+    ));
+    // English ASCII key returns None so CodeEditor handles it directly without double-firing
+    assert!(crate::app::keys::non_latin_editor_shortcut(
+        &Key::Character("c".into()),
+        Some(&Key::Character("c".into())),
+        Modifiers::CTRL,
+    )
+    .is_none());
+}

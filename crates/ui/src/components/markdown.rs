@@ -230,6 +230,10 @@ pub enum MdBlock {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MdDoc {
     pub blocks: Vec<MdBlock>,
+    /// 0-based source line where each top-level block in `blocks` begins.
+    pub block_lines: Vec<usize>,
+    /// Total source line count (at least 1).
+    pub total_lines: usize,
     /// All image URLs referenced in the document (in encounter order, deduplicated).
     pub images: Vec<String>,
 }
@@ -268,6 +272,83 @@ impl MdDoc {
             .into_iter()
             .find(|h| h.slug == slug || h.slug == target)
             .map(|h| h.line)
+    }
+
+    /// Maps a 0-based Markdown source line to a rendered preview scroll fraction (`0.0..=1.0`)
+    /// using per-block estimated visual heights (so images, tables, and code blocks stay aligned).
+    pub fn scroll_fraction_for_line(&self, source_line: usize) -> f32 {
+        if self.blocks.is_empty() || source_line == 0 {
+            return 0.0;
+        }
+        let mut cum_y = Vec::with_capacity(self.blocks.len() + 1);
+        let mut y = 0.0f32;
+        for b in &self.blocks {
+            cum_y.push(y);
+            y += estimate_block_height(b) + SP3;
+        }
+        let total_h = y.max(1.0);
+        cum_y.push(total_h);
+
+        let total_lines = self.total_lines.max(1);
+        if source_line >= total_lines.saturating_sub(1) {
+            return 1.0;
+        }
+
+        let mut idx = 0usize;
+        for (i, &ln) in self.block_lines.iter().enumerate() {
+            if ln <= source_line {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        let start_line = self.block_lines.get(idx).copied().unwrap_or(0);
+        let end_line = self
+            .block_lines
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(total_lines)
+            .max(start_line + 1);
+        let t = ((source_line.saturating_sub(start_line)) as f32 / (end_line - start_line) as f32)
+            .clamp(0.0, 1.0);
+        let y0 = cum_y.get(idx).copied().unwrap_or(0.0);
+        let y1 = cum_y.get(idx + 1).copied().unwrap_or(total_h);
+        ((y0 + (y1 - y0) * t) / total_h).clamp(0.0, 1.0)
+    }
+}
+
+fn estimate_block_height(block: &MdBlock) -> f32 {
+    match block {
+        MdBlock::Heading { level, .. } => match level {
+            1 => 44.0,
+            2 => 36.0,
+            _ => 28.0,
+        },
+        MdBlock::Paragraph(inlines) => {
+            let chars: usize = inlines.iter().map(|i| i.text.chars().count()).sum();
+            let lines = (chars / 72).max(1) as f32;
+            lines * 20.0
+        }
+        MdBlock::CodeBlock { lines, .. } => 36.0 + (lines.len().max(1) as f32) * 18.0,
+        MdBlock::List { items, .. } => items
+            .iter()
+            .map(|it| {
+                it.blocks
+                    .iter()
+                    .map(estimate_block_height)
+                    .sum::<f32>()
+                    .max(22.0)
+                    + SP1
+            })
+            .sum(),
+        MdBlock::BlockQuote(inner) => inner
+            .iter()
+            .map(estimate_block_height)
+            .sum::<f32>()
+            .max(24.0),
+        MdBlock::Table { rows, .. } => 32.0 + (rows.len() as f32) * 28.0,
+        MdBlock::Rule => 16.0,
+        MdBlock::Image { .. } => 220.0,
     }
 }
 
@@ -345,6 +426,8 @@ enum Frame {
 struct Builder {
     stack: Vec<Frame>,
     line_starts: Vec<usize>,
+    block_lines: Vec<usize>,
+    root_start_line: usize,
     strong: usize,
     emphasis: usize,
     strike: usize,
@@ -357,6 +440,8 @@ impl Builder {
         Self {
             stack: vec![Frame::Root(Vec::new())],
             line_starts,
+            block_lines: Vec::new(),
+            root_start_line: 0,
             strong: 0,
             emphasis: 0,
             strike: 0,
@@ -373,8 +458,13 @@ impl Builder {
     }
 
     fn emit_block(&mut self, block: MdBlock) {
+        let mut pushed_root = false;
         match self.stack.last_mut() {
-            Some(Frame::Root(v)) | Some(Frame::BlockQuote(v)) => v.push(block),
+            Some(Frame::Root(v)) => {
+                v.push(block);
+                pushed_root = true;
+            }
+            Some(Frame::BlockQuote(v)) => v.push(block),
             Some(Frame::ListItem {
                 blocks, inline_buf, ..
             }) => {
@@ -387,8 +477,12 @@ impl Builder {
             _ => {
                 if let Some(Frame::Root(v)) = self.stack.first_mut() {
                     v.push(block);
+                    pushed_root = true;
                 }
             }
+        }
+        if pushed_root {
+            self.block_lines.push(self.root_start_line);
         }
     }
 
@@ -419,6 +513,9 @@ impl Builder {
     }
 
     fn push(&mut self, ev: Event<'_>, range: Range<usize>) {
+        if self.stack.len() == 1 {
+            self.root_start_line = self.line_of(range.start);
+        }
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
@@ -675,6 +772,8 @@ impl Builder {
         };
         MdDoc {
             blocks,
+            block_lines: self.block_lines,
+            total_lines: self.line_starts.len().max(1),
             images: self.images,
         }
     }

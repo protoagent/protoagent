@@ -463,7 +463,12 @@ impl App {
                         _ => {}
                     }
                 }
-            } else if let Some(m) = files_full_key(self, &key, m) {
+                // iced-code-editor matches ASCII letters on `key`/`modified_key`; on non-Latin
+                // layouts (e.g. Russian), translate Ctrl/Cmd + physical Latin key to editor msgs.
+                if let Some(msg) = non_latin_editor_shortcut(&key, latin.as_ref(), m) {
+                    return Task::done(msg);
+                }
+            } else if let Some(m) = files_full_key(self, &key, latin.as_ref(), m) {
                 return Task::done(m);
             }
         }
@@ -609,11 +614,61 @@ fn option_key(
     }
 }
 
+/// Translates `Ctrl/Cmd` + non-Latin key presses (e.g. Russian keyboard layout) into
+/// `iced_code_editor::Message` when `CodeEditor` is focused. English/ASCII presses return `None`
+/// so `CodeEditor`'s own canvas shortcut handler runs without double-firing.
+pub(crate) fn non_latin_editor_shortcut(
+    key: &Key,
+    latin: Option<&Key>,
+    m: keyboard::Modifiers,
+) -> Option<Msg> {
+    let cmd = m.command() || m.control();
+    if !cmd || m.alt() {
+        return None;
+    }
+    // Only translate when the logical key is non-ASCII (e.g. Cyrillic 'с', 'м', 'я', 'ы').
+    let is_non_ascii = matches!(key, Key::Character(c) if !c.is_ascii());
+    if !is_non_ascii {
+        return None;
+    }
+    let Key::Character(lat) = latin? else {
+        return None;
+    };
+    let ch = lat.as_str().to_ascii_lowercase();
+    use crate::app::EditorMsg as E;
+    use iced_code_editor::Message as C;
+    let em = if m.shift() {
+        match ch.as_str() {
+            "z" => E::Event(C::Redo),
+            _ => return None,
+        }
+    } else {
+        match ch.as_str() {
+            "s" => E::Save { force: false },
+            "c" => E::Event(C::Copy),
+            "x" => E::Event(C::Cut),
+            "v" => E::PasteClipboard,
+            "a" => E::Event(C::SelectAll),
+            "z" => E::Event(C::Undo),
+            "y" => E::Event(C::Redo),
+            "f" => E::Event(C::OpenSearch),
+            "h" => E::Event(C::OpenSearchReplace),
+            "g" => E::Event(C::OpenGotoLine),
+            _ => return None,
+        }
+    };
+    Some(Msg::Files(FilesMsg::Editor(em)))
+}
+
 /// Navigation keys owned by the file browser's tab while it is focused.
-fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
+fn files_full_key(app: &App, key: &Key, latin: Option<&Key>, m: keyboard::Modifiers) -> Option<Msg> {
     let cmd = m.command() || m.control();
     if cmd && !m.alt() && !m.shift() {
-        return match key {
+        let eff = match key {
+            Key::Character(c) if !c.is_ascii() => latin.unwrap_or(key),
+            _ => key,
+        };
+        return match eff {
             Key::Character(c) if c.eq_ignore_ascii_case("s") && app.files.editor.has_tabs() => {
                 Some(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Save {
                     force: false,

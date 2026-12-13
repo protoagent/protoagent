@@ -663,7 +663,21 @@ fn tab_body<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'a> {
             total_size,
             page_len,
             loading_page,
-        } => large_text_body(text, *offset, *total_size, *page_len, *loading_page),
+            search_query,
+            search_loading,
+            search_matches,
+            search_error,
+        } => large_text_body(
+            text,
+            *offset,
+            *total_size,
+            *page_len,
+            *loading_page,
+            search_query,
+            *search_loading,
+            search_matches,
+            search_error.as_deref(),
+        ),
         TabBody::Image {
             handle,
             size,
@@ -688,20 +702,32 @@ fn tab_body<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn large_text_body<'a>(
     text: &'a str,
     offset: u64,
     total_size: u64,
     page_len: usize,
     loading_page: bool,
+    search_query: &'a str,
+    search_loading: bool,
+    search_matches: &'a [protoagent_protocol::FileSearchMatch],
+    search_error: Option<&'a str>,
 ) -> El<'a> {
     let page = u64::from(LARGE_FILE_PAGE_BYTES);
     let end = offset.saturating_add(page_len as u64).min(total_size);
     let prev_off = offset.saturating_sub(page);
     let next_off = offset
-        .saturating_add(page)
+        .saturating_add(page_len.max(1) as u64)
         .min(total_size.saturating_sub(1));
     let tail_off = total_size.saturating_sub(page);
+
+    let search_input = iced::widget::text_input("Find in file…", search_query)
+        .size(T_CAP)
+        .width(Length::Fixed(180.0))
+        .padding([SP1, SP2])
+        .on_input(|q| Msg::Files(FilesMsg::Editor(EditorMsg::LargeSearchQuery(q))))
+        .on_submit(Msg::Files(FilesMsg::Editor(EditorMsg::LargeSearchSubmit)));
 
     let nav = container(
         row![
@@ -716,6 +742,14 @@ fn large_text_body<'a>(
                 FG_2,
             ),
             space::horizontal(),
+            search_input,
+            btn(
+                if search_loading { "Finding…" } else { "Find" },
+                Kind::Quiet,
+                search_loading,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::LargeSearchSubmit)),
+            ),
             btn(
                 "Top",
                 Kind::Quiet,
@@ -752,6 +786,51 @@ fn large_text_body<'a>(
     .width(Length::Fill)
     .style(|_| surface(RAISED, LINE, 0.0));
 
+    let hits_bar: El<'a> = if let Some(err) = search_error {
+        container(t(format!("Search error: {err}"), T_CAP, FG_2))
+            .padding([SP1, SP2])
+            .width(Length::Fill)
+            .into()
+    } else if !search_matches.is_empty() {
+        let mut pills = Row::new().spacing(SP1).align_y(Alignment::Center);
+        pills = pills.push(t(
+            format!("{} matches:", search_matches.len()),
+            T_CAP,
+            FG_3,
+        ));
+        for m in search_matches.iter().take(24) {
+            let off = m.offset;
+            pills = pills.push(
+                button(mono(format!("L{}", m.line), T_CAP, FG_2))
+                    .padding([1.0, SP1])
+                    .style(|_, st| button::Style {
+                        background: Some(
+                            if matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                                PICKED
+                            } else {
+                                RAISED
+                            }
+                            .into(),
+                        ),
+                        border: edge(LINE, R_S),
+                        ..Default::default()
+                    })
+                    .on_press(Msg::Files(FilesMsg::Editor(EditorMsg::LargePage(off)))),
+            );
+        }
+        container(
+            scrollable(pills).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2).scroller_width(2),
+            )),
+        )
+        .padding([SP1, SP2])
+        .width(Length::Fill)
+        .style(|_| surface(CANVAS, LINE, 0.0))
+        .into()
+    } else {
+        space::horizontal().width(0).into()
+    };
+
     let body = scrollable(
         container(
             t(text.to_string(), T_META, FG)
@@ -767,7 +846,7 @@ fn large_text_body<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
-    column![nav, hline(), body]
+    column![nav, hline(), hits_bar, body]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
