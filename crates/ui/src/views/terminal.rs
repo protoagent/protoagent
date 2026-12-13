@@ -722,7 +722,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let shared = Arc::clone(&t.shared);
     let id = t.session.clone();
     let ctrl_scroll = app.prefs.ctrl_scroll;
-    let mouse_mods = app.keys.mouse_mods();
+    let mouse_mods = app.keys.map.mouse_mods();
     let body = responsive(move |size| {
         let resized = shared.lock().unwrap().fit(size.width, size.height);
         if resized {

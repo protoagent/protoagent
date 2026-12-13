@@ -3,18 +3,22 @@ use super::*;
 /// The Linux keys with Linux labels, whatever OS runs the tests.
 fn app() -> App {
     App {
-        keys: keys_table::Keymap::linux().with_glyphs(keys_table::Glyphs::Words),
+        keys: KeysUi {
+            map: keys_table::Keymap::linux().with_glyphs(keys_table::Glyphs::Words),
+            ..Default::default()
+        },
         ..App::default()
     }
 }
 
 /// The app's keymap with Linux labels: a rebind rebuilds it with the labels of this OS.
 fn words(app: &App) -> keys_table::Keymap {
-    app.keys.clone().with_glyphs(keys_table::Glyphs::Words)
+    app.keys.map.clone().with_glyphs(keys_table::Glyphs::Words)
 }
 
 fn msg(app: &App, key: Key, m: keyboard::Modifiers) -> Option<String> {
     app.keys
+        .map
         .hit(&key, &key, m, app.key_ctx())
         .and_then(|h| app.action_msg(h))
         .map(|m| format!("{m:?}"))
@@ -238,7 +242,10 @@ fn a_russian_layout_keeps_the_keys() {
 fn mac_terminal_keeps_cmd_and_gives_ctrl_away() {
     let mut app = App {
         screen: Screen::Terminal,
-        keys: keys_table::Keymap::macos(),
+        keys: KeysUi {
+            map: keys_table::Keymap::macos(),
+            ..Default::default()
+        },
         ..App::default()
     };
     let x = || Key::Character("x".into());
@@ -281,7 +288,7 @@ fn option_as_meta_sends_the_key_not_its_symbol() {
 /// The reference rows under the editable table are the keys that are not table actions.
 #[test]
 fn settings_reference_rows_are_not_actions() {
-    let keys = app().keys;
+    let keys = app().keys.map;
     let list = hotkey_list(&keys);
     let whats: Vec<&str> = keys_table::ALL.iter().map(|a| a.what()).collect();
     assert!(list.iter().all(|r| !whats.contains(&r.1)));
@@ -351,18 +358,18 @@ fn projects_dialog_keys() {
 #[test]
 fn a_taken_chord_is_refused() {
     let mut app = editor();
-    let before = app.keys.clone();
+    let before = app.keys.map.clone();
     let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
     // Ctrl B is the rail's
     assert_eq!(press(&mut app, "Ctrl+B").units(), 0, "not executed");
-    assert_eq!(app.keys, before);
+    assert_eq!(app.keys.map, before);
     assert!(app.prefs.keys.bind.is_empty());
-    let note = app.rebind_note.clone().expect("refused");
+    let note = app.keys.note.clone().expect("refused");
     assert!(
         note.refused && note.text.contains("show / hide sessions rail"),
         "{note:?}"
     );
-    assert!(app.rebinding.is_some(), "still capturing");
+    assert!(app.keys.rebinding.is_some(), "still capturing");
 }
 
 #[test]
@@ -372,12 +379,12 @@ fn take_over_moves_a_taken_chord() {
     let _ = press(&mut app, "Ctrl+B");
     let _ = app.handle_keys(KeysMsg::TakeOver);
     let ctrl_b = keys_table::Chord::parse("Ctrl+B").expect("chord");
-    assert_eq!(app.keys.chords(Action::NewTerminal), &[ctrl_b]);
-    assert!(app.keys.chords(Action::ToggleRail).is_empty());
+    assert_eq!(app.keys.map.chords(Action::NewTerminal), &[ctrl_b]);
+    assert!(app.keys.map.chords(Action::ToggleRail).is_empty());
     assert_eq!(app.prefs.keys.bind.get("toggle_rail"), Some(&vec![]));
-    assert!(app.keys.conflicts().is_empty());
-    assert_eq!(app.rebinding, None);
-    let note = app.rebind_note.clone().expect("note");
+    assert!(app.keys.map.conflicts().is_empty());
+    assert_eq!(app.keys.rebinding, None);
+    let note = app.keys.note.clone().expect("note");
     assert!(
         !note.refused
             && note
@@ -390,7 +397,7 @@ fn take_over_moves_a_taken_chord() {
     let _ = press(&mut app, "Ctrl+Tab");
     let _ = app.handle_keys(KeysMsg::TakeOver);
     assert_eq!(words(&app).labels(Action::TabNext), "Ctrl PgDn");
-    assert!(app.keys.conflicts().is_empty());
+    assert!(app.keys.map.conflicts().is_empty());
 }
 
 #[test]
@@ -398,7 +405,7 @@ fn a_function_key_is_captured() {
     let mut app = editor();
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     let _ = press(&mut app, "Ctrl+Shift+F5");
-    assert_eq!(app.rebinding, None);
+    assert_eq!(app.keys.rebinding, None);
     assert_eq!(
         app.prefs.keys.bind.get("search").and_then(|b| b.last()),
         Some(&"Ctrl+Shift+F5".to_string())
@@ -410,14 +417,11 @@ fn a_new_capture_drops_the_take_over() {
     let mut app = editor();
     let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
     let _ = press(&mut app, "Ctrl+B");
-    assert!(app
-        .rebind_note
-        .as_ref()
-        .is_some_and(|n| n.pending.is_some()));
+    assert!(app.keys.note.as_ref().is_some_and(|n| n.pending.is_some()));
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
-    let before = app.keys.clone();
+    let before = app.keys.map.clone();
     let _ = app.handle_keys(KeysMsg::TakeOver);
-    assert_eq!(app.keys, before);
+    assert_eq!(app.keys.map, before);
     assert!(app.prefs.keys.bind.is_empty());
 }
 
@@ -426,7 +430,7 @@ fn bind_keeps_only_differences() {
     let mut app = editor();
     let _ = app.handle_keys(KeysMsg::Capture(Action::NewTerminal, Some(0)));
     let _ = press(&mut app, "Ctrl+Shift+M");
-    assert_eq!(app.rebinding, None);
+    assert_eq!(app.keys.rebinding, None);
     assert_eq!(
         app.prefs.keys.bind.get("new_terminal"),
         Some(&vec!["Ctrl+Shift+M".to_string()])
@@ -455,17 +459,18 @@ fn capture_takes_the_keys() {
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     // Esc ends the capture, not Settings
     let _ = press(&mut app, "Esc");
-    assert_eq!(app.rebinding, None);
+    assert_eq!(app.keys.rebinding, None);
     assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
     // an app chord is captured, not run (Ctrl T is taken: refused, still capturing)
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     assert_eq!(press(&mut app, "Ctrl+T").units(), 0);
-    assert!(app.rebinding.is_some());
+    assert!(app.keys.rebinding.is_some());
     // a number action keeps its digits
     let _ = app.handle_keys(KeysMsg::Capture(Action::SessionByNumber, Some(0)));
     let _ = press(&mut app, "Alt+Shift+K");
     assert!(app
-        .rebind_note
+        .keys
+        .note
         .as_ref()
         .is_some_and(|n| n.text.contains("digit")));
     let _ = press(&mut app, "Alt+Shift+5");
@@ -473,13 +478,13 @@ fn capture_takes_the_keys() {
     // leaving Settings ends a capture
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
-    assert_eq!(app.rebinding, None);
+    assert_eq!(app.keys.rebinding, None);
     // so does leaving it through the rail: the press is a normal key
     let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     let _ = app.update(Msg::Nav(NavMsg::Home));
     let _ = press(&mut app, "Ctrl+Shift+Y");
-    assert_eq!(app.rebinding, None);
+    assert_eq!(app.keys.rebinding, None);
     assert!(!app.prefs.keys.bind.contains_key("search"));
 }
 
@@ -491,7 +496,7 @@ fn a_binding_survives_ui_json() {
     let back = App::from_ui(app.ui_state());
     assert_eq!(back.prefs.keys, app.prefs.keys);
     assert_eq!(
-        back.keys.chords(Action::NewTerminal),
-        app.keys.chords(Action::NewTerminal)
+        back.keys.map.chords(Action::NewTerminal),
+        app.keys.map.chords(Action::NewTerminal)
     );
 }

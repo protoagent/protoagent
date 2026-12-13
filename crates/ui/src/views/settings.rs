@@ -175,7 +175,7 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
         line(
-            format!("{} + wheel, lines", app.keys.mouse_label()),
+            format!("{} + wheel, lines", app.keys.map.mouse_label()),
             choice(
                 app.prefs.ctrl_scroll,
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
@@ -408,11 +408,11 @@ fn shortcuts(app: &App) -> El<'_> {
             ),
         ),
     ];
-    for w in &app.key_warnings {
+    for w in &app.keys.warnings {
         general_rows.push(t(format!("ui.json keys: {w}"), T_META, FG_2).into());
     }
     let mut secs: Vec<El<'_>> = vec![section("Keymap", general_rows)];
-    let capturing = |a, slot| app.rebinding == Some(crate::app::Rebind { action: a, slot });
+    let capturing = |a, slot| app.keys.rebinding == Some(crate::app::Rebind { action: a, slot });
     let groups = [
         Group::Nav,
         Group::Selected,
@@ -426,7 +426,7 @@ fn shortcuts(app: &App) -> El<'_> {
         let mut rows_in: Vec<El<'_>> = Vec::new();
         for &a in ALL.iter().filter(|a| a.group() == g) {
             let mut slots = row![].spacing(SP_S).align_y(Alignment::Center);
-            for (i, chord) in app.keys.chords(a).iter().enumerate() {
+            for (i, chord) in app.keys.map.chords(a).iter().enumerate() {
                 slots = slots.push(if capturing(a, Some(i)) {
                     btn(
                         "Press keys… (Esc cancels, ⌫ removes)",
@@ -437,7 +437,7 @@ fn shortcuts(app: &App) -> El<'_> {
                     )
                 } else {
                     btn(
-                        &app.keys.chord_label(*chord),
+                        &app.keys.map.chord_label(*chord),
                         Kind::Normal,
                         true,
                         None,
@@ -476,7 +476,7 @@ fn shortcuts(app: &App) -> El<'_> {
                 .spacing(SP2)
                 .align_y(Alignment::Center)]
             .spacing(SP1);
-            if let Some(n) = app.rebind_note.as_ref().filter(|n| n.action == a) {
+            if let Some(n) = app.keys.note.as_ref().filter(|n| n.action == a) {
                 entry = entry.push(if n.refused {
                     let word = components::state_word_as(crate::data::SessionState::Error, &n.text);
                     if n.pending.is_some() {
@@ -505,7 +505,7 @@ fn shortcuts(app: &App) -> El<'_> {
         }
         secs.push(section(g.title(), rows_in));
     }
-    let other_rows: Vec<El<'_>> = crate::app::hotkey_list(&app.keys)
+    let other_rows: Vec<El<'_>> = crate::app::hotkey_list(&app.keys.map)
         .into_iter()
         .map(|(k, what)| {
             row![t(what, T_BODY, FG), space::horizontal(), kbd(&k)]

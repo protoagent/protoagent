@@ -150,7 +150,7 @@ pub(crate) fn send_color(session: SessionKey, c: Option<u8>) -> Task<Msg> {
 impl App {
     /// A click on a session: its terminal, or beside the focused pane while Shift is held.
     pub(crate) fn open_click(&self, project: ProjectKey, session: SessionKey) -> Msg {
-        Msg::Session(if self.shift_held {
+        Msg::Session(if self.keys.shift_held {
             SessionMsg::OpenBeside {
                 project,
                 session,

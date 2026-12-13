@@ -115,9 +115,9 @@ impl App {
                 self.files.last_click = Some((path.clone(), now));
 
                 let order = self.visible_paths_for_selection();
-                let mode = if self.shift_held {
+                let mode = if self.keys.shift_held {
                     SelectMode::Range
-                } else if self.cmd_held {
+                } else if self.keys.cmd_held {
                     SelectMode::Toggle
                 } else {
                     SelectMode::Single
@@ -135,7 +135,7 @@ impl App {
                 }
                 // VS Code ergonomics: while editor tabs are open, single-clicking a regular file
                 // in the Explorer sidebar opens it in the reusable preview tab (italic title).
-                if self.files.editor.has_tabs() && !self.shift_held && !self.cmd_held {
+                if self.files.editor.has_tabs() && !self.keys.shift_held && !self.keys.cmd_held {
                     let is_file = self
                         .files
                         .model
