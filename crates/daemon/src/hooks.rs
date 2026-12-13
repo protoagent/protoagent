@@ -22,6 +22,17 @@ pub fn claude(raw: &str) -> Option<Event> {
     })
 }
 
+/// The main agent's conversation id, from the hooks only its own turn fires (`UserPromptSubmit`,
+/// `Stop`). Claude moves to a new transcript on `/clear` and keeps sending its id here.
+pub fn claude_session_id(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    if !matches!(v["hook_event_name"].as_str()?, "UserPromptSubmit" | "Stop") {
+        return None;
+    }
+    let sid = v["session_id"].as_str()?;
+    (!sid.is_empty()).then(|| sid.to_string())
+}
+
 /// Who a hook speaks for. `Notification` has no agent field: a subagent's prompt is told
 /// apart by `PermissionRequest`'s `agent_id`; teammates and background agents by type.
 fn asker(v: &Value) -> Asker {
