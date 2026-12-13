@@ -1,0 +1,226 @@
+use super::*;
+
+/// Dropping the subscription's guard disconnects the worker's channel at once.
+#[test]
+fn unregister_guard_disconnects_the_worker() {
+    let key = SessionKey::local("guard-test");
+    let (ctx, crx) = crossbeam_channel::unbounded::<TermCmd>();
+    (CMD_TX.lock().unwrap().get_or_insert_with(HashMap::new)).insert(key.clone(), (u64::MAX, ctx));
+    drop(Unregister(key, u64::MAX));
+    assert!(matches!(
+        crx.recv_timeout(std::time::Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    ));
+}
+
+/// Two panes printing before the UI updates send one Output.
+#[test]
+fn output_is_coalesced_until_the_next_update() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    redraw_queued_done();
+    send_output(&tx, &SessionKey::local("a"));
+    send_output(&tx, &SessionKey::local("b"));
+    assert!(rx.try_recv().is_ok());
+    assert!(
+        rx.try_recv().is_err(),
+        "second pane rides on the queued redraw"
+    );
+    redraw_queued_done();
+    send_output(&tx, &SessionKey::local("b"));
+    assert!(rx.try_recv().is_ok());
+    // that Output is lost: no update clears the flag, a later pane sends anyway
+    std::thread::sleep(std::time::Duration::from_millis(REDRAW_LOST_MS + 20));
+    send_output(&tx, &SessionKey::local("a"));
+    assert!(
+        rx.try_recv().is_ok(),
+        "a lost redraw does not block the panes"
+    );
+}
+
+#[test]
+fn cmd_label_shows_an_input_size_not_its_bytes() {
+    assert_eq!(
+        cmd_label(&TermCmd::Input(vec![b'x'; 1 << 20])),
+        "Input(1048576 B)"
+    );
+    assert_eq!(cmd_label(&TermCmd::Wake), "Wake");
+}
+
+#[test]
+fn newly_running_takes_only_transitions_to_running() {
+    use protoagent_protocol::Status::{Running, Stopped};
+    let s = |name: &str, status| SessionInfo {
+        name: name.into(),
+        status,
+        ..Default::default()
+    };
+    let old = [s("a", Stopped), s("b", Running)];
+    let new = [
+        s("a", Running),
+        s("b", Running),
+        s("c", Running),
+        s("d", Stopped),
+    ];
+    assert_eq!(newly_running(&old, &new), ["a", "c"]);
+}
+
+#[test]
+fn a_worker_removes_only_its_own_channel() {
+    let key = SessionKey::local("s");
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut map = Some(CmdMap::from([(key.clone(), (2, tx))]));
+    unregister(&mut map, &key, 1);
+    assert!(
+        map.as_ref().is_some_and(|m| m.contains_key(&key)),
+        "a reopened pane's"
+    );
+    unregister(&mut map, &key, 2);
+    assert!(map.as_ref().is_some_and(|m| m.is_empty()));
+}
+use std::time::Duration;
+
+#[test]
+fn a_key_never_restarts_a_failed_session() {
+    assert!(!key_resumes("failed"));
+    assert!(key_resumes("stopped"));
+}
+
+/// Ctrl T and split: the pane must survive the attach that beats the session's ensure.
+#[test]
+fn a_new_session_not_found_keeps_its_pane() {
+    assert!(!session_gone(false, Duration::ZERO));
+    assert!(session_gone(false, ENSURE_WAIT));
+    assert!(session_gone(true, Duration::ZERO));
+}
+
+#[test]
+fn a_failed_attach_closes_waits_or_reconnects() {
+    assert!(matches!(
+        attach_failed(true, true, Duration::ZERO),
+        Phase::Gone
+    ));
+    assert!(matches!(
+        attach_failed(true, false, ENSURE_WAIT),
+        Phase::Gone
+    ));
+    assert!(matches!(
+        attach_failed(true, false, Duration::ZERO),
+        Phase::Backoff(d) if d < RECONNECT
+    ));
+    assert!(matches!(
+        attach_failed(false, true, ENSURE_WAIT),
+        Phase::Backoff(RECONNECT)
+    ));
+}
+
+#[test]
+fn only_a_key_resumes_after_exit() {
+    let key = TermCmd::Input(b"x".to_vec());
+    assert!(resumes_after_exit(&key, "stopped"));
+    assert!(!resumes_after_exit(&key, "failed"));
+    let msg = TermCmd::Send(b"x".to_vec());
+    assert!(resumes_after_exit(&msg, "stopped"));
+    assert!(!resumes_after_exit(&msg, "failed"));
+    assert!(!resumes_after_exit(&TermCmd::Wake, "stopped"));
+    assert!(!resumes_after_exit(&TermCmd::Recheck, "stopped"));
+}
+
+/// A resize of an exited pane neither reattaches nor asks the daemon; it clears the
+/// pending size so the view stops sending Wake on every layout (#304).
+#[test]
+fn a_resize_wake_leaves_an_exited_pane_alone() {
+    // a node with no tunnel: `running()` fails fast without touching the local daemon
+    let node = crate::NodeId::new("box");
+    let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
+    shared.lock().unwrap().pending_pty = Some((12, 5));
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cmd_tx.send(TermCmd::Wake).unwrap();
+    drop(cmd_tx);
+    let mut w = Worker {
+        daemon: Daemon::for_node(&node),
+        key: SessionKey {
+            node,
+            id: "s".into(),
+        },
+        workdir: String::new(),
+        shared: Arc::clone(&shared),
+        cmd_rx,
+        tx,
+        cursor: 0,
+        restart_ok: false,
+        attached: true,
+        lost: false,
+        restoring: None,
+        opened: std::time::Instant::now(),
+        outbox: Vec::new(),
+    };
+    assert!(matches!(w.exited("stopped"), Phase::Done));
+    assert_eq!(shared.lock().unwrap().pending_pty, None);
+}
+
+/// A message sent to an exited session resumes it and waits in the outbox; one sent to a
+/// failed session waits too, without a resume.
+#[test]
+fn a_message_to_an_exited_session_is_kept() {
+    let node = crate::NodeId::new("box");
+    let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cmd_tx.send(TermCmd::Send(b"a\n".to_vec())).unwrap();
+    cmd_tx.send(TermCmd::Send(b"b\n".to_vec())).unwrap();
+    drop(cmd_tx);
+    let mut w = Worker {
+        daemon: Daemon::for_node(&node),
+        key: SessionKey {
+            node,
+            id: "s".into(),
+        },
+        workdir: String::new(),
+        shared,
+        cmd_rx,
+        tx,
+        cursor: 0,
+        restart_ok: false,
+        attached: true,
+        lost: false,
+        restoring: None,
+        opened: std::time::Instant::now(),
+        outbox: Vec::new(),
+    };
+    assert!(matches!(w.exited("failed"), Phase::Done));
+    assert_eq!(w.outbox, b"a\nb\n");
+}
+
+#[test]
+fn a_gap_resets_the_screen_but_keeps_the_pane() {
+    let shared = Mutex::new(TermShared::new(10, 3));
+    {
+        let mut s = shared.lock().unwrap();
+        s.feed(b"X");
+        (s.focused, s.visible, s.pending_pty) = (false, false, Some((12, 4)));
+    }
+    let mut restoring = Some((5, false));
+    on_gap(&mut restoring, &shared);
+    assert_eq!(restoring, Some((5, true)));
+    let s = shared.lock().unwrap();
+    let origin = alacritty_terminal::index::Point::new(
+        alacritty_terminal::index::Line(0),
+        alacritty_terminal::index::Column(0),
+    );
+    assert_eq!(s.term.grid()[origin].c, ' ', "screen reset");
+    assert_eq!(
+        (s.focused, s.visible, s.pending_pty),
+        (false, false, Some((12, 4)))
+    );
+    assert_eq!((s.cols(), s.rows()), (10, 3));
+}
+
+#[test]
+fn the_stream_sleeps_until_the_frame_or_the_sync_deadline() {
+    let ms = Duration::from_millis;
+    assert_eq!(stream_wait(None, None), IDLE);
+    assert_eq!(stream_wait(Some(ms(3)), None), ms(3));
+    assert_eq!(stream_wait(None, Some(ms(40))), ms(40));
+    assert_eq!(stream_wait(Some(ms(3)), Some(ms(1))), ms(1));
+}
