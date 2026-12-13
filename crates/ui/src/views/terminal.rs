@@ -459,10 +459,14 @@ fn tab_menu<'a>(app: &App, pane: At, i: usize, preview: bool) -> El<'a> {
 
 /// The dragged session's chip under the cursor (VS Code's drag image): its state mark and
 /// name; nothing while no session is dragged.
-pub(crate) fn drag_ghost<'a>(app: &'a App) -> El<'a> {
-    let (Some(key), Some(at)) = (app.dragged(), app.tab_drag.at) else {
+/// In window `win`: the ghost shows only in the window under the cursor.
+pub(crate) fn drag_ghost<'a>(app: &'a App, win: Win) -> El<'a> {
+    let (Some(key), Some((id, at))) = (app.dragged(), app.tab_drag.at) else {
         return space::horizontal().width(0).into();
     };
+    if app.os.win(id) != win {
+        return space::horizontal().width(0).into();
+    }
     let v = view_of(app, key);
     let name = v
         .as_ref()
