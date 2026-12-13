@@ -135,4 +135,6 @@ zenity — ошибка в событиях. macOS: NSOpenPanel через `rfd`
   Apply бюджета в проектный слой; таблица хоткеев (`app/keys.rs`); раскладка вкладок
   (`workspace.rs`); ui.json (`data.rs`).
 - Терминал: ввод, sync output, выделение, мышь, атлас, boxdraw (`termw*`).
+- A large unit-test module lives next to its file as `<name>_tests.rs`
+  (`#[cfg(test)] #[path = "<name>_tests.rs"] mod tests;`), as `main_tests.rs` does.
 - Ручная приёмка M3: полный цикл без консоли (см. PLAN).
