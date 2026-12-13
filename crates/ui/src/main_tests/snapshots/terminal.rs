@@ -1,0 +1,297 @@
+use super::*;
+
+/// The terminal pane's header alone: the grid is a wgpu shader the snapshots cannot draw.
+#[test]
+fn pane_head() {
+    let mut app = live(Screen::Terminal);
+    let (p, s) = busiest(&app);
+    let mut t = workspace::TermScreen::new(p, s.clone());
+    t.conn = termworker::Conn::Connected;
+    app.ws.terms.insert(s.clone(), t);
+    check_el(
+        "pane-head",
+        (1000.0, 44.0),
+        views::terminal::pane_head(&app, &s),
+    );
+}
+
+/// A headless Claude session's feed: the recorded sessions of `core`'s feed fixture, then
+/// a user message asked to undo its files, a Markdown reply, an Edit with its diff, a question still waiting for its answer, the
+/// reply being written and a queued message.
+#[test]
+fn feed_pane() {
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
+    let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default"}
+{"type":"user","uuid":"u1","message":{"role":"user","content":"Show the last commit."}}
+{"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":2,"cache_read_input_tokens":17000,"cache_creation_input_tokens":800},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":1000000}}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n```diff\n@@ -1,2 +1,2 @@\n [workspace.package]\n-version = \"0.5.4\"\n+version = \"0.5.5\"\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
+{"type":"user","uuid":"u2","message":{"role":"user","content":"Apply it."}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
+{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
+{"type":"control_request","request_id":"r10","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"t10","input":{"questions":[{"question":"Which test runner?","header":"Runner","multiSelect":false,"options":[{"label":"cargo test","description":"std"},{"label":"nextest","description":"faster"}]}]}}}
+"###;
+    let fixture = include_str!("../../../../core/tests/fixtures/feed.jsonl");
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, edit.as_bytes());
+    let writing = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Applying the edit once you"}}}
+"#;
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, writing.as_bytes());
+    let mut t = t;
+    t.queued.push(("Then run the tests.".into(), usize::MAX));
+    t.rewind = Some((
+        "u1".into(),
+        Some(
+            serde_json::json!({"canRewind": true, "filesChanged": ["/work/Cargo.toml"],
+                "insertions": 1, "deletions": 1}),
+        ),
+    ));
+    t.editing.insert(
+        "r9".into(),
+        iced::widget::text_editor::Content::with_text("fn main() {\n    println!(\"hello\");\n}"),
+    );
+    t.picks.insert(
+        "r10".into(),
+        [(
+            "Which test runner?".to_string(),
+            vec!["nextest".to_string()],
+        )]
+        .into(),
+    );
+    check_el(
+        "feed-pane",
+        (900.0, 1400.0),
+        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
+    );
+}
+
+/// The rail's session menu: Open to the right / below on top.
+#[test]
+fn rail_menu() {
+    let mut app = live(Screen::Home);
+    let (_, s) = busiest(&app);
+    app.rail.row_menu = Some((s, app::MenuAt::Rail));
+    check("rail-menu", &app);
+}
+
+/// Two sessions side by side: the second opened beside the first.
+#[test]
+fn terminal_split() {
+    let mut app = live(Screen::Home);
+    let (p, s) = busiest(&app);
+    let others: Vec<SessionKey> = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .filter(|k| *k != s)
+        .take(3)
+        .collect();
+    assert_eq!(others.len(), 3, "the busiest project has four sessions");
+    // left group: three tabs, the first shown; right group: one
+    for k in [&s, &others[0], &others[1]] {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+    }
+    let (pane, _) = app.ws.locate(&s).expect("s is open");
+    let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
+    let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+        project: p,
+        session: others[2].clone(),
+        axis: pane_grid::Axis::Vertical,
+    }));
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    check("terminal-split", &app);
+}
+
+/// A tab dragged over the right group's bottom edge: the half it will take is shaded.
+#[test]
+fn terminal_drop() {
+    let mut app = live(Screen::Home);
+    let (p, s) = busiest(&app);
+    let other = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .find(|k| *k != s)
+        .expect("the busiest project has two sessions");
+    for k in [&s, &other] {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+    }
+    let (pane, _) = app.ws.locate(&s).expect("s is open");
+    let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+        project: p,
+        session: other.clone(),
+        axis: pane_grid::Axis::Vertical,
+    }));
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    let (right, _) = app.ws.locate(&other).expect("other is open");
+    let bottom = workspace::Zone::Bottom;
+    let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
+    let _ = app.handle(Msg::Pane(PaneMsg::DropHover(right, bottom)));
+    // the ghost follows the cursor over the right group's lower half
+    let main = iced::window::Id::unique();
+    app.os.main = Some(main);
+    let _ = app.handle(Msg::Pane(PaneMsg::Pointer(
+        main,
+        iced::Point::new(820.0, 600.0),
+    )));
+    check("terminal-drop", &app);
+    // released there: s leaves the left group, which closes, and sits under other
+    let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
+    assert_eq!(app.ws.focused_key(), Some(&s));
+    assert_eq!(
+        app.ws.area(workspace::Win::Main).map(|g| g.grid.len()),
+        Some(2)
+    );
+    assert!(app.dragged().is_none() && app.tab_drag.over.is_none());
+}
+
+/// A rail session dropped on a group's centre opens there as a tab.
+#[test]
+fn rail_session_drops_into_a_group() {
+    let mut app = live(Screen::Home);
+    let (p, s) = busiest(&app);
+    let other = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .find(|k| *k != s)
+        .expect("the busiest project has two sessions");
+    let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+        project: p,
+        session: s.clone(),
+    }));
+    let (pane, _) = app.ws.locate(&s).expect("s is open");
+    let _ = app.handle(Msg::Drag(DragMsg::SessPress(other.clone())));
+    let _ = app.handle(Msg::Pane(PaneMsg::Drop(pane, workspace::Zone::Center)));
+    assert_eq!(app.ws.locate(&other), Some((pane, 1)));
+    assert_eq!(app.ws.focused_key(), Some(&other));
+    assert!(app.rail.drag.sess.is_none());
+}
+
+/// A rail click previews (dim name, replaced by the next click); the rail marks open
+/// sessions with their group's number; a tab's right-click menu.
+#[test]
+fn terminal_preview() {
+    let mut app = live(Screen::Home);
+    let (p, s) = busiest(&app);
+    let others: Vec<SessionKey> = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .filter(|k| *k != s)
+        .take(3)
+        .collect();
+    let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+        project: p.clone(),
+        session: s.clone(),
+    }));
+    for k in [&others[0], &others[1]] {
+        let _ = app.handle(Msg::Session(SessionMsg::Preview {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+    }
+    assert!(
+        app.ws.locate(&others[0]).is_none(),
+        "the second click replaced the first"
+    );
+    let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+        project: p,
+        session: others[2].clone(),
+        axis: pane_grid::Axis::Vertical,
+    }));
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    let (pane, i) = app.ws.locate(&others[1]).expect("previewed");
+    let _ = app.handle(Msg::Pane(PaneMsg::Clicked(pane)));
+    let _ = app.handle(Msg::Pane(PaneMsg::TabMenu(Some((pane, i)))));
+    check("terminal-preview", &app);
+}
+
+/// Many tabs in a narrow group: the names shrink to share the strip, the active tab stays in
+/// view; waiting tabs, shown or hidden, are marked.
+#[test]
+fn terminal_tabs_many() {
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let keys: Vec<SessionKey> = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .take(6)
+        .collect();
+    for k in &keys[..5] {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+    }
+    let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+        project: p.clone(),
+        session: keys[5].clone(),
+        axis: pane_grid::Axis::Vertical,
+    }));
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    // a hidden tab (0) and a shown inactive one (3) wait for the user
+    if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
+        let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+        for k in [&keys[0], &keys[3]] {
+            ds.retain(|i| i.name != k.id);
+            ds.push(protoagent_protocol::SessionInfo {
+                name: k.id.clone(),
+                assignment_id: Some(k.id.clone()),
+                status: protoagent_protocol::Status::Running,
+                waiting_since: "2026-11-28T11:55:00Z".into(),
+                idle: true,
+                ..Default::default()
+            });
+        }
+        // the project's copy comes from the same daemon watch (`set_sessions`)
+        let ds = node.live.daemon_status.clone();
+        if let Some(st) = app.states.get_mut(&p) {
+            st.daemon_status = ds;
+        }
+    }
+    // folded, the project shows its groups' marks in the header
+    let _ = app.handle(Msg::Session(SessionMsg::ToggleProject(p.clone())));
+    check("terminal-tabs-many", &app);
+}
+
+/// A group moved to its own OS window: the window shows its groups only, the main window
+/// keeps the rest.
+#[test]
+fn group_window() {
+    let mut app = live(Screen::Home);
+    let (p, s) = busiest(&app);
+    let other = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .find(|k| *k != s)
+        .expect("a second session");
+    let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+        project: p.clone(),
+        session: s.clone(),
+    }));
+    let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+        project: p,
+        session: other.clone(),
+        axis: pane_grid::Axis::Vertical,
+    }));
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    // what `WindowMsg::Opened` does once the OS window is there
+    let id = iced::window::Id::unique();
+    let (at, _) = app.ws.locate(&other).expect("other is open");
+    let _ = app.handle(Msg::Pane(PaneMsg::ToNewWindow(at)));
+    let _ = app.window_opened_for_test(id, at);
+    let win = workspace::Win::Os(id);
+    assert_eq!(app.ws.locate(&other).map(|(at, _)| at.win), Some(win));
+    assert_eq!(app.ws.panes_in(workspace::Win::Main).len(), 1);
+    check_el(
+        "group-window",
+        (900.0, 640.0),
+        views::window_view(&app, win),
+    );
+}
