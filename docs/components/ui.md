@@ -137,4 +137,6 @@ zenity — ошибка в событиях. macOS: NSOpenPanel через `rfd`
 - Терминал: ввод, sync output, выделение, мышь, атлас, boxdraw (`termw*`).
 - A large unit-test module lives next to its file as `<name>_tests.rs`
   (`#[cfg(test)] #[path = "<name>_tests.rs"] mod tests;`), as `main_tests.rs` does.
+- `tests/pure_modules.rs`: модули, чей doc обещает «no iced» (`model`, `pipeline_view`,
+  `files_model`, `views/adapt`), не используют iced; новый такой модуль — в список `PURE`.
 - Ручная приёмка M3: полный цикл без консоли (см. PLAN).
