@@ -290,7 +290,7 @@ mod tests {
             "ERR",
             "PipelineGraph: the frame of the node that needs me (pipeline.html .node.cur.err)",
         ),
-        ("termw.rs", "RUN", "terminal link underline"),
+        ("termw/widget.rs", "RUN", "terminal link underline"),
         (
             "views/feed.rs",
             "RUN",
