@@ -59,6 +59,9 @@ pub struct SavedTab {
     /// the node of `focus`; empty for the local one
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub focus_node: String,
+    /// an OS window's groups (`app::windows`); without it the entry joins the main window
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window: bool,
 }
 
 /// `~/.protoagent/ui.json`: где был пользователь и вид окна.

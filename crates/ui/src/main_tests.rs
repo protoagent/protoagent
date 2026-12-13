@@ -915,7 +915,12 @@ mod snapshots {
         let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
         let _ = app.handle(Msg::Pane(PaneMsg::DropHover(right, bottom)));
         // the ghost follows the cursor over the right group's lower half
-        let _ = app.handle(Msg::Pane(PaneMsg::Pointer(iced::Point::new(820.0, 600.0))));
+        let main = iced::window::Id::unique();
+        app.os.main = Some(main);
+        let _ = app.handle(Msg::Pane(PaneMsg::Pointer(
+            main,
+            iced::Point::new(820.0, 600.0),
+        )));
         check("terminal-drop", &app);
         // released there: s leaves the left group, which closes, and sits under other
         let _ = app.handle(Msg::Pane(PaneMsg::Drop(right, bottom)));
@@ -1589,7 +1594,7 @@ mod snapshots {
         assert!(app.ws.locate(&files).is_some());
         let saved = app.ws.save();
         let mut again = crate::Workspace::default();
-        again.restore(&saved, 0, |_, _, _| false);
+        again.restore(&saved, 0, |_, _, _| false, || workspace::Win::Main);
         assert!(
             again.locate(&files).is_some(),
             "restored without a valid session"

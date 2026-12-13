@@ -62,6 +62,17 @@ fn groups_move_between_windows() {
     assert_eq!(ws.focused_key(), Some(&a));
     assert_eq!(ws.save().len(), 2, "a tab entry per window");
     assert_eq!(ws.all_panes().len(), 2);
+    // saved and restored: the window's groups get a window of their own again
+    let saved = ws.save();
+    assert_eq!(
+        saved.iter().map(|t| t.window).collect::<Vec<_>>(),
+        [false, true]
+    );
+    let mut back = Workspace::default();
+    let again = Win::Os(iced::window::Id::unique());
+    back.restore(&saved, 0, |_, _, _| true, || again);
+    assert_eq!(back.locate(&b).map(|(at, _)| at.win), Some(again));
+    assert_eq!(back.locate(&a).map(|(at, _)| at.win), Some(Win::Main));
     ws.merge_into_main(os);
     assert_eq!(ws.area(os).map(|_| ()), None);
     let main = ws.area(Win::Main).expect("main");
@@ -157,7 +168,7 @@ fn preview_tabs() {
     assert!(!ws.is_preview(&d), "an explicit open is kept");
     let saved = ws.save();
     let mut back = Workspace::default();
-    back.restore(&saved, 0, |_, _, _| true);
+    back.restore(&saved, 0, |_, _, _| true, || Win::Main);
     assert!(back.is_preview(&c), "the preview survives ui.json");
     let (pane, i) = ws.locate(&d).expect("d is open");
     ws.close_others(pane, i);
@@ -227,12 +238,12 @@ fn groups_save_and_restore() {
             "focus": "r", "focus_node": "gpu"}])
     );
     let mut back = Workspace::default();
-    let opened = back.restore(&saved, 0, |_, _, id| id != "a");
+    let opened = back.restore(&saved, 0, |_, _, id| id != "a", || Win::Main);
     assert_eq!(opened, [(p.clone(), b.clone()), (gpu.clone(), r.clone())]);
     assert_eq!(tabs(&back), [vec!["b"], vec!["r"]], "a is gone");
     assert_eq!(back.focused_key(), Some(&r));
     let mut again = Workspace::default();
-    again.restore(&saved, 0, |_, _, _| true);
+    again.restore(&saved, 0, |_, _, _| true, || Win::Main);
     assert!(again.terms[&a].toggled.contains("t1"));
     assert_eq!(again.save(), saved);
 }
@@ -251,6 +262,7 @@ fn tabs_of_before_groups_merge() {
         layout,
         focus: focus.into(),
         focus_node: String::new(),
+        window: false,
     };
     let saved = [
         tab(
@@ -266,7 +278,7 @@ fn tabs_of_before_groups_merge() {
         tab(pane("d"), "d"),
     ];
     let mut ws = Workspace::default();
-    assert_eq!(ws.restore(&saved, 1, |_, _, _| true).len(), 4);
+    assert_eq!(ws.restore(&saved, 1, |_, _, _| true, || Win::Main).len(), 4);
     assert_eq!(tabs(&ws), [vec!["a"], vec!["b", "c", "d"]]);
     assert_eq!(ws.focused_key(), Some(&SessionKey::local("c")));
 }

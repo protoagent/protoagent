@@ -25,7 +25,7 @@ mod term;
 mod ui_state;
 mod view;
 mod window;
-mod windows;
+pub(crate) mod windows;
 pub(crate) use windows::OsWindows;
 
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};

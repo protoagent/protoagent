@@ -113,10 +113,10 @@ impl App {
             }));
         }
         if self.dragged().is_some() {
-            // the ghost's position: window coordinates, whoever is under the cursor
-            subs.push(iced::event::listen_with(|e, _, _| match e {
+            // the ghost's position: the window under the cursor and its coordinates
+            subs.push(iced::event::listen_with(|e, _, id| match e {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                    Some(Msg::Pane(PaneMsg::Pointer(position)))
+                    Some(Msg::Pane(PaneMsg::Pointer(id, position)))
                 }
                 _ => None,
             }));

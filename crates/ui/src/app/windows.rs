@@ -30,7 +30,7 @@ impl OsWindows {
 }
 
 /// A group's window: the main window's size, its own title.
-fn settings() -> window::Settings {
+pub(crate) fn settings() -> window::Settings {
     window::Settings {
         size: iced::Size::new(900.0, 640.0),
         exit_on_close_request: false,
