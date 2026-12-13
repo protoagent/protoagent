@@ -245,8 +245,8 @@ impl App {
                 let after = self.current_in(&project);
                 let verb = if fork { "fork" } else { "resume" };
                 self.push_event(&format!("{verb} {agent} conversation: {title}"), None);
-                let args = self.launch.args(&agent);
-                let mem_max = self.launch.mem_max.clone();
+                let args = self.launch.opts.args(&agent);
+                let mem_max = self.launch.opts.mem_max.clone();
                 let (d, path) = (Daemon::for_node(&project.node), project.path.clone());
                 perform(
                     move || {
@@ -306,7 +306,7 @@ impl App {
             SessionMsg::NewAdhoc { project, agent } => {
                 let after = self.current_in(&project);
                 self.push_event(&format!("starting {agent}…"), None);
-                let (opts, d) = (self.launch.clone(), Daemon::for_node(&project.node));
+                let (opts, d) = (self.launch.opts.clone(), Daemon::for_node(&project.node));
                 let path = project.path.clone();
                 perform(
                     move || new_adhoc_session(&d, &path, &agent, opts),

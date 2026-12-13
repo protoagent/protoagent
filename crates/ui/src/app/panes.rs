@@ -188,7 +188,7 @@ impl App {
                 let agent = self
                     .find(&t.session)
                     .map(|(_, a)| a.agent.clone())
-                    .unwrap_or_else(|| self.new_agent.clone());
+                    .unwrap_or_else(|| self.launch.agent.clone());
                 let project = t.project.clone();
                 self.pending_split = Some(axis);
                 Task::done(Msg::Session(SessionMsg::NewAdhoc { project, agent }))

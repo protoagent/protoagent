@@ -72,8 +72,8 @@ fn new_session_setup_keys() {
     let mut app = App::default();
     app.local_node().ok = true;
     app.local_node().home.cards = vec![card(&NodeId::local(), "/a", "alpha")];
-    app.new_agent = "claude".into();
-    app.launch.effort = String::new();
+    app.launch.agent = "claude".into();
+    app.launch.opts.effort = String::new();
     app.fl.dialog = Some(Dialog::NewSession {
         filter: String::new(),
         sel: 0,
@@ -106,18 +106,21 @@ fn new_session_setup_keys() {
         .entry(ProjectKey::local("/a"))
         .or_default()
         .profiles = vec![profile("claude"), profile("opencode")];
-    app.new_agent = "opencode".into();
+    app.launch.agent = "opencode".into();
     assert_eq!(app.setup_rows().len(), 1);
     assert_eq!(app.handle_fleet(FleetMsg::NewCycle(-1)).units(), 1);
-    app.new_agent = "claude".into();
+    app.launch.agent = "claude".into();
     // a leading agent name picks the agent; the rest searches projects
     let _ = app.handle_fleet(FleetMsg::NewFilter("opencode al".into()));
-    assert_eq!(app.new_agent, "opencode");
+    assert_eq!(app.launch.agent, "opencode");
     assert_eq!(app.new_session_rows("opencode al").len(), 1);
     assert_eq!(app.new_session_rows("opencode zz").len(), 0);
     let _ = app.handle_fleet(FleetMsg::NewFilter("alp".into()));
-    assert_eq!(app.new_agent, "opencode", "a project query keeps the agent");
-    app.new_agent = "claude".into();
+    assert_eq!(
+        app.launch.agent, "opencode",
+        "a project query keeps the agent"
+    );
+    app.launch.agent = "claude".into();
     let _ = app.handle_fleet(FleetMsg::NewSetup(false));
     assert!(matches!(
         app.fl.dialog,
