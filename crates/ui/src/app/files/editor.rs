@@ -794,9 +794,7 @@ impl App {
         match msg {
             EditorMsg::Open { path, edit } => self.open_file_in_editor(path, edit),
             EditorMsg::OpenPreview(path) => self.open_file_preview(path),
-            EditorMsg::OpenAtLine { path, line, col } => {
-                self.open_file_at_line(path, line, col)
-            }
+            EditorMsg::OpenAtLine { path, line, col } => self.open_file_at_line(path, line, col),
             EditorMsg::OpenExternal(path) => self.open_file_externally(path),
             EditorMsg::SelectTab(idx) => {
                 if idx < self.files.editor.tabs.len() {
@@ -944,10 +942,7 @@ impl App {
                         }
                         self.files.editor.tabs[idx].body = TabBody::Text(Box::new(doc));
                         self.attach_lsp_for_tab(idx);
-                        let mut tasks = vec![
-                            self.request_md_images(idx),
-                            self.fetch_git_diff(key),
-                        ];
+                        let mut tasks = vec![self.request_md_images(idx), self.fetch_git_diff(key)];
                         if let Some((line, col)) = self.files.editor.tabs[idx].pending_jump.take() {
                             if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
                                 if doc.is_markdown && doc.md_mode == MdMode::Preview {
@@ -1439,14 +1434,16 @@ impl App {
                 let req_path = key.path.clone();
                 perform(
                     move || match read_capped(&d, &req_path, MAX_EDIT_FILE_BYTES) {
-                        Ok(Some(bytes)) => {
-                            String::from_utf8(bytes).map_err(|_| "disk copy is not valid UTF-8".into())
-                        }
+                        Ok(Some(bytes)) => String::from_utf8(bytes)
+                            .map_err(|_| "disk copy is not valid UTF-8".into()),
                         Ok(None) => Err("disk copy exceeds 2 MiB diff limit".into()),
                         Err(e) => Err(e.to_string()),
                     },
                     move |disk| {
-                        Msg::Files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded { key, disk }))
+                        Msg::Files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
+                            key,
+                            disk,
+                        }))
                     },
                 )
             }
@@ -2111,12 +2108,7 @@ impl App {
     }
 
     /// Opens `path` (or activates its existing tab) and jumps the cursor to 0-based `(line, col)`.
-    pub(crate) fn open_file_at_line(
-        &mut self,
-        path: String,
-        line: usize,
-        col: usize,
-    ) -> Task<Msg> {
+    pub(crate) fn open_file_at_line(&mut self, path: String, line: usize, col: usize) -> Task<Msg> {
         let task = self.open_file_in_editor(path, true);
         let Some(idx) = self.files.editor.active else {
             return task;
@@ -2266,8 +2258,8 @@ impl App {
             return Task::none();
         }
         if !doc.can_write {
-            let msg = "daemon on this node does not support saving files yet — restart it"
-                .to_string();
+            let msg =
+                "daemon on this node does not support saving files yet — restart it".to_string();
             doc.save_error = Some(msg.clone());
             self.push_event(&msg, None);
             return Task::none();

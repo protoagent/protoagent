@@ -410,7 +410,13 @@ pub(crate) fn find_files(
     if let Ok(out) = std::process::Command::new("git")
         .arg("-C")
         .arg(root_path)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
     {
         if out.status.success() {
@@ -1003,8 +1009,11 @@ mod tests {
         git(&["commit", "-m", "init"]);
 
         // Modify line2, delete line4, add line5
-        std::fs::write(dir.join("src/main.rs"), "line1\nline2_NEEDLE\nline3\nline5_added\n")
-            .unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "line1\nline2_NEEDLE\nline3\nline5_added\n",
+        )
+        .unwrap();
 
         let found = find_files(dir.to_str().unwrap(), 0).unwrap();
         assert!(!found.truncated);

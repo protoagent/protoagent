@@ -49,10 +49,7 @@ impl LspClient for SharedLspClient {
     }
 
     fn request_formatting(&mut self, document: &LspDocument, options: LspFormattingOptions) {
-        self.0
-            .lock()
-            .unwrap()
-            .request_formatting(document, options);
+        self.0.lock().unwrap().request_formatting(document, options);
     }
 }
 

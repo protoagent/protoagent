@@ -324,10 +324,17 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
         .as_ref()
         .expect("conflict diff overlay");
     assert!(overlay.is_conflict);
-    assert!(overlay.rows.iter().any(|r| r.text == "fn disk_version() {}"));
+    assert!(overlay
+        .rows
+        .iter()
+        .any(|r| r.text == "fn disk_version() {}"));
 
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseDiff));
-    assert!(app.files.editor.tabs[0].text_doc().unwrap().diff_view.is_none());
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .is_none());
 
     // 3. When daemon lacks write_file capability, Save fails locally without starting a write
     app.files.editor.tabs[0].text_doc_mut().unwrap().can_write = false;
@@ -442,9 +449,7 @@ fn preview_tab_replaces_and_pins_and_tab_ergonomics_and_prefs_persist() {
     let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorIndent(
         "spaces_2".into(),
     )));
-    let _ = app.update(Msg::Pref(
-        crate::persist::PrefMsg::ToggleEditorStickyScroll,
-    ));
+    let _ = app.update(Msg::Pref(crate::persist::PrefMsg::ToggleEditorStickyScroll));
     let doc = app.files.editor.active_tab().unwrap().text_doc().unwrap();
     assert!((doc.editor.font_size() - 15.5).abs() < 0.05);
     assert_eq!(
@@ -475,12 +480,18 @@ fn stage_f_markdown_scroll_links_large_page_alignment_and_russian_shortcuts() {
     assert_eq!(f_end, 1.0);
 
     // 2. Smart link line parser handles #L42, #L10-L20, and :42
-    assert_eq!(split_link_path_and_line("src/lib.rs#L42"), ("src/lib.rs", Some(42)));
+    assert_eq!(
+        split_link_path_and_line("src/lib.rs#L42"),
+        ("src/lib.rs", Some(42))
+    );
     assert_eq!(
         split_link_path_and_line("src/lib.rs#L10-L20"),
         ("src/lib.rs", Some(10))
     );
-    assert_eq!(split_link_path_and_line("src/lib.rs:7"), ("src/lib.rs", Some(7)));
+    assert_eq!(
+        split_link_path_and_line("src/lib.rs:7"),
+        ("src/lib.rs", Some(7))
+    );
     assert_eq!(split_link_path_and_line("docs/"), ("docs/", None));
 
     // 3. Large-file page alignment trims partial first/last lines and split UTF-8 bytes
@@ -498,7 +509,9 @@ fn stage_f_markdown_scroll_links_large_page_alignment_and_russian_shortcuts() {
     );
     assert!(matches!(
         ru_save,
-        Some(Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: false })))
+        Some(Msg::Files(FilesMsg::Editor(EditorMsg::Save {
+            force: false
+        })))
     ));
     let ru_paste = crate::app::keys::non_latin_editor_shortcut(
         &Key::Character("м".into()),

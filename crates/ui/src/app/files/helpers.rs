@@ -45,7 +45,10 @@ impl App {
         let d = Daemon::for_node(&node);
         let req_root = root.clone();
         perform(
-            move || d.with_conn(|c| c.find_files(&req_root, 0)).map_err(|e| e.to_string()),
+            move || {
+                d.with_conn(|c| c.find_files(&req_root, 0))
+                    .map_err(|e| e.to_string())
+            },
             move |res| Msg::Files(FilesMsg::ProjectFilesLoaded { node, root, res }),
         )
     }

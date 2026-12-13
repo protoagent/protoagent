@@ -484,9 +484,7 @@ impl App {
             FilesMsg::OpenProjectSearch => {
                 let mut tasks = Vec::new();
                 let files = SessionKey::files();
-                if self.screen != crate::Screen::Terminal
-                    || self.ws.focused_key() != Some(&files)
-                {
+                if self.screen != crate::Screen::Terminal || self.ws.focused_key() != Some(&files) {
                     let (node, path) = self.default_files_root();
                     tasks.push(self.open_files_at(node, path));
                 }

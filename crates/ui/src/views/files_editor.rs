@@ -96,7 +96,11 @@ fn tab_strip(app: &App) -> El<'_> {
         let bg = if active { RAISED } else { CANVAS };
         let border = if active { LINE_2 } else { CANVAS };
         let fg = if active {
-            if tab.preview { FG_2 } else { FG }
+            if tab.preview {
+                FG_2
+            } else {
+                FG
+            }
         } else {
             FG_2
         };
@@ -412,8 +416,13 @@ fn file_toolbar<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'a> {
             ));
         } else {
             right = right.push(
-                boxed(t("Read-only (update daemon)", T_CAP, FG_3), RAISED, LINE, R_S)
-                    .padding([SP1, SP2]),
+                boxed(
+                    t("Read-only (update daemon)", T_CAP, FG_3),
+                    RAISED,
+                    LINE,
+                    R_S,
+                )
+                .padding([SP1, SP2]),
             );
         }
     }
@@ -793,11 +802,7 @@ fn large_text_body<'a>(
             .into()
     } else if !search_matches.is_empty() {
         let mut pills = Row::new().spacing(SP1).align_y(Alignment::Center);
-        pills = pills.push(t(
-            format!("{} matches:", search_matches.len()),
-            T_CAP,
-            FG_3,
-        ));
+        pills = pills.push(t(format!("{} matches:", search_matches.len()), T_CAP, FG_3));
         for m in search_matches.iter().take(24) {
             let off = m.offset;
             pills = pills.push(
@@ -935,12 +940,9 @@ fn render_md_doc(doc: &TextDoc) -> El<'_> {
 }
 
 fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
-    let mut header = row![
-        semi(overlay.title.clone(), T_META, FG),
-        space::horizontal(),
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center);
+    let mut header = row![semi(overlay.title.clone(), T_META, FG), space::horizontal(),]
+        .spacing(SP2)
+        .align_y(Alignment::Center);
 
     if overlay.is_conflict {
         header = header

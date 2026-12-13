@@ -17,7 +17,10 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Ctrl Shift F", "search across project files"),
     ("Ctrl G", "go to line in editor"),
     ("Shift Alt F", "format JSON / TOML in editor"),
-    ("Ctrl Space / F12", "LSP completions / go to definition (when LSP enabled)"),
+    (
+        "Ctrl Space / F12",
+        "LSP completions / go to definition (when LSP enabled)",
+    ),
     ("Ctrl B / Ctrl Shift E", "toggle file explorer sidebar"),
     ("Ctrl Shift M", "cycle Markdown Preview / Split / Source"),
     ("Ctrl W", "close active file tab in editor"),
@@ -672,7 +675,12 @@ pub(crate) fn non_latin_editor_shortcut(
 }
 
 /// Navigation keys owned by the file browser's tab while it is focused.
-fn files_full_key(app: &App, key: &Key, latin: Option<&Key>, m: keyboard::Modifiers) -> Option<Msg> {
+fn files_full_key(
+    app: &App,
+    key: &Key,
+    latin: Option<&Key>,
+    m: keyboard::Modifiers,
+) -> Option<Msg> {
     let cmd = m.command() || m.control();
     if cmd && !m.alt() && !m.shift() {
         let eff = match key {

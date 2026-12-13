@@ -54,7 +54,12 @@ pub fn format_config(path: &str, text: &str) -> Option<Result<String, String>> {
 fn format_toml_table(table: &mut toml_edit::Table) {
     table.fmt();
     for (mut key, item) in table.iter_mut() {
-        if key.leaf_decor().suffix().and_then(|s| s.as_str()).is_none_or(|s| s.is_empty()) {
+        if key
+            .leaf_decor()
+            .suffix()
+            .and_then(|s| s.as_str())
+            .is_none_or(|s| s.is_empty())
+        {
             key.leaf_decor_mut().set_suffix(" ");
         }
         match item {
@@ -65,7 +70,11 @@ fn format_toml_table(table: &mut toml_edit::Table) {
                 }
             }
             toml_edit::Item::Value(v) => {
-                if v.decor().prefix().and_then(|s| s.as_str()).is_none_or(|s| s.is_empty()) {
+                if v.decor()
+                    .prefix()
+                    .and_then(|s| s.as_str())
+                    .is_none_or(|s| s.is_empty())
+                {
                     v.decor_mut().set_prefix(" ");
                 }
             }

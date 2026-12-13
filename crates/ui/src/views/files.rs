@@ -1220,9 +1220,7 @@ fn search_sidebar(app: &App, width: Length) -> El<'_> {
         list = list.push(row_el);
     }
 
-    let body = scrollable(list)
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let body = scrollable(list).width(Length::Fill).height(Length::Fill);
 
     container(column![head, hline(), controls, summary, hline(), body])
         .width(width)

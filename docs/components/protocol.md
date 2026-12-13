@@ -25,7 +25,7 @@ Handshake первым фреймом: клиент шлёт `Hello{proto, clien
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — today `assignments`, `linear`, `hook`,
-`read_file`. Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`. Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -49,6 +49,9 @@ stat_file {path}                     // метаданные одного пут
 create_dir {path}                    // создать папку на ноде
 rename_path {from, to}               // переименовать/перенести (без перезаписи существующего `to`)
 delete_path {path, recursive?}       // удалить файл/симлинк/папку (отказывает на `/` и `$HOME`)
+find_files {root, limit?}            // рекурсивный список файлов проекта (`FindFilesResult`, учитывает `.gitignore`)
+search_files {root, query, case_sensitive?, limit?} // поиск подстроки по проекту или внутри одного большого файла (`SearchFilesResult`)
+git_file_diff {path}                 // изменённые строки файла относительно `HEAD` и unified diff (`GitFileDiffResult`)
 halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}
