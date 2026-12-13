@@ -412,6 +412,10 @@ fn settings_screens() {
         "settings-shortcuts",
         &live(Screen::Settings(SettingsPage::Shortcuts)),
     );
+    check(
+        "settings-about",
+        &live(Screen::Settings(SettingsPage::About)),
+    );
 }
 
 #[test]

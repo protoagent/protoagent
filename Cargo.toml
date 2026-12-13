@@ -8,6 +8,8 @@ edition = "2021"
 # File::lock / try_lock
 rust-version = "1.89"
 license = "GPL-3.0-only"
+authors = ["Mike Shukshin"]
+repository = "https://github.com/mikeshukshin/protoagent"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -400,6 +400,8 @@ fn settings_is_a_screen_over_the_last_one() {
     };
     let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/p", vec![]), true)));
     let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
+    let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::About)));
+    assert_eq!(app.screen, Screen::Settings(SettingsPage::About));
     let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
     // opening again keeps the section and the screen to return to
     let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));

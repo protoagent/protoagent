@@ -12,12 +12,13 @@ use theme::{
 
 impl SettingsPage {
     /// Order of the section list.
-    pub const ALL: [Self; 2] = [Self::General, Self::Shortcuts];
+    pub const ALL: [Self; 3] = [Self::General, Self::Shortcuts, Self::About];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Shortcuts => "Keyboard shortcuts",
+            Self::About => "About",
         }
     }
 }
@@ -30,6 +31,7 @@ pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
         let nav_icon = match p {
             SettingsPage::General => components::ICON_GEAR,
             SettingsPage::Shortcuts => components::ICON_TERM,
+            SettingsPage::About => components::ICON_INFO,
         };
         let entry = area(
             container(
@@ -58,6 +60,7 @@ pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
     let body = match page {
         SettingsPage::General => general(app),
         SettingsPage::Shortcuts => shortcuts(app),
+        SettingsPage::About => about(),
     };
     let head = row![
         semi(page.label(), T_PAGE, FG),
@@ -433,4 +436,108 @@ fn shortcuts(app: &App) -> El<'_> {
     let path = tilde(&persist::ui_state_path().display().to_string());
     secs.push(t(format!("Stored in {path} → keys"), T_META, FG_3).into());
     Column::with_children(secs).spacing(SP4).into()
+}
+
+const AUTHOR_HANDLE: &str = "@mikeshukshin";
+const AUTHOR_URL: &str = "https://github.com/mikeshukshin";
+
+fn app_icon() -> iced::widget::image::Handle {
+    static ICON: std::sync::OnceLock<iced::widget::image::Handle> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        iced::widget::image::Handle::from_bytes(include_bytes!("../../assets/icon.png").as_slice())
+    })
+    .clone()
+}
+
+fn about<'a>() -> El<'a> {
+    // snapshots pin the screen: the version changes on every commit and release
+    let version = if cfg!(test) {
+        "0.0.0"
+    } else {
+        protoagent_protocol::VERSION
+    };
+    let repo_url = env!("CARGO_PKG_REPOSITORY");
+    let repo_short = repo_url.strip_prefix("https://").unwrap_or(repo_url);
+    let author = env!("CARGO_PKG_AUTHORS");
+    let license = env!("CARGO_PKG_LICENSE");
+
+    let icon = iced::widget::image(app_icon()).width(44).height(44);
+    let hero = container(
+        row![
+            icon,
+            column![
+                semi("protoagent", theme::T_HEAD, FG),
+                t(
+                    "Native desktop manager for CLI coding agent sessions",
+                    T_META,
+                    FG_2,
+                ),
+            ]
+            .spacing(SP1),
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP4, SP4])
+    .width(Length::Fill)
+    .style(|_| surface(RAISED, theme::LINE, R_L));
+
+    let details = vec![
+        line(
+            "Author",
+            row![
+                t(author, T_BODY, FG),
+                btn(
+                    AUTHOR_HANDLE,
+                    Kind::Normal,
+                    true,
+                    None,
+                    Msg::Window(WindowMsg::OpenUrl(AUTHOR_URL.into())),
+                ),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        ),
+        line(
+            "Repository",
+            row![
+                components::id(repo_short, FG),
+                components::icon_btn_s(
+                    components::ICON_COPY,
+                    Kind::Quiet,
+                    Msg::Window(WindowMsg::CopyText(
+                        repo_url.into(),
+                        "repository URL copied",
+                    )),
+                ),
+                btn(
+                    "Open",
+                    Kind::Normal,
+                    true,
+                    None,
+                    Msg::Window(WindowMsg::OpenUrl(repo_url.into())),
+                ),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        ),
+        line(
+            "Version",
+            row![
+                components::id(version, FG),
+                components::icon_btn_s(
+                    components::ICON_COPY,
+                    Kind::Quiet,
+                    Msg::Window(WindowMsg::CopyText(version.into(), "version copied")),
+                ),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        ),
+        line("License", t(license, T_BODY, FG)),
+    ];
+
+    column![hero, section("Project", details)]
+        .spacing(SP4)
+        .into()
 }
