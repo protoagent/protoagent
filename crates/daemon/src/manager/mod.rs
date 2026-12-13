@@ -462,7 +462,35 @@ impl Manager {
     /// shortcut: always read as Claude's, the only profile with hooks; pick the adapter by
     /// the session's profile when a second one gets hooks.
     pub fn hook(&self, name: &str, raw: &str) -> anyhow::Result<()> {
+        if let Some(sid) = crate::hooks::claude_session_id(raw) {
+            self.follow_session_id(name, &sid)?;
+        }
         self.turn_event(name, crate::hooks::claude(raw))
+    }
+
+    /// The agent now writes to conversation `sid` (after `/clear`, a new transcript): the
+    /// session and its assignment point there, so the transcript readers and a resume follow.
+    fn follow_session_id(&self, name: &str, sid: &str) -> anyhow::Result<()> {
+        let s = self.reg.get(name)?;
+        {
+            let mut info = s.info.lock().unwrap();
+            if info.agent_session_id == sid {
+                return Ok(());
+            }
+            info.agent_session_id = sid.to_string();
+        }
+        self.reg.persist();
+        let workdir = s.workdir.to_string_lossy().to_string();
+        let store = protoagent_core::store::Store::open_in(&self.reg.home, &workdir)?;
+        let _guard = self.assign_lock.lock().unwrap();
+        if let Ok(mut a) = store.get(&s.name) {
+            if a.agent_session_id != sid {
+                a.agent_session_id = sid.to_string();
+                store.save(&a)?;
+                self.reg.projects_changed();
+            }
+        }
+        Ok(())
     }
 
     fn turn_event(&self, name: &str, ev: Option<Event>) -> anyhow::Result<()> {
@@ -557,6 +585,62 @@ mod tests {
         agy_spec.name = "feed-agy".into();
         let b = m.assignment_new(wd, agy_spec, false, None).unwrap();
         assert!(store.get(&b.id).unwrap().headless);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `/clear` starts a new transcript: the main agent's next hook carries its id, and the
+    /// session and its assignment follow it; a subagent's hook does not move them.
+    #[test]
+    fn a_hook_moves_the_session_to_the_agents_new_conversation() {
+        let home = std::env::temp_dir().join(format!("pa-hook-sid-{}", std::process::id()));
+        let dir = home.join("proj");
+        let agents = dir.join(".protoagent").join("agents.d");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("probe.toml"),
+            "name = \"probe\"\nlaunch = \"true\"\n\n[detect]\nkind = \"none\"\n",
+        )
+        .unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let wd = dir.to_str().unwrap();
+        let spec = protoagent_protocol::NewAssignment {
+            name: "job".into(),
+            agent: "probe".into(),
+            ..Default::default()
+        };
+        let a = m.assignment_new(wd, spec, false, None).unwrap();
+        let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
+        let mut stored = store.get(&a.id).unwrap();
+        stored.agent_session_id = "old".into();
+        store.save(&stored).unwrap();
+        let info = SessionInfo {
+            workdir: wd.into(),
+            agent_session_id: "old".into(),
+            ..Default::default()
+        };
+        let s = Session::new(&a.id, "probe", "true", info, None, &home);
+        m.reg
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(a.id.clone(), Arc::new(s));
+        let sid = || {
+            let s = m.reg.get(&a.id).unwrap().snapshot().agent_session_id;
+            (s, store.get(&a.id).unwrap().agent_session_id)
+        };
+
+        m.hook(
+            &a.id,
+            r#"{"hook_event_name":"SubagentStop","session_id":"sub","agent_id":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(sid(), ("old".into(), "old".into()));
+        m.hook(
+            &a.id,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(sid(), ("new".into(), "new".into()));
         let _ = std::fs::remove_dir_all(&home);
     }
 
