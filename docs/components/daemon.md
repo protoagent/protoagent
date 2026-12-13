@@ -63,6 +63,13 @@ while the lock is released. In release they are a plain `Mutex`. Файлы за
 | `summarizer` (один, с первого `project {summarize}`) | резюме сессий по одному: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, с fallback к `conversation_summaries.db` для `agy`); не ставит повторно задание из очереди и провалившееся на том же transcript | очередь 64; ~5 с и ~$0.003 на резюме |
 | сигналы, resume-on-start | SIGTERM/SIGINT → shutdown; подъём сессий после старта | — |
 
+Управляющий запрос коннекта разбирает `server/dispatch.rs`: `dispatch` по очереди отдаёт его
+обработчикам доменов (`sessions`, `fs`, `assignments`, `projects`, `integrations`, `pipelines`,
+`moves`); обработчик отвечает (`ControlFlow::Break`) на свои варианты и возвращает чужие
+(`Continue`), не взятый никем — ошибка «misplaced action». Файловые запросы (`ReadFile`,
+`WriteFile`, `ListFiles`, `StatFile`, `CreateDir`, `RenamePath`, `DeletePath`, `ListDirs`,
+`ProjectCreate`) исполняют хелперы `fs.rs`.
+
 Ротация лога — в `append` при переполнении сегмента, отдельного тика нет.
 
 ## Жизненный цикл сессии
@@ -186,7 +193,8 @@ ensure: running → как есть; stopped → старт с O_APPEND (лог/
 
 ## Тесты
 
-- Unit (в src): log (хвост, cursor через ротации), screen (snapshot), registry,
+- Unit (в src): log (хвост, cursor через ротации), screen (snapshot), registry, fs (чтение,
+  листинг, мутации, создание проекта),
   manager (`build_command`).
 - `crates/daemon/tests/`: `e2e.rs` (жизненный цикл, echo, resume, attach по
   cursor), `assignments.rs`, `assignment_worktree.rs`, `projects.rs`, `roles.rs`, `watch.rs`,
