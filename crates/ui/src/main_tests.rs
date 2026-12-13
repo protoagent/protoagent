@@ -1718,6 +1718,7 @@ mod snapshots {
                 text: "[workspace]\nmembers = [\"crates/*\"]\n".into(),
                 mtime_ms: Some(1_765_400_000_000),
                 size: 33,
+                can_write: true,
             }),
         })));
         assert!(!app.files.editor.tabs[0].is_dirty());
@@ -1744,6 +1745,7 @@ mod snapshots {
                 text: md_src.into(),
                 mtime_ms: Some(1_765_400_000_000),
                 size: md_src.len() as u64,
+                can_write: true,
             }),
         })));
         if let TabBody::Text(doc) = &app.files.editor.tabs[1].body {

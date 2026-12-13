@@ -5,7 +5,9 @@
 //! read-only large-file viewer, full-size image viewer, and status bar.
 
 use super::*;
-use crate::app::{EditorDivider, EditorMsg, FilesMsg, OpenFileTab, TabBody, TextDoc};
+use crate::app::{
+    DiffOverlay, DiffTag, EditorDivider, EditorMsg, FilesMsg, OpenFileTab, TabBody, TextDoc,
+};
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, icon_btn_s, semi, surface, t, view_markdown, vline,
     Kind, ICON_CLOSE, ICON_EXTERNAL, ICON_FILE, ICON_FILE_CODE, ICON_FILE_IMAGE, ICON_OUTLINE,
@@ -18,8 +20,8 @@ use protoagent_ui_lib::files_model::{
     is_image_ext, is_markdown_ext, MdMode, LARGE_FILE_PAGE_BYTES,
 };
 use theme::{
-    CANVAS, FG, FG_2, FG_3, LINE, LINE_2, MONO, OVERLAY, PICKED, RAISED, R_L, R_S, SP1, SP2, SP3,
-    SP4, T_BODY, T_CAP, T_META,
+    CANVAS, FG, FG_2, FG_3, LINE, LINE_2, MONO, NEG, OVERLAY, PICKED, POS, RAISED, R_L, R_S, SP1,
+    SP2, SP3, SP4, T_BODY, T_CAP, T_META,
 };
 
 fn mono<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> iced::widget::Text<'a> {
@@ -300,19 +302,26 @@ fn file_toolbar<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'a> {
             Kind::Quiet,
             Msg::Files(FilesMsg::Editor(EditorMsg::Reload)),
         ));
-        let save_label = if doc.saving { "Saving…" } else { "Save" };
-        let save_kind = if (doc.is_dirty() || doc.deleted_on_disk) && !doc.saving {
-            Kind::Primary
+        if doc.can_write {
+            let save_label = if doc.saving { "Saving…" } else { "Save" };
+            let save_kind = if (doc.is_dirty() || doc.deleted_on_disk) && !doc.saving {
+                Kind::Primary
+            } else {
+                Kind::Quiet
+            };
+            right = right.push(btn(
+                save_label,
+                save_kind,
+                false,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: false })),
+            ));
         } else {
-            Kind::Quiet
-        };
-        right = right.push(btn(
-            save_label,
-            save_kind,
-            false,
-            None,
-            Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: false })),
-        ));
+            right = right.push(
+                boxed(t("Read-only (update daemon)", T_CAP, FG_3), RAISED, LINE, R_S)
+                    .padding([SP1, SP2]),
+            );
+        }
     }
 
     right = right.push(icon_btn_s(
@@ -433,6 +442,13 @@ fn status_banner(tab: &OpenFileTab) -> El<'_> {
                 T_META,
                 FG,
                 theme::SANS,
+            ),
+            btn(
+                "Diff",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::ShowConflictDiff)),
             ),
             btn(
                 "Reload",
@@ -664,6 +680,9 @@ fn large_text_body<'a>(
 }
 
 fn text_doc_body<'a>(app: &'a App, doc: &'a TextDoc) -> El<'a> {
+    if let Some(overlay) = &doc.diff_view {
+        return diff_overlay_view(overlay);
+    }
     if doc.is_markdown {
         match doc.md_mode {
             MdMode::Preview => render_md_doc(doc),
@@ -729,6 +748,95 @@ fn render_md_doc(doc: &TextDoc) -> El<'_> {
     )
 }
 
+fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
+    let mut header = row![
+        semi(overlay.title.clone(), T_META, FG),
+        space::horizontal(),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+
+    if overlay.is_conflict {
+        header = header
+            .push(btn(
+                "Reload from disk",
+                Kind::Primary,
+                false,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::Reload)),
+            ))
+            .push(btn(
+                "Overwrite disk",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: true })),
+            ));
+    }
+    header = header.push(btn(
+        "Close diff",
+        Kind::Quiet,
+        false,
+        None,
+        Msg::Files(FilesMsg::Editor(EditorMsg::CloseDiff)),
+    ));
+
+    let head_bar = container(header)
+        .padding([SP1, SP3])
+        .width(Length::Fill)
+        .style(|_| surface(RAISED, LINE, 0.0));
+
+    let mut list = Column::new().spacing(1).padding(SP2);
+    if overlay.rows.is_empty() {
+        list = list.push(container(t("No textual differences.", T_META, FG_3)).padding(SP2));
+    } else {
+        for r in &overlay.rows {
+            let (prefix, fg, bg) = match r.tag {
+                DiffTag::Header => ("@@", FG_3, RAISED),
+                DiffTag::Equal => (" ", FG_2, CANVAS),
+                DiffTag::Delete => ("-", NEG, CANVAS),
+                DiffTag::Insert => ("+", POS, CANVAS),
+            };
+            let old_s = r
+                .old_line
+                .map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+            let new_s = r
+                .new_line
+                .map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+            let line_row = if r.tag == DiffTag::Header {
+                row![mono(r.text.clone(), T_CAP, fg)]
+            } else {
+                row![
+                    mono(old_s, T_CAP, FG_3),
+                    mono(new_s, T_CAP, FG_3),
+                    mono(format!("{prefix} {}", r.text), T_META, fg)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(SP2)
+            };
+            list = list.push(
+                container(line_row)
+                    .padding([1.0, SP2])
+                    .width(Length::Fill)
+                    .style(move |_| surface(bg, bg, 0.0)),
+            );
+        }
+    }
+
+    let body = scrollable(list)
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::default(),
+            horizontal: scrollable::Scrollbar::default(),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    column![head_bar, hline(), body]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
 fn editor_status_bar(tab: &OpenFileTab) -> El<'_> {
     let content: El<'_> = match &tab.body {
         TabBody::Text(doc) => {
@@ -773,6 +881,33 @@ fn editor_status_bar(tab: &OpenFileTab) -> El<'_> {
             ]
             .spacing(SP2)
             .align_y(Alignment::Center);
+
+            if let Some(git) = doc.git_diff.as_ref().filter(|g| g.tracked) {
+                let changed = git.added + git.modified + git.deleted;
+                if changed > 0 {
+                    let mut parts = Vec::new();
+                    if git.added > 0 {
+                        parts.push(format!("+{}", git.added));
+                    }
+                    if git.modified > 0 {
+                        parts.push(format!("~{}", git.modified));
+                    }
+                    if git.deleted > 0 {
+                        parts.push(format!("-{}", git.deleted));
+                    }
+                    let active = doc.diff_view.as_ref().is_some_and(|d| !d.is_conflict);
+                    let bg = if active { PICKED } else { CANVAS };
+                    let git_pill = button(mono(format!("Git {}", parts.join(" ")), T_CAP, FG_2))
+                        .padding([1.0, SP1])
+                        .style(move |_, _| button::Style {
+                            background: Some(bg.into()),
+                            border: edge(LINE, R_S),
+                            ..Default::default()
+                        })
+                        .on_press(Msg::Files(FilesMsg::Editor(EditorMsg::ShowGitDiff)));
+                    left_row = left_row.push(t("·", T_CAP, FG_3)).push(git_pill);
+                }
+            }
 
             if let Some(first) = doc.diagnostics.first() {
                 let n = doc.diagnostics.len();

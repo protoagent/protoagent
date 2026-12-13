@@ -33,8 +33,8 @@ pub(crate) use drag::{DragMsg, RailUi};
 #[cfg(test)]
 pub(crate) use files::LoadedFile;
 pub(crate) use files::{
-    EditorDivider, EditorMsg, FileDrag, FilesMsg, FilesUi, InlineAction, OpenFileTab, TabBody,
-    TextDoc, ThumbKey,
+    DiffOverlay, DiffTag, EditorDivider, EditorMsg, FileDrag, FilesMsg, FilesUi, InlineAction,
+    OpenFileTab, TabBody, TextDoc, ThumbKey,
 };
 pub(crate) use fleet::{
     AddNode, Dialog, FleetMsg, FleetUi, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT,

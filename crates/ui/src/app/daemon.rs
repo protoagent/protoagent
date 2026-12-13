@@ -176,11 +176,19 @@ impl App {
                     let items = self.palette_items();
                     self.palette.update_items(&items);
                 }
+                let mut tasks = Vec::new();
                 if self.reload_due() {
-                    self.reload(None)
-                } else {
-                    Task::none()
+                    tasks.push(self.reload(None));
                 }
+                // Live auto-reload check while the Files workspace tab is visible on screen (even
+                // in a split pane beside a running AI agent terminal).
+                if self.screen == Screen::Terminal
+                    && self.files.editor.has_tabs()
+                    && self.ws.shown().any(|k| k.is_files())
+                {
+                    tasks.push(self.check_active_tab_external());
+                }
+                Task::batch(tasks)
             }
             DaemonMsg::ProjectsChanged(node, gen) => match self.nodes.get_mut(&node) {
                 Some(n) if n.projects_gen != Some(gen) => {

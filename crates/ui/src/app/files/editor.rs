@@ -8,11 +8,12 @@
 //! - Optimistic-locked atomic saves via `Request::WriteFile`, external `mtime_ms` auto-reload on
 //!   focus/tab switch, rename/delete tab sync, resizable splits, and dirty-close guards.
 
+use super::diff::{parse_unified_diff, unified_diff_rows, DiffOverlay};
 use super::validate::validate_config;
 use super::*;
 use iced::widget::image::Handle as ImageHandle;
-use iced_code_editor::{CodeEditor, Diagnostic, Message as CodeMsg};
-use protoagent_protocol::{FileEntry, READ_CHUNK};
+use iced_code_editor::{CodeEditor, Diagnostic, Message as CodeMsg, VirtualText};
+use protoagent_protocol::{FileEntry, GitFileDiffResult, GitLineKind, READ_CHUNK};
 use protoagent_ui_lib::components::markdown::toggle_task_in_source;
 use protoagent_ui_lib::components::MdDoc;
 use protoagent_ui_lib::files_model::{
@@ -69,9 +70,14 @@ pub struct TextDoc {
     pub mtime_ms: Option<i64>,
     pub size: u64,
     pub saving: bool,
+    pub can_write: bool,
     pub conflict: Option<String>,
     pub deleted_on_disk: bool,
     pub save_error: Option<String>,
+    /// Working-tree git diff vs `HEAD` for gutter/virtual markers and diff overlay.
+    pub git_diff: Option<GitFileDiffResult>,
+    /// Active inline diff overlay (conflict with disk or git diff vs `HEAD`).
+    pub diff_view: Option<DiffOverlay>,
 }
 
 impl std::fmt::Debug for TextDoc {
@@ -91,7 +97,14 @@ impl std::fmt::Debug for TextDoc {
 }
 
 impl TextDoc {
-    fn new(path: &str, text: &str, mtime_ms: Option<i64>, size: u64, edit: bool) -> Self {
+    fn new(
+        path: &str,
+        text: &str,
+        mtime_ms: Option<i64>,
+        size: u64,
+        edit: bool,
+        can_write: bool,
+    ) -> Self {
         let ext = std::path::Path::new(path)
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -110,6 +123,7 @@ impl TextDoc {
         editor.set_auto_indent_enabled(true);
         editor.set_auto_close_brackets(true);
         editor.set_diagnostics_enabled(true);
+        editor.set_virtual_text_enabled(true);
         editor.set_wrap_enabled(is_markdown);
         editor.mark_saved();
 
@@ -146,10 +160,44 @@ impl TextDoc {
             mtime_ms,
             size,
             saving: false,
+            can_write,
             conflict: None,
             deleted_on_disk: false,
             save_error: None,
+            git_diff: None,
+            diff_view: None,
         }
+    }
+
+    /// Updates subtle end-of-line virtual markers for git working-tree changes against `HEAD`.
+    pub fn apply_git_markers(&mut self) {
+        let Some(diff) = &self.git_diff else {
+            self.editor.clear_virtual_text("git");
+            return;
+        };
+        if !diff.tracked || diff.lines.is_empty() {
+            self.editor.clear_virtual_text("git");
+            return;
+        }
+        let items: Vec<VirtualText> = diff
+            .lines
+            .iter()
+            .take(500)
+            .map(|c| {
+                let (marker, color) = match c.kind {
+                    GitLineKind::Added => ("  +", theme::POS),
+                    GitLineKind::Modified => ("  ~", theme::MD_LINK),
+                    GitLineKind::Deleted => ("  -", theme::NEG),
+                };
+                VirtualText {
+                    line: c.line.saturating_sub(1) as usize,
+                    column: usize::MAX,
+                    text: marker.to_string(),
+                    color,
+                }
+            })
+            .collect();
+        self.editor.set_virtual_text("git", items);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -241,6 +289,7 @@ pub enum LoadedFile {
         text: String,
         mtime_ms: Option<i64>,
         size: u64,
+        can_write: bool,
     },
     LargeText {
         text: String,
@@ -293,6 +342,7 @@ pub struct EditorTabs {
     pub confirm_close: Option<usize>,
     /// Confirmation guard when closing the entire `Files` workspace tab while tabs are dirty.
     pub confirm_close_all: bool,
+    ext_check_in_flight: bool,
     next_gen: u64,
 }
 
@@ -308,6 +358,7 @@ impl Default for EditorTabs {
             drag_last_x: None,
             confirm_close: None,
             confirm_close_all: false,
+            ext_check_in_flight: false,
             next_gen: 1,
         }
     }
@@ -532,6 +583,20 @@ pub enum EditorMsg {
         key: FileTabKey,
         stat: ExternalStat,
     },
+    /// Background `GitFileDiff` result for an open text tab.
+    GitDiffLoaded {
+        key: FileTabKey,
+        diff: Option<GitFileDiffResult>,
+    },
+    /// Opens an inline diff comparing the current unsaved buffer with the file on disk.
+    ShowConflictDiff,
+    ConflictDiffLoaded {
+        key: FileTabKey,
+        disk: Result<String, String>,
+    },
+    /// Toggles the inline Git diff view (`git diff HEAD -- <file>`) for the active tab.
+    ShowGitDiff,
+    CloseDiff,
     SetMdMode(MdMode),
     SetOutline(bool),
     JumpToLine(usize),
@@ -657,15 +722,20 @@ impl App {
                         text,
                         mtime_ms,
                         size,
+                        can_write,
                     }) => {
-                        let mut doc = TextDoc::new(&key.path, &text, mtime_ms, size, edit);
+                        let mut doc =
+                            TextDoc::new(&key.path, &text, mtime_ms, size, edit, can_write);
                         doc.editor
                             .set_reveal_in_file_manager_enabled(key.node.is_local());
                         if !doc.is_markdown || edit {
                             doc.editor.request_focus();
                         }
                         self.files.editor.tabs[idx].body = TabBody::Text(Box::new(doc));
-                        return self.request_md_images(idx);
+                        return Task::batch([
+                            self.request_md_images(idx),
+                            self.fetch_git_diff(key),
+                        ]);
                     }
                     Ok(LoadedFile::LargeText {
                         text,
@@ -834,6 +904,7 @@ impl App {
                         if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
                             doc.saving = false;
                             doc.conflict = None;
+                            doc.diff_view = None;
                             doc.deleted_on_disk = false;
                             doc.save_error = None;
                             doc.mtime_ms = Some(entry.mtime_ms);
@@ -844,13 +915,18 @@ impl App {
                         if close_after {
                             self.files.editor.remove_tab(idx);
                         }
+                        let mut tasks = Vec::new();
+                        if !close_after {
+                            tasks.push(self.fetch_git_diff(key.clone()));
+                        }
                         let cwd = self.files.model.cwd.clone();
                         if std::path::Path::new(&key.path)
                             .parent()
                             .is_some_and(|p| p.to_string_lossy() == cwd)
                         {
-                            return self.handle_files(FilesMsg::Refresh);
+                            tasks.push(self.handle_files(FilesMsg::Refresh));
                         }
+                        return Task::batch(tasks);
                     }
                     Err(SaveError::Conflict(msg)) => {
                         if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
@@ -887,6 +963,7 @@ impl App {
                 self.reload_tab(idx)
             }
             EditorMsg::ExternalChecked { key, stat } => {
+                self.files.editor.ext_check_in_flight = false;
                 let Some(idx) = self.files.editor.find_tab(&key) else {
                     return Task::none();
                 };
@@ -920,6 +997,92 @@ impl App {
                 if auto_reload {
                     self.push_event(&format!("reloaded {name} (changed on disk)"), None);
                     return self.reload_tab(idx);
+                }
+                Task::none()
+            }
+            EditorMsg::GitDiffLoaded { key, diff } => {
+                if let Some(idx) = self.files.editor.find_tab(&key) {
+                    if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                        doc.git_diff = diff;
+                        doc.apply_git_markers();
+                    }
+                }
+                Task::none()
+            }
+            EditorMsg::ShowConflictDiff => {
+                let Some(tab) = self.files.editor.active_tab() else {
+                    return Task::none();
+                };
+                if !matches!(tab.body, TabBody::Text(_)) {
+                    return Task::none();
+                }
+                let key = tab.key.clone();
+                let d = Daemon::for_node(&key.node);
+                let req_path = key.path.clone();
+                perform(
+                    move || match read_capped(&d, &req_path, MAX_EDIT_FILE_BYTES) {
+                        Ok(Some(bytes)) => {
+                            String::from_utf8(bytes).map_err(|_| "disk copy is not valid UTF-8".into())
+                        }
+                        Ok(None) => Err("disk copy exceeds 2 MiB diff limit".into()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    move |disk| {
+                        Msg::Files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded { key, disk }))
+                    },
+                )
+            }
+            EditorMsg::ConflictDiffLoaded { key, disk } => {
+                let Some(idx) = self.files.editor.find_tab(&key) else {
+                    return Task::none();
+                };
+                let name = self.files.editor.tabs[idx].name.clone();
+                match disk {
+                    Ok(disk_text) => {
+                        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                            let buf = doc.editor.content();
+                            let rows = unified_diff_rows(&disk_text, &buf, 3);
+                            doc.diff_view = Some(DiffOverlay {
+                                title: format!("Diff: disk (-) vs unsaved buffer (+) · {name}"),
+                                rows,
+                                is_conflict: true,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        self.push_event(&format!("diff failed: {e}"), None);
+                    }
+                }
+                Task::none()
+            }
+            EditorMsg::ShowGitDiff => {
+                let Some(tab) = self.files.editor.active_tab_mut() else {
+                    return Task::none();
+                };
+                let name = tab.name.clone();
+                if let TabBody::Text(doc) = &mut tab.body {
+                    if doc.diff_view.as_ref().is_some_and(|d| !d.is_conflict) {
+                        doc.diff_view = None;
+                    } else if let Some(git) = &doc.git_diff {
+                        if !git.unified.is_empty() {
+                            doc.diff_view = Some(DiffOverlay {
+                                title: format!("Git diff vs HEAD · {name}"),
+                                rows: parse_unified_diff(&git.unified),
+                                is_conflict: false,
+                            });
+                        }
+                    }
+                }
+                Task::none()
+            }
+            EditorMsg::CloseDiff => {
+                if let Some(doc) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                {
+                    doc.diff_view = None;
                 }
                 Task::none()
             }
@@ -1108,16 +1271,23 @@ impl App {
         }
     }
 
-    /// Fires a lightweight `StatFile` check for the active open text tab (called on window focus
-    /// and tab switches so external edits by AI agents auto-reload or surface a conflict banner).
-    pub(crate) fn check_active_tab_external(&self) -> Task<Msg> {
-        let Some(tab) = self.files.editor.active_tab() else {
-            return Task::none();
-        };
-        if !matches!(tab.body, TabBody::Text(_)) {
+    /// Fires a lightweight `StatFile` check for the active open text tab (called on window focus,
+    /// tab switches, and periodic ticks while visible so external edits by AI agents auto-reload
+    /// or surface a conflict banner).
+    pub(crate) fn check_active_tab_external(&mut self) -> Task<Msg> {
+        if self.files.editor.ext_check_in_flight {
             return Task::none();
         }
-        let key = tab.key.clone();
+        let key = {
+            let Some(tab) = self.files.editor.active_tab() else {
+                return Task::none();
+            };
+            if !matches!(tab.body, TabBody::Text(_)) {
+                return Task::none();
+            }
+            tab.key.clone()
+        };
+        self.files.editor.ext_check_in_flight = true;
         let d = Daemon::for_node(&key.node);
         let req_path = key.path.clone();
         perform(
@@ -1129,6 +1299,16 @@ impl App {
                 Err(_) => ExternalStat::Error,
             },
             move |stat| Msg::Files(FilesMsg::Editor(EditorMsg::ExternalChecked { key, stat })),
+        )
+    }
+
+    /// Fetches working-tree git diff markers (`HEAD` vs working file) in the background.
+    fn fetch_git_diff(&self, key: FileTabKey) -> Task<Msg> {
+        let d = Daemon::for_node(&key.node);
+        let req_path = key.path.clone();
+        perform(
+            move || d.with_conn(|c| c.git_file_diff(&req_path)).ok(),
+            move |diff| Msg::Files(FilesMsg::Editor(EditorMsg::GitDiffLoaded { key, diff })),
         )
     }
 
@@ -1216,9 +1396,17 @@ impl App {
 
         perform(
             move || {
-                let meta = match d.with_conn(|c| c.stat_file(&req_path)) {
-                    Ok(m) => Some(m),
-                    Err(e) if protoagent_protocol::is_unknown_request(&e) => None,
+                let (meta, can_write) = match d.with_conn(|c| {
+                    let can_write = c.supports_write_file();
+                    match c.stat_file(&req_path) {
+                        Ok(m) => Ok((Some(m), can_write)),
+                        Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                            Ok((None, can_write))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }) {
+                    Ok(pair) => pair,
                     Err(e) => return Err(FilesError::Daemon(e.to_string())),
                 };
                 if let Some(m) = meta.as_ref() {
@@ -1283,6 +1471,7 @@ impl App {
                         text,
                         mtime_ms: meta.map(|m| m.mtime_ms),
                         size,
+                        can_write,
                     }),
                     Err(_) => Ok(LoadedFile::Unsupported {
                         reason: "Non-UTF-8 file — cannot edit safely as UTF-8 text".into(),
@@ -1310,6 +1499,13 @@ impl App {
             return Task::none();
         };
         if doc.saving {
+            return Task::none();
+        }
+        if !doc.can_write {
+            let msg = "daemon on this node does not support saving files yet — restart it"
+                .to_string();
+            doc.save_error = Some(msg.clone());
+            self.push_event(&msg, None);
             return Task::none();
         }
         let content = doc.editor.content();

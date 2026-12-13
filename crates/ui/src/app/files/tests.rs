@@ -109,6 +109,7 @@ fn load_text_tab(app: &mut App, path: &str, text: &str, edit: bool) {
             text: text.into(),
             mtime_ms: Some(1_700_000_000_000),
             size: text.len() as u64,
+            can_write: true,
         }),
     }));
 }
@@ -272,4 +273,66 @@ fn markdown_task_checkbox_toggle_and_tab_cycling_and_quick_open() {
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SelectTab(0)));
     assert_eq!(app.screen, crate::Screen::Terminal);
     assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+}
+
+#[test]
+fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
+    use protoagent_protocol::{GitFileDiffResult, GitLineChange, GitLineKind};
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/lib.rs", "fn a() {}\nfn b() {}\n", false);
+    let key = app.files.editor.tabs[0].key.clone();
+
+    // 1. GitDiffLoaded installs virtual text markers and toggles Git diff overlay
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::GitDiffLoaded {
+        key: key.clone(),
+        diff: Some(GitFileDiffResult {
+            tracked: true,
+            lines: vec![GitLineChange {
+                line: 2,
+                kind: GitLineKind::Modified,
+            }],
+            added: 0,
+            modified: 1,
+            deleted: 0,
+            unified: "@@ -2,1 +2,1 @@\n-fn b() {}\n+fn b2() {}\n".into(),
+        }),
+    }));
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert_eq!(doc.editor.virtual_text("git").len(), 1);
+    assert_eq!(doc.editor.virtual_text("git")[0].line, 1);
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ShowGitDiff));
+    let overlay = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .as_ref()
+        .expect("git diff overlay opened");
+    assert!(!overlay.is_conflict);
+    assert!(overlay.rows.iter().any(|r| r.tag == DiffTag::Insert));
+
+    // 2. ConflictDiffLoaded computes disk-vs-buffer diff overlay
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
+        key: key.clone(),
+        disk: Ok("fn a() {}\nfn disk_version() {}\n".into()),
+    }));
+    let overlay = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .as_ref()
+        .expect("conflict diff overlay");
+    assert!(overlay.is_conflict);
+    assert!(overlay.rows.iter().any(|r| r.text == "fn disk_version() {}"));
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseDiff));
+    assert!(app.files.editor.tabs[0].text_doc().unwrap().diff_view.is_none());
+
+    // 3. When daemon lacks write_file capability, Save fails locally without starting a write
+    app.files.editor.tabs[0].text_doc_mut().unwrap().can_write = false;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert!(!doc.saving);
+    assert!(doc.save_error.is_some());
 }
