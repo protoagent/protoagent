@@ -360,9 +360,9 @@ pub(super) fn remove_dialog<'a>(app: &'a App, id: &NodeId) -> El<'a> {
     let n = node_sessions(app, id).len();
     let body = t(
         format!(
-            "The tunnel closes and its {n} session{} leave the rail. They keep running on the \
+            "The tunnel closes and its {} leave the rail. They keep running on the \
              node, and nothing on {id} is deleted. Add the node back to see them again.",
-            if n == 1 { "" } else { "s" }
+            protoagent_ui_lib::components::count(n, "session", "sessions")
         ),
         T_BODY,
         FG_2,
