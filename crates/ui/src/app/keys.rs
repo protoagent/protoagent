@@ -7,11 +7,15 @@ use keyboard::key::Named;
 use keyboard::Key;
 use pane_grid::{Axis, Direction};
 
-/// Shown in Settings after the link click; handled elsewhere (terminal widget, palette,
+/// Shown in Settings after the link click; handled elsewhere (terminal widget, editor, palette,
 /// modal).
 const OTHER_KEYS: &[(&str, &str)] = &[
     ("Shift drag", "select text while the TUI uses the mouse"),
     ("Esc", "close palette / dialog"),
+    ("Ctrl S", "save active file in editor"),
+    ("Ctrl F / H", "find / replace in editor"),
+    ("Ctrl G", "go to line in editor"),
+    ("Ctrl W", "close active file tab in editor"),
 ];
 
 /// Reference rows of the Settings shortcuts page, below the editable table: the keys that
@@ -393,10 +397,34 @@ impl App {
         if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
             return Task::done(Msg::Files(FilesMsg::CancelDrag));
         }
-        // the file browser's tab, focused, owns navigation keys
+        // the file browser's tab, focused, owns navigation keys (unless its code editor owns them)
         let files_on = self.ws.focused_key().is_some_and(|k| k.is_files());
         if self.screen == Screen::Terminal && files_on && self.modal.is_none() {
-            if let Some(m) = files_full_key(self, &key, m) {
+            if self.files.editor.has_editor_focus() {
+                let cmd = m.command() || m.control();
+                if cmd && !m.alt() && !m.shift() {
+                    match &key {
+                        Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                            if let Some(idx) = self.files.editor.active {
+                                return Task::done(Msg::Files(FilesMsg::Editor(
+                                    crate::app::EditorMsg::CloseTab(idx),
+                                )));
+                            }
+                        }
+                        Key::Named(Named::PageDown) => {
+                            return Task::done(Msg::Files(FilesMsg::Editor(
+                                crate::app::EditorMsg::CycleTab(1),
+                            )));
+                        }
+                        Key::Named(Named::PageUp) => {
+                            return Task::done(Msg::Files(FilesMsg::Editor(
+                                crate::app::EditorMsg::CycleTab(-1),
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(m) = files_full_key(self, &key, m) {
                 return Task::done(m);
             }
         }
@@ -547,6 +575,27 @@ fn files_full_key(app: &App, key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
     let cmd = m.command() || m.control();
     if cmd && !m.alt() && !m.shift() {
         return match key {
+            Key::Character(c) if c.eq_ignore_ascii_case("s") && app.files.editor.has_tabs() => {
+                Some(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Save {
+                    force: false,
+                })))
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("w") && app.files.editor.has_tabs() => app
+                .files
+                .editor
+                .active
+                .map(|idx| Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::CloseTab(idx)))),
+            Key::Character(c) if c.eq_ignore_ascii_case("f") && app.files.editor.has_tabs() => {
+                Some(Msg::Files(FilesMsg::Editor(
+                    crate::app::EditorMsg::OpenSearch,
+                )))
+            }
+            Key::Named(Named::PageDown) if app.files.editor.has_tabs() => Some(Msg::Files(
+                FilesMsg::Editor(crate::app::EditorMsg::CycleTab(1)),
+            )),
+            Key::Named(Named::PageUp) if app.files.editor.has_tabs() => Some(Msg::Files(
+                FilesMsg::Editor(crate::app::EditorMsg::CycleTab(-1)),
+            )),
             Key::Character(c) if c.eq_ignore_ascii_case("c") => app
                 .files
                 .model

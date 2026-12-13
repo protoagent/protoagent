@@ -10,9 +10,12 @@ pub struct TextPreview {
     pub truncated: bool,
 }
 
-/// Inline prompt bar active inside the file browser (create folder, rename, or confirm delete).
+/// Inline prompt bar active inside the file browser (create file/folder, rename, or delete).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineAction {
+    NewFile {
+        name: String,
+    },
     NewFolder {
         name: String,
     },
@@ -24,6 +27,21 @@ pub enum InlineAction {
         path: String,
         name: String,
         is_dir: bool,
+    },
+}
+
+/// Side effect applied to open editor tabs after a successful filesystem mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutationEffect {
+    None,
+    Renamed {
+        node: NodeId,
+        from: String,
+        to: String,
+    },
+    Deleted {
+        node: NodeId,
+        path: String,
     },
 }
 
@@ -131,6 +149,8 @@ pub struct FilesUi {
     pub preview: Option<TextPreview>,
     /// Active inline create/rename/delete prompt bar, if any.
     pub inline: Option<InlineAction>,
+    /// Open file tabs, code editor, Markdown preview, and divider drag state.
+    pub editor: EditorTabs,
     pub(super) last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -145,6 +165,7 @@ impl Default for FilesUi {
             thumbs: ThumbCache::default(),
             preview: None,
             inline: None,
+            editor: EditorTabs::default(),
             last_click: None,
         }
     }
@@ -181,13 +202,19 @@ pub enum FilesMsg {
     CopyFile(String),
     InsertIntoSession(String),
     Menu(Option<String>),
+    PromptNewFile,
     PromptNewFolder,
     PromptRename(String),
     PromptDelete(String),
     InlineInput(String),
     InlineSubmit,
     InlineCancel,
-    Mutated(Result<String, String>),
+    Mutated {
+        res: Result<String, String>,
+        effect: MutationEffect,
+    },
+    FileCreated(Result<String, String>),
+    Editor(EditorMsg),
     Loaded {
         node: NodeId,
         path: String,

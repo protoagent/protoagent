@@ -97,6 +97,8 @@ pub const EXT_CODE: Color = color(0x6a, 0xb4, 0xf8);
 pub const EXT_DATA: Color = color(0xe0, 0xb8, 0x63);
 pub const EXT_SHELL: Color = color(0x5e, 0xc4, 0xb6);
 pub const EXT_MEDIA: Color = color(0xd6, 0x84, 0xd6);
+/// Link tint in rendered Markdown documents.
+pub const MD_LINK: Color = color(0x6a, 0xb4, 0xf8);
 
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
 /// the caption under a session header's name (state, age, why)
@@ -247,6 +249,40 @@ impl Density {
 
 pub fn is_failed(status: &str) -> bool {
     matches!(status, "failed" | "oom-killed")
+}
+
+/// B4-themed appearance for the embedded [`iced_code_editor::CodeEditor`].
+pub fn code_editor_style() -> iced_code_editor::Style {
+    iced_code_editor::Style {
+        background: CANVAS,
+        text_color: FG,
+        gutter_background: CANVAS,
+        gutter_border: LINE,
+        line_number_color: FG_3,
+        scrollbar_background: CANVAS,
+        scroller_color: DECOR,
+        current_line_highlight: HOVER,
+        whitespace_color: LINE_2,
+        indent_guide_color: LINE,
+        search_match_color: Color { a: 0.28, ..WAIT },
+        search_match_current_color: Color { a: 0.45, ..READY },
+        selection_color: Color { a: 0.28, ..RUN },
+        bracket_match_color: PICKED,
+        ime_preedit_background_color: OVERLAY,
+        syntax_theme_name: Some("base16-ocean.dark"),
+        token_colors: iced_code_editor::TokenColors {
+            key: Some(EXT_CODE),
+            string: Some(POS),
+            number: Some(EXT_DATA),
+            literal: Some(EXT_DOC),
+            comment: Some(FG_3),
+            punctuation: Some(FG_2),
+        },
+        diagnostic_error_color: ERR,
+        diagnostic_warning_color: WAIT,
+        diagnostic_information_color: RUN,
+        diagnostic_hint_color: FG_3,
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +528,7 @@ mod tests {
     fn views_have_no_colour_or_text_size_literals() {
         let views = [
             ("header.rs", include_str!("views/header.rs")),
+            ("files_editor.rs", include_str!("views/files_editor.rs")),
             ("history.rs", include_str!("views/history.rs")),
             ("home.rs", include_str!("views/home.rs")),
             (

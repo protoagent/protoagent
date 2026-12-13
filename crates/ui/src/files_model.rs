@@ -540,12 +540,174 @@ impl FileBrowserModel {
     }
 }
 
+/// Maximum file size opened in the built-in text editor (matches `Request::WriteFile` limit).
+pub const MAX_EDIT_FILE_BYTES: u64 = protoagent_protocol::MAX_WRITE_FILE as u64;
+
+/// Maximum image file size decoded for full-size preview in the viewer.
+pub const MAX_IMAGE_VIEW_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Page size (64 KiB) for read-only paged viewing of files larger than [`MAX_EDIT_FILE_BYTES`].
+pub const LARGE_FILE_PAGE_BYTES: u32 = 64 * 1024;
+
+/// Display mode for Markdown files inside the built-in viewer/editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MdMode {
+    #[default]
+    Preview,
+    Split,
+    Source,
+}
+
+impl MdMode {
+    pub const ALL: [Self; 3] = [Self::Preview, Self::Split, Self::Source];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview",
+            Self::Split => "Split",
+            Self::Source => "Source",
+        }
+    }
+}
+
 /// True for image extensions that `protoagent-ui` can decode for thumbnails/previews.
 pub fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp"
     )
+}
+
+/// True for Markdown extensions that get the rendered preview / split editor.
+pub fn is_markdown_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx")
+}
+
+/// Maps a file path's filename or extension to a `syntect` / `two-face` syntax token.
+pub fn syntax_for_path(path: &str) -> &'static str {
+    let p = Path::new(path);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == "dockerfile" || name.starts_with("dockerfile.") {
+        return "dockerfile";
+    }
+    if matches!(name.as_str(), "makefile" | "gnumakefile" | "justfile") {
+        return "makefile";
+    }
+    if name == "cmakelists.txt" {
+        return "cmake";
+    }
+    if name == "cargo.lock" {
+        return "toml";
+    }
+    if name == "flake.lock" {
+        return "json";
+    }
+    if name == ".env"
+        || name.starts_with(".env.")
+        || matches!(
+            name.as_str(),
+            ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile"
+        )
+    {
+        return "sh";
+    }
+    if matches!(
+        name.as_str(),
+        ".gitignore" | ".dockerignore" | ".editorconfig"
+    ) {
+        return "ini";
+    }
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" => "rs",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "json" | "jsonc" | "jsonl" => "json",
+        "md" | "markdown" | "mdx" => "md",
+        "js" | "mjs" | "cjs" => "js",
+        "jsx" => "jsx",
+        "ts" | "mts" | "cts" => "ts",
+        "tsx" => "tsx",
+        "py" | "pyi" => "py",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => "cpp",
+        "java" => "java",
+        "kt" | "kts" => "kt",
+        "swift" => "swift",
+        "rb" => "rb",
+        "php" => "php",
+        "sh" | "bash" | "zsh" | "fish" => "sh",
+        "sql" => "sql",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "xml" | "svg" | "plist" => "xml",
+        "ini" | "cfg" | "conf" | "properties" => "ini",
+        "nix" => "nix",
+        "lua" => "lua",
+        "zig" => "zig",
+        "diff" | "patch" => "diff",
+        "graphql" | "gql" => "graphql",
+        "proto" => "proto",
+        "tf" | "hcl" => "hcl",
+        "cmake" => "cmake",
+        "dockerfile" => "dockerfile",
+        _ => "txt",
+    }
+}
+
+/// Heuristic binary check: NUL byte within the first 8 KiB.
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    sample.contains(&0)
+}
+
+/// Resolves a Markdown relative link or image target against `base_file`'s directory.
+/// Returns `None` for external URLs (`http://`, `https://`, `mailto:`, `data:`) or anchors (`#...`).
+pub fn resolve_relative_path(base_file: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty()
+        || href.starts_with('#')
+        || href.starts_with("http://")
+        || href.starts_with("https://")
+        || href.starts_with("mailto:")
+        || href.starts_with("data:")
+    {
+        return None;
+    }
+    let clean = href.split(['#', '?']).next().unwrap_or(href);
+    if clean.is_empty() {
+        return None;
+    }
+    let joined = if let Some(rest) = clean.strip_prefix("file://") {
+        std::path::PathBuf::from(rest)
+    } else if clean.starts_with('/') {
+        std::path::PathBuf::from(clean)
+    } else {
+        Path::new(base_file).parent()?.join(clean)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::RootDir => parts.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 fn normalize_path(mut p: String) -> String {
@@ -823,5 +985,43 @@ mod tests {
         let dir = m.cache.get_ready("/proj").unwrap();
         assert_eq!(dir.entries.len(), 2);
         assert!(!dir.truncated);
+    }
+
+    #[test]
+    fn syntax_binary_and_relative_path_helpers() {
+        assert_eq!(syntax_for_path("/repo/Cargo.toml"), "toml");
+        assert_eq!(syntax_for_path("/repo/Cargo.lock"), "toml");
+        assert_eq!(syntax_for_path("/repo/Dockerfile"), "dockerfile");
+        assert_eq!(syntax_for_path("/repo/Dockerfile.prod"), "dockerfile");
+        assert_eq!(syntax_for_path("/repo/.env.local"), "sh");
+        assert_eq!(syntax_for_path("/repo/config.yaml"), "yaml");
+        assert_eq!(syntax_for_path("/repo/app.tsx"), "tsx");
+        assert_eq!(syntax_for_path("/repo/flake.nix"), "nix");
+        assert_eq!(syntax_for_path("/repo/README.md"), "md");
+        assert_eq!(syntax_for_path("/repo/notes.unknown"), "txt");
+
+        assert!(is_markdown_ext("md"));
+        assert!(is_markdown_ext("MDX"));
+        assert!(!is_markdown_ext("rs"));
+
+        assert!(!looks_binary(b"hello world\nutf8 text"));
+        assert!(looks_binary(b"png\x00binary"));
+
+        assert_eq!(
+            resolve_relative_path("/work/docs/README.md", "./arch.png"),
+            Some("/work/docs/arch.png".into())
+        );
+        assert_eq!(
+            resolve_relative_path("/work/docs/README.md", "../Cargo.toml#L10"),
+            Some("/work/Cargo.toml".into())
+        );
+        assert_eq!(
+            resolve_relative_path("/work/docs/README.md", "https://example.com"),
+            None
+        );
+        assert_eq!(
+            resolve_relative_path("/work/docs/README.md", "#section"),
+            None
+        );
     }
 }

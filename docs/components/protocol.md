@@ -43,6 +43,7 @@ create  {name, profile, workdir, env}
 ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
 stop | delete | artifacts {name}
 read_file {path, offset, len}        // кусок файла ноды до READ_CHUNK (1 МБ), base64 (`FileChunk`)
+write_file {path, data, expected_mtime_ms?} // атомарная запись файла ноды до MAX_WRITE_FILE (2 МБ), base64, возвращает `FileEntry`; при расхождении mtime — `ERR_CONFLICT`
 list_files {path, offset?, limit?}   // записи каталога ноды с метаданными (`FileListing`, лимит `LIST_FILES_LIMIT = 2000`)
 stat_file {path}                     // метаданные одного пути на ноде (`FileEntry`, через `symlink_metadata`)
 create_dir {path}                    // создать папку на ноде
@@ -95,9 +96,10 @@ attach  {name, after_off}            // коннект → поток вывод
 `Vec<core::store::Assignment>`; для `pipelines` — pipelines с ошибками разбора, для `runs` —
 `Vec<core::pipeline::Run>`, для `run_start` — `Run` (форматы — pipeline.md); для `machine` — `Machine {cpu_pct, cores, mem_used, mem_total, disk_used, disk_total, disk_path, load1, uptime_s, agents}` (байты; `cpu_pct` 0..100 по всей машине, среднее с прошлого `machine`, на первом — за ~1 с; `disk_path` — PROTOAGENT_HOME ноды; `agents` — запущенные сессии; чего ОС не даёт — 0); ошибка GitHub — текстом в
 `error`. Токен по протоколу не ходит ни в одну сторону. `code` — машиночитаемый вид ошибки,
-клиенты не парсят текст: `ERR_NOT_FOUND = "not_found"` (сессии нет) и `ERR_UNTRUSTED =
+клиенты не парсят текст: `ERR_NOT_FOUND = "not_found"` (сессии нет), `ERR_UNTRUSTED =
 "untrusted"` (`run_start` pipeline, чьи команды человек не подтвердил: текст перечисляет команды,
-повтор — с `trust: true`); на клиенте — `DaemonError` / `is_not_found()`. Неразбираемый
+повтор — с `trust: true`) и `ERR_CONFLICT = "conflict"` (`write_file`, если `mtime_ms` файла на
+диске изменился с момента открытия); на клиенте — `DaemonError` / `is_not_found()` / `is_conflict()`. Неразбираемый
 запрос → ответ с `id: 0`.
 
 Перенос сессии (fleet.md, «Перенос сессии») идёт через клиента: демоны друг к другу не ходят.

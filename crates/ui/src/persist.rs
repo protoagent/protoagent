@@ -89,6 +89,11 @@ pub struct UiState {
     pub files_view: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files_hidden: bool,
+    #[serde(
+        default = "default_files_sidebar_w",
+        skip_serializing_if = "is_default_files_sidebar_w"
+    )]
+    pub files_sidebar_w: f32,
     /// ручной порядок сессий в левой панели: путь проекта → id
     #[serde(default)]
     pub order: HashMap<String, Vec<String>>,
@@ -310,6 +315,14 @@ fn default_rail_w() -> f32 {
     300.0
 }
 
+fn default_files_sidebar_w() -> f32 {
+    280.0
+}
+
+fn is_default_files_sidebar_w(w: &f32) -> bool {
+    (*w - default_files_sidebar_w()).abs() < 0.5
+}
+
 /// The agent is of the Claude family (its settings files can be switched off).
 pub fn is_claude(agent: &str) -> bool {
     protoagent_core::agent::AgentKind::from_name(agent) == protoagent_core::agent::AgentKind::Claude
@@ -522,6 +535,7 @@ impl Default for UiState {
             insp_w: default_insp_w(),
             files_view: String::new(),
             files_hidden: false,
+            files_sidebar_w: default_files_sidebar_w(),
             order: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,

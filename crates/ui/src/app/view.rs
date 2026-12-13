@@ -81,6 +81,7 @@ impl App {
                         drop(s);
                         crate::term_cmd(key, crate::TermCmd::Wake);
                     }
+                    return self.check_active_tab_external();
                 }
                 // layout changes come from the user, i.e. while focused; unfocused the Tick
                 // slows to 10 s, so a crash or logout then would lose them without this

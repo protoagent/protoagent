@@ -24,6 +24,7 @@ impl App {
             _ => protoagent_ui_lib::files_model::ViewMode::Table,
         };
         files.model.show_hidden = ui.files_hidden;
+        files.editor.sidebar_w = ui.files_sidebar_w.clamp(180.0, 520.0);
         App {
             layout: app::Layout {
                 rail_open: ui.rail_open,
@@ -99,6 +100,7 @@ impl App {
             }
             .to_string(),
             files_hidden: self.files.model.show_hidden,
+            files_sidebar_w: self.files.editor.sidebar_w,
             order: (self.rail.order.iter())
                 .filter(|(k, _)| k.node.is_local())
                 .map(|(k, ids)| (k.path.clone(), ids.clone()))

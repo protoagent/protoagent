@@ -65,10 +65,45 @@ impl App {
         self.palette_sessions(&mut items);
         // разговоры агентов текущего проекта, ещё без задания
         self.palette_earlier(&mut items, &here);
+        // open editor tabs and cached files in the current browser directory (Quick Open)
+        self.palette_files(&mut items);
         palette_view(&mut items);
         self.palette_layout(&mut items);
         self.palette_nodes(&mut items);
         items
+    }
+
+    /// Quick Open entries for open file tabs and cached entries in the current browser directory.
+    fn palette_files(&self, items: &mut Vec<palette::Item>) {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        for (idx, tab) in self.files.editor.tabs.iter().enumerate() {
+            seen.insert(tab.key.path.clone());
+            let mark = if tab.is_dirty() { " ●" } else { "" };
+            items.push(palette::Item {
+                section: "Files",
+                label: format!(
+                    "Open tab: {}{mark} ({})",
+                    tab.name,
+                    views::tilde(&tab.key.path)
+                ),
+                msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::SelectTab(idx))),
+            });
+        }
+        let cwd = &self.files.model.cwd;
+        for entry in self.files.model.visible_entries(cwd).into_iter().take(60) {
+            if entry.is_dir_like() || !seen.insert(entry.path.clone()) {
+                continue;
+            }
+            items.push(palette::Item {
+                section: "Files",
+                label: format!("File: {} ({})", entry.name, views::tilde(&entry.path)),
+                msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Open {
+                    path: entry.path.clone(),
+                    edit: false,
+                })),
+            });
+        }
     }
 
     /// Group layout commands (`arrange::commands`), while terminals are open.

@@ -92,3 +92,184 @@ fn step_moves_selection_across_visible_entries() {
     let _ = app.handle_files(FilesMsg::Step(-1));
     assert!(app.files.model.selection.contains("/proj/a.rs"));
 }
+
+fn load_text_tab(app: &mut App, path: &str, text: &str, edit: bool) {
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Open {
+        path: path.into(),
+        edit,
+    }));
+    let idx = app.files.editor.active.expect("tab opened");
+    let key = app.files.editor.tabs[idx].key.clone();
+    let gen = app.files.editor.tabs[idx].gen;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen,
+        edit,
+        res: Ok(LoadedFile::Text {
+            text: text.into(),
+            mtime_ms: Some(1_700_000_000_000),
+            size: text.len() as u64,
+        }),
+    }));
+}
+
+#[test]
+fn editor_divider_clamps_sidebar_and_split_ratio() {
+    let mut app = App::default();
+    app.layout.window_w = 1440.0;
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerDrag(Some(
+        EditorDivider::Sidebar,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        300.0, 0.0,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        350.0, 0.0,
+    ))));
+    assert!((app.files.editor.sidebar_w - 330.0).abs() < 0.5);
+
+    // Extreme drag clamps cleanly to [MIN_SIDEBAR_W, MAX_SIDEBAR_W]
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        2000.0, 0.0,
+    ))));
+    assert!((app.files.editor.sidebar_w - MAX_SIDEBAR_W).abs() < 0.5);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerDrag(None)));
+    assert_eq!(app.files.editor.dragging_divider, None);
+
+    // Split ratio clamps to [0.25, 0.75]
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerDrag(Some(
+        EditorDivider::MdSplit,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        500.0, 0.0,
+    ))));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DividerMove(iced::Point::new(
+        5000.0, 0.0,
+    ))));
+    assert!((app.files.editor.md_split_ratio - 0.75).abs() < 0.01);
+}
+
+#[test]
+fn editor_syncs_rename_delete_external_conflict_and_dirty_workspace_close() {
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/cfg.json", "{\"a\": }", false);
+
+    // Live JSON validation attaches a diagnostic immediately
+    let doc = app.files.editor.tabs[0].text_doc().expect("text doc");
+    assert_eq!(doc.diagnostics.len(), 1);
+
+    // Renaming updates path, display name, syntax, and diagnostics
+    let _ = app.handle_files(FilesMsg::Mutated {
+        res: Ok("renamed".into()),
+        effect: MutationEffect::Renamed {
+            node: NodeId::local(),
+            from: "/proj/cfg.json".into(),
+            to: "/proj/notes.txt".into(),
+        },
+    });
+    assert_eq!(app.files.editor.tabs[0].key.path, "/proj/notes.txt");
+    assert_eq!(app.files.editor.tabs[0].name, "notes.txt");
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .expect("doc")
+        .diagnostics
+        .is_empty());
+
+    // Edit makes tab dirty -> closing Files workspace asks confirmation
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(
+        iced_code_editor::Message::Paste("hello".into()),
+    )));
+    assert!(app.files.editor.is_any_dirty());
+    let _ = app.handle_files(FilesMsg::Close);
+    assert!(app.files.editor.confirm_close_all);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CancelCloseWorkspace));
+    assert!(!app.files.editor.confirm_close_all);
+
+    // External stat change on a dirty tab surfaces the conflict banner immediately
+    let key = app.files.editor.tabs[0].key.clone();
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ExternalChecked {
+        key: key.clone(),
+        stat: ExternalStat::Entry(protoagent_protocol::FileEntry {
+            name: "notes.txt".into(),
+            path: "/proj/notes.txt".into(),
+            kind: protoagent_protocol::FileKind::File,
+            size: 10,
+            mode: 0o100644,
+            mtime_ms: 1_700_000_099_000,
+            ext: "txt".into(),
+            hidden: false,
+            symlink_target: None,
+            symlink_broken: None,
+            symlink_is_dir: None,
+        }),
+    }));
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .expect("doc")
+        .conflict
+        .is_some());
+
+    // Deleting on disk marks the open tab as deleted
+    let _ = app.handle_files(FilesMsg::Mutated {
+        res: Ok("deleted".into()),
+        effect: MutationEffect::Deleted {
+            node: NodeId::local(),
+            path: "/proj/notes.txt".into(),
+        },
+    });
+    assert!(
+        app.files.editor.tabs[0]
+            .text_doc()
+            .expect("doc")
+            .deleted_on_disk
+    );
+}
+
+#[test]
+fn markdown_task_checkbox_toggle_and_tab_cycling_and_quick_open() {
+    use protoagent_ui_lib::components::markdown::MdBlock;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/a.rs", "fn main() {}\n", false);
+    load_text_tab(
+        &mut app,
+        "/proj/TODO.md",
+        "# Plan\n\n- [ ] Ship editor\n- [x] Done\n",
+        true,
+    );
+    assert_eq!(app.files.editor.active, Some(1));
+
+    // Toggle the first task checkbox directly from rendered Markdown
+    let task_range = {
+        let md = app.files.editor.tabs[1]
+            .text_doc()
+            .and_then(|d| d.md_doc.as_ref())
+            .expect("parsed md");
+        let MdBlock::List { items, .. } = &md.blocks[1] else {
+            panic!("expected list block");
+        };
+        items[0].task_range.clone().expect("task range")
+    };
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ToggleMdTask(task_range)));
+    let doc = app.files.editor.tabs[1].text_doc().expect("md doc");
+    assert!(doc.is_dirty());
+    assert!(doc.editor.content().contains("- [x] Ship editor"));
+
+    // CycleTab wraps across open tabs
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CycleTab(1)));
+    assert_eq!(app.files.editor.active, Some(0));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CycleTab(-1)));
+    assert_eq!(app.files.editor.active, Some(1));
+
+    // Command palette Quick Open surfaces open tabs under "Files" and focuses the Files tab
+    let items = app.palette_items();
+    assert!(items
+        .iter()
+        .any(|i| i.section == "Files" && i.label.contains("TODO.md")));
+
+    app.screen = crate::Screen::Home;
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SelectTab(0)));
+    assert_eq!(app.screen, crate::Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+}

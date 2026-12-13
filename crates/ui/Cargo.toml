@@ -22,6 +22,11 @@ protoagent-core = { path = "../core", features = ["sqlite"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced", "svg", "image", "markdown"] }
+iced-code-editor = { version = "0.7", features = ["two-face"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+toml = { workspace = true }
 # site icons of link artifacts: ICO and PNG; already in the tree through iced
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 swash = "0.2"

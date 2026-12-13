@@ -28,6 +28,7 @@ impl App {
             || self.rail.drag.proj.is_some()
             || self.layout.panel_drag.is_some()
             || !self.files.drag.is_idle()
+            || self.files.editor.dragging_divider.is_some()
     }
 }
 

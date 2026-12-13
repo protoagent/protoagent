@@ -3,12 +3,12 @@
 //! Miller columns), row context menu, and cursor-following drag ghost.
 
 use super::*;
-use crate::app::{FileDrag, FilesMsg, InlineAction, ThumbKey};
+use crate::app::{EditorDivider, EditorMsg, FileDrag, FilesMsg, InlineAction, ThumbKey};
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, semi, surface, t, vline, Kind, ICON_CLOSE, ICON_COPY,
-    ICON_EYE, ICON_FILE, ICON_FILE_ARCHIVE, ICON_FILE_CODE, ICON_FILE_IMAGE, ICON_FOLDER,
-    ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS, ICON_VIEW_GRID,
-    ICON_VIEW_TABLE, ICON_VIEW_TREE,
+    ICON_EDIT, ICON_EYE, ICON_FILE, ICON_FILE_ARCHIVE, ICON_FILE_CODE, ICON_FILE_IMAGE,
+    ICON_FOLDER, ICON_MORE, ICON_PLUS, ICON_RESTART, ICON_SYMLINK, ICON_UP, ICON_VIEW_COLS,
+    ICON_VIEW_GRID, ICON_VIEW_TABLE, ICON_VIEW_TREE,
 };
 use iced::widget::{button, column, container, mouse_area, scrollable, text_input, Column, Row};
 use iced::{Alignment, Length};
@@ -23,8 +23,29 @@ fn mono<'a>(s: impl Into<String>, size: f32, color: iced::Color) -> iced::widget
     t(s, size, color).font(MONO)
 }
 
-/// Main file browser panel: fills its group.
+/// Main file browser panel: fills its group. When files are open in tabs, splits into a
+/// collapsible, resizable Explorer sidebar on the left and the VS Code-style editor on the right.
 pub(super) fn panel(app: &App) -> El<'_> {
+    let f = &app.files;
+    if !f.editor.has_tabs() {
+        return browser_column(app, Length::Fill);
+    }
+    let editor = super::files_editor::editor_pane(app);
+    if !f.editor.sidebar_open {
+        return editor;
+    }
+    let explorer = browser_column(app, Length::Fixed(f.editor.sidebar_w));
+    row![
+        explorer,
+        super::files_editor::drag_divider(EditorDivider::Sidebar),
+        editor
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn browser_column(app: &App, width: Length) -> El<'_> {
     let f = &app.files;
     let m = &f.model;
     let header_bar = toolbar(app);
@@ -82,7 +103,7 @@ pub(super) fn panel(app: &App) -> El<'_> {
         hline(),
         footer
     ])
-    .width(Length::Fill)
+    .width(width)
     .height(Length::Fill)
     .clip(true)
     .style(|_| surface(CANVAS, CANVAS, 0.0))
@@ -92,8 +113,9 @@ pub(super) fn panel(app: &App) -> El<'_> {
 fn toolbar(app: &App) -> El<'_> {
     let f = &app.files;
     let m = &f.model;
+    let compact = f.editor.has_tabs();
     // with a fleet the node is a choice; alone, a remote node still names itself
-    let node_badge: El = if app.has_fleet() {
+    let node_badge: El = if app.has_fleet() && !compact {
         node_picker(app)
     } else if f.node.is_local() {
         space::horizontal().width(0).into()
@@ -124,32 +146,54 @@ fn toolbar(app: &App) -> El<'_> {
             .into()
     };
 
-    container(
-        row![
-            icon(ICON_FOLDER, 14.0, FG_2),
-            semi("Files", T_BODY, FG),
-            node_badge,
-            space::horizontal(),
-            mode_btn(ViewMode::Table, ICON_VIEW_TABLE),
-            mode_btn(ViewMode::Tree, ICON_VIEW_TREE),
-            mode_btn(ViewMode::Grid, ICON_VIEW_GRID),
-            mode_btn(ViewMode::Columns, ICON_VIEW_COLS),
-            icon_btn(
-                ICON_PLUS,
-                Kind::Quiet,
-                Msg::Files(FilesMsg::PromptNewFolder)
-            ),
-            icon_btn(ICON_UP, Kind::Quiet, Msg::Files(FilesMsg::Up)),
-            icon_btn(ICON_RESTART, Kind::Quiet, Msg::Files(FilesMsg::Refresh)),
-            icon_btn(ICON_CLOSE, Kind::Quiet, Msg::Files(FilesMsg::Close)),
-        ]
+    let mut bar = Row::new()
         .spacing(SP1)
-        .align_y(Alignment::Center),
-    )
-    .padding([SP1, SP2])
-    .height(34.0)
-    .align_y(Alignment::Center)
-    .into()
+        .align_y(Alignment::Center)
+        .push(icon(ICON_FOLDER, 14.0, FG_2))
+        .push(semi("Files", T_BODY, FG))
+        .push(node_badge)
+        .push(space::horizontal());
+    if compact {
+        bar = bar
+            .push(mode_btn(ViewMode::Table, ICON_VIEW_TABLE))
+            .push(mode_btn(ViewMode::Tree, ICON_VIEW_TREE));
+    } else {
+        bar = bar
+            .push(mode_btn(ViewMode::Table, ICON_VIEW_TABLE))
+            .push(mode_btn(ViewMode::Tree, ICON_VIEW_TREE))
+            .push(mode_btn(ViewMode::Grid, ICON_VIEW_GRID))
+            .push(mode_btn(ViewMode::Columns, ICON_VIEW_COLS));
+    }
+    bar = bar
+        .push(icon_btn(
+            ICON_EDIT,
+            Kind::Quiet,
+            Msg::Files(FilesMsg::PromptNewFile),
+        ))
+        .push(icon_btn(
+            ICON_PLUS,
+            Kind::Quiet,
+            Msg::Files(FilesMsg::PromptNewFolder),
+        ))
+        .push(icon_btn(ICON_UP, Kind::Quiet, Msg::Files(FilesMsg::Up)))
+        .push(icon_btn(
+            ICON_RESTART,
+            Kind::Quiet,
+            Msg::Files(FilesMsg::Refresh),
+        ));
+    if !compact {
+        bar = bar.push(icon_btn(
+            ICON_CLOSE,
+            Kind::Quiet,
+            Msg::Files(FilesMsg::Close),
+        ));
+    }
+
+    container(bar)
+        .padding([SP1, SP2])
+        .height(34.0)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// A node of the fleet in the browser's node picker.
@@ -248,6 +292,31 @@ fn inline_action_bar(app: &App) -> El<'_> {
         return space::horizontal().width(0).into();
     };
     let bar: El = match action {
+        InlineAction::NewFile { name } => row![
+            text_input("New file name…", name)
+                .on_input(|s| Msg::Files(FilesMsg::InlineInput(s)))
+                .on_submit(Msg::Files(FilesMsg::InlineSubmit))
+                .size(T_META)
+                .padding([4.0, SP2])
+                .width(Length::Fill),
+            btn(
+                "Create",
+                Kind::Primary,
+                false,
+                None,
+                Msg::Files(FilesMsg::InlineSubmit)
+            ),
+            btn(
+                "Cancel",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Files(FilesMsg::InlineCancel)
+            ),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into(),
         InlineAction::NewFolder { name } => row![
             text_input("New folder name…", name)
                 .on_input(|s| Msg::Files(FilesMsg::InlineInput(s)))
@@ -350,7 +419,7 @@ fn status_footer(app: &App) -> El<'_> {
         .spacing(SP2)
         .align_y(Alignment::Center);
 
-    if sel > 0 {
+    if sel > 0 && !app.files.editor.has_tabs() {
         if let Some(first) = m.selection.iter().next().cloned() {
             r = r.push(btn(
                 "Copy path",
@@ -383,6 +452,10 @@ fn status_footer(app: &App) -> El<'_> {
 // ═══ Mode 1: Table ═══
 
 fn table_cols(app: &App) -> (bool, bool) {
+    if app.files.editor.has_tabs() {
+        let w = app.files.editor.sidebar_w;
+        return (w >= 440.0, false);
+    }
     // the group's share of the centre: the window less the open side panels, split between
     // the main window's groups (a rough share: splits need not be even)
     let l = &app.layout;
@@ -449,9 +522,16 @@ fn table_view(app: &App) -> El<'_> {
 }
 
 fn table_row<'a>(app: &'a App, e: &'a FileEntry, show_mode: bool, show_mtime: bool) -> El<'a> {
-    let selected = app.files.model.selection.contains(&e.path);
+    let is_open = app.files.editor.active_path_on(&app.files.node) == Some(e.path.as_str());
+    let selected = app.files.model.selection.contains(&e.path) || is_open;
     let bg = if selected { RAISED } else { CANVAS };
-    let border = if selected { LINE_2 } else { CANVAS };
+    let border = if is_open {
+        theme::DECOR
+    } else if selected {
+        LINE_2
+    } else {
+        CANVAS
+    };
 
     let name_label = if e.kind == FileKind::Symlink {
         match &e.symlink_target {
@@ -545,9 +625,16 @@ fn tree_view(app: &App) -> El<'_> {
     } else {
         for r in rows {
             let e = r.entry;
-            let selected = app.files.model.selection.contains(&e.path);
+            let is_open = app.files.editor.active_path_on(&app.files.node) == Some(e.path.as_str());
+            let selected = app.files.model.selection.contains(&e.path) || is_open;
             let bg = if selected { RAISED } else { CANVAS };
-            let border = if selected { LINE_2 } else { CANVAS };
+            let border = if is_open {
+                theme::DECOR
+            } else if selected {
+                LINE_2
+            } else {
+                CANVAS
+            };
             let indent = f32::from(r.depth) * 16.0;
 
             let chevron: El = if e.is_dir_like() {
@@ -919,6 +1006,19 @@ fn entry_menu<'a>(app: &'a App, e: &'a FileEntry) -> El<'a> {
         },
         Msg::Files(FilesMsg::OpenEntry(e.path.clone())),
     ));
+    if !e.is_dir_like() {
+        c = c.push(item(
+            "Edit",
+            Msg::Files(FilesMsg::Editor(EditorMsg::Open {
+                path: e.path.clone(),
+                edit: true,
+            })),
+        ));
+        c = c.push(item(
+            "Open externally",
+            Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal(e.path.clone()))),
+        ));
+    }
     c = c.push(item(
         "Copy absolute path",
         Msg::Files(FilesMsg::CopyPath(e.path.clone())),
