@@ -168,6 +168,8 @@ fn files_listing(app: &mut App) {
         .insert("/work/protoagent/Cargo.toml".into());
 }
 
+/// Opening code and Markdown files inside the Files tab: edit tracking, dirty-close guard,
+/// live Markdown split preview, and visual snapshot.
 #[test]
 fn files_editor_tabs_dirty_guard_and_markdown_split() {
     use crate::app::{EditorMsg, TabBody};
