@@ -174,11 +174,7 @@ fn pr_card<'a>(
     let mut card = column![
         row![
             semi(
-                format!(
-                    "{} pull request{}",
-                    own.len(),
-                    if own.len() == 1 { "" } else { "s" }
-                ),
+                count(own.len(), "pull request", "pull requests"),
                 T_TITLE,
                 FG
             ),

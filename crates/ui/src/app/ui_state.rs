@@ -34,8 +34,11 @@ impl App {
                 ..Default::default()
             },
             files,
-            new_agent: ui.new_agent.clone(),
-            launch: ui.launch.clone(),
+            launch: app::LaunchUi {
+                agent: ui.new_agent.clone(),
+                opts: ui.launch.clone(),
+                ..Default::default()
+            },
             rail: app::RailUi {
                 order: (ui.order.iter())
                     .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
@@ -88,8 +91,8 @@ impl App {
         let state = UiState {
             rail_open: self.layout.rail_open,
             inspector_open: self.layout.inspector_open,
-            new_agent: self.new_agent.clone(),
-            launch: self.launch.clone(),
+            new_agent: self.launch.agent.clone(),
+            launch: self.launch.opts.clone(),
             rail_w: self.layout.rail_w,
             insp_w: self.layout.insp_w,
             files_view: match self.files.model.view {
@@ -147,14 +150,24 @@ impl App {
                     },
                     focus: id.clone(),
                     focus_node: String::new(),
+                    window: false,
                 });
             }
         }
         // a node's pane is not checked here: its tunnel is not up yet, and `ensure_listed`
         // below closes a session that is gone
-        let opened = self.ws.restore(&tabs, ui.active_tab, |node, path, _id| {
-            !node.is_local() || project_exists(path)
-        });
+        let mut windows = Vec::new();
+        let opened = self.ws.restore(
+            &tabs,
+            ui.active_tab,
+            |node, path, _id| !node.is_local() || project_exists(path),
+            || {
+                let (id, open) = iced::window::open(crate::app::windows::settings());
+                windows.push(open.map(|id| Msg::Window(WindowMsg::Opened(id))));
+                crate::workspace::Win::Os(id)
+            },
+        );
+        tasks.extend(windows);
         // the order ui.json kept before the nodes did moves to the local node
         for (project, ids) in &self.rail.order {
             tasks.push(self.send_order(project.clone(), ids.clone()));

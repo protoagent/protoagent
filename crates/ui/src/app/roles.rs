@@ -102,10 +102,10 @@ impl App {
                         ..Default::default()
                     },
                     None => modal::Fields {
-                        agent: self.new_agent.clone(),
+                        agent: self.launch.agent.clone(),
                         // a worktree needs a git repo: on elsewhere, the start fails
                         worktree: self.states.get(&project).is_some_and(|p| p.git),
-                        launch: self.launch.clone(),
+                        launch: self.launch.opts.clone(),
                         ..Default::default()
                     },
                 };
@@ -115,7 +115,8 @@ impl App {
                     .node
                     .is_local()
                     .then(|| std::path::PathBuf::from(&project.path));
-                self.agy_custom_agents = protoagent_core::detect::agy_custom_agents(wd.as_deref());
+                self.launch.agy_custom_agents =
+                    protoagent_core::detect::agy_custom_agents(wd.as_deref());
                 self.modal = Some(modal::Kind::Role {
                     project,
                     role: r.map(|r| r.id.clone()),

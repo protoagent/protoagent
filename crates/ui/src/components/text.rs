@@ -138,9 +138,21 @@ fn cut_measured(s: &str, max: f32, size: f32, font: Font) -> String {
     chars[..lo].iter().collect::<String>() + "…"
 }
 
+/// A count with its noun: `1 file`, `2 files`.
+pub fn count(k: usize, one: &str, many: &str) -> String {
+    format!("{k} {}", if k == 1 { one } else { many })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_picks_the_noun() {
+        assert_eq!(count(0, "file", "files"), "0 files");
+        assert_eq!(count(1, "file", "files"), "1 file");
+        assert_eq!(count(2, "file", "files"), "2 files");
+    }
 
     #[test]
     fn cut_cached_matches_measured() {

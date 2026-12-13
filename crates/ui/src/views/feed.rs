@@ -288,9 +288,8 @@ fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
                         .map(|f| f.rsplit('/').next().unwrap_or(f))
                         .collect();
                     let what = format!(
-                        "restore {} file{} (+{} −{}): {}",
-                        files.len(),
-                        if files.len() == 1 { "" } else { "s" },
+                        "restore {} (+{} −{}): {}",
+                        protoagent_ui_lib::components::count(files.len(), "file", "files"),
                         v["insertions"].as_u64().unwrap_or(0),
                         v["deletions"].as_u64().unwrap_or(0),
                         names.join(", ")

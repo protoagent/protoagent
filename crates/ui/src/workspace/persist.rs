@@ -4,16 +4,15 @@ use super::*;
 
 impl Workspace {
     /// The layout as ui.json keeps it: a tab entry per window holding its groups, the main
-    /// window's first.
-    /// shortcut: other windows' groups come back as tabs of the main window (`restore`), until
-    /// windows are reopened at start.
+    /// window's first; another window's is marked `window` (`restore` reopens it).
     pub fn save(&self) -> Vec<SavedTab> {
         let focus = self.focused_key();
-        (self.areas.values())
-            .map(|g| SavedTab {
+        (self.areas.iter())
+            .map(|(win, g)| SavedTab {
                 layout: self.save_node(&g.grid, g.grid.layout()),
                 focus: focus.map(|k| k.id.clone()).unwrap_or_default(),
                 focus_node: focus.map(|k| saved_node(&k.node)).unwrap_or_default(),
+                window: *win != Win::Main,
             })
             .collect()
     }
@@ -77,12 +76,22 @@ impl Workspace {
         saved: &[SavedTab],
         active: usize,
         valid: impl Fn(&NodeId, &str, &str) -> bool,
+        mut new_window: impl FnMut() -> Win,
     ) -> Vec<(ProjectKey, SessionKey)> {
         let mut opened = Vec::new();
         for tab in saved {
             let Some(cfg) = self.config(&tab.layout, &valid, &mut opened) else {
                 continue;
             };
+            if tab.window {
+                // an OS window's groups: a new window (`new_window` opens it) takes them
+                let grid = pane_grid::State::with_configuration(cfg);
+                let focus = grid.iter().next().map(|(p, _)| *p);
+                if let Some(focus) = focus {
+                    self.areas.insert(new_window(), Groups { grid, focus });
+                }
+                continue;
+            }
             match self.areas.get_mut(&Win::Main) {
                 None => {
                     let grid = pane_grid::State::with_configuration(cfg);

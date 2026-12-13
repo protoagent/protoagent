@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.6.7"
+version = "0.7.0"
 edition = "2021"
 # File::lock / try_lock
 rust-version = "1.89"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

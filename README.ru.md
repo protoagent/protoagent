@@ -172,4 +172,4 @@ fmt, build, clippy `--all-targets`, test и тяжёлые инварианты 
 
 ## Лицензия
 
-MIT, см. [`LICENSE`](LICENSE).
+GPL-3.0-only, см. [`LICENSE`](LICENSE). Встроенные шрифты JetBrains Mono и Geist распространяются под SIL OFL 1.1 (`crates/ui/assets/fonts/`).

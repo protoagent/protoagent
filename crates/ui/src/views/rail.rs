@@ -304,7 +304,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
             hover,
             Msg::Session(SessionMsg::NewAdhoc {
                 project: key.clone(),
-                agent: app.new_agent.clone(),
+                agent: app.launch.agent.clone(),
             })
         ),
     ]

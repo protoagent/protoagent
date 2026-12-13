@@ -92,7 +92,7 @@ impl App {
             }
 
             ViewMsg::SetAgent(a) => {
-                self.new_agent = a;
+                self.launch.agent = a;
                 Task::none()
             }
             ViewMsg::OpenLaunch => {
@@ -100,14 +100,15 @@ impl App {
                     .current_project()
                     .filter(|p| p.node.is_local())
                     .map(|p| std::path::PathBuf::from(p.path));
-                self.agy_custom_agents = protoagent_core::detect::agy_custom_agents(wd.as_deref());
+                self.launch.agy_custom_agents =
+                    protoagent_core::detect::agy_custom_agents(wd.as_deref());
                 self.modal = Some(modal::Kind::Launch {
-                    agent: self.new_agent.clone(),
+                    agent: self.launch.agent.clone(),
                 });
                 Task::none()
             }
             ViewMsg::SetLaunch(o) => {
-                self.launch = o;
+                self.launch.opts = o;
                 Task::none()
             }
             ViewMsg::InspectorTab(t) => {
@@ -162,7 +163,7 @@ impl App {
             }
             ViewMsg::AgyModelsLoaded(models) => {
                 if !models.is_empty() {
-                    self.agy_models = models;
+                    self.launch.agy_models = models;
                 }
                 Task::none()
             }

@@ -146,9 +146,13 @@ impl App {
             self.push_event(&text, None);
             if waiting > 0 && self.prefs.notify {
                 protoagent_sys::notify(&format!(
-                    "{id} is {} · {waiting} waiting session{} cannot be answered until it is back",
+                    "{id} is {} · {} cannot be answered until it is back",
                     now.word(),
-                    if waiting == 1 { "" } else { "s" }
+                    protoagent_ui_lib::components::count(
+                        waiting,
+                        "waiting session",
+                        "waiting sessions"
+                    )
                 ));
             }
         } else if up {

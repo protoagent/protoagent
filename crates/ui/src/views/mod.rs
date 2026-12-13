@@ -161,7 +161,7 @@ pub fn shell(app: &App) -> El<'_> {
     // always stacked: the tree stays the same when a drag starts (the terminals keep state)
     iced::widget::stack![
         shell,
-        terminal::drag_ghost(app),
+        terminal::drag_ghost(app, crate::workspace::Win::Main),
         files::file_drag_ghost(app)
     ]
     .into()
@@ -179,7 +179,7 @@ pub fn window_view(app: &App, win: crate::workspace::Win) -> El<'_> {
             text_color: Some(theme::FG),
             ..Default::default()
         });
-    iced::widget::stack![body, terminal::drag_ghost(app)].into()
+    iced::widget::stack![body, terminal::drag_ghost(app, win)].into()
 }
 
 /// Sort key of a PR state: inspector order, unknown last.

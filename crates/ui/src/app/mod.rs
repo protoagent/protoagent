@@ -10,6 +10,7 @@ pub use fleet::NodeLoad;
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;
+mod launch;
 mod layout;
 mod modal;
 mod nav;
@@ -24,7 +25,7 @@ mod term;
 mod ui_state;
 mod view;
 mod window;
-mod windows;
+pub(crate) mod windows;
 pub(crate) use windows::OsWindows;
 
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
@@ -41,6 +42,7 @@ pub(crate) use fleet::{
 };
 pub(crate) use gh::Gh;
 pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
+pub(crate) use launch::LaunchUi;
 pub(crate) use layout::{Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;

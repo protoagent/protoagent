@@ -244,7 +244,7 @@ impl App {
             }
             FleetMsg::NewFilter(f) => {
                 if let (Some(a), _) = self.split_new_query(&f) {
-                    self.new_agent = a;
+                    self.launch.agent = a;
                 }
                 if let Some(Dialog::NewSession { filter, sel, .. }) = &mut self.fl.dialog {
                     *filter = f;
@@ -266,7 +266,7 @@ impl App {
                 };
                 let msg = Msg::Session(SessionMsg::NewAdhoc {
                     project: w.project.clone(),
-                    agent: self.new_agent.clone(),
+                    agent: self.launch.agent.clone(),
                 });
                 self.fl.dialog = None;
                 return Task::done(msg);

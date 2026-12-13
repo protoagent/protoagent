@@ -251,8 +251,8 @@ fn halt_menu<'a>(app: &App) -> El<'a> {
     } else {
         (
             format!(
-                "{running} {} running",
-                if running == 1 { "session" } else { "sessions" }
+                "{} running",
+                protoagent_ui_lib::components::count(running, "session", "sessions")
             ),
             "Stop all ends them now. Nothing starts or resumes until you resume work; conversations stay on disk.",
             btn(

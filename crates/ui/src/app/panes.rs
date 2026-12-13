@@ -12,7 +12,7 @@ pub struct TabDrag {
     /// the tab whose right-click menu is open
     pub menu: Option<(At, usize)>,
     /// the cursor in the window while a session is dragged: its ghost follows it
-    pub at: Option<iced::Point>,
+    pub at: Option<(iced::window::Id, iced::Point)>,
 }
 
 impl App {
@@ -56,7 +56,7 @@ pub enum PaneMsg {
     /// a layout command (`arrange`); with a tab, it is brought forward first (its menu)
     Layout(Option<(At, usize)>, crate::arrange::Cmd),
     /// the cursor moved while a session is dragged
-    Pointer(iced::Point),
+    Pointer(iced::window::Id, iced::Point),
     CycleTab(i32),
     Clicked(At),
     /// a window's grid: a split resized, a group dragged by its title bar
@@ -147,8 +147,8 @@ impl App {
                 self.ws.run(cmd);
                 Task::none()
             }
-            PaneMsg::Pointer(p) => {
-                self.tab_drag.at = self.dragged().is_some().then_some(p);
+            PaneMsg::Pointer(id, p) => {
+                self.tab_drag.at = self.dragged().is_some().then_some((id, p));
                 Task::none()
             }
             PaneMsg::CycleTab(d) => {
@@ -189,7 +189,7 @@ impl App {
                 let agent = self
                     .find(&t.session)
                     .map(|(_, a)| a.agent.clone())
-                    .unwrap_or_else(|| self.new_agent.clone());
+                    .unwrap_or_else(|| self.launch.agent.clone());
                 let project = t.project.clone();
                 self.pending_split = Some(axis);
                 Task::done(Msg::Session(SessionMsg::NewAdhoc { project, agent }))
