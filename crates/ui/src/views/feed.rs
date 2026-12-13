@@ -36,7 +36,8 @@ pub(crate) fn feed_pane<'a>(
     let (items, facts): (Vec<El>, _) = {
         let mut f = feed.lock().unwrap();
         let (feed, md) = f.parts();
-        let partial = (!feed.partial.is_empty()).then(|| blocks(&md_items(&feed.partial)));
+        let partial =
+            (!feed.partial.is_empty()).then(|| blocks(&key.node, &md_items(&feed.partial)));
         let queued: Vec<El> = (pane.queued.iter())
             .filter(|(q, at)| !echoed(&feed.items, q, *at))
             .map(|(q, _)| {
@@ -64,7 +65,7 @@ pub(crate) fn feed_pane<'a>(
                 .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
                     Item::Text { text } => {
                         let parsed = md.entry(n).or_insert_with(|| md_items(text));
-                        blocks(parsed)
+                        blocks(&key.node, parsed)
                     }
                     _ => item(pane, i),
                 }))
@@ -203,7 +204,7 @@ fn tokens(n: u64) -> String {
 fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => blocks(&md_items(text)),
+        Item::Text { text } => blocks(&pane.session.node, &md_items(text)),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
             id,
@@ -432,21 +433,22 @@ fn spans(
 
 /// The assistant's Markdown as house widgets. Built from `markdown::Item`s rather than with
 /// `markdown::view`, which borrows the items: here they sit behind the feed's lock.
-fn blocks<'a>(items: &[markdown::Item]) -> El<'a> {
-    Column::with_children(items.iter().map(block))
+fn blocks<'a>(node: &crate::NodeId, items: &[markdown::Item]) -> El<'a> {
+    Column::with_children(items.iter().map(|i| block(node, i)))
         .spacing(SP2)
         .width(Length::Fill)
         .into()
 }
 
-fn block<'a>(item: &markdown::Item) -> El<'a> {
+fn block<'a>(node: &crate::NodeId, item: &markdown::Item) -> El<'a> {
     let style = md_style();
     let rich = |text: &markdown::Text, size: f32| {
+        let node = node.clone();
         rich_text(spans(text, style))
             .size(size)
             .color(FG)
             .wrapping(Wrapping::Word)
-            .on_link_click(|url: markdown::Uri| Msg::Window(WindowMsg::OpenUrl(url)))
+            .on_link_click(move |url: markdown::Uri| Msg::Window(WindowMsg::open_on(&node, url)))
     };
     match item {
         markdown::Item::Heading(level, text) => {
@@ -507,14 +509,14 @@ fn block<'a>(item: &markdown::Item) -> El<'a> {
                         (items, if *done { "[x]" } else { "[ ]" }.into())
                     }
                 };
-                row![t(mark, T_BODY, FG_3), blocks(items)]
+                row![t(mark, T_BODY, FG_3), blocks(node, items)]
                     .spacing(SP2)
                     .into()
             }))
             .spacing(SP1)
             .into()
         }
-        markdown::Item::Quote(items) => row![iced::widget::rule::vertical(2), blocks(items)]
+        markdown::Item::Quote(items) => row![iced::widget::rule::vertical(2), blocks(node, items)]
             .spacing(SP3)
             .height(Length::Shrink)
             .into(),
@@ -526,7 +528,7 @@ fn block<'a>(item: &markdown::Item) -> El<'a> {
         markdown::Item::Image { alt, .. } => rich(alt, T_BODY).color(FG_3).into(),
         // `md_items` turns tables into code blocks; this is only reached for one it missed
         markdown::Item::Table { columns, .. } => {
-            Row::with_children(columns.iter().map(|c| blocks(&c.header)))
+            Row::with_children(columns.iter().map(|c| blocks(node, &c.header)))
                 .spacing(SP3)
                 .into()
         }

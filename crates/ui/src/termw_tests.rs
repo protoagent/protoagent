@@ -409,3 +409,26 @@ fn mouse_reports() {
         vec![0x1b, b'[', b'M', 32, 33, 33]
     );
 }
+
+#[test]
+fn osc8_hyperlinks_resolve_across_wraps_and_reject_unknown_schemes() {
+    let mut t = TermShared::new(20, 4);
+    t.feed(
+        b"see \x1b]8;;file:///home/mike/sheet-feed.png\x07sheet-feed.png\x1b]8;;\x07 \
+          \x1b]8;;file:///home/mike/sheet-composer.png\x07long-wrapped-link.png\x1b]8;;\x07\r\n\
+          \x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07",
+    );
+    let first = t.link_at(0, 6).expect("first OSC 8 link");
+    assert_eq!(first.url, "file:///home/mike/sheet-feed.png");
+    assert_eq!(first.segments, [(0, 4, 18)]);
+    assert!(t.link_at(0, 0).is_none());
+
+    let wrapped = t.link_at(1, 2).expect("wrapped OSC 8 link");
+    assert_eq!(wrapped.url, "file:///home/mike/sheet-composer.png");
+    assert_eq!(wrapped.segments, [(0, 19, 20), (1, 0, 20)]);
+
+    assert!(
+        t.link_at(2, 1).is_none(),
+        "unsupported URI scheme must not be clickable"
+    );
+}

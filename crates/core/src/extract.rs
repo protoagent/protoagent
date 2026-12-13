@@ -917,11 +917,20 @@ impl Scan {
                 self.add("link", u.into(), u, ts, false);
             }
         }
-        // files it handed over by path (made by a shell command, not Write)
+        // files it handed over by path or `file://` link (made by a shell command, not Write)
         for w in text.split(|c: char| c.is_whitespace() || "`\"'()<>[]".contains(c)) {
             let f = w.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
-            if f.starts_with('/') && std::path::Path::new(f).is_file() {
-                self.add("file", format!("file://{f}"), f, ts, false);
+            let decoded;
+            let path = if let Some(p) = file_url_path(f) {
+                decoded = p;
+                decoded.as_str()
+            } else if f.starts_with('/') {
+                f
+            } else {
+                continue;
+            };
+            if std::path::Path::new(path).is_file() {
+                self.add("file", format!("file://{path}"), path, ts, false);
             }
         }
     }
@@ -999,7 +1008,7 @@ impl Scan {
                         let input = &b["input"];
                         let image = input["file_path"]
                             .as_str()
-                            .filter(|f| name == "Read" && IMAGE_EXT.iter().any(|e| f.ends_with(e)));
+                            .filter(|f| name == "Read" && is_image_path(f));
                         if let Some(f) = image {
                             if !*shown_last {
                                 shown.clear(); // a new run replaces the earlier one
@@ -1049,8 +1058,52 @@ impl Scan {
     }
 }
 
-/// File endings `Read` shows as an image.
+/// File endings `Read` / `read_file` shows as an image.
 const IMAGE_EXT: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
+
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    IMAGE_EXT.iter().any(|e| lower.ends_with(e))
+}
+
+/// Extracts an absolute path from a `file://` URL (`file:///path/to/file#L10-L20` or
+/// `file://localhost/path/to/file`), dropping any `#fragment` or `?query` and percent-decoding.
+pub fn file_url_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path = rest.split(['#', '?']).next().unwrap_or(rest);
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some(percent_decode(path))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 /// Tools whose input names files the agent made or handed to the user, and the keys that
 /// hold them: a string path or an array of them. A new tool is one row.
@@ -1150,10 +1203,24 @@ impl Scan {
             match v["type"].as_str() {
                 Some("PLANNER_RESPONSE") => {
                     let calls = v["tool_calls"].as_array();
-                    if let Some(calls) = calls {
+                    if let Some(calls) = calls.filter(|c| !c.is_empty()) {
+                        st.last_text = None;
                         for tc in calls {
                             let name = tc["name"].as_str().unwrap_or_default();
                             let args = &tc["args"];
+                            let image = if matches!(name, "read_file" | "view_file") {
+                                let p = unquote_arg(&args["Path"]);
+                                (!p.is_empty() && is_image_path(&p)).then_some(p)
+                            } else {
+                                None
+                            };
+                            if let Some(f) = &image {
+                                if !st.shown_last {
+                                    st.shown.clear(); // a new run replaces the earlier one
+                                }
+                                st.shown.push(f.clone());
+                            }
+                            st.shown_last = image.is_some();
                             if matches!(name, "edit_file" | "write_file") {
                                 let p = unquote_arg(&args["Path"]);
                                 if !p.is_empty() {
@@ -1197,7 +1264,10 @@ impl Scan {
                 Some("USER_INPUT") => {
                     if let Some((text, t)) = st.last_text.take() {
                         self.answer(&text, &t);
+                        self.shown(&st.shown, &t);
                     }
+                    st.shown.clear();
+                    st.shown_last = false;
                 }
                 _ => {}
             }
@@ -1565,5 +1635,88 @@ mod transcript_tests {
             "{pairs:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `file://` markdown links (with optional `#L...` fragments or percent-encoding) in an
+    /// answer resolve to existing file artifacts.
+    #[test]
+    fn answer_extracts_file_url_markdown_links() {
+        let dir = std::env::temp_dir().join(format!("pa-file-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("sheet feed.png");
+        let md = dir.join("notes.md");
+        std::fs::write(&png, b"png").unwrap();
+        std::fs::write(&md, b"hi").unwrap();
+        let png_enc = png.to_str().unwrap().replace(' ', "%20");
+        let md_str = md.to_str().unwrap();
+
+        let mut t = Transcript::default();
+        t.scan.answer(
+            &format!(
+                "Compare [sheet](file://{png_enc}) and [notes](file://{md_str}#L10-L20) and [missing](file:///no/such/file.png)."
+            ),
+            "t",
+        );
+        let urls: Vec<_> = t.scan.out.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                format!("file://{}", png.display()),
+                format!("file://{md_str}"),
+            ]
+        );
+        assert_eq!(
+            file_url_path("file://localhost/tmp/a%20b.png#L1"),
+            Some("/tmp/a b.png".into())
+        );
+        assert_eq!(file_url_path("file://other-host/tmp/a.png"), None);
+        assert_eq!(file_url_path("https://example.com/a.png"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `agy` transcripts capture both images read right before an answer and `file://` links
+    /// handed over in the answer text.
+    #[test]
+    fn agy_transcript_extracts_shown_images_and_file_links() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let linked = dir.join("sheet-composer.png");
+        std::fs::write(&linked, b"png").unwrap();
+        let linked_str = linked.to_str().unwrap();
+        let transcript = dir.join("transcript.jsonl");
+        let data = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-29T05:00:00Z","content":"<USER_REQUEST>\nrender sheets\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:01Z","tool_calls":[{"name":"read_file","args":{"Path":"\"/s/old.png\""}},{"name":"run_command","args":{"CommandLine":"\"true\""}}]}"#.to_string(),
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:02Z","tool_calls":[{"name":"read_file","args":{"Path":"\"/s/a.png\""}},{"name":"read_file","args":{"Path":"\"/s/sheet-feed.png\""}}]}"#.to_string(),
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:03Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"xdg-open /s/sheet-feed.png\""}}]}"#.to_string(),
+            format!(
+                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:04Z","content":"Compare [sheet](file://{linked_str})."}}"#
+            ),
+            r#"{"step_index":5,"type":"USER_INPUT","created_at":"2026-11-29T05:01:00Z","content":"<USER_REQUEST>\nnext\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:01:01Z","content":"done"}"#.to_string(),
+        ]
+        .join("\n");
+        std::fs::write(&transcript, format!("{data}\n")).unwrap();
+        let mut tr = Transcript::for_format(TranscriptFormat::Agy);
+        let urls: Vec<_> = tr.update(&transcript).into_iter().map(|a| a.url).collect();
+        assert!(
+            urls.contains(&format!("file://{linked_str}")),
+            "file:// link in answer: {urls:?}"
+        );
+        assert!(
+            urls.contains(&"file:///s/a.png".to_string()),
+            "image read before answer: {urls:?}"
+        );
+        assert!(
+            urls.contains(&"file:///s/sheet-feed.png".to_string()),
+            "second image in same run: {urls:?}"
+        );
+        assert!(
+            !urls.contains(&"file:///s/old.png".to_string()),
+            "earlier run replaced: {urls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
