@@ -604,3 +604,151 @@ fn frame_lock_bench() {
         }
     }
 }
+
+/// Damage on the alternate screen when a TUI redraws in place (#317); numbers live in
+/// terminal-render.md §9. Each scenario writes one TUI frame, then reads `term.damage()`
+/// (lines damaged, or full) and times a full `draw` + `prepare` of the pane.
+/// `cargo test --release -p protoagent-ui --lib alt_screen_damage_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark: needs a wgpu adapter"]
+fn alt_screen_damage_bench() {
+    use alacritty_terminal::term::TermDamage;
+    use shader::{Pipeline as _, Primitive as _};
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    let instance = wgpu::Instance::default();
+    let adapter = iced::futures::executor::block_on(
+        instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+    )
+    .expect("adapter");
+    let (device, queue) = iced::futures::executor::block_on(
+        adapter.request_device(&wgpu::DeviceDescriptor::default()),
+    )
+    .expect("device");
+    println!("adapter: {}", adapter.get_info().name);
+    let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+
+    let (cols, rows) = (286usize, 63usize);
+    // message area of the TUI: rows 2..=rows-3 (1-based); header above, input and status below
+    let (top, bottom) = (2usize, rows - 2);
+    let height = bottom - top + 1;
+    let word = |i: usize| ["the ", "agent ", "writes ", "a ", "reply ", "token ", "by "][i % 7];
+
+    // "status": only the spinner / status line changes (a TUI waiting on the model)
+    // "diff": streaming text; a diff renderer rewrites every row whose text changed, so when
+    //         the text moves up a row each line of the area is rewritten by CUP, no scroll
+    // "decstbm": the same text scrolled with a scroll region and a newline at its bottom
+    for mode in ["status", "diff", "decstbm"] {
+        let shared = Arc::new(Mutex::new(TermShared::new(cols, rows)));
+        let mut setup = String::from("\x1b[?1049h\x1b[2J\x1b[1;1H\x1b[7m header \x1b[0m");
+        if mode == "decstbm" {
+            let _ = write!(setup, "\x1b[{top};{bottom}r");
+        }
+        shared.lock().unwrap().feed(setup.as_bytes());
+        shared.lock().unwrap().term.reset_damage();
+        let grid = Grid {
+            shared: Arc::clone(&shared),
+        };
+        let state = GridState::default();
+        let (w, h) = (
+            cols as f32 * cell_w() + 2.0 * PAD_X,
+            rows as f32 * cell_h() + 2.0 * PAD_Y,
+        );
+        let bounds = Rectangle::new(iced::Point::ORIGIN, Size::new(w, h));
+        let viewport = Viewport::with_physical_size(Size::new(w as u32, h as u32), 1.0);
+
+        // a full message area to start from, as in a session with history
+        let mut lines: Vec<String> = (0..height)
+            .map(|r| {
+                (0..cols - 1)
+                    .map(|c| word(c + r).as_bytes()[c % 2] as char)
+                    .collect()
+            })
+            .collect();
+        lines.push(String::new());
+        let mut shown: Vec<String> = vec![String::new(); height];
+        let mut first = String::new();
+        let start = lines.len() - height;
+        for (r, text) in lines[start..].iter().enumerate() {
+            let _ = write!(first, "\x1b[{};1H{text}", top + r);
+            shown[r] = text.clone();
+        }
+        shared.lock().unwrap().feed(first.as_bytes());
+        shared.lock().unwrap().term.reset_damage();
+        let (mut damaged, mut full, mut frames) = (Vec::new(), 0usize, 0usize);
+        let (mut draw, mut prep) = (Vec::new(), Vec::new());
+        for i in 0..2000 {
+            let mut out = String::new();
+            match mode {
+                "status" => {
+                    let spin = ['|', '/', '-', '\\'][i % 4];
+                    let _ = write!(out, "\x1b[{rows};1H\x1b[2K {spin} working {i}");
+                }
+                _ => {
+                    let w = word(i);
+                    let newline = lines.last().map_or(0, String::len) + w.len() > cols - 1;
+                    if newline {
+                        lines.push(String::new());
+                    }
+                    lines.last_mut().expect("non-empty").push_str(w);
+                    if mode == "diff" {
+                        let start = lines.len().saturating_sub(height);
+                        for (r, text) in lines[start..].iter().enumerate() {
+                            if shown[r] != *text {
+                                let _ = write!(out, "\x1b[{};1H\x1b[2K{text}", top + r);
+                                shown[r] = text.clone();
+                            }
+                        }
+                    } else {
+                        if newline {
+                            // the area is full from the start: a new line scrolls it
+                            let _ = writeln!(out, "\x1b[{bottom};1H");
+                        }
+                        let row = bottom;
+                        let _ = write!(out, "\x1b[{row};1H{}", lines.last().expect("non-empty"));
+                    }
+                }
+            }
+            let mut s = shared.lock().unwrap();
+            s.feed(out.as_bytes());
+            match s.term.damage() {
+                TermDamage::Full => full += 1,
+                TermDamage::Partial(it) => damaged.push(it.count() as f64),
+            }
+            s.term.reset_damage();
+            drop(s);
+            frames += 1;
+            let t = Instant::now();
+            let prim = <Grid as shader::Program<()>>::draw(
+                &grid,
+                &state,
+                mouse::Cursor::Unavailable,
+                bounds,
+            );
+            draw.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
+            prep.push(t.elapsed().as_secs_f64() * 1e3);
+            queue.submit([]);
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        let pct = |v: &mut Vec<f64>, q: usize| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() * q / 100).copied().unwrap_or(0.0)
+        };
+        println!(
+            "{mode} {cols}x{rows}: {frames} frames, full damage {full}, partial lines p50 {} p99 {} max {}",
+            pct(&mut damaged, 50),
+            pct(&mut damaged, 99),
+            damaged.last().copied().unwrap_or(0.0),
+        );
+        println!(
+            "  draw p50 {:.3} p99 {:.3} ms, prepare p50 {:.3} p99 {:.3} ms",
+            pct(&mut draw, 50),
+            pct(&mut draw, 99),
+            pct(&mut prep, 50),
+            pct(&mut prep, 99),
+        );
+    }
+}

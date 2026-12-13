@@ -437,11 +437,46 @@ load 3–6 (шла сборка), второй из двух прогонов.
 сэкономит именно там. Выигрыш был бы на эхе клавиши, где один кадр в 1,4 мс не заметен. Мигание
 курсора кадр не пересобирает вовсе: курсор — отдельный буфер панели со своим ключом (`gpu/encode.rs`,
 `cursor_drawn`), damage ему ничего не дал бы. TUI, которые перерисовывают экран на месте на
-alternate screen (opencode), дают частичный damage — этот случай не измерен. Решение: damage
+alternate screen (opencode), дают частичный damage — замер ниже. Решение: damage
 tracking не делаем. Вернуться, если профиль реальной панели покажет `prepare` > 4 мс (половина
 кадра при 120 Гц) или 4K / несколько больших панелей упрутся в загрузку.
 
 Открыто (#317):
 - [x] тот же `frame_lock_bench` на Mac (Metal), с железом в заголовке таблицы;
-- [ ] alternate screen с перерисовкой на месте (opencode): доля строк в damage за кадр и
-      `prepare` при полной пересборке — подтверждает ли он решение.
+- [x] alternate screen с перерисовкой на месте (opencode): доля строк в damage за кадр и
+      `prepare` при полной пересборке — ниже, на Linux; на Mac ещё не замерено.
+
+#### Alternate screen, in-place redraw (2026-12-13)
+
+`alt_screen_damage_bench` (`gpu/tests.rs`, `#[ignore]`), release, Linux, AMD Ryzen 9 9950X3D
+(16 cores / 32 threads), its integrated Radeon iGPU (RADV RAPHAEL_MENDOCINO, Vulkan), headless
+wgpu, load average 2–30 (other jobs on the machine), five runs. A 286×63 pane on the
+alternate screen with a full message area (rows 2–61), 2000 TUI frames per scenario. The input
+is synthetic — a model of how a TUI writes, not a recording of opencode:
+
+- `status` — only the spinner / status line is rewritten (the TUI waits on the model);
+- `diff` — streaming text; a diff renderer rewrites by CUP every row whose text changed, so
+  when the text moves up a row every row of the area is rewritten, without a scroll;
+- `decstbm` — the same text, scrolled with a scroll region and a newline at its bottom.
+
+Damage is read from `term.damage()` after each frame and reset; it was the same in every run.
+
+| Scenario | damaged lines / frame (p50 / p99 / max) | full damage |
+|---|---|---|
+| `status` | 1 / 1 / 3 | 0 of 2000 |
+| `diff` | 1 / 60 / 60 | 0 of 2000 |
+| `decstbm` | 1 / 1 / 2 | 34 of 2000 (each scroll) |
+
+The full rebuild of the pane on every frame, all scenarios and runs: `draw` p50 0.14–0.30 ms,
+p99 0.15–0.44 ms; `prepare` (encode + upload) p50 0.39–0.70 ms, p99 0.42–0.94 ms. The spread
+follows the machine's load, not the scenario.
+
+So the alt-screen case is the one where damage tracking would apply: most frames damage 1 of
+63 lines, and only a frame that moves the text damages the whole area (60 lines by `diff`, full
+damage by `decstbm`). The full rebuild + upload costs at most ~1.4 ms at p99 (`draw` +
+`prepare`, 17% of a frame at 120 Hz) on this machine, under the 4 ms threshold above, so the
+decision stands.
+
+Still open (#317): the same bench on the Mac (Apple M1, Metal); the M1 table above is for
+`frame_lock_bench` only. A recording of a real opencode session would replace the synthetic
+streams.
