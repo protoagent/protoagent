@@ -4,7 +4,11 @@
 [advisories]
 # Unmaintained crates are reported only for direct dependencies of the workspace.
 unmaintained = "workspace"
-ignore = []
+ignore = [
+    # ttf-parser is unmaintained. iced pulls it in (fontdb, cosmic-text) and the ui crate uses it
+    # only as a dev-dependency in the `ui_glyphs_are_embedded` test. Drop this once iced moves off it.
+    { id = "RUSTSEC-2026-0192", reason = "transitive via iced; ui uses it only in a test" },
+]
 
 [licenses]
 # Permissive licenses found in the dependency tree. Copyleft licenses (GPL, LGPL, MPL) are not
@@ -35,7 +39,9 @@ ignore = true
 [bans]
 # iced, wgpu and alacritty_terminal pull in several versions of the same crates.
 multiple-versions = "warn"
-wildcards = "allow"
+# Workspace crates depend on each other by path without a version.
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
