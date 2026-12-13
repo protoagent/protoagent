@@ -97,6 +97,17 @@ pub struct UiState {
         skip_serializing_if = "is_default_files_sidebar_w"
     )]
     pub files_sidebar_w: f32,
+    /// left editor pane share in Markdown Split mode (0.25..0.75)
+    #[serde(
+        default = "default_files_md_split",
+        skip_serializing_if = "is_default_files_md_split"
+    )]
+    pub files_md_split: f32,
+    /// open file tabs inside the Files editor pane
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_tabs: Vec<SavedFileTab>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_active_tab: usize,
     /// ручной порядок сессий в левой панели: путь проекта → id
     #[serde(default)]
     pub order: HashMap<String, Vec<String>>,
@@ -183,6 +194,95 @@ pub struct Prefs {
     /// key preset and overrides (`docs/components/keys.md`)
     #[serde(default, skip_serializing_if = "is_default_keys")]
     pub keys: crate::keys_table::KeysConfig,
+    /// built-in code/Markdown editor preferences
+    #[serde(default, skip_serializing_if = "is_default_editor_prefs")]
+    pub editor: EditorPrefs,
+}
+
+/// One persisted open file tab in the built-in editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedFileTab {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub md_mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+}
+
+/// Built-in code & Markdown editor preferences stored in `ui.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditorPrefs {
+    /// monospace editor font size in px (11..22)
+    #[serde(
+        default = "default_editor_font",
+        skip_serializing_if = "is_default_editor_font"
+    )]
+    pub font_size: f32,
+    /// "spaces_4" (default) | "spaces_2" | "tabs"
+    #[serde(
+        default = "default_editor_indent",
+        skip_serializing_if = "is_default_editor_indent"
+    )]
+    pub indent: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_whitespace: bool,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub indent_guides: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sticky_scroll: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rainbow_brackets: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vim_default: bool,
+    /// "preview" (default) | "split" | "source"
+    #[serde(
+        default = "default_md_mode",
+        skip_serializing_if = "is_default_md_mode"
+    )]
+    pub md_default: String,
+    /// opt-in local LSP servers (rust-analyzer, typescript-language-server, pyright, ...)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lsp_enabled: bool,
+}
+
+impl Default for EditorPrefs {
+    fn default() -> Self {
+        Self {
+            font_size: default_editor_font(),
+            indent: default_editor_indent(),
+            show_whitespace: false,
+            indent_guides: true,
+            sticky_scroll: false,
+            rainbow_brackets: false,
+            vim_default: false,
+            md_default: default_md_mode(),
+            lsp_enabled: false,
+        }
+    }
+}
+
+fn default_editor_font() -> f32 {
+    protoagent_ui_lib::theme::T_META
+}
+fn is_default_editor_font(v: &f32) -> bool {
+    (*v - default_editor_font()).abs() < 0.05
+}
+fn default_editor_indent() -> String {
+    "spaces_4".into()
+}
+fn is_default_editor_indent(s: &str) -> bool {
+    s.is_empty() || s == "spaces_4"
+}
+fn default_md_mode() -> String {
+    "preview".into()
+}
+fn is_default_md_mode(s: &str) -> bool {
+    s.is_empty() || s == "preview"
+}
+fn is_default_editor_prefs(e: &EditorPrefs) -> bool {
+    *e == EditorPrefs::default()
 }
 
 impl Default for Prefs {
@@ -203,6 +303,7 @@ impl Default for Prefs {
             remote_cache_dir: String::new(),
             remote_cache_days: default_remote_cache_days(),
             keys: Default::default(),
+            editor: EditorPrefs::default(),
         }
     }
 }
@@ -219,10 +320,13 @@ impl Prefs {
     /// Values a hand-edited ui.json may push out of range, clamped.
     pub fn sanitized(self) -> Self {
         let font = protoagent_ui_lib::termw::FONT_RANGE;
+        let mut editor = self.editor;
+        editor.font_size = editor.font_size.clamp(11.0, 22.0);
         Self {
             scale: self.scale.clamp(0.8, 2.0),
             term_font: self.term_font.clamp(*font.start(), *font.end()),
             ctrl_scroll: self.ctrl_scroll.clamp(1, 200),
+            editor,
             ..self
         }
     }
@@ -250,6 +354,27 @@ impl Prefs {
             PrefMsg::SetRamWarn(x) => self.ram_warn = x,
             PrefMsg::SetRemoteCacheDir(d) => self.remote_cache_dir = d,
             PrefMsg::SetRemoteCacheDays(n) => self.remote_cache_days = n,
+            PrefMsg::SetEditorFont(px) => self.editor.font_size = px.clamp(11.0, 22.0),
+            PrefMsg::SetEditorIndent(s) => self.editor.indent = s,
+            PrefMsg::ToggleEditorWhitespace => {
+                self.editor.show_whitespace = !self.editor.show_whitespace;
+            }
+            PrefMsg::ToggleEditorIndentGuides => {
+                self.editor.indent_guides = !self.editor.indent_guides;
+            }
+            PrefMsg::ToggleEditorStickyScroll => {
+                self.editor.sticky_scroll = !self.editor.sticky_scroll;
+            }
+            PrefMsg::ToggleEditorRainbowBrackets => {
+                self.editor.rainbow_brackets = !self.editor.rainbow_brackets;
+            }
+            PrefMsg::ToggleEditorVimDefault => {
+                self.editor.vim_default = !self.editor.vim_default;
+            }
+            PrefMsg::SetEditorMdDefault(m) => self.editor.md_default = m,
+            PrefMsg::ToggleEditorLsp => {
+                self.editor.lsp_enabled = !self.editor.lsp_enabled;
+            }
         }
     }
 }
@@ -271,6 +396,15 @@ pub enum PrefMsg {
     SetRamWarn(f32),
     SetRemoteCacheDir(String),
     SetRemoteCacheDays(u32),
+    SetEditorFont(f32),
+    SetEditorIndent(String),
+    ToggleEditorWhitespace,
+    ToggleEditorIndentGuides,
+    ToggleEditorStickyScroll,
+    ToggleEditorRainbowBrackets,
+    ToggleEditorVimDefault,
+    SetEditorMdDefault(String),
+    ToggleEditorLsp,
 }
 
 /// a default-on setting is written only when turned off: a default file keeps its keys
@@ -324,6 +458,18 @@ fn default_files_sidebar_w() -> f32 {
 
 fn is_default_files_sidebar_w(w: &f32) -> bool {
     (*w - default_files_sidebar_w()).abs() < 0.5
+}
+
+fn default_files_md_split() -> f32 {
+    0.5
+}
+
+fn is_default_files_md_split(r: &f32) -> bool {
+    (*r - default_files_md_split()).abs() < 0.005
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// The agent is of the Claude family (its settings files can be switched off).
@@ -539,6 +685,9 @@ impl Default for UiState {
             files_view: String::new(),
             files_hidden: false,
             files_sidebar_w: default_files_sidebar_w(),
+            files_md_split: default_files_md_split(),
+            files_tabs: Vec::new(),
+            files_active_tab: 0,
             order: HashMap::new(),
             tabs: Vec::new(),
             active_tab: 0,
@@ -771,6 +920,7 @@ mod tests {
                 bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
                 ..Default::default()
             },
+            editor: EditorPrefs::default(),
         };
         assert_eq!(ui.prefs, want);
         assert!(!ui.rail_open);

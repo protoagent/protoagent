@@ -623,6 +623,7 @@ impl App {
             Msg::Window(m) => self.handle_window(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);
+                self.apply_editor_prefs();
                 Task::none()
             }
             Msg::Pr(m) => self.handle_prs(m),

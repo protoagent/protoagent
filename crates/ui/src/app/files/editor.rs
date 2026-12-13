@@ -12,7 +12,7 @@ use super::diff::{parse_unified_diff, unified_diff_rows, DiffOverlay};
 use super::validate::{format_config, validate_config};
 use super::*;
 use iced::widget::image::Handle as ImageHandle;
-use iced_code_editor::{CodeEditor, Diagnostic, Message as CodeMsg, VirtualText};
+use iced_code_editor::{CodeEditor, Diagnostic, IndentStyle, Message as CodeMsg, VirtualText};
 use protoagent_protocol::{FileEntry, GitFileDiffResult, GitLineKind, READ_CHUNK};
 use protoagent_ui_lib::components::markdown::toggle_task_in_source;
 use protoagent_ui_lib::components::MdDoc;
@@ -96,15 +96,29 @@ impl std::fmt::Debug for TextDoc {
     }
 }
 
+struct TextDocInit<'a> {
+    path: &'a str,
+    text: &'a str,
+    mtime_ms: Option<i64>,
+    size: u64,
+    edit: bool,
+    can_write: bool,
+    prefs: &'a crate::persist::EditorPrefs,
+    forced_md_mode: Option<MdMode>,
+}
+
 impl TextDoc {
-    fn new(
-        path: &str,
-        text: &str,
-        mtime_ms: Option<i64>,
-        size: u64,
-        edit: bool,
-        can_write: bool,
-    ) -> Self {
+    fn new(init: TextDocInit<'_>) -> Self {
+        let TextDocInit {
+            path,
+            text,
+            mtime_ms,
+            size,
+            edit,
+            can_write,
+            prefs,
+            forced_md_mode,
+        } = init;
         let ext = std::path::Path::new(path)
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -114,27 +128,33 @@ impl TextDoc {
         let mut editor = CodeEditor::new(text, syntax);
         editor.set_theme(theme::code_editor_style());
         editor.set_font(theme::MONO);
-        editor.set_font_size(theme::T_META, true);
         editor.set_line_numbers_enabled(true);
         editor.set_search_replace_enabled(true);
         editor.set_folding_enabled(true);
         editor.set_bracket_match_highlight_enabled(true);
-        editor.set_show_indent_guides(true);
         editor.set_auto_indent_enabled(true);
         editor.set_auto_close_brackets(true);
         editor.set_diagnostics_enabled(true);
         editor.set_virtual_text_enabled(true);
         editor.set_wrap_enabled(is_markdown);
+        editor.set_vim_enabled(prefs.vim_default);
+        apply_prefs_to_editor(&mut editor, prefs);
         editor.mark_saved();
 
         let diagnostics = validate_config(path, text);
         editor.set_diagnostics(diagnostics.clone());
 
         let md_mode = if is_markdown {
-            if edit {
+            if let Some(m) = forced_md_mode {
+                m
+            } else if edit {
                 MdMode::Split
             } else {
-                MdMode::Preview
+                match prefs.md_default.as_str() {
+                    "split" => MdMode::Split,
+                    "source" => MdMode::Source,
+                    _ => MdMode::Preview,
+                }
             }
         } else {
             MdMode::Source
@@ -200,6 +220,11 @@ impl TextDoc {
         self.editor.set_virtual_text("git", items);
     }
 
+    /// Re-applies live [`crate::persist::EditorPrefs`] to this editor instance.
+    pub fn apply_prefs(&mut self, prefs: &crate::persist::EditorPrefs) {
+        apply_prefs_to_editor(&mut self.editor, prefs);
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.editor.is_modified()
     }
@@ -260,6 +285,11 @@ pub struct OpenFileTab {
     pub name: String,
     pub gen: LoadGen,
     pub body: TabBody,
+    /// Single-click preview tab (italic title; replaced by the next preview click until pinned
+    /// or edited).
+    pub preview: bool,
+    /// Restored Markdown mode to apply once async loading completes.
+    pub restored_md_mode: Option<MdMode>,
     /// Deferred `(0-based line, 0-based col)` jump applied as soon as the file finishes loading.
     pub pending_jump: Option<(usize, usize)>,
 }
@@ -340,6 +370,8 @@ pub struct EditorTabs {
     pub dragging_divider: Option<EditorDivider>,
     /// Last pointer X used for relative divider drag updates.
     drag_last_x: Option<f32>,
+    /// Tab index whose right-click context menu is currently open.
+    pub tab_menu: Option<usize>,
     /// Tab index waiting for unsaved-changes close confirmation.
     pub confirm_close: Option<usize>,
     /// Confirmation guard when closing the entire `Files` workspace tab while tabs are dirty.
@@ -358,6 +390,7 @@ impl Default for EditorTabs {
             md_split_ratio: DEFAULT_SPLIT_RATIO,
             dragging_divider: None,
             drag_last_x: None,
+            tab_menu: None,
             confirm_close: None,
             confirm_close_all: false,
             ext_check_in_flight: false,
@@ -492,6 +525,97 @@ impl EditorTabs {
         }
     }
 
+    /// Serializes open file tabs for `ui.json` persistence.
+    pub fn saved_tabs(&self) -> Vec<crate::persist::SavedFileTab> {
+        self.tabs
+            .iter()
+            .map(|t| {
+                let md_mode = t
+                    .text_doc()
+                    .filter(|d| d.is_markdown)
+                    .map(|d| match d.md_mode {
+                        MdMode::Preview => "preview",
+                        MdMode::Split => "split",
+                        MdMode::Source => "source",
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                crate::persist::SavedFileTab {
+                    path: t.key.path.clone(),
+                    node: if t.key.node.is_local() {
+                        String::new()
+                    } else {
+                        t.key.node.as_str().to_string()
+                    },
+                    md_mode,
+                    preview: t.preview,
+                }
+            })
+            .collect()
+    }
+
+    /// Pins a preview tab so subsequent single-clicks open in a new preview tab instead.
+    pub fn pin_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.preview = false;
+        }
+    }
+
+    /// Moves tab `idx` left (`delta < 0`) or right (`delta > 0`) by one position.
+    pub fn move_tab(&mut self, idx: usize, delta: isize) {
+        let len = self.tabs.len();
+        if idx >= len || len <= 1 {
+            return;
+        }
+        let target = (idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        if target == idx {
+            return;
+        }
+        let tab = self.tabs.remove(idx);
+        self.tabs.insert(target, tab);
+        self.active = self.active.map(|a| {
+            if a == idx {
+                target
+            } else if idx < target && a > idx && a <= target {
+                a - 1
+            } else if target < idx && a >= target && a < idx {
+                a + 1
+            } else {
+                a
+            }
+        });
+        self.tab_menu = None;
+    }
+
+    /// Closes all unmodified tabs except `keep` (dirty tabs stay open to avoid data loss).
+    pub fn close_other_tabs(&mut self, keep: usize) {
+        if keep >= self.tabs.len() {
+            return;
+        }
+        let keep_key = self.tabs[keep].key.clone();
+        self.tabs.retain(|t| t.key == keep_key || t.is_dirty());
+        self.active = self.tabs.iter().position(|t| t.key == keep_key).or(Some(0));
+        self.tab_menu = None;
+        self.confirm_close = None;
+    }
+
+    /// Closes every unmodified tab.
+    pub fn close_saved_tabs(&mut self) {
+        let active_key = self.active_tab().map(|t| t.key.clone());
+        self.tabs.retain(OpenFileTab::is_dirty);
+        self.tab_menu = None;
+        self.confirm_close = None;
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.sidebar_open = true;
+            self.confirm_close_all = false;
+        } else {
+            self.active = active_key
+                .and_then(|k| self.tabs.iter().position(|t| t.key == k))
+                .or(Some(0));
+        }
+    }
+
     /// Removes tab `idx` and keeps `active` valid.
     pub fn remove_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
@@ -501,6 +625,7 @@ impl EditorTabs {
             doc.editor.lose_focus();
         }
         self.tabs.remove(idx);
+        self.tab_menu = None;
         self.confirm_close = None;
         if self.tabs.is_empty() {
             self.active = None;
@@ -542,6 +667,8 @@ pub enum EditorMsg {
         path: String,
         edit: bool,
     },
+    /// Opens `path` into the reusable preview tab (italic title); pins if already open.
+    OpenPreview(String),
     /// Opens `path` and jumps cursor to 0-based `(line, col)`.
     OpenAtLine {
         path: String,
@@ -551,6 +678,11 @@ pub enum EditorMsg {
     /// Explicitly opens `path` with the OS default application (or remote download).
     OpenExternal(String),
     SelectTab(usize),
+    PinTab(usize),
+    TabMenu(Option<usize>),
+    MoveTab(usize, isize),
+    CloseOtherTabs(usize),
+    CloseSavedTabs,
     CycleTab(isize),
     CloseTab(usize),
     ConfirmDiscard(usize),
@@ -606,6 +738,7 @@ pub enum EditorMsg {
     ShowGitDiff,
     CloseDiff,
     SetMdMode(MdMode),
+    CycleMdMode,
     SetOutline(bool),
     JumpToLine(usize),
     ToggleMdTask(Range<usize>),
@@ -627,6 +760,7 @@ impl App {
     pub(crate) fn handle_editor(&mut self, msg: EditorMsg) -> Task<Msg> {
         match msg {
             EditorMsg::Open { path, edit } => self.open_file_in_editor(path, edit),
+            EditorMsg::OpenPreview(path) => self.open_file_preview(path),
             EditorMsg::OpenAtLine { path, line, col } => {
                 self.open_file_at_line(path, line, col)
             }
@@ -636,9 +770,31 @@ impl App {
                     self.focus_files_workspace_tab();
                     self.files.editor.blur_active();
                     self.files.editor.active = Some(idx);
+                    self.files.editor.tab_menu = None;
                     self.files.editor.confirm_close = None;
                     return self.check_active_tab_external();
                 }
+                Task::none()
+            }
+            EditorMsg::PinTab(idx) => {
+                self.files.editor.pin_tab(idx);
+                self.files.editor.tab_menu = None;
+                Task::none()
+            }
+            EditorMsg::TabMenu(menu) => {
+                self.files.editor.tab_menu = menu;
+                Task::none()
+            }
+            EditorMsg::MoveTab(idx, delta) => {
+                self.files.editor.move_tab(idx, delta);
+                Task::none()
+            }
+            EditorMsg::CloseOtherTabs(keep) => {
+                self.files.editor.close_other_tabs(keep);
+                Task::none()
+            }
+            EditorMsg::CloseSavedTabs => {
+                self.files.editor.close_saved_tabs();
                 Task::none()
             }
             EditorMsg::CycleTab(delta) => {
@@ -737,8 +893,17 @@ impl App {
                         size,
                         can_write,
                     }) => {
-                        let mut doc =
-                            TextDoc::new(&key.path, &text, mtime_ms, size, edit, can_write);
+                        let forced_md = self.files.editor.tabs[idx].restored_md_mode.take();
+                        let mut doc = TextDoc::new(TextDocInit {
+                            path: &key.path,
+                            text: &text,
+                            mtime_ms,
+                            size,
+                            edit,
+                            can_write,
+                            prefs: &self.prefs.editor,
+                            forced_md_mode: forced_md,
+                        });
                         doc.editor
                             .set_reveal_in_file_manager_enabled(key.node.is_local());
                         if !doc.is_markdown || edit {
@@ -910,6 +1075,15 @@ impl App {
                         doc.refresh_diagnostics(&path);
                         need_md_images = doc.sync_markdown_preview();
                     }
+                }
+                if self
+                    .files
+                    .editor
+                    .tabs
+                    .get(idx)
+                    .is_some_and(OpenFileTab::is_dirty)
+                {
+                    self.files.editor.tabs[idx].preview = false;
                 }
                 if need_md_images {
                     tasks.push(self.request_md_images(idx));
@@ -1130,6 +1304,23 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            EditorMsg::CycleMdMode => {
+                let next = self
+                    .files
+                    .editor
+                    .active_tab()
+                    .and_then(OpenFileTab::text_doc)
+                    .filter(|d| d.is_markdown)
+                    .map(|d| match d.md_mode {
+                        MdMode::Preview => MdMode::Split,
+                        MdMode::Split => MdMode::Source,
+                        MdMode::Source => MdMode::Preview,
+                    });
+                match next {
+                    Some(m) => self.handle_editor(EditorMsg::SetMdMode(m)),
+                    None => Task::none(),
+                }
             }
             EditorMsg::SetOutline(open) => {
                 if let Some(doc) = self
@@ -1403,6 +1594,67 @@ impl App {
         }
     }
 
+    /// Applies live [`crate::persist::EditorPrefs`] changes to every open `CodeEditor` tab.
+    pub(crate) fn apply_editor_prefs(&mut self) {
+        for tab in &mut self.files.editor.tabs {
+            if let TabBody::Text(doc) = &mut tab.body {
+                doc.apply_prefs(&self.prefs.editor);
+            }
+        }
+    }
+
+    /// Restores previously open file tabs from `ui.json` without hijacking the active screen.
+    pub(crate) fn restore_file_tabs(
+        &mut self,
+        saved: &[crate::persist::SavedFileTab],
+        active: usize,
+    ) -> Task<Msg> {
+        let mut tasks = Vec::new();
+        for item in saved.iter().take(MAX_OPEN_TABS) {
+            let node = if item.node.is_empty() {
+                NodeId::local()
+            } else {
+                NodeId::new(&item.node)
+            };
+            if node.is_local() && !std::path::Path::new(&item.path).is_file() {
+                continue;
+            }
+            let key = FileTabKey {
+                node,
+                path: item.path.clone(),
+            };
+            if self.files.editor.find_tab(&key).is_some() {
+                continue;
+            }
+            let gen = self.files.editor.alloc_gen();
+            let name = std::path::Path::new(&item.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.clone());
+            let restored_md_mode = match item.md_mode.as_str() {
+                "preview" => Some(MdMode::Preview),
+                "split" => Some(MdMode::Split),
+                "source" => Some(MdMode::Source),
+                _ => None,
+            };
+            let edit = matches!(restored_md_mode, Some(MdMode::Split | MdMode::Source));
+            self.files.editor.tabs.push(OpenFileTab {
+                key: key.clone(),
+                name,
+                gen,
+                body: TabBody::Loading,
+                preview: item.preview,
+                restored_md_mode,
+                pending_jump: None,
+            });
+            tasks.push(self.fetch_file_for_tab(key, gen, edit));
+        }
+        if !self.files.editor.tabs.is_empty() {
+            self.files.editor.active = Some(active.min(self.files.editor.tabs.len() - 1));
+        }
+        Task::batch(tasks)
+    }
+
     pub(crate) fn open_file_in_editor(&mut self, path: String, edit: bool) -> Task<Msg> {
         self.focus_files_workspace_tab();
         let key = FileTabKey {
@@ -1411,6 +1663,7 @@ impl App {
         };
         if let Some(existing) = self.files.editor.find_tab(&key) {
             self.files.editor.blur_active();
+            self.files.editor.tabs[existing].preview = false;
             self.files.editor.active = Some(existing);
             if edit {
                 if let TabBody::Text(doc) = &mut self.files.editor.tabs[existing].body {
@@ -1434,10 +1687,64 @@ impl App {
             name,
             gen,
             body: TabBody::Loading,
+            preview: false,
+            restored_md_mode: None,
             pending_jump: None,
         });
         self.files.editor.active = Some(self.files.editor.tabs.len() - 1);
         self.fetch_file_for_tab(key, gen, edit)
+    }
+
+    /// Opens `path` into the single reusable preview tab (italic title); if already open,
+    /// activates that tab without duplicating it.
+    pub(crate) fn open_file_preview(&mut self, path: String) -> Task<Msg> {
+        self.focus_files_workspace_tab();
+        let key = FileTabKey {
+            node: self.files.node.clone(),
+            path: path.clone(),
+        };
+        if let Some(existing) = self.files.editor.find_tab(&key) {
+            self.files.editor.blur_active();
+            self.files.editor.active = Some(existing);
+            return self.check_active_tab_external();
+        }
+        self.files.editor.blur_active();
+        let gen = self.files.editor.alloc_gen();
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        if let Some(prev_idx) = self
+            .files
+            .editor
+            .tabs
+            .iter()
+            .position(|t| t.preview && !t.is_dirty())
+        {
+            self.files.editor.tabs[prev_idx] = OpenFileTab {
+                key: key.clone(),
+                name,
+                gen,
+                body: TabBody::Loading,
+                preview: true,
+                restored_md_mode: None,
+                pending_jump: None,
+            };
+            self.files.editor.active = Some(prev_idx);
+        } else {
+            self.files.editor.evict_if_full();
+            self.files.editor.tabs.push(OpenFileTab {
+                key: key.clone(),
+                name,
+                gen,
+                body: TabBody::Loading,
+                preview: true,
+                restored_md_mode: None,
+                pending_jump: None,
+            });
+            self.files.editor.active = Some(self.files.editor.tabs.len() - 1);
+        }
+        self.fetch_file_for_tab(key, gen, false)
     }
 
     /// Opens `path` (or activates its existing tab) and jumps the cursor to 0-based `(line, col)`.
@@ -1784,6 +2091,20 @@ fn read_capped(d: &Daemon, path: &str, max_bytes: u64) -> anyhow::Result<Option<
         }
         Ok(Some(buf))
     })
+}
+
+fn apply_prefs_to_editor(editor: &mut CodeEditor, prefs: &crate::persist::EditorPrefs) {
+    editor.set_font_size(prefs.font_size.clamp(11.0, 22.0), true);
+    let indent = match prefs.indent.as_str() {
+        "spaces_2" => IndentStyle::Spaces(2),
+        "tabs" => IndentStyle::Tab,
+        _ => IndentStyle::Spaces(4),
+    };
+    editor.set_indent_style(indent);
+    editor.set_show_whitespace(prefs.show_whitespace);
+    editor.set_show_indent_guides(prefs.indent_guides);
+    editor.set_sticky_scroll_enabled(prefs.sticky_scroll);
+    editor.set_bracket_pair_colorization_enabled(prefs.rainbow_brackets);
 }
 
 fn decode_full_image(raw: &[u8]) -> Option<(ImageHandle, u32, u32)> {

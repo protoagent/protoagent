@@ -133,6 +133,18 @@ impl App {
                 if self.files.model.view == ViewMode::Columns {
                     return self.request_selected_preview();
                 }
+                // VS Code ergonomics: while editor tabs are open, single-clicking a regular file
+                // in the Explorer sidebar opens it in the reusable preview tab (italic title).
+                if self.files.editor.has_tabs() && !self.shift_held && !self.cmd_held {
+                    let is_file = self
+                        .files
+                        .model
+                        .find_entry(&path)
+                        .is_some_and(|e| !e.is_dir_like());
+                    if is_file {
+                        return self.open_file_preview(path);
+                    }
+                }
                 Task::none()
             }
             FilesMsg::Step(delta) => {

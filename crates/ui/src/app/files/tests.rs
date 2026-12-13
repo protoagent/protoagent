@@ -406,3 +406,54 @@ fn project_quick_open_and_global_search_jump_to_line() {
     let (ln, col) = tab.text_doc().unwrap().editor.cursor_position();
     assert_eq!((ln, col), (2, 4));
 }
+
+#[test]
+fn preview_tab_replaces_and_pins_and_tab_ergonomics_and_prefs_persist() {
+    let mut app = App::default();
+
+    // Opening in preview creates one preview tab; next preview replaces it
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenPreview("/p/a.rs".into())));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert!(app.files.editor.tabs[0].preview);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenPreview("/p/b.rs".into())));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.tabs[0].key.path, "/p/b.rs");
+    assert!(app.files.editor.tabs[0].preview);
+
+    // Pinning keeps it so the next preview opens a second tab
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::PinTab(0)));
+    assert!(!app.files.editor.tabs[0].preview);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenPreview("/p/c.rs".into())));
+    assert_eq!(app.files.editor.tabs.len(), 2);
+
+    // MoveTab reorders tabs and tracks active index
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::MoveTab(1, -1)));
+    assert_eq!(app.files.editor.tabs[0].key.path, "/p/c.rs");
+    assert_eq!(app.files.editor.active, Some(0));
+
+    // CloseOtherTabs keeps only target (and any dirty tabs)
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseOtherTabs(0)));
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.tabs[0].key.path, "/p/c.rs");
+
+    // EditorPrefs round-trip through ui_state and apply live to open CodeEditor
+    load_text_tab(&mut app, "/p/d.rs", "fn d() {}\n", false);
+    let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorFont(15.5)));
+    let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorIndent(
+        "spaces_2".into(),
+    )));
+    let _ = app.update(Msg::Pref(
+        crate::persist::PrefMsg::ToggleEditorStickyScroll,
+    ));
+    let doc = app.files.editor.active_tab().unwrap().text_doc().unwrap();
+    assert!((doc.editor.font_size() - 15.5).abs() < 0.05);
+    assert_eq!(
+        doc.editor.indent_style(),
+        iced_code_editor::IndentStyle::Spaces(2)
+    );
+    assert!(doc.editor.sticky_scroll_enabled());
+
+    let ui = app.ui_state();
+    assert_eq!(ui.files_tabs.len(), 2);
+    assert_eq!(ui.prefs.editor.indent, "spaces_2");
+}

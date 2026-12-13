@@ -25,6 +25,7 @@ impl App {
         };
         files.model.show_hidden = ui.files_hidden;
         files.editor.sidebar_w = ui.files_sidebar_w.clamp(180.0, 520.0);
+        files.editor.md_split_ratio = ui.files_md_split.clamp(0.25, 0.75);
         App {
             layout: app::Layout {
                 rail_open: ui.rail_open,
@@ -104,6 +105,9 @@ impl App {
             .to_string(),
             files_hidden: self.files.model.show_hidden,
             files_sidebar_w: self.files.editor.sidebar_w,
+            files_md_split: self.files.editor.md_split_ratio,
+            files_tabs: self.files.editor.saved_tabs(),
+            files_active_tab: self.files.editor.active.unwrap_or(0),
             order: (self.rail.order.iter())
                 .filter(|(k, _)| k.node.is_local())
                 .map(|(k, ids)| (k.path.clone(), ids.clone()))
@@ -204,6 +208,9 @@ impl App {
                     .map(|t| (t.project.clone(), t.session.clone()));
             }
             _ => {}
+        }
+        if !ui.files_tabs.is_empty() {
+            tasks.push(self.restore_file_tabs(&ui.files_tabs, ui.files_active_tab));
         }
         tasks
     }

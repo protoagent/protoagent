@@ -17,6 +17,8 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Ctrl Shift F", "search across project files"),
     ("Ctrl G", "go to line in editor"),
     ("Shift Alt F", "format JSON / TOML in editor"),
+    ("Ctrl B / Ctrl Shift E", "toggle file explorer sidebar"),
+    ("Ctrl Shift M", "cycle Markdown Preview / Split / Source"),
     ("Ctrl W", "close active file tab in editor"),
 ];
 
@@ -415,21 +417,33 @@ impl App {
         // the file browser's tab, focused, owns navigation keys (unless its code editor owns them)
         let files_on = self.ws.focused_key().is_some_and(|k| k.is_files());
         if self.screen == Screen::Terminal && files_on && self.modal.is_none() {
+            let cmd = m.command() || m.control();
+            let is_ch = |ch: &str| {
+                [Some(&key), latin.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case(ch)))
+            };
+            if self.files.editor.has_tabs()
+                && ((cmd && !m.alt() && !m.shift() && is_ch("b"))
+                    || (cmd && m.shift() && !m.alt() && is_ch("e")))
+            {
+                return Task::done(Msg::Files(FilesMsg::Editor(
+                    crate::app::EditorMsg::ToggleSidebar,
+                )));
+            }
+            if self.files.editor.has_tabs() && cmd && m.shift() && !m.alt() && is_ch("m") {
+                return Task::done(Msg::Files(FilesMsg::Editor(
+                    crate::app::EditorMsg::CycleMdMode,
+                )));
+            }
             if self.files.editor.has_editor_focus() {
-                let cmd = m.command() || m.control();
-                if m.shift()
-                    && m.alt()
-                    && !cmd
-                    && [Some(&key), latin.as_ref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case("f")))
-                {
+                if m.shift() && m.alt() && !cmd && is_ch("f") {
                     return Task::done(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Format)));
                 }
                 if cmd && !m.alt() && !m.shift() {
                     match &key {
-                        Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                        _ if is_ch("w") => {
                             if let Some(idx) = self.files.editor.active {
                                 return Task::done(Msg::Files(FilesMsg::Editor(
                                     crate::app::EditorMsg::CloseTab(idx),
