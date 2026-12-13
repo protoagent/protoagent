@@ -1,0 +1,411 @@
+use super::*;
+
+/// Stream-json split across reads becomes feed items; terminal text and a reset leave
+/// nothing behind.
+#[test]
+fn output_lines_fold_into_the_feed() {
+    use protoagent_core::feed::Item;
+    let shared = Mutex::new(TermShared::new(80, 24));
+    let items = || {
+        shared
+            .lock()
+            .unwrap()
+            .feed
+            .lock()
+            .unwrap()
+            .feed()
+            .items
+            .clone()
+    };
+    feed_chunks(
+        &shared,
+        b"\x1b[1mprompt\r\n{\"type\":\"user\",\"message\":{\"con",
+    );
+    assert!(items().is_empty(), "half a line waits");
+    feed_chunks(&shared, b"tent\":\"hi\"}}\n");
+    assert!(matches!(&items()[..], [Item::User { text, .. }] if text == "hi"));
+    shared.lock().unwrap().reset();
+    assert!(items().is_empty());
+    // a terminal pane keeps no feed; a feed pane feeds no grid
+    shared.lock().unwrap().feed_view = Some(false);
+    feed_chunks(
+        &shared,
+        b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+    );
+    assert!(items().is_empty());
+    shared.lock().unwrap().feed_view = Some(true);
+    let gen = shared.lock().unwrap().gen;
+    feed_chunks(
+        &shared,
+        b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+    );
+    assert_eq!(items().len(), 1);
+    assert_eq!(shared.lock().unwrap().gen, gen, "the grid saw nothing");
+}
+
+#[test]
+fn metrics_at_13px_match_the_old_constants() {
+    assert_eq!(letter_spacing_at(13.0), 0.5);
+    assert_eq!(cell_w_at(13.0), 13.0 * 0.6 + 0.5);
+    assert_eq!(cell_h_at(13.0), 17.5);
+    assert_eq!(font_size(), FONT_DEFAULT);
+}
+
+/// Starvation itself is timing: `relock` vs `feed_chunks` in `gpu::frame_lock_bench` shows it.
+#[test]
+fn feed_chunks_feeds_all_in_one_lock_per_chunk() {
+    let shared = Mutex::new(TermShared::new(80, 24));
+    let gen = shared.lock().unwrap().gen;
+    feed_chunks(&shared, &vec![b'x'; 2 * FEED_CHUNK + 1]);
+    assert_eq!(shared.lock().unwrap().gen, gen.wrapping_add(3));
+}
+
+/// A finished mouse selection carries its text (copy on select); a bare click carries none.
+#[test]
+fn released_selection_carries_its_text() {
+    let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+    shared.lock().unwrap().feed(b"see https://example.com/x ok");
+    let w = TerminalWidget {
+        shared,
+        ctrl_scroll: 3,
+        mouse_mods: keyboard::Modifiers::CTRL,
+    };
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+    let mut send = |ev: mouse::Event, col: f32| {
+        let at = Cursor::Available(Point::new(col * cell_w(), cell_h() * 0.5));
+        w.handle::<TermWidgetMsg>(&mut st, Event::Mouse(ev), bounds, at)
+            .1
+    };
+    let moved = mouse::Event::CursorMoved {
+        position: Point::ORIGIN,
+    };
+
+    send(mouse::Event::ButtonPressed(Button::Left), 1.1);
+    assert!(matches!(
+        send(mouse::Event::ButtonReleased(Button::Left), 1.1),
+        Some(TermWidgetMsg::Changed)
+    ));
+
+    send(mouse::Event::ButtonPressed(Button::Left), 4.1);
+    send(moved, 8.9);
+    match send(mouse::Event::ButtonReleased(Button::Left), 8.9) {
+        Some(TermWidgetMsg::Selected(text)) => assert_eq!(text, "https"),
+        m => panic!("expected Selected, got {m:?}"),
+    }
+}
+
+/// A selection dragged above the pane scrolls the history and grows to the edge row;
+/// back inside, the scroll stops.
+#[test]
+fn selection_dragged_out_autoscrolls() {
+    let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+    shared
+        .lock()
+        .unwrap()
+        .feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj");
+    let w = TerminalWidget {
+        shared: shared.clone(),
+        ctrl_scroll: 3,
+        mouse_mods: keyboard::Modifiers::CTRL,
+    };
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::new(0.0, 100.0), Size::new(1000.0, 3.0 * cell_h()));
+    let mut send = |ev: Event, y: f32| {
+        let at = Cursor::Available(Point::new(0.1 * cell_w(), y));
+        canvas::Program::<TermWidgetMsg>::update(&w, &mut st, &ev, bounds, at)
+    };
+    let moved = Event::Mouse(mouse::Event::CursorMoved {
+        position: Point::ORIGIN,
+    });
+    let redraw = |t: Instant| Event::Window(iced::window::Event::RedrawRequested(t));
+    let offset = || shared.lock().unwrap().term.grid().display_offset();
+
+    // press on the last row, drag above the pane
+    let bottom = 100.0 + 2.5 * cell_h();
+    send(
+        Event::Mouse(mouse::Event::ButtonPressed(Button::Left)),
+        bottom,
+    );
+    send(moved.clone(), 50.0);
+    let t = Instant::now();
+    assert!(send(redraw(t), 50.0).is_some());
+    assert!(offset() > 0, "scrolled into the history");
+    // the next step waits for its time
+    let before = offset();
+    send(redraw(t + Duration::from_millis(10)), 50.0);
+    assert_eq!(offset(), before);
+    send(redraw(t + Duration::from_millis(60)), 50.0);
+    assert!(offset() > before);
+    // back inside: no scroll
+    send(moved.clone(), 110.0);
+    let before = offset();
+    assert!(send(redraw(t + Duration::from_millis(200)), 110.0).is_none());
+    assert_eq!(offset(), before);
+    send(moved, 50.0);
+    send(redraw(t + Duration::from_millis(300)), 50.0);
+    let text = shared.lock().unwrap().selection_text().unwrap();
+    // from the top of the history to the pressed cell's left side
+    assert_eq!(text, "a\nb\nc\nd\ne\nf\ng\nh\ni");
+}
+
+/// Moves within one cell and link-hover changes do not rebuild the grid frame (`gen`).
+#[test]
+fn hover_and_same_cell_moves_keep_gen() {
+    let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+    shared.lock().unwrap().feed(b"see https://example.com/x ok");
+    let w = TerminalWidget {
+        shared: shared.clone(),
+        ctrl_scroll: 3,
+        mouse_mods: keyboard::Modifiers::CTRL,
+    };
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+    let at = |col: f32| Cursor::Available(Point::new(col * cell_w(), cell_h() * 0.5));
+    let gen = || shared.lock().unwrap().gen;
+    let send = |st: &mut WidgetState, ev: Event, col: f32| {
+        w.handle::<TermWidgetMsg>(st, ev, bounds, at(col)).1
+    };
+    let moved = || {
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        })
+    };
+
+    // selection: a move inside the cell changes nothing, the next cell does
+    send(
+        &mut st,
+        Event::Mouse(mouse::Event::ButtonPressed(Button::Left)),
+        1.1,
+    );
+    let g = gen();
+    assert!(send(&mut st, moved(), 1.2).is_none());
+    assert_eq!(gen(), g, "same cell, same side");
+    assert!(matches!(
+        send(&mut st, moved(), 2.1),
+        Some(TermWidgetMsg::Changed)
+    ));
+    assert_ne!(gen(), g, "the selection grew");
+    send(
+        &mut st,
+        Event::Mouse(mouse::Event::ButtonReleased(Button::Left)),
+        2.1,
+    );
+
+    // Ctrl over a link: highlighted and cleared with a redraw, but no new frame
+    send(
+        &mut st,
+        Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+        0.0,
+    );
+    let g = gen();
+    assert!(matches!(
+        send(&mut st, moved(), 6.0),
+        Some(TermWidgetMsg::Changed)
+    ));
+    assert!(shared.lock().unwrap().hover_link.is_some());
+    let up = Event::Keyboard(keyboard::Event::ModifiersChanged(
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(matches!(
+        send(&mut st, up, 6.0),
+        Some(TermWidgetMsg::Changed)
+    ));
+    assert!(shared.lock().unwrap().hover_link.is_none());
+    assert_eq!(gen(), g, "hover lives in the overlay");
+
+    // the wheel down at the bottom of the history moves nothing: no message, no frame (#376)
+    let down = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    assert!(send(&mut st, down, 1.0).is_none());
+    assert_eq!(gen(), g);
+    // a move outside the pane is not this pane's
+    let away = Cursor::Available(Point::new(-5.0, -5.0));
+    let (status, m) = w.handle::<TermWidgetMsg>(&mut st, moved(), bounds, away);
+    assert!(matches!(status, Status::Ignored) && m.is_none());
+}
+
+/// A link opens with the configured modifier, not with the preset's Ctrl.
+#[test]
+fn link_click_uses_the_configured_modifier() {
+    let shared = Arc::new(Mutex::new(TermShared::new(20, 3)));
+    shared.lock().unwrap().feed(b"see https://example.com/x ok");
+    let w = TerminalWidget {
+        shared,
+        ctrl_scroll: 3,
+        mouse_mods: keyboard::Modifiers::ALT,
+    };
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+    let at = Cursor::Available(Point::new(6.0 * cell_w(), cell_h() * 0.5));
+    let mut click = |m: keyboard::Modifiers| {
+        let mods = Event::Keyboard(keyboard::Event::ModifiersChanged(m));
+        w.handle::<TermWidgetMsg>(&mut st, mods, bounds, at);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(Button::Left));
+        let got = w.handle::<TermWidgetMsg>(&mut st, press, bounds, at).1;
+        let release = Event::Mouse(mouse::Event::ButtonReleased(Button::Left));
+        w.handle::<TermWidgetMsg>(&mut st, release, bounds, at);
+        got
+    };
+    assert!(!matches!(
+        click(keyboard::Modifiers::CTRL),
+        Some(TermWidgetMsg::OpenUrl(_))
+    ));
+    assert!(matches!(
+        click(keyboard::Modifiers::ALT),
+        Some(TermWidgetMsg::OpenUrl(u)) if u == "https://example.com/x"
+    ));
+}
+
+/// One `true` per real resize: a pane whose worker cannot take `pending_pty` (Backoff)
+/// no longer queues a Wake on every layout (#332).
+#[test]
+fn fit_reports_only_a_size_change() {
+    let mut s = TermShared::new(10, 4);
+    let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+    assert!(s.fit(w, h));
+    assert!(!s.fit(w, h), "same size again");
+    assert!(s.pending_pty.is_some(), "still pending for the worker");
+    assert!(!s.fit(10.0, 10.0), "a crumb layout is ignored");
+}
+
+/// The grid follows the PTY whoever resized it, and the pane keeps the size it wants: a
+/// later layout at the same size does not fight the other client, typing does.
+#[test]
+fn grid_follows_the_pty_size() {
+    let mut s = TermShared::new(10, 4);
+    let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+    assert!(s.fit(w, h));
+    let want = s.want();
+    assert_eq!((s.cols() as u16, s.rows() as u16), want);
+    assert_eq!(s.reclaim(), None);
+    s.set_pty(100, 30);
+    assert_eq!((s.cols(), s.rows()), (100, 30));
+    assert!(!s.fit(w, h), "the pane's own size did not change");
+    assert_eq!(s.reclaim(), Some(want));
+    assert_eq!(
+        s.crop(),
+        30 - usize::from(want.1),
+        "a taller PTY shows its bottom"
+    );
+    s.set_pty(want.0, want.1);
+    assert_eq!(s.reclaim(), None);
+    assert_eq!(s.crop(), 0);
+}
+
+#[test]
+fn reset_keeps_pane_state() {
+    let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+    let mut s = TermShared::new(10, 3);
+    s.feed(b"X");
+    (s.focused, s.visible, s.pending_pty) = (false, false, Some((12, 4)));
+    let gen = s.gen;
+    s.reset();
+    assert_eq!(cell(&s), ' ');
+    assert_ne!(s.gen, gen);
+    assert_eq!(
+        (s.focused, s.visible, s.pending_pty),
+        (false, false, Some((12, 4)))
+    );
+    assert_eq!((s.cols(), s.rows()), (10, 3));
+}
+
+#[test]
+fn xterm_256_palette() {
+    let rgb = |c: Color| {
+        (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        )
+    };
+    assert_eq!(rgb(indexed_color(16)), (0, 0, 0));
+    assert_eq!(rgb(indexed_color(21)), (0, 0, 255));
+    assert_eq!(rgb(indexed_color(196)), (255, 0, 0));
+    assert_eq!(rgb(indexed_color(231)), (255, 255, 255));
+    assert_eq!(rgb(indexed_color(232)), (8, 8, 8));
+}
+
+#[test]
+fn links_in_row_map_to_columns() {
+    let mut t = TermShared::new(80, 5);
+    t.feed("см. https://github.com/o/r/pull/7, ок".as_bytes());
+    let l = t.link_at(0, 10).expect("ссылка под колонкой 10");
+    assert_eq!(l.url, "https://github.com/o/r/pull/7");
+    assert_eq!(l.segments, vec![(0, 4, 4 + l.url.len())]);
+    assert!(t.link_at(0, 1).is_none());
+}
+
+#[test]
+fn wrapped_link_is_whole() {
+    // 20 колонок: ссылка переносится на вторую строку
+    let mut t = TermShared::new(20, 5);
+    t.feed(b"go https://example.com/a/very/long ok");
+    let l = t.link_at(1, 2).expect("клик по второй половине");
+    assert_eq!(l.url, "https://example.com/a/very/long");
+    assert_eq!(l.segments.len(), 2);
+    assert_eq!(t.link_at(0, 5).map(|l| l.url), Some(l.url));
+}
+
+#[test]
+fn synchronized_update_is_applied_whole() {
+    let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+    let mut s = TermShared::new(10, 3);
+    s.feed(b"\x1b[?2026hX");
+    assert_eq!(cell(&s), ' ', "half-drawn frame must not show");
+    assert!(s.sync_deadline().is_some());
+    s.feed(b"\x1b[?2026l");
+    assert_eq!(cell(&s), 'X');
+    // no ESU: shown once the deadline passes
+    s.feed(b"\x1b[?2026h\rY");
+    assert_eq!(cell(&s), 'X');
+    std::thread::sleep(Duration::from_millis(160));
+    assert!(s.expire_sync());
+    assert_eq!(cell(&s), 'Y');
+    // BSU/ESU split across PTY chunks (the worker feeds `FEED_CHUNK` = 128 KiB pieces): state carries over
+    for chunk in [&b"\x1b[?20"[..], b"26h\rZ", b"\x1b[?2", b"026"] {
+        s.feed(chunk);
+        assert_eq!(cell(&s), 'Y');
+    }
+    s.feed(b"l");
+    assert_eq!(cell(&s), 'Z');
+}
+
+#[test]
+fn kitty_keyboard_flags_reach_the_key_encoder() {
+    let mut s = TermShared::new(10, 3);
+    s.feed(b"\x1b[?1h\x1b[>1u");
+    assert_eq!(
+        s.key_mode(),
+        input::KeyMode {
+            app_cursor: true,
+            kitty: input::KITTY_DISAMBIGUATE
+        }
+    );
+    s.feed(b"\x1b[<u");
+    assert_eq!(s.key_mode().kitty, 0);
+}
+
+#[test]
+fn selection_copies_text() {
+    let mut t = TermShared::new(40, 5);
+    t.feed(b"hello world");
+    let p = |c| GPoint::new(Line(0), Column(c));
+    let mut sel = Selection::new(SelectionType::Simple, p(0), Side::Left);
+    sel.update(p(4), Side::Right);
+    t.term.selection = Some(sel);
+    assert_eq!(t.selection_text().as_deref(), Some("hello"));
+}
+
+#[test]
+fn mouse_reports() {
+    let sgr = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+    let none = keyboard::Modifiers::empty();
+    assert_eq!(mouse_report(sgr, 0, 4, 2, true, none), b"\x1b[<0;5;3M");
+    assert_eq!(mouse_report(sgr, 0, 4, 2, false, none), b"\x1b[<0;5;3m");
+    assert_eq!(
+        mouse_report(TermMode::MOUSE_REPORT_CLICK, 0, 0, 0, true, none),
+        vec![0x1b, b'[', b'M', 32, 33, 33]
+    );
+}
