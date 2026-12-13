@@ -16,6 +16,7 @@ const OTHER_KEYS: &[(&str, &str)] = &[
     ("Ctrl F / H", "find / replace in editor"),
     ("Ctrl Shift F", "search across project files"),
     ("Ctrl G", "go to line in editor"),
+    ("Shift Alt F", "format JSON / TOML in editor"),
     ("Ctrl W", "close active file tab in editor"),
 ];
 
@@ -416,6 +417,16 @@ impl App {
         if self.screen == Screen::Terminal && files_on && self.modal.is_none() {
             if self.files.editor.has_editor_focus() {
                 let cmd = m.command() || m.control();
+                if m.shift()
+                    && m.alt()
+                    && !cmd
+                    && [Some(&key), latin.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case("f")))
+                {
+                    return Task::done(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Format)));
+                }
                 if cmd && !m.alt() && !m.shift() {
                     match &key {
                         Key::Character(c) if c.eq_ignore_ascii_case("w") => {

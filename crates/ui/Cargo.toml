@@ -27,6 +27,8 @@ pulldown-cmark = { version = "0.12", default-features = false }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 toml = { workspace = true }
+toml_edit = "0.22"
+yaml-rust = "0.4"
 # site icons of link artifacts: ICO and PNG; already in the tree through iced
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 swash = "0.2"

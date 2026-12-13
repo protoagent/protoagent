@@ -277,6 +277,15 @@ fn file_toolbar<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'a> {
         }
         let code_visible = !doc.is_markdown || doc.md_mode != MdMode::Preview;
         if code_visible {
+            if crate::app::can_format_config(&tab.key.path) {
+                right = right.push(btn(
+                    "Format",
+                    Kind::Quiet,
+                    false,
+                    None,
+                    Msg::Files(FilesMsg::Editor(EditorMsg::Format)),
+                ));
+            }
             right = right.push(icon_btn_s(
                 ICON_SEARCH,
                 Kind::Quiet,

@@ -1,24 +1,231 @@
-//! Real-time syntax validation for configuration files (JSON, TOML, YAML), producing
-//! [`iced_code_editor::Diagnostic`] spans with exact line and column positions.
+//! Real-time syntax validation and formatting for configuration files (JSON, JSONC, TOML, YAML),
+//! producing [`iced_code_editor::Diagnostic`] spans with exact line and column positions.
 
 use iced_code_editor::{Diagnostic, DiagnosticSeverity, LspPosition, LspRange};
+
+/// Whether `path` supports built-in document formatting (`Shift+Alt+F`).
+pub fn can_format_config(path: &str) -> bool {
+    let ext = ext_lower(path);
+    (ext == "json" && !is_jsonc_path(path)) || ext == "toml"
+}
+
+/// Formats a JSON or TOML configuration document.
+/// Returns `None` when `path` is not a formattable config type.
+pub fn format_config(path: &str, text: &str) -> Option<Result<String, String>> {
+    let ext = ext_lower(path);
+    if ext == "json" && !is_jsonc_path(path) {
+        if text.trim().is_empty() {
+            return Some(Ok(String::new()));
+        }
+        return Some(
+            serde_json::from_str::<serde_json::Value>(text)
+                .and_then(|v| serde_json::to_string_pretty(&v))
+                .map(|mut s| {
+                    if !s.ends_with('\n') {
+                        s.push('\n');
+                    }
+                    s
+                })
+                .map_err(|e| e.to_string()),
+        );
+    }
+    if ext == "toml" {
+        return Some(
+            text.parse::<toml_edit::DocumentMut>()
+                .map(|mut doc| {
+                    format_toml_table(doc.as_table_mut());
+                    let mut out: String = doc
+                        .to_string()
+                        .lines()
+                        .map(str::trim_end)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out
+                })
+                .map_err(|e| e.message().to_string()),
+        );
+    }
+    None
+}
+
+fn format_toml_table(table: &mut toml_edit::Table) {
+    table.fmt();
+    for (mut key, item) in table.iter_mut() {
+        if key.leaf_decor().suffix().and_then(|s| s.as_str()).is_none_or(|s| s.is_empty()) {
+            key.leaf_decor_mut().set_suffix(" ");
+        }
+        match item {
+            toml_edit::Item::Table(sub) => format_toml_table(sub),
+            toml_edit::Item::ArrayOfTables(arr) => {
+                for sub in arr.iter_mut() {
+                    format_toml_table(sub);
+                }
+            }
+            toml_edit::Item::Value(v) => {
+                if v.decor().prefix().and_then(|s| s.as_str()).is_none_or(|s| s.is_empty()) {
+                    v.decor_mut().set_prefix(" ");
+                }
+            }
+            toml_edit::Item::None => {}
+        }
+    }
+}
 
 /// Validates `text` according to `path`'s extension / syntax token.
 /// Returns an empty vector for non-config files or valid documents.
 pub fn validate_config(path: &str, text: &str) -> Vec<Diagnostic> {
-    let ext = std::path::Path::new(path)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = ext_lower(path);
     match ext.as_str() {
-        "json" => validate_json(text),
+        "jsonc" => validate_jsonc(text),
+        "json" if is_jsonc_path(path) => validate_jsonc(text),
+        "json" => validate_json(text, "json"),
         "toml" => validate_toml(text),
         "yaml" | "yml" => validate_yaml(text),
         _ => Vec::new(),
     }
 }
 
-fn validate_json(text: &str) -> Vec<Diagnostic> {
+fn ext_lower(path: &str) -> String {
+    std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Common config filenames that allow JSON with comments and trailing commas.
+pub fn is_jsonc_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if p.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonc"))
+    {
+        return true;
+    }
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        name.as_str(),
+        "tsconfig.json" | "jsconfig.json" | "devcontainer.json" | "biome.json"
+    ) || name.starts_with("tsconfig.") && name.ends_with(".json")
+    {
+        return true;
+    }
+    path.contains("/.vscode/") || path.contains("/.zed/")
+}
+
+fn validate_jsonc(text: &str) -> Vec<Diagnostic> {
+    let stripped = strip_jsonc_preserving_layout(text);
+    validate_json(&stripped, "jsonc")
+}
+
+/// Strips `//` and `/* ... */` comments and trailing commas before `]` / `}` while preserving
+/// newlines and character columns so `serde_json` error locations map 1:1 back to the original.
+fn strip_jsonc_preserving_layout(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                } else {
+                    out.push(b' ');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+
+    // Blank trailing commas before `]` or `}` outside strings.
+    let mut in_str = false;
+    let mut esc = false;
+    for idx in 0..out.len() {
+        let b = out[idx];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            continue;
+        }
+        if b == b',' {
+            let prev_non_ws = out[..idx]
+                .iter()
+                .rev()
+                .copied()
+                .find(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
+            let next_non_ws = out[idx + 1..]
+                .iter()
+                .copied()
+                .find(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
+            if matches!(next_non_ws, Some(b']' | b'}'))
+                && !matches!(prev_non_ws, Some(b':' | b',' | b'[' | b'{'))
+            {
+                out[idx] = b' ';
+            }
+        }
+    }
+
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+fn validate_json(text: &str, source: &str) -> Vec<Diagnostic> {
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -41,7 +248,7 @@ fn validate_json(text: &str) -> Vec<Diagnostic> {
                 },
                 severity: DiagnosticSeverity::Error,
                 message: err.to_string(),
-                source: Some("json".to_string()),
+                source: Some(source.to_string()),
             }]
         }
     }
@@ -74,29 +281,47 @@ fn validate_toml(text: &str) -> Vec<Diagnostic> {
     }
 }
 
-/// Lightweight structural YAML validator (tabs in indentation, unclosed quotes, unbalanced
-/// flow delimiters `[`/`]` and `{`/`}`) without pulling an extra YAML parser dependency.
+/// Real YAML validation powered by `yaml_rust::YamlLoader` (reporting exact line/column markers),
+/// plus an explicit leading-tab indentation check outside literal/folded block scalars.
 fn validate_yaml(text: &str) -> Vec<Diagnostic> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    if let Err(err) = yaml_rust::YamlLoader::load_from_str(text) {
+        let marker = err.marker();
+        let line = marker.line().saturating_sub(1) as u32;
+        let col = marker.col() as u32;
+        let end_col = line_end_col(text, line as usize).max(col.saturating_add(1));
+        return vec![Diagnostic {
+            range: LspRange {
+                start: LspPosition {
+                    line,
+                    character: col,
+                },
+                end: LspPosition {
+                    line,
+                    character: end_col,
+                },
+            },
+            severity: DiagnosticSeverity::Error,
+            message: err.to_string(),
+            source: Some("yaml".to_string()),
+        }];
+    }
     let mut diags = Vec::new();
     let mut in_block_scalar_indent: Option<usize> = None;
-
     for (line_idx, raw_line) in text.lines().enumerate() {
         let trimmed = raw_line.trim();
         let indent = raw_line.chars().take_while(|c| *c == ' ').count();
-
-        // Skip lines inside literal/folded block scalars (`|` or `>`).
         if let Some(base_indent) = in_block_scalar_indent {
             if trimmed.is_empty() || indent > base_indent {
                 continue;
             }
             in_block_scalar_indent = None;
         }
-
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-
-        // YAML forbids leading tabs for indentation.
         if let Some(tab_pos) = raw_line
             .chars()
             .take_while(|c| c.is_whitespace())
@@ -118,57 +343,6 @@ fn validate_yaml(text: &str) -> Vec<Diagnostic> {
                 source: Some("yaml".to_string()),
             });
         }
-
-        // Check unclosed quotes outside comments (UTF-8 safe: track previous char, not byte slice).
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        let mut quote_start = 0usize;
-        let mut prev_ch: Option<char> = None;
-        for (col, ch) in raw_line.chars().enumerate() {
-            if in_double {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
-            } else if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-            } else if ch == '#' && prev_ch.is_none_or(|p| p == ' ') {
-                break;
-            } else if ch == '"' {
-                in_double = true;
-                quote_start = col;
-            } else if ch == '\'' {
-                in_single = true;
-                quote_start = col;
-            }
-            prev_ch = Some(ch);
-        }
-        if in_single || in_double {
-            let end = raw_line.chars().count().max(quote_start + 1) as u32;
-            diags.push(Diagnostic {
-                range: LspRange {
-                    start: LspPosition {
-                        line: line_idx as u32,
-                        character: quote_start as u32,
-                    },
-                    end: LspPosition {
-                        line: line_idx as u32,
-                        character: end,
-                    },
-                },
-                severity: DiagnosticSeverity::Error,
-                message: "unclosed quoted string".to_string(),
-                source: Some("yaml".to_string()),
-            });
-        }
-
-        // Detect block scalar header (`key: |` or `key: >`).
         let no_comment = trimmed.split(" #").next().unwrap_or(trimmed).trim_end();
         if no_comment.ends_with(": |")
             || no_comment.ends_with(": |-")
@@ -180,7 +354,6 @@ fn validate_yaml(text: &str) -> Vec<Diagnostic> {
             in_block_scalar_indent = Some(indent);
         }
     }
-
     diags
 }
 
@@ -235,6 +408,20 @@ mod tests {
     }
 
     #[test]
+    fn jsonc_allows_comments_and_trailing_commas_and_preserves_error_line() {
+        let valid = "{\n  // comment\n  /* multi\n     line */\n  \"url\": \"https://a//b\",\n  \"items\": [1, 2,],\n}\n";
+        assert!(validate_config("/p/tsconfig.json", valid).is_empty());
+        assert!(validate_config("/p/.vscode/settings.json", valid).is_empty());
+        assert!(validate_config("/p/config.jsonc", valid).is_empty());
+
+        let broken = "{\n  // ok\n  \"a\": 1,\n  \"b\": ,\n}\n";
+        let errs = validate_config("/p/tsconfig.json", broken);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].range.start.line, 3);
+        assert_eq!(errs[0].source.as_deref(), Some("jsonc"));
+    }
+
+    #[test]
     fn toml_validator_reports_span_on_syntax_error() {
         assert!(validate_config("/p/Cargo.toml", "[package]\nname = \"a\"\n").is_empty());
         let errs = validate_config("/p/Cargo.toml", "[package]\nname = \n");
@@ -244,20 +431,45 @@ mod tests {
     }
 
     #[test]
-    fn yaml_validator_catches_tabs_and_unclosed_quotes_but_allows_block_scalars() {
+    fn yaml_validator_uses_real_parser_for_indentation_tabs_quotes_and_cyrillic() {
         let valid = "name: протоагент # комментарий с \"кавычкой\nscript: |\n  echo \"hi\"\n  \tindented inside block\n";
         assert!(validate_config("/p/ci.yml", valid).is_empty());
 
-        let bad = "jobs:\n\tbuild: \"unclosed\n";
-        let errs = validate_config("/p/ci.yaml", bad);
-        assert_eq!(errs.len(), 2);
-        assert_eq!(errs[0].range.start.line, 1);
-        assert!(errs[0].message.contains("tabs"));
-        assert!(errs[1].message.contains("unclosed"));
+        let tab_err = validate_config("/p/ci.yml", "root:\n\tchild: 1\n");
+        assert_eq!(tab_err.len(), 1);
+        assert_eq!(tab_err[0].source.as_deref(), Some("yaml"));
+
+        let bad_indent = validate_config("/p/ci.yml", "a:\n  b: 2\n c: 3\n");
+        assert_eq!(bad_indent.len(), 1);
+        assert_eq!(bad_indent[0].source.as_deref(), Some("yaml"));
+        assert!(bad_indent[0].range.start.line >= 1);
+
+        let quote_err = validate_config("/p/ci.yaml", "a: \"unterminated\n");
+        assert_eq!(quote_err.len(), 1);
+    }
+
+    #[test]
+    fn format_config_formats_json_and_toml_and_skips_jsonc() {
+        assert!(can_format_config("/p/data.json"));
+        assert!(can_format_config("/p/Cargo.toml"));
+        assert!(!can_format_config("/p/tsconfig.json"));
+        assert!(!can_format_config("/p/main.rs"));
+
+        let json_out = format_config("/p/data.json", r#"{"b":2,"a":1}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(json_out, "{\n  \"a\": 1,\n  \"b\": 2\n}\n");
+
+        let toml_out = format_config("/p/a.toml", "# keep comment\n[pkg]\nname=\"demo\"   \n")
+            .unwrap()
+            .unwrap();
+        assert!(toml_out.contains("# keep comment"));
+        assert!(toml_out.contains("name = \"demo\""));
     }
 
     #[test]
     fn ignores_non_config_extensions() {
-        assert!(validate_config("/p/main.rs", "not valid json {{").is_empty());
+        assert!(validate_config("/p/main.rs", "{{{").is_empty());
+        assert!(validate_config("/p/README.md", "{{{").is_empty());
     }
 }

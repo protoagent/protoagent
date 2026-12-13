@@ -9,7 +9,7 @@
 //!   focus/tab switch, rename/delete tab sync, resizable splits, and dirty-close guards.
 
 use super::diff::{parse_unified_diff, unified_diff_rows, DiffOverlay};
-use super::validate::validate_config;
+use super::validate::{format_config, validate_config};
 use super::*;
 use iced::widget::image::Handle as ImageHandle;
 use iced_code_editor::{CodeEditor, Diagnostic, Message as CodeMsg, VirtualText};
@@ -611,6 +611,8 @@ pub enum EditorMsg {
     ToggleMdTask(Range<usize>),
     ToggleWrap,
     ToggleVim,
+    /// Formats the active JSON / TOML document (preserves undo history and cursor).
+    Format,
     OpenSearch,
     MdLink(String),
     MdCopyCode(String),
@@ -1212,6 +1214,48 @@ impl App {
                 {
                     let next = !doc.editor.vim_enabled();
                     doc.editor.set_vim_enabled(next);
+                }
+                Task::none()
+            }
+            EditorMsg::Format => {
+                let Some(idx) = self.files.editor.active else {
+                    return Task::none();
+                };
+                let path = self.files.editor.tabs[idx].key.path.clone();
+                let current = match &self.files.editor.tabs[idx].body {
+                    TabBody::Text(doc) => doc.editor.content(),
+                    _ => return Task::none(),
+                };
+                let Some(res) = format_config(&path, &current) else {
+                    return Task::none();
+                };
+                match res {
+                    Ok(formatted) => {
+                        if formatted == current {
+                            return Task::none();
+                        }
+                        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                            let (line, col) = doc.editor.cursor_position();
+                            let t_sel = doc
+                                .editor
+                                .update(&CodeMsg::SelectAll)
+                                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
+                            let t_paste = doc
+                                .editor
+                                .update(&CodeMsg::Paste(formatted))
+                                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
+                            let t_cur = doc
+                                .editor
+                                .set_cursor(line, col)
+                                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
+                            doc.refresh_diagnostics(&path);
+                            self.push_event("formatted document", None);
+                            return Task::batch([t_sel, t_paste, t_cur]);
+                        }
+                    }
+                    Err(e) => {
+                        self.push_event(&format!("format failed: {e}"), None);
+                    }
                 }
                 Task::none()
             }

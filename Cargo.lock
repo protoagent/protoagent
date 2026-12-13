@@ -3820,8 +3820,10 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "toml",
+ "toml_edit 0.22.27",
  "ttf-parser",
  "two-face 0.5.3+bat-0.27.0",
+ "yaml-rust",
 ]
 
 [[package]]
