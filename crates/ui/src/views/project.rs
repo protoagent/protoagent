@@ -321,7 +321,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .filter(|x| x.pickable)
         .map(|x| x.name.clone())
         .collect();
-    let selected = Some(app.new_agent.clone()).filter(|a| names.contains(a));
+    let selected = Some(app.launch.agent.clone()).filter(|a| names.contains(a));
     let agent = pick_list(names, selected, |m| Msg::View(ViewMsg::SetAgent(m)))
         .placeholder("agent")
         .text_size(T_BODY)
@@ -329,7 +329,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .width(132)
         .style(|_, s| components::picker_style(s));
     let mut lsum = Row::new().spacing(SP1);
-    for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
+    for (l, risk) in launch_tags(&app.launch.opts, &app.launch.agent) {
         lsum = lsum.push(pill(l, risk));
     }
     boxed(
@@ -350,7 +350,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 None,
                 Msg::Session(SessionMsg::NewAdhoc {
                     project: p.key(),
-                    agent: app.new_agent.clone(),
+                    agent: app.launch.agent.clone(),
                 })
             ),
         ]

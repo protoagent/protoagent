@@ -1096,7 +1096,7 @@ mod snapshots {
         }
         let _ = app.update(Msg::Fleet(crate::FleetMsg::NewOpen));
         check("new-session", &app);
-        app.new_agent = "agy".into();
+        app.launch.agent = "agy".into();
         let _ = app.update(Msg::Fleet(crate::FleetMsg::NewSetup(true)));
         let _ = app.update(Msg::Fleet(crate::FleetMsg::Move(2)));
         check("new-session-setup", &app);

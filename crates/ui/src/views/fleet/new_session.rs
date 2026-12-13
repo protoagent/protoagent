@@ -76,12 +76,12 @@ pub(super) fn new_session<'a>(
         );
     }
     let mut lsum = Row::new().spacing(SP1);
-    for (l, risk) in launch_tags(&app.launch, &app.new_agent) {
+    for (l, risk) in launch_tags(&app.launch.opts, &app.launch.agent) {
         lsum = lsum.push(pill(l, risk));
     }
     let agent = row![
-        components::ag(&app.new_agent),
-        t(app.new_agent.clone(), T_BODY, FG),
+        components::ag(&app.launch.agent),
+        t(app.launch.agent.clone(), T_BODY, FG),
     ]
     .spacing(SP1)
     .align_y(Alignment::Center);

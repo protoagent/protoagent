@@ -43,7 +43,7 @@ impl App {
                     .filter(|x| x.pickable)
                     .map(|x| x.name.clone())
             })
-            .chain([self.new_agent.clone()])
+            .chain([self.launch.agent.clone()])
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -64,7 +64,7 @@ impl App {
             title: "Agent",
             cur: agents
                 .iter()
-                .position(|a| *a == self.new_agent)
+                .position(|a| *a == self.launch.agent)
                 .unwrap_or(0),
             opts: agents
                 .into_iter()
@@ -73,10 +73,10 @@ impl App {
         }];
         let set = |o| Msg::View(ViewMsg::SetLaunch(o));
         for f in crate::modal::launch_fields(
-            &self.new_agent,
-            &self.launch,
-            &self.agy_models,
-            &self.agy_custom_agents,
+            &self.launch.agent,
+            &self.launch.opts,
+            &self.launch.agy_models,
+            &self.launch.agy_custom_agents,
         ) {
             rows.push(SetupRow {
                 title: f.title,
@@ -84,16 +84,16 @@ impl App {
                 opts: f.opts.into_iter().map(|(l, o)| (l, set(o))).collect(),
             });
         }
-        if persist::agent_caps(&self.new_agent).headless {
+        if persist::agent_caps(&self.launch.agent).headless {
             let view = |headless| {
                 set(persist::LaunchOpts {
                     headless,
-                    ..self.launch.clone()
+                    ..self.launch.opts.clone()
                 })
             };
             rows.push(SetupRow {
                 title: "View",
-                cur: usize::from(self.launch.headless),
+                cur: usize::from(self.launch.opts.headless),
                 opts: vec![
                     ("Terminal".into(), view(false)),
                     ("Feed".into(), view(true)),

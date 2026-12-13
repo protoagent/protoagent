@@ -48,7 +48,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 - `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
 
 **ui** (`crates/ui/src/`)
-- `main.rs`, `app/` — `App::handle` по доменам (`sessions` + `sessions/` (`moving` — перенос на другую ноду, `spawn` — создание, adopt, ensure), `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` — `FleetMsg` по диалогам, `queries`, `new_project`), `files` + `files/` (`state`, `handler` — `FilesMsg`, `helpers`, `tests`), `keys`, `panes`, `term`, `subscription`, `ui_state` …)
+- `main.rs`, `app/` — `App::handle` по доменам (`sessions` + `sessions/` (`moving` — перенос на другую ноду, `spawn` — создание, adopt, ensure), `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` — `FleetMsg` по диалогам, `queries`, `new_project`), `files` + `files/` (`state`, `handler` — `FilesMsg`, `helpers`, `tests`), `keys`, `launch` (`LaunchUi` — агент и настройки запуска), `panes`, `term`, `subscription`, `ui_state` …)
 - `views/` — экраны (`home`, `project` + `project/runs` (прогоны в таблице сессий), `rail`, `files`, `inspector/`, `prs`, `run`, `queue` + `queue/state` (`QueueMsg`, `QueueUi`, обработчик), `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
 - `files_model.rs` — чистая модель файлового браузера (без iced): LRU-кэш каталогов, генерации загрузки, сортировка/фильтр, мультивыбор, плоское дерево и цепочка Miller-колонок
 - `components/` — библиотека B4 (StateMark, SessionRow, PrRow, PipelineGraph, primitives, text)

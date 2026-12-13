@@ -33,8 +33,11 @@ impl App {
                 ..Default::default()
             },
             files,
-            new_agent: ui.new_agent.clone(),
-            launch: ui.launch.clone(),
+            launch: app::LaunchUi {
+                agent: ui.new_agent.clone(),
+                opts: ui.launch.clone(),
+                ..Default::default()
+            },
             rail: app::RailUi {
                 order: (ui.order.iter())
                     .map(|(p, ids)| (ProjectKey::local(p), ids.clone()))
@@ -87,8 +90,8 @@ impl App {
         let state = UiState {
             rail_open: self.layout.rail_open,
             inspector_open: self.layout.inspector_open,
-            new_agent: self.new_agent.clone(),
-            launch: self.launch.clone(),
+            new_agent: self.launch.agent.clone(),
+            launch: self.launch.opts.clone(),
             rail_w: self.layout.rail_w,
             insp_w: self.layout.insp_w,
             files_view: match self.files.model.view {
