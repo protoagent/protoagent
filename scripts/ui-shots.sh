@@ -140,6 +140,7 @@ screens=(
     "palette|palette"
     "settings|settings"
     "shortcuts|shortcuts"
+    "about|about"
     "keys|keys"
     "launch|launch"
     "queue|queue"

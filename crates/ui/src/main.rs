@@ -71,6 +71,7 @@ pub enum SettingsPage {
     #[default]
     General,
     Shortcuts,
+    About,
 }
 
 /// What the inspector's Activity tab has for a session.

@@ -1,0 +1,529 @@
+use super::super::*;
+
+fn state(path: &str, assignments: Vec<Assignment>) -> ProjectState {
+    ProjectState {
+        path: path.into(),
+        assignments,
+        ..Default::default()
+    }
+}
+
+fn adhoc(id: &str) -> Assignment {
+    Assignment {
+        id: id.into(),
+        name: format!("claude-{id}"),
+        agent: "claude".into(),
+        adhoc: true,
+        ..Default::default()
+    }
+}
+
+/// ui.json is written on Tick, not on every message (a drag or a keystroke each fsynced).
+#[test]
+fn ui_state_is_saved_on_tick_only() {
+    let mut app = App::default();
+    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    let before = app.saved.clone();
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    assert_ne!(app.ui_state(), before, "the change is in memory");
+    assert_eq!(app.saved, before, "not written yet");
+    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    assert_eq!(app.saved, app.ui_state(), "the next Tick writes it");
+}
+
+/// Another window on the daemon may have resized a shared session's PTY: focus sends this
+/// window's grid size again, even though the grid itself did not change.
+#[test]
+fn focus_resends_pane_sizes() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), s.clone());
+    let shared = std::sync::Arc::clone(&t.shared);
+    app.ws.terms.insert(s, t);
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+    assert_eq!(shared.lock().unwrap().pending_pty, None);
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(true)));
+    assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
+}
+
+/// A tool call opened by hand closes on the second click.
+#[test]
+fn a_tool_call_folds_from_the_feed() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    app.ws.terms.insert(
+        s.clone(),
+        workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+    );
+    let fold = || Msg::Term(TermMsg::FeedFold(s.clone(), "t1".into()));
+    let _ = app.update(fold());
+    assert!(app.ws.terms[&s].toggled.contains("t1"));
+    let _ = app.update(fold());
+    assert!(!app.ws.terms[&s].toggled.contains("t1"));
+}
+
+/// A question's proposed text opens for editing with its text and closes with the answer.
+#[test]
+fn an_edit_before_allow_lives_until_the_answer() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    app.ws.terms.insert(
+        s.clone(),
+        workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+    );
+    let _ = app.update(Msg::Term(TermMsg::FeedEdit(
+        s.clone(),
+        "r1".into(),
+        Some("a\nb\n".into()),
+    )));
+    assert_eq!(
+        app.ws.terms[&s].editing["r1"].text(),
+        "a\nb\n",
+        "text round-trips"
+    );
+    let _ = app.update(Msg::Term(TermMsg::FeedAnswer(
+        s.clone(),
+        "r1".into(),
+        protoagent_core::feed::Answer::stop(),
+    )));
+    assert!(app.ws.terms[&s].editing.is_empty());
+}
+
+/// Stop goes out once until the daemon answers; the answer, even a refusal, re-arms it.
+#[test]
+fn stop_is_sent_once_until_answered() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    app.ws.terms.insert(
+        s.clone(),
+        workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+    );
+    let _ = app.update(Msg::Term(TermMsg::FeedStop(s.clone())));
+    assert!(app.ws.terms[&s].stopping);
+    let second = app.update(Msg::Term(TermMsg::FeedStop(s.clone())));
+    assert_eq!(second.units(), 0, "a second press sends nothing");
+    let _ = app.update(Msg::Term(TermMsg::FeedStopped(s.clone(), Err("x".into()))));
+    assert!(!app.ws.terms[&s].stopping);
+}
+
+/// Undo files: the dry run's answer shows only for the message still asked about, and a
+/// failure or Cancel closes it.
+#[test]
+fn undo_files_waits_for_its_dry_run() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    app.ws.terms.insert(
+        s.clone(),
+        workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+    );
+    let _ = app.update(Msg::Term(TermMsg::FeedRewind(s.clone(), "u1".into(), true)));
+    assert_eq!(app.ws.terms[&s].rewind, Some(("u1".into(), None)));
+    let dry = serde_json::json!({"canRewind": true, "filesChanged": ["/a"]});
+    let _ = app.update(Msg::Term(TermMsg::FeedRewound(
+        s.clone(),
+        "u0".into(),
+        true,
+        Ok(dry.clone()),
+    )));
+    assert_eq!(
+        app.ws.terms[&s].rewind,
+        Some(("u1".into(), None)),
+        "another message's answer"
+    );
+    let _ = app.update(Msg::Term(TermMsg::FeedRewound(
+        s.clone(),
+        "u1".into(),
+        true,
+        Ok(dry.clone()),
+    )));
+    assert_eq!(app.ws.terms[&s].rewind, Some(("u1".into(), Some(dry))));
+    let _ = app.update(Msg::Term(TermMsg::FeedRewindCancel(s.clone())));
+    assert!(app.ws.terms[&s].rewind.is_none());
+}
+
+/// A permission answer goes out once: a second click on the same question sends nothing,
+/// and a refused answer brings the buttons back.
+#[test]
+fn a_question_is_answered_once_from_the_feed() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    app.ws.terms.insert(
+        s.clone(),
+        workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+    );
+    let answer = || {
+        Msg::Term(TermMsg::FeedAnswer(
+            s.clone(),
+            "r1".into(),
+            protoagent_core::feed::Answer::stop(),
+        ))
+    };
+    let _ = app.update(answer());
+    assert!(app.ws.terms[&s].answered.contains("r1"));
+    let second = app.update(answer());
+    assert_eq!(second.units(), 0, "no second request");
+    let _ = app.update(Msg::Term(TermMsg::FeedAnswered(
+        s.clone(),
+        "r1".into(),
+        Err("x".into()),
+    )));
+    assert!(
+        !app.ws.terms[&s].answered.contains("r1"),
+        "refused: buttons back"
+    );
+}
+
+/// AskUserQuestion picks: one replaces another, a multi-select click toggles.
+#[test]
+fn question_options_are_picked() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    app.ws.terms.insert(
+        s.clone(),
+        workspace::TermScreen::new(ProjectKey::local("/p"), s.clone()),
+    );
+    let pick = |q: &str, l: &str, multi| {
+        Msg::Term(TermMsg::FeedPick(
+            s.clone(),
+            "r1".into(),
+            q.into(),
+            l.into(),
+            multi,
+        ))
+    };
+    let _ = app.update(pick("one", "a", false));
+    let _ = app.update(pick("one", "b", false));
+    let _ = app.update(pick("many", "a", true));
+    let _ = app.update(pick("many", "b", true));
+    let _ = app.update(pick("many", "a", true));
+    let p = &app.ws.terms[&s].picks["r1"];
+    assert_eq!(p["one"], ["b"]);
+    assert_eq!(p["many"], ["b"]);
+}
+
+/// Deny with the message line's text: the text goes to Claude and leaves the line.
+#[test]
+fn deny_takes_the_message_line() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), s.clone());
+    t.draft = "use rg instead".into();
+    app.ws.terms.insert(s.clone(), t);
+    let sent = app.update(Msg::Term(TermMsg::FeedDenyWith(s.clone(), "r1".into())));
+    assert!(sent.units() > 0, "the answer goes out");
+    assert!(app.ws.terms[&s].draft.is_empty());
+    assert!(app.ws.terms[&s].answered.contains("r1"));
+}
+
+/// Between Ticks a change is written when the window closes or loses focus (#313).
+/// RestartUi spawns the current executable and Shot needs a real screenshot: not here.
+#[test]
+fn ui_state_is_saved_on_close_and_focus_loss() {
+    let mut app = App::default();
+    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    assert_ne!(app.saved, app.ui_state());
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+    assert_eq!(app.saved, app.ui_state(), "focus loss writes it");
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    let _ = app.update(Msg::Window(WindowMsg::Close));
+    assert_eq!(app.saved, app.ui_state(), "Close writes it");
+}
+
+/// An unfocused window runs one Tick in `BG_TICKS`; focus does not reset the timer (#224).
+#[test]
+fn unfocused_window_skips_most_ticks() {
+    let mut app = App::default();
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    for _ in 1..BG_TICKS {
+        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    }
+    assert_ne!(
+        app.saved,
+        app.ui_state(),
+        "skipped Ticks do not write ui.json"
+    );
+    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    assert_eq!(app.saved, app.ui_state(), "the BG_TICKS-th runs");
+}
+
+/// A terminal's Output skips the update tail; the next message still runs it.
+#[test]
+fn term_output_skips_the_update_tail() {
+    let mut app = App::default();
+    let n = app.local_node();
+    n.gh.review = ["a".to_string()].into();
+    let _ = app.update(Msg::Term(TermMsg::Output(SessionKey::local("a"))));
+    assert!(app.local_node().live.review.is_empty(), "no tail on Output");
+    let changed = TermMsg::Widget(SessionKey::local("a"), TermWidgetMsg::Changed);
+    let _ = app.update(Msg::Term(changed));
+    assert!(
+        app.local_node().live.review.is_empty(),
+        "no tail on a widget redraw"
+    );
+    let _ = app.update(Msg::Noop);
+    assert!(
+        app.local_node().live.review.contains("a"),
+        "the next message syncs"
+    );
+}
+
+#[test]
+fn suggest_budget_shapes() {
+    let (high, max) = protoagent_core::store::suggest_budget(812);
+    assert!(high.ends_with('M') || high.ends_with('G'));
+    assert!(max.ends_with('M') || max.ends_with('G'));
+}
+
+#[test]
+fn a_captured_esc_still_reaches_handle_key() {
+    use iced::event::Status::{Captured, Ignored};
+    use keyboard::key::{Code, Named, Physical};
+    let press = |key: keyboard::Key| {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let esc = || press(keyboard::Key::Named(Named::Escape));
+    let a = || press(keyboard::Key::Character("a".into()));
+    assert!(key_msg(esc(), Captured).is_some());
+    assert!(
+        key_msg(a(), Captured).is_none(),
+        "typing stays in the input"
+    );
+    assert!(key_msg(a(), Ignored).is_some());
+}
+
+/// wgpu falls back only from its Auto modes; a named mode panics where it is missing.
+#[test]
+fn default_present_mode_cannot_be_unsupported() {
+    assert_eq!(PRESENT_MODE, "no_vsync");
+}
+
+#[test]
+fn toggles_and_tabs() {
+    let mut app = App::default();
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleInspector));
+    let _ = app.update(Msg::Pref(PrefMsg::ToggleDensity));
+    let _ = app.update(Msg::View(ViewMsg::InspectorTab(InspectorTab::Activity)));
+    assert!(!app.layout.rail_open && !app.layout.inspector_open);
+    assert_eq!(app.prefs.density, theme::Density::Compact);
+    assert_eq!(app.insp.tab, InspectorTab::Activity);
+}
+
+/// Each `PrefMsg` writes its own `Prefs` field and no other saved App state.
+#[test]
+fn pref_msgs_touch_only_their_field() {
+    type Change = fn(&mut persist::Prefs);
+    let font = persist::default_term_font() + 2.0;
+    let cases: [(PrefMsg, Change); 13] = [
+        (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
+        (PrefMsg::SetTermFont(font), |p| {
+            p.term_font = persist::default_term_font() + 2.0
+        }),
+        (PrefMsg::SetCtrlScroll(50), |p| p.ctrl_scroll = 50),
+        (PrefMsg::ToggleDensity, |p| p.density = p.density.toggle()),
+        (PrefMsg::ToggleNotify, |p| p.notify = !p.notify),
+        (PrefMsg::ToggleOptionMeta, |p| {
+            p.option_as_meta = !p.option_as_meta
+        }),
+        (PrefMsg::ToggleSummaries, |p| p.summaries = !p.summaries),
+        (PrefMsg::ToggleHeadlessSteps, |p| {
+            p.headless_steps = !p.headless_steps
+        }),
+        (PrefMsg::ToggleRailDetails, |p| {
+            p.rail_details = !p.rail_details
+        }),
+        (PrefMsg::SetCpuWarn(50.0), |p| p.cpu_warn = 50.0),
+        (PrefMsg::SetRamWarn(4.0), |p| p.ram_warn = 4.0),
+        (PrefMsg::SetRemoteCacheDir("/c".into()), |p| {
+            p.remote_cache_dir = "/c".into()
+        }),
+        (PrefMsg::SetRemoteCacheDays(7), |p| p.remote_cache_days = 7),
+    ];
+    for (msg, change) in cases {
+        let mut app = App::default();
+        let before = app.ui_state();
+        let mut want = before.prefs.clone();
+        change(&mut want);
+        assert_ne!(want, before.prefs, "{msg:?} is a no-op");
+        let _ = app.update(Msg::Pref(msg.clone()));
+        let want = UiState {
+            prefs: want,
+            ..before
+        };
+        assert_eq!(app.ui_state(), want, "{msg:?}");
+    }
+    termw::set_font_size(termw::FONT_DEFAULT);
+}
+
+/// The App keys its rail state by `ProjectKey`; ui.json keeps the plain paths and ids it
+/// had before: what `from_ui` reads, `ui_state` writes back unchanged.
+#[test]
+fn ui_json_keeps_its_format_through_the_keyed_app() {
+    let json = serde_json::json!({
+        "screen": {"kind": "project", "path": "/p"},
+        "tabs": [{"layout": {"kind": "pane", "path": "/p", "id": "a1"}, "focus": "a1"}],
+        "active_tab": 0,
+        "order": {"/p": ["a2", "a1"]},
+        "project_order": ["/q", "/p"],
+        "pinned": ["/q"],
+        "collapsed": ["/p"],
+        "seen_ready": {"a1": "2026-10-27T10:00:00Z"},
+    });
+    let ui: UiState = serde_json::from_value(json.clone()).expect("ui.json");
+    let app = App::from_ui(ui.clone());
+    let (p, q) = (ProjectKey::local("/p"), ProjectKey::local("/q"));
+    assert_eq!(app.rail.order[&p], ["a2", "a1"]);
+    assert_eq!(app.rail.project_order, [q.clone(), p.clone()]);
+    assert!(app.rail.pinned.contains(&q) && app.rail.collapsed.contains(&p));
+    assert_eq!(app.ui_state(), ui);
+    let back = serde_json::to_value(app.ui_state()).expect("serializes");
+    for (k, v) in json.as_object().expect("an object") {
+        assert_eq!(&back[k], v, "{k}");
+    }
+}
+
+#[test]
+fn settings_is_a_screen_over_the_last_one() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/p", vec![]), true)));
+    let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
+    let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::About)));
+    assert_eq!(app.screen, Screen::Settings(SettingsPage::About));
+    let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+    // opening again keeps the section and the screen to return to
+    let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
+    assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
+    assert_eq!(
+        app.ui_state().screen,
+        SavedScreen::Project { path: "/p".into() },
+        "ui.json keeps the screen under Settings"
+    );
+    let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
+    assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
+}
+
+#[test]
+fn role_search_stays_in_its_project() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/a", vec![]), true)));
+    let _ = app.update(Msg::Role(RoleMsg::Query("test".into())));
+    assert_eq!(app.role_query_of(&ProjectKey::local("/a")), "test");
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/b", vec![]), true)));
+    assert_eq!(app.role_query_of(&ProjectKey::local("/b")), "");
+}
+
+#[test]
+fn navigation_home_project_terminal() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/p", vec![adhoc("a1")]),
+        true,
+    )));
+    assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
+    // фоновое обновление не уводит с экрана
+    let _ = app.update(Msg::Nav(NavMsg::Home));
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/p", vec![adhoc("a1")]),
+        false,
+    )));
+    assert_eq!(app.screen, Screen::Home);
+    let _ = app.update(Msg::Session(SessionMsg::OpenTerminal {
+        project: ProjectKey::local("/p"),
+        session: SessionKey::local("a1"),
+    }));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
+    assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
+    assert_eq!(
+        app.ui_state().tabs.len(),
+        1,
+        "вкладка сохраняется в ui.json"
+    );
+    let _ = app.update(Msg::Nav(NavMsg::Home));
+    assert!(!app.ws.is_empty(), "терминалы живут во вкладках");
+    let _ = app.update(Msg::Pane(PaneMsg::Close(None)));
+    assert!(app.ws.is_empty());
+}
+
+#[test]
+fn modals_open_and_close() {
+    let mut app = App::default();
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/p", vec![adhoc("a1")]),
+        true,
+    )));
+    let _ = app.update(Msg::Modal(ModalMsg::Pin {
+        project: ProjectKey::local("/p"),
+        session: SessionKey::local("a1"),
+    }));
+    assert!(matches!(app.modal, Some(modal::Kind::Pin { .. })));
+    assert_eq!(
+        app.fields.name, "a1",
+        "the name is prefilled without the agent prefix"
+    );
+    // пустое имя — модалка остаётся
+    let _ = app.update(Msg::Session(SessionMsg::Pin {
+        project: ProjectKey::local("/p"),
+        session: SessionKey::local("a1"),
+        name: "  ".into(),
+    }));
+    assert!(app.modal.is_some());
+    let _ = app.update(Msg::Modal(ModalMsg::Delete {
+        project: ProjectKey::local("/p"),
+        session: SessionKey::local("a1"),
+        name: "x".into(),
+    }));
+    assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
+    let _ = app.update(Msg::Modal(ModalMsg::Close));
+    assert!(app.modal.is_none());
+    // папка без .protoagent → модалка инициализации, имя из папки
+    let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = app.update(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(
+        dir.to_string_lossy(),
+    ))));
+    assert!(matches!(app.modal, Some(modal::Kind::Init { .. })));
+    assert!(app.fields.name.starts_with("pa-ui-init-"));
+}
+
+#[test]
+fn budget_apply_closes_modal() {
+    let mut app = App {
+        modal: Some(modal::Kind::Budget {
+            project: ProjectKey::local("/p"),
+            session: SessionKey::local("s1"),
+            agent: "claude".into(),
+            peak_mb: 512,
+            limit: None,
+            high: "1024M".into(),
+            max: "1280M".into(),
+        }),
+        ..Default::default()
+    };
+    let _ = app.update(Msg::Session(SessionMsg::BudgetApply {
+        project: ProjectKey::local("/p"),
+        agent: "claude".into(),
+        high: "1024M".into(),
+        max: "1280M".into(),
+    }));
+    assert!(app.modal.is_none());
+}

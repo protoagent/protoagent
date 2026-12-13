@@ -1,0 +1,256 @@
+use super::*;
+
+#[test]
+fn launch_args_by_agent() {
+    let o = LaunchOpts {
+        perm: Perm::AcceptEdits,
+        model: "opus".into(),
+        extra_args: " --add-dir  ../shared ".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        o.args("claude"),
+        [
+            "--permission-mode",
+            "acceptEdits",
+            "--model",
+            "opus",
+            "--add-dir",
+            "../shared"
+        ]
+    );
+    assert_eq!(
+        o.args("agy"),
+        [
+            "--mode",
+            "accept-edits",
+            "--model",
+            "opus",
+            "--add-dir",
+            "../shared"
+        ]
+    );
+    assert_eq!(o.args("opencode"), ["--add-dir", "../shared"]);
+    let ask = LaunchOpts {
+        perm: Perm::Ask,
+        ..Default::default()
+    };
+    assert!(ask.args("claude").is_empty());
+}
+
+#[test]
+fn role_args_round_trip_through_the_editor() {
+    for perm in [Perm::Ask, Perm::AcceptEdits, Perm::Bypass] {
+        let o = LaunchOpts {
+            perm,
+            model: "opus".into(),
+            effort: "high".into(),
+            extra_args: "--add-dir ../shared --permission-mode plan".into(),
+            ..Default::default()
+        };
+        assert_eq!(LaunchOpts::from_args(&o.args("claude"), "claude"), o);
+        let bare = LaunchOpts {
+            no_settings: true,
+            ..o.clone()
+        };
+        assert_eq!(LaunchOpts::from_args(&bare.args("claude"), "claude"), bare);
+        assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
+        assert_eq!(LaunchOpts::from_args(&o.args("codex"), "codex"), o);
+    }
+    // codex takes effort as a config override
+    let codex = LaunchOpts {
+        perm: Perm::Bypass,
+        effort: "high".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        codex.args("codex"),
+        [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            "model_reasoning_effort=high"
+        ]
+    );
+    // agy supports auto mode, sandbox, and custom --agent; claude falls back safely
+    let agy_auto = LaunchOpts {
+        perm: Perm::Auto,
+        sandbox: true,
+        custom_agent: "reviewer".into(),
+        model: "Gemini 4 Neon".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        agy_auto.args("agy"),
+        [
+            "--mode",
+            "auto",
+            "--sandbox",
+            "--agent",
+            "reviewer",
+            "--model",
+            "Gemini 4 Neon"
+        ]
+    );
+    assert_eq!(
+        LaunchOpts::from_args(&agy_auto.args("agy"), "agy"),
+        agy_auto
+    );
+    assert_eq!(
+        agy_auto.args("claude"),
+        [
+            "--permission-mode",
+            "acceptEdits",
+            "--model",
+            "Gemini 4 Neon"
+        ]
+    );
+    // no flags: the agent asks, it does not inherit the bypass default
+    assert_eq!(LaunchOpts::from_args(&[], "claude").perm, Perm::Ask);
+    // another agent's flags are not claude's settings
+    let args = ["--model".to_string(), "x".to_string()];
+    let o = LaunchOpts::from_args(&args, "opencode");
+    assert_eq!(o.args("opencode"), args);
+}
+
+#[test]
+fn launch_opts_read_the_old_bypass_field() {
+    let read = |s| serde_json::from_str::<LaunchOpts>(s).unwrap().perm;
+    assert_eq!(read(r#"{"bypass":true}"#), Perm::Bypass);
+    assert_eq!(read(r#"{"bypass":false}"#), Perm::Ask);
+    assert_eq!(read(r#"{"perm":"accept_edits"}"#), Perm::AcceptEdits);
+    assert_eq!(read("{}"), Perm::Bypass);
+}
+
+#[test]
+fn ui_state_without_seen_ready() {
+    let ui: UiState = serde_json::from_str(r#"{"rail_open":false}"#).expect("old ui.json");
+    assert!(ui.seen_ready.is_empty());
+    assert!(!ui.rail_open);
+}
+
+#[test]
+fn ui_state_roundtrip_and_defaults() {
+    let s = UiState {
+        screen: SavedScreen::Terminal {
+            path: "/p".into(),
+            id: "a1".into(),
+        },
+        prefs: Prefs {
+            keys: crate::keys_table::KeysConfig {
+                preset: "linux".into(),
+                bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let back: UiState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert_eq!(back, s);
+    // no overrides — no `keys` in the file
+    let plain = serde_json::to_string(&UiState::default()).unwrap();
+    assert!(!plain.contains("\"keys\""), "{plain}");
+    // старый/пустой файл → дефолты, а не ошибка
+    let empty: UiState = serde_json::from_str("{}").unwrap();
+    assert!(empty.rail_open && !empty.prefs.notify && empty.screen == SavedScreen::Home);
+    assert_eq!(empty, UiState::default());
+}
+
+/// `prefs` is flattened: a ui.json from before `Prefs` (flat keys) reads the same and
+/// writes the same keys back.
+#[test]
+fn ui_state_prefs_keep_flat_keys() {
+    let old = r#"{"screen":{"kind":"home"},"rail_open":false,"scale":1.15,"term_font":18.0,
+        "ctrl_scroll":20,"density":"Compact","desktop_notify":true,"option_as_meta":false,
+        "keys":{"preset":"linux","bind":{"new_terminal":["Ctrl+N"]}}}"#;
+    let ui: UiState = serde_json::from_str(old).expect("old ui.json");
+    let want = Prefs {
+        scale: 1.15,
+        term_font: 18.0,
+        ctrl_scroll: 20,
+        density: protoagent_ui_lib::theme::Density::Compact,
+        notify: true,
+        option_as_meta: false,
+        hide_empty: false,
+        // a ui.json from before the setting has summaries on
+        summaries: true,
+        headless_steps: false,
+        rail_details: true,
+        cpu_warn: 25.0,
+        ram_warn: 1.0,
+        remote_cache_dir: String::new(),
+        remote_cache_days: 1,
+        keys: crate::keys_table::KeysConfig {
+            preset: "linux".into(),
+            bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
+            ..Default::default()
+        },
+        editor: EditorPrefs::default(),
+    };
+    assert_eq!(ui.prefs, want);
+    assert!(!ui.rail_open);
+    let json = serde_json::to_value(&ui).unwrap();
+    let obj = json.as_object().unwrap();
+    for k in [
+        "scale",
+        "term_font",
+        "ctrl_scroll",
+        "density",
+        "desktop_notify",
+        "option_as_meta",
+        "keys",
+    ] {
+        assert!(obj.contains_key(k), "{k} missing in {json}");
+    }
+    assert!(
+        !obj.contains_key("prefs") && !obj.contains_key("notify"),
+        "{json}"
+    );
+    let back: UiState = serde_json::from_value(json).unwrap();
+    assert_eq!(back, ui);
+    // a default file has exactly the keys written before `Prefs` (no `keys`)
+    let plain = serde_json::to_value(UiState::default()).unwrap();
+    let mut got: Vec<&str> = plain
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            "active_tab",
+            "collapsed",
+            "ctrl_scroll",
+            "density",
+            "desktop_notify",
+            "folded_nodes",
+            "insp_w",
+            "inspector_open",
+            "launch",
+            "new_agent",
+            "option_as_meta",
+            "order",
+            "pinned",
+            "project_order",
+            "rail_open",
+            "rail_w",
+            "scale",
+            "screen",
+            "seen_ready",
+            "tab_colors",
+            "tabs",
+            "term_font",
+        ]
+    );
+    // a partial file: the missing prefs get their own defaults
+    let ui: UiState = serde_json::from_str(r#"{"desktop_notify":true}"#).unwrap();
+    assert_eq!(
+        ui.prefs,
+        Prefs {
+            notify: true,
+            ..Prefs::default()
+        }
+    );
+}
