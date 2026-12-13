@@ -60,16 +60,16 @@ impl App {
     pub(crate) fn handle_view(&mut self, msg: ViewMsg) -> Task<Msg> {
         match msg {
             ViewMsg::ModifiersChanged(m) => {
-                self.digit_mods_held = self.keys.digit_mods() == Some(m);
-                self.shift_held = m.shift();
-                self.cmd_held = m.command() || m.control();
+                self.keys.digit_mods_held = self.keys.map.digit_mods() == Some(m);
+                self.keys.shift_held = m.shift();
+                self.keys.cmd_held = m.command() || m.control();
                 Task::none()
             }
             ViewMsg::WindowFocused(on) => {
                 self.window_focused = on;
                 // a chord half typed elsewhere is not this window's
                 if !on {
-                    self.rebinding = None;
+                    self.keys.rebinding = None;
                     self.files.drag = super::files::FileDrag::Idle;
                 }
                 // another window on the same daemon may have resized these PTYs to its panes;

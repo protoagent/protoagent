@@ -41,7 +41,7 @@ pub(crate) use fleet::{
     PROJECTS_INPUT, PROJECT_NAME_INPUT,
 };
 pub(crate) use gh::Gh;
-pub(crate) use keys::{hotkey_list, KeysMsg, Rebind, RebindNote};
+pub(crate) use keys::{hotkey_list, KeysMsg, KeysUi, Rebind};
 pub(crate) use launch::LaunchUi;
 pub(crate) use layout::{Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;

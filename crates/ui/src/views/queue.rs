@@ -184,7 +184,7 @@ fn queue_panel(app: &App) -> El<'_> {
         list,
         hline(),
         hints(
-            &app.keys,
+            &app.keys.map,
             &[
                 Action::OpenPeek,
                 Action::NextNeedsMe,
@@ -393,7 +393,7 @@ fn peek_panel<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment) -> El<'a> {
         hline(),
         body,
         hline(),
-        hints(&app.keys, keys)
+        hints(&app.keys.map, keys)
     ]
     .into()
 }
@@ -418,7 +418,7 @@ fn run_panel<'a>(app: &'a App, project: &ProjectKey, id: &str) -> Option<El<'a>>
     .align_y(Alignment::Center);
     let nodes = protoagent_ui_lib::pipeline_view::nodes(r, data::now_secs());
     let enter = row![
-        kbd(&app.keys.label(Action::SendReply)),
+        kbd(&app.keys.map.label(Action::SendReply)),
         t("open the run", T_META, FG_3)
     ]
     .spacing(theme::SP_S)
@@ -431,7 +431,7 @@ fn run_panel<'a>(app: &'a App, project: &ProjectKey, id: &str) -> Option<El<'a>>
             hline(),
             row![
                 container(enter).padding(Padding::ZERO.left(SP3)),
-                hints(&app.keys, &[Action::NextNeedsMe, Action::Close])
+                hints(&app.keys.map, &[Action::NextNeedsMe, Action::Close])
             ]
             .align_y(Alignment::Center)
         ]

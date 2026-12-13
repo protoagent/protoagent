@@ -53,8 +53,11 @@ impl App {
             },
             nodes,
             prefs,
-            keys,
-            key_warnings,
+            keys: app::KeysUi {
+                map: keys,
+                warnings: key_warnings,
+                ..Default::default()
+            },
             restore: Some(ui.clone()),
             saved: ui,
             ..Default::default()
