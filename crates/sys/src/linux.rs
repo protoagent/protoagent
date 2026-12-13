@@ -243,6 +243,25 @@ pub fn uptime_s() -> u64 {
     first_f64("/proc/uptime") as u64
 }
 
+/// `renameat2(RENAME_NOREPLACE)`; EEXIST when `to` exists. See `crate::rename_noreplace`.
+pub(crate) fn rename_excl_raw(from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: both pointers are NUL-terminated C strings borrowed for the duration of the call;
+    // AT_FDCWD makes the paths resolve like rename(2).
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

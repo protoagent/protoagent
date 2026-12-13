@@ -61,6 +61,7 @@ pub fn peek_exited() -> std::io::Result<Option<i32>> // waitid(P_ALL, WEXITED|WN
 pub fn uid() -> u32;  pub fn cores() -> u32;  pub fn disk_usage(path) -> (u64, u64)
 pub fn hostname() -> Option<String>;  pub fn local_hms(unix_secs: i64) -> (i32, i32, i32)
 pub fn send_sigterm(pid: i32) -> bool
+pub fn rename_noreplace(from, to) -> io::Result<()> // AlreadyExists, если `to` есть; fallback check+rename при EINVAL/ENOSYS/ENOTSUP
 // по ОС (linux.rs / macos.rs)
 pub const HAS_PROCFS: bool                         // Linux: true, macOS: false
 pub fn pids() -> Vec<i32>

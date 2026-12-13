@@ -181,8 +181,108 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Renames `from` to `to` unless `to` exists; an existing `to` (file, directory or dangling
+/// symlink) is `ErrorKind::AlreadyExists` and both paths are left untouched. Atomic where the
+/// OS and filesystem support it (Linux `renameat2(RENAME_NOREPLACE)`, macOS
+/// `renamex_np(RENAME_EXCL)`). Where they report the flag as unsupported (EINVAL, ENOSYS,
+/// ENOTSUP), falls back to check-then-rename: a `to` created between the check and the rename
+/// is overwritten.
+pub fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cstr = |p: &std::path::Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
+    let (f, t) = (cstr(from)?, cstr(to)?);
+    rename_or_fall_back(rename_excl_raw(&f, &t), from, to)
+}
+
+/// The fallback of [`rename_noreplace`]: given the result of the no-replace syscall, does
+/// the check-then-rename when the flag is unsupported.
+fn rename_or_fall_back(
+    raw: std::io::Result<()>,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<()> {
+    match raw {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) =>
+        {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Removes a test's temp dir when the test ends, failed assertions included.
+    struct RmDir(std::path::PathBuf);
+    impl Drop for RmDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(name: &str) -> (std::path::PathBuf, RmDir) {
+        let dir = std::env::temp_dir().join(format!("pa-sys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        (dir.clone(), RmDir(dir))
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_an_existing_destination() {
+        let (dir, _rm) = temp_dir("rename");
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let err = super::rename_noreplace(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+        super::rename_noreplace(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&c).unwrap(), b"A");
+        let (d, e) = (dir.join("d"), dir.join("e"));
+        std::fs::create_dir(&d).unwrap();
+        super::rename_noreplace(&d, &e).unwrap();
+        assert!(!d.exists() && e.is_dir());
+    }
+
+    /// An unsupported flag (EINVAL, ENOSYS, ENOTSUP) takes the check-then-rename path: it
+    /// still refuses an existing `to` and renames otherwise. Other errors pass through.
+    #[test]
+    fn unsupported_flag_falls_back_to_check_then_rename() {
+        let (dir, _rm) = temp_dir("rename-fallback");
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP] {
+            let raw = Err(std::io::Error::from_raw_os_error(errno));
+            let err = super::rename_or_fall_back(raw, &a, &b).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "errno {errno}"
+            );
+            assert_eq!(std::fs::read(&b).unwrap(), b"B");
+        }
+        let raw = Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        super::rename_or_fall_back(raw, &a, &c).unwrap();
+        assert_eq!(std::fs::read(&c).unwrap(), b"A");
+        let raw = Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        let err = super::rename_or_fall_back(raw, &c, &dir.join("d")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+        assert!(c.exists());
+    }
+
     #[test]
     fn session_members_match_the_full_walk() {
         let me = std::process::id() as i32;
