@@ -69,3 +69,49 @@ impl App {
         Task::none()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each `LayoutMsg` changes `App::layout` alone; of `ui.json`, only the layout keys.
+    #[test]
+    fn layout_msgs_touch_only_the_layout() {
+        use LayoutMsg::*;
+        type Change = fn(&mut app::Layout);
+        let at = |x| Resize(iced::Point::new(x, 0.0));
+        let cases: [(Vec<LayoutMsg>, Change); 6] = [
+            (vec![ToggleRail], |l| l.rail_open = false),
+            (vec![ToggleInspector], |l| l.inspector_open = false),
+            (vec![WindowResized(1000.0)], |l| l.window_w = 1000.0),
+            (vec![PanelDrag(Some(true))], |l| l.panel_drag = Some(true)),
+            (
+                vec![PanelDrag(Some(true)), at(300.0), PanelDrag(None)],
+                |l| l.rail_w = 300.0,
+            ),
+            (
+                vec![PanelDrag(Some(false)), at(1040.0), PanelDrag(None)],
+                |l| l.insp_w = 400.0,
+            ),
+        ];
+        for (msgs, change) in cases {
+            let mut app = App::default();
+            let before = app.ui_state();
+            let mut want = app.layout.clone();
+            change(&mut want);
+            for m in &msgs {
+                let _ = app.update(Msg::Layout(m.clone()));
+            }
+            assert_eq!(app.layout, want, "{msgs:?}");
+            let ui = app.ui_state();
+            let rest = UiState {
+                rail_open: before.rail_open,
+                inspector_open: before.inspector_open,
+                rail_w: before.rail_w,
+                insp_w: before.insp_w,
+                ..ui
+            };
+            assert_eq!(rest, before, "{msgs:?}");
+        }
+    }
+}
