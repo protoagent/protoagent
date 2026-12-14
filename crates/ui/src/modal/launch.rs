@@ -12,6 +12,7 @@ pub(super) fn role_drawer<'a>(
     prompt: &'a iced::widget::text_editor::Content,
     agy_models: &[(String, String)],
     custom_agents: &[String],
+    project_commands: &[protoagent_core::project::ProjectCommand],
 ) -> Element<'a, Msg> {
     use components::{chip, Kind as K};
     use iced::widget::text_editor;
@@ -98,7 +99,40 @@ pub(super) fn role_drawer<'a>(
                             },
                             T_META,
                             FG_3
-                        )
+                        ),
+                        if !project_commands.is_empty()
+                            && crate::persist::agent_caps(&f.agent).user_prompt
+                        {
+                            let mut chips = iced::widget::Row::new().spacing(SP1);
+                            for cmd in project_commands.iter().take(12) {
+                                let token = if cmd.kind == "agent" {
+                                    format!("@{}", cmd.name)
+                                } else {
+                                    format!("/{}", cmd.name)
+                                };
+                                let scoped = !cmd.allowed_tools.is_empty();
+                                let label = if scoped {
+                                    format!("{token} · scoped")
+                                } else {
+                                    token.clone()
+                                };
+                                chips = chips.push(chip(
+                                    &label,
+                                    None,
+                                    false,
+                                    Msg::Role(RoleMsg::InsertToken { token, scoped }),
+                                ));
+                            }
+                            Element::from(
+                                column![
+                                    t("Project commands, skills & agents (scoped sets dontAsk):", theme::T_CAP, FG_3),
+                                    chips.wrap(),
+                                ]
+                                .spacing(SP1),
+                            )
+                        } else {
+                            Element::from(space::horizontal().width(0))
+                        }
                     ]
                     .spacing(SP1)
                     .into()
@@ -255,6 +289,13 @@ pub(crate) fn launch_fields(
                 "edits"
             }
         }
+        Perm::DontAsk => {
+            if caps.permissions.is_some_and(|p| p.dont_ask_mode.is_some()) {
+                "dont_ask"
+            } else {
+                "edits"
+            }
+        }
         Perm::Bypass => "bypass",
     };
     let mut out = Vec::new();
@@ -287,25 +328,20 @@ pub(crate) fn launch_fields(
         out.push(field("Effort", opts, &launch.effort, |o, v| o.effort = v));
     }
     if let Some(perms) = caps.permissions {
-        let perm_opts: &[(&str, &str)] = if perms.auto_mode.is_some() {
-            &[
-                ("ask", "Ask"),
-                ("edits", "Accept edits"),
-                ("auto", "Auto"),
-                ("bypass", "⚠ Bypass"),
-            ]
-        } else {
-            &[
-                ("ask", "Ask"),
-                ("edits", "Accept edits"),
-                ("bypass", "⚠ Bypass"),
-            ]
-        };
-        out.push(field("Permissions", perm_opts, perm, |o, v| {
+        let mut perm_opts: Vec<(&str, &str)> = vec![("ask", "Ask"), ("edits", "Accept edits")];
+        if perms.auto_mode.is_some() {
+            perm_opts.push(("auto", "Auto"));
+        }
+        if perms.dont_ask_mode.is_some() {
+            perm_opts.push(("dont_ask", "Don't ask"));
+        }
+        perm_opts.push(("bypass", "⚠ Bypass"));
+        out.push(field("Permissions", &perm_opts, perm, |o, v| {
             o.perm = match v.as_str() {
                 "ask" => Perm::Ask,
                 "edits" => Perm::AcceptEdits,
                 "auto" => Perm::Auto,
+                "dont_ask" => Perm::DontAsk,
                 _ => Perm::Bypass,
             }
         }));

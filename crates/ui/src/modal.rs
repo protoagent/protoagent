@@ -190,6 +190,7 @@ fn buttons<'a>(cancel: &str, ok: Element<'a, Msg>) -> Element<'a, Msg> {
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     kind: &Kind,
     f: &Fields,
@@ -198,10 +199,19 @@ pub fn view<'a>(
     keys: &crate::keys_table::Keymap,
     agy_models: &[(String, String)],
     custom_agents: &[String],
+    project_commands: &[protoagent_core::project::ProjectCommand],
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
         Kind::Role { role, agents, .. } => {
-            return role_drawer(role.is_some(), agents, f, prompt, agy_models, custom_agents)
+            return role_drawer(
+                role.is_some(),
+                agents,
+                f,
+                prompt,
+                agy_models,
+                custom_agents,
+                project_commands,
+            )
         }
         Kind::Launch { agent } => launch_body(launch, agent, agy_models, custom_agents),
         Kind::Pin {

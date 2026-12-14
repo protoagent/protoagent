@@ -40,7 +40,7 @@ fn launch_args_by_agent() {
 
 #[test]
 fn role_args_round_trip_through_the_editor() {
-    for perm in [Perm::Ask, Perm::AcceptEdits, Perm::Bypass] {
+    for perm in [Perm::Ask, Perm::AcceptEdits, Perm::DontAsk, Perm::Bypass] {
         let o = LaunchOpts {
             perm,
             model: "opus".into(),
@@ -54,8 +54,10 @@ fn role_args_round_trip_through_the_editor() {
             ..o.clone()
         };
         assert_eq!(LaunchOpts::from_args(&bare.args("claude"), "claude"), bare);
-        assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
-        assert_eq!(LaunchOpts::from_args(&o.args("codex"), "codex"), o);
+        if perm != Perm::DontAsk {
+            assert_eq!(LaunchOpts::from_args(&o.args("agy"), "agy"), o);
+            assert_eq!(LaunchOpts::from_args(&o.args("codex"), "codex"), o);
+        }
     }
     // codex takes effort as a config override
     let codex = LaunchOpts {

@@ -390,6 +390,15 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
                 .into(),
                 false,
             )),
+            persist::Perm::DontAsk => v.push((
+                if perms.dont_ask_mode.is_some() {
+                    "dontAsk"
+                } else {
+                    "accept edits"
+                }
+                .into(),
+                false,
+            )),
             persist::Perm::Bypass => v.push(("⚠ bypass".into(), true)),
         }
     }
