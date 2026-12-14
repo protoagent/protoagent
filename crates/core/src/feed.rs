@@ -743,13 +743,20 @@ pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
     };
     let edits: Vec<(String, String)> = match tool {
         "Edit" => vec![pair(input)],
+        "edit_file" => {
+            if let Some(arr) = input["edits"].as_array().filter(|a| !a.is_empty()) {
+                arr.iter().map(pair).collect()
+            } else {
+                vec![pair(input)]
+            }
+        }
         "MultiEdit" => input["edits"]
             .as_array()
             .into_iter()
             .flatten()
             .map(pair)
             .collect(),
-        "Write" => vec![(
+        "Write" | "write_file" => vec![(
             String::new(),
             input["content"].as_str().unwrap_or_default().to_string(),
         )],

@@ -194,14 +194,19 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     })
 }
 
-/// Scan `.claude/{commands,skills,agents}` in `project_dir` and `~/.claude/` for pre-launch
-/// slash-command, skill, and agent hints (with YAML frontmatter `description` and `allowed-tools`).
+/// Scan `.claude/{commands,skills,agents}`, `.agent/skills`, and user-level `~/.claude/` +
+/// `~/.gemini/antigravity-cli/skills` for pre-launch slash-command, skill, and agent hints.
 pub fn scan_claude_context(project_dir: &Path) -> Vec<ProjectCommand> {
-    let mut dirs = vec![project_dir.join(".claude")];
+    let mut dirs = vec![project_dir.join(".claude"), project_dir.join(".agent")];
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let user_dir = PathBuf::from(home).join(".claude");
-        if user_dir != dirs[0] {
-            dirs.push(user_dir);
+        let home_p = PathBuf::from(home);
+        for extra in [
+            home_p.join(".claude"),
+            home_p.join(".gemini").join("antigravity-cli"),
+        ] {
+            if !dirs.contains(&extra) {
+                dirs.push(extra);
+            }
         }
     }
     scan_claude_dirs(&dirs)

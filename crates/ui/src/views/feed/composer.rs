@@ -303,7 +303,8 @@ pub(crate) fn composer<'a>(
         .flatten();
     let placeholder_text = match &ghost_suggestion {
         Some(s) => format!("{s}  — Tab"),
-        None => "Message Claude…  Type / for commands, @ for files".to_string(),
+        None if controls => "Message Claude…  Type / for commands, @ for files".to_string(),
+        None => "Message agent…  Type / for commands, @ for files".to_string(),
     };
     let can_history =
         !pane.history.is_empty() && (pane.draft.is_empty() || pane.history_idx.is_some());
@@ -483,7 +484,7 @@ pub(crate) fn composer<'a>(
         icon(ICON_SHIELD, 12.0, FG_3),
         pick_list(
             mode_opts,
-            Some(cur_mode).filter(|m| !m.is_empty()),
+            Some(cur_mode.clone()).filter(|m| !m.is_empty()),
             set_mode,
         )
         .placeholder("mode")
@@ -549,7 +550,7 @@ pub(crate) fn composer<'a>(
         || !pane.draft_editor.text().trim().is_empty()
         || !pane.attachments.is_empty();
     let send_btn = send_button(key.clone(), has_payload);
-    let stop_btn = (busy && controls).then(|| stop_button(key.clone(), pane.stopping));
+    let stop_btn = busy.then(|| stop_button(key.clone(), pane.stopping));
 
     let mcp_btn: Option<El<'a>> = (!mcp_servers.is_empty()).then(|| {
         let connected = mcp_servers
@@ -572,11 +573,26 @@ pub(crate) fn composer<'a>(
         .into()
     });
 
+    let cur_mode_label = pane.mode.clone().unwrap_or_else(|| cur_mode.clone());
     let mut toolbar = row![].spacing(SP1 + SP_XS).align_y(Alignment::Center);
     if controls {
         toolbar = toolbar.push(mode_picker).push(model_picker);
         if let Some(eff) = effort_picker {
             toolbar = toolbar.push(eff);
+        }
+    } else {
+        if !cur_mode_label.is_empty() {
+            toolbar = toolbar.push(
+                row![
+                    icon(ICON_SHIELD, 12.0, FG_3),
+                    t(cur_mode_label, T_CAP, FG_3)
+                ]
+                .spacing(SP_XS)
+                .align_y(Alignment::Center),
+            );
+        }
+        if !current_model.is_empty() {
+            toolbar = toolbar.push(t(short_model(&current_model), T_CAP, FG_3));
         }
     }
     toolbar = toolbar.push(slash_btn).push(at_btn);
