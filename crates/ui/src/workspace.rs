@@ -52,9 +52,10 @@ pub struct TermScreen {
     pub split_diffs: std::collections::HashSet<String>,
     /// assistant messages or tool outputs opened in read-only selectable text mode, by block id
     pub selecting: HashMap<String, iced::widget::text_editor::Content>,
-    /// the model and permission mode set from this pane, until the next turn reports them
+    /// the model, permission mode, and effort level set from this pane
     pub model: Option<String>,
     pub mode: Option<String>,
+    pub effort: Option<String>,
     /// messages sent from this pane the agent has not taken yet: the text and the feed's
     /// length when it was sent (its echo comes after that)
     pub queued: Vec<(String, usize)>,
@@ -69,12 +70,14 @@ pub struct TermScreen {
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
-/// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name.
+/// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name,
+/// and supported reasoning effort levels (e.g. `low`, `medium`, `high`, `max`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelOpt {
     pub value: String,
     pub resolved: String,
     pub label: String,
+    pub effort_levels: Vec<String>,
 }
 
 impl std::fmt::Display for ModelOpt {
@@ -126,6 +129,7 @@ impl TermScreen {
             selecting: HashMap::new(),
             model: None,
             mode: None,
+            effort: None,
             queued: Vec::new(),
             editing: HashMap::new(),
             rewind: None,

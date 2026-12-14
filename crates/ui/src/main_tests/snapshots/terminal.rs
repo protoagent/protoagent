@@ -82,6 +82,13 @@ fn feed_pane() {
 fn feed_composer() {
     let mut t = rich_feed_screen();
     t.mode = Some("bypassPermissions".into());
+    t.models.push(workspace::ModelOpt {
+        value: "sonnet".into(),
+        resolved: "claude-sonnet-5-5".into(),
+        label: "Sonnet 5.5".into(),
+        effort_levels: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+    });
+    t.effort = Some("high".into());
     t.commands.push(workspace::SlashCmd {
         name: "rust-engineer".into(),
         description: "Writes, reviews, and debugs idiomatic Rust code with memory safety and zero-cost abstractions. Implements ownership patterns, manages lifetimes, and builds async applications.".into(),
