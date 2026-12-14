@@ -1,0 +1,166 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to label artifacts (defaults to v<Cargo.toml>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            test "${GITHUB_REF_NAME}" = "v$v" || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml v$v"; exit 1; }
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${{ inputs.tag }}"
+            tag="${tag:-v$v}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: prepare
+    # ubuntu-22.04 keeps glibc at 2.35 so binaries run on Ubuntu 22.04+, Debian 12+, Fedora 37+
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for iced (wayland, xkbcommon)
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --workspace
+      - name: Package Linux desktop and headless node archives
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p dist/desktop dist/node
+          install -m755 target/release/protoagent target/release/protoagentd target/release/protoagent-ui dist/desktop/
+          install -m644 packaging/protoagent.desktop packaging/protoagent.svg README.md dist/desktop/
+          tar -C dist/desktop -czf "dist/protoagent-${TAG}-x86_64-unknown-linux-gnu.tar.gz" .
+
+          install -m755 target/release/protoagent target/release/protoagentd dist/node/
+          tar -C dist/node -czf "dist/protoagent-node-${TAG}-x86_64-unknown-linux-gnu.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*.tar.gz
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --workspace
+      - name: Bundle and archive protoagent.app
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist
+          ./scripts/bundle-macos.sh dist/protoagent.app target/release
+          ditto -c -k --sequesterRsrc --keepParent dist/protoagent.app "dist/protoagent-${TAG}-aarch64-apple-darwin.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*.zip
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build-linux, build-macos]
+    runs-on: ubuntu-22.04
+    outputs:
+      sha_linux: ${{ steps.sums.outputs.sha_linux }}
+      sha_macos: ${{ steps.sums.outputs.sha_macos }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - id: sums
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cd dist
+          sha256sum protoagent-*.tar.gz protoagent-*.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "sha_linux=$(awk "/protoagent-${TAG}-x86_64-unknown-linux-gnu\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+          echo "sha_macos=$(awk "/protoagent-${TAG}-aarch64-apple-darwin\\.zip/{print \$1}" SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+  homebrew:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, publish]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check Homebrew tap token
+        id: tap_auth
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: echo "configured=$([ -n "$TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - if: steps.tap_auth.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: protoagent
+      - if: steps.tap_auth.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: mikeshukshin/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - if: steps.tap_auth.outputs.configured == 'true'
+        name: Render Cask and Formula
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA_LINUX: ${{ needs.publish.outputs.sha_linux }}
+          SHA_MACOS: ${{ needs.publish.outputs.sha_macos }}
+        run: |
+          mkdir -p tap/Casks tap/Formula
+          sed -e "s/@VERSION@/${VERSION}/g" \
+              -e "s/@TAG@/${TAG}/g" \
+              -e "s/@SHA_MACOS@/${SHA_MACOS}/g" \
+              protoagent/packaging/homebrew/Casks/protoagent.rb > tap/Casks/protoagent.rb
+          sed -e "s/@VERSION@/${VERSION}/g" \
+              -e "s/@TAG@/${TAG}/g" \
+              -e "s/@SHA_LINUX@/${SHA_LINUX}/g" \
+              protoagent/packaging/homebrew/Formula/protoagent.rb > tap/Formula/protoagent.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/protoagent.rb Formula/protoagent.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "protoagent ${VERSION}"
+            git push
+          fi

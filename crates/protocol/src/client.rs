@@ -95,12 +95,15 @@ pub fn daemon_pid() -> Option<i32> {
 
 /// Демон работает на старом коде: его бинарь с тех пор заменили (пересборка, install).
 pub fn daemon_stale() -> bool {
+    let sibling = sibling_bin("protoagentd").ok();
     daemon_pid().is_some()
-        && std::fs::read_to_string(daemon_pid_file()).is_ok_and(|s| stale_record(&s))
+        && std::fs::read_to_string(daemon_pid_file())
+            .is_ok_and(|s| stale_record(&s, sibling.as_deref()))
 }
 
-/// `daemon.pid` contents → the recorded binary has been replaced since the daemon started.
-fn stale_record(s: &str) -> bool {
+/// `daemon.pid` contents → the recorded binary has been replaced since the daemon started,
+/// or differs from the sibling `protoagentd` next to this client (e.g. versioned Cellar dir).
+fn stale_record(s: &str, sibling: Option<&std::path::Path>) -> bool {
     match s.lines().nth(1).map(str::trim) {
         // pid only: written by a build older than this check
         None | Some("") => true,
@@ -109,7 +112,10 @@ fn stale_record(s: &str) -> bool {
             let Some((id, path)) = line.split_once(' ') else {
                 return false;
             };
-            exe_id(std::path::Path::new(path)).as_deref() != Some(id)
+            if exe_id(std::path::Path::new(path)).as_deref() != Some(id) {
+                return true;
+            }
+            sibling.and_then(exe_id).is_some_and(|sib_id| sib_id != id)
         }
     }
 }
@@ -1017,19 +1023,26 @@ mod tests {
         std::fs::write(&bin, "v1").unwrap();
         let record = |p: &std::path::Path| format!("42\n{} {}\n", exe_id(p).unwrap(), p.display());
         let before = record(&bin);
-        assert!(!stale_record(&before));
+        assert!(!stale_record(&before, Some(&bin)));
+        assert!(!stale_record(&before, None));
+        // versioned install (e.g. Homebrew Cellar): old binary stays on disk, sibling points to new
+        let v2_bin = dir.join("protoagentd-v2");
+        std::fs::write(&v2_bin, "v2").unwrap();
+        assert!(stale_record(&before, Some(&v2_bin)));
+        // missing sibling falls back to checking the recorded path
+        assert!(!stale_record(&before, Some(&dir.join("missing"))));
         // install: a new file renamed over the old one
         let tmp = dir.join("new");
         std::fs::write(&tmp, "v2").unwrap();
         std::fs::rename(&tmp, &bin).unwrap();
-        assert!(stale_record(&before));
-        assert!(!stale_record(&record(&bin)));
+        assert!(stale_record(&before, Some(&bin)));
+        assert!(!stale_record(&record(&bin), Some(&bin)));
         // removed binary is stale too
         std::fs::remove_file(&bin).unwrap();
-        assert!(stale_record(&before));
+        assert!(stale_record(&before, None));
         // pid-only file comes from an older build; "-" means identity unknown
-        assert!(stale_record("42\n"));
-        assert!(!stale_record("42\n-\n"));
+        assert!(stale_record("42\n", None));
+        assert!(!stale_record("42\n-\n", Some(&v2_bin)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
