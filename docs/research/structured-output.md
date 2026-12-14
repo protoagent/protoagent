@@ -111,8 +111,9 @@ headless-шаг — новый вид шага в движке, `run.json` и UI
 
 | Агент | Как | Статус |
 |---|---|---|
+| agy | встроен, `agy acp` | **[проверено по `--help`]** (`agy 1.5.30`) |
 | opencode | встроен, `opencode acp` | **[проверено]** — ответ на `initialize` ниже |
-| Claude Code | адаптер `claude-code-acp` (Node, поверх Agent SDK) | **[гипотеза]**, не установлен |
+| Claude Code | адаптер `claude-code-acp` (Node, поверх Agent SDK) | **[гипотеза]**, не нужен: есть нативный `stream-json` |
 | Gemini CLI | встроен | **[гипотеза]** |
 | Codex | `codex exec --json`, `codex app-server` (свой JSON-RPC) | **[гипотеза]**, не установлен |
 
@@ -154,11 +155,26 @@ ACP сделан для интерактивной работы (так устр
 - Протокол молодой: версия 1, часть возможностей — расширения (`_meta`,
   `sessionCapabilities`), у агентов разные.
 
-### Когда вернуться
+### Когда вернуться (бэклог после v0.8.2)
 
-Третий режим сессии рядом с PTY и headless — для работы в окне protoagent, а не в терминале,
-одинаково с claude и opencode. Повод: понадобилась Activity для opencode или разрешения
-кнопками.
+Нативная headless-лента (`views/feed/*`: GFM Markdown, `syntect`-диффы, Focus View, Plan Mode,
+Split diff, composer с `/` и `@`, интерактивные разрешения и headless-шаги конвейеров) уже
+построена для Claude и `agy` (`v0.8.2`, PR #674–#680). ACP становится третьим транспортом в
+демоне рядом с PTY и `stream-json`, реиспользуя тот же UI `feed_pane`:
+
+- **Для `agy` (`agy acp`):** закрывает ограничения `agy --output-format stream-json` —
+  интерактивные разрешения кнопками (`session/request_permission`), чистый `session/cancel`,
+  смена режима и модели без перезапуска.
+- **Для `opencode` (`opencode acp`) и новых агентов:** подключает их к той же нативной ленте
+  `feed_pane` и кнопкам разрешений без отдельного NDJSON-парсера под каждый CLI.
+
+Что потребуется при возврате:
+1. JSON-RPC 2.0 транспорт поверх `PtyChild::spawn_pipes` в `daemon/src/manager/` (`initialize` →
+   `session/new` / `session/load`, `session/prompt`, `session/cancel`, ответы на
+   `session/request_permission`).
+2. Маппинг `session/update` в существующие `core::feed::Feed` / `Item` (как сейчас делает
+   `core/src/feed/agy.rs`).
+3. Поддержка в `AgentCaps` (`acp: bool`) и выбор транспорта при старте headless-сессии.
 
 ## Что теряем без PTY (пути 2 и 3)
 
@@ -166,11 +182,12 @@ ACP сделан для интерактивной работы (так устр
 - Attach к сессии из CLI-терминала (модель демона «живая сессия»).
 - Стабильность: stream-json и transcript — не публичный стабильный API, поля меняются.
 
-## Рекомендация
+## Рекомендация и статус
 
-1. Лента из transcript рядом с PTY — первой: дёшево, обратимо, база уже в `extract.rs`.
-   Сделано: вкладка Activity инспектора (`core/src/activity.rs`, запрос `activity`, `ui/SPEC.md` §4.5).
-2. Headless stream-json — для неинтерактивных шагов конвейера. Сделано как эксперимент за
-   настройкой: `headless = true` у шага, `components/pipeline.md` §3.5.
-3. ACP — когда понадобится полностью свой рендер для нескольких агентов или Activity для
-   opencode; подробности в §3.
+1. Лента из transcript рядом с PTY — **сделано**: вкладка Activity инспектора
+   (`core/src/activity.rs`, запрос `activity`, `ui/SPEC.md` §4.5).
+2. Интерактивный headless (`stream-json`) и headless-шаги конвейеров — **сделано** для Claude и
+   `agy` (`v0.8.2`, `views/feed/*`, `components/pipeline.md` §3.5).
+3. **ACP (`agy acp`, `opencode acp`) — отложено в бэклог**: вернуться, когда понадобятся
+   интерактивные разрешения / смена модели на лету для `agy` или нативная лента для `opencode`
+   (подробности в §3).
