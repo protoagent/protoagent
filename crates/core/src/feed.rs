@@ -272,7 +272,12 @@ impl Feed {
         match ev["type"].as_str().unwrap_or_default() {
             "user" => {
                 self.prompt_suggestion = None;
+                let synthetic = ev["isSynthetic"].as_bool().unwrap_or(false)
+                    || ev["isMeta"].as_bool().unwrap_or(false);
                 match &ev["message"]["content"] {
+                    Value::String(text) if synthetic && text.starts_with("[Image:") => {
+                        self.attach_image_note(None, text.clone());
+                    }
                     Value::String(text) => self.items.push(Item::User {
                         text: text.clone(),
                         uuid: s(&ev["uuid"]),
@@ -281,18 +286,34 @@ impl Feed {
                         let patch = parse_structured_patch(&ev["tool_use_result"])
                             .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
                             .unwrap_or_default();
+                        let mut last_tool_use_id: Option<&str> = None;
                         for b in blocks {
                             match b["type"].as_str() {
-                                Some("tool_result") => self.resolve(
-                                    b["tool_use_id"].as_str().unwrap_or_default(),
-                                    content_text(&b["content"]),
-                                    b["is_error"].as_bool().unwrap_or(false),
-                                    patch.clone(),
-                                ),
-                                Some("text") => self.items.push(Item::User {
-                                    text: s(&b["text"]),
-                                    uuid: s(&ev["uuid"]),
-                                }),
+                                Some("tool_result") => {
+                                    let tid = b["tool_use_id"].as_str().unwrap_or_default();
+                                    self.resolve(
+                                        tid,
+                                        content_text(&b["content"]),
+                                        b["is_error"].as_bool().unwrap_or(false),
+                                        patch.clone(),
+                                    );
+                                    if !tid.is_empty() {
+                                        last_tool_use_id = Some(tid);
+                                    }
+                                }
+                                Some("text") => {
+                                    let text = s(&b["text"]);
+                                    if text.starts_with("[Image:")
+                                        && (last_tool_use_id.is_some() || synthetic)
+                                    {
+                                        self.attach_image_note(last_tool_use_id, text);
+                                    } else {
+                                        self.items.push(Item::User {
+                                            text,
+                                            uuid: s(&ev["uuid"]),
+                                        });
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -579,6 +600,29 @@ impl Feed {
         }
     }
 
+    /// Attach a synthetic `[Image: ...]` note from a tool_result message onto its tool item
+    /// instead of emitting a fake `Item::User`.
+    fn attach_image_note(&mut self, tool_use_id: Option<&str>, note: String) {
+        for item in self.items.iter_mut().rev() {
+            if let Item::Tool { id, result, .. } = item {
+                if tool_use_id.is_none_or(|tid| id == tid) {
+                    match result {
+                        Some(existing) if !existing.is_empty() => {
+                            if existing.starts_with("[image") && existing.ends_with(']') {
+                                *existing = note;
+                            } else {
+                                existing.push('\n');
+                                existing.push_str(&note);
+                            }
+                        }
+                        _ => *result = Some(note),
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     /// The state of the latest question matching `(request_id, tool_use_id)`.
     fn permission(&mut self, hit: impl Fn(&str, &str) -> bool) -> Option<&mut PermissionState> {
         self.items.iter_mut().rev().find_map(|item| match item {
@@ -593,13 +637,23 @@ impl Feed {
     }
 }
 
-/// A tool result's content: a string, or blocks whose text parts are joined.
+/// A tool result's content: a string, or blocks whose text and image parts are joined.
 fn content_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .filter_map(|b| b["text"].as_str())
+            .filter_map(|b| match b["type"].as_str() {
+                Some("image") => {
+                    let media = b["source"]["media_type"].as_str().unwrap_or_default();
+                    if media.is_empty() {
+                        Some("[image]".to_string())
+                    } else {
+                        Some(format!("[image: {media}]"))
+                    }
+                }
+                _ => b["text"].as_str().map(str::to_string),
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
@@ -1012,5 +1066,35 @@ mod tests {
         assert_eq!(f.prompt_suggestion.as_deref(), Some("Run cargo test next"));
         f.apply(r#"{"type":"user","uuid":"u2","message":{"role":"user","content":"Run cargo test next"}}"#);
         assert_eq!(f.prompt_suggestion, None);
+    }
+
+    #[test]
+    fn image_tool_result_and_synthetic_note_stay_on_tool() {
+        let f = Feed::from_lines([
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"/tmp/shot.png"}}]}}"#,
+            r#"{"type":"user","uuid":"u-img","message":{"content":[{"type":"tool_result","tool_use_id":"r1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBOR"}}]},{"type":"text","text":"[Image: original 2880x1800, displayed at 2000x1250.]"}]}}"#,
+        ]);
+        assert_eq!(f.items.len(), 1, "synthetic [Image: ...] must not create Item::User");
+        let Item::Tool { result, is_error, .. } = &f.items[0] else {
+            panic!("expected Tool");
+        };
+        assert!(!is_error);
+        assert_eq!(
+            result.as_deref(),
+            Some("[Image: original 2880x1800, displayed at 2000x1250.]")
+        );
+    }
+
+    #[test]
+    fn image_tool_result_without_note_keeps_media_type() {
+        let f = Feed::from_lines([
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r2","name":"Read","input":{"file_path":"/tmp/shot.png"}}]}}"#,
+            r#"{"type":"user","uuid":"u-img2","message":{"content":[{"type":"tool_result","tool_use_id":"r2","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBOR"}}]}]}}"#,
+        ]);
+        assert_eq!(f.items.len(), 1);
+        let Item::Tool { result, .. } = &f.items[0] else {
+            panic!("expected Tool");
+        };
+        assert_eq!(result.as_deref(), Some("[image: image/png]"));
     }
 }
