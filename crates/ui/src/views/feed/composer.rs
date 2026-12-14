@@ -18,13 +18,13 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use protoagent_ui_lib::components::{
-    edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE_CODE,
+    btn, edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE_CODE,
     ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
 };
 use protoagent_ui_lib::theme::{
     AGENT_CLAUDE, BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI,
-    OVERLAY, PICKED, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2, SP3, SP_S,
-    SP_XS, SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
+    NEG, OVERLAY, PICKED, POS, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2,
+    SP3, SP_S, SP_XS, SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
 };
 use serde_json::json;
 
@@ -273,11 +273,13 @@ pub(crate) fn apply_completion(pane: &mut TermScreen, replacement: &str) {
     pane.complete_dismissed = None;
 }
 
-/// Render the floating completion popup + VS Code-style multiline composer dock.
+/// Render the floating completion / MCP popup + VS Code-style multiline composer dock.
 pub(crate) fn composer<'a>(
     pane: &'a TermScreen,
     (model, mode, used, window): (String, String, u64, u64),
     feed_cmds: &[String],
+    mcp_servers: &[protoagent_core::feed::McpServer],
+    suggestion: Option<&str>,
     busy: bool,
     controls: bool,
 ) -> El<'a> {
@@ -295,13 +297,22 @@ pub(crate) fn composer<'a>(
         0
     };
     let selected_replacement = popup_open.then(|| items[selected_idx].replacement());
+    let draft_empty = pane.draft.is_empty() && pane.draft_editor.text().is_empty();
+    let ghost_suggestion = (draft_empty && !popup_open)
+        .then(|| suggestion.map(String::from))
+        .flatten();
+    let placeholder_text = match &ghost_suggestion {
+        Some(s) => format!("{s}  — Tab"),
+        None => "Message Claude…  Type / for commands, @ for files".to_string(),
+    };
     let can_history =
         !pane.history.is_empty() && (pane.draft.is_empty() || pane.history_idx.is_some());
 
     let k_bind = key.clone();
+    let accept_ghost = ghost_suggestion.clone();
     let editor =
         editor_widget(&pane.draft_editor)
-            .placeholder("Message Claude…  Type / for commands, @ for files")
+            .placeholder(placeholder_text)
             .font(SANS)
             .size(T_BODY)
             .padding(Padding::from([SP2, SP3]))
@@ -353,21 +364,31 @@ pub(crate) fn composer<'a>(
                         }
                         _ => {}
                     }
-                } else if can_history && kp.modifiers.is_empty() {
-                    match named {
-                        Some(key::Named::ArrowUp) => {
-                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
+                } else {
+                    if named == Some(key::Named::Tab) && kp.modifiers.is_empty() {
+                        if let Some(sug) = &accept_ghost {
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedDraft(
                                 k_bind.clone(),
-                                -1,
+                                sug.clone(),
                             ))));
                         }
-                        Some(key::Named::ArrowDown) => {
-                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
-                                k_bind.clone(),
-                                1,
-                            ))));
+                    }
+                    if can_history && kp.modifiers.is_empty() {
+                        match named {
+                            Some(key::Named::ArrowUp) => {
+                                return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
+                                    k_bind.clone(),
+                                    -1,
+                                ))));
+                            }
+                            Some(key::Named::ArrowDown) => {
+                                return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
+                                    k_bind.clone(),
+                                    1,
+                                ))));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 if named == Some(key::Named::Enter) && !kp.modifiers.shift() {
@@ -530,6 +551,27 @@ pub(crate) fn composer<'a>(
     let send_btn = send_button(key.clone(), has_payload);
     let stop_btn = (busy && controls).then(|| stop_button(key.clone(), pane.stopping));
 
+    let mcp_btn: Option<El<'a>> = (!mcp_servers.is_empty()).then(|| {
+        let connected = mcp_servers
+            .iter()
+            .filter(|m| m.status.eq_ignore_ascii_case("connected"))
+            .count();
+        let label = format!("MCP {connected}/{}", mcp_servers.len());
+        let kind = if pane.mcp_open {
+            Kind::Normal
+        } else {
+            Kind::Quiet
+        };
+        btn(
+            &label,
+            kind,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedMcpToggle(key.clone())),
+        )
+        .into()
+    });
+
     let mut toolbar = row![].spacing(SP1 + SP_XS).align_y(Alignment::Center);
     if controls {
         toolbar = toolbar.push(mode_picker).push(model_picker);
@@ -537,10 +579,11 @@ pub(crate) fn composer<'a>(
             toolbar = toolbar.push(eff);
         }
     }
-    toolbar = toolbar
-        .push(slash_btn)
-        .push(at_btn)
-        .push(space::horizontal());
+    toolbar = toolbar.push(slash_btn).push(at_btn);
+    if let Some(m) = mcp_btn {
+        toolbar = toolbar.push(m);
+    }
+    toolbar = toolbar.push(space::horizontal());
     if let Some(ctx) = context_el {
         toolbar = toolbar.push(ctx);
     }
@@ -608,6 +651,8 @@ pub(crate) fn composer<'a>(
     let mut stack_col = Column::new().spacing(SP1).width(Length::Fill);
     if popup_open {
         stack_col = stack_col.push(completion_popup(key, &items, selected_idx, query.as_ref()));
+    } else if pane.mcp_open && !mcp_servers.is_empty() {
+        stack_col = stack_col.push(mcp_popup(mcp_servers));
     }
     stack_col = stack_col.push(card);
 
@@ -619,6 +664,72 @@ pub(crate) fn composer<'a>(
             right: SP3,
             bottom: SP3,
             left: SP3,
+        })
+        .into()
+}
+
+/// Floating MCP servers status card shown above the composer when toggled.
+fn mcp_popup<'a>(servers: &[protoagent_core::feed::McpServer]) -> El<'a> {
+    let mut rows: Vec<El<'a>> = Vec::with_capacity(servers.len() + 1);
+    rows.push(
+        container(
+            row![
+                t("MCP servers", T_CAP, FG_3).font(SANS_SEMI),
+                space::horizontal(),
+                t(format!("{} configured", servers.len()), T_CAP, FG_3),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([SP1, SP2 + SP_XS])
+        .into(),
+    );
+    for s in servers {
+        let dot_color = match s.status.to_ascii_lowercase().as_str() {
+            "connected" | "ok" | "ready" => POS,
+            "failed" | "error" | "disconnected" => NEG,
+            _ => FG_3,
+        };
+        let dot = container(space::horizontal())
+            .width(6)
+            .height(6)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    radius: R_PILL.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        rows.push(
+            container(
+                row![
+                    dot,
+                    t(s.name.clone(), T_META, FG).font(MONO_SEMI),
+                    space::horizontal(),
+                    t(s.status.clone(), T_CAP, dot_color).font(MONO),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([SP1, SP2 + SP_XS])
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+    container(Column::with_children(rows).spacing(1).width(Length::Fill))
+        .padding(SP1)
+        .width(Length::Fill)
+        .clip(true)
+        .style(|_| container::Style {
+            background: Some(Background::Color(OVERLAY)),
+            border: edge(LINE_2, R_M),
+            shadow: Shadow {
+                color: SCRIM,
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 12.0,
+            },
+            ..Default::default()
         })
         .into()
 }

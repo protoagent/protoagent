@@ -13,7 +13,7 @@ use super::*;
 use crate::data::SessionState;
 use components::{
     btn, chevron, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring, Kind,
-    ICON_COPY, ICON_SPARK, ICON_TERM,
+    ICON_COPY, ICON_SPARK, ICON_STOP, ICON_TERM,
 };
 use diff::{diff_from_tool, inline_diff, numbered_diff, tool_diff_card};
 use highlight::{bash_spans, user_message_spans};
@@ -48,7 +48,13 @@ pub(crate) fn feed_pane<'a>(
     caps: &protoagent_core::agent::AgentCaps,
 ) -> El<'a> {
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
-    let (items, facts, feed_cmds): (Vec<El>, _, Vec<String>) = {
+    let (items, facts, feed_cmds, feed_mcps, suggestion): (
+        Vec<El>,
+        _,
+        Vec<String>,
+        Vec<protoagent_core::feed::McpServer>,
+        Option<String>,
+    ) = {
         let mut f = feed.lock().unwrap();
         let (feed, md) = f.parts();
         let partial = (!feed.partial.is_empty())
@@ -83,6 +89,8 @@ pub(crate) fn feed_pane<'a>(
             feed.context_window,
         );
         let feed_cmds = feed.slash_commands.clone();
+        let feed_mcps = feed.mcp_servers.clone();
+        let suggestion = feed.prompt_suggestion.clone();
         let all = &feed.items;
         let skip = all.len().saturating_sub(DRAWN);
         let mut rendered: Vec<El> = Vec::with_capacity(all.len().saturating_sub(skip) + 4);
@@ -108,7 +116,7 @@ pub(crate) fn feed_pane<'a>(
                     let parsed = md.entry(i).or_insert_with(|| feed_md::parse(text));
                     assistant_text(pane, i, parsed, text)
                 }
-                other => item(pane, i, other),
+                other => item(pane, i, other, caps.control_requests),
             };
             rendered.push(el);
             i += 1;
@@ -116,7 +124,7 @@ pub(crate) fn feed_pane<'a>(
         rendered.extend(partial);
         rendered.extend(live_line);
         rendered.extend(queued);
-        (rendered, facts, feed_cmds)
+        (rendered, facts, feed_cmds, feed_mcps, suggestion)
     };
 
     let feed_col = Column::with_children(items)
@@ -138,7 +146,20 @@ pub(crate) fn feed_pane<'a>(
         .height(Length::Fill)
         .width(Length::Fill);
 
-    let comp = composer::composer(pane, facts, &feed_cmds, busy, caps.control_requests);
+    let mcps = if pane.mcp_servers.is_empty() {
+        &feed_mcps
+    } else {
+        &pane.mcp_servers
+    };
+    let comp = composer::composer(
+        pane,
+        facts,
+        &feed_cmds,
+        mcps,
+        suggestion.as_deref(),
+        busy,
+        caps.control_requests,
+    );
 
     container(column![list, comp])
         .width(Length::Fill)
@@ -275,7 +296,7 @@ fn explore_group<'a>(pane: &'a TermScreen, group: &[Item]) -> El<'a> {
     let children: Vec<El<'a>> = group
         .iter()
         .enumerate()
-        .map(|(k, i)| item(pane, k, i))
+        .map(|(k, i)| item(pane, k, i, false))
         .collect();
     column![
         container(head)
@@ -431,7 +452,7 @@ pub(super) fn tokens(n: u64) -> String {
     }
 }
 
-fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item) -> El<'a> {
+fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item, controls: bool) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
         Item::Text { text } => assistant_text(pane, idx, &feed_md::parse(text), text),
@@ -453,6 +474,7 @@ fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item) -> El<'a> {
             *is_error,
             patch,
             substeps,
+            controls,
         ),
         Item::Permission {
             request_id,
@@ -689,6 +711,7 @@ fn tool<'a>(
     is_error: bool,
     patch: &[PatchHunk],
     substeps: &[SubStep],
+    controls: bool,
 ) -> El<'a> {
     let state = match (result, is_error) {
         (None, _) => SessionState::Running,
@@ -786,9 +809,30 @@ fn tool<'a>(
         .on_press(toggle_msg)
         .interaction(iced::mouse::Interaction::Pointer);
 
+    let is_running_subagent = controls && result.is_none() && matches!(name, "Agent" | "Task");
+    let head_el: El<'a> = if is_running_subagent {
+        let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
+            t("stopping…", T_CAP, FG_3).into()
+        } else {
+            icon_btn_s(
+                ICON_STOP,
+                Kind::Quiet,
+                Msg::Term(TermMsg::FeedStopTask(pane.session.clone(), id.to_string())),
+            )
+            .into()
+        };
+        row![container(head).width(Length::Fill), stop_btn]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+    } else {
+        head.into()
+    };
+
     let has_body = !lines.is_empty() || !substeps.is_empty();
     if !open || !has_body {
-        return container(head)
+        return container(head_el)
             .padding([SP1 + SP_XS, SP2])
             .width(Length::Fill)
             .style(|_| surface(RAISED, LINE, R_M))
@@ -866,7 +910,7 @@ fn tool<'a>(
             ..Default::default()
         });
 
-    let mut head_bar = row![head].spacing(SP1).align_y(Alignment::Center);
+    let mut head_bar = row![head_el].spacing(SP1).align_y(Alignment::Center);
     if let Some(sb) = select_btn {
         head_bar = head_bar.push(sb);
     }

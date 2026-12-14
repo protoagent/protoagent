@@ -66,6 +66,12 @@ pub struct TermScreen {
     pub rewind: Option<(String, Option<serde_json::Value>)>,
     /// Stop was pressed and the daemon has not answered yet: a second press sends nothing
     pub stopping: bool,
+    /// subagent tool use ids whose `stop_task` control request is in flight
+    pub stopping_tasks: std::collections::HashSet<String>,
+    /// live MCP server statuses refreshed via `mcp_status`
+    pub mcp_servers: Vec<protoagent_core::feed::McpServer>,
+    /// whether the MCP status popover above the composer is open
+    pub mcp_open: bool,
     /// AskUserQuestion options picked so far: request id -> question text -> labels
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
 }
@@ -134,6 +140,9 @@ impl TermScreen {
             editing: HashMap::new(),
             rewind: None,
             stopping: false,
+            stopping_tasks: Default::default(),
+            mcp_servers: Vec::new(),
+            mcp_open: false,
             picks: HashMap::new(),
         }
     }

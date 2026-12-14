@@ -113,7 +113,7 @@ fn feed_composer() {
 #[test]
 fn feed_focus_plan() {
     let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s2"));
-    let stream = r####"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"plan","slash_commands":["compact","plan","review"]}
+    let stream = r####"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"plan","slash_commands":["compact","plan","review"],"mcp_servers":[{"name":"github","status":"connected"},{"name":"linear","status":"failed"}]}
 {"type":"user","uuid":"u1","message":{"role":"user","content":"Audit @crates/ui/src/views/feed/mod.rs and propose a plan"}}
 {"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"crates/ui/src/theme.rs"}}]}}
 {"type":"user","message":{"role":"user","content":[{"tool_use_id":"r1","type":"tool_result","content":"ok","is_error":false}]}}
@@ -128,6 +128,7 @@ fn feed_focus_plan() {
 {"type":"user","message":{"role":"user","content":[{"tool_use_id":"e1","type":"tool_result","content":"ok","is_error":false}]},"tool_use_result":{"structuredPatch":[{"oldStart":140,"newStart":140,"lines":[" fn main() {","-    let app = App::new();","+    let app = App::with_theme();","+    println!(\"ready\");"," }"]}]}}
 {"type":"control_request","request_id":"plan1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tp1","input":{"plan":"### Implementation Plan\n\n1. Group consecutive `Read`/`Grep`/`Glob` calls in **Focus View**\n2. Add side-by-side **Split** diff toggle on file edit cards\n3. Render `ExitPlanMode` as a reviewable Markdown card"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
 {"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","estimated_tokens":1250}}}
+{"type":"prompt_suggestion","suggestion":"Run cargo test -p protoagent-ui next"}
 "####;
     protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
     t.toggled.insert("e1".into());
