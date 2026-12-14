@@ -86,12 +86,20 @@ pub(super) fn resources<'a>(
             "Stored data (log, artifacts, stats)",
             bytes(p.data_bytes.get(&a.id).copied().unwrap_or(0)),
         ));
+    let node = &p.key().node;
+    let open_dir = |dir: String| {
+        if node.is_local() {
+            Msg::Window(WindowMsg::OpenUrl(dir))
+        } else {
+            Msg::Files(crate::FilesMsg::OpenAt(node.clone(), dir))
+        }
+    };
     if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
         col = col.push(kv("Temp folder", bytes(i.tmp_bytes))).push(
             area(
                 fit(i.tmp_dir.clone(), T_META, FG_2, MONO),
                 false,
-                Msg::Window(WindowMsg::OpenUrl(i.tmp_dir.clone())),
+                open_dir(i.tmp_dir.clone()),
             )
             .width(Length::Fill),
         );
@@ -110,7 +118,7 @@ pub(super) fn resources<'a>(
                 area(
                     fit(wt.to_string(), T_META, FG_2, MONO),
                     false,
-                    Msg::Window(WindowMsg::OpenUrl(wt.to_string())),
+                    open_dir(wt.to_string()),
                 )
                 .width(Length::Fill),
             );

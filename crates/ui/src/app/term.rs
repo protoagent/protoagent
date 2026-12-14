@@ -472,7 +472,9 @@ impl App {
                 term_cmd(&session, TermCmd::Input(bytes));
                 Task::none()
             }
-            TermWidgetMsg::OpenUrl(url) => Task::done(Msg::Window(WindowMsg::OpenUrl(url))),
+            TermWidgetMsg::OpenUrl(url) => {
+                Task::done(Msg::Window(WindowMsg::open_on(&session.node, url)))
+            }
             TermWidgetMsg::Changed => Task::none(),
             TermWidgetMsg::Selected(text) => {
                 if !super::window::set_clipboard(text) {

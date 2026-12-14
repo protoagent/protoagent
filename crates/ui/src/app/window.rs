@@ -61,6 +61,21 @@ pub enum WindowMsg {
     Focused(iced::window::Id),
 }
 
+impl WindowMsg {
+    /// Opens `url` in the context of `node`: `file://` URLs on a remote node are fetched via
+    /// [`WindowMsg::OpenRemote`], and local `file://` URLs are decoded to plain paths so `open` /
+    /// `xdg-open` handle spaces and ignore `#L...` fragments.
+    pub fn open_on(node: &NodeId, url: String) -> Self {
+        if let Some(path) = protoagent_core::extract::file_url_path(&url) {
+            if !node.is_local() {
+                return Self::OpenRemote(node.clone(), path);
+            }
+            return Self::OpenUrl(path);
+        }
+        Self::OpenUrl(url)
+    }
+}
+
 impl App {
     pub(crate) fn handle_window(&mut self, msg: WindowMsg) -> Task<Msg> {
         match msg {
@@ -420,6 +435,30 @@ mod tests {
         let p = |s: &str| std::path::PathBuf::from(s);
         assert_eq!(installed(p("/bin/ui (deleted)")), p("/bin/ui"));
         assert_eq!(installed(p("/bin/ui")), p("/bin/ui"));
+    }
+
+    #[test]
+    fn open_on_routes_remote_file_urls_to_open_remote() {
+        use super::WindowMsg;
+        let remote = crate::NodeId::new("alf");
+        match WindowMsg::open_on(&remote, "file:///home/mike/a%20b.png#L10".into()) {
+            WindowMsg::OpenRemote(n, p) => {
+                assert_eq!(n, remote);
+                assert_eq!(p, "/home/mike/a b.png");
+            }
+            other => panic!("expected OpenRemote, got {other:?}"),
+        }
+        match WindowMsg::open_on(
+            &crate::NodeId::local(),
+            "file:///home/mike/a%20b.png#L10".into(),
+        ) {
+            WindowMsg::OpenUrl(p) => assert_eq!(p, "/home/mike/a b.png"),
+            other => panic!("expected OpenUrl, got {other:?}"),
+        }
+        match WindowMsg::open_on(&remote, "https://example.com/x".into()) {
+            WindowMsg::OpenUrl(u) => assert_eq!(u, "https://example.com/x"),
+            other => panic!("expected OpenUrl, got {other:?}"),
+        }
     }
 }
 

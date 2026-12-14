@@ -183,12 +183,7 @@ pub(super) fn row<'a>(
             true => space::horizontal().width(0).into(),
             false => folder_btn(url),
         },
-        match url.strip_prefix("file://") {
-            Some(path) if !node.is_local() => {
-                Msg::Window(WindowMsg::OpenRemote(node.clone(), path.to_string()))
-            }
-            _ => Msg::Window(WindowMsg::OpenUrl(url.to_string())),
-        },
+        Msg::Window(WindowMsg::open_on(node, url.to_string())),
     )
 }
 

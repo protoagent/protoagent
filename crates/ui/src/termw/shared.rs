@@ -364,10 +364,54 @@ impl TermShared {
         (s, pos)
     }
 
+    /// OSC 8 hyperlink under `(row, col)`, with every cell sharing its `(id, uri)` on screen.
+    fn osc8_link_at(&self, row: usize, col: usize) -> Option<Link> {
+        if col >= self.dim.cols {
+            return None;
+        }
+        let offset = self.term.grid().display_offset() as i32;
+        let cell_link = |r: usize, c: usize| {
+            let line = Line(r as i32 - offset);
+            let cell = &self.term.grid()[line][Column(c)];
+            cell.hyperlink().or_else(|| {
+                (c > 0 && cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+                    .then(|| self.term.grid()[line][Column(c - 1)].hyperlink())
+                    .flatten()
+            })
+        };
+        let target = cell_link(row, col)?;
+        let uri = target.uri();
+        if !(uri.starts_with("http://")
+            || uri.starts_with("https://")
+            || uri.starts_with("file://"))
+        {
+            return None;
+        }
+        let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+        for r in 0..self.dim.rows {
+            for c in 0..self.dim.cols {
+                if cell_link(r, c).is_some_and(|h| h.id() == target.id() && h.uri() == target.uri())
+                {
+                    match segments.last_mut() {
+                        Some(seg) if seg.0 == r && seg.2 == c => seg.2 = c + 1,
+                        _ => segments.push((r, c, c + 1)),
+                    }
+                }
+            }
+        }
+        Some(Link {
+            segments,
+            url: uri.to_string(),
+        })
+    }
+
     /// URL под ячейкой (row, col) — целиком, даже если перенесён на следующие строки.
     pub fn link_at(&self, row: usize, col: usize) -> Option<Link> {
         if row >= self.dim.rows {
             return None;
+        }
+        if let Some(link) = self.osc8_link_at(row, col) {
+            return Some(link);
         }
         let (s, pos) = self.logical_line(row);
         url_spans(&s).into_iter().find_map(|(a, b)| {

@@ -38,7 +38,8 @@ pub(crate) fn feed_pane<'a>(
     let (items, facts): (Vec<El>, _) = {
         let mut f = feed.lock().unwrap();
         let (feed, md) = f.parts();
-        let partial = (!feed.partial.is_empty()).then(|| blocks(&MdDoc::parse(&feed.partial)));
+        let partial =
+            (!feed.partial.is_empty()).then(|| blocks(&key.node, &MdDoc::parse(&feed.partial)));
         let queued: Vec<El> = (pane.queued.iter())
             .filter(|(q, at)| !echoed(&feed.items, q, *at))
             .map(|(q, _)| {
@@ -66,7 +67,7 @@ pub(crate) fn feed_pane<'a>(
                 .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
                     Item::Text { text } => {
                         let parsed = md.entry(n).or_insert_with(|| MdDoc::parse(text));
-                        blocks(parsed)
+                        blocks(&key.node, parsed)
                     }
                     _ => item(pane, i),
                 }))
@@ -205,7 +206,7 @@ fn tokens(n: u64) -> String {
 fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => blocks(&MdDoc::parse(text)),
+        Item::Text { text } => blocks(&pane.session.node, &MdDoc::parse(text)),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
             id,
@@ -399,8 +400,8 @@ fn tool<'a>(
 /// Renders the assistant's Markdown through the shared GFM component (`components::markdown`),
 /// which handles real tables, tasklists, and syntax-highlighted code blocks while keeping house
 /// muted diff colors.
-fn blocks<'a>(doc: &MdDoc) -> El<'a> {
-    view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url)))
+fn blocks<'a>(node: &'a crate::NodeId, doc: &MdDoc) -> El<'a> {
+    view_markdown_blocks(doc, move |url| Msg::Window(WindowMsg::open_on(node, url)))
 }
 
 /// Text that wraps at word boundaries (the house `t` keeps one line).
