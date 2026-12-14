@@ -58,6 +58,8 @@ pub struct ProjectState {
     pub summaries: HashMap<String, protoagent_core::summary::Summary>,
     /// what headless pipeline steps reported at their end, by assignment id
     pub step_results: HashMap<String, protoagent_core::pipeline::StepResult>,
+    /// slash commands, skills, and custom agents discovered from `.claude/` (project + user)
+    pub commands: Vec<protoagent_core::project::ProjectCommand>,
     /// assignment ids with an open PR of their own (`App::gh`, all sessions)
     pub review: std::collections::HashSet<String>,
     pub roles: Vec<protoagent_core::roles::Role>,
@@ -387,6 +389,7 @@ pub(crate) fn state_from(
         titles: snap.titles,
         summaries: snap.summaries,
         step_results: snap.step_results,
+        commands: snap.commands,
         review: Default::default(),
         roles: snap.roles,
         branches: snap.branches,

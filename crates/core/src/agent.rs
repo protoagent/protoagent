@@ -40,6 +40,8 @@ pub struct PermissionFlags {
     pub accept_edits: (&'static str, &'static str),
     /// Optional pair of tokens for auto mode (e.g. Agy `("--mode", "auto")`).
     pub auto_mode: Option<(&'static str, &'static str)>,
+    /// Optional pair of tokens for scoped/dontAsk mode (e.g. Claude `("--permission-mode", "dontAsk")`).
+    pub dont_ask_mode: Option<(&'static str, &'static str)>,
     /// Single token for bypass mode (e.g. `"--dangerously-skip-permissions"`).
     pub bypass: &'static str,
 }
@@ -90,6 +92,7 @@ const CLAUDE_CAPS: AgentCaps = AgentCaps {
     permissions: Some(PermissionFlags {
         accept_edits: ("--permission-mode", "acceptEdits"),
         auto_mode: None,
+        dont_ask_mode: Some(("--permission-mode", "dontAsk")),
         bypass: "--dangerously-skip-permissions",
     }),
     supports_model: true,
@@ -113,6 +116,7 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     permissions: Some(PermissionFlags {
         accept_edits: ("--mode", "accept-edits"),
         auto_mode: Some(("--mode", "auto")),
+        dont_ask_mode: None,
         bypass: "--dangerously-skip-permissions",
     }),
     supports_model: true,
@@ -137,6 +141,7 @@ const CODEX_CAPS: AgentCaps = AgentCaps {
     permissions: Some(PermissionFlags {
         accept_edits: ("--sandbox", "workspace-write"),
         auto_mode: Some(("--ask-for-approval", "on-request")),
+        dont_ask_mode: None,
         bypass: "--dangerously-bypass-approvals-and-sandbox",
     }),
     supports_model: true,

@@ -522,6 +522,8 @@ pub enum Perm {
     AcceptEdits,
     /// auto-approve edits and safe commands, prompt on irreversible actions (`agy --mode auto`)
     Auto,
+    /// deny anything not explicitly allowed by command/skill frontmatter or `--allowedTools` (`claude --permission-mode dontAsk`)
+    DontAsk,
     #[default]
     Bypass,
 }
@@ -578,6 +580,13 @@ impl LaunchOpts {
                         continue;
                     }
                 }
+                if let Some((flag, val)) = perms.dont_ask_mode {
+                    if a == flag && it.peek().is_some_and(|v| *v == val) {
+                        it.next();
+                        o.perm = Perm::DontAsk;
+                        continue;
+                    }
+                }
             }
             if a == "--sandbox" && caps.supports_sandbox {
                 o.sandbox = true;
@@ -627,6 +636,10 @@ impl LaunchOpts {
                 }
                 Perm::Auto => {
                     let (flag, val) = perms.auto_mode.unwrap_or(perms.accept_edits);
+                    a.extend([flag.into(), val.into()]);
+                }
+                Perm::DontAsk => {
+                    let (flag, val) = perms.dont_ask_mode.unwrap_or(perms.accept_edits);
                     a.extend([flag.into(), val.into()]);
                 }
                 Perm::Bypass => a.push(perms.bypass.into()),

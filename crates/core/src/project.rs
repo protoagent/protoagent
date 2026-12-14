@@ -8,7 +8,7 @@ use crate::store::{project_exists, Assignment, ProjectInfo, Store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A card on Home: General first, then the recent projects whose folders still exist.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,6 +43,18 @@ pub struct ProjectArtifact {
     /// the transcript proves it: GitHub's "not found" means no access, not junk
     #[serde(default)]
     pub proven: bool,
+}
+
+/// A slash command, skill, or custom agent discovered from `.claude/` (project or user).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCommand {
+    pub name: String,
+    /// `"command"`, `"skill"`, or `"agent"`.
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
 }
 
 /// One project as its files say.
@@ -90,6 +102,9 @@ pub struct ProjectSnapshot {
     /// what the headless steps of `runs` reported at their end, by assignment id
     #[serde(default)]
     pub step_results: HashMap<String, crate::pipeline::StepResult>,
+    /// slash commands, skills, and custom agents discovered from `.claude/` (project + user)
+    #[serde(default)]
+    pub commands: Vec<ProjectCommand>,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -160,6 +175,7 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         summaries,
         profiles,
         step_results: crate::pipeline::step_results(home, &runs),
+        commands: scan_claude_context(Path::new(&abs)),
         runs,
         pipelines: crate::pipeline::list(Path::new(&abs), &roles)
             .into_iter()
@@ -176,6 +192,144 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         cpu_hist,
         data_bytes,
     })
+}
+
+/// Scan `.claude/{commands,skills,agents}` in `project_dir` and `~/.claude/` for pre-launch
+/// slash-command, skill, and agent hints (with YAML frontmatter `description` and `allowed-tools`).
+pub fn scan_claude_context(project_dir: &Path) -> Vec<ProjectCommand> {
+    let mut dirs = vec![project_dir.join(".claude")];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let user_dir = PathBuf::from(home).join(".claude");
+        if user_dir != dirs[0] {
+            dirs.push(user_dir);
+        }
+    }
+    scan_claude_dirs(&dirs)
+}
+
+fn scan_claude_dirs(dirs: &[PathBuf]) -> Vec<ProjectCommand> {
+    let mut seen: HashMap<(String, String), ProjectCommand> = HashMap::new();
+    // Iterate project first so project definitions override user-level ones of the same (kind, name).
+    for base in dirs {
+        // commands/*.md
+        if let Ok(entries) = std::fs::read_dir(base.join("commands")) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("md") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.is_empty() {
+                    continue;
+                }
+                let (description, allowed_tools) = read_frontmatter(&p);
+                seen.entry(("command".into(), stem.to_string()))
+                    .or_insert_with(|| ProjectCommand {
+                        name: stem.to_string(),
+                        kind: "command".into(),
+                        description,
+                        allowed_tools,
+                    });
+            }
+        }
+        // skills/*/SKILL.md
+        if let Ok(entries) = std::fs::read_dir(base.join("skills")) {
+            for e in entries.flatten() {
+                let p = e.path().join("SKILL.md");
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = e.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let (description, allowed_tools) = read_frontmatter(&p);
+                seen.entry(("skill".into(), name.clone()))
+                    .or_insert_with(|| ProjectCommand {
+                        name,
+                        kind: "skill".into(),
+                        description,
+                        allowed_tools,
+                    });
+            }
+        }
+        // agents/*.md
+        if let Ok(entries) = std::fs::read_dir(base.join("agents")) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("md") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.is_empty() {
+                    continue;
+                }
+                let (description, allowed_tools) = read_frontmatter(&p);
+                seen.entry(("agent".into(), stem.to_string()))
+                    .or_insert_with(|| ProjectCommand {
+                        name: stem.to_string(),
+                        kind: "agent".into(),
+                        description,
+                        allowed_tools,
+                    });
+            }
+        }
+    }
+    let mut out: Vec<ProjectCommand> = seen.into_values().collect();
+    out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Extract `description` and `allowed-tools` from a Markdown file's `---` YAML frontmatter.
+fn read_frontmatter(path: &Path) -> (String, Vec<String>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (String::new(), Vec::new());
+    };
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (String::new(), Vec::new());
+    }
+    let mut description = String::new();
+    let mut allowed_tools = Vec::new();
+    let mut in_tools_list = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if in_tools_list {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let v = item.trim().trim_matches(['"', '\'']);
+                if !v.is_empty() {
+                    allowed_tools.push(v.to_string());
+                }
+                continue;
+            }
+            in_tools_list = false;
+        }
+        if let Some(rest) = trimmed.strip_prefix("description:") {
+            description = rest.trim().trim_matches(['"', '\'']).to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("allowed-tools:") {
+            let val = rest.trim();
+            if val.is_empty() {
+                in_tools_list = true;
+            } else {
+                for part in val.trim_matches(['[', ']']).split(',') {
+                    let v = part.trim().trim_matches(['"', '\'']);
+                    if !v.is_empty() {
+                        allowed_tools.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (description, allowed_tools)
 }
 
 /// Finished runs of each pipeline a snapshot carries besides the live ones and those a session
@@ -850,5 +1004,57 @@ mod tests {
             .ends_with("-p/sid.jsonl"));
         a.agent_session_id.clear();
         assert!(transcript_path(&a, "").is_none());
+    }
+
+    #[test]
+    fn scans_claude_commands_skills_and_agents_with_frontmatter() {
+        let root = std::env::temp_dir().join(format!("pa-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj/.claude");
+        let user = root.join("user/.claude");
+        std::fs::create_dir_all(proj.join("commands")).unwrap();
+        std::fs::create_dir_all(proj.join("skills/rust-engineer")).unwrap();
+        std::fs::create_dir_all(proj.join("agents")).unwrap();
+        std::fs::create_dir_all(user.join("commands")).unwrap();
+
+        std::fs::write(
+            proj.join("commands/review.md"),
+            "---\ndescription: Review PR changes\nallowed-tools: Bash(git:*), Read\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            user.join("commands/review.md"),
+            "---\ndescription: User version (should be overridden)\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user.join("commands/global.md"),
+            "---\ndescription: Global cmd\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("skills/rust-engineer/SKILL.md"),
+            "---\ndescription: Idiomatic Rust\nallowed-tools:\n  - Bash(cargo:*)\n  - Read\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("agents/reviewer.md"),
+            "---\ndescription: Strict reviewer\n---\n",
+        )
+        .unwrap();
+
+        let cmds = scan_claude_dirs(&[proj, user]);
+        assert_eq!(cmds.len(), 4);
+        let review = cmds.iter().find(|c| c.name == "review").unwrap();
+        assert_eq!(review.kind, "command");
+        assert_eq!(review.description, "Review PR changes");
+        assert_eq!(review.allowed_tools, vec!["Bash(git:*)", "Read"]);
+        let skill = cmds.iter().find(|c| c.name == "rust-engineer").unwrap();
+        assert_eq!(skill.kind, "skill");
+        assert_eq!(skill.allowed_tools, vec!["Bash(cargo:*)", "Read"]);
+        let agent = cmds.iter().find(|c| c.name == "reviewer").unwrap();
+        assert_eq!(agent.kind, "agent");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

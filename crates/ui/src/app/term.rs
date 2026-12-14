@@ -699,6 +699,32 @@ impl App {
                     t.conn = c;
                 }
                 if auto_init && self.shows_feed(&session) {
+                    // Pre-seed `/` commands from the project's `.claude/` snapshot so autocomplete
+                    // works immediately before `initialize` replies.
+                    if let Some(proj) = self.ws.terms.get(&session).map(|t| t.project.clone()) {
+                        let pre: Vec<crate::workspace::SlashCmd> = self
+                            .states
+                            .get(&proj)
+                            .map(|s| {
+                                s.commands
+                                    .iter()
+                                    .filter(|c| c.kind != "agent")
+                                    .map(|c| crate::workspace::SlashCmd {
+                                        name: c.name.clone(),
+                                        description: c.description.clone(),
+                                        argument_hint: String::new(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !pre.is_empty() {
+                            if let Some(t) = self.ws.terms.get_mut(&session) {
+                                if t.commands.is_empty() {
+                                    t.commands = pre;
+                                }
+                            }
+                        }
+                    }
                     let supports_ctrl = self.find(&session).is_some_and(|(_, a)| {
                         protoagent_core::agent::AgentKind::from_name(&a.agent)
                             .caps()

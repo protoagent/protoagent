@@ -20,6 +20,12 @@ pub enum RoleMsg {
     Launch(persist::LaunchOpts),
     Extra(String),
     Prompt(text_editor::Action),
+    /// insert a `/command`, `/skill`, or `@agent` token into the role prompt; if `scoped`,
+    /// switch permissions to `dontAsk` (allowed tools come from the command's frontmatter)
+    InsertToken {
+        token: String,
+        scoped: bool,
+    },
     /// `start`: Save & start
     Save {
         start: bool,
@@ -146,6 +152,26 @@ impl App {
             }
             RoleMsg::Prompt(a) => {
                 self.roles.prompt.perform(a);
+                Task::none()
+            }
+            RoleMsg::InsertToken { token, scoped } => {
+                let mut cur = self.roles.prompt.text();
+                if !cur.is_empty() && !cur.ends_with('\n') && !cur.ends_with(' ') {
+                    cur.push(' ');
+                }
+                cur.push_str(&token);
+                cur.push(' ');
+                self.roles.prompt = text_editor::Content::with_text(&cur);
+                self.roles
+                    .prompt
+                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                if scoped
+                    && persist::agent_caps(&self.fields.agent)
+                        .permissions
+                        .is_some_and(|p| p.dont_ask_mode.is_some())
+                {
+                    self.fields.launch.perm = persist::Perm::DontAsk;
+                }
                 Task::none()
             }
             RoleMsg::Save { start } => {

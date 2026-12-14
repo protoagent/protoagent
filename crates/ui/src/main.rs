@@ -676,6 +676,14 @@ impl App {
             layers.push(palette::view(&self.palette));
         }
         if let Some(kind) = &self.modal {
+            let project_commands = match kind {
+                modal::Kind::Role { project, .. } => self
+                    .states
+                    .get(project)
+                    .map(|s| s.commands.as_slice())
+                    .unwrap_or(&[]),
+                _ => &[],
+            };
             layers.push(modal::view(
                 kind,
                 &self.fields,
@@ -684,6 +692,7 @@ impl App {
                 &self.keys.map,
                 &self.launch.agy_models,
                 &self.launch.agy_custom_agents,
+                project_commands,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();
