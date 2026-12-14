@@ -7,6 +7,7 @@
 mod actions;
 mod auth;
 mod poller;
+mod pr_full;
 mod query;
 mod status;
 mod target;
@@ -17,6 +18,11 @@ pub use actions::{
 };
 pub use auth::{connect, fetch, token_from, Client, Fetched, Problem, SOURCES};
 pub use poller::{client, invalidate, poll, Poller, View, Viewer};
+pub use pr_full::{
+    cap_patch, job_log_tail, overview_query, parse_overview, pr_overview, rest_file_diff,
+    PrCheckRun, PrComment, PrCommit, PrFileDiff, PrFileEntry, PrLabel, PrOverview, PrReview,
+    PrThread, MAX_PATCH_BYTES,
+};
 pub use query::{
     cache_path, load_cache, parse_response, plan, queries, save_cache, Cache, Entry, Rate,
     MAX_ALIASES, RATE_FLOOR,

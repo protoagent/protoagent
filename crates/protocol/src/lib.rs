@@ -84,6 +84,8 @@ pub mod cap {
     /// `Request::MoveReadPacked` and `Request::MoveWritePacked`; without them a move copies with
     /// `MoveRead` / `MoveWrite`.
     pub const MOVE_PACKED: &str = "move_read_packed";
+    /// `Request::GithubPrOverview`, `GithubPrFileDiff`, and `GithubJobLog` for the built-in PR Viewer.
+    pub const PR_VIEWER: &str = "pr_viewer";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -93,6 +95,7 @@ pub mod cap {
         READ_FILE,
         WRITE_FILE,
         MOVE_PACKED,
+        PR_VIEWER,
     ];
 }
 
@@ -680,6 +683,59 @@ pub enum Request {
     /// stripped to safe terminal input (`core::github::CiLog`).
     GithubCiLog {
         url: String,
+        lines: u32,
+    },
+    /// Full PR overview (metadata, body, reviews, threads, file list, commits, checks) for the
+    /// built-in PR Viewer (`core::github::PrOverview`). An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GithubPrOverview { url: "u".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "github_pr_overview", "url": "u"}));
+    /// ```
+    GithubPrOverview {
+        url: String,
+    },
+    /// Unified diff of a single file in a PR (`core::github::PrFileDiff`): local `git diff`
+    /// fast-path when `workdir` has `base_oid` and `head_oid`, otherwise GitHub REST `/files`.
+    /// An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GithubPrFileDiff {
+    ///     url: "u".into(),
+    ///     path: "a.rs".into(),
+    ///     base_oid: "b".into(),
+    ///     head_oid: "h".into(),
+    ///     workdir: "/p".into(),
+    /// }).unwrap();
+    /// assert_eq!(v["action"], "github_pr_file_diff");
+    /// assert_eq!(v["path"], "a.rs");
+    /// ```
+    GithubPrFileDiff {
+        url: String,
+        path: String,
+        #[serde(default)]
+        base_oid: String,
+        #[serde(default)]
+        head_oid: String,
+        #[serde(default)]
+        workdir: String,
+    },
+    /// Safe tail of a specific Actions job log (`core::github::CiLog`). An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GithubJobLog {
+    ///     url: "u".into(),
+    ///     job_id: 42,
+    ///     lines: 200,
+    /// }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "github_job_log", "url": "u", "job_id": 42, "lines": 200}));
+    /// ```
+    GithubJobLog {
+        url: String,
+        job_id: u64,
         lines: u32,
     },
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
@@ -1853,7 +1909,7 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer"]})
         );
         // each name is the request's own action tag
         for (c, req) in [

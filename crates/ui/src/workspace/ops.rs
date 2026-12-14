@@ -101,8 +101,8 @@ impl Workspace {
     /// After a session took its place in a group: its terminal (kept when it had one) and the
     /// cursor follow the focus. true: the terminal is new.
     pub(super) fn attach(&mut self, project: &ProjectKey, session: &SessionKey) -> bool {
-        // the file browser's tab has no terminal
-        if session.is_files() {
+        // non-terminal workspace tabs (file browser, PR viewer) have no terminal
+        if session.is_tool_tab() {
             self.sync_focus();
             return false;
         }
@@ -320,7 +320,7 @@ impl Workspace {
     pub fn project_of(&self, key: &SessionKey) -> Option<ProjectKey> {
         match self.terms.get(key) {
             Some(t) => Some(t.project.clone()),
-            None => key.is_files().then(|| ProjectKey::local("")),
+            None => key.is_tool_tab().then(|| ProjectKey::local("")),
         }
     }
 

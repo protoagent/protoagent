@@ -32,19 +32,32 @@ pub(super) fn pr_section<'a>(
                     no_action: true,
                     ..Default::default()
                 },
-                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
+                Msg::PrViewer(PrViewerMsg::Open {
+                    node: session.node.clone(),
+                    url: x.st.url.clone(),
+                    session: Some(session.clone()),
+                    workdir: String::new(),
+                }),
                 adapt::pr_action(&v, x.st, session),
             ),
-            None => pr_row(
-                &adapt::pr_row_view(x.st),
-                PrOpt {
-                    narrow: true,
-                    no_action: true,
-                    ..Default::default()
-                },
-                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
-                Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
-            ),
+            None => {
+                let open = Msg::PrViewer(PrViewerMsg::Open {
+                    node: session.node.clone(),
+                    url: x.st.url.clone(),
+                    session: Some(session.clone()),
+                    workdir: String::new(),
+                });
+                pr_row(
+                    &adapt::pr_row_view(x.st),
+                    PrOpt {
+                        narrow: true,
+                        no_action: true,
+                        ..Default::default()
+                    },
+                    open.clone(),
+                    open,
+                )
+            }
         })
         .collect();
     col.push(lhead(
@@ -246,7 +259,12 @@ fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, session: &SessionKey) -> Vec<
                     action_off: adapt::action_off(v, st),
                     ..Default::default()
                 },
-                Msg::Window(WindowMsg::OpenUrl(st.url.clone())),
+                Msg::PrViewer(PrViewerMsg::Open {
+                    node: session.node.clone(),
+                    url: st.url.clone(),
+                    session: Some(session.clone()),
+                    workdir: String::new(),
+                }),
                 adapt::pr_action(v, st, session),
             )
         })
@@ -398,7 +416,7 @@ pub(super) fn reviewer<'a>(
     let card = reviewer_card(prs, need, &rv);
     let rows: Vec<El<'a>> = rv
         .iter()
-        .map(|(x, v, at)| reviewed_row(x, *v, at))
+        .map(|(x, v, at)| reviewed_row(node, x, *v, at))
         .collect();
     column![
         boxed(card, RAISED, LINE, R_L)
@@ -473,7 +491,7 @@ fn reviewer_card<'a>(
 }
 
 /// A reviewed PR with our latest verdict on it.
-fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
+fn reviewed_row<'a>(node: &crate::NodeId, x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
     let said = match v {
         Verdict::Approved => "You approved",
         Verdict::ChangesRequested => "You requested changes",
@@ -520,7 +538,12 @@ fn reviewed_row<'a>(x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
         .spacing(SP2)
         .padding([SP2, SP3]),
         false,
-        Msg::Window(WindowMsg::OpenUrl(x.st.url.clone())),
+        Msg::PrViewer(PrViewerMsg::Open {
+            node: node.clone(),
+            url: x.st.url.clone(),
+            session: None,
+            workdir: String::new(),
+        }),
     )
     .width(Length::Fill)
     .into()

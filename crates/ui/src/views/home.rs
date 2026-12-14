@@ -129,12 +129,13 @@ pub(super) fn home(app: &App) -> El<'_> {
                         diff: true,
                         ..Default::default()
                     };
-                    pr_row(
-                        &v,
-                        o,
-                        Msg::Window(WindowMsg::OpenUrl(url.clone())),
-                        Msg::Window(WindowMsg::OpenUrl(url)),
-                    )
+                    let open = Msg::PrViewer(PrViewerMsg::Open {
+                        node: crate::NodeId::local(),
+                        url,
+                        session: None,
+                        workdir: String::new(),
+                    });
+                    pr_row(&v, o, open.clone(), open)
                 })
                 .collect(),
         )

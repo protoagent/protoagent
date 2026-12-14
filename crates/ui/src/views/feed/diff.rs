@@ -46,7 +46,7 @@ pub(crate) fn numbered_diff(tool: &str, input: &Value) -> Vec<DiffLine> {
                     new_no: None,
                     sign,
                     text,
-                    emphasis: None,
+                    emphasis: Vec::new(),
                 };
                 old_n += 1;
                 d
@@ -57,7 +57,7 @@ pub(crate) fn numbered_diff(tool: &str, input: &Value) -> Vec<DiffLine> {
                     new_no: Some(new_n),
                     sign,
                     text,
-                    emphasis: None,
+                    emphasis: Vec::new(),
                 };
                 new_n += 1;
                 d
@@ -68,7 +68,7 @@ pub(crate) fn numbered_diff(tool: &str, input: &Value) -> Vec<DiffLine> {
                     new_no: Some(new_n),
                     sign,
                     text,
-                    emphasis: None,
+                    emphasis: Vec::new(),
                 };
                 old_n += 1;
                 new_n += 1;
@@ -90,7 +90,7 @@ fn from_hunks(hunks: &[PatchHunk]) -> Vec<DiffLine> {
                 new_no: None,
                 sign: '@',
                 text: format!("@@ -{}, +{} @@", h.old_start, h.new_start),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         }
         let mut old_n = h.old_start;
@@ -107,7 +107,7 @@ fn from_hunks(hunks: &[PatchHunk]) -> Vec<DiffLine> {
                         new_no: None,
                         sign,
                         text: rest.to_string(),
-                        emphasis: None,
+                        emphasis: Vec::new(),
                     });
                     old_n += 1;
                 }
@@ -117,7 +117,7 @@ fn from_hunks(hunks: &[PatchHunk]) -> Vec<DiffLine> {
                         new_no: Some(new_n),
                         sign,
                         text: rest.to_string(),
-                        emphasis: None,
+                        emphasis: Vec::new(),
                     });
                     new_n += 1;
                 }
@@ -127,7 +127,7 @@ fn from_hunks(hunks: &[PatchHunk]) -> Vec<DiffLine> {
                         new_no: Some(new_n),
                         sign: ' ',
                         text: rest.to_string(),
-                        emphasis: None,
+                        emphasis: Vec::new(),
                     });
                     old_n += 1;
                     new_n += 1;

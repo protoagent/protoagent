@@ -556,6 +556,43 @@ pub fn verdict<'a, M: 'a>(v: Verdict, text: String) -> Element<'a, M> {
     r.push(t(text, T_META, c)).into()
 }
 
+/// Compact GitHub state pill for the PR Viewer header: octicon + state label in `GH_*` colour.
+pub fn pr_state_badge<'a, M: 'a>(state: protoagent_core::github::State) -> Element<'a, M> {
+    use protoagent_core::github::State;
+    let (icon_name, label, c) = match state {
+        State::Open => ("pr", "Open", GH_OPEN),
+        State::Draft => ("draft", "Draft", GH_DRAFT),
+        State::Merged => ("merged", "Merged", GH_MERGED),
+        State::Closed => ("pr-closed", "Closed", GH_CLOSED),
+    };
+    container(
+        row![
+            oi(icon_name, c, ICON_S),
+            t(label, T_META, c).font(SANS_SEMI)
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2])
+    .style(move |_| surface(Color { a: 0.14, ..c }, Color { a: 0.4, ..c }, R_M))
+    .into()
+}
+
+/// Octicon for a single CI check run (`status` + `conclusion`) in GitHub's palette.
+pub fn check_run_icon<'a, M: 'a>(status: &str, conclusion: &str) -> Element<'a, M> {
+    if status != "COMPLETED" && !status.is_empty() {
+        return oi("dot", GH_PENDING, ICON_S);
+    }
+    match conclusion {
+        "SUCCESS" | "NEUTRAL" => oi("check", GH_OPEN, ICON_S),
+        "SKIPPED" => oi("skip", GH_DRAFT, ICON_S),
+        "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "CANCELLED" | "ACTION_REQUIRED" => {
+            oi("x", GH_CLOSED, ICON_S)
+        }
+        _ => oi("dot", GH_PENDING, ICON_S),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
