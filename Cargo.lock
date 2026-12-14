@@ -3769,6 +3769,7 @@ version = "0.8.3"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64 0.22.1",
  "crossbeam-channel",
  "libc",
  "nix 0.29.0",
@@ -3812,6 +3813,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "arboard",
+ "base64 0.22.1",
  "crossbeam-channel",
  "iced",
  "iced-code-editor",

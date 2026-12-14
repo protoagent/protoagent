@@ -176,6 +176,7 @@ pub fn github_pr_overview(conn: &mut Connection, url: &str) -> Result<crate::git
 }
 
 /// Unified diff of a single file in a PR (local git fast-path or GitHub REST fallback).
+#[allow(clippy::too_many_arguments)]
 pub fn github_pr_file_diff(
     conn: &mut Connection,
     url: &str,
@@ -183,6 +184,8 @@ pub fn github_pr_file_diff(
     base_oid: &str,
     head_oid: &str,
     workdir: &str,
+    ignore_ws: bool,
+    context: u32,
 ) -> Result<crate::github::PrFileDiff> {
     if conn.lacks(protoagent_protocol::cap::PR_VIEWER) {
         anyhow::bail!("daemon on this node needs an update for the built-in PR viewer");
@@ -191,6 +194,30 @@ pub fn github_pr_file_diff(
         conn,
         &Request::GithubPrFileDiff {
             url: url.into(),
+            path: path.into(),
+            base_oid: base_oid.into(),
+            head_oid: head_oid.into(),
+            workdir: workdir.into(),
+            ignore_ws,
+            context,
+        },
+    )
+}
+
+/// Before/after raw image bytes (base64) for an image file in a PR from local git.
+pub fn github_pr_image_diff(
+    conn: &mut Connection,
+    path: &str,
+    base_oid: &str,
+    head_oid: &str,
+    workdir: &str,
+) -> Result<crate::github::PrImageDiff> {
+    if conn.lacks(protoagent_protocol::cap::PR_VIEWER) {
+        anyhow::bail!("daemon on this node needs an update for the built-in PR viewer");
+    }
+    call_as(
+        conn,
+        &Request::GithubPrImageDiff {
             path: path.into(),
             base_oid: base_oid.into(),
             head_oid: head_oid.into(),

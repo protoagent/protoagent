@@ -51,7 +51,7 @@ pub(crate) use palette::PaletteMsg;
 pub(crate) use panes::PaneMsg;
 pub(crate) use panes::TabDrag;
 pub(crate) use pr_viewer::{
-    FileDiffLoad, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab, PrViewerUi,
+    FileDiffLoad, ImageDiffMode, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab, PrViewerUi,
 };
 pub(crate) use prs::{PrMsg, PrsUi};
 pub(crate) use roles::{RoleMsg, RolesUi};

@@ -102,6 +102,10 @@ pub mod cap {
     ];
 }
 
+fn default_diff_context() -> u32 {
+    3
+}
+
 /// Session lifecycle state. Same strings on the wire as before ("running", …); a value from a
 /// newer daemon that this build does not know reads as `Stopped` instead of failing the list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,12 +715,40 @@ pub enum Request {
     ///     base_oid: "b".into(),
     ///     head_oid: "h".into(),
     ///     workdir: "/p".into(),
+    ///     ignore_ws: false,
+    ///     context: 3,
     /// }).unwrap();
     /// assert_eq!(v["action"], "github_pr_file_diff");
     /// assert_eq!(v["path"], "a.rs");
     /// ```
     GithubPrFileDiff {
         url: String,
+        path: String,
+        #[serde(default)]
+        base_oid: String,
+        #[serde(default)]
+        head_oid: String,
+        #[serde(default)]
+        workdir: String,
+        #[serde(default)]
+        ignore_ws: bool,
+        #[serde(default = "default_diff_context")]
+        context: u32,
+    },
+    /// Before/after raw image bytes (base64) for an image file in a PR (`core::github::PrImageDiff`),
+    /// read from local git (`git show <oid>:<path>`). An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GithubPrImageDiff {
+    ///     path: "a.png".into(),
+    ///     base_oid: "b".into(),
+    ///     head_oid: "h".into(),
+    ///     workdir: "/p".into(),
+    /// }).unwrap();
+    /// assert_eq!(v["action"], "github_pr_image_diff");
+    /// ```
+    GithubPrImageDiff {
         path: String,
         #[serde(default)]
         base_oid: String,

@@ -1,27 +1,33 @@
 //! Built-in PR Viewer workspace tab (`views::pr_viewer`): compact GitHub-styled PR header +
-//! interactive Review bar, Overview (`MdDoc` + conversation + threads with Reply/Resolve/Send to
-//! agent + comment composer), Files (file list + virtualized Unified/Split `PrecomputedDiff` +
-//! Viewed toggle + inline comment composer + Send to agent), Checks (runs + log viewer + Re-run
-//! failed + Send log), and Commits.
+//! batched Review bar, Overview (`MdDoc` + conversation + threads with Reply/Resolve/Send to
+//! agent + comment composer), Files (grouped folder tree + interactive virtualized Unified/Split
+//! `PrecomputedDiff` with clickable `+` gutter, inline threads & composer, Image Diff, `-w`,
+//! `Full context`, Viewed toggle, Edit in Files), Checks (runs + log viewer + Re-run failed +
+//! Send log), and Commits (click to scope `Files` to a commit).
 
 use super::*;
-use crate::app::{FileDiffLoad, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab};
+use crate::app::{FileDiffLoad, ImageDiffMode, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab};
 use components::{
-    area, boxed, btn, check_run_icon, fit, hline, icon, icon_btn_s, label, oi, pr_state_badge,
-    scroll, semi, state_block, surface, t, verdict, view_markdown_blocks, view_precomputed_diff,
-    vline, Block, Kind, Verdict, ICON_EXTERNAL, ICON_PANEL_L, ICON_RESTART, ICON_SEARCH,
+    area, boxed, btn, check_run_icon, chevron, fit, hline, icon, icon_btn_s, label, oi,
+    pr_state_badge, scroll, semi, state_block, surface, t, verdict, view_markdown_blocks,
+    view_precomputed_diff_interactive, vline, Block, Kind, Verdict, ICON_EXTERNAL, ICON_PANEL_L,
+    ICON_RESTART, ICON_SEARCH,
 };
-use iced::widget::{column, container, row, scrollable, space, text_input, Column, Row};
+use iced::widget::{
+    column, container, image, image::Handle as ImageHandle, row, scrollable, space, text_input,
+    Column, Row,
+};
 use iced::{Alignment, Length};
-use protoagent_core::github::{PrOverview, State};
+use protoagent_core::github::{PrFileEntry, PrOverview, PrThread, State};
 use protoagent_ui_lib::diff_model::{is_generated_or_lockfile, split_path, DiffViewMode};
+use std::collections::BTreeMap;
 use theme::{
     CANVAS, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, NEG, OVERLAY, PICKED, POS, RAISED, R_L,
     R_M, R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, SP_S, SP_XS, TERM_BG, T_BODY, T_CAP, T_HEAD,
     T_META, T_TITLE,
 };
 
-const FILE_LIST_W: f32 = 260.0;
+const FILE_LIST_W: f32 = 270.0;
 const CHECKS_LIST_W: f32 = 300.0;
 
 /// Main entry point rendered inside a `pane_grid` group when its active tab is a PR (`id.is_pr()`).
@@ -58,7 +64,7 @@ pub(super) fn panel<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             PrViewerTab::Overview => overview_tab(st, ov),
             PrViewerTab::Files => files_tab(st, ov),
             PrViewerTab::Checks => checks_tab(st, ov),
-            PrViewerTab::Commits => commits_tab(ov),
+            PrViewerTab::Commits => commits_tab(st, ov),
         };
         let mut root = column![pr_header(app, st, ov)];
         if st.review_open {
@@ -123,13 +129,20 @@ fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
     }
     let is_open = matches!(ov.state, State::Open | State::Draft);
     if is_open {
+        let rev_label = if st.review_open {
+            "Close review".to_string()
+        } else if !st.pending_comments.is_empty() {
+            format!("Review ({})", st.pending_comments.len())
+        } else {
+            "Review".to_string()
+        };
         actions = actions.push(btn(
-            if st.review_open {
-                "Close review"
+            &rev_label,
+            if !st.pending_comments.is_empty() {
+                Kind::Primary
             } else {
-                "Review"
+                Kind::Normal
             },
-            Kind::Normal,
             true,
             None,
             Msg::PrViewer(PrViewerMsg::ToggleReview(key.clone())),
@@ -233,7 +246,38 @@ fn review_bar<'a>(st: &'a PrTabState) -> El<'a> {
     .spacing(SP2)
     .align_y(Alignment::Center);
 
-    container(bar)
+    let mut col = column![bar].spacing(SP2);
+    if !st.pending_comments.is_empty() {
+        let mut q = Column::new().spacing(SP_XS);
+        q = q.push(t(
+            format!(
+                "Queued inline comments ({}) — submitted together with this review:",
+                st.pending_comments.len()
+            ),
+            T_CAP,
+            FG_3,
+        ));
+        for (i, pc) in st.pending_comments.iter().enumerate() {
+            q = q.push(
+                row![
+                    t(format!("{}:{}", pc.path, pc.line), T_CAP, FG_2).font(MONO),
+                    fit(pc.body.clone(), T_CAP, FG, SANS),
+                    btn(
+                        "Remove",
+                        Kind::Quiet,
+                        true,
+                        None,
+                        Msg::PrViewer(PrViewerMsg::RemovePendingComment(key.clone(), i)),
+                    ),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+            );
+        }
+        col = col.push(q);
+    }
+
+    container(col)
         .padding([SP2, SP4])
         .width(Length::Fill)
         .style(|_| surface(OVERLAY, OVERLAY, 0.0))
@@ -285,6 +329,112 @@ fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
         .into()
 }
 
+fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bool) -> El<'a> {
+    let key = &st.key;
+    let status_txt = if th.is_resolved {
+        "Resolved"
+    } else if th.is_outdated {
+        "Outdated"
+    } else {
+        "Unresolved"
+    };
+    let mut th_head = Row::new().spacing(SP2).align_y(Alignment::Center);
+    if show_loc {
+        let loc = match th.line {
+            Some(l) => format!("{}:{l}", th.path),
+            None => th.path.clone(),
+        };
+        th_head = th_head.push(t(loc, T_META, FG_2).font(MONO));
+    } else {
+        th_head = th_head.push(t("Review thread", T_CAP, FG_3));
+    }
+    th_head = th_head
+        .push(space::horizontal())
+        .push(t(status_txt, T_CAP, FG_3));
+    if st.session.is_some() {
+        th_head = th_head.push(btn(
+            "Send to agent",
+            Kind::Quiet,
+            true,
+            None,
+            Msg::PrViewer(PrViewerMsg::SendThreadToAgent(key.clone(), th.id.clone())),
+        ));
+    }
+    th_head = th_head.push(btn(
+        if th.is_resolved {
+            "Unresolve"
+        } else {
+            "Resolve"
+        },
+        Kind::Quiet,
+        true,
+        None,
+        Msg::PrViewer(PrViewerMsg::ToggleResolveThread(
+            key.clone(),
+            th.id.clone(),
+            !th.is_resolved,
+        )),
+    ));
+
+    let mut card = column![th_head].spacing(SP2);
+    for c in &th.comments {
+        let body: El<'a> = match st.comment_docs.get(&c.id) {
+            Some(doc) => view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url))),
+            None => t(c.body.clone(), T_BODY, FG_2).into(),
+        };
+        card = card.push(hline()).push(
+            column![
+                row![
+                    semi(c.author.clone(), T_META, FG),
+                    t(data::ago(&c.created_at), T_CAP, FG_3),
+                ]
+                .spacing(SP2),
+                body,
+            ]
+            .spacing(SP1),
+        );
+    }
+
+    let draft = st
+        .thread_drafts
+        .get(&th.id)
+        .map(String::as_str)
+        .unwrap_or("");
+    let reply_in = text_input("Reply to thread…", draft)
+        .on_input({
+            let k = key.clone();
+            let tid = th.id.clone();
+            move |s| Msg::PrViewer(PrViewerMsg::ThreadDraft(k.clone(), tid.clone(), s))
+        })
+        .on_submit(Msg::PrViewer(PrViewerMsg::ReplyThread(
+            key.clone(),
+            th.id.clone(),
+        )))
+        .size(T_META)
+        .padding([SP1, SP2])
+        .width(Length::Fill)
+        .style(|_, s| components::input_style(s));
+    card = card.push(hline()).push(
+        row![
+            reply_in,
+            btn(
+                "Reply",
+                Kind::Normal,
+                true,
+                None,
+                Msg::PrViewer(PrViewerMsg::ReplyThread(key.clone(), th.id.clone())),
+            ),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center),
+    );
+
+    boxed(card, RAISED, LINE_2, R_L)
+        .padding(SP3)
+        .width(Length::Fill)
+        .into()
+}
+
 fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     let key = &st.key;
     let mut left = Column::new().spacing(SP3).width(Length::Fill);
@@ -327,112 +477,8 @@ fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             ));
         }
         left = left.push(head);
-
         for th in &ov.threads {
-            let status_txt = if th.is_resolved {
-                "Resolved"
-            } else if th.is_outdated {
-                "Outdated"
-            } else {
-                "Unresolved"
-            };
-            let loc = match th.line {
-                Some(l) => format!("{}:{l}", th.path),
-                None => th.path.clone(),
-            };
-            let mut th_head = row![
-                t(loc, T_META, FG_2).font(MONO),
-                space::horizontal(),
-                t(status_txt, T_CAP, FG_3),
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center);
-            if st.session.is_some() {
-                th_head = th_head.push(btn(
-                    "Send to agent",
-                    Kind::Quiet,
-                    true,
-                    None,
-                    Msg::PrViewer(PrViewerMsg::SendThreadToAgent(key.clone(), th.id.clone())),
-                ));
-            }
-            th_head = th_head.push(btn(
-                if th.is_resolved {
-                    "Unresolve"
-                } else {
-                    "Resolve"
-                },
-                Kind::Quiet,
-                true,
-                None,
-                Msg::PrViewer(PrViewerMsg::ToggleResolveThread(
-                    key.clone(),
-                    th.id.clone(),
-                    !th.is_resolved,
-                )),
-            ));
-
-            let mut card = column![th_head].spacing(SP2);
-            for c in &th.comments {
-                let body: El<'a> = match st.comment_docs.get(&c.id) {
-                    Some(doc) => {
-                        view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url)))
-                    }
-                    None => t(c.body.clone(), T_BODY, FG_2).into(),
-                };
-                card = card.push(hline()).push(
-                    column![
-                        row![
-                            semi(c.author.clone(), T_META, FG),
-                            t(data::ago(&c.created_at), T_CAP, FG_3),
-                        ]
-                        .spacing(SP2),
-                        body,
-                    ]
-                    .spacing(SP1),
-                );
-            }
-
-            // Reply input per thread
-            let draft = st
-                .thread_drafts
-                .get(&th.id)
-                .map(String::as_str)
-                .unwrap_or("");
-            let reply_in = text_input("Reply to thread…", draft)
-                .on_input({
-                    let k = key.clone();
-                    let tid = th.id.clone();
-                    move |s| Msg::PrViewer(PrViewerMsg::ThreadDraft(k.clone(), tid.clone(), s))
-                })
-                .on_submit(Msg::PrViewer(PrViewerMsg::ReplyThread(
-                    key.clone(),
-                    th.id.clone(),
-                )))
-                .size(T_META)
-                .padding([SP1, SP2])
-                .width(Length::Fill)
-                .style(|_, s| components::input_style(s));
-            card = card.push(hline()).push(
-                row![
-                    reply_in,
-                    btn(
-                        "Reply",
-                        Kind::Normal,
-                        true,
-                        None,
-                        Msg::PrViewer(PrViewerMsg::ReplyThread(key.clone(), th.id.clone())),
-                    ),
-                ]
-                .spacing(SP2)
-                .align_y(Alignment::Center),
-            );
-
-            left = left.push(
-                boxed(card, RAISED, LINE, R_L)
-                    .padding(SP3)
-                    .width(Length::Fill),
-            );
+            left = left.push(thread_card(st, th, true));
         }
     }
 
@@ -605,69 +651,93 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             R_M,
         );
 
-        let mut list = Column::new().spacing(SP_XS).width(Length::Fill);
+        // Group filtered files by directory into a collapsible folder tree
+        let mut by_dir: BTreeMap<&str, Vec<&PrFileEntry>> = BTreeMap::new();
         for f in ov
             .files
             .iter()
             .filter(|f| q.is_empty() || f.path.to_lowercase().contains(&q))
         {
-            let selected = st.selected_file.as_deref() == Some(f.path.as_str());
-            let (dir, name) = split_path(&f.path);
-            let badge = match f.change_type.as_str() {
-                "ADDED" => "A",
-                "DELETED" => "D",
-                "RENAMED" => "R",
-                _ => "M",
-            };
-            let threads = ov
-                .threads
-                .iter()
-                .filter(|th| th.path == f.path && !th.is_resolved)
-                .count();
-            let mut meta = row![
-                t(format!("+{}", f.additions), T_CAP, POS).font(MONO),
-                t(format!("−{}", f.deletions), T_CAP, NEG).font(MONO),
-            ]
-            .spacing(SP1);
-            if threads > 0 {
-                meta = meta.push(
-                    row![
-                        oi("comment", FG_3, theme::ICON_BTN_S),
-                        t(threads.to_string(), T_CAP, FG_3),
-                    ]
-                    .spacing(SP_XS),
+            let (dir, _) = split_path(&f.path);
+            by_dir.entry(dir).or_default().push(f);
+        }
+
+        let mut list = Column::new().spacing(SP_XS).width(Length::Fill);
+        for (dir, files) in by_dir {
+            let open = !st.collapsed_dirs.contains(dir);
+            if !dir.is_empty() {
+                let dir_label = dir.trim_end_matches('/');
+                list = list.push(
+                    area(
+                        row![chevron(open), fit(dir_label.to_string(), T_CAP, FG_3, MONO),]
+                            .spacing(SP1)
+                            .padding([SP1, SP2])
+                            .align_y(Alignment::Center),
+                        false,
+                        Msg::PrViewer(PrViewerMsg::ToggleDir(key.clone(), dir.to_string())),
+                    )
+                    .width(Length::Fill),
                 );
             }
-            if f.viewed {
-                meta = meta.push(t("viewed", T_CAP, FG_3));
+            if !dir.is_empty() && !open {
+                continue;
             }
-            let row_body = row![
-                t(badge, T_CAP, FG_3).font(MONO_SEMI),
-                column![
-                    fit(name.to_string(), T_META, FG, MONO),
-                    if dir.is_empty() {
-                        El::from(meta)
-                    } else {
-                        column![fit(dir.to_string(), T_CAP, FG_3, MONO), meta]
-                            .spacing(SP_XS)
-                            .into()
-                    }
+            for f in files {
+                let selected = st.selected_file.as_deref() == Some(f.path.as_str());
+                let (_, name) = split_path(&f.path);
+                let badge = match f.change_type.as_str() {
+                    "ADDED" => "A",
+                    "DELETED" => "D",
+                    "RENAMED" => "R",
+                    _ => "M",
+                };
+                let threads = ov
+                    .threads
+                    .iter()
+                    .filter(|th| th.path == f.path && !th.is_resolved)
+                    .count();
+                let mut meta = row![
+                    t(format!("+{}", f.additions), T_CAP, POS).font(MONO),
+                    t(format!("−{}", f.deletions), T_CAP, NEG).font(MONO),
                 ]
-                .spacing(SP_XS)
-                .width(Length::Fill),
-            ]
-            .spacing(SP2)
-            .padding([SP1, SP2])
-            .align_y(Alignment::Start);
+                .spacing(SP1);
+                if threads > 0 {
+                    meta = meta.push(
+                        row![
+                            oi("comment", FG_3, theme::ICON_BTN_S),
+                            t(threads.to_string(), T_CAP, FG_3),
+                        ]
+                        .spacing(SP_XS),
+                    );
+                }
+                if f.viewed {
+                    meta = meta.push(t("viewed", T_CAP, FG_3));
+                }
+                let indent = if dir.is_empty() { SP2 } else { SP4 };
+                let row_body = row![
+                    t(badge, T_CAP, FG_3).font(MONO_SEMI),
+                    column![fit(name.to_string(), T_META, FG, MONO), meta]
+                        .spacing(SP_XS)
+                        .width(Length::Fill),
+                ]
+                .spacing(SP2)
+                .padding(iced::Padding {
+                    top: SP1,
+                    right: SP2,
+                    bottom: SP1,
+                    left: indent,
+                })
+                .align_y(Alignment::Start);
 
-            list = list.push(
-                area(
-                    row_body,
-                    selected,
-                    Msg::PrViewer(PrViewerMsg::SelectFile(key.clone(), f.path.clone())),
-                )
-                .width(Length::Fill),
-            );
+                list = list.push(
+                    area(
+                        row_body,
+                        selected,
+                        Msg::PrViewer(PrViewerMsg::SelectFile(key.clone(), f.path.clone())),
+                    )
+                    .width(Length::Fill),
+                );
+            }
         }
 
         let sidebar = column![
@@ -688,16 +758,15 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             .iter()
             .find(|f| f.path == *path)
             .is_some_and(|f| f.viewed);
-        let mode_btn = |m: DiffViewMode| {
-            let on = st.diff_mode == m;
+        let pill_btn = |label_txt: &'static str, on: bool, msg: Msg| {
             let bg = if on { PICKED } else { iced::Color::TRANSPARENT };
             let bd = if on { LINE_2 } else { iced::Color::TRANSPARENT };
             area(
-                container(t(m.label(), T_CAP, if on { FG } else { FG_3 }))
+                container(t(label_txt, T_CAP, if on { FG } else { FG_3 }))
                     .padding([SP_XS, SP2])
                     .style(move |_| surface(bg, bd, R_S)),
                 false,
-                Msg::PrViewer(PrViewerMsg::SetDiffMode(key.clone(), m)),
+                msg,
             )
         };
         let mut toolbar = row![
@@ -712,6 +781,16 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
         .spacing(SP2)
         .align_y(Alignment::Center);
 
+        if let Some((_, _, short)) = &st.commit_scope {
+            toolbar = toolbar.push(btn(
+                &format!("Commit {short} ×"),
+                Kind::Normal,
+                true,
+                None,
+                Msg::PrViewer(PrViewerMsg::SetCommitScope(key.clone(), None)),
+            ));
+        }
+
         if let Some(FileDiffLoad::Loaded { source, .. }) = st.diffs.get(path) {
             let src_label = if source == "local_git" {
                 "local git"
@@ -721,8 +800,26 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             toolbar = toolbar.push(t(src_label, T_CAP, FG_3));
         }
         toolbar = toolbar
-            .push(mode_btn(DiffViewMode::Unified))
-            .push(mode_btn(DiffViewMode::Split))
+            .push(pill_btn(
+                "-w",
+                st.ignore_ws,
+                Msg::PrViewer(PrViewerMsg::ToggleIgnoreWs(key.clone())),
+            ))
+            .push(pill_btn(
+                "Full ctx",
+                st.full_context,
+                Msg::PrViewer(PrViewerMsg::ToggleFullContext(key.clone())),
+            ))
+            .push(pill_btn(
+                DiffViewMode::Unified.label(),
+                st.diff_mode == DiffViewMode::Unified,
+                Msg::PrViewer(PrViewerMsg::SetDiffMode(key.clone(), DiffViewMode::Unified)),
+            ))
+            .push(pill_btn(
+                DiffViewMode::Split.label(),
+                st.diff_mode == DiffViewMode::Split,
+                Msg::PrViewer(PrViewerMsg::SetDiffMode(key.clone(), DiffViewMode::Split)),
+            ))
             .push(btn(
                 if viewed { "Viewed ✓" } else { "Mark viewed" },
                 if viewed { Kind::Normal } else { Kind::Quiet },
@@ -733,13 +830,6 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                     path.clone(),
                     !viewed,
                 )),
-            ))
-            .push(btn(
-                "Comment line",
-                Kind::Quiet,
-                true,
-                None,
-                Msg::PrViewer(PrViewerMsg::ToggleInlineComposer(key.clone())),
             ));
         if st.session.is_some() {
             toolbar = toolbar.push(btn(
@@ -788,6 +878,9 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             }))
             .padding(SP4)
             .into(),
+            Some(FileDiffLoad::ImageLoaded { base, head }) => {
+                image_diff_view(st, base.as_ref(), head.as_ref())
+            }
             Some(FileDiffLoad::Loaded {
                 diff, truncated, ..
             }) => {
@@ -808,11 +901,22 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                     .into()
                 } else {
                     let key_sc = key.clone();
-                    let rendered = view_precomputed_diff(
+                    let key_click = key.clone();
+                    let file_threads: Vec<&PrThread> =
+                        ov.threads.iter().filter(|th| th.path == *path).collect();
+                    let rendered = view_precomputed_diff_interactive(
                         diff,
                         st.diff_mode,
                         st.diff_scroll_y,
                         st.diff_viewport_h,
+                        move |ln, side| {
+                            Msg::PrViewer(PrViewerMsg::OpenInlineAt(
+                                key_click.clone(),
+                                ln,
+                                side.into(),
+                            ))
+                        },
+                        move |ln, side| inline_slot(st, &file_threads, ln, side),
                     );
                     scrollable(rendered)
                         .on_scroll(move |vp| {
@@ -829,56 +933,17 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             }
         };
 
-        let mut col = column![container(toolbar)
-            .padding([SP1, SP3])
-            .width(Length::Fill)
-            .style(|_| surface(RAISED, RAISED, 0.0))];
-        if st.inline_open {
-            let line_in = text_input("Line #", &st.inline_line)
-                .on_input({
-                    let k = key.clone();
-                    move |s| Msg::PrViewer(PrViewerMsg::InlineLine(k.clone(), s))
-                })
-                .size(T_META)
-                .padding([SP1, SP2])
-                .width(Length::Fixed(80.0))
-                .style(|_, s| components::input_style(s));
-            let body_in = text_input("Inline comment on this file…", &st.inline_draft)
-                .on_input({
-                    let k = key.clone();
-                    move |s| Msg::PrViewer(PrViewerMsg::InlineDraft(k.clone(), s))
-                })
-                .on_submit(Msg::PrViewer(PrViewerMsg::SubmitInlineComment(key.clone())))
-                .size(T_META)
-                .padding([SP1, SP2])
+        column![
+            container(toolbar)
+                .padding([SP1, SP3])
                 .width(Length::Fill)
-                .style(|_, s| components::input_style(s));
-            col = col.push(hline()).push(
-                container(
-                    row![
-                        line_in,
-                        body_in,
-                        btn(
-                            "Post",
-                            Kind::Primary,
-                            true,
-                            None,
-                            Msg::PrViewer(PrViewerMsg::SubmitInlineComment(key.clone())),
-                        ),
-                    ]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center),
-                )
-                .padding([SP2, SP3])
-                .width(Length::Fill)
-                .style(|_| surface(OVERLAY, OVERLAY, 0.0)),
-            );
-        }
-        col.push(hline())
-            .push(container(body).width(Length::Fill).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+                .style(|_| surface(RAISED, RAISED, 0.0)),
+            hline(),
+            container(body).width(Length::Fill).height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     } else {
         container(state_block(Block::Empty {
             title: "No files changed".into(),
@@ -892,6 +957,142 @@ fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     };
 
     split.push(diff_pane).into()
+}
+
+/// Renders existing review threads and/or the active inline composer directly beneath `line`.
+fn inline_slot<'a>(
+    st: &'a PrTabState,
+    file_threads: &[&'a PrThread],
+    line: u32,
+    side: &'static str,
+) -> Option<El<'a>> {
+    let matching: Vec<&PrThread> = file_threads
+        .iter()
+        .copied()
+        .filter(|th| th.line == Some(line as u64))
+        .collect();
+    let composing = st
+        .inline_target
+        .as_ref()
+        .is_some_and(|(l, s)| *l == line && s == side);
+    if matching.is_empty() && !composing {
+        return None;
+    }
+    let key = &st.key;
+    let mut col = Column::new().spacing(SP2).width(Length::Fill);
+    for th in matching {
+        col = col.push(thread_card(st, th, false));
+    }
+    if composing {
+        let input = text_input(
+            &format!("Comment on line {line} ({side})…"),
+            &st.inline_draft,
+        )
+        .on_input({
+            let k = key.clone();
+            move |s| Msg::PrViewer(PrViewerMsg::InlineDraft(k.clone(), s))
+        })
+        .on_submit(Msg::PrViewer(PrViewerMsg::SubmitInlineComment(key.clone())))
+        .size(T_META)
+        .padding([SP1, SP2])
+        .width(Length::Fill)
+        .style(|_, s| components::input_style(s));
+        let composer = boxed(
+            row![
+                input,
+                btn(
+                    "Add to review",
+                    Kind::Normal,
+                    true,
+                    None,
+                    Msg::PrViewer(PrViewerMsg::QueueInlineComment(key.clone())),
+                ),
+                btn(
+                    "Post now",
+                    Kind::Primary,
+                    true,
+                    None,
+                    Msg::PrViewer(PrViewerMsg::SubmitInlineComment(key.clone())),
+                ),
+                btn(
+                    "Cancel",
+                    Kind::Quiet,
+                    true,
+                    None,
+                    Msg::PrViewer(PrViewerMsg::CloseInline(key.clone())),
+                ),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+            OVERLAY,
+            LINE_2,
+            R_M,
+        )
+        .padding(SP2)
+        .width(Length::Fill);
+        col = col.push(composer);
+    }
+    Some(
+        container(col)
+            .padding([SP2, SP4])
+            .width(Length::Fill)
+            .into(),
+    )
+}
+
+fn image_diff_view<'a>(
+    st: &'a PrTabState,
+    base: Option<&'a ImageHandle>,
+    head: Option<&'a ImageHandle>,
+) -> El<'a> {
+    let key = &st.key;
+    let mut mode_row = Row::new().spacing(SP2).align_y(Alignment::Center);
+    for m in ImageDiffMode::ALL {
+        let on = st.image_mode == m;
+        let bg = if on { PICKED } else { iced::Color::TRANSPARENT };
+        let bd = if on { LINE_2 } else { iced::Color::TRANSPARENT };
+        mode_row = mode_row.push(area(
+            container(t(m.label(), T_CAP, if on { FG } else { FG_3 }))
+                .padding([SP_XS, SP2])
+                .style(move |_| surface(bg, bd, R_S)),
+            false,
+            Msg::PrViewer(PrViewerMsg::SetImageMode(key.clone(), m)),
+        ));
+    }
+
+    let img_card = |title: &'static str, handle: Option<&'a ImageHandle>| -> El<'a> {
+        let inner: El<'a> = match handle {
+            Some(h) => image(h.clone()).width(Length::Fill).into(),
+            None => t("Not present", T_META, FG_3).into(),
+        };
+        boxed(
+            column![label(title), inner]
+                .spacing(SP2)
+                .width(Length::Fill),
+            RAISED,
+            LINE,
+            R_L,
+        )
+        .padding(SP3)
+        .width(Length::FillPortion(1))
+        .into()
+    };
+
+    let body: El<'a> = match st.image_mode {
+        ImageDiffMode::SideBySide => row![img_card("Before", base), img_card("After", head)]
+            .spacing(SP3)
+            .width(Length::Fill)
+            .into(),
+        ImageDiffMode::Before => img_card("Before", base),
+        ImageDiffMode::After => img_card("After", head),
+    };
+
+    scroll(
+        column![mode_row, body]
+            .spacing(SP3)
+            .padding(SP4)
+            .width(Length::Fill),
+    )
 }
 
 fn checks_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
@@ -1053,7 +1254,7 @@ fn checks_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     .into()
 }
 
-fn commits_tab<'a>(ov: &'a PrOverview) -> El<'a> {
+fn commits_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     if ov.commits.is_empty() {
         return container(state_block(Block::Empty {
             title: "No commits".into(),
@@ -1065,11 +1266,16 @@ fn commits_tab<'a>(ov: &'a PrOverview) -> El<'a> {
         .height(Length::Fill)
         .into();
     }
-    let mut rows: Vec<El<'a>> = Vec::with_capacity(ov.commits.len());
+    let key = &st.key;
+    let mut rows: Vec<El<'a>> = Vec::with_capacity(ov.commits.len() * 2);
     for (i, c) in ov.commits.iter().enumerate() {
         if i > 0 {
             rows.push(hline());
         }
+        let selected = st
+            .commit_scope
+            .as_ref()
+            .is_some_and(|(_, oid, _)| oid == &c.oid);
         let r = row![
             t(c.short_oid.clone(), T_META, FG_3).font(MONO),
             column![
@@ -1083,11 +1289,20 @@ fn commits_tab<'a>(ov: &'a PrOverview) -> El<'a> {
             ]
             .spacing(SP_XS)
             .width(Length::Fill),
+            t("Inspect diff ›", T_CAP, FG_3),
         ]
         .spacing(SP3)
         .padding([SP2, SP3])
         .align_y(Alignment::Center);
-        rows.push(r.into());
+        rows.push(
+            area(
+                r,
+                selected,
+                Msg::PrViewer(PrViewerMsg::SetCommitScope(key.clone(), Some(i))),
+            )
+            .width(Length::Fill)
+            .into(),
+        );
     }
     scroll(
         container(boxed(Column::with_children(rows), RAISED, LINE, R_L).width(Length::Fill))

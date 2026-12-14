@@ -22,6 +22,7 @@ protoagent-protocol = { path = "../protocol" }
 protoagent-sys = { path = "../sys" }
 protoagent-core = { path = "../core", features = ["sqlite"] }
 anyhow = { workspace = true }
+base64 = { workspace = true }
 thiserror = { workspace = true }
 imara-diff = { workspace = true }
 iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced", "svg", "image", "markdown"] }
