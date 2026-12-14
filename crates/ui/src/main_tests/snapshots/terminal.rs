@@ -81,7 +81,13 @@ fn feed_pane() {
 #[test]
 fn feed_composer() {
     let mut t = rich_feed_screen();
-    t.set_draft("Inspect @crates/ui/src/theme.rs then /co");
+    t.mode = Some("bypassPermissions".into());
+    t.commands.push(workspace::SlashCmd {
+        name: "rust-engineer".into(),
+        description: "Writes, reviews, and debugs idiomatic Rust code with memory safety and zero-cost abstractions. Implements ownership patterns, manages lifetimes, and builds async applications.".into(),
+        argument_hint: String::new(),
+    });
+    t.set_draft("Inspect @crates/ui/src/theme.rs then /r");
     t.attachments.push(workspace::AttachedImage {
         label: "1280×720 PNG".into(),
         media_type: "image/png".into(),
