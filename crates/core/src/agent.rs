@@ -276,17 +276,51 @@ impl AgentKind {
 
     /// One NDJSON user message line written to stdin of an interactive headless session.
     pub fn headless_user_message(self, text: &str) -> String {
+        self.headless_user_message_with_images(text, &[])
+    }
+
+    /// One NDJSON user message line, optionally carrying base64-encoded images
+    /// `(media_type, base64_data)` for agents that support multimodal content blocks (Claude).
+    pub fn headless_user_message_with_images(
+        self,
+        text: &str,
+        images: &[(String, String)],
+    ) -> String {
         let msg = match self {
             Self::Agy => serde_json::json!({
                 "event": "user",
                 "message": {"content": text},
             }),
-            _ => serde_json::json!({
+            _ if images.is_empty() => serde_json::json!({
                 "type": "user",
                 "message": {"role": "user", "content": text},
                 "parent_tool_use_id": null,
                 "session_id": "",
             }),
+            _ => {
+                let mut blocks: Vec<serde_json::Value> = images
+                    .iter()
+                    .map(|(media, data)| {
+                        serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media,
+                                "data": data,
+                            }
+                        })
+                    })
+                    .collect();
+                if !text.is_empty() {
+                    blocks.push(serde_json::json!({"type": "text", "text": text}));
+                }
+                serde_json::json!({
+                    "type": "user",
+                    "message": {"role": "user", "content": blocks},
+                    "parent_tool_use_id": null,
+                    "session_id": "",
+                })
+            }
         };
         format!("{msg}\n")
     }
@@ -332,5 +366,18 @@ mod tests {
         assert_eq!(AgentKind::prompt_arg_for("claude"), PromptArg::Positional);
         assert_eq!(AgentKind::prompt_arg_for("agy"), PromptArg::Flag("-i"));
         assert_eq!(AgentKind::prompt_arg_for("opencode"), PromptArg::None);
+    }
+
+    #[test]
+    fn headless_user_message_encodes_images_for_claude() {
+        let imgs = vec![("image/png".to_string(), "AAAA".to_string())];
+        let line = AgentKind::Claude.headless_user_message_with_images("see this", &imgs);
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        let blocks = v["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["data"], "AAAA");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "see this");
     }
 }

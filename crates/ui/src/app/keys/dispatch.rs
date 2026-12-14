@@ -290,6 +290,41 @@ impl App {
         }
         // a feed pane takes text in its input line; raw keys would corrupt the agent's stdin
         let feed = self.ws.focused_key().is_some_and(|k| self.shows_feed(k));
+        if ctx == Ctx::Terminal && feed {
+            if let Some(k) = self.ws.focused_key().cloned() {
+                if key == Key::Named(Named::Tab) && m == keyboard::Modifiers::SHIFT {
+                    let supports_ctrl = self.find(&k).is_some_and(|(_, a)| {
+                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                            .caps()
+                            .control_requests
+                    });
+                    if supports_ctrl {
+                        return Task::done(Msg::Term(TermMsg::FeedCycleMode(k)));
+                    }
+                }
+                if key == Key::Named(Named::Escape) && m.is_empty() {
+                    let popup_open = self
+                        .ws
+                        .terms
+                        .get(&k)
+                        .is_some_and(|t| crate::views::feed::composer::candidate_count(t) > 0);
+                    if popup_open {
+                        return Task::done(Msg::Term(TermMsg::FeedCompleteDismiss(k)));
+                    }
+                    let busy_ctrl = self.find(&k).is_some_and(|(p, a)| {
+                        matches!(
+                            p.dot_status(a),
+                            crate::data::SessionState::Running | crate::data::SessionState::Waiting
+                        ) && protoagent_core::agent::AgentKind::from_name(&a.agent)
+                            .caps()
+                            .control_requests
+                    });
+                    if busy_ctrl {
+                        return Task::done(Msg::Term(TermMsg::FeedStop(k)));
+                    }
+                }
+            }
+        }
         if ctx == Ctx::Terminal && !feed {
             // the app's modifiers (Ctrl Shift on Linux, Cmd): unbound chords are not typed either
             if self.keys.map.reserved(m) {

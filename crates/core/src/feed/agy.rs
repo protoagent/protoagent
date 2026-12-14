@@ -14,7 +14,13 @@ fn s(v: &Value) -> String {
 /// Folds one agy event in; an event it does not know is kept raw, as for Claude.
 pub(super) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
     match ev["event"].as_str().unwrap_or_default() {
-        "init" => feed.permission_mode = s(&ev["init"]["permission_mode"]),
+        "init" => {
+            feed.permission_mode = s(&ev["init"]["permission_mode"]);
+            let cwd = s(&ev["init"]["cwd"]);
+            if !cwd.is_empty() {
+                feed.cwd = cwd;
+            }
+        }
         "user" => feed.items.push(Item::User {
             text: s(&ev["message"]["content"]),
             uuid: String::new(),
@@ -68,6 +74,7 @@ fn step(feed: &mut Feed, u: &Value) {
                 input: u["tool_info"]["parameters"].clone(),
                 result,
                 is_error,
+                patch: Vec::new(),
             };
             let open = feed
                 .items
@@ -117,6 +124,7 @@ mod tests {
                     input: serde_json::json!({"Path": "/w/t.txt"}),
                     result: Some(String::new()),
                     is_error: false,
+                    patch: Vec::new(),
                 },
                 Item::Text {
                     text: "Created t.txt".into()

@@ -95,9 +95,9 @@ pub struct TermShared {
 #[derive(Default)]
 pub struct FeedBuf {
     stream: protoagent_core::feed::Stream,
-    /// Parsed Markdown of the feed's text items by index: a text item never changes once
+    /// Parsed GFM Markdown of the feed's text items by index: a text item never changes once
     /// pushed, and the view is rebuilt every frame.
-    pub md: std::collections::HashMap<usize, crate::components::MdDoc>,
+    pub md: std::collections::HashMap<usize, Vec<crate::feed_md::MdBlock>>,
 }
 
 impl FeedBuf {
@@ -110,7 +110,7 @@ impl FeedBuf {
         &mut self,
     ) -> (
         &protoagent_core::feed::Feed,
-        &mut std::collections::HashMap<usize, crate::components::MdDoc>,
+        &mut std::collections::HashMap<usize, Vec<crate::feed_md::MdBlock>>,
     ) {
         (&self.stream.feed, &mut self.md)
     }
