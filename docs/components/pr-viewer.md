@@ -28,13 +28,14 @@
 1. **Local Git Fast-Path (`daemon/src/git_diff.rs`):** если `base_oid` и `head_oid` присутствуют в локальном git-репозитории (`git cat-file -e`), демон читает `git diff --no-color -U3 <base>..<head> -- <path>` и контекст (`git show <oid>:<path>`) через `sys::spawn_own` без сетевых запросов и без расхода rate-limit. Worktree никогда не мутируется (`git fetch` / `checkout` молча не вызываются).
 2. **GitHub REST Fallback (`core/src/github/pr_full.rs`):** если коммитов локально нет (чужой форк или не фетчено), демон забирает патчи из `GET /repos/{o}/{r}/pulls/{n}/files`.
 
-### Протокол v2 (`cap::PR_VIEWER = "pr_viewer"`)
+### Протокол v2 (`cap::PR_VIEWER = "pr_viewer"`, `cap::PR_ACTIONS = "pr_actions"`)
 
 Каждый ответ укладывается в лимит кадра `MAX_FRAME = 4 MiB`:
 
 - `Request::GithubPrOverview { url }` → `PrOverview` (метаданные, body, timeline, reviews, reviewThreads, checks, commits, список файлов без патчей).
 - `Request::GithubPrFileDiff { url, path, base_oid, head_oid, workdir }` → `PrFileDiff` (unified diff одного файла + `source: local_git | github_rest` + флаг `truncated`).
 - `Request::GithubJobLog { url, job_id, lines }` → `CiLog` (хвост лога конкретного Actions job).
+- `Request::GithubPrAction { url, pr_action }` → явные пользовательские мутации `core::github::PrAction` (`AddComment`, `SubmitReview`, `AddInlineComment`, `ReplyThread`, `ResolveThread`, `MarkFileViewed`, `SetDraft`, `UpdateBranch`, `RerunFailedChecks`) с немедленной инвалидацией кэша `Poller`.
 
 На старых удалённых демонах без `cap::PR_VIEWER` (или при `is_unknown_request`) UI показывает базовый статус и кнопку `Open on GitHub`.
 
@@ -45,7 +46,8 @@ PR Viewer переиспользует и развивает общий слой
 - `diff_model.rs`: `imara-diff 0.2` (`Algorithm::Histogram`, Apache-2.0) для линейного diff без лимита `MAX_LCS_LINES` и точного multi-span word-diff, плюс детектор шума (`is_generated_or_lockfile`).
 - `components/diff.rs`: `PrecomputedDiff` (подсветка `syntect` один раз вне `view()`) + viewport-виртуализация видимых строк (`DisplayRow` + `space` сверху/снизу), чтобы крупные PR держали стабильный FPS в `iced` 0.14.
 
-## 5. Следующие фазы
+## 5. Реализованные и следующие фазы
 
-- **Фаза 2:** интерактивное ревью (Pending Review, inline/multi-line/`suggestion` комментарии, `Approve`/`Request changes`/`Comment`, `Resolve/Unresolve`, `MarkViewed`, `Draft/Ready`, `Update branch`, `Rerun failed jobs`), Agent Bridge (`Send unresolved threads / hunk to agent`, `Apply suggestion to worktree`).
-- **Фаза 3:** отдельный экран списка всех PR репозитория (`GithubListPrs`), scope `Changes since my last review`, ETag/304 кэш.
+- **Фаза 1 (готово):** Read-only PR Viewer как перемещаемая вкладка/окно, гибридный diff (local git → REST), `PrecomputedDiff` + виртуализация, `imara-diff 0.2`, `Checks` + просмотр лога, `Merge`.
+- **Фаза 2 (готово):** интерактивное ревью (комментарии, `Approve`/`Request changes`/`Comment`, inline-комментарии, `Reply`, `Resolve`/`Unresolve`, `Mark viewed`, `Draft`/`Ready`, `Update branch`, `Re-run failed jobs`) и Agent Bridge (`Send thread / all unresolved threads / file to agent`).
+- **Фаза 3 (следующий этап):** отдельный экран списка всех PR репозитория (`GithubListPrs`), scope `Changes since my last review`, ETag/304 кэш.

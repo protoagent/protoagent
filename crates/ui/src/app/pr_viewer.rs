@@ -1,10 +1,11 @@
 //! Built-in PR Viewer workspace tab state and handlers: opens PRs right in the workspace
 //! (`Workspace` / `pane_grid`, movable to any split or OS window), loads full GraphQL overview,
-//! per-file diffs (local git fast-path → REST fallback) into [`PrecomputedDiff`], and CI job logs.
+//! per-file diffs (local git fast-path → REST fallback) into [`PrecomputedDiff`], CI job logs,
+//! interactive review mutations (`PrAction`), and direct Agent Bridge actions.
 
 use crate::Daemon;
 use crate::*;
-use protoagent_core::github::{CiLog, PrFileDiff, PrOverview};
+use protoagent_core::github::{CiLog, PrAction, PrFileDiff, PrOverview, PrThread};
 use protoagent_protocol::client::Connection;
 use protoagent_ui_lib::components::{MdDoc, PrecomputedDiff};
 use protoagent_ui_lib::diff_model::{is_generated_or_lockfile, parse_unified_diff, DiffViewMode};
@@ -84,6 +85,15 @@ pub struct PrTabState {
     pub sidebar_open: bool,
     pub selected_check: Option<usize>,
     pub job_logs: HashMap<u64, JobLogLoad>,
+    /// Interactive review & composer drafts.
+    pub comment_draft: String,
+    pub review_open: bool,
+    pub review_draft: String,
+    pub thread_drafts: HashMap<String, String>,
+    pub inline_open: bool,
+    pub inline_line: String,
+    pub inline_draft: String,
+    pub busy_action: bool,
 }
 
 impl PrTabState {
@@ -108,6 +118,14 @@ impl PrTabState {
             sidebar_open: true,
             selected_check: None,
             job_logs: HashMap::new(),
+            comment_draft: String::new(),
+            review_open: false,
+            review_draft: String::new(),
+            thread_drafts: HashMap::new(),
+            inline_open: false,
+            inline_line: String::new(),
+            inline_draft: String::new(),
+            busy_action: false,
         }
     }
 
@@ -148,6 +166,28 @@ pub enum PrViewerMsg {
     JobLogLoaded(PrKey, u64, Result<CiLog, String>),
     SendJobLog(PrKey, u64),
     PopOut(PrKey),
+    // Phase 2: Interactive review & lifecycle actions
+    CommentDraft(PrKey, String),
+    SubmitComment(PrKey),
+    ToggleReview(PrKey),
+    ReviewDraft(PrKey, String),
+    SubmitReview(PrKey, String),
+    ThreadDraft(PrKey, String, String),
+    ReplyThread(PrKey, String),
+    ToggleResolveThread(PrKey, String, bool),
+    ToggleFileViewed(PrKey, String, bool),
+    ToggleInlineComposer(PrKey),
+    InlineLine(PrKey, String),
+    InlineDraft(PrKey, String),
+    SubmitInlineComment(PrKey),
+    SetDraft(PrKey, bool),
+    UpdateBranch(PrKey),
+    RerunFailedChecks(PrKey, u64),
+    ActionDone(PrKey, String, Result<(), String>),
+    // Phase 2: Agent Bridge
+    SendThreadToAgent(PrKey, String),
+    SendUnresolvedToAgent(PrKey),
+    SendFileToAgent(PrKey, String),
 }
 
 impl App {
@@ -284,7 +324,6 @@ impl App {
                         auto_file = st.selected_file.clone();
                     } else if tab == PrViewerTab::Checks && st.selected_check.is_none() {
                         if let Some(ov) = &st.overview {
-                            // Prefer the first failed check run, otherwise the first check run.
                             let idx = ov
                                 .checks
                                 .iter()
@@ -316,6 +355,7 @@ impl App {
                 if let Some(st) = self.pr_viewer.open.get_mut(&key) {
                     st.selected_file = Some(path.clone());
                     st.diff_scroll_y = 0.0;
+                    st.inline_open = false;
                 }
                 return self.maybe_fetch_pr_file_diff(key, path, false);
             }
@@ -409,8 +449,361 @@ impl App {
                     return self.move_to_new_window(at);
                 }
             }
+
+            // ── Phase 2: Interactive review & lifecycle mutations ──
+            PrViewerMsg::CommentDraft(key, text) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.comment_draft = text;
+                }
+            }
+            PrViewerMsg::SubmitComment(key) => {
+                let Some(st) = self.pr_viewer.open.get_mut(&key) else {
+                    return Task::none();
+                };
+                let body = st.comment_draft.trim().to_string();
+                let Some(pr_id) = st.overview.as_ref().map(|o| o.id.clone()) else {
+                    return Task::none();
+                };
+                if body.is_empty() || st.busy_action {
+                    return Task::none();
+                }
+                st.comment_draft.clear();
+                return self.run_pr_action(
+                    key,
+                    "comment posted",
+                    PrAction::AddComment { pr_id, body },
+                );
+            }
+            PrViewerMsg::ToggleReview(key) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.review_open = !st.review_open;
+                }
+            }
+            PrViewerMsg::ReviewDraft(key, text) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.review_draft = text;
+                }
+            }
+            PrViewerMsg::SubmitReview(key, event) => {
+                let Some(st) = self.pr_viewer.open.get_mut(&key) else {
+                    return Task::none();
+                };
+                let body = st.review_draft.trim().to_string();
+                if event != "APPROVE" && body.is_empty() {
+                    self.push_event(
+                        "review comment is required for Comment / Request changes",
+                        None,
+                    );
+                    return Task::none();
+                }
+                let Some(pr_id) = st.overview.as_ref().map(|o| o.id.clone()) else {
+                    return Task::none();
+                };
+                if st.busy_action {
+                    return Task::none();
+                }
+                st.review_draft.clear();
+                st.review_open = false;
+                let label = format!(
+                    "review submitted ({})",
+                    event.to_lowercase().replace('_', " ")
+                );
+                return self.run_pr_action(
+                    key,
+                    &label,
+                    PrAction::SubmitReview { pr_id, event, body },
+                );
+            }
+            PrViewerMsg::ThreadDraft(key, thread_id, text) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.thread_drafts.insert(thread_id, text);
+                }
+            }
+            PrViewerMsg::ReplyThread(key, thread_id) => {
+                let Some(st) = self.pr_viewer.open.get_mut(&key) else {
+                    return Task::none();
+                };
+                let body = st
+                    .thread_drafts
+                    .get(&thread_id)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if body.is_empty() || st.busy_action {
+                    return Task::none();
+                }
+                st.thread_drafts.remove(&thread_id);
+                return self.run_pr_action(
+                    key,
+                    "reply posted",
+                    PrAction::ReplyThread { thread_id, body },
+                );
+            }
+            PrViewerMsg::ToggleResolveThread(key, thread_id, resolved) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    if let Some(ov) = &mut st.overview {
+                        if let Some(th) = ov.threads.iter_mut().find(|t| t.id == thread_id) {
+                            th.is_resolved = resolved;
+                        }
+                    }
+                }
+                let label = if resolved {
+                    "thread resolved"
+                } else {
+                    "thread unresolved"
+                };
+                return self.run_pr_action(
+                    key,
+                    label,
+                    PrAction::ResolveThread {
+                        thread_id,
+                        resolved,
+                    },
+                );
+            }
+            PrViewerMsg::ToggleFileViewed(key, path, viewed) => {
+                let Some(st) = self.pr_viewer.open.get_mut(&key) else {
+                    return Task::none();
+                };
+                let Some(ov) = &mut st.overview else {
+                    return Task::none();
+                };
+                let pr_id = ov.id.clone();
+                if let Some(f) = ov.files.iter_mut().find(|f| f.path == path) {
+                    f.viewed = viewed;
+                }
+                let label = if viewed {
+                    "file marked viewed"
+                } else {
+                    "file unmarked"
+                };
+                return self.run_pr_action(
+                    key,
+                    label,
+                    PrAction::MarkFileViewed {
+                        pr_id,
+                        path,
+                        viewed,
+                    },
+                );
+            }
+            PrViewerMsg::ToggleInlineComposer(key) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.inline_open = !st.inline_open;
+                }
+            }
+            PrViewerMsg::InlineLine(key, s) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.inline_line = s;
+                }
+            }
+            PrViewerMsg::InlineDraft(key, s) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.inline_draft = s;
+                }
+            }
+            PrViewerMsg::SubmitInlineComment(key) => {
+                let Some(st) = self.pr_viewer.open.get_mut(&key) else {
+                    return Task::none();
+                };
+                let Ok(line) = st.inline_line.trim().parse::<u32>() else {
+                    self.push_event("enter a valid line number", None);
+                    return Task::none();
+                };
+                let body = st.inline_draft.trim().to_string();
+                let Some(path) = st.selected_file.clone() else {
+                    return Task::none();
+                };
+                let Some(pr_id) = st.overview.as_ref().map(|o| o.id.clone()) else {
+                    return Task::none();
+                };
+                if body.is_empty() || line == 0 || st.busy_action {
+                    return Task::none();
+                }
+                st.inline_draft.clear();
+                st.inline_line.clear();
+                st.inline_open = false;
+                return self.run_pr_action(
+                    key,
+                    "inline comment posted",
+                    PrAction::AddInlineComment {
+                        pr_id,
+                        path,
+                        line,
+                        side: "RIGHT".into(),
+                        body,
+                    },
+                );
+            }
+            PrViewerMsg::SetDraft(key, draft) => {
+                let Some(pr_id) = self
+                    .pr_viewer
+                    .open
+                    .get(&key)
+                    .and_then(|s| s.overview.as_ref())
+                    .map(|o| o.id.clone())
+                else {
+                    return Task::none();
+                };
+                let label = if draft {
+                    "converted to draft"
+                } else {
+                    "marked ready for review"
+                };
+                return self.run_pr_action(key, label, PrAction::SetDraft { pr_id, draft });
+            }
+            PrViewerMsg::UpdateBranch(key) => {
+                let Some((pr_id, head_oid)) = self
+                    .pr_viewer
+                    .open
+                    .get(&key)
+                    .and_then(|s| s.overview.as_ref())
+                    .map(|o| (o.id.clone(), o.head_oid.clone()))
+                else {
+                    return Task::none();
+                };
+                return self.run_pr_action(
+                    key,
+                    "branch updated",
+                    PrAction::UpdateBranch {
+                        pr_id,
+                        expected_head_oid: head_oid,
+                    },
+                );
+            }
+            PrViewerMsg::RerunFailedChecks(key, run_id) => {
+                return self.run_pr_action(
+                    key,
+                    "re-running failed CI jobs",
+                    PrAction::RerunFailedChecks { run_id },
+                );
+            }
+            PrViewerMsg::ActionDone(key, label, res) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.busy_action = false;
+                }
+                match res {
+                    Ok(()) => {
+                        self.push_event(&format!("{}: {label}", key.short_label()), None);
+                        return self.fetch_pr_overview(key);
+                    }
+                    Err(e) => {
+                        self.push_event(&format!("PR action failed: {e}"), None);
+                    }
+                }
+            }
+
+            // ── Phase 2: Agent Bridge ──
+            PrViewerMsg::SendThreadToAgent(key, thread_id) => {
+                let Some(st) = self.pr_viewer.open.get(&key) else {
+                    return Task::none();
+                };
+                let Some(session) = st.session.clone() else {
+                    self.push_event("no agent session linked to this PR", None);
+                    return Task::none();
+                };
+                let Some(th) = st
+                    .overview
+                    .as_ref()
+                    .and_then(|o| o.threads.iter().find(|t| t.id == thread_id))
+                else {
+                    return Task::none();
+                };
+                let prompt = format_threads_for_agent(&st.url, &[th]);
+                return self.send_prompt_to_session(session, prompt, "sent review thread to agent");
+            }
+            PrViewerMsg::SendUnresolvedToAgent(key) => {
+                let Some(st) = self.pr_viewer.open.get(&key) else {
+                    return Task::none();
+                };
+                let Some(session) = st.session.clone() else {
+                    self.push_event("no agent session linked to this PR", None);
+                    return Task::none();
+                };
+                let threads: Vec<&PrThread> = st
+                    .overview
+                    .as_ref()
+                    .map(|o| o.threads.iter().filter(|t| !t.is_resolved).collect())
+                    .unwrap_or_default();
+                if threads.is_empty() {
+                    self.push_event("no unresolved review threads to send", None);
+                    return Task::none();
+                }
+                let prompt = format_threads_for_agent(&st.url, &threads);
+                let label = format!("sent {} unresolved thread(s) to agent", threads.len());
+                return self.send_prompt_to_session(session, prompt, &label);
+            }
+            PrViewerMsg::SendFileToAgent(key, path) => {
+                let Some(st) = self.pr_viewer.open.get(&key) else {
+                    return Task::none();
+                };
+                let Some(session) = st.session.clone() else {
+                    self.push_event("no agent session linked to this PR", None);
+                    return Task::none();
+                };
+                let prompt = format!(
+                    "Please review and check `{path}` in {} for any bugs, edge cases, or missing tests.\n",
+                    st.url
+                );
+                return self.send_prompt_to_session(
+                    session,
+                    prompt,
+                    &format!("sent {path} to agent"),
+                );
+            }
         }
         Task::none()
+    }
+
+    fn run_pr_action(&mut self, key: PrKey, label: &str, action: PrAction) -> Task<Msg> {
+        let Some(st) = self.pr_viewer.open.get_mut(&key) else {
+            return Task::none();
+        };
+        st.busy_action = true;
+        let url = st.url.clone();
+        let d = Daemon::for_node(&key.node);
+        let label = label.to_string();
+        perform(
+            move || {
+                call(&d, |c| {
+                    protoagent_core::client::daemon::github_pr_action(c, &url, &action)
+                })
+            },
+            move |r| Msg::PrViewer(PrViewerMsg::ActionDone(key, label, r)),
+        )
+    }
+
+    fn send_prompt_to_session(
+        &mut self,
+        session: SessionKey,
+        text: String,
+        ok_msg: &str,
+    ) -> Task<Msg> {
+        if self
+            .find(&session)
+            .is_some_and(|(p, a)| p.dot_status(a) == data::SessionState::Waiting)
+        {
+            self.push_event(
+                "the session is waiting for an answer: prompt not sent",
+                None,
+            );
+            return Task::none();
+        }
+        let d = Daemon::for_node(&session.node);
+        let sid = session.id.clone();
+        let ok = ok_msg.to_string();
+        perform(
+            move || {
+                d.with_conn(|conn| {
+                    conn.input(&sid, &paste_bytes(&text, true))?;
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    conn.input(&sid, b"\r")?;
+                    Ok(())
+                })
+                .map_err(|e| format!("{e:#}"))?;
+                Ok(ok)
+            },
+            move |r| Msg::Done(r, Some(session)),
+        )
     }
 
     fn fetch_pr_overview(&mut self, key: PrKey) -> Task<Msg> {
@@ -498,6 +891,24 @@ impl App {
     }
 }
 
+/// Formats one or more PR review threads as a clean Markdown prompt for an agent session.
+pub(crate) fn format_threads_for_agent(url: &str, threads: &[&PrThread]) -> String {
+    let mut out = format!("Please address the following review feedback on {url}:\n\n");
+    for (i, th) in threads.iter().enumerate() {
+        let loc = match th.line {
+            Some(l) => format!("{}:{l}", th.path),
+            None => th.path.clone(),
+        };
+        out.push_str(&format!("{}. `{loc}`\n", i + 1));
+        for c in &th.comments {
+            let body = c.body.trim().replace('\n', "\n   ");
+            out.push_str(&format!("   - @{}: {body}\n", c.author));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn call<T>(d: &Daemon, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> Result<T, String> {
     d.with_conn(f).map_err(|e| format!("{e:#}"))
 }
@@ -520,7 +931,7 @@ fn send_specific_job_log(d: &Daemon, url: &str, job_id: u64, sid: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protoagent_core::github::{PrFileEntry, State};
+    use protoagent_core::github::{PrComment, PrFileEntry, State};
 
     #[test]
     fn pr_key_roundtrips_through_session_key() {
@@ -531,6 +942,26 @@ mod tests {
         assert!(sk.is_tool_tab());
         assert!(!sk.is_files());
         assert_eq!(sk.pr_key(), Some(key));
+    }
+
+    #[test]
+    fn format_threads_for_agent_includes_locations_and_authors() {
+        let th = PrThread {
+            id: "T1".into(),
+            path: "src/lib.rs".into(),
+            line: Some(42),
+            is_resolved: false,
+            is_outdated: false,
+            comments: vec![PrComment {
+                id: "C1".into(),
+                author: "bob".into(),
+                body: "Handle empty input".into(),
+                created_at: String::new(),
+            }],
+        };
+        let prompt = format_threads_for_agent("https://github.com/o/r/pull/1", &[&th]);
+        assert!(prompt.contains("`src/lib.rs:42`"));
+        assert!(prompt.contains("@bob: Handle empty input"));
     }
 
     #[test]
@@ -575,7 +1006,14 @@ mod tests {
             labels: Vec::new(),
             reviews: Vec::new(),
             comments: Vec::new(),
-            threads: Vec::new(),
+            threads: vec![PrThread {
+                id: "T1".into(),
+                path: "src/lib.rs".into(),
+                line: Some(1),
+                is_resolved: false,
+                is_outdated: false,
+                comments: Vec::new(),
+            }],
             files: vec![PrFileEntry {
                 path: "src/lib.rs".into(),
                 change_type: "MODIFIED".into(),
@@ -590,6 +1028,20 @@ mod tests {
         let st = &app.pr_viewer.open[&key];
         assert!(st.body_doc.is_some());
         assert_eq!(st.selected_file.as_deref(), Some("src/lib.rs"));
+
+        // Optimistic file-viewed and resolve-thread state updates
+        let _ = app.handle_pr_viewer(PrViewerMsg::ToggleFileViewed(
+            key.clone(),
+            "src/lib.rs".into(),
+            true,
+        ));
+        assert!(app.pr_viewer.open[&key].overview.as_ref().unwrap().files[0].viewed);
+        let _ = app.handle_pr_viewer(PrViewerMsg::ToggleResolveThread(
+            key.clone(),
+            "T1".into(),
+            true,
+        ));
+        assert!(app.pr_viewer.open[&key].overview.as_ref().unwrap().threads[0].is_resolved);
 
         let diff = PrFileDiff {
             path: "src/lib.rs".into(),

@@ -219,6 +219,22 @@ pub fn github_job_log(
     )
 }
 
+/// Executes an explicit user PR review or lifecycle action on the node.
+pub fn github_pr_action(
+    conn: &mut Connection,
+    url: &str,
+    action: &crate::github::PrAction,
+) -> Result<()> {
+    if conn.lacks(protoagent_protocol::cap::PR_ACTIONS) {
+        anyhow::bail!("daemon on this node needs an update for PR review actions");
+    }
+    conn.call(&Request::GithubPrAction {
+        url: url.into(),
+        action: serde_json::to_value(action)?,
+    })?;
+    Ok(())
+}
+
 /// Writes a new assignment; with `start` it also opens it, with `fork_from` starts it as a
 /// fork of that conversation.
 pub fn new_assignment(

@@ -9,6 +9,7 @@ mod auth;
 mod poller;
 mod pr_full;
 mod query;
+mod review;
 mod status;
 mod target;
 
@@ -27,6 +28,7 @@ pub use query::{
     cache_path, load_cache, parse_response, plan, queries, save_cache, Cache, Entry, Rate,
     MAX_ALIASES, RATE_FLOOR,
 };
+pub use review::{build_mutation, pr_action, PrAction};
 pub use status::{
     classify, parse, summarize, Checks, Class, Group, Relation, Review, ReviewBy, State, Status,
     Summary,
