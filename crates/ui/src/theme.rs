@@ -370,6 +370,8 @@ mod tests {
     const STATE_OWNERS: &[&str] = &["components/state.rs", "components/blocks.rs"];
     const GH_OWNERS: &[&str] = &["components/pr.rs"];
     const SYN_OWNERS: &[&str] = &[
+        "components/diff.rs",
+        "components/markdown/render.rs",
         "views/feed/mod.rs",
         "views/feed/markdown.rs",
         "views/feed/highlight.rs",

@@ -331,10 +331,12 @@ impl App {
                     Ok(disk_text) => {
                         if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
                             let buf = doc.editor.content();
-                            let rows = unified_diff_rows(&disk_text, &buf, 3);
+                            let lines = unified_diff_lines(&disk_text, &buf, 3);
                             doc.diff_view = Some(DiffOverlay {
                                 title: format!("Diff: disk (-) vs unsaved buffer (+) · {name}"),
-                                rows,
+                                lang: doc.syntax,
+                                lines,
+                                mode: DiffViewMode::Unified,
                                 is_conflict: true,
                             });
                         }
@@ -357,11 +359,25 @@ impl App {
                         if !git.unified.is_empty() {
                             doc.diff_view = Some(DiffOverlay {
                                 title: format!("Git diff vs HEAD · {name}"),
-                                rows: parse_unified_diff(&git.unified),
+                                lang: doc.syntax,
+                                lines: parse_unified_diff(&git.unified),
+                                mode: DiffViewMode::Unified,
                                 is_conflict: false,
                             });
                         }
                     }
+                }
+                Task::none()
+            }
+            EditorMsg::SetDiffMode(mode) => {
+                if let Some(overlay) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                    .and_then(|d| d.diff_view.as_mut())
+                {
+                    overlay.mode = mode;
                 }
                 Task::none()
             }

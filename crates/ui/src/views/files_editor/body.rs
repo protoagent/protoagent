@@ -346,9 +346,32 @@ pub(in crate::views) fn render_md_doc(doc: &TextDoc) -> El<'_> {
 }
 
 pub(in crate::views) fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
-    let mut header = row![semi(overlay.title.clone(), T_META, FG), space::horizontal(),]
-        .spacing(SP2)
-        .align_y(Alignment::Center);
+    let mut mode_segs = Row::new().spacing(2).align_y(Alignment::Center);
+    for mode in DiffViewMode::ALL {
+        let on = mode == overlay.mode;
+        let bg = if on { PICKED } else { CANVAS };
+        let border = if on { LINE_2 } else { CANVAS };
+        let fg = if on { FG } else { FG_3 };
+        mode_segs = mode_segs.push(
+            button(t(mode.label(), T_CAP, fg))
+                .padding([3.0, SP2])
+                .style(move |_, _| button::Style {
+                    background: Some(bg.into()),
+                    border: edge(border, R_S),
+                    ..Default::default()
+                })
+                .on_press(Msg::Files(FilesMsg::Editor(EditorMsg::SetDiffMode(mode)))),
+        );
+    }
+    let mode_toggle = boxed(mode_segs, CANVAS, LINE, R_S).padding(2.0);
+
+    let mut header = row![
+        semi(overlay.title.clone(), T_META, FG),
+        space::horizontal(),
+        mode_toggle,
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
 
     if overlay.is_conflict {
         header = header
@@ -380,48 +403,22 @@ pub(in crate::views) fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
         .width(Length::Fill)
         .style(|_| surface(RAISED, LINE, 0.0));
 
-    let mut list = Column::new().spacing(1).padding(SP2);
-    if overlay.rows.is_empty() {
-        list = list.push(container(t("No textual differences.", T_META, FG_3)).padding(SP2));
+    let diff_content: El<'_> = if overlay.lines.is_empty() {
+        container(t("No textual differences.", T_META, FG_3))
+            .padding(SP3)
+            .into()
     } else {
-        for r in &overlay.rows {
-            let (prefix, fg, bg) = match r.tag {
-                DiffTag::Header => ("@@", FG_3, RAISED),
-                DiffTag::Equal => (" ", FG_2, CANVAS),
-                DiffTag::Delete => ("-", NEG, CANVAS),
-                DiffTag::Insert => ("+", POS, CANVAS),
-            };
-            let old_s = r
-                .old_line
-                .map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
-            let new_s = r
-                .new_line
-                .map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
-            let line_row = if r.tag == DiffTag::Header {
-                row![mono(r.text.clone(), T_CAP, fg)]
-            } else {
-                row![
-                    mono(old_s, T_CAP, FG_3),
-                    mono(new_s, T_CAP, FG_3),
-                    mono(format!("{prefix} {}", r.text), T_META, fg)
-                        .wrapping(iced::widget::text::Wrapping::None),
-                ]
-                .spacing(SP2)
-            };
-            list = list.push(
-                container(line_row)
-                    .padding([1.0, SP2])
-                    .width(Length::Fill)
-                    .style(move |_| surface(bg, bg, 0.0)),
-            );
-        }
-    }
+        components::view_diff(
+            &overlay.lines,
+            components::DiffRenderOpts {
+                lang: overlay.lang,
+                shown: overlay.lines.len(),
+                mode: overlay.mode,
+            },
+        )
+    };
 
-    let body = scrollable(list)
-        .direction(scrollable::Direction::Both {
-            vertical: scrollable::Scrollbar::default(),
-            horizontal: scrollable::Scrollbar::default(),
-        })
+    let body = scrollable(diff_content)
         .width(Length::Fill)
         .height(Length::Fill);
 

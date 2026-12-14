@@ -8,7 +8,7 @@
 //! - Optimistic-locked atomic saves via `Request::WriteFile`, external `mtime_ms` auto-reload on
 //!   focus/tab switch, rename/delete tab sync, resizable splits, and dirty-close guards.
 
-use super::diff::{parse_unified_diff, unified_diff_rows, DiffOverlay};
+use super::diff::{parse_unified_diff, unified_diff_lines, DiffOverlay, DiffViewMode};
 use super::lsp::{file_uri_to_path, LspHub};
 use super::validate::{format_config, validate_config};
 use super::*;
@@ -789,6 +789,8 @@ pub enum EditorMsg {
     },
     /// Toggles the inline Git diff view (`git diff HEAD -- <file>`) for the active tab.
     ShowGitDiff,
+    /// Switches the active diff overlay between Unified and side-by-side Split views.
+    SetDiffMode(DiffViewMode),
     CloseDiff,
     SetMdMode(MdMode),
     CycleMdMode,
@@ -853,6 +855,7 @@ impl App {
             | EditorMsg::ShowConflictDiff
             | EditorMsg::ConflictDiffLoaded { .. }
             | EditorMsg::ShowGitDiff
+            | EditorMsg::SetDiffMode(_)
             | EditorMsg::CloseDiff => self.handle_editor_edit(msg),
             EditorMsg::SetMdMode(..)
             | EditorMsg::CycleMdMode

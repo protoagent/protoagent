@@ -310,9 +310,24 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
         .as_ref()
         .expect("git diff overlay opened");
     assert!(!overlay.is_conflict);
-    assert!(overlay.rows.iter().any(|r| r.tag == DiffTag::Insert));
+    assert_eq!(overlay.mode, DiffViewMode::Unified);
+    assert!(overlay.lines.iter().any(|r| r.sign == '+'));
 
-    // 2. ConflictDiffLoaded computes disk-vs-buffer diff overlay
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SetDiffMode(
+        DiffViewMode::Split,
+    )));
+    assert_eq!(
+        app.files.editor.tabs[0]
+            .text_doc()
+            .unwrap()
+            .diff_view
+            .as_ref()
+            .unwrap()
+            .mode,
+        DiffViewMode::Split
+    );
+
+    // 2. ConflictDiffLoaded computes disk-vs-buffer diff overlay with word emphasis
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
         key: key.clone(),
         disk: Ok("fn a() {}\nfn disk_version() {}\n".into()),
@@ -325,7 +340,7 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
         .expect("conflict diff overlay");
     assert!(overlay.is_conflict);
     assert!(overlay
-        .rows
+        .lines
         .iter()
         .any(|r| r.text == "fn disk_version() {}"));
 

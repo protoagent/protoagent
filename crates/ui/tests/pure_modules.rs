@@ -8,6 +8,7 @@ const PURE: &[&str] = &[
     "src/model.rs",
     "src/pipeline_view.rs",
     "src/files_model.rs",
+    "src/diff_model.rs",
     "src/views/adapt.rs",
 ];
 

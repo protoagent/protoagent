@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 pub mod components;
+pub mod diff_model;
 pub mod feed_md;
 pub mod files_model;
 pub mod model;
