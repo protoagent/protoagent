@@ -1074,8 +1074,15 @@ mod tests {
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"/tmp/shot.png"}}]}}"#,
             r#"{"type":"user","uuid":"u-img","message":{"content":[{"type":"tool_result","tool_use_id":"r1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBOR"}}]},{"type":"text","text":"[Image: original 2880x1800, displayed at 2000x1250.]"}]}}"#,
         ]);
-        assert_eq!(f.items.len(), 1, "synthetic [Image: ...] must not create Item::User");
-        let Item::Tool { result, is_error, .. } = &f.items[0] else {
+        assert_eq!(
+            f.items.len(),
+            1,
+            "synthetic [Image: ...] must not create Item::User"
+        );
+        let Item::Tool {
+            result, is_error, ..
+        } = &f.items[0]
+        else {
             panic!("expected Tool");
         };
         assert!(!is_error);
