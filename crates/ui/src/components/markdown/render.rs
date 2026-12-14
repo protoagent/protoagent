@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Resolved local image asset for a Markdown `![alt](url)` node.
+#[derive(Debug, Clone)]
+pub enum MdImage {
+    Raster(iced::widget::image::Handle),
+    Svg(iced::widget::svg::Handle),
+}
+
 /// Renders a pre-parsed [`MdDoc`] as a scrollable full-document preview (with optional
 /// interactive task toggles, copy-code buttons, and resolved images).
 pub fn view_markdown<'a, M, FLink, FImg, FCopy, FTask>(
@@ -16,7 +23,7 @@ pub fn view_markdown<'a, M, FLink, FImg, FCopy, FTask>(
 where
     M: Clone + 'a,
     FLink: Fn(String) -> M + Copy + 'a,
-    FImg: Fn(&str) -> Option<iced::widget::image::Handle>,
+    FImg: Fn(&str) -> Option<MdImage>,
     FCopy: Fn(String) -> M,
     FTask: Fn(Range<usize>) -> M,
 {
@@ -87,7 +94,7 @@ pub(super) fn render_blocks<'a, 'c, M, FLink, FImg, FCopy, FTask>(
 where
     M: Clone + 'a,
     FLink: Fn(String) -> M + Copy + 'a,
-    FImg: Fn(&str) -> Option<iced::widget::image::Handle>,
+    FImg: Fn(&str) -> Option<MdImage>,
     FCopy: Fn(String) -> M,
     FTask: Fn(Range<usize>) -> M,
 {
@@ -163,7 +170,7 @@ pub(super) fn render_block<'a, 'c, M, FLink, FImg, FCopy, FTask>(
 where
     M: Clone + 'a,
     FLink: Fn(String) -> M + Copy + 'a,
-    FImg: Fn(&str) -> Option<iced::widget::image::Handle>,
+    FImg: Fn(&str) -> Option<MdImage>,
     FCopy: Fn(String) -> M,
     FTask: Fn(Range<usize>) -> M,
 {
@@ -199,27 +206,35 @@ where
         }
         MdBlock::Paragraph(inlines) => render_inlines(inlines, T_BODY, FG, false, ctx.on_link),
         MdBlock::CodeBlock { lang, raw, lines } => {
-            let code_rows = Column::with_children(lines.iter().map(|line| {
-                let spans: Vec<Span<'static, ()>> = line
-                    .iter()
-                    .map(|(txt, col)| Span::new(txt.clone()).font(MONO).color(*col))
-                    .collect();
-                rich_text(spans)
-                    .size(T_META)
-                    .color(FG)
-                    .wrapping(Wrapping::None)
-                    .into()
-            }))
-            .spacing(1.0)
-            .padding(if ctx.compact {
-                Padding::from(SP2)
+            let is_diff = lang.trim().eq_ignore_ascii_case("diff");
+            let code_body: Element<'a, M> = if is_diff {
+                let raw_lines: Vec<String> = raw.lines().map(str::to_string).collect();
+                crate::components::diff::view_markdown_diff(&raw_lines)
             } else {
-                Padding::from([SP2, SP3])
-            });
+                let code_rows = Column::with_children(lines.iter().map(|line| {
+                    let spans: Vec<Span<'static, ()>> = line
+                        .iter()
+                        .map(|(txt, col)| Span::new(txt.clone()).font(MONO).color(*col))
+                        .collect();
+                    rich_text(spans)
+                        .size(T_META)
+                        .color(FG)
+                        .wrapping(Wrapping::None)
+                        .into()
+                }))
+                .spacing(1.0)
+                .padding(if ctx.compact {
+                    Padding::from(SP2)
+                } else {
+                    Padding::from([SP2, SP3])
+                });
 
-            let code_scroll = scrollable(code_rows).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
-            ));
+                scrollable(code_rows)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(4).scroller_width(4),
+                    ))
+                    .into()
+            };
 
             if let Some(on_copy) = ctx.on_copy_code {
                 let lang_label = if lang.trim().is_empty() {
@@ -242,14 +257,16 @@ where
                     Column::new()
                         .push(header)
                         .push(hline())
-                        .push(code_scroll)
+                        .push(code_body)
                         .width(Length::Fill),
                 )
                 .width(Length::Fill)
                 .style(|_| surface(RAISED, LINE, R_M))
                 .into()
+            } else if is_diff {
+                code_body
             } else {
-                container(code_scroll)
+                container(code_body)
                     .width(Length::Fill)
                     .style(|_| surface(RAISED, LINE, R_S))
                     .into()
@@ -330,10 +347,14 @@ where
             rows,
         } => render_table(alignments, headers, rows, ctx.on_link),
         MdBlock::Image { url, alt } => {
-            if let Some(handle) = (ctx.image_for)(url) {
-                let mut col = Column::new()
-                    .spacing(SP1)
-                    .push(iced::widget::image(handle).width(Length::Shrink));
+            if let Some(img) = (ctx.image_for)(url) {
+                let visual: Element<'a, M> = match img {
+                    MdImage::Raster(handle) => {
+                        iced::widget::image(handle).width(Length::Shrink).into()
+                    }
+                    MdImage::Svg(handle) => iced::widget::svg(handle).width(Length::Shrink).into(),
+                };
+                let mut col = Column::new().spacing(SP1).push(visual);
                 if !alt.is_empty() {
                     col = col.push(t(alt.clone(), T_CAP, FG_3));
                 }

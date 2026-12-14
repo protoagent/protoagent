@@ -19,7 +19,7 @@ use iced_code_editor::{
 };
 use protoagent_protocol::{FileEntry, GitFileDiffResult, GitLineKind, READ_CHUNK};
 use protoagent_ui_lib::components::markdown::toggle_task_in_source;
-use protoagent_ui_lib::components::MdDoc;
+use protoagent_ui_lib::components::{MdDoc, MdImage};
 use protoagent_ui_lib::files_model::{
     is_image_ext, is_markdown_ext, looks_binary, resolve_relative_path, syntax_for_path,
     FilesError, LoadGen, MdMode, LARGE_FILE_PAGE_BYTES, MAX_EDIT_FILE_BYTES, MAX_IMAGE_VIEW_BYTES,
@@ -78,8 +78,8 @@ pub struct TextDoc {
     pub outline_open: bool,
     /// Text snapshot that `md_doc` was last parsed from, avoiding redundant reparses.
     md_rendered_src: String,
-    /// Decoded relative/local images referenced inside a Markdown preview.
-    pub md_images: HashMap<String, Option<ImageHandle>>,
+    /// Decoded relative/local images (raster or SVG) referenced inside a Markdown preview.
+    pub md_images: HashMap<String, Option<MdImage>>,
     md_images_in_flight: HashSet<String>,
     /// Live config validation diagnostics (JSON / TOML / YAML).
     pub diagnostics: Vec<Diagnostic>,

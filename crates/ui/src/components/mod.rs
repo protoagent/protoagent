@@ -16,7 +16,7 @@ mod text;
 pub use blocks::*;
 pub use diff::{view_diff, view_diff_with, view_markdown_diff, DiffRenderOpts};
 pub use fleet::*;
-pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading};
+pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading, MdImage};
 pub use pipeline::*;
 pub use pr::*;
 pub use primitives::*;
