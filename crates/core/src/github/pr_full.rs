@@ -104,6 +104,8 @@ pub struct PrCheckRun {
     pub details_url: String,
     #[serde(default)]
     pub job_id: Option<u64>,
+    #[serde(default)]
+    pub workflow_run_id: Option<u64>,
 }
 
 /// Full PR metadata, conversation, threads, file list (without patches), commits, and checks.
@@ -327,6 +329,7 @@ pub fn parse_overview(body: &str) -> Result<PrOverview, String> {
         for suite in nodes(&head["commit"]["checkSuites"]) {
             let is_actions = !suite["workflowRun"].is_null();
             let workflow = s(&suite["workflowRun"]["workflow"], "name");
+            let workflow_run_id = suite["workflowRun"]["databaseId"].as_u64();
             for cr in nodes(&suite["checkRuns"]) {
                 checks.push(PrCheckRun {
                     name: s(cr, "name"),
@@ -335,6 +338,7 @@ pub fn parse_overview(body: &str) -> Result<PrOverview, String> {
                     conclusion: s(cr, "conclusion"),
                     details_url: s(cr, "detailsUrl"),
                     job_id: is_actions.then(|| cr["databaseId"].as_u64()).flatten(),
+                    workflow_run_id,
                 });
             }
         }

@@ -86,6 +86,8 @@ pub mod cap {
     pub const MOVE_PACKED: &str = "move_read_packed";
     /// `Request::GithubPrOverview`, `GithubPrFileDiff`, and `GithubJobLog` for the built-in PR Viewer.
     pub const PR_VIEWER: &str = "pr_viewer";
+    /// `Request::GithubPrAction` for interactive PR review and lifecycle mutations.
+    pub const PR_ACTIONS: &str = "pr_actions";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -96,6 +98,7 @@ pub mod cap {
         WRITE_FILE,
         MOVE_PACKED,
         PR_VIEWER,
+        PR_ACTIONS,
     ];
 }
 
@@ -737,6 +740,23 @@ pub enum Request {
         url: String,
         job_id: u64,
         lines: u32,
+    },
+    /// Executes an explicit user PR review or lifecycle action (`core::github::PrAction`) using
+    /// the node's token. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GithubPrAction {
+    ///     url: "u".into(),
+    ///     action: serde_json::json!({"kind": "resolve_thread", "thread_id": "T1", "resolved": true}),
+    /// }).unwrap();
+    /// assert_eq!(v["action"], "github_pr_action");
+    /// assert_eq!(v["pr_action"]["kind"], "resolve_thread");
+    /// ```
+    GithubPrAction {
+        url: String,
+        #[serde(rename = "pr_action")]
+        action: serde_json::Value,
     },
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
     /// right away and again whenever it changes — clients stop polling `List`.
@@ -1909,7 +1929,7 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer", "pr_actions"]})
         );
         // each name is the request's own action tag
         for (c, req) in [

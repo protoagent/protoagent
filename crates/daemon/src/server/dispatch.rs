@@ -375,6 +375,16 @@ fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, R
         Request::GithubJobLog { url, job_id, lines } => gh_answer(with_github(manager, |c| {
             github::job_log_tail(c, &url, job_id, lines as usize)
         })),
+        Request::GithubPrAction { url, action } => {
+            let parsed: Result<github::PrAction, String> =
+                serde_json::from_value(action).map_err(|e| format!("invalid pr_action: {e}"));
+            let r =
+                parsed.and_then(|act| with_github(manager, |c| github::pr_action(c, &url, &act)));
+            if r.is_ok() {
+                github::invalidate(&manager.github, &url);
+            }
+            gh_answer(r.map(|()| serde_json::Value::Null))
+        }
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)
