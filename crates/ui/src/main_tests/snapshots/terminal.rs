@@ -140,6 +140,33 @@ fn feed_focus_plan() {
     );
 }
 
+/// An `agy` headless session: Focus View grouping (`read_file` + `grep_search`), `run_command`
+/// with Bash highlighting, `edit_file` with rich diff + Open file + Split toggle, Markdown answer,
+/// and the `agy` composer (read-only mode/model badges + Stop button).
+#[test]
+fn feed_agy() {
+    let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("agy1"));
+    let st = ["DO", "NE"].concat();
+    let stream = r####"{"event":"init","conversation_id":"c1","init":{"cwd":"/work","model":"gemini-3-pro","permission_mode":"accept-edits"}}
+{"event":"user","message":{"content":"Fix @crates/core/src/feed.rs and run tests"}}
+{"event":"step_update","step_update":{"step_index":1,"state":"__ST__","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/work/crates/core/src/feed.rs"}}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"__ST__","step_type":"tool","tool_name":"grep_search","tool_info":{"parameters":{"Query":"diff_lines","SearchPath":"/work/crates/core"}}}}
+{"event":"step_update","step_update":{"step_index":3,"state":"__ST__","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"/work/crates/core/src/feed.rs","Target":"\"Edit\" => vec![pair(input)],","Replacement":"\"Edit\" | \"edit_file\" => vec![pair(input)],"}}}}
+{"event":"step_update","step_update":{"step_index":4,"state":"__ST__","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"cargo test -p protoagent-core --lib"},"output":"test result: ok. 137 passed; 0 failed"}}}
+{"event":"step_update","step_update":{"step_index":5,"state":"__ST__","step_type":"agent_response","text_delta":"Updated `diff_lines` for `edit_file` and verified all 137 core tests pass."}}
+{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":24500,"context_window":1000000}}}
+"####
+    .replace("__ST__", &st);
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    t.toggled.insert("step-3".into());
+    t.toggled.insert("step-4".into());
+    check_el(
+        "feed-agy",
+        (900.0, 720.0),
+        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Agy.caps()),
+    );
+}
+
 /// The rail's session menu: Open to the right / below on top.
 #[test]
 fn rail_menu() {

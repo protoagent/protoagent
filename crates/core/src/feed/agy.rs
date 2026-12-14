@@ -1,38 +1,90 @@
 //! The agy CLI's stream-json (`{"event": "init" | "step_update" | "result", …}`) folded into
-//! feed items. Shapes from a live `agy --output-format stream-json` run (agy 1.5.29): text comes
-//! as `text_delta`s of an `agent_response` step, a tool as a `tool` step going ACTIVE → DONE,
-//! with no output of its own. agy does not echo the user's messages; the daemon does, in the
-//! line format protoagent writes to agy's stdin (`{"event": "user", "message": {"content"}}`).
+//! feed items. Shapes from live `agy --output-format stream-json` runs (agy 1.5.29+): text comes
+//! as `text_delta`s of an `agent_response` step, a tool as a `tool` step going ACTIVE → DONE.
+//! agy does not echo the user's messages; the daemon does, in the line format protoagent writes
+//! to agy's stdin (`{"event": "user", "message": {"content"}}`).
 
-use super::{Feed, Item};
-use serde_json::Value;
+use super::{Feed, Item, LivePhase, McpServer};
+use serde_json::{Map, Value};
 
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
+}
+
+/// Strip an optional extra JSON string quoting layer that agy uses on some tool parameters.
+fn unquote(v: &Value) -> Option<String> {
+    let raw = v.as_str()?;
+    Some(serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string()))
 }
 
 /// Folds one agy event in; an event it does not know is kept raw, as for Claude.
 pub(super) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
     match ev["event"].as_str().unwrap_or_default() {
         "init" => {
-            feed.permission_mode = s(&ev["init"]["permission_mode"]);
-            let cwd = s(&ev["init"]["cwd"]);
+            let init = &ev["init"];
+            feed.permission_mode = s(&init["permission_mode"]);
+            let cwd = s(&init["cwd"]);
             if !cwd.is_empty() {
                 feed.cwd = cwd;
             }
+            let model = s(&init["model"]);
+            if !model.is_empty() {
+                feed.model = model;
+            }
+            let mut cmds: Vec<String> = Vec::new();
+            for key in ["slash_commands", "skills"] {
+                for v in init[key].as_array().into_iter().flatten() {
+                    if let Some(name) = v.as_str().filter(|c| !c.is_empty()) {
+                        let clean = name.trim_start_matches('/').to_string();
+                        if !cmds.iter().any(|c| c == &clean) {
+                            cmds.push(clean);
+                        }
+                    }
+                }
+            }
+            if !cmds.is_empty() {
+                feed.slash_commands = cmds;
+            }
+            let mcps: Vec<McpServer> = init["mcp_servers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let name = s(&m["name"]);
+                    (!name.is_empty()).then(|| McpServer {
+                        name,
+                        status: s(&m["status"]),
+                    })
+                })
+                .collect();
+            if !mcps.is_empty() {
+                feed.mcp_servers = mcps;
+            }
         }
-        "user" => feed.items.push(Item::User {
-            text: s(&ev["message"]["content"]),
-            uuid: String::new(),
-        }),
+        "user" => {
+            feed.prompt_suggestion = None;
+            feed.items.push(Item::User {
+                text: s(&ev["message"]["content"]),
+                uuid: String::new(),
+            });
+        }
         "step_update" => step(feed, &ev["step_update"]),
         "result" => {
             let r = &ev["result"];
             feed.partial.clear();
+            feed.live = LivePhase::Idle;
             let u = &r["usage"];
-            let used = u["input_tokens"].as_u64().unwrap_or(0);
+            let used = u["input_tokens"].as_u64().unwrap_or(0)
+                + u["cache_read_tokens"].as_u64().unwrap_or(0);
             if used > 0 {
                 feed.context = used;
+            }
+            if let Some(win) = u["context_window"]
+                .as_u64()
+                .or_else(|| r["context_window"].as_u64())
+                .filter(|&w| w > 0)
+            {
+                feed.context_window = win;
             }
             let status = s(&r["status"]);
             feed.items.push(Item::TurnEnd {
@@ -45,14 +97,105 @@ pub(super) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
     }
 }
 
+/// Normalize agy's PascalCase tool parameters onto canonical lowercase keys (`file_path`,
+/// `command`, `old_string`, `new_string`, `edits`, `content`, `pattern`, `url`, `description`)
+/// while preserving all original keys so diff cards, Bash highlighting, and summaries work
+/// identically across Claude and agy.
+fn normalize_params(params: &Value) -> Value {
+    let Some(obj) = params.as_object() else {
+        return params.clone();
+    };
+    let mut out: Map<String, Value> = obj.clone();
+    let copy_str = |out: &mut Map<String, Value>, dst: &str, srcs: &[&str]| {
+        if out.contains_key(dst) {
+            return;
+        }
+        for k in srcs {
+            if let Some(val) = obj.get(*k).and_then(unquote).filter(|v| !v.is_empty()) {
+                out.insert(dst.to_string(), Value::String(val));
+                return;
+            }
+        }
+    };
+    copy_str(
+        &mut out,
+        "file_path",
+        &["Path", "TargetFile", "SearchPath", "DirectoryPath"],
+    );
+    copy_str(&mut out, "command", &["CommandLine"]);
+    copy_str(&mut out, "old_string", &["Target"]);
+    copy_str(&mut out, "new_string", &["Replacement"]);
+    copy_str(&mut out, "content", &["Content", "CodeContent"]);
+    copy_str(&mut out, "pattern", &["Query", "query", "Pattern"]);
+    copy_str(&mut out, "url", &["Url", "url"]);
+    copy_str(&mut out, "description", &["Role", "toolSummary", "Prompt"]);
+    if !out.contains_key("edits") {
+        if let Some(arr) = obj.get("Edits").and_then(Value::as_array) {
+            let mapped: Vec<Value> = arr
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "old_string": e.get("Target").and_then(unquote).unwrap_or_default(),
+                        "new_string": e.get("Replacement").and_then(unquote).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            if !mapped.is_empty() {
+                out.insert("edits".to_string(), Value::Array(mapped));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 fn step(feed: &mut Feed, u: &Value) {
     let state = u["state"].as_str().unwrap_or_default();
     match u["step_type"].as_str().unwrap_or_default() {
+        "thinking" | "thought" => {
+            if state == "DONE" {
+                feed.live = LivePhase::Idle;
+                let text = u["text"]
+                    .as_str()
+                    .or_else(|| u["thought"].as_str())
+                    .or_else(|| u["thinking"].as_str())
+                    .unwrap_or_default()
+                    .trim();
+                if !text.is_empty() {
+                    feed.items.push(Item::Thinking {
+                        text: text.to_string(),
+                    });
+                }
+            } else {
+                let prev = match feed.live {
+                    LivePhase::Thinking { tokens } => tokens,
+                    _ => 0,
+                };
+                let delta = u["thinking_delta"]
+                    .as_str()
+                    .or_else(|| u["text_delta"].as_str())
+                    .unwrap_or_default();
+                let tokens = prev + (delta.len() as u64).div_ceil(4);
+                feed.live = LivePhase::Thinking { tokens };
+            }
+        }
         "agent_response" => {
+            if let Some(td) = u["thinking_delta"].as_str().filter(|s| !s.is_empty()) {
+                let prev = match feed.live {
+                    LivePhase::Thinking { tokens } => tokens,
+                    _ => 0,
+                };
+                feed.live = LivePhase::Thinking {
+                    tokens: prev + (td.len() as u64).div_ceil(4),
+                };
+            }
             if let Some(d) = u["text_delta"].as_str() {
+                if !d.is_empty() {
+                    feed.live = LivePhase::Idle;
+                }
                 feed.partial.push_str(d);
             }
             if state == "DONE" {
+                feed.live = LivePhase::Idle;
                 let text = std::mem::take(&mut feed.partial);
                 let text = text.trim_end();
                 if !text.is_empty() {
@@ -62,16 +205,42 @@ fn step(feed: &mut Feed, u: &Value) {
         }
         "tool" => {
             let id = format!("step-{}", u["step_index"]);
+            let tool_name = s(&u["tool_name"]);
+            let output = u["result"]
+                .as_str()
+                .or_else(|| u["output"].as_str())
+                .or_else(|| u["tool_info"]["output"].as_str())
+                .or_else(|| u["tool_info"]["result"].as_str())
+                .unwrap_or_default()
+                .to_string();
             // ACTIVE runs; DONE succeeded; any other end state is shown as a failure
             let (result, is_error) = match state {
-                "ACTIVE" | "PENDING" => (None, false),
-                "DONE" => (Some(String::new()), false),
-                other => (Some(other.to_lowercase()), true),
+                "ACTIVE" | "PENDING" => {
+                    if !tool_name.is_empty() {
+                        feed.live = LivePhase::ToolInput {
+                            name: tool_name.clone(),
+                        };
+                    }
+                    (None, false)
+                }
+                "DONE" => {
+                    feed.live = LivePhase::Idle;
+                    (Some(output), false)
+                }
+                other => {
+                    feed.live = LivePhase::Idle;
+                    let msg = if output.is_empty() {
+                        other.to_lowercase()
+                    } else {
+                        output
+                    };
+                    (Some(msg), true)
+                }
             };
             let call = Item::Tool {
                 id: id.clone(),
-                name: s(&u["tool_name"]),
-                input: u["tool_info"]["parameters"].clone(),
+                name: tool_name,
+                input: normalize_params(&u["tool_info"]["parameters"]),
                 result,
                 is_error,
                 patch: Vec::new(),
@@ -94,49 +263,54 @@ fn step(feed: &mut Feed, u: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Feed, Item};
+    use super::super::{diff_lines, Feed, Item, LivePhase};
 
     /// A live run, trimmed: the daemon's echo, a write_file call and a streamed answer.
     #[test]
     fn an_agy_turn_becomes_items() {
         let f = Feed::from_lines([
-            r#"{"event": "init", "conversation_id": "c", "init": {"cwd": "/w", "tools": [], "permission_mode": "request-review"}}"#,
+            r#"{"event": "init", "conversation_id": "c", "init": {"cwd": "/w", "model": "gemini-3-pro", "tools": [], "permission_mode": "request-review"}}"#,
             r#"{"event":"user","message":{"content":"Create t.txt"}}"#,
             r#"{"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"}}"#,
-            r#"{"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file", "parameters": {"Path": "/w/t.txt"}}}}"#,
-            r#"{"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file", "parameters": {"Path": "/w/t.txt"}}}}"#,
+            r#"{"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file", "parameters": {"Path": "/w/t.txt", "Content": "hello\n"}}}}"#,
+            r#"{"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "write_file", "tool_info": {"name": "write_file", "parameters": {"Path": "/w/t.txt", "Content": "hello\n"}}}}"#,
             r#"{"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Created t.txt"}}"#,
             r#"{"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}}"#,
             r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":12134}}}"#,
         ]);
         assert_eq!(f.permission_mode, "request-review");
+        assert_eq!(f.model, "gemini-3-pro");
+        assert_eq!(f.cwd, "/w");
         assert_eq!(f.context, 12134);
         assert!(f.partial.is_empty());
+        assert_eq!(f.live, LivePhase::Idle);
+        assert_eq!(f.items.len(), 4);
+        let Item::Tool { name, input, .. } = &f.items[1] else {
+            panic!("expected tool");
+        };
+        assert_eq!(name, "write_file");
+        assert_eq!(input["file_path"], "/w/t.txt");
+        assert_eq!(diff_lines(name, input), [('+', "hello".into())]);
+    }
+
+    #[test]
+    fn agy_edit_file_and_run_command_normalize_for_diffs_and_bash() {
+        let f = Feed::from_lines([
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"/w/src/lib.rs","Target":"let a = 1;","Replacement":"let a = 2;"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"cargo test -p core"}}}}"#,
+        ]);
+        let Item::Tool { name, input, .. } = &f.items[0] else {
+            panic!("expected edit_file");
+        };
+        assert_eq!(input["file_path"], "/w/src/lib.rs");
         assert_eq!(
-            f.items,
-            [
-                Item::User {
-                    text: "Create t.txt".into(),
-                    uuid: String::new()
-                },
-                Item::Tool {
-                    id: "step-2".into(),
-                    name: "write_file".into(),
-                    input: serde_json::json!({"Path": "/w/t.txt"}),
-                    result: Some(String::new()),
-                    is_error: false,
-                    patch: Vec::new(),
-                    substeps: Vec::new(),
-                },
-                Item::Text {
-                    text: "Created t.txt".into()
-                },
-                Item::TurnEnd {
-                    cost_usd: 0.0,
-                    error: None
-                },
-            ]
+            diff_lines(name, input),
+            [('-', "let a = 1;".into()), ('+', "let a = 2;".into())]
         );
+        let Item::Tool { input, .. } = &f.items[1] else {
+            panic!("expected run_command");
+        };
+        assert_eq!(input["command"], "cargo test -p core");
     }
 
     /// While a response streams, its text is the partial one; nothing is pushed yet.

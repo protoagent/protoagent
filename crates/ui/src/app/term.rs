@@ -434,10 +434,24 @@ impl App {
                     Some(t) if !t.stopping => t.stopping = true,
                     _ => return Task::none(),
                 }
+                let use_control = self.find(&session).is_some_and(|(_, a)| {
+                    protoagent_core::agent::AgentKind::from_name(&a.agent)
+                        .caps()
+                        .control_requests
+                });
                 let d = Daemon::for_node(&session.node);
                 let id = session.id.clone();
                 perform(
-                    move || d.with_conn(|c| c.interrupt(&id)),
+                    move || {
+                        d.with_conn(|c| {
+                            if use_control {
+                                c.interrupt(&id)
+                            } else {
+                                // Agy does not support `control_request` interrupt; send SIGINT.
+                                c.signal(&id, 2)
+                            }
+                        })
+                    },
                     move |r| {
                         Msg::Term(TermMsg::FeedStopped(
                             session,

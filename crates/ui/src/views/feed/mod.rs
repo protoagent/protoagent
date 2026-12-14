@@ -212,9 +212,12 @@ fn is_read_only_tool(item: &Item) -> bool {
                     | "WebSearch"
                     | "WebFetch"
                     | "read_file"
+                    | "view_file"
                     | "grep_search"
                     | "find_by_name"
                     | "list_dir"
+                    | "search_web"
+                    | "read_url_content"
             )
     )
 }
@@ -225,8 +228,8 @@ fn explore_summary(items: &[Item]) -> String {
     for item in items {
         if let Item::Tool { name, .. } = item {
             match name.as_str() {
-                "Read" | "LS" | "read_file" | "list_dir" => files += 1,
-                "WebFetch" => fetches += 1,
+                "Read" | "LS" | "read_file" | "view_file" | "list_dir" => files += 1,
+                "WebFetch" | "read_url_content" => fetches += 1,
                 _ => searches += 1,
             }
         }
@@ -518,26 +521,34 @@ fn notice_line<'a>(text: &str) -> El<'a> {
 fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
     match error {
         Some(e) => {
-            let s = format!("turn failed: {e} · ${cost_usd:.4}");
+            let s = if cost_usd > 0.0 {
+                format!("turn failed: {e} · ${cost_usd:.4}")
+            } else {
+                format!("turn failed: {e}")
+            };
             container(state_word_at(SessionState::Error, &s, T_CAP).wrapping(Wrapping::Word))
                 .padding([SP_XS, SP2])
                 .style(|_| surface(RAISED, LINE, R_S))
                 .into()
         }
-        None => row![
-            container(space::horizontal())
+        None => {
+            let rule = container(space::horizontal())
                 .height(1)
                 .width(Length::Fill)
                 .style(|_| container::Style {
                     background: Some(Background::Color(LINE)),
                     ..Default::default()
-                }),
-            t(format!("${cost_usd:.4}"), T_CAP, FG_3).font(MONO),
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into(),
+                });
+            if cost_usd > 0.0 {
+                row![rule, t(format!("${cost_usd:.4}"), T_CAP, FG_3).font(MONO)]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                rule.into()
+            }
+        }
     }
 }
 
@@ -749,7 +760,7 @@ fn tool<'a>(
         }
     }
 
-    let is_bash = name == "Bash";
+    let is_bash = matches!(name, "Bash" | "run_command");
     let lines: Vec<&str> = result.unwrap_or_default().lines().collect();
     let total = lines.len();
 
@@ -809,7 +820,8 @@ fn tool<'a>(
         .on_press(toggle_msg)
         .interaction(iced::mouse::Interaction::Pointer);
 
-    let is_running_subagent = controls && result.is_none() && matches!(name, "Agent" | "Task");
+    let is_running_subagent =
+        controls && result.is_none() && matches!(name, "Agent" | "Task" | "invoke_subagent");
     let head_el: El<'a> = if is_running_subagent {
         let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
             t("stopping…", T_CAP, FG_3).into()
