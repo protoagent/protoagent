@@ -35,10 +35,14 @@ impl App {
                 ..Default::default()
             },
             files,
-            launch: app::LaunchUi {
-                agent: ui.new_agent.clone(),
-                opts: ui.launch.clone(),
-                ..Default::default()
+            launch: {
+                let mut opts = ui.launch.clone();
+                opts.sanitize_for_agent(&ui.new_agent);
+                app::LaunchUi {
+                    agent: ui.new_agent.clone(),
+                    opts,
+                    ..Default::default()
+                }
             },
             rail: app::RailUi {
                 order: (ui.order.iter())

@@ -78,7 +78,7 @@ fn role_args_round_trip_through_the_editor() {
         perm: Perm::Auto,
         sandbox: true,
         custom_agent: "reviewer".into(),
-        model: "Gemini 4 Neon".into(),
+        model: "gemini-4-neon".into(),
         ..Default::default()
     };
     assert_eq!(
@@ -90,7 +90,7 @@ fn role_args_round_trip_through_the_editor() {
             "--agent",
             "reviewer",
             "--model",
-            "Gemini 4 Neon"
+            "gemini-4-neon"
         ]
     );
     assert_eq!(
@@ -103,7 +103,7 @@ fn role_args_round_trip_through_the_editor() {
             "--permission-mode",
             "acceptEdits",
             "--model",
-            "Gemini 4 Neon"
+            "gemini-4-neon"
         ]
     );
     // no flags: the agent asks, it does not inherit the bypass default
@@ -112,6 +112,40 @@ fn role_args_round_trip_through_the_editor() {
     let args = ["--model".to_string(), "x".to_string()];
     let o = LaunchOpts::from_args(&args, "opencode");
     assert_eq!(o.args("opencode"), args);
+}
+
+#[test]
+fn sanitize_for_agent_drops_foreign_and_legacy_models() {
+    let mut o = LaunchOpts {
+        model: "opus".into(),
+        effort: "low".into(),
+        ..Default::default()
+    };
+    o.sanitize_for_agent("agy");
+    assert_eq!(o.model, "");
+    assert_eq!(o.effort, "low");
+
+    o.model = "Gemini 4 Neon".into();
+    o.sanitize_for_agent("agy");
+    assert_eq!(o.model, "");
+
+    o.model = "gemini-4-neon".into();
+    o.sanitize_for_agent("agy");
+    assert_eq!(o.model, "gemini-4-neon");
+
+    o.model = "claude-opus-5-5".into();
+    o.sanitize_for_agent("agy");
+    assert_eq!(o.model, "claude-opus-5-5");
+
+    o.model = "gemini-4-neon".into();
+    o.sanitize_for_agent("claude");
+    assert_eq!(o.model, "");
+
+    o.model = "opus".into();
+    o.effort = "max".into();
+    o.sanitize_for_agent("codex");
+    assert_eq!(o.model, "");
+    assert_eq!(o.effort, "");
 }
 
 #[test]

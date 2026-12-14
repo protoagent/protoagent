@@ -229,10 +229,10 @@ pub(super) fn model_chips(
             let mut out = vec![(String::new(), "Default".into())];
             if agy_models.is_empty() {
                 out.extend(pairs(&[
-                    ("Gemini 4 Neon", "Neon"),
-                    ("Gemini 4 Carbon", "Carbon"),
-                    ("Gemini 4 Argon", "Argon"),
-                    ("Gemini 3.8 Flash", "Flash"),
+                    ("gemini-4-neon", "Neon"),
+                    ("gemini-4-carbon", "Carbon"),
+                    ("gemini-4-argon", "Argon"),
+                    ("gemini-3.8-flash", "Flash"),
                 ]));
             } else {
                 out.extend(agy_models.iter().cloned());
