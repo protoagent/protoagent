@@ -409,6 +409,8 @@ pub enum Request {
     ///     root: "/repo".into(),
     ///     query: "needle".into(),
     ///     case_sensitive: false,
+    ///     regex: false,
+    ///     include_glob: String::new(),
     ///     limit: 200,
     /// }).unwrap();
     /// assert_eq!(
@@ -421,8 +423,53 @@ pub enum Request {
         query: String,
         #[serde(default)]
         case_sensitive: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        regex: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        include_glob: String,
         #[serde(default)]
         limit: u32,
+    },
+    /// Atomically replaces all occurrences of `query` with `replacement` across UTF-8 files
+    /// under absolute directory `root` (optionally filtered by `include_glob` or explicit `paths`).
+    /// Returns [`ReplaceFilesResult`]. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::ReplaceInFiles {
+    ///     root: "/repo".into(),
+    ///     query: "old".into(),
+    ///     replacement: "new".into(),
+    ///     case_sensitive: true,
+    ///     regex: false,
+    ///     include_glob: "*.rs".into(),
+    ///     paths: vec![],
+    /// }).unwrap();
+    /// assert_eq!(
+    ///     v,
+    ///     serde_json::json!({
+    ///         "action": "replace_in_files",
+    ///         "root": "/repo",
+    ///         "query": "old",
+    ///         "replacement": "new",
+    ///         "case_sensitive": true,
+    ///         "regex": false,
+    ///         "include_glob": "*.rs"
+    ///     })
+    /// );
+    /// ```
+    ReplaceInFiles {
+        root: String,
+        query: String,
+        replacement: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        include_glob: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
     },
     /// Computes per-line git working-tree changes against `HEAD` for the absolute file `path`.
     /// Returns [`GitFileDiffResult`]. An old daemon rejects it.
@@ -1680,6 +1727,17 @@ pub struct SearchFilesResult {
     pub matches: Vec<FileSearchMatch>,
     #[serde(default)]
     pub truncated: bool,
+}
+
+/// Reply to [`Request::ReplaceInFiles`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceFilesResult {
+    #[serde(default)]
+    pub files_changed: u32,
+    #[serde(default)]
+    pub replacements: u32,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
 }
 
 /// Kind of working-tree change on a file line relative to `HEAD`.

@@ -85,16 +85,56 @@ impl App {
         }
         self.files.search.loading = true;
         self.files.search.error = None;
+        self.files.search.confirm_replace = false;
         let node = self.files.node.clone();
         let root = self.files.model.root.clone();
         let case_sensitive = self.files.search.case_sensitive;
+        let regex = self.files.search.regex;
+        let include_glob = self.files.search.include_glob.clone();
         let d = Daemon::for_node(&node);
         perform(
             move || {
-                d.with_conn(|c| c.search_files(&root, &query, case_sensitive, 0))
-                    .map_err(|e| e.to_string())
+                d.with_conn(|c| {
+                    c.search_files_opts(&root, &query, case_sensitive, regex, &include_glob, 0)
+                })
+                .map_err(|e| e.to_string())
             },
             move |res| Msg::Files(FilesMsg::SearchLoaded { gen, res }),
+        )
+    }
+
+    /// Runs atomic `Request::ReplaceInFiles` across the current browser root directory.
+    pub(super) fn run_project_replace(&mut self) -> Task<Msg> {
+        let query = self.files.search.query.trim().to_string();
+        if query.is_empty() {
+            return Task::none();
+        }
+        self.files.search.replacing = true;
+        self.files.search.confirm_replace = false;
+        self.files.search.error = None;
+        let node = self.files.node.clone();
+        let root = self.files.model.root.clone();
+        let replacement = self.files.search.replace.clone();
+        let case_sensitive = self.files.search.case_sensitive;
+        let regex = self.files.search.regex;
+        let include_glob = self.files.search.include_glob.clone();
+        let d = Daemon::for_node(&node);
+        perform(
+            move || {
+                d.with_conn(|c| {
+                    c.replace_in_files(
+                        &root,
+                        &query,
+                        &replacement,
+                        case_sensitive,
+                        regex,
+                        &include_glob,
+                        Vec::new(),
+                    )
+                })
+                .map_err(|e| e.to_string())
+            },
+            |res| Msg::Files(FilesMsg::ReplaceDone(res)),
         )
     }
 

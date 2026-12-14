@@ -156,6 +156,18 @@ pub(crate) fn write_fs_file(
     expected_mtime_ms: Option<i64>,
 ) -> anyhow::Result<protoagent_protocol::FileEntry> {
     use anyhow::Context;
+    let bytes =
+        protoagent_protocol::FileChunk::decode_b64(data_b64).context("decode file payload")?;
+    write_fs_bytes(path, &bytes, expected_mtime_ms)
+}
+
+/// Atomically writes raw bytes to an absolute path, preserving permissions and symlink targets.
+fn write_fs_bytes(
+    path: &str,
+    bytes: &[u8],
+    expected_mtime_ms: Option<i64>,
+) -> anyhow::Result<protoagent_protocol::FileEntry> {
+    use anyhow::Context;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -165,8 +177,6 @@ pub(crate) fn write_fs_file(
     anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
     anyhow::ensure!(p.parent().is_some(), "cannot write to filesystem root");
 
-    let bytes =
-        protoagent_protocol::FileChunk::decode_b64(data_b64).context("decode file payload")?;
     anyhow::ensure!(
         bytes.len() <= protoagent_protocol::MAX_WRITE_FILE,
         "file exceeds {} byte write limit",
@@ -223,7 +233,7 @@ pub(crate) fn write_fs_file(
             std::fs::set_permissions(&tmp, meta.permissions())
                 .with_context(|| format!("set permissions on {}", tmp.display()))?;
         }
-        f.write_all(&bytes)
+        f.write_all(bytes)
             .with_context(|| format!("write temp file {}", tmp.display()))?;
         f.sync_all()
             .with_context(|| format!("sync temp file {}", tmp.display()))?;
@@ -499,10 +509,108 @@ fn clip_preview(line: &str, max_chars: usize) -> String {
     }
 }
 
+enum SearchMatcher<'a> {
+    Literal {
+        exact: &'a str,
+        lower: String,
+        case_sensitive: bool,
+    },
+    Regex(regex::Regex),
+}
+
+impl<'a> SearchMatcher<'a> {
+    fn new(query: &'a str, case_sensitive: bool, use_regex: bool) -> anyhow::Result<Self> {
+        if use_regex {
+            let re = regex::RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map_err(|e| anyhow::anyhow!("invalid regex: {e}"))?;
+            Ok(Self::Regex(re))
+        } else {
+            let lower = if case_sensitive {
+                String::new()
+            } else {
+                query.to_lowercase()
+            };
+            Ok(Self::Literal {
+                exact: query,
+                lower,
+                case_sensitive,
+            })
+        }
+    }
+
+    fn find_col(&self, line: &str) -> Option<u32> {
+        match self {
+            Self::Literal {
+                exact,
+                lower,
+                case_sensitive,
+            } => {
+                if *case_sensitive {
+                    line.find(exact)
+                        .map(|byte_idx| line[..byte_idx].chars().count() as u32)
+                } else {
+                    let hay = line.to_lowercase();
+                    hay.find(lower.as_str())
+                        .map(|byte_idx| hay[..byte_idx].chars().count() as u32)
+                }
+            }
+            Self::Regex(re) => re
+                .find(line)
+                .map(|m| line[..m.start()].chars().count() as u32),
+        }
+    }
+}
+
+/// Simple glob matcher supporting comma-separated patterns (`*.rs, src/**/*.toml`), `*`, `**`, `?`.
+fn glob_matches(spec: &str, rel_path: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return true;
+    }
+    let norm = rel_path.replace('\\', "/");
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    spec.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|pat| {
+            if pat.contains('/') {
+                glob_match_single(pat, &norm)
+            } else {
+                glob_match_single(pat, fname) || glob_match_single(pat, &norm)
+            }
+        })
+}
+
+fn glob_match_single(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (pn, tn) = (p.len(), t.len());
+    let mut dp = vec![vec![false; tn + 1]; pn + 1];
+    dp[0][0] = true;
+    for i in 1..=pn {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=pn {
+        let is_double = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
+        for j in 1..=tn {
+            if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || (dp[i][j - 1] && (is_double || t[j - 1] != '/'));
+            } else if p[i - 1] == '?' {
+                dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
+            } else {
+                dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[pn][tn]
+}
+
 struct SearchOpts<'a> {
-    query_exact: &'a str,
-    query_lower: &'a str,
-    case_sensitive: bool,
+    matcher: &'a SearchMatcher<'a>,
     max_file_bytes: Option<u64>,
     cap: usize,
 }
@@ -553,17 +661,7 @@ fn search_one_file(
         }
         line_no = line_no.saturating_add(1);
         let line_str = String::from_utf8_lossy(&buf);
-        let matched_col = if opts.case_sensitive {
-            line_str
-                .find(opts.query_exact)
-                .map(|byte_idx| line_str[..byte_idx].chars().count() as u32)
-        } else {
-            let lower = line_str.to_lowercase();
-            lower
-                .find(opts.query_lower)
-                .map(|byte_idx| lower[..byte_idx].chars().count() as u32)
-        };
-        if let Some(col) = matched_col {
+        if let Some(col) = opts.matcher.find_col(&line_str) {
             if out.len() >= opts.cap {
                 *truncated = true;
                 break;
@@ -586,9 +684,19 @@ pub(crate) fn search_files(
     root: &str,
     query: &str,
     case_sensitive: bool,
+    use_regex: bool,
+    include_glob: &str,
     limit: u32,
 ) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
-    search_files_listing(root, query, case_sensitive, limit, SEARCH_LIST_LIMIT)
+    search_files_listing(
+        root,
+        query,
+        case_sensitive,
+        use_regex,
+        include_glob,
+        limit,
+        SEARCH_LIST_LIMIT,
+    )
 }
 
 /// Files a project search reads at most: the rest makes the result `truncated`.
@@ -599,6 +707,8 @@ fn search_files_listing(
     root: &str,
     query: &str,
     case_sensitive: bool,
+    use_regex: bool,
+    include_glob: &str,
     limit: u32,
     list_limit: u32,
 ) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
@@ -615,20 +725,14 @@ fn search_files_listing(
     } else {
         limit.min(2_000)
     } as usize;
-    let query_lower = if case_sensitive {
-        String::new()
-    } else {
-        query.to_lowercase()
-    };
+    let matcher = SearchMatcher::new(query, case_sensitive, use_regex)?;
 
     let mut matches = Vec::new();
     let mut truncated = false;
 
     if root_path.is_file() {
         let opts = SearchOpts {
-            query_exact: query,
-            query_lower: &query_lower,
-            case_sensitive,
+            matcher: &matcher,
             max_file_bytes: None,
             cap,
         };
@@ -638,9 +742,7 @@ fn search_files_listing(
 
     anyhow::ensure!(root_path.is_dir(), "not a file or directory: {root}");
     let opts = SearchOpts {
-        query_exact: query,
-        query_lower: &query_lower,
-        case_sensitive,
+        matcher: &matcher,
         max_file_bytes: Some(protoagent_protocol::MAX_WRITE_FILE as u64),
         cap,
     };
@@ -648,6 +750,9 @@ fn search_files_listing(
     // files past the listing limit were not searched
     truncated |= listed.truncated;
     for rel in listed.files {
+        if !glob_matches(include_glob, &rel) {
+            continue;
+        }
         if matches.len() >= cap {
             truncated = true;
             break;
@@ -656,6 +761,104 @@ fn search_files_listing(
     }
 
     Ok(protoagent_protocol::SearchFilesResult { matches, truncated })
+}
+
+/// `ReplaceInFiles`: atomically replaces all occurrences of `query` with `replacement` across
+/// UTF-8 text files under `root` (filtered by `include_glob` or explicit `paths`).
+pub(crate) fn replace_in_files(
+    root: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+    include_glob: &str,
+    paths: &[String],
+) -> anyhow::Result<protoagent_protocol::ReplaceFilesResult> {
+    use std::path::{Path, PathBuf};
+
+    let root_path = Path::new(root);
+    anyhow::ensure!(root_path.is_absolute(), "not an absolute path: {root}");
+    anyhow::ensure!(root_path.is_dir(), "not a directory: {root}");
+    anyhow::ensure!(!query.is_empty(), "search query must not be empty");
+
+    let pattern = if use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let re = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| anyhow::anyhow!("invalid regex: {e}"))?;
+
+    let canon_root = std::fs::canonicalize(root_path)?;
+    let targets: Vec<PathBuf> = if paths.is_empty() {
+        find_files(root, SEARCH_LIST_LIMIT)?
+            .files
+            .into_iter()
+            .filter(|rel| glob_matches(include_glob, rel))
+            .map(|rel| root_path.join(rel))
+            .collect()
+    } else {
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let p = Path::new(raw);
+            anyhow::ensure!(p.is_absolute(), "not an absolute path: {raw}");
+            let canon = std::fs::canonicalize(p)?;
+            anyhow::ensure!(
+                canon.starts_with(&canon_root),
+                "path escapes project root: {raw}"
+            );
+            out.push(p.to_path_buf());
+        }
+        out
+    };
+
+    let max_bytes = protoagent_protocol::MAX_WRITE_FILE as u64;
+    let mut files_changed = 0u32;
+    let mut replacements = 0u32;
+    let mut changed_paths = Vec::new();
+
+    for path in targets {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > max_bytes {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let count = re.find_iter(&text).count();
+        if count == 0 {
+            continue;
+        }
+        let replaced = if use_regex {
+            re.replace_all(&text, replacement)
+        } else {
+            re.replace_all(&text, regex::NoExpand(replacement))
+        };
+        if replaced.as_ref() == text.as_str() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        write_fs_bytes(&path_str, replaced.as_bytes(), None)?;
+        files_changed = files_changed.saturating_add(1);
+        replacements = replacements.saturating_add(count as u32);
+        changed_paths.push(path_str);
+    }
+
+    Ok(protoagent_protocol::ReplaceFilesResult {
+        files_changed,
+        replacements,
+        changed_paths,
+    })
 }
 
 /// Parses `git diff -U0` hunk headers into per-line [`protoagent_protocol::GitLineChange`] entries.
@@ -1157,19 +1360,26 @@ mod tests {
         assert!(!found.files.iter().any(|f| f == "ignored.txt"));
 
         // Case-insensitive directory search skips binary & ignored files
-        let hits = search_files(dir.to_str().unwrap(), "needle", false, 0).unwrap();
+        let hits = search_files(dir.to_str().unwrap(), "needle", false, false, "", 0).unwrap();
         assert_eq!(hits.matches.len(), 1);
         assert_eq!(hits.matches[0].line, 2);
         assert_eq!(hits.matches[0].col, 6);
         assert_eq!(hits.matches[0].offset, 6);
 
         // Case-sensitive search misses lowercase
-        let none = search_files(dir.to_str().unwrap(), "needle", true, 0).unwrap();
+        let none = search_files(dir.to_str().unwrap(), "needle", true, false, "", 0).unwrap();
         assert!(none.matches.is_empty());
 
         // Single-file search works directly on a file path
-        let single =
-            search_files(dir.join("src/main.rs").to_str().unwrap(), "added", true, 0).unwrap();
+        let single = search_files(
+            dir.join("src/main.rs").to_str().unwrap(),
+            "added",
+            true,
+            false,
+            "",
+            0,
+        )
+        .unwrap();
         assert_eq!(single.matches.len(), 1);
         assert_eq!(single.matches[0].line, 4);
 
@@ -1230,11 +1440,62 @@ mod tests {
             std::fs::write(dir.join(name), "nothing here\n").unwrap();
         }
         let root = dir.to_str().unwrap();
-        let r = search_files_listing(root, "NEEDLE", false, 0, 2).unwrap();
+        let r = search_files_listing(root, "NEEDLE", false, false, "", 0, 2).unwrap();
         assert!(r.matches.is_empty());
         assert!(r.truncated, "one file was never read");
-        let all = search_files_listing(root, "NEEDLE", false, 0, 100).unwrap();
+        let all = search_files_listing(root, "NEEDLE", false, false, "", 0, 100).unwrap();
         assert!(!all.truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_regex_glob_and_replace_in_files() {
+        let dir = std::env::temp_dir().join(format!("pa-fsreplace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "let foo_1 = 10;\nlet foo_2 = 20;\n").unwrap();
+        std::fs::write(dir.join("src/b.toml"), "foo_1 = 99\n").unwrap();
+        std::fs::write(dir.join("src/bin.dat"), b"foo_1\0binary").unwrap();
+        let root = dir.to_str().unwrap();
+
+        // Regex + glob include
+        let hits = search_files(root, r"foo_\d+", true, true, "*.rs", 0).unwrap();
+        assert_eq!(hits.matches.len(), 2);
+        assert!(hits.matches.iter().all(|m| m.path.ends_with("a.rs")));
+
+        // Comma-separated globs match both .rs and .toml (still skipping binary)
+        let both = search_files(root, r"foo_\d+", true, true, "*.rs, *.toml", 0).unwrap();
+        assert_eq!(both.matches.len(), 3);
+
+        // Invalid regex returns a clean error
+        assert!(search_files(root, "[unclosed", true, true, "", 0).is_err());
+
+        // Atomic regex replace scoped to *.rs
+        let rep = replace_in_files(root, r"foo_(\d+)", "bar_$1", true, true, "*.rs", &[]).unwrap();
+        assert_eq!(rep.files_changed, 1);
+        assert_eq!(rep.replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/a.rs")).unwrap(),
+            "let bar_1 = 10;\nlet bar_2 = 20;\n"
+        );
+        // .toml untouched
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/b.toml")).unwrap(),
+            "foo_1 = 99\n"
+        );
+
+        // Path escaping root is rejected
+        let escape = replace_in_files(
+            root,
+            "foo",
+            "bar",
+            true,
+            false,
+            "",
+            &["/etc/hosts".to_string()],
+        );
+        assert!(escape.is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
