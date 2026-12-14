@@ -77,6 +77,12 @@ pub enum TermMsg {
     FeedRewindCancel(SessionKey),
     /// a tool call in the feed opened or closed: its tool use id
     FeedFold(SessionKey, String),
+    /// toggle Unified vs Split view on a diff card, by tool use id
+    FeedSplitDiff(SessionKey, String),
+    /// open (`Some(text)`) or close (`None`) a read-only selectable text view for a feed block
+    FeedSelectToggle(SessionKey, String, Option<String>),
+    /// cursor/selection/scroll action inside a read-only selectable feed block (edits ignored)
+    FeedSelectAction(SessionKey, String, iced::widget::text_editor::Action),
 }
 
 impl TermMsg {
@@ -497,6 +503,41 @@ impl App {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if !t.toggled.remove(&id) {
                         t.toggled.insert(id);
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedSplitDiff(session, id) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if !t.split_diffs.remove(&id) {
+                        t.split_diffs.insert(id);
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedSelectToggle(session, id, text) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    match text {
+                        Some(s) => {
+                            t.selecting
+                                .insert(id, iced::widget::text_editor::Content::with_text(&s));
+                        }
+                        None => {
+                            t.selecting.remove(&id);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedSelectAction(session, id, action) => {
+                if !matches!(action, iced::widget::text_editor::Action::Edit(_)) {
+                    if let Some(c) = self
+                        .ws
+                        .terms
+                        .get_mut(&session)
+                        .and_then(|t| t.selecting.get_mut(&id))
+                    {
+                        c.perform(action);
                     }
                 }
                 Task::none()

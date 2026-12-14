@@ -428,6 +428,9 @@ pub(crate) fn composer<'a>(
     if pane.supports_auto_mode || cur_mode == "auto" {
         mode_opts.push("auto".to_string());
     }
+    if !cur_mode.is_empty() && !mode_opts.iter().any(|m| m == &cur_mode) {
+        mode_opts.push(cur_mode.clone());
+    }
     let mode_picker = row![
         icon(ICON_SHIELD, 12.0, FG_3),
         pick_list(
@@ -438,7 +441,7 @@ pub(crate) fn composer<'a>(
         .placeholder("mode")
         .width(Length::Shrink)
         .text_size(T_CAP)
-        .padding([3.0, SP1 + SP_XS])
+        .padding([3.0, SP2])
         .style(|_, s| subtle_picker_style(s)),
     ]
     .spacing(SP_XS)
@@ -623,16 +626,22 @@ fn completion_popup<'a>(
             Candidate::Command(cmd) => {
                 let mut r = row![t(format!("/{}", cmd.name), T_META, SYN_KW).font(MONO_SEMI)]
                     .spacing(SP2)
-                    .align_y(Alignment::Center);
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill);
                 if !cmd.argument_hint.is_empty() {
                     r = r.push(t(cmd.argument_hint.clone(), T_CAP, FG_3).font(MONO));
                 }
                 if !cmd.description.is_empty() {
-                    r = r.push(space::horizontal()).push(t(
-                        cmd.description.clone(),
-                        T_CAP,
-                        if is_sel { FG_2 } else { FG_3 },
-                    ));
+                    let desc = crate::views::short(cmd.description.trim(), 68);
+                    r = r.push(
+                        container(
+                            t(desc, T_CAP, if is_sel { FG_2 } else { FG_3 })
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .align_x(Alignment::End)
+                        .clip(true),
+                    );
                 }
                 r.into()
             }
@@ -643,9 +652,18 @@ fn completion_popup<'a>(
                     t(name.to_string(), T_META, FG).font(MONO_SEMI),
                 ]
                 .spacing(SP2)
-                .align_y(Alignment::Center);
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
                 if !dir.is_empty() {
-                    r = r.push(t(dir.to_string(), T_CAP, FG_3).font(MONO));
+                    r = r.push(
+                        container(
+                            t(dir.to_string(), T_CAP, FG_3)
+                                .font(MONO)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
+                    );
                 }
                 r.into()
             }
@@ -655,6 +673,7 @@ fn completion_popup<'a>(
             container(row_body)
                 .padding([SP_S, SP2 + SP_XS])
                 .width(Length::Fill)
+                .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(if is_sel {
                         PICKED
@@ -676,6 +695,7 @@ fn completion_popup<'a>(
 
     container(Column::with_children(rows).spacing(1.0).padding(SP1))
         .width(Length::Fill)
+        .clip(true)
         .style(|_| container::Style {
             background: Some(Background::Color(OVERLAY)),
             border: edge(LINE_2, R_M),

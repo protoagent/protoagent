@@ -17,6 +17,29 @@ pub struct PatchHunk {
     pub lines: Vec<String>,
 }
 
+/// One tool step executed inside a subagent (`parent_tool_use_id` matches the parent `Agent`/`Task`
+/// tool call), aggregated on the parent card instead of flooding the main feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubStep {
+    pub name: String,
+    pub summary: String,
+}
+
+/// Current static streaming phase while a turn is running before final text arrives.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LivePhase {
+    #[default]
+    Idle,
+    Requesting,
+    Compacting,
+    Thinking {
+        tokens: u64,
+    },
+    ToolInput {
+        name: String,
+    },
+}
+
 /// One entry of the feed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
@@ -42,6 +65,9 @@ pub enum Item {
         /// Structured diff hunks from `tool_use_result.structuredPatch`, when present.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         patch: Vec<PatchHunk>,
+        /// Tool steps executed by a subagent under this `Agent`/`Task` call.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        substeps: Vec<SubStep>,
     },
     /// A `can_use_tool` question from the CLI.
     Permission {
@@ -203,6 +229,9 @@ pub struct Feed {
     /// working directory reported by `system`/`init`, "" before one
     #[serde(default)]
     pub cwd: String,
+    /// live static streaming phase (thinking tokens, preparing tool input, requesting, compacting)
+    #[serde(default)]
+    pub live: LivePhase,
 }
 
 impl Feed {
@@ -256,9 +285,21 @@ impl Feed {
                 _ => {}
             },
             "assistant" => {
-                if ev["parent_tool_use_id"].is_null() {
-                    self.partial.clear();
+                if let Some(parent_id) = ev["parent_tool_use_id"].as_str().filter(|p| !p.is_empty())
+                {
+                    for b in ev["message"]["content"].as_array().into_iter().flatten() {
+                        if b["type"].as_str() == Some("tool_use") {
+                            let step = SubStep {
+                                name: s(&b["name"]),
+                                summary: tool_input_summary(&b["input"]),
+                            };
+                            self.push_substep(parent_id, step);
+                        }
+                    }
+                    return;
                 }
+                self.partial.clear();
+                self.live = LivePhase::Idle;
                 for b in ev["message"]["content"].as_array().into_iter().flatten() {
                     let item = match b["type"].as_str() {
                         Some("text") => Item::Text {
@@ -274,6 +315,7 @@ impl Feed {
                             result: None,
                             is_error: false,
                             patch: Vec::new(),
+                            substeps: Vec::new(),
                         },
                         _ => continue,
                     };
@@ -307,14 +349,56 @@ impl Feed {
             "stream_event" if ev["parent_tool_use_id"].is_null() => {
                 let e = &ev["event"];
                 match e["type"].as_str() {
-                    Some("message_start") => self.partial.clear(),
-                    Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
-                        self.partial
-                            .push_str(e["delta"]["text"].as_str().unwrap_or_default());
+                    Some("message_start") => {
+                        self.partial.clear();
+                        self.live = LivePhase::Idle;
                     }
+                    Some("content_block_start") => {
+                        let cb = &e["content_block"];
+                        match cb["type"].as_str() {
+                            Some("thinking") => {
+                                self.live = LivePhase::Thinking { tokens: 0 };
+                            }
+                            Some("tool_use") => {
+                                let name = s(&cb["name"]);
+                                if !name.is_empty() {
+                                    self.live = LivePhase::ToolInput { name };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("content_block_delta") => match e["delta"]["type"].as_str() {
+                        Some("text_delta") => {
+                            self.live = LivePhase::Idle;
+                            self.partial
+                                .push_str(e["delta"]["text"].as_str().unwrap_or_default());
+                        }
+                        Some("thinking_delta") => {
+                            let est = e["delta"]["estimated_tokens"]
+                                .as_u64()
+                                .or_else(|| e["estimated_tokens"].as_u64());
+                            let prev = match self.live {
+                                LivePhase::Thinking { tokens } => tokens,
+                                _ => 0,
+                            };
+                            let tokens = est.unwrap_or_else(|| {
+                                let chunk = e["delta"]["thinking"].as_str().unwrap_or_default();
+                                prev + (chunk.len() as u64).div_ceil(4)
+                            });
+                            self.live = LivePhase::Thinking { tokens };
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
+            "system" if ev["subtype"] == "status" => match ev["status"].as_str() {
+                Some("requesting") => self.live = LivePhase::Requesting,
+                Some("compacting") => self.live = LivePhase::Compacting,
+                Some("") | None => self.live = LivePhase::Idle,
+                _ => {}
+            },
             "system" if ev["subtype"] == "init" => {
                 self.model = s(&ev["model"]);
                 self.permission_mode = s(&ev["permissionMode"]);
@@ -339,6 +423,7 @@ impl Feed {
             }
             "result" => {
                 self.partial.clear();
+                self.live = LivePhase::Idle;
                 // the last model call of the turn holds the whole context
                 let u = &ev["usage"];
                 let last = u["iterations"]
@@ -406,6 +491,18 @@ impl Feed {
         }
     }
 
+    /// Append a subagent tool call onto its parent `Item::Tool`.
+    fn push_substep(&mut self, parent_id: &str, step: SubStep) {
+        for item in self.items.iter_mut().rev() {
+            if let Item::Tool { id, substeps, .. } = item {
+                if id == parent_id {
+                    substeps.push(step);
+                    return;
+                }
+            }
+        }
+    }
+
     /// A tool result fills its call and settles a question still pending about it.
     fn resolve(
         &mut self,
@@ -465,6 +562,20 @@ fn content_text(v: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// Short target argument of a tool call for subagent step summaries.
+fn tool_input_summary(input: &Value) -> String {
+    ["file_path", "command", "pattern", "url", "description"]
+        .iter()
+        .find_map(|k| input[k].as_str())
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect()
 }
 
 /// Extract `structuredPatch` hunks from a `tool_use_result` / `toolUseResult` object.
@@ -781,6 +892,52 @@ mod tests {
                 new_start: 42,
                 lines: vec![" ctx".into(), "-a".into(), "+b".into()],
             }]
+        );
+    }
+
+    #[test]
+    fn tracks_live_streaming_phase_and_resets_on_text_or_result() {
+        let mut f = Feed::default();
+        f.apply(r#"{"type":"system","subtype":"status","status":"requesting"}"#);
+        assert_eq!(f.live, LivePhase::Requesting);
+        f.apply(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#);
+        assert_eq!(f.live, LivePhase::Thinking { tokens: 0 });
+        f.apply(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","estimated_tokens":1250}}}"#);
+        assert_eq!(f.live, LivePhase::Thinking { tokens: 1250 });
+        f.apply(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Edit"}}}"#);
+        assert_eq!(
+            f.live,
+            LivePhase::ToolInput {
+                name: "Edit".into()
+            }
+        );
+        f.apply(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}}"#);
+        assert_eq!(f.live, LivePhase::Idle);
+    }
+
+    #[test]
+    fn subagent_tool_calls_aggregate_onto_parent_tool() {
+        let f = Feed::from_lines([
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag1","name":"Agent","input":{"description":"Check theme tokens"}}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"sub1","name":"Grep","input":{"pattern":"SYN_"}}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"sub2","name":"Read","input":{"file_path":"crates/ui/src/theme.rs"}}]}}"#,
+        ]);
+        assert_eq!(f.items.len(), 1);
+        let Item::Tool { substeps, .. } = &f.items[0] else {
+            panic!("expected parent Agent tool");
+        };
+        assert_eq!(
+            substeps,
+            &[
+                SubStep {
+                    name: "Grep".into(),
+                    summary: "SYN_".into()
+                },
+                SubStep {
+                    name: "Read".into(),
+                    summary: "crates/ui/src/theme.rs".into()
+                },
+            ]
         );
     }
 }

@@ -81,7 +81,13 @@ fn feed_pane() {
 #[test]
 fn feed_composer() {
     let mut t = rich_feed_screen();
-    t.set_draft("Inspect @crates/ui/src/theme.rs then /co");
+    t.mode = Some("bypassPermissions".into());
+    t.commands.push(workspace::SlashCmd {
+        name: "rust-engineer".into(),
+        description: "Writes, reviews, and debugs idiomatic Rust code with memory safety and zero-cost abstractions. Implements ownership patterns, manages lifetimes, and builds async applications.".into(),
+        argument_hint: String::new(),
+    });
+    t.set_draft("Inspect @crates/ui/src/theme.rs then /r");
     t.attachments.push(workspace::AttachedImage {
         label: "1280×720 PNG".into(),
         media_type: "image/png".into(),
@@ -91,6 +97,37 @@ fn feed_composer() {
     check_el(
         "feed-composer",
         (900.0, 560.0),
+        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
+    );
+}
+
+/// Focus View read-only tool grouping, subagent progress, Split diff, Plan Mode review card,
+/// and static live streaming phase line.
+#[test]
+fn feed_focus_plan() {
+    let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s2"));
+    let stream = r####"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"plan","slash_commands":["compact","plan","review"]}
+{"type":"user","uuid":"u1","message":{"role":"user","content":"Audit @crates/ui/src/views/feed/mod.rs and propose a plan"}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"crates/ui/src/theme.rs"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"r1","type":"tool_result","content":"ok","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"r2","name":"Read","input":{"file_path":"crates/ui/src/views/feed/mod.rs"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"r2","type":"tool_result","content":"ok","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"tool_diff_card"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"g1","type":"tool_result","content":"ok","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag1","name":"Agent","input":{"description":"Check diff layout across split panes"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"s1","name":"Grep","input":{"pattern":"split_diff"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"s2","name":"Read","input":{"file_path":"crates/ui/src/views/feed/diff.rs"}}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/work/crates/ui/src/main.rs","old_string":"fn main() {\n    let app = App::new();\n}","new_string":"fn main() {\n    let app = App::with_theme();\n    println!(\"ready\");\n}"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"e1","type":"tool_result","content":"ok","is_error":false}]},"tool_use_result":{"structuredPatch":[{"oldStart":140,"newStart":140,"lines":[" fn main() {","-    let app = App::new();","+    let app = App::with_theme();","+    println!(\"ready\");"," }"]}]}}
+{"type":"control_request","request_id":"plan1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tp1","input":{"plan":"### Implementation Plan\n\n1. Group consecutive `Read`/`Grep`/`Glob` calls in **Focus View**\n2. Add side-by-side **Split** diff toggle on file edit cards\n3. Render `ExitPlanMode` as a reviewable Markdown card"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
+{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","estimated_tokens":1250}}}
+"####;
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    t.toggled.insert("e1".into());
+    t.split_diffs.insert("e1".into());
+    check_el(
+        "feed-focus-plan",
+        (900.0, 1200.0),
         views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
     );
 }

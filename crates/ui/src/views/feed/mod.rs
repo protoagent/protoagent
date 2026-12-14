@@ -1,7 +1,8 @@
 //! The feed of a headless Claude / Agy session (`core::feed`): messages with real GFM Markdown
-//! tables, syntax-highlighted code and Bash commands, unified diffs with real file line numbers
-//! and intra-line word-diff, collapsible thinking traces, permission cards with inline diff
-//! previews, and a VS Code-style multiline composer with `/` & `@` menus (Variant C: Claude Accent).
+//! tables, syntax-highlighted code and Bash commands, unified/split diffs with real file line
+//! numbers and intra-line word-diff, Focus View read-only tool grouping, collapsible thinking
+//! traces, live static streaming phase, Plan Mode review cards, subagent progress, and a
+//! VS Code-style multiline composer with `/` & `@` menus (Variant C: Claude Accent).
 
 pub(crate) mod composer;
 mod diff;
@@ -20,7 +21,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{column, mouse_area, rich_text, scrollable, space, Column};
 use iced::{Background, Border, Color, Padding};
 use markdown::render_blocks;
-use protoagent_core::feed::{Answer, Item, PatchHunk, PermissionState};
+use protoagent_core::feed::{Answer, Item, LivePhase, PatchHunk, PermissionState, SubStep};
 use protoagent_ui_lib::feed_md;
 use serde_json::Value;
 use theme::{
@@ -52,6 +53,9 @@ pub(crate) fn feed_pane<'a>(
         let (feed, md) = f.parts();
         let partial = (!feed.partial.is_empty())
             .then(|| render_blocks(&pane.session.node, &feed_md::parse(&feed.partial)));
+        let live_line = (feed.partial.is_empty())
+            .then(|| live_phase_line(&feed.live))
+            .flatten();
         let queued: Vec<El> = (pane.queued.iter())
             .filter(|(q, at)| !echoed(&feed.items, q, *at))
             .map(|(q, _)| {
@@ -81,22 +85,38 @@ pub(crate) fn feed_pane<'a>(
         let feed_cmds = feed.slash_commands.clone();
         let all = &feed.items;
         let skip = all.len().saturating_sub(DRAWN);
-        let earlier = (skip > 0).then(|| t(format!("{skip} earlier items"), T_META, FG_3).into());
-        (
-            (earlier.into_iter())
-                .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
-                    Item::Text { text } => {
-                        let parsed = md.entry(n).or_insert_with(|| feed_md::parse(text));
-                        assistant_text(&pane.session.node, parsed, text)
-                    }
-                    _ => item(pane, n, i),
-                }))
-                .chain(partial)
-                .chain(queued)
-                .collect::<Vec<El>>(),
-            facts,
-            feed_cmds,
-        )
+        let mut rendered: Vec<El> = Vec::with_capacity(all.len().saturating_sub(skip) + 4);
+        if skip > 0 {
+            rendered.push(t(format!("{skip} earlier items"), T_META, FG_3).into());
+        }
+        // Focus View: group runs of 2+ completed read-only tool calls into one scannable row.
+        let mut i = skip;
+        while i < all.len() {
+            if is_read_only_tool(&all[i]) {
+                let start = i;
+                while i < all.len() && is_read_only_tool(&all[i]) {
+                    i += 1;
+                }
+                if i - start >= 2 {
+                    rendered.push(explore_group(pane, &all[start..i]));
+                    continue;
+                }
+                i = start;
+            }
+            let el = match &all[i] {
+                Item::Text { text } => {
+                    let parsed = md.entry(i).or_insert_with(|| feed_md::parse(text));
+                    assistant_text(pane, i, parsed, text)
+                }
+                other => item(pane, i, other),
+            };
+            rendered.push(el);
+            i += 1;
+        }
+        rendered.extend(partial);
+        rendered.extend(live_line);
+        rendered.extend(queued);
+        (rendered, facts, feed_cmds)
     };
 
     let feed_col = Column::with_children(items)
@@ -130,20 +150,231 @@ pub(crate) fn feed_pane<'a>(
         .into()
 }
 
-/// An assistant Markdown block with a quiet top-right Copy button.
-fn assistant_text<'a>(node: &crate::NodeId, blocks: &[feed_md::MdBlock], raw: &str) -> El<'a> {
-    row![
-        container(render_blocks(node, blocks)).width(Length::Fill),
-        icon_btn_s(
-            ICON_COPY,
-            Kind::Quiet,
-            Msg::Term(TermMsg::FeedCopy(raw.to_string())),
+/// Static status line while a turn streams before text arrives (`SYSTEM.md` §9: no animations).
+fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
+    let text = match phase {
+        LivePhase::Idle => return None,
+        LivePhase::Requesting => "Requesting…".to_string(),
+        LivePhase::Compacting => "Compacting context…".to_string(),
+        LivePhase::Thinking { tokens: 0 } => "Thinking…".to_string(),
+        LivePhase::Thinking { tokens: n } => format!("Thinking · {} tokens", tokens(*n)),
+        LivePhase::ToolInput { name } => format!("Preparing {name}…"),
+    };
+    Some(
+        row![icon(ICON_SPARK, 12.0, FG_3), t(text, T_META, FG_3)]
+            .spacing(SP1 + SP_XS)
+            .align_y(Alignment::Center)
+            .into(),
+    )
+}
+
+/// Whether `item` is a completed, non-errored read-only exploration tool call eligible for
+/// Focus View grouping.
+fn is_read_only_tool(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Tool {
+            name,
+            result: Some(_),
+            is_error: false,
+            patch,
+            substeps,
+            ..
+        } if patch.is_empty()
+            && substeps.is_empty()
+            && matches!(
+                name.as_str(),
+                "Read"
+                    | "Grep"
+                    | "Glob"
+                    | "LS"
+                    | "WebSearch"
+                    | "WebFetch"
+                    | "read_file"
+                    | "grep_search"
+                    | "find_by_name"
+                    | "list_dir"
+            )
+    )
+}
+
+/// Summarize a Focus View group of read-only tool calls (e.g. `Explored 3 files, 2 searches`).
+fn explore_summary(items: &[Item]) -> String {
+    let (mut files, mut searches, mut fetches) = (0usize, 0usize, 0usize);
+    for item in items {
+        if let Item::Tool { name, .. } = item {
+            match name.as_str() {
+                "Read" | "LS" | "read_file" | "list_dir" => files += 1,
+                "WebFetch" => fetches += 1,
+                _ => searches += 1,
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(if files == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{files} files")
+        });
+    }
+    if searches > 0 {
+        parts.push(if searches == 1 {
+            "1 search".to_string()
+        } else {
+            format!("{searches} searches")
+        });
+    }
+    if fetches > 0 {
+        parts.push(if fetches == 1 {
+            "1 fetch".to_string()
+        } else {
+            format!("{fetches} fetches")
+        });
+    }
+    if parts.is_empty() {
+        format!("Explored {} calls", items.len())
+    } else {
+        format!("Explored {}", parts.join(", "))
+    }
+}
+
+/// Focus View collapsed group of consecutive read-only tool calls.
+fn explore_group<'a>(pane: &'a TermScreen, group: &[Item]) -> El<'a> {
+    let first_id = group
+        .first()
+        .and_then(|i| match i {
+            Item::Tool { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .unwrap_or("grp");
+    let fold_id = format!("group-{first_id}");
+    let open = pane.toggled.contains(&fold_id);
+
+    let head = mouse_area(
+        row![
+            chevron(open),
+            state_mark(SessionState::Done),
+            t(explore_summary(group), T_META, FG_2),
+        ]
+        .spacing(SP1 + SP_XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .on_press(Msg::Term(TermMsg::FeedFold(pane.session.clone(), fold_id)))
+    .interaction(iced::mouse::Interaction::Pointer);
+
+    if !open {
+        return container(head)
+            .padding([SP1 + SP_XS, SP2])
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_M))
+            .into();
+    }
+
+    let children: Vec<El<'a>> = group
+        .iter()
+        .enumerate()
+        .map(|(k, i)| item(pane, k, i))
+        .collect();
+    column![
+        container(head)
+            .padding([SP1 + SP_XS, SP2])
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_M)),
+        container(Column::with_children(children).spacing(SP1))
+            .padding(Padding::ZERO.left(SP3))
+            .width(Length::Fill),
+    ]
+    .spacing(SP1)
+    .width(Length::Fill)
+    .into()
+}
+
+/// An assistant Markdown block with Copy and a read-only Select toggle (for mouse selection).
+fn assistant_text<'a>(
+    pane: &'a TermScreen,
+    idx: usize,
+    blocks: &[feed_md::MdBlock],
+    raw: &str,
+) -> El<'a> {
+    let block_id = format!("text-{idx}");
+    let key = &pane.session;
+    let selecting = pane.selecting.get(&block_id);
+    let body: El<'a> = if let Some(c) = selecting {
+        let (k, bid) = (key.clone(), block_id.clone());
+        readonly_editor(c, move |a| {
+            Msg::Term(TermMsg::FeedSelectAction(k.clone(), bid.clone(), a))
+        })
+    } else {
+        render_blocks(&pane.session.node, blocks)
+    };
+    let select_btn = match selecting {
+        Some(_) => btn(
+            "Done",
+            Kind::Normal,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedSelectToggle(key.clone(), block_id, None)),
         ),
+        None => btn(
+            "Select",
+            Kind::Quiet,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedSelectToggle(
+                key.clone(),
+                block_id,
+                Some(raw.to_string()),
+            )),
+        ),
+    };
+    row![
+        container(body).width(Length::Fill),
+        row![
+            select_btn,
+            icon_btn_s(
+                ICON_COPY,
+                Kind::Quiet,
+                Msg::Term(TermMsg::FeedCopy(raw.to_string())),
+            ),
+        ]
+        .spacing(SP_XS)
+        .align_y(Alignment::Center),
     ]
     .spacing(SP1)
     .align_y(Alignment::Start)
     .width(Length::Fill)
     .into()
+}
+
+/// Read-only selectable `text_editor` used when the user clicks `Select` on a feed block.
+fn readonly_editor<'a>(
+    content: &'a iced::widget::text_editor::Content,
+    on_action: impl Fn(iced::widget::text_editor::Action) -> Msg + 'a,
+) -> El<'a> {
+    iced::widget::text_editor(content)
+        .on_action(on_action)
+        .font(MONO)
+        .size(T_META)
+        .height(Length::Shrink)
+        .max_height(360)
+        .padding(SP2)
+        .style(|_, s| iced::widget::text_editor::Style {
+            background: DEPTH.into(),
+            border: components::edge(
+                if matches!(s, iced::widget::text_editor::Status::Focused { .. }) {
+                    theme::DECOR
+                } else {
+                    LINE_2
+                },
+                R_S,
+            ),
+            placeholder: FG_3,
+            value: FG,
+            selection: theme::PICKED,
+        })
+        .into()
 }
 
 /// Whether the agent took a message sent when the feed had `at` items: its echo came since.
@@ -191,7 +422,7 @@ pub(super) fn tokens(n: u64) -> String {
 fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => assistant_text(&pane.session.node, &feed_md::parse(text), text),
+        Item::Text { text } => assistant_text(pane, idx, &feed_md::parse(text), text),
         Item::Thinking { text } => thinking(pane, idx, text),
         Item::Tool {
             id,
@@ -200,7 +431,17 @@ fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item) -> El<'a> {
             result,
             is_error,
             patch,
-        } => tool(pane, id, name, input, result.as_deref(), *is_error, patch),
+            substeps,
+        } => tool(
+            pane,
+            id,
+            name,
+            input,
+            result.as_deref(),
+            *is_error,
+            patch,
+            substeps,
+        ),
         Item::Permission {
             request_id,
             tool_name,
@@ -424,16 +665,18 @@ fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
     .into()
 }
 
-/// A tool call: Edit/MultiEdit/Write render as a rich diff card (using `structuredPatch` when
-/// available); Bash highlights the shell command; other tools render as compact collapsible rows.
+/// A tool call: Edit/MultiEdit/Write render as a rich Unified/Split diff card; Bash highlights
+/// the shell command; Agent/Task shows aggregated substeps; others render as compact rows.
+#[allow(clippy::too_many_arguments)]
 fn tool<'a>(
-    pane: &TermScreen,
+    pane: &'a TermScreen,
     id: &str,
     name: &str,
     input: &Value,
     result: Option<&str>,
     is_error: bool,
     patch: &[PatchHunk],
+    substeps: &[SubStep],
 ) -> El<'a> {
     let state = match (result, is_error) {
         (None, _) => SessionState::Running,
@@ -450,7 +693,11 @@ fn tool<'a>(
         let diff = diff_from_tool(name, input, patch);
         if !diff.is_empty() {
             let path = input["file_path"].as_str().unwrap_or_default();
-            return tool_diff_card(state, name, path, &diff, shown, open, toggle_msg);
+            let split = pane.split_diffs.contains(id);
+            let split_msg = Msg::Term(TermMsg::FeedSplitDiff(pane.session.clone(), id.to_string()));
+            return tool_diff_card(
+                state, name, path, &diff, shown, open, split, toggle_msg, split_msg,
+            );
         }
     }
 
@@ -482,7 +729,26 @@ fn tool<'a>(
         .push(t(name.to_string(), T_META, FG).font(MONO_SEMI))
         .push(container(summary_el).width(Length::Fill));
 
-    if !open && total > 0 {
+    if !substeps.is_empty() {
+        let last = substeps.last();
+        let label = match last {
+            Some(s) if !s.summary.is_empty() => format!(
+                "{} step{} · {} {}",
+                substeps.len(),
+                if substeps.len() == 1 { "" } else { "s" },
+                s.name,
+                s.summary
+            ),
+            Some(s) => format!(
+                "{} step{} · {}",
+                substeps.len(),
+                if substeps.len() == 1 { "" } else { "s" },
+                s.name
+            ),
+            None => String::new(),
+        };
+        head = head.push(t(label, T_CAP, FG_3).font(MONO));
+    } else if !open && total > 0 {
         let n = if total == 1 {
             "1 line".to_string()
         } else {
@@ -495,7 +761,8 @@ fn tool<'a>(
         .on_press(toggle_msg)
         .interaction(iced::mouse::Interaction::Pointer);
 
-    if !open || lines.is_empty() {
+    let has_body = !lines.is_empty() || !substeps.is_empty();
+    if !open || !has_body {
         return container(head)
             .padding([SP1 + SP_XS, SP2])
             .width(Length::Fill)
@@ -508,21 +775,64 @@ fn tool<'a>(
     } else {
         SessionState::Done
     };
-    let mut body: Vec<El<'a>> = lines
-        .iter()
-        .take(shown)
-        .map(|l| {
-            state_word_at(body_state, l, T_META)
-                .font(MONO)
-                .wrapping(Wrapping::Word)
-                .into()
-        })
-        .collect();
-    if total > shown {
-        body.push(t(format!("… {} more lines", total - shown), T_CAP, FG_3).into());
+    let mut body: Vec<El<'a>> = Vec::new();
+    for s in substeps.iter().take(shown) {
+        let mut r = row![
+            t("↳".to_string(), T_CAP, FG_3),
+            t(s.name.clone(), T_CAP, FG_2).font(MONO_SEMI),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center);
+        if !s.summary.is_empty() {
+            r = r.push(t(s.summary.clone(), T_CAP, FG_3).font(MONO));
+        }
+        body.push(r.into());
+    }
+
+    let out_id = format!("out-{id}");
+    let key = &pane.session;
+    let selecting = pane.selecting.get(&out_id);
+    if let Some(c) = selecting {
+        let (k, bid) = (key.clone(), out_id.clone());
+        body.push(readonly_editor(c, move |a| {
+            Msg::Term(TermMsg::FeedSelectAction(k.clone(), bid.clone(), a))
+        }));
+    } else {
+        for l in lines.iter().take(shown) {
+            body.push(
+                state_word_at(body_state, l, T_META)
+                    .font(MONO)
+                    .wrapping(Wrapping::Word)
+                    .into(),
+            );
+        }
+        if total > shown {
+            body.push(t(format!("… {} more lines", total - shown), T_CAP, FG_3).into());
+        }
     }
 
     let copy_out = result.unwrap_or_default().to_string();
+    let select_btn = (!copy_out.is_empty()).then(|| match selecting {
+        Some(_) => btn(
+            "Done",
+            Kind::Normal,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedSelectToggle(key.clone(), out_id, None)),
+        ),
+        None => btn(
+            "Select",
+            Kind::Quiet,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedSelectToggle(
+                key.clone(),
+                out_id,
+                Some(copy_out.clone()),
+            )),
+        ),
+    });
+
     let divider = container(space::horizontal())
         .width(Length::Fill)
         .height(1)
@@ -531,21 +841,22 @@ fn tool<'a>(
             ..Default::default()
         });
 
+    let mut head_bar = row![head].spacing(SP1).align_y(Alignment::Center);
+    if let Some(sb) = select_btn {
+        head_bar = head_bar.push(sb);
+    }
+    if !copy_out.is_empty() {
+        head_bar = head_bar.push(icon_btn_s(
+            ICON_COPY,
+            Kind::Quiet,
+            Msg::Term(TermMsg::FeedCopy(copy_out)),
+        ));
+    }
+
     container(column![
-        container(
-            row![
-                head,
-                icon_btn_s(
-                    ICON_COPY,
-                    Kind::Quiet,
-                    Msg::Term(TermMsg::FeedCopy(copy_out)),
-                ),
-            ]
-            .spacing(SP1)
-            .align_y(Alignment::Center)
-        )
-        .padding([SP1 + SP_XS, SP2])
-        .width(Length::Fill),
+        container(head_bar)
+            .padding([SP1 + SP_XS, SP2])
+            .width(Length::Fill),
         divider,
         container(Column::with_children(body).spacing(1.0))
             .padding([SP2, SP3])
@@ -582,8 +893,8 @@ fn summary(input: &Value) -> String {
         .collect()
 }
 
-/// A permission question: what the tool would do (including inline diff for file edits or
-/// highlighted command for Bash), and the action buttons.
+/// A permission question: what the tool would do (Plan Mode Markdown card for `ExitPlanMode`,
+/// inline diff for file edits, highlighted command for Bash), and the action buttons.
 fn permission<'a>(
     pane: &'a TermScreen,
     request_id: &str,
@@ -597,10 +908,13 @@ fn permission<'a>(
         PermissionState::Resolved => Some("answered"),
         PermissionState::Cancelled => Some("cancelled"),
     };
+    let is_plan = tool_name == "ExitPlanMode";
     let head = state_word_at(
         SessionState::Waiting,
         &if tool_name == "AskUserQuestion" {
             "Claude asks".to_string()
+        } else if is_plan {
+            "Plan ready for review".to_string()
         } else {
             format!("Allow {tool_name}?")
         },
@@ -621,7 +935,7 @@ fn permission<'a>(
 
     let target = summary(input);
     let mut head_row = row![head].spacing(SP2).align_y(Alignment::Center);
-    if tool_name != "AskUserQuestion" && !target.is_empty() {
+    if tool_name != "AskUserQuestion" && !is_plan && !target.is_empty() {
         head_row = head_row.push(if tool_name == "Bash" {
             El::from(
                 rich_text(bash_spans(&target))
@@ -652,10 +966,23 @@ fn permission<'a>(
     }
 
     if editing.is_none() {
-        let diff = numbered_diff(tool_name, &input);
-        if !diff.is_empty() {
-            let path = input["file_path"].as_str().unwrap_or_default();
-            col = col.push(inline_diff(path, &diff, SHOWN));
+        if is_plan {
+            let plan_text = input["plan"].as_str().unwrap_or_default();
+            if !plan_text.is_empty() {
+                let parsed = feed_md::parse(plan_text);
+                col = col.push(
+                    container(render_blocks(&pane.session.node, &parsed))
+                        .padding(SP3)
+                        .width(Length::Fill)
+                        .style(|_| surface(DEPTH, LINE, R_M)),
+                );
+            }
+        } else {
+            let diff = numbered_diff(tool_name, &input);
+            if !diff.is_empty() {
+                let path = input["file_path"].as_str().unwrap_or_default();
+                col = col.push(inline_diff(path, &diff, SHOWN));
+            }
         }
     }
 
@@ -700,32 +1027,68 @@ fn permission<'a>(
         input: input.clone(),
         save: None,
     };
-    let mut buttons = row![].spacing(SP2).align_y(Alignment::Center);
-    if ready {
-        let label = if tool_name == "AskUserQuestion" {
-            "Answer"
-        } else {
-            "Allow"
-        };
-        buttons = buttons.push(btn(label, Kind::Primary, true, None, answer(allow.clone())));
-    }
     let saved = saves(suggestions);
-    if !saved.is_empty() {
-        let always = match allow {
-            Answer::Allow { input, .. } => Answer::Allow {
-                input,
-                save: Some(suggestions.clone()),
-            },
-            deny => deny,
-        };
-        buttons = buttons.push(btn("Always", Kind::Normal, true, None, answer(always)));
+    let mut buttons = row![].spacing(SP2).align_y(Alignment::Center);
+    if is_plan {
+        if !saved.is_empty() {
+            let accept_edits = match allow.clone() {
+                Answer::Allow { input, .. } => Answer::Allow {
+                    input,
+                    save: Some(suggestions.clone()),
+                },
+                deny => deny,
+            };
+            buttons = buttons
+                .push(btn(
+                    "Approve & accept edits",
+                    Kind::Primary,
+                    true,
+                    None,
+                    answer(accept_edits),
+                ))
+                .push(btn(
+                    "Approve (manual)",
+                    Kind::Normal,
+                    true,
+                    None,
+                    answer(allow.clone()),
+                ));
+        } else {
+            buttons = buttons.push(btn(
+                "Approve plan",
+                Kind::Primary,
+                true,
+                None,
+                answer(allow.clone()),
+            ));
+        }
+    } else {
+        if ready {
+            let label = if tool_name == "AskUserQuestion" {
+                "Answer"
+            } else {
+                "Allow"
+            };
+            buttons = buttons.push(btn(label, Kind::Primary, true, None, answer(allow.clone())));
+        }
+        if !saved.is_empty() {
+            let always = match allow {
+                Answer::Allow { input, .. } => Answer::Allow {
+                    input,
+                    save: Some(suggestions.clone()),
+                },
+                deny => deny,
+            };
+            buttons = buttons.push(btn("Always", Kind::Normal, true, None, answer(always)));
+        }
     }
     if let Some(f) = field {
+        let edit_label = if is_plan { "Edit plan" } else { "Edit" };
         let edit = match editing {
             Some(_) => btn("Discard edit", Kind::Normal, true, None, edit_msg(None)),
             None => {
                 let text = input[f].as_str().unwrap_or_default().to_string();
-                btn("Edit", Kind::Normal, true, None, edit_msg(Some(text)))
+                btn(edit_label, Kind::Normal, true, None, edit_msg(Some(text)))
             }
         };
         buttons = buttons.push(edit);
@@ -736,10 +1099,11 @@ fn permission<'a>(
     } else {
         Msg::Term(TermMsg::FeedDenyWith(key.clone(), request_id.to_string()))
     };
-    let label = if !has_draft {
-        "Deny"
-    } else {
-        "Deny, tell Claude"
+    let label = match (is_plan, has_draft) {
+        (true, false) => "Keep planning",
+        (true, true) => "Revise with note",
+        (false, false) => "Deny",
+        (false, true) => "Deny, tell Claude",
     };
     buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
     let stop = Answer::stop();
@@ -770,7 +1134,7 @@ fn permission<'a>(
         col = col.push(editor);
     }
     col = col.push(buttons);
-    if !saved.is_empty() {
+    if !saved.is_empty() && !is_plan {
         col = col.push(t(format!("Always saves: {saved}"), T_CAP, FG_3));
     }
     container(col)
@@ -825,6 +1189,27 @@ pub(super) fn saves(suggestions: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explore_summary_groups_files_searches_and_fetches() {
+        let mk = |name: &str| Item::Tool {
+            id: "t".into(),
+            name: name.into(),
+            input: serde_json::json!({}),
+            result: Some("ok".into()),
+            is_error: false,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        };
+        let items = [mk("Read"), mk("Read"), mk("Grep"), mk("WebFetch")];
+        assert!(items.iter().all(is_read_only_tool));
+        assert_eq!(
+            explore_summary(&items),
+            "Explored 2 files, 1 search, 1 fetch"
+        );
+        assert!(!is_read_only_tool(&mk("Edit")));
+        assert!(!is_read_only_tool(&mk("Bash")));
+    }
 
     #[test]
     fn a_queued_message_is_taken_by_its_echo() {
