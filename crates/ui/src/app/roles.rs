@@ -131,7 +131,13 @@ impl App {
                 modal_focus()
             }
             RoleMsg::Agent(v) => {
+                if persist::AgentKind::from_name(&self.fields.agent)
+                    != persist::AgentKind::from_name(&v)
+                {
+                    self.fields.launch.model.clear();
+                }
                 self.fields.agent = v;
+                self.fields.launch.sanitize_for_agent(&self.fields.agent);
                 Task::none()
             }
             RoleMsg::Worktree(v) => {

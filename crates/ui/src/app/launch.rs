@@ -12,6 +12,18 @@ pub struct LaunchUi {
     pub agy_custom_agents: Vec<String>,
 }
 
+impl LaunchUi {
+    /// Switches the launch bar's agent, clearing any model from another agent family so it
+    /// cannot leak into the newly selected CLI.
+    pub fn set_agent(&mut self, agent: String) {
+        if persist::AgentKind::from_name(&self.agent) != persist::AgentKind::from_name(&agent) {
+            self.opts.model.clear();
+        }
+        self.agent = agent;
+        self.opts.sanitize_for_agent(&self.agent);
+    }
+}
+
 impl Default for LaunchUi {
     fn default() -> Self {
         LaunchUi {

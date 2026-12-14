@@ -23,7 +23,7 @@ impl App {
             }
             FleetMsg::NewFilter(f) => {
                 if let (Some(a), _) = self.split_new_query(&f) {
-                    self.launch.agent = a;
+                    self.launch.set_agent(a);
                 }
                 if let Some(Dialog::NewSession { filter, sel, .. }) = &mut self.fl.dialog {
                     *filter = f;

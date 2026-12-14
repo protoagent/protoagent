@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "sqlite")]
 use super::{live_sessions, AgentSession, Marker};
 
-/// A deduplicated model family reported by `agy models` (e.g. `id = "Gemini 4 Neon"`,
+/// A deduplicated model family reported by `agy models` (e.g. `id = "gemini-4-neon"`,
 /// `label = "Neon"`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgyModel {
@@ -24,8 +24,9 @@ struct AgyModelCache {
 }
 
 /// Parses tab-separated `agy models` output (`<raw_id>\t<display_label>`) into deduplicated
-/// model families (effort suffixes like `(Low)` / `(High)` are stripped because Effort is its
-/// own control). Internal orchestrator entries are skipped.
+/// model families: the CLI flag ID is the raw slug with its effort suffix stripped
+/// (e.g. `gemini-4-neon-high` → `gemini-4-neon`), because Effort is its own control and
+/// `agy --model` rejects display names in headless mode. Internal orchestrator entries are skipped.
 pub fn parse_agy_models(output: &str) -> Vec<AgyModel> {
     let mut out: Vec<AgyModel> = Vec::new();
     for line in output.lines() {
@@ -37,25 +38,49 @@ pub fn parse_agy_models(output: &str) -> Vec<AgyModel> {
         if raw_id.is_empty() || display.is_empty() || raw_id.contains("orchestrator") {
             continue;
         }
+        let id = strip_raw_effort_suffix(raw_id);
         let family = strip_effort_suffix(display);
-        if family.is_empty() || out.iter().any(|m| m.id == family) {
+        if id.is_empty() || family.is_empty() || out.iter().any(|m| m.id == id) {
             continue;
         }
         out.push(AgyModel {
             label: short_model_label(family),
-            id: family.to_string(),
+            id: id.to_string(),
         });
     }
     out
 }
 
+fn strip_raw_effort_suffix(raw_id: &str) -> &str {
+    for suffix in ["-none", "-low", "-medium", "-high", "-xhigh", "-max"] {
+        if let Some(base) = raw_id.strip_suffix(suffix) {
+            return base;
+        }
+    }
+    raw_id
+}
+
 fn strip_effort_suffix(label: &str) -> &str {
-    for suffix in [" (Low)", " (Medium)", " (High)", " (XHigh)", " (Max)"] {
+    for suffix in [
+        " (None)",
+        " (Low)",
+        " (Medium)",
+        " (High)",
+        " (XHigh)",
+        " (Max)",
+    ] {
         if let Some(base) = label.strip_suffix(suffix) {
             return base.trim();
         }
     }
     label.trim()
+}
+
+fn cache_models_valid(models: &[AgyModel]) -> bool {
+    !models.is_empty()
+        && models
+            .iter()
+            .all(|m| !m.id.is_empty() && !m.id.chars().any(char::is_whitespace))
 }
 
 fn short_model_label(family: &str) -> String {
@@ -74,14 +99,14 @@ fn short_model_label(family: &str) -> String {
     family.to_string()
 }
 
-/// Loads cached `agy models` from `cache_path`, if present and non-empty.
+/// Loads cached `agy models` from `cache_path`, if present and valid.
 pub fn load_cached_agy_models(cache_path: &Path) -> Option<Vec<AgyModel>> {
     let data = std::fs::read(cache_path).ok()?;
     let cache: AgyModelCache = serde_json::from_slice(&data).ok()?;
-    (!cache.models.is_empty()).then_some(cache.models)
+    cache_models_valid(&cache.models).then_some(cache.models)
 }
 
-/// Whether `cache_path` is missing, unreadable, or older than `ttl`.
+/// Whether `cache_path` is missing, unreadable, invalid, or older than `ttl`.
 pub fn agy_models_stale(cache_path: &Path, ttl: std::time::Duration) -> bool {
     let Ok(data) = std::fs::read(cache_path) else {
         return true;
@@ -89,7 +114,7 @@ pub fn agy_models_stale(cache_path: &Path, ttl: std::time::Duration) -> bool {
     let Ok(cache) = serde_json::from_slice::<AgyModelCache>(&data) else {
         return true;
     };
-    if cache.models.is_empty() {
+    if !cache_models_valid(&cache.models) {
         return true;
     }
     crate::time::unix_now().saturating_sub(cache.updated_at) >= ttl.as_secs()
@@ -943,19 +968,19 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
             models,
             vec![
                 AgyModel {
-                    id: "Gemini 4 Neon".into(),
+                    id: "gemini-4-neon".into(),
                     label: "Neon".into(),
                 },
                 AgyModel {
-                    id: "Gemini 4 Carbon".into(),
+                    id: "gemini-4-carbon".into(),
                     label: "Carbon".into(),
                 },
                 AgyModel {
-                    id: "Gemini 3.8 Flash".into(),
+                    id: "gemini-3.8-flash".into(),
                     label: "Flash".into(),
                 },
                 AgyModel {
-                    id: "Claude Opus 5.5".into(),
+                    id: "claude-opus-5-5".into(),
                     label: "Opus 5.5".into(),
                 },
             ]
@@ -967,6 +992,21 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
         assert!(agy_models_stale(
             &cache_path,
             std::time::Duration::from_secs(60)
+        ));
+        assert!(load_cached_agy_models(&cache_path).is_none());
+
+        // Legacy display-name IDs ("Gemini 4 Neon") are rejected and treated as stale.
+        let legacy = AgyModelCache {
+            updated_at: crate::time::unix_now(),
+            models: vec![AgyModel {
+                id: "Gemini 4 Neon".into(),
+                label: "Neon".into(),
+            }],
+        };
+        crate::paths::atomic_write(&cache_path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(agy_models_stale(
+            &cache_path,
+            std::time::Duration::from_secs(3600)
         ));
         assert!(load_cached_agy_models(&cache_path).is_none());
 

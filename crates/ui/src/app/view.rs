@@ -92,7 +92,7 @@ impl App {
             }
 
             ViewMsg::SetAgent(a) => {
-                self.launch.agent = a;
+                self.launch.set_agent(a);
                 Task::none()
             }
             ViewMsg::OpenLaunch => {

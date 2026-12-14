@@ -679,6 +679,35 @@ impl LaunchOpts {
         a.extend(self.extra_args.split_whitespace().map(String::from));
         a
     }
+
+    /// Drops model / effort values that do not belong to `agent` (for example Claude's `"opus"`
+    /// or legacy agy display names with spaces like `"Gemini 4 Neon"` when launching `agy`).
+    pub fn sanitize_for_agent(&mut self, agent: &str) {
+        let kind = AgentKind::from_name(agent);
+        let model_bad = !self.model.is_empty()
+            && (self.model.chars().any(char::is_whitespace)
+                || match kind {
+                    AgentKind::Claude => {
+                        self.model.starts_with("gemini-") || self.model.starts_with("gpt-")
+                    }
+                    AgentKind::Agy => {
+                        matches!(self.model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
+                            || self.model.starts_with("gpt-")
+                    }
+                    AgentKind::Codex => {
+                        matches!(self.model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
+                            || self.model.starts_with("gemini-")
+                            || self.model.starts_with("claude-")
+                    }
+                    AgentKind::Opencode | AgentKind::Generic => true,
+                });
+        if model_bad {
+            self.model.clear();
+        }
+        if kind == AgentKind::Codex && matches!(self.effort.as_str(), "xhigh" | "max") {
+            self.effort.clear();
+        }
+    }
 }
 
 pub fn default_term_font() -> f32 {

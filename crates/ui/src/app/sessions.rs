@@ -311,7 +311,9 @@ impl App {
             SessionMsg::NewAdhoc { project, agent } => {
                 let after = self.current_in(&project);
                 self.push_event(&format!("starting {agent}…"), None);
-                let (opts, d) = (self.launch.opts.clone(), Daemon::for_node(&project.node));
+                let mut opts = self.launch.opts.clone();
+                opts.sanitize_for_agent(&agent);
+                let d = Daemon::for_node(&project.node);
                 let path = project.path.clone();
                 perform(
                     move || new_adhoc_session(&d, &path, &agent, opts),
