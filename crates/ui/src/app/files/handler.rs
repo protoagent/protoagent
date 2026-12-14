@@ -50,7 +50,10 @@ impl App {
             FilesMsg::Refresh => {
                 self.files.menu = None;
                 let cwd = self.files.model.cwd.clone();
-                self.fetch_dir(cwd, 0, false, true)
+                Task::batch([
+                    self.fetch_dir(cwd, 0, false, true),
+                    self.fetch_git_status(),
+                ])
             }
             FilesMsg::LoadMore => {
                 let cwd = self.files.model.cwd.clone();
@@ -457,7 +460,10 @@ impl App {
                     }
                     self.push_event(&note, None);
                     let cwd = self.files.model.cwd.clone();
-                    self.fetch_dir(cwd, 0, false, true)
+                    Task::batch([
+                        self.fetch_dir(cwd, 0, false, true),
+                        self.fetch_git_status(),
+                    ])
                 }
                 Err(e) => {
                     self.push_event(&e, None);
@@ -474,7 +480,8 @@ impl App {
                     let cwd = self.files.model.cwd.clone();
                     let refresh = self.fetch_dir(cwd, 0, false, true);
                     let open = self.open_file_in_editor(path, true);
-                    Task::batch([refresh, open])
+                    let git = self.fetch_git_status();
+                    Task::batch([refresh, open, git])
                 }
                 Err(e) => {
                     self.push_event(&e, None);
@@ -555,6 +562,12 @@ impl App {
                         let items = self.palette_items();
                         self.palette.update_items(&items);
                     }
+                }
+                Task::none()
+            }
+            FilesMsg::GitStatusLoaded { node, entries } => {
+                if node == self.files.node {
+                    self.files.git_status = entries;
                 }
                 Task::none()
             }

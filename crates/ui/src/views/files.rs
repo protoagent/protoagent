@@ -12,11 +12,11 @@ use components::{
 };
 use iced::widget::{button, column, container, mouse_area, scrollable, text_input, Column, Row};
 use iced::{Alignment, Length};
-use protoagent_protocol::{format_mode, format_size, FileEntry, FileKind};
+use protoagent_protocol::{format_mode, format_size, FileEntry, FileKind, GitFileStatus};
 use protoagent_ui_lib::files_model::{DirState, SortBy, ViewMode};
 use theme::{
-    CANVAS, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO, OVERLAY, RAISED, R_L, R_M, R_S, SP1, SP2,
-    SP3, T_BODY, T_CAP, T_META,
+    CANVAS, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, MONO, NEG, OVERLAY, POS, RAISED, R_L, R_M, R_S,
+    SP1, SP2, SP3, T_BODY, T_CAP, T_META,
 };
 
 mod chrome;

@@ -822,6 +822,125 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
     })
 }
 
+/// Maximum number of working-tree status entries returned by [`git_repo_status`].
+const MAX_GIT_STATUS_ENTRIES: usize = 10_000;
+
+/// `GitRepoStatus`: maps absolute file paths to working-tree git status (`M`/`A`/`U`/`D`/`R`)
+/// for the repository containing `root`.
+pub(crate) fn git_repo_status(
+    root: &str,
+) -> anyhow::Result<protoagent_protocol::GitRepoStatusResult> {
+    use protoagent_protocol::{GitFileStatus, GitRepoStatusResult};
+    use std::path::Path;
+
+    let p = Path::new(root);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {root}");
+    if !p.is_dir() {
+        return Ok(GitRepoStatusResult::default());
+    }
+
+    let top = std::process::Command::new("git")
+        .arg("-C")
+        .arg(p)
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    let Ok(top_out) = top else {
+        return Ok(GitRepoStatusResult::default());
+    };
+    if !top_out.status.success() {
+        return Ok(GitRepoStatusResult::default());
+    }
+    let toplevel = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if toplevel.is_empty() {
+        return Ok(GitRepoStatusResult::default());
+    }
+    let top_path = Path::new(&toplevel);
+
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(top_path)
+        .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+        .output()?;
+    if !out.status.success() {
+        return Ok(GitRepoStatusResult::default());
+    }
+
+    let mut entries = std::collections::BTreeMap::new();
+    let mut parts = out.stdout.split(|&b| b == 0).peekable();
+    while let Some(rec) = parts.next() {
+        if entries.len() >= MAX_GIT_STATUS_ENTRIES {
+            break;
+        }
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        let rel = String::from_utf8_lossy(&rec[3..]);
+        if matches!(x, 'R' | 'C') {
+            // In `-z` mode, rename/copy emits `R  new_path\0old_path\0`; skip old_path.
+            let _ = parts.next();
+        }
+        if x == '!' && y == '!' {
+            continue;
+        }
+        let status = match (x, y) {
+            ('?', '?') => GitFileStatus::Untracked,
+            ('R', _) | (_, 'R') => GitFileStatus::Renamed,
+            ('D', _) | (_, 'D') => GitFileStatus::Deleted,
+            ('A', _) => GitFileStatus::Added,
+            _ => GitFileStatus::Modified,
+        };
+        let abs = top_path.join(rel.as_ref()).to_string_lossy().into_owned();
+        entries.insert(abs, status);
+    }
+
+    Ok(GitRepoStatusResult { entries })
+}
+
+/// `GitRevertFile`: reverts a tracked file at absolute `path` back to `HEAD`.
+pub(crate) fn git_revert_file(path: &str) -> anyhow::Result<()> {
+    use std::path::Path;
+
+    let p = Path::new(path);
+    anyhow::ensure!(p.is_absolute(), "not an absolute path: {path}");
+    let parent = p
+        .parent()
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| anyhow::anyhow!("parent directory does not exist: {path}"))?;
+    let file_name = p
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("not a file path: {path}"))?;
+
+    let tracked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(file_name)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    anyhow::ensure!(tracked, "file is not tracked by git: {path}");
+
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["checkout", "HEAD", "--"])
+        .arg(file_name)
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!(
+            "git checkout failed{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr}")
+            }
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,6 +1187,35 @@ mod tests {
         std::fs::write(dir.join("src/new.rs"), "hello\n").unwrap();
         let untracked = git_file_diff(dir.join("src/new.rs").to_str().unwrap()).unwrap();
         assert!(!untracked.tracked);
+
+        // GitRepoStatus reports modified and untracked files
+        let st = git_repo_status(dir.to_str().unwrap()).unwrap();
+        let main_abs = std::fs::canonicalize(dir.join("src/main.rs"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let new_abs = std::fs::canonicalize(dir.join("src/new.rs"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            st.entries.get(&main_abs),
+            Some(&protoagent_protocol::GitFileStatus::Modified)
+        );
+        assert_eq!(
+            st.entries.get(&new_abs),
+            Some(&protoagent_protocol::GitFileStatus::Untracked)
+        );
+
+        // GitRevertFile rejects untracked files and reverts tracked files back to HEAD
+        assert!(git_revert_file(dir.join("src/new.rs").to_str().unwrap()).is_err());
+        git_revert_file(dir.join("src/main.rs").to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/main.rs")).unwrap(),
+            "line1\nline2\nline3\nline4\n"
+        );
+        let st_after = git_repo_status(dir.to_str().unwrap()).unwrap();
+        assert!(!st_after.entries.contains_key(&main_abs));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

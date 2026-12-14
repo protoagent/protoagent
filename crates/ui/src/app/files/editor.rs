@@ -791,6 +791,17 @@ pub enum EditorMsg {
     ShowGitDiff,
     /// Switches the active diff overlay between Unified and side-by-side Split views.
     SetDiffMode(DiffViewMode),
+    /// Opens inline confirmation to revert the active tracked file to `HEAD`.
+    RequestRevert,
+    /// Executes `Request::GitRevertFile` for the active tracked file.
+    ConfirmRevert,
+    /// Cancels the inline revert confirmation.
+    CancelRevert,
+    /// Result of background `Request::GitRevertFile`.
+    Reverted {
+        key: FileTabKey,
+        res: Result<(), String>,
+    },
     CloseDiff,
     SetMdMode(MdMode),
     CycleMdMode,
@@ -856,6 +867,10 @@ impl App {
             | EditorMsg::ConflictDiffLoaded { .. }
             | EditorMsg::ShowGitDiff
             | EditorMsg::SetDiffMode(_)
+            | EditorMsg::RequestRevert
+            | EditorMsg::ConfirmRevert
+            | EditorMsg::CancelRevert
+            | EditorMsg::Reverted { .. }
             | EditorMsg::CloseDiff => self.handle_editor_edit(msg),
             EditorMsg::SetMdMode(..)
             | EditorMsg::CycleMdMode

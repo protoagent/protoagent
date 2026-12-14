@@ -587,6 +587,22 @@ impl Connection {
         }
     }
 
+    /// Returns working-tree git status entries for the repository containing `root`.
+    /// Older daemons that do not know `git_repo_status` return an empty map.
+    pub fn git_repo_status(&mut self, root: &str) -> Result<super::GitRepoStatusResult> {
+        match self.call(&Request::GitRepoStatus { root: root.into() }) {
+            Ok(resp) => Self::data(resp),
+            Err(e) if super::is_unknown_request(&e) => Ok(super::GitRepoStatusResult::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reverts a tracked file at absolute `path` back to `HEAD`.
+    pub fn git_revert_file(&mut self, path: &str) -> Result<()> {
+        self.call(&Request::GitRevertFile { path: path.into() })?;
+        Ok(())
+    }
+
     /// The session's artifacts as raw JSON (`[]` if none).
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;

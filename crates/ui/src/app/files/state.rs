@@ -196,6 +196,8 @@ pub struct FilesUi {
     pub project_files_loading: Option<(NodeId, String)>,
     /// Project-wide full-text search state (`Ctrl+Shift+F`).
     pub search: ProjectSearch,
+    /// Working-tree git status badges keyed by absolute file path for the current repo.
+    pub git_status: HashMap<String, protoagent_protocol::GitFileStatus>,
     pub(super) last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -214,6 +216,7 @@ impl Default for FilesUi {
             project_files: None,
             project_files_loading: None,
             search: ProjectSearch::default(),
+            git_status: HashMap::new(),
             last_click: None,
         }
     }
@@ -276,6 +279,11 @@ pub enum FilesMsg {
         node: NodeId,
         root: String,
         res: Result<protoagent_protocol::FindFilesResult, String>,
+    },
+    /// Background `GitRepoStatus` update for the current browser root.
+    GitStatusLoaded {
+        node: NodeId,
+        entries: HashMap<String, protoagent_protocol::GitFileStatus>,
     },
     Editor(EditorMsg),
     Loaded {

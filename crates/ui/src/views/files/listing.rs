@@ -3,6 +3,17 @@
 use super::*;
 use iced::widget::{column, row};
 
+fn git_status_badge(status: GitFileStatus) -> El<'static> {
+    let (ch, color) = match status {
+        GitFileStatus::Modified => ("M", FG_2),
+        GitFileStatus::Added => ("A", POS),
+        GitFileStatus::Untracked => ("U", POS),
+        GitFileStatus::Deleted => ("D", NEG),
+        GitFileStatus::Renamed => ("R", FG_2),
+    };
+    mono(ch, T_CAP, color).into()
+}
+
 pub(in crate::views) fn table_cols(app: &App) -> (bool, bool) {
     if app.files.editor.has_tabs() {
         let w = app.files.editor.sidebar_w;
@@ -121,19 +132,21 @@ pub(in crate::views) fn table_row<'a>(
 
     let path_press = e.path.clone();
     let path_rclick = e.path.clone();
+    let mut name_row = row![
+        icon(entry_icon(e), 14.0, if e.is_dir_like() { FG } else { FG_2 }),
+        components::fit(name_label, T_META, name_fg, theme::SANS),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .clip(true);
+    if let Some(&st) = app.files.git_status.get(&e.path) {
+        name_row = name_row.push(git_status_badge(st));
+    }
     let mut row_content = Row::new()
         .spacing(SP2)
         .align_y(Alignment::Center)
-        .push(
-            row![
-                icon(entry_icon(e), 14.0, if e.is_dir_like() { FG } else { FG_2 }),
-                components::fit(name_label, T_META, name_fg, theme::SANS),
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .clip(true),
-        )
+        .push(name_row)
         .push(
             container(mono(ext_str, T_CAP, FG_3))
                 .width(Length::Fixed(44.0))
@@ -217,17 +230,21 @@ pub(in crate::views) fn tree_view(app: &App) -> El<'_> {
 
             let path_press = e.path.clone();
             let path_rclick = e.path.clone();
-            let content = row![
+            let mut content = row![
                 space::horizontal().width(indent),
                 chevron,
                 icon(entry_icon(e), 14.0, if e.is_dir_like() { FG } else { FG_2 }),
                 t(e.name.clone(), T_META, if e.hidden { FG_3 } else { FG }),
                 space::horizontal(),
-                mono(meta_right, T_CAP, FG_3),
-                row_menu_trigger(app, e),
             ]
             .spacing(SP1)
             .align_y(Alignment::Center);
+            if let Some(&st) = app.files.git_status.get(&e.path) {
+                content = content.push(git_status_badge(st));
+            }
+            let content = content
+                .push(mono(meta_right, T_CAP, FG_3))
+                .push(row_menu_trigger(app, e));
 
             let item = container(content)
                 .padding([3.0, SP2])

@@ -435,6 +435,28 @@ pub enum Request {
     GitFileDiff {
         path: String,
     },
+    /// Returns working-tree git status entries (`M`/`A`/`U`/`D`/`R`) for the repository containing
+    /// absolute directory `root`. Returns [`GitRepoStatusResult`]. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GitRepoStatus { root: "/repo".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "git_repo_status", "root": "/repo"}));
+    /// ```
+    GitRepoStatus {
+        root: String,
+    },
+    /// Reverts a tracked file at absolute `path` back to `HEAD` (`git checkout HEAD -- <file>`).
+    /// Returns `{}` on success. An old daemon rejects it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::GitRevertFile { path: "/repo/a.rs".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "git_revert_file", "path": "/repo/a.rs"}));
+    /// ```
+    GitRevertFile {
+        path: String,
+    },
     Signal {
         name: String,
         sig: i32,
@@ -1694,6 +1716,24 @@ pub struct GitFileDiffResult {
     /// Bounded unified diff (`git diff HEAD -- <path>`), empty when clean or untracked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unified: String,
+}
+
+/// Working-tree git status of a file in a repository, returned by [`Request::GitRepoStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFileStatus {
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Renamed,
+}
+
+/// Reply to [`Request::GitRepoStatus`]: maps absolute file paths to their working-tree status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRepoStatusResult {
+    #[serde(default)]
+    pub entries: std::collections::BTreeMap<String, GitFileStatus>,
 }
 
 #[cfg(test)]

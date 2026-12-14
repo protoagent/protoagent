@@ -389,6 +389,31 @@ pub(in crate::views) fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
                 None,
                 Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: true })),
             ));
+    } else if overlay.confirm_revert {
+        header = header
+            .push(t("Revert to HEAD?", T_CAP, FG_2))
+            .push(btn(
+                "Revert",
+                Kind::Primary,
+                false,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::ConfirmRevert)),
+            ))
+            .push(btn(
+                "Cancel",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Files(FilesMsg::Editor(EditorMsg::CancelRevert)),
+            ));
+    } else {
+        header = header.push(btn(
+            "Revert to HEAD",
+            Kind::Quiet,
+            false,
+            None,
+            Msg::Files(FilesMsg::Editor(EditorMsg::RequestRevert)),
+        ));
     }
     header = header.push(btn(
         "Close diff",

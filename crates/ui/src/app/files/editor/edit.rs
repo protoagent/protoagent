@@ -207,6 +207,7 @@ impl App {
                         if !close_after {
                             tasks.push(self.fetch_git_diff(key.clone()));
                         }
+                        tasks.push(self.fetch_git_status());
                         let cwd = self.files.model.cwd.clone();
                         if std::path::Path::new(&key.path)
                             .parent()
@@ -338,6 +339,7 @@ impl App {
                                 lines,
                                 mode: DiffViewMode::Unified,
                                 is_conflict: true,
+                                confirm_revert: false,
                             });
                         }
                     }
@@ -363,6 +365,7 @@ impl App {
                                 lines: parse_unified_diff(&git.unified),
                                 mode: DiffViewMode::Unified,
                                 is_conflict: false,
+                                confirm_revert: false,
                             });
                         }
                     }
@@ -380,6 +383,70 @@ impl App {
                     overlay.mode = mode;
                 }
                 Task::none()
+            }
+            EditorMsg::RequestRevert => {
+                if let Some(overlay) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                    .and_then(|d| d.diff_view.as_mut())
+                    .filter(|o| !o.is_conflict)
+                {
+                    overlay.confirm_revert = true;
+                }
+                Task::none()
+            }
+            EditorMsg::CancelRevert => {
+                if let Some(overlay) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                    .and_then(|d| d.diff_view.as_mut())
+                {
+                    overlay.confirm_revert = false;
+                }
+                Task::none()
+            }
+            EditorMsg::ConfirmRevert => {
+                let Some(tab) = self.files.editor.active_tab() else {
+                    return Task::none();
+                };
+                let key = tab.key.clone();
+                let path = key.path.clone();
+                let d = Daemon::for_node(&key.node);
+                perform(
+                    move || {
+                        d.with_conn(|c| c.git_revert_file(&path))
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Msg::Files(FilesMsg::Editor(EditorMsg::Reverted { key, res })),
+                )
+            }
+            EditorMsg::Reverted { key, res } => {
+                let Some(idx) = self.files.editor.find_tab(&key) else {
+                    return Task::none();
+                };
+                let name = self.files.editor.tabs[idx].name.clone();
+                match res {
+                    Ok(()) => {
+                        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                            doc.diff_view = None;
+                        }
+                        self.push_event(&format!("reverted {name} to HEAD"), None);
+                        Task::batch([self.reload_tab(idx), self.fetch_git_status()])
+                    }
+                    Err(e) => {
+                        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                            if let Some(ov) = &mut doc.diff_view {
+                                ov.confirm_revert = false;
+                            }
+                        }
+                        self.push_event(&format!("revert failed: {e}"), None);
+                        Task::none()
+                    }
+                }
             }
             EditorMsg::CloseDiff => {
                 if let Some(doc) = self

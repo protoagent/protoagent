@@ -18,6 +18,7 @@ impl App {
             self.files.thumbs.clear();
             self.files.project_files = None;
             self.files.project_files_loading = None;
+            self.files.git_status.clear();
         } else {
             self.files.model.root = path.clone();
             self.files.model.navigate(path);
@@ -28,7 +29,23 @@ impl App {
         Task::batch([
             self.fetch_dir(cwd, 0, false, false),
             self.ensure_project_files(node, root),
+            self.fetch_git_status(),
         ])
+    }
+
+    /// Fetches working-tree git status badges (`M`/`A`/`U`/`D`/`R`) for the current browser root.
+    pub(in crate::app::files) fn fetch_git_status(&self) -> Task<Msg> {
+        let node = self.files.node.clone();
+        let root = self.files.model.root.clone();
+        let d = Daemon::for_node(&node);
+        perform(
+            move || {
+                d.with_conn(|c| c.git_repo_status(&root))
+                    .map(|r| r.entries.into_iter().collect::<HashMap<_, _>>())
+                    .unwrap_or_default()
+            },
+            move |entries| Msg::Files(FilesMsg::GitStatusLoaded { node, entries }),
+        )
     }
 
     /// Loads recursive project file paths for Quick Open if not already cached for `(node, root)`.

@@ -13,4 +13,6 @@ pub struct DiffOverlay {
     pub lines: Vec<DiffLine>,
     pub mode: DiffViewMode,
     pub is_conflict: bool,
+    /// Inline confirmation step before executing `git checkout HEAD -- <file>`.
+    pub confirm_revert: bool,
 }
