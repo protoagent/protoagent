@@ -13,7 +13,7 @@ use super::*;
 use crate::data::SessionState;
 use components::{
     btn, chevron, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring, Kind,
-    ICON_COPY, ICON_SPARK, ICON_STOP, ICON_TERM,
+    ICON_COPY, ICON_EXTERNAL, ICON_SPARK, ICON_STOP, ICON_TERM,
 };
 use diff::{diff_from_tool, inline_diff, numbered_diff, tool_diff_card};
 use highlight::{bash_spans, user_message_spans};
@@ -822,27 +822,66 @@ fn tool<'a>(
 
     let is_running_subagent =
         controls && result.is_none() && matches!(name, "Agent" | "Task" | "invoke_subagent");
-    let head_el: El<'a> = if is_running_subagent {
-        let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
-            t("stopping…", T_CAP, FG_3).into()
-        } else {
-            icon_btn_s(
-                ICON_STOP,
-                Kind::Quiet,
-                Msg::Term(TermMsg::FeedStopTask(pane.session.clone(), id.to_string())),
-            )
-            .into()
-        };
-        row![container(head).width(Length::Fill), stop_btn]
+    let read_target = matches!(name, "Read" | "read_file" | "view_file")
+        .then(|| {
+            input["file_path"]
+                .as_str()
+                .or_else(|| input["path"].as_str())
+                .or_else(|| input["AbsolutePath"].as_str())
+                .unwrap_or_default()
+        })
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if p.starts_with('/') || pane.project.path.is_empty() {
+                p.to_string()
+            } else {
+                format!("{}/{}", pane.project.path.trim_end_matches('/'), p)
+            }
+        });
+    let inline_image = read_target.as_ref().filter(|p| {
+        is_image_path(p) && pane.session.node.is_local() && std::path::Path::new(p).is_file()
+    });
+    let open_btn: Option<El<'a>> = read_target.as_ref().map(|target| {
+        icon_btn_s(
+            ICON_EXTERNAL,
+            Kind::Quiet,
+            Msg::Files(crate::app::FilesMsg::Editor(
+                crate::app::EditorMsg::OpenOn {
+                    node: pane.session.node.clone(),
+                    path: target.clone(),
+                },
+            )),
+        )
+        .into()
+    });
+
+    let head_el: El<'a> = if is_running_subagent || open_btn.is_some() {
+        let mut r = row![container(head).width(Length::Fill)]
             .spacing(SP1)
             .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into()
+            .width(Length::Fill);
+        if let Some(btn) = open_btn {
+            r = r.push(btn);
+        }
+        if is_running_subagent {
+            let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
+                t("stopping…", T_CAP, FG_3).into()
+            } else {
+                icon_btn_s(
+                    ICON_STOP,
+                    Kind::Quiet,
+                    Msg::Term(TermMsg::FeedStopTask(pane.session.clone(), id.to_string())),
+                )
+                .into()
+            };
+            r = r.push(stop_btn);
+        }
+        r.into()
     } else {
         head.into()
     };
 
-    let has_body = !lines.is_empty() || !substeps.is_empty();
+    let has_body = !lines.is_empty() || !substeps.is_empty() || inline_image.is_some();
     if !open || !has_body {
         return container(head_el)
             .padding([SP1 + SP_XS, SP2])
@@ -857,6 +896,17 @@ fn tool<'a>(
         SessionState::Done
     };
     let mut body: Vec<El<'a>> = Vec::new();
+    if let Some(img_path) = inline_image {
+        let img = iced::widget::image(iced::widget::image::Handle::from_path(img_path))
+            .content_fit(iced::ContentFit::ScaleDown)
+            .width(Length::Shrink);
+        body.push(
+            container(img)
+                .max_height(320)
+                .padding([SP1, 0.0])
+                .into(),
+        );
+    }
     for s in substeps.iter().take(shown) {
         let mut r = row![
             t("↳".to_string(), T_CAP, FG_3),
@@ -1265,6 +1315,18 @@ pub(super) fn saves(suggestions: &Value) -> String {
         }
     }
     out.join("; ")
+}
+
+fn is_image_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .filter(|e| *e != path)
+        .unwrap_or_default();
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
 }
 
 #[cfg(test)]
