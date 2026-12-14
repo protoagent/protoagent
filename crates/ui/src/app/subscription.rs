@@ -129,6 +129,16 @@ impl App {
                 _ => None,
             }));
         }
+        if self.files.editor.dragging_divider.is_some() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Msg::Files(FilesMsg::Editor(
+                        crate::app::EditorMsg::DividerMove(position),
+                    )))
+                }
+                _ => None,
+            }));
+        }
         if crate::termworker::debug_on() {
             subs.push(iced::event::listen_raw(|e, status, _| {
                 if let iced::Event::Keyboard(k) = &e {

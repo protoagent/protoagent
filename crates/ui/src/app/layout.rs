@@ -64,6 +64,7 @@ impl App {
                 self.tab_drag.menu = None;
                 self.tab_drag.at = None;
                 self.files.drag = super::files::FileDrag::Idle;
+                self.files.editor.dragging_divider = None;
             }
         }
         Task::none()

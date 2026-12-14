@@ -314,7 +314,14 @@ fn tab_strip<'a>(
 /// A tab's name and its font: a preview tab's is italic.
 fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
     let name = match key.is_files() {
-        true => format!("Files · {}", app.node_host(&app.files.node)),
+        true => {
+            let dot = if app.files.editor.is_any_dirty() {
+                " ●"
+            } else {
+                ""
+            };
+            format!("Files · {}{dot}", app.node_host(&app.files.node))
+        }
         false => view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name),
     };
     let font = if app.ws.is_preview(key) {
@@ -715,7 +722,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let shared = Arc::clone(&t.shared);
     let id = t.session.clone();
     let ctrl_scroll = app.prefs.ctrl_scroll;
-    let mouse_mods = app.keys.mouse_mods();
+    let mouse_mods = app.keys.map.mouse_mods();
     let body = responsive(move |size| {
         let resized = shared.lock().unwrap().fit(size.width, size.height);
         if resized {

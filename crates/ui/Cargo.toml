@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 publish = false
 
 [[bin]]
@@ -22,6 +24,13 @@ protoagent-core = { path = "../core", features = ["sqlite"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 iced = { version = "0.14", features = ["tokio", "canvas", "lazy", "wgpu", "advanced", "svg", "image", "markdown"] }
+iced-code-editor = { version = "0.7", features = ["two-face", "lsp-process"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+toml = { workspace = true }
+toml_edit = "0.22"
+yaml-rust = "0.4"
 # site icons of link artifacts: ICO and PNG; already in the tree through iced
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 swash = "0.2"
@@ -33,8 +42,6 @@ regex = { workspace = true }
 arboard = "3"
 # clipboard images go to the agent as PNG files; already in the tree through iced
 png = "0.17"
-# GFM Markdown (with real tables) for the headless feed; already in the tree through iced
-pulldown-cmark = { version = "0.12", default-features = false }
 tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }
 
 # NSOpenPanel for "Open folder": a Mac has no zenity. Linux keeps zenity until it can be

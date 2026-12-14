@@ -50,8 +50,8 @@ pub(crate) fn feed_pane<'a>(
     let (items, facts, feed_cmds): (Vec<El>, _, Vec<String>) = {
         let mut f = feed.lock().unwrap();
         let (feed, md) = f.parts();
-        let partial =
-            (!feed.partial.is_empty()).then(|| render_blocks(&feed_md::parse(&feed.partial)));
+        let partial = (!feed.partial.is_empty())
+            .then(|| render_blocks(&pane.session.node, &feed_md::parse(&feed.partial)));
         let queued: Vec<El> = (pane.queued.iter())
             .filter(|(q, at)| !echoed(&feed.items, q, *at))
             .map(|(q, _)| {
@@ -87,7 +87,7 @@ pub(crate) fn feed_pane<'a>(
                 .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
                     Item::Text { text } => {
                         let parsed = md.entry(n).or_insert_with(|| feed_md::parse(text));
-                        assistant_text(parsed, text)
+                        assistant_text(&pane.session.node, parsed, text)
                     }
                     _ => item(pane, n, i),
                 }))
@@ -131,9 +131,9 @@ pub(crate) fn feed_pane<'a>(
 }
 
 /// An assistant Markdown block with a quiet top-right Copy button.
-fn assistant_text<'a>(blocks: &[feed_md::MdBlock], raw: &str) -> El<'a> {
+fn assistant_text<'a>(node: &crate::NodeId, blocks: &[feed_md::MdBlock], raw: &str) -> El<'a> {
     row![
-        container(render_blocks(blocks)).width(Length::Fill),
+        container(render_blocks(node, blocks)).width(Length::Fill),
         icon_btn_s(
             ICON_COPY,
             Kind::Quiet,
@@ -191,7 +191,7 @@ pub(super) fn tokens(n: u64) -> String {
 fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => assistant_text(&feed_md::parse(text), text),
+        Item::Text { text } => assistant_text(&pane.session.node, &feed_md::parse(text), text),
         Item::Thinking { text } => thinking(pane, idx, text),
         Item::Tool {
             id,

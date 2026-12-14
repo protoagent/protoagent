@@ -71,6 +71,7 @@ pub enum SettingsPage {
     #[default]
     General,
     Shortcuts,
+    About,
 }
 
 /// What the inspector's Activity tab has for a session.
@@ -218,22 +219,10 @@ pub struct App {
     pub prefs: persist::Prefs,
     /// side panels, their widths, the window width
     pub layout: app::Layout,
-    /// The modifiers of `SessionByNumber` are held: the session list shows the numbers
-    pub digit_mods_held: bool,
-    /// Shift is held: a click on a session opens it beside the focused pane
-    pub shift_held: bool,
-    /// Cmd (macOS) or Ctrl is held: multi-select toggle in the file browser
-    pub cmd_held: bool,
     /// file browser state, cache, thumbnails and drag-to-session
     pub files: app::FilesUi,
-    /// The effective key table
-    pub keys: keys_table::Keymap,
-    /// What `prefs.keys` had that could not apply; shown in Settings
-    pub key_warnings: Vec<String>,
-    /// Settings is capturing a chord for this action and slot
-    pub rebinding: Option<app::Rebind>,
-    /// the editor's last warning or refusal, shown under its action
-    pub rebind_note: Option<app::RebindNote>,
+    /// keyboard: the key table, rebinding in Settings, modifiers held (`app::KeysUi`)
+    pub keys: app::KeysUi,
     /// notifications are skipped for the session watched in a focused window
     pub window_focused: bool,
     /// `DaemonMsg::Tick`s so far: the safety reload runs every `SAFETY_TICKS`-th
@@ -285,14 +274,8 @@ impl Default for App {
             events: vec![],
             prefs: persist::Prefs::default(),
             layout: app::Layout::default(),
-            digit_mods_held: false,
-            shift_held: false,
-            cmd_held: false,
             files: app::FilesUi::default(),
-            keys: keys_table::Keymap::default(),
-            key_warnings: Vec::new(),
-            rebinding: None,
-            rebind_note: None,
+            keys: app::KeysUi::default(),
             window_focused: true,
             ticks: 0,
             bg_ticks: 0,
@@ -623,6 +606,7 @@ impl App {
             Msg::Window(m) => self.handle_window(m),
             Msg::Pref(m) => {
                 self.prefs.update(m);
+                self.apply_editor_prefs();
                 Task::none()
             }
             Msg::Pr(m) => self.handle_prs(m),
@@ -697,7 +681,7 @@ impl App {
                 &self.fields,
                 &self.launch.opts,
                 &self.roles.prompt,
-                &self.keys,
+                &self.keys.map,
                 &self.launch.agy_models,
                 &self.launch.agy_custom_agents,
             ));

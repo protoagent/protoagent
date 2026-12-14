@@ -540,12 +540,174 @@ impl FileBrowserModel {
     }
 }
 
+/// Maximum file size opened in the built-in text editor (matches `Request::WriteFile` limit).
+pub const MAX_EDIT_FILE_BYTES: u64 = protoagent_protocol::MAX_WRITE_FILE as u64;
+
+/// Maximum image file size decoded for full-size preview in the viewer.
+pub const MAX_IMAGE_VIEW_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Page size (64 KiB) for read-only paged viewing of files larger than [`MAX_EDIT_FILE_BYTES`].
+pub const LARGE_FILE_PAGE_BYTES: u32 = 64 * 1024;
+
+/// Display mode for Markdown files inside the built-in viewer/editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MdMode {
+    #[default]
+    Preview,
+    Split,
+    Source,
+}
+
+impl MdMode {
+    pub const ALL: [Self; 3] = [Self::Preview, Self::Split, Self::Source];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview",
+            Self::Split => "Split",
+            Self::Source => "Source",
+        }
+    }
+}
+
 /// True for image extensions that `protoagent-ui` can decode for thumbnails/previews.
 pub fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp"
     )
+}
+
+/// True for Markdown extensions that get the rendered preview / split editor.
+pub fn is_markdown_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx")
+}
+
+/// Maps a file path's filename or extension to a `syntect` / `two-face` syntax token.
+pub fn syntax_for_path(path: &str) -> &'static str {
+    let p = Path::new(path);
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == "dockerfile" || name.starts_with("dockerfile.") {
+        return "dockerfile";
+    }
+    if matches!(name.as_str(), "makefile" | "gnumakefile" | "justfile") {
+        return "makefile";
+    }
+    if name == "cmakelists.txt" {
+        return "cmake";
+    }
+    if name == "cargo.lock" {
+        return "toml";
+    }
+    if name == "flake.lock" {
+        return "json";
+    }
+    if name == ".env"
+        || name.starts_with(".env.")
+        || matches!(
+            name.as_str(),
+            ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile"
+        )
+    {
+        return "sh";
+    }
+    if matches!(
+        name.as_str(),
+        ".gitignore" | ".dockerignore" | ".editorconfig"
+    ) {
+        return "ini";
+    }
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" => "rs",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "json" | "jsonc" | "jsonl" => "json",
+        "md" | "markdown" | "mdx" => "md",
+        "js" | "mjs" | "cjs" => "js",
+        "jsx" => "jsx",
+        "ts" | "mts" | "cts" => "ts",
+        "tsx" => "tsx",
+        "py" | "pyi" => "py",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => "cpp",
+        "java" => "java",
+        "kt" | "kts" => "kt",
+        "swift" => "swift",
+        "rb" => "rb",
+        "php" => "php",
+        "sh" | "bash" | "zsh" | "fish" => "sh",
+        "sql" => "sql",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "xml" | "svg" | "plist" => "xml",
+        "ini" | "cfg" | "conf" | "properties" => "ini",
+        "nix" => "nix",
+        "lua" => "lua",
+        "zig" => "zig",
+        "diff" | "patch" => "diff",
+        "graphql" | "gql" => "graphql",
+        "proto" => "proto",
+        "tf" | "hcl" => "hcl",
+        "cmake" => "cmake",
+        "dockerfile" => "dockerfile",
+        _ => "txt",
+    }
+}
+
+/// Heuristic binary check: NUL byte within the first 8 KiB.
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    sample.contains(&0)
+}
+
+/// Resolves a Markdown relative link or image target against `base_file`'s directory.
+/// Returns `None` for external URLs (`http://`, `https://`, `mailto:`, `data:`) or anchors (`#...`).
+pub fn resolve_relative_path(base_file: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty()
+        || href.starts_with('#')
+        || href.starts_with("http://")
+        || href.starts_with("https://")
+        || href.starts_with("mailto:")
+        || href.starts_with("data:")
+    {
+        return None;
+    }
+    let clean = href.split(['#', '?']).next().unwrap_or(href);
+    if clean.is_empty() {
+        return None;
+    }
+    let joined = if let Some(rest) = clean.strip_prefix("file://") {
+        std::path::PathBuf::from(rest)
+    } else if clean.starts_with('/') {
+        std::path::PathBuf::from(clean)
+    } else {
+        Path::new(base_file).parent()?.join(clean)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::RootDir => parts.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 fn normalize_path(mut p: String) -> String {
@@ -584,244 +746,5 @@ fn build_column_chain(root: &str, cwd: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use protoagent_protocol::FileKind;
-
-    fn file(dir: &str, name: &str, size: u64, mtime_ms: i64) -> FileEntry {
-        let ext = Path::new(name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        FileEntry {
-            name: name.into(),
-            path: format!("{dir}/{name}"),
-            kind: FileKind::File,
-            size,
-            mode: 0o100644,
-            mtime_ms,
-            ext,
-            hidden: name.starts_with('.'),
-            symlink_target: None,
-            symlink_broken: None,
-            symlink_is_dir: None,
-        }
-    }
-
-    fn dir_entry(parent: &str, name: &str) -> FileEntry {
-        FileEntry {
-            name: name.into(),
-            path: format!("{parent}/{name}"),
-            kind: FileKind::Dir,
-            size: 0,
-            mode: 0o040755,
-            mtime_ms: 100,
-            ext: String::new(),
-            hidden: name.starts_with('.'),
-            symlink_target: None,
-            symlink_broken: None,
-            symlink_is_dir: None,
-        }
-    }
-
-    fn listing(path: &str, entries: Vec<FileEntry>, total: u32, truncated: bool) -> FileListing {
-        FileListing {
-            path: path.into(),
-            parent: Path::new(path).parent().map(|p| p.to_string_lossy().into()),
-            entries,
-            total,
-            truncated,
-        }
-    }
-
-    #[test]
-    fn stale_generation_responses_are_dropped() {
-        let mut m = FileBrowserModel::new("/proj");
-        let g1 = m.begin_load("/proj", true);
-        let g2 = m.begin_load("/proj", true);
-        assert!(!m.apply_listing("/proj", g1, false, listing("/proj", vec![], 0, false)));
-        assert!(m.apply_listing(
-            "/proj",
-            g2,
-            false,
-            listing("/proj", vec![file("/proj", "a.rs", 10, 1)], 1, false)
-        ));
-        assert_eq!(m.visible_entries("/proj").len(), 1);
-    }
-
-    #[test]
-    fn sorting_filtering_and_hidden_toggle() {
-        let mut m = FileBrowserModel::new("/proj");
-        let g = m.begin_load("/proj", true);
-        m.apply_listing(
-            "/proj",
-            g,
-            false,
-            listing(
-                "/proj",
-                vec![
-                    file("/proj", "z.txt", 50, 200),
-                    file("/proj", "a.rs", 500, 100),
-                    file("/proj", ".env", 10, 300),
-                    dir_entry("/proj", "src"),
-                ],
-                4,
-                false,
-            ),
-        );
-        // default: dirs first, hidden excluded, name asc
-        let names: Vec<&str> = m
-            .visible_entries("/proj")
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["src", "a.rs", "z.txt"]);
-
-        m.show_hidden = true;
-        let names: Vec<&str> = m
-            .visible_entries("/proj")
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["src", ".env", "a.rs", "z.txt"]);
-
-        // sort by size desc (default on switch to Size)
-        m.sort.toggle(SortBy::Size);
-        let names: Vec<&str> = m
-            .visible_entries("/proj")
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["src", "a.rs", "z.txt", ".env"]);
-
-        // filter substring
-        m.filter = "RS".into();
-        let names: Vec<&str> = m
-            .visible_entries("/proj")
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["a.rs"]);
-    }
-
-    #[test]
-    fn selection_single_toggle_and_range() {
-        let mut m = FileBrowserModel::new("/proj");
-        let order: Vec<String> = ["a", "b", "c", "d"]
-            .iter()
-            .map(|n| format!("/proj/{n}"))
-            .collect();
-        m.select("/proj/b", SelectMode::Single, &order);
-        assert_eq!(m.action_paths("/proj/b"), vec!["/proj/b"]);
-
-        m.select("/proj/d", SelectMode::Range, &order);
-        assert_eq!(
-            m.action_paths("/proj/c"),
-            vec!["/proj/b", "/proj/c", "/proj/d"]
-        );
-
-        m.select("/proj/c", SelectMode::Toggle, &order);
-        assert_eq!(m.action_paths("/proj/b"), vec!["/proj/b", "/proj/d"]);
-        // acting on an unselected item targets only that item
-        assert_eq!(m.action_paths("/proj/a"), vec!["/proj/a"]);
-    }
-
-    #[test]
-    fn tree_rows_expand_and_flatten_with_depth() {
-        let mut m = FileBrowserModel::new("/proj");
-        let g1 = m.begin_load("/proj", true);
-        m.apply_listing(
-            "/proj",
-            g1,
-            false,
-            listing(
-                "/proj",
-                vec![
-                    dir_entry("/proj", "src"),
-                    file("/proj", "Cargo.toml", 20, 1),
-                ],
-                2,
-                false,
-            ),
-        );
-        assert!(m.toggle_expand("/proj/src"));
-        let g2 = m.begin_load("/proj/src", true);
-        m.apply_listing(
-            "/proj/src",
-            g2,
-            false,
-            listing(
-                "/proj/src",
-                vec![file("/proj/src", "lib.rs", 30, 1)],
-                1,
-                false,
-            ),
-        );
-        let rows: Vec<(&str, u16)> = m
-            .tree_rows()
-            .iter()
-            .map(|r| (r.entry.name.as_str(), r.depth))
-            .collect();
-        assert_eq!(rows, vec![("src", 0), ("lib.rs", 1), ("Cargo.toml", 0)]);
-    }
-
-    #[test]
-    fn dir_cache_evicts_lru_entries() {
-        let mut cache = DirCache::with_capacity(2);
-        cache.insert("/a".into(), DirState::Loading(LoadGen(1)));
-        cache.insert("/b".into(), DirState::Loading(LoadGen(2)));
-        cache.touch("/a");
-        cache.insert("/c".into(), DirState::Loading(LoadGen(3)));
-        assert!(cache.get("/a").is_some());
-        assert!(cache.get("/b").is_none());
-        assert!(cache.get("/c").is_some());
-    }
-
-    #[test]
-    fn columns_and_breadcrumbs_track_root_and_outside_paths() {
-        let mut m = FileBrowserModel::new("/home/u/proj");
-        m.navigate("/home/u/proj/crates/ui");
-        assert_eq!(
-            m.columns,
-            vec![
-                "/home/u/proj",
-                "/home/u/proj/crates",
-                "/home/u/proj/crates/ui"
-            ]
-        );
-        let crumbs = m.breadcrumbs();
-        let labels: Vec<&str> = crumbs.iter().map(|b| b.label.as_str()).collect();
-        assert_eq!(labels, vec!["proj", "crates", "ui"]);
-
-        // navigating above root switches chain to filesystem root
-        m.navigate("/etc/ssh");
-        assert_eq!(m.columns, vec!["/", "/etc", "/etc/ssh"]);
-    }
-
-    #[test]
-    fn append_page_deduplicates_and_updates_truncated() {
-        let mut m = FileBrowserModel::new("/proj");
-        let g1 = m.begin_load("/proj", true);
-        m.apply_listing(
-            "/proj",
-            g1,
-            false,
-            listing("/proj", vec![file("/proj", "a.rs", 1, 1)], 2, true),
-        );
-        let g2 = m.begin_load("/proj", false);
-        m.apply_listing(
-            "/proj",
-            g2,
-            true,
-            listing(
-                "/proj",
-                vec![file("/proj", "a.rs", 1, 1), file("/proj", "b.rs", 2, 2)],
-                2,
-                false,
-            ),
-        );
-        let dir = m.cache.get_ready("/proj").unwrap();
-        assert_eq!(dir.entries.len(), 2);
-        assert!(!dir.truncated);
-    }
-}
+#[path = "files_model_tests.rs"]
+mod tests;

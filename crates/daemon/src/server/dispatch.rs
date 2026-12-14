@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::fs::{
-    create_dir_path, create_project, delete_fs_path, list_dirs, list_files, read_chunk,
-    rename_fs_path, stat_file, write_fs_file,
+    create_dir_path, create_project, delete_fs_path, find_files, git_file_diff, list_dirs,
+    list_files, read_chunk, rename_fs_path, search_files, stat_file, write_fs_file,
 };
 use std::ops::ControlFlow;
 
@@ -122,6 +122,14 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
         Request::DeletePath { path, recursive } => {
             wrap_ok(delete_fs_path(&manager.reg.home, &path, recursive))
         }
+        Request::FindFiles { root, limit } => answer(find_files(&root, limit)),
+        Request::SearchFiles {
+            root,
+            query,
+            case_sensitive,
+            limit,
+        } => answer(search_files(&root, &query, case_sensitive, limit)),
+        Request::GitFileDiff { path } => answer(git_file_diff(&path)),
         Request::ListDirs { path } => answer(list_dirs(&manager.reg.home, &path)),
         other => return ControlFlow::Continue(other),
     };

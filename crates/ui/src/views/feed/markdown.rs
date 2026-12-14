@@ -17,14 +17,14 @@ use protoagent_ui_lib::theme::{
 };
 
 /// Render a list of parsed [`MdBlock`]s.
-pub(crate) fn render_blocks<'a>(blocks: &[MdBlock]) -> El<'a> {
-    Column::with_children(blocks.iter().map(render_block))
+pub(crate) fn render_blocks<'a>(node: &crate::NodeId, blocks: &[MdBlock]) -> El<'a> {
+    Column::with_children(blocks.iter().map(|b| render_block(node, b)))
         .spacing(SP2)
         .width(Length::Fill)
         .into()
 }
 
-fn render_block<'a>(block: &MdBlock) -> El<'a> {
+fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
     match block {
         MdBlock::Heading { level, spans } => {
             let size = match level {
@@ -32,17 +32,17 @@ fn render_block<'a>(block: &MdBlock) -> El<'a> {
                 2 => T_HEAD,
                 _ => T_TITLE,
             };
-            container(render_inlines(spans, size, true))
+            container(render_inlines(node, spans, size, true))
                 .padding(Padding::ZERO.top(SP1))
                 .into()
         }
-        MdBlock::Paragraph(spans) => render_inlines(spans, T_BODY, false),
+        MdBlock::Paragraph(spans) => render_inlines(node, spans, T_BODY, false),
         MdBlock::CodeBlock { lang, lines } => code_block(lang, lines),
         MdBlock::Table {
             alignments,
             headers,
             rows,
-        } => render_table(alignments, headers, rows),
+        } => render_table(node, alignments, headers, rows),
         MdBlock::List { start, items } => {
             Column::with_children(items.iter().enumerate().map(|(n, item)| {
                 let mark = match item.task {
@@ -55,7 +55,7 @@ fn render_block<'a>(block: &MdBlock) -> El<'a> {
                 };
                 row![
                     container(t(mark, T_BODY, FG_3)).padding([0.0, SP_XS]),
-                    render_blocks(&item.blocks),
+                    render_blocks(node, &item.blocks),
                 ]
                 .spacing(SP2)
                 .into()
@@ -72,7 +72,7 @@ fn render_block<'a>(block: &MdBlock) -> El<'a> {
                     background: Some(Background::Color(LINE_2)),
                     ..Default::default()
                 }),
-            render_blocks(inner),
+            render_blocks(node, inner),
         ]
         .spacing(SP3)
         .height(Length::Shrink)
@@ -88,7 +88,12 @@ fn render_block<'a>(block: &MdBlock) -> El<'a> {
     }
 }
 
-fn render_inlines<'a>(spans: &[InlineSpan], size: f32, heading: bool) -> El<'a> {
+fn render_inlines<'a>(
+    node: &crate::NodeId,
+    spans: &[InlineSpan],
+    size: f32,
+    heading: bool,
+) -> El<'a> {
     let out: Vec<Span<'static, String>> = spans
         .iter()
         .map(|s| {
@@ -131,17 +136,19 @@ fn render_inlines<'a>(spans: &[InlineSpan], size: f32, heading: bool) -> El<'a> 
         })
         .collect();
 
+    let node = node.clone();
     rich_text(out)
         .size(size)
         .line_height(1.45)
         .color(FG)
         .wrapping(Wrapping::Word)
-        .on_link_click(|url: String| Msg::Window(WindowMsg::OpenUrl(url)))
+        .on_link_click(move |url: String| Msg::Window(WindowMsg::open_on(&node, url)))
         .into()
 }
 
 /// Real GFM table: `RAISED` header band, `LINE` dividers, column alignment, inline spans in cells.
 fn render_table<'a>(
+    node: &crate::NodeId,
     alignments: &[TableAlign],
     headers: &[Vec<InlineSpan>],
     rows: &[Vec<Vec<InlineSpan>>],
@@ -163,7 +170,7 @@ fn render_table<'a>(
         let mut r = Row::new().width(Length::Fill);
         for c in 0..cols {
             let content: El<'a> = match cells.get(c) {
-                Some(spans) if !spans.is_empty() => render_inlines(spans, T_META, is_head),
+                Some(spans) if !spans.is_empty() => render_inlines(node, spans, T_META, is_head),
                 _ => t(" ", T_META, FG_2).into(),
             };
             r = r.push(
