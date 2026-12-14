@@ -148,6 +148,14 @@ pub(in crate::views) fn editor_status_bar<'a>(app: &'a App, tab: &'a OpenFileTab
         .spacing(SP2)
         .align_y(Alignment::Center)
         .into(),
+        TabBody::Svg { size, .. } => row![
+            mono("SVG vector", T_CAP, FG_2),
+            space::horizontal(),
+            mono(format_size(*size), T_CAP, FG_3),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .into(),
         TabBody::Unsupported { size, .. } => row![
             t("Read-only", T_CAP, FG_3),
             space::horizontal(),

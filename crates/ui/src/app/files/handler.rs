@@ -639,6 +639,7 @@ impl App {
                 Task::none()
             }
             FilesMsg::GitStatusLoaded { node, entries } => {
+                self.files.git_status_in_flight = false;
                 if node == self.files.node {
                     self.files.git_status = entries;
                 }

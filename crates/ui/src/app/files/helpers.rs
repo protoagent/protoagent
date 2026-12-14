@@ -34,7 +34,11 @@ impl App {
     }
 
     /// Fetches working-tree git status badges (`M`/`A`/`U`/`D`/`R`) for the current browser root.
-    pub(in crate::app::files) fn fetch_git_status(&self) -> Task<Msg> {
+    pub(crate) fn fetch_git_status(&mut self) -> Task<Msg> {
+        if self.files.git_status_in_flight {
+            return Task::none();
+        }
+        self.files.git_status_in_flight = true;
         let node = self.files.node.clone();
         let root = self.files.model.root.clone();
         let d = Daemon::for_node(&node);
@@ -46,6 +50,16 @@ impl App {
             },
             move |entries| Msg::Files(FilesMsg::GitStatusLoaded { node, entries }),
         )
+    }
+
+    /// Periodically refreshes working-tree git status badges while the Files tab is visible
+    /// (every 3 daemon ticks ≈ 6 s) so edits made by agents in terminals show up automatically.
+    pub(crate) fn tick_git_status(&mut self) -> Task<Msg> {
+        self.files.git_status_tick = self.files.git_status_tick.wrapping_add(1);
+        if !self.files.git_status_tick.is_multiple_of(3) {
+            return Task::none();
+        }
+        self.fetch_git_status()
     }
 
     /// Loads recursive project file paths for Quick Open if not already cached for `(node, root)`.

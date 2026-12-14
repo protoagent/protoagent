@@ -321,6 +321,10 @@ pub enum TabBody {
         width: u32,
         height: u32,
     },
+    Svg {
+        handle: iced::widget::svg::Handle,
+        size: u64,
+    },
     Unsupported {
         reason: String,
         size: u64,
@@ -382,6 +386,10 @@ pub enum LoadedFile {
         page_len: usize,
     },
     Image {
+        bytes: Vec<u8>,
+        size: u64,
+    },
+    Svg {
         bytes: Vec<u8>,
         size: u64,
     },
@@ -789,6 +797,8 @@ pub enum EditorMsg {
         key: FileTabKey,
         res: Result<protoagent_protocol::SearchFilesResult, String>,
     },
+    /// Switches a standalone `.svg` preview tab into the editable XML code editor.
+    EditSvgSource,
     Event(CodeMsg),
     /// Reads the system clipboard and dispatches `CodeMsg::Paste` (used for non-Latin `Ctrl+V`).
     PasteClipboard,
@@ -898,7 +908,8 @@ impl App {
             | EditorMsg::LargePageLoaded { .. }
             | EditorMsg::LargeSearchQuery(..)
             | EditorMsg::LargeSearchSubmit
-            | EditorMsg::LargeSearchLoaded { .. } => self.handle_editor_load(msg),
+            | EditorMsg::LargeSearchLoaded { .. }
+            | EditorMsg::EditSvgSource => self.handle_editor_load(msg),
             EditorMsg::PasteClipboard
             | EditorMsg::PasteMdImage
             | EditorMsg::MdImagePasted { .. }
