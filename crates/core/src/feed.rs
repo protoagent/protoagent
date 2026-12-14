@@ -211,6 +211,13 @@ pub fn control(ev: &Value) -> Option<Control> {
     }
 }
 
+/// An MCP server reported by `system`/`init` or `mcp_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    pub status: String,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Feed {
     pub items: Vec<Item>,
@@ -232,6 +239,12 @@ pub struct Feed {
     /// live static streaming phase (thinking tokens, preparing tool input, requesting, compacting)
     #[serde(default)]
     pub live: LivePhase,
+    /// MCP servers and their statuses reported by `system`/`init`
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServer>,
+    /// ghost next-turn prompt suggestion from `--prompt-suggestions`, cleared on next user turn
+    #[serde(default)]
+    pub prompt_suggestion: Option<String>,
 }
 
 impl Feed {
@@ -257,33 +270,36 @@ impl Feed {
         }
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         match ev["type"].as_str().unwrap_or_default() {
-            "user" => match &ev["message"]["content"] {
-                Value::String(text) => self.items.push(Item::User {
-                    text: text.clone(),
-                    uuid: s(&ev["uuid"]),
-                }),
-                Value::Array(blocks) => {
-                    let patch = parse_structured_patch(&ev["tool_use_result"])
-                        .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
-                        .unwrap_or_default();
-                    for b in blocks {
-                        match b["type"].as_str() {
-                            Some("tool_result") => self.resolve(
-                                b["tool_use_id"].as_str().unwrap_or_default(),
-                                content_text(&b["content"]),
-                                b["is_error"].as_bool().unwrap_or(false),
-                                patch.clone(),
-                            ),
-                            Some("text") => self.items.push(Item::User {
-                                text: s(&b["text"]),
-                                uuid: s(&ev["uuid"]),
-                            }),
-                            _ => {}
+            "user" => {
+                self.prompt_suggestion = None;
+                match &ev["message"]["content"] {
+                    Value::String(text) => self.items.push(Item::User {
+                        text: text.clone(),
+                        uuid: s(&ev["uuid"]),
+                    }),
+                    Value::Array(blocks) => {
+                        let patch = parse_structured_patch(&ev["tool_use_result"])
+                            .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
+                            .unwrap_or_default();
+                        for b in blocks {
+                            match b["type"].as_str() {
+                                Some("tool_result") => self.resolve(
+                                    b["tool_use_id"].as_str().unwrap_or_default(),
+                                    content_text(&b["content"]),
+                                    b["is_error"].as_bool().unwrap_or(false),
+                                    patch.clone(),
+                                ),
+                                Some("text") => self.items.push(Item::User {
+                                    text: s(&b["text"]),
+                                    uuid: s(&ev["uuid"]),
+                                }),
+                                _ => {}
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             "assistant" => {
                 if let Some(parent_id) = ev["parent_tool_use_id"].as_str().filter(|p| !p.is_empty())
                 {
@@ -419,6 +435,32 @@ impl Feed {
                 }
                 if !cmds.is_empty() {
                     self.slash_commands = cmds;
+                }
+                let mcps: Vec<McpServer> = ev["mcp_servers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        let name = s(&m["name"]);
+                        (!name.is_empty()).then(|| McpServer {
+                            name,
+                            status: s(&m["status"]),
+                        })
+                    })
+                    .collect();
+                if !mcps.is_empty() {
+                    self.mcp_servers = mcps;
+                }
+            }
+            "prompt_suggestion" => {
+                let sug = ev["suggestion"]
+                    .as_str()
+                    .or_else(|| ev["prompt"].as_str())
+                    .or_else(|| ev["text"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(text) = sug {
+                    self.prompt_suggestion = Some(text.to_string());
                 }
             }
             "result" => {
@@ -939,5 +981,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn init_mcp_servers_and_prompt_suggestions_are_tracked() {
+        let mut f = Feed::from_lines([
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","mcp_servers":[{"name":"github","status":"connected"},{"name":"linear","status":"failed"}]}"#,
+            r#"{"type":"prompt_suggestion","suggestion":"Run cargo test next"}"#,
+        ]);
+        assert_eq!(
+            f.mcp_servers,
+            vec![
+                McpServer {
+                    name: "github".into(),
+                    status: "connected".into(),
+                },
+                McpServer {
+                    name: "linear".into(),
+                    status: "failed".into(),
+                },
+            ]
+        );
+        assert_eq!(f.prompt_suggestion.as_deref(), Some("Run cargo test next"));
+        f.apply(r#"{"type":"user","uuid":"u2","message":{"role":"user","content":"Run cargo test next"}}"#);
+        assert_eq!(f.prompt_suggestion, None);
     }
 }

@@ -66,6 +66,14 @@ pub enum TermMsg {
     FeedStop(SessionKey),
     /// the daemon took the stop, or why not
     FeedStopped(SessionKey, Result<(), String>),
+    /// stop a running background subagent task via `stop_task` control request
+    FeedStopTask(SessionKey, String),
+    /// reply to `stop_task`
+    FeedTaskStopped(SessionKey, String, Result<serde_json::Value, String>),
+    /// toggle the MCP server status popover above the composer and refresh via `mcp_status`
+    FeedMcpToggle(SessionKey),
+    /// live MCP server statuses returned by `mcp_status`
+    FeedMcpLoaded(SessionKey, Result<serde_json::Value, String>),
     /// the feed's model picker opened: its models are asked once (`initialize`)
     FeedModels(SessionKey),
     FeedModelsLoaded(SessionKey, Result<serde_json::Value, String>),
@@ -444,6 +452,54 @@ impl App {
                 }
                 if let Err(e) = r {
                     self.push_event(&format!("error: stop: {e}"), Some(session));
+                }
+                Task::none()
+            }
+            TermMsg::FeedStopTask(session, task_id) => {
+                let Some(t) = self.ws.terms.get_mut(&session) else {
+                    return Task::none();
+                };
+                if !t.stopping_tasks.insert(task_id.clone()) {
+                    return Task::none();
+                }
+                let req = serde_json::json!({"subtype": "stop_task", "task_id": task_id});
+                let tid = task_id;
+                control(session, req, move |s, r| {
+                    TermMsg::FeedTaskStopped(s, tid, r)
+                })
+            }
+            TermMsg::FeedTaskStopped(session, task_id, res) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.stopping_tasks.remove(&task_id);
+                }
+                if let Err(e) = res {
+                    self.push_event(&format!("error: stop task: {e}"), Some(session));
+                }
+                Task::none()
+            }
+            TermMsg::FeedMcpToggle(session) => {
+                let opened = match self.ws.terms.get_mut(&session) {
+                    Some(t) => {
+                        t.mcp_open = !t.mcp_open;
+                        t.mcp_open
+                    }
+                    None => return Task::none(),
+                };
+                if opened {
+                    let req = serde_json::json!({"subtype": "mcp_status"});
+                    control(session, req, TermMsg::FeedMcpLoaded)
+                } else {
+                    Task::none()
+                }
+            }
+            TermMsg::FeedMcpLoaded(session, res) => {
+                if let Ok(v) = res {
+                    let servers = extract_mcp_servers(&v);
+                    if !servers.is_empty() {
+                        if let Some(t) = self.ws.terms.get_mut(&session) {
+                            t.mcp_servers = servers;
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -1021,6 +1077,30 @@ fn load_remote_files_fallback(session: SessionKey, project_path: String) -> Task
         },
         move |files| Msg::Term(TermMsg::FeedFilesLoaded(session, files)),
     )
+}
+
+/// Extract MCP server names and statuses from an `mcp_status` control response.
+fn extract_mcp_servers(v: &serde_json::Value) -> Vec<protoagent_core::feed::McpServer> {
+    let arr = v["servers"]
+        .as_array()
+        .or_else(|| v["mcpServers"].as_array())
+        .or_else(|| v["mcp_servers"].as_array())
+        .or_else(|| v.as_array());
+    let mut out = Vec::new();
+    for item in arr.into_iter().flatten() {
+        let name = item["name"].as_str().unwrap_or_default();
+        if !name.is_empty() {
+            let status = item["status"]
+                .as_str()
+                .or_else(|| item["state"].as_str())
+                .unwrap_or("unknown");
+            out.push(protoagent_core::feed::McpServer {
+                name: name.to_string(),
+                status: status.to_string(),
+            });
+        }
+    }
+    out
 }
 
 /// Extract relative file paths from a `file_suggestions` control response.
