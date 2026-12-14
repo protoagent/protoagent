@@ -109,9 +109,8 @@ pub(in crate::views) fn editor_status_bar<'a>(app: &'a App, tab: &'a OpenFileTab
                     Some(p) => format!("LSP: {srv} · {}", super::short(p, 24)),
                     None => format!("LSP: {srv}"),
                 };
-                right_row = right_row.push(
-                    boxed(mono(label, T_CAP, FG_2), RAISED, LINE, R_S).padding([1.0, SP1]),
-                );
+                right_row = right_row
+                    .push(boxed(mono(label, T_CAP, FG_2), RAISED, LINE, R_S).padding([1.0, SP1]));
             }
             right_row = right_row
                 .push(vim_pill)
@@ -237,9 +236,7 @@ pub(in crate::views) fn problems_drawer<'a>(app: &'a App, tab: &'a OpenFileTab) 
         list = list.push(row_btn);
     }
 
-    let body = scrollable(list)
-        .width(Length::Fill)
-        .height(Length::Shrink);
+    let body = scrollable(list).width(Length::Fill).height(Length::Shrink);
 
     iced::widget::column![
         hline(),

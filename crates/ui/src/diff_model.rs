@@ -464,17 +464,27 @@ mod tests {
         let lines = unified_diff_lines(old, new, 1);
         assert!(lines.iter().any(|l| l.sign == '@'));
         let del = lines.iter().find(|l| l.sign == '-').unwrap();
-        let add = lines.iter().find(|l| l.sign == '+' && l.new_no == Some(3)).unwrap();
-        assert_eq!(del.emphasis.as_ref().map(|r| &del.text[r.clone()]), Some("1"));
+        let add = lines
+            .iter()
+            .find(|l| l.sign == '+' && l.new_no == Some(3))
+            .unwrap();
+        assert_eq!(
+            del.emphasis.as_ref().map(|r| &del.text[r.clone()]),
+            Some("1")
+        );
         assert_eq!(
             add.emphasis.as_ref().map(|r| &add.text[r.clone()]),
             Some("42")
         );
 
         let pairs = pair_split_rows(&lines);
-        assert!(pairs
-            .iter()
-            .any(|p| matches!(p, SplitPair::Side { left: Some(_), right: Some(_) })));
+        assert!(pairs.iter().any(|p| matches!(
+            p,
+            SplitPair::Side {
+                left: Some(_),
+                right: Some(_)
+            }
+        )));
     }
 
     #[test]
@@ -486,11 +496,17 @@ mod tests {
         assert_eq!(lines[1].old_no, Some(2));
         assert_eq!(lines[1].new_no, Some(2));
         assert_eq!(
-            lines[2].emphasis.as_ref().map(|r| &lines[2].text[r.clone()]),
+            lines[2]
+                .emphasis
+                .as_ref()
+                .map(|r| &lines[2].text[r.clone()]),
             Some("old")
         );
         assert_eq!(
-            lines[3].emphasis.as_ref().map(|r| &lines[3].text[r.clone()]),
+            lines[3]
+                .emphasis
+                .as_ref()
+                .map(|r| &lines[3].text[r.clone()]),
             Some("new")
         );
     }

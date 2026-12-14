@@ -50,10 +50,7 @@ impl App {
             FilesMsg::Refresh => {
                 self.files.menu = None;
                 let cwd = self.files.model.cwd.clone();
-                Task::batch([
-                    self.fetch_dir(cwd, 0, false, true),
-                    self.fetch_git_status(),
-                ])
+                Task::batch([self.fetch_dir(cwd, 0, false, true), self.fetch_git_status()])
             }
             FilesMsg::LoadMore => {
                 let cwd = self.files.model.cwd.clone();
@@ -460,10 +457,7 @@ impl App {
                     }
                     self.push_event(&note, None);
                     let cwd = self.files.model.cwd.clone();
-                    Task::batch([
-                        self.fetch_dir(cwd, 0, false, true),
-                        self.fetch_git_status(),
-                    ])
+                    Task::batch([self.fetch_dir(cwd, 0, false, true), self.fetch_git_status()])
                 }
                 Err(e) => {
                     self.push_event(&e, None);

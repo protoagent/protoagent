@@ -3766,6 +3766,7 @@ dependencies = [
  "protoagent-core",
  "protoagent-protocol",
  "protoagent-sys",
+ "regex",
  "serde",
  "serde_json",
  "signal-hook 0.3.18",

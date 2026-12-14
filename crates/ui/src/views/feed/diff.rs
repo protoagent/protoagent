@@ -12,8 +12,8 @@ use protoagent_ui_lib::components::{
     chevron, icon, icon_btn_s, state_mark, surface, t, view_diff_with, view_markdown_diff,
     DiffRenderOpts, Kind, ICON_COPY, ICON_EXTERNAL, ICON_FILE_DIFF, ICON_VIEW_COLS,
 };
-pub(crate) use protoagent_ui_lib::diff_model::{diff_stats, split_path, DiffLine, DiffViewMode};
 use protoagent_ui_lib::diff_model::mark_word_diffs;
+pub(crate) use protoagent_ui_lib::diff_model::{diff_stats, split_path, DiffLine, DiffViewMode};
 use protoagent_ui_lib::theme::{
     DEPTH, FG, FG_2, FG_3, LINE, MONO, MONO_SEMI, NEG, POS, RAISED, R_M, R_S, SP1, SP2, SP_XS,
     T_CAP, T_META,

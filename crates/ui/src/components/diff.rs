@@ -10,8 +10,8 @@ use crate::components::t;
 use crate::diff_model::{pair_split_rows, DiffLine, DiffViewMode, SplitPair};
 use crate::theme::{
     CANVAS, DIFF_HUNK_BG, DIFF_NEG_BG, DIFF_NEG_GUTTER, DIFF_NEG_WORD, DIFF_POS_BG,
-    DIFF_POS_GUTTER, DIFF_POS_WORD, FG, FG_2, FG_3, LINE, MONO, MONO_SEMI, NEG, POS, SP1, SP2,
-    SP3, SP_XS, SYN_COMMENT, T_CAP, T_META,
+    DIFF_POS_GUTTER, DIFF_POS_WORD, FG, FG_2, FG_3, LINE, MONO, MONO_SEMI, NEG, POS, SP1, SP2, SP3,
+    SP_XS, SYN_COMMENT, T_CAP, T_META,
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{container, rich_text, row, space, Column};

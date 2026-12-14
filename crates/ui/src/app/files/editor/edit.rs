@@ -688,9 +688,10 @@ impl App {
                     percentage,
                     done,
                 } => {
-                    self.files.editor.lsp.update_progress(
-                        server_key, token, title, message, percentage, done,
-                    );
+                    self.files
+                        .editor
+                        .lsp
+                        .update_progress(server_key, token, title, message, percentage, done);
                 }
                 LspEvent::Log { .. } => {}
             }
@@ -800,9 +801,7 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
         let mut enc = png::Encoder::new(&mut buf, width, height);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc
-            .write_header()
-            .map_err(|e| format!("png header: {e}"))?;
+        let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
         writer
             .write_image_data(&rgba[..expected])
             .map_err(|e| format!("png write: {e}"))?;
