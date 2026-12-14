@@ -1,0 +1,888 @@
+//! The feed of a headless Claude / Agy session (`core::feed`): messages with real GFM Markdown
+//! tables, syntax-highlighted code and Bash commands, unified diffs with real file line numbers
+//! and intra-line word-diff, collapsible thinking traces, permission cards with inline diff
+//! previews, and a VS Code-style multiline composer with `/` & `@` menus (Variant C: Claude Accent).
+
+pub(crate) mod composer;
+mod diff;
+mod highlight;
+mod markdown;
+
+use super::*;
+use crate::data::SessionState;
+use components::{
+    btn, chevron, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring, Kind,
+    ICON_COPY, ICON_SPARK, ICON_TERM,
+};
+use diff::{diff_from_tool, inline_diff, numbered_diff, tool_diff_card};
+use highlight::{bash_spans, user_message_spans};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, mouse_area, rich_text, scrollable, space, Column};
+use iced::{Background, Border, Color, Padding};
+use markdown::render_blocks;
+use protoagent_core::feed::{Answer, Item, PatchHunk, PermissionState};
+use protoagent_ui_lib::feed_md;
+use serde_json::Value;
+use theme::{
+    AGENT_CLAUDE, CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED,
+    R_L, R_M, R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
+};
+
+/// Lines of a tool's result or diff shown under its call; the rest is cut with a count.
+const SHOWN: usize = 16;
+
+/// Items drawn: the view is rebuilt every frame, so a long session shows its latest ones.
+const DRAWN: usize = 200;
+
+/// Lines of a tool call opened by hand.
+const OPENED: usize = 500;
+
+/// Comfortable centered reading column width (Variant C).
+pub(super) const READ_WIDTH: f32 = 820.0;
+
+/// A headless session's pane body.
+pub(crate) fn feed_pane<'a>(
+    pane: &'a TermScreen,
+    busy: bool,
+    caps: &protoagent_core::agent::AgentCaps,
+) -> El<'a> {
+    let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
+    let (items, facts, feed_cmds): (Vec<El>, _, Vec<String>) = {
+        let mut f = feed.lock().unwrap();
+        let (feed, md) = f.parts();
+        let partial =
+            (!feed.partial.is_empty()).then(|| render_blocks(&feed_md::parse(&feed.partial)));
+        let queued: Vec<El> = (pane.queued.iter())
+            .filter(|(q, at)| !echoed(&feed.items, q, *at))
+            .map(|(q, _)| {
+                let bubble = container(
+                    column![
+                        rich_text(user_message_spans(q))
+                            .size(T_BODY)
+                            .wrapping(Wrapping::Word),
+                        t("queued", T_CAP, FG_3),
+                    ]
+                    .spacing(SP1),
+                )
+                .padding(Padding::from([SP2, SP3]))
+                .width(Length::FillPortion(4))
+                .style(|_| surface(RAISED, LINE, R_L));
+                row![space::horizontal().width(Length::FillPortion(1)), bubble]
+                    .width(Length::Fill)
+                    .into()
+            })
+            .collect();
+        let facts = (
+            feed.model.clone(),
+            feed.permission_mode.clone(),
+            feed.context,
+            feed.context_window,
+        );
+        let feed_cmds = feed.slash_commands.clone();
+        let all = &feed.items;
+        let skip = all.len().saturating_sub(DRAWN);
+        let earlier = (skip > 0).then(|| t(format!("{skip} earlier items"), T_META, FG_3).into());
+        (
+            (earlier.into_iter())
+                .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
+                    Item::Text { text } => {
+                        let parsed = md.entry(n).or_insert_with(|| feed_md::parse(text));
+                        assistant_text(parsed, text)
+                    }
+                    _ => item(pane, n, i),
+                }))
+                .chain(partial)
+                .chain(queued)
+                .collect::<Vec<El>>(),
+            facts,
+            feed_cmds,
+        )
+    };
+
+    let feed_col = Column::with_children(items)
+        .spacing(SP3)
+        .width(Length::Fill);
+
+    let framed_col = container(container(feed_col).max_width(READ_WIDTH))
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: SP4,
+            right: SP4,
+            bottom: SP3,
+            left: SP4,
+        });
+
+    let list = scrollable(framed_col)
+        .anchor_bottom()
+        .height(Length::Fill)
+        .width(Length::Fill);
+
+    let comp = composer::composer(pane, facts, &feed_cmds, busy, caps.control_requests);
+
+    container(column![list, comp])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(CANVAS)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// An assistant Markdown block with a quiet top-right Copy button.
+fn assistant_text<'a>(blocks: &[feed_md::MdBlock], raw: &str) -> El<'a> {
+    row![
+        container(render_blocks(blocks)).width(Length::Fill),
+        icon_btn_s(
+            ICON_COPY,
+            Kind::Quiet,
+            Msg::Term(TermMsg::FeedCopy(raw.to_string())),
+        ),
+    ]
+    .spacing(SP1)
+    .align_y(Alignment::Start)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Whether the agent took a message sent when the feed had `at` items: its echo came since.
+pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
+    (items.get(at..).into_iter().flatten())
+        .any(|i| matches!(i, Item::User { text: t, .. } if t == text))
+}
+
+/// The models of an `initialize` reply, for the picker.
+pub(crate) fn models(init: &Value) -> Vec<crate::workspace::ModelOpt> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    (init["models"].as_array().into_iter().flatten())
+        .map(|m| crate::workspace::ModelOpt {
+            value: s(&m["value"]),
+            resolved: s(&m["resolvedModel"]),
+            label: s(&m["displayName"]),
+        })
+        .collect()
+}
+
+/// The slash commands of an `initialize` reply, for the `/` autocomplete menu.
+pub(crate) fn commands(init: &Value) -> Vec<crate::workspace::SlashCmd> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    (init["commands"].as_array().into_iter().flatten())
+        .filter_map(|c| {
+            let name = s(&c["name"]).trim_start_matches('/').to_string();
+            (!name.is_empty()).then(|| crate::workspace::SlashCmd {
+                name,
+                description: s(&c["description"]),
+                argument_hint: s(&c["argumentHint"]),
+            })
+        })
+        .collect()
+}
+
+/// A token count as people say it: 950, 17.8k, 1M.
+pub(super) fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
+        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
+fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item) -> El<'a> {
+    match item {
+        Item::User { text, uuid } => user(pane, text, uuid),
+        Item::Text { text } => assistant_text(&feed_md::parse(text), text),
+        Item::Thinking { text } => thinking(pane, idx, text),
+        Item::Tool {
+            id,
+            name,
+            input,
+            result,
+            is_error,
+            patch,
+        } => tool(pane, id, name, input, result.as_deref(), *is_error, patch),
+        Item::Permission {
+            request_id,
+            tool_name,
+            input,
+            suggestions,
+            state,
+            ..
+        } => permission(pane, request_id, tool_name, input, suggestions, *state),
+        Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
+        Item::Notice { text } => notice_line(text),
+        Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_CAP, FG_3)
+            .font(MONO)
+            .into(),
+    }
+}
+
+/// Detect CLI-synthesized interruption messages so they render as quiet notices, not user cards.
+fn is_interruption_notice(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("[Request interrupted by user") && t.ends_with(']')
+}
+
+fn notice_line<'a>(text: &str) -> El<'a> {
+    let rule = || {
+        container(space::horizontal())
+            .height(1)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(LINE)),
+                ..Default::default()
+            })
+    };
+    row![rule(), t(text.to_string(), T_CAP, FG_3), rule()]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
+    match error {
+        Some(e) => {
+            let s = format!("turn failed: {e} · ${cost_usd:.4}");
+            container(state_word_at(SessionState::Error, &s, T_CAP).wrapping(Wrapping::Word))
+                .padding([SP_XS, SP2])
+                .style(|_| surface(RAISED, LINE, R_S))
+                .into()
+        }
+        None => row![
+            container(space::horizontal())
+                .height(1)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(LINE)),
+                    ..Default::default()
+                }),
+            t(format!("${cost_usd:.4}"), T_CAP, FG_3).font(MONO),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into(),
+    }
+}
+
+/// Collapsible thinking trace: one quiet line until expanded.
+fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> {
+    let fold_id = format!("think-{idx}");
+    let open = pane.toggled.contains(&fold_id);
+    let lines_n = text.lines().count().max(1);
+    let head = mouse_area(
+        row![
+            chevron(open),
+            icon(ICON_SPARK, 12.0, FG_3),
+            t("Thought", T_CAP, FG_3).font(SANS_SEMI),
+            t(
+                if lines_n == 1 {
+                    "1 line".to_string()
+                } else {
+                    format!("{lines_n} lines")
+                },
+                T_CAP,
+                FG_3,
+            ),
+        ]
+        .spacing(SP1 + SP_XS)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Msg::Term(TermMsg::FeedFold(pane.session.clone(), fold_id)))
+    .interaction(iced::mouse::Interaction::Pointer);
+
+    if !open {
+        return head.into();
+    }
+    let body = container(prose(text, T_META, FG_3))
+        .padding(Padding::from([SP1, SP3]))
+        .width(Length::Fill);
+    let quoted = row![
+        container(space::vertical())
+            .width(2)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(LINE_2)),
+                ..Default::default()
+            }),
+        body,
+    ]
+    .height(Length::Shrink);
+
+    column![head, quoted].spacing(SP1).into()
+}
+
+/// A right-aligned user bubble (Variant C) with warm terracotta accent dot, Fork & Undo actions,
+/// and highlighted `/commands` and `@files`.
+fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
+    if is_interruption_notice(text) {
+        let clean = text.trim().trim_start_matches('[').trim_end_matches(']');
+        return notice_line(clean);
+    }
+
+    let key = &pane.session;
+    let msg_text = rich_text(user_message_spans(text))
+        .size(T_BODY)
+        .wrapping(Wrapping::Word)
+        .width(Length::Fill);
+
+    let mut body = row![msg_text].spacing(SP2).align_y(Alignment::Start);
+    let asked = pane.rewind.as_ref().filter(|(u, _)| u == uuid);
+    if !uuid.is_empty() && asked.is_none() {
+        let fork = Msg::Session(crate::SessionMsg::ForkAt {
+            session: key.clone(),
+            at: uuid.to_string(),
+        });
+        let undo = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), true));
+        body = body.push(
+            row![
+                btn("Fork", Kind::Quiet, true, None, fork),
+                btn("Undo", Kind::Quiet, true, None, undo),
+            ]
+            .spacing(SP_XS)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut col = column![body].spacing(SP2);
+    if let Some((_, dry)) = asked {
+        let cancel = btn(
+            "Cancel",
+            Kind::Normal,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedRewindCancel(key.clone())),
+        );
+        let line = match dry {
+            None => row![t("checking what would change…", T_META, FG_3), cancel],
+            Some(v) => {
+                let files: Vec<&str> = (v["filesChanged"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .collect();
+                if files.is_empty() || v["canRewind"] == false {
+                    row![
+                        t("no file changes to undo since here", T_META, FG_3),
+                        cancel
+                    ]
+                } else {
+                    let names: Vec<&str> = files
+                        .iter()
+                        .map(|f| f.rsplit('/').next().unwrap_or(f))
+                        .collect();
+                    let what = format!(
+                        "restore {} file{} (+{} −{}): {}",
+                        files.len(),
+                        if files.len() == 1 { "" } else { "s" },
+                        v["insertions"].as_u64().unwrap_or(0),
+                        v["deletions"].as_u64().unwrap_or(0),
+                        names.join(", ")
+                    );
+                    let go = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), false));
+                    row![
+                        prose(&what, T_META, FG_2).width(Length::Fill),
+                        btn("Restore", Kind::Danger, true, None, go),
+                        cancel
+                    ]
+                }
+            }
+        };
+        col = col.push(line.spacing(SP2).align_y(Alignment::Center));
+    }
+
+    let bubble = container(col)
+        .padding(Padding::from([SP2 + SP_XS, SP3]))
+        .width(Length::FillPortion(4))
+        .style(|_| container::Style {
+            background: Some(Background::Color(OVERLAY)),
+            border: Border {
+                color: LINE_2,
+                width: 1.0,
+                radius: R_L.into(),
+            },
+            ..Default::default()
+        });
+
+    row![
+        space::horizontal().width(Length::FillPortion(1)),
+        container(space::horizontal())
+            .width(6)
+            .height(6)
+            .style(|_| container::Style {
+                background: Some(Background::Color(AGENT_CLAUDE)),
+                border: Border {
+                    radius: R_PILL.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        bubble,
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+/// A tool call: Edit/MultiEdit/Write render as a rich diff card (using `structuredPatch` when
+/// available); Bash highlights the shell command; other tools render as compact collapsible rows.
+fn tool<'a>(
+    pane: &TermScreen,
+    id: &str,
+    name: &str,
+    input: &Value,
+    result: Option<&str>,
+    is_error: bool,
+    patch: &[PatchHunk],
+) -> El<'a> {
+    let state = match (result, is_error) {
+        (None, _) => SessionState::Running,
+        (Some(_), true) => SessionState::Error,
+        (Some(_), false) => SessionState::Done,
+    };
+    let usual = result.is_none() || is_error;
+    let hand = pane.toggled.contains(id);
+    let open = usual != hand;
+    let shown = if hand { OPENED } else { SHOWN };
+    let toggle_msg = Msg::Term(TermMsg::FeedFold(pane.session.clone(), id.to_string()));
+
+    if !is_error {
+        let diff = diff_from_tool(name, input, patch);
+        if !diff.is_empty() {
+            let path = input["file_path"].as_str().unwrap_or_default();
+            return tool_diff_card(state, name, path, &diff, shown, open, toggle_msg);
+        }
+    }
+
+    let is_bash = name == "Bash";
+    let lines: Vec<&str> = result.unwrap_or_default().lines().collect();
+    let total = lines.len();
+
+    let summary_el: El<'a> = if is_bash {
+        let cmd = summary(input);
+        rich_text(bash_spans(&cmd))
+            .size(T_META)
+            .wrapping(Wrapping::Word)
+            .into()
+    } else {
+        t(summary(input), T_META, FG_2)
+            .font(MONO)
+            .wrapping(Wrapping::Word)
+            .into()
+    };
+
+    let mut head = row![chevron(open), state_mark(state)]
+        .spacing(SP1 + SP_XS)
+        .align_y(Alignment::Center);
+
+    if is_bash {
+        head = head.push(icon(ICON_TERM, 13.0, FG_3));
+    }
+    head = head
+        .push(t(name.to_string(), T_META, FG).font(MONO_SEMI))
+        .push(container(summary_el).width(Length::Fill));
+
+    if !open && total > 0 {
+        let n = if total == 1 {
+            "1 line".to_string()
+        } else {
+            format!("{total} lines")
+        };
+        head = head.push(t(n, T_CAP, FG_3).font(MONO));
+    }
+
+    let head = mouse_area(head)
+        .on_press(toggle_msg)
+        .interaction(iced::mouse::Interaction::Pointer);
+
+    if !open || lines.is_empty() {
+        return container(head)
+            .padding([SP1 + SP_XS, SP2])
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_M))
+            .into();
+    }
+
+    let body_state = if is_error {
+        SessionState::Error
+    } else {
+        SessionState::Done
+    };
+    let mut body: Vec<El<'a>> = lines
+        .iter()
+        .take(shown)
+        .map(|l| {
+            state_word_at(body_state, l, T_META)
+                .font(MONO)
+                .wrapping(Wrapping::Word)
+                .into()
+        })
+        .collect();
+    if total > shown {
+        body.push(t(format!("… {} more lines", total - shown), T_CAP, FG_3).into());
+    }
+
+    let copy_out = result.unwrap_or_default().to_string();
+    let divider = container(space::horizontal())
+        .width(Length::Fill)
+        .height(1)
+        .style(|_| container::Style {
+            background: Some(Background::Color(LINE)),
+            ..Default::default()
+        });
+
+    container(column![
+        container(
+            row![
+                head,
+                icon_btn_s(
+                    ICON_COPY,
+                    Kind::Quiet,
+                    Msg::Term(TermMsg::FeedCopy(copy_out)),
+                ),
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+        )
+        .padding([SP1 + SP_XS, SP2])
+        .width(Length::Fill),
+        divider,
+        container(Column::with_children(body).spacing(1.0))
+            .padding([SP2, SP3])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(DEPTH)),
+                ..Default::default()
+            }),
+    ])
+    .width(Length::Fill)
+    .clip(true)
+    .style(|_| surface(RAISED, LINE, R_M))
+    .into()
+}
+
+/// Text that wraps at word boundaries.
+fn prose<'a>(s: &str, size: f32, color: Color) -> iced::widget::Text<'a> {
+    t(s.to_string(), size, color)
+        .line_height(1.45)
+        .wrapping(Wrapping::Word)
+}
+
+/// The argument that tells calls of one tool apart.
+fn summary(input: &Value) -> String {
+    ["file_path", "command", "pattern", "url", "description"]
+        .iter()
+        .find_map(|k| input[k].as_str())
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect()
+}
+
+/// A permission question: what the tool would do (including inline diff for file edits or
+/// highlighted command for Bash), and the action buttons.
+fn permission<'a>(
+    pane: &'a TermScreen,
+    request_id: &str,
+    tool_name: &str,
+    input: &Value,
+    suggestions: &Value,
+    state: PermissionState,
+) -> El<'a> {
+    let state_line = match state {
+        PermissionState::Pending => None,
+        PermissionState::Resolved => Some("answered"),
+        PermissionState::Cancelled => Some("cancelled"),
+    };
+    let head = state_word_at(
+        SessionState::Waiting,
+        &if tool_name == "AskUserQuestion" {
+            "Claude asks".to_string()
+        } else {
+            format!("Allow {tool_name}?")
+        },
+        T_BODY,
+    )
+    .wrapping(Wrapping::Word);
+    let state_line = state_line.or(pane.answered.contains(request_id).then_some("sending"));
+    let key = &pane.session;
+    if let Some(word) = state_line {
+        return t(
+            format!("{word}: {tool_name} {}", summary(input)),
+            T_CAP,
+            FG_3,
+        )
+        .font(MONO)
+        .into();
+    }
+
+    let target = summary(input);
+    let mut head_row = row![head].spacing(SP2).align_y(Alignment::Center);
+    if tool_name != "AskUserQuestion" && !target.is_empty() {
+        head_row = head_row.push(if tool_name == "Bash" {
+            El::from(
+                rich_text(bash_spans(&target))
+                    .size(T_META)
+                    .wrapping(Wrapping::Word),
+            )
+        } else {
+            t(target, T_META, FG_2).font(MONO).into()
+        });
+    }
+
+    let mut col = column![head_row].spacing(SP2);
+    let edit_msg = |text: Option<String>| {
+        Msg::Term(TermMsg::FeedEdit(key.clone(), request_id.to_string(), text))
+    };
+    let answer = |response: Answer| {
+        Msg::Term(TermMsg::FeedAnswer(
+            key.clone(),
+            request_id.to_string(),
+            response,
+        ))
+    };
+    let field = editable(tool_name);
+    let editing = pane.editing.get(request_id);
+    let mut input = input.clone();
+    if let (Some(f), Some(c)) = (field, editing) {
+        input[f] = Value::String(c.text());
+    }
+
+    if editing.is_none() {
+        let diff = numbered_diff(tool_name, &input);
+        if !diff.is_empty() {
+            let path = input["file_path"].as_str().unwrap_or_default();
+            col = col.push(inline_diff(path, &diff, SHOWN));
+        }
+    }
+
+    let mut ready = true;
+    if tool_name == "AskUserQuestion" {
+        let picks = pane.picks.get(request_id);
+        let mut answers = serde_json::Map::new();
+        for q in input["questions"].as_array().into_iter().flatten() {
+            let question = q["question"].as_str().unwrap_or_default();
+            let multi = q["multiSelect"].as_bool().unwrap_or(false);
+            let chosen = picks
+                .and_then(|p| p.get(question))
+                .filter(|c| !c.is_empty());
+            let mut opts = row![].spacing(SP2).align_y(Alignment::Center);
+            for o in q["options"].as_array().into_iter().flatten() {
+                let label = o["label"].as_str().unwrap_or_default();
+                let on = chosen.is_some_and(|c| c.iter().any(|l| l == label));
+                let kind = if on { Kind::Primary } else { Kind::Normal };
+                let pick = Msg::Term(TermMsg::FeedPick(
+                    key.clone(),
+                    request_id.to_string(),
+                    question.to_string(),
+                    label.to_string(),
+                    multi,
+                ));
+                opts = opts.push(btn(label, kind, true, None, pick));
+            }
+            col = col
+                .push(semi(question.to_string(), T_BODY, FG).wrapping(Wrapping::Word))
+                .push(opts);
+            match chosen {
+                Some(c) => {
+                    answers.insert(question.to_string(), Value::String(c.join(", ")));
+                }
+                None => ready = false,
+            }
+        }
+        input["answers"] = Value::Object(answers);
+    }
+
+    let allow = Answer::Allow {
+        input: input.clone(),
+        save: None,
+    };
+    let mut buttons = row![].spacing(SP2).align_y(Alignment::Center);
+    if ready {
+        let label = if tool_name == "AskUserQuestion" {
+            "Answer"
+        } else {
+            "Allow"
+        };
+        buttons = buttons.push(btn(label, Kind::Primary, true, None, answer(allow.clone())));
+    }
+    let saved = saves(suggestions);
+    if !saved.is_empty() {
+        let always = match allow {
+            Answer::Allow { input, .. } => Answer::Allow {
+                input,
+                save: Some(suggestions.clone()),
+            },
+            deny => deny,
+        };
+        buttons = buttons.push(btn("Always", Kind::Normal, true, None, answer(always)));
+    }
+    if let Some(f) = field {
+        let edit = match editing {
+            Some(_) => btn("Discard edit", Kind::Normal, true, None, edit_msg(None)),
+            None => {
+                let text = input[f].as_str().unwrap_or_default().to_string();
+                btn("Edit", Kind::Normal, true, None, edit_msg(Some(text)))
+            }
+        };
+        buttons = buttons.push(edit);
+    }
+    let has_draft = !pane.draft.trim().is_empty() || !pane.draft_editor.text().trim().is_empty();
+    let deny = if !has_draft {
+        answer(Answer::deny(""))
+    } else {
+        Msg::Term(TermMsg::FeedDenyWith(key.clone(), request_id.to_string()))
+    };
+    let label = if !has_draft {
+        "Deny"
+    } else {
+        "Deny, tell Claude"
+    };
+    buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
+    let stop = Answer::stop();
+    buttons = buttons.push(btn("Stop", Kind::Normal, true, None, answer(stop)));
+    if let Some(c) = editing {
+        let (key, rid) = (key.clone(), request_id.to_string());
+        let editor = iced::widget::text_editor(c)
+            .on_action(move |a| Msg::Term(TermMsg::FeedEditAction(key.clone(), rid.clone(), a)))
+            .font(MONO)
+            .size(T_META)
+            .height(Length::Shrink)
+            .max_height(320)
+            .padding(SP2)
+            .style(|_, s| iced::widget::text_editor::Style {
+                background: DEPTH.into(),
+                border: components::edge(
+                    if matches!(s, iced::widget::text_editor::Status::Focused { .. }) {
+                        theme::DECOR
+                    } else {
+                        LINE_2
+                    },
+                    R_S,
+                ),
+                placeholder: FG_3,
+                value: FG,
+                selection: LINE_2,
+            });
+        col = col.push(editor);
+    }
+    col = col.push(buttons);
+    if !saved.is_empty() {
+        col = col.push(t(format!("Always saves: {saved}"), T_CAP, FG_3));
+    }
+    container(col)
+        .padding(SP3)
+        .width(Length::Fill)
+        .style(|_| {
+            surface(
+                TERM_ASK,
+                wait_ring(SessionState::Waiting).unwrap_or(LINE),
+                R_L,
+            )
+        })
+        .into()
+}
+
+fn editable(tool: &str) -> Option<&'static str> {
+    match tool {
+        "Edit" => Some("new_string"),
+        "Write" => Some("content"),
+        "NotebookEdit" => Some("new_source"),
+        "ExitPlanMode" => Some("plan"),
+        _ => None,
+    }
+}
+
+/// What the CLI's permission suggestions save, in words: rules with where they go, or a mode.
+pub(super) fn saves(suggestions: &Value) -> String {
+    let mut out = Vec::new();
+    for s in suggestions.as_array().into_iter().flatten() {
+        let dest = s["destination"].as_str().unwrap_or_default();
+        match s["type"].as_str() {
+            Some("addRules") => {
+                for r in s["rules"].as_array().into_iter().flatten() {
+                    let tool = r["toolName"].as_str().unwrap_or_default();
+                    out.push(match r["ruleContent"].as_str() {
+                        Some(c) => format!("rule {tool}({c}) → {dest}"),
+                        None => format!("rule {tool} → {dest}"),
+                    });
+                }
+            }
+            Some("setMode") => {
+                let mode = s["mode"].as_str().unwrap_or_default();
+                out.push(format!("mode {mode} → {dest}"));
+            }
+            Some(other) => out.push(format!("{other} → {dest}")),
+            None => {}
+        }
+    }
+    out.join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_message_is_taken_by_its_echo() {
+        let user = |s: &str| Item::User {
+            text: s.into(),
+            uuid: String::new(),
+        };
+        let items = [user("hi"), user("go")];
+        assert!(echoed(&items, "go", 1));
+        assert!(
+            !echoed(&items, "hi", 1),
+            "an earlier same text is not its echo"
+        );
+        assert!(!echoed(&items, "go", 2));
+    }
+
+    #[test]
+    fn token_counts_read_as_people_say_them() {
+        assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(17_800), "17.8k");
+        assert_eq!(tokens(200_000), "200k");
+        assert_eq!(tokens(1_000_000), "1M");
+    }
+
+    #[test]
+    fn models_and_commands_come_from_initialize() {
+        let init = serde_json::json!({
+            "models": [{"value": "sonnet", "resolvedModel": "claude-sonnet-5-5",
+                "displayName": "Sonnet 5.5", "description": "x"}],
+            "commands": [{"name": "/review", "description": "Review PR", "argumentHint": "[pr]"}]
+        });
+        let m = models(&init);
+        assert_eq!(
+            (
+                m[0].value.as_str(),
+                m[0].resolved.as_str(),
+                m[0].label.as_str()
+            ),
+            ("sonnet", "claude-sonnet-5-5", "Sonnet 5.5")
+        );
+        let c = commands(&init);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "review");
+        assert_eq!(c[0].description, "Review PR");
+        assert_eq!(c[0].argument_hint, "[pr]");
+    }
+
+    #[test]
+    fn suggestions_say_what_they_save() {
+        let s = serde_json::json!([
+            {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "rm x"}],
+             "behavior": "allow", "destination": "localSettings"},
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+        ]);
+        assert_eq!(
+            super::saves(&s),
+            "rule Bash(rm x) → localSettings; mode acceptEdits → session"
+        );
+        assert_eq!(super::saves(&serde_json::Value::Null), "");
+    }
+}

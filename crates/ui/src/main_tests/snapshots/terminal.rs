@@ -15,28 +15,29 @@ fn pane_head() {
     );
 }
 
-/// A headless Claude session's feed: the recorded sessions of `core`'s feed fixture, then
-/// a user message asked to undo its files, a Markdown reply, an Edit with its diff, a question still waiting for its answer, the
-/// reply being written and a queued message.
-#[test]
-fn feed_pane() {
-    let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
-    let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default"}
-{"type":"user","uuid":"u1","message":{"role":"user","content":"Show the last commit."}}
+fn rich_feed_screen() -> workspace::TermScreen {
+    let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
+    let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["compact","clear","review","plan","cost","help"],"skills":["ui-design","rust-engineer"]}
+{"type":"user","uuid":"u1","message":{"role":"user","content":"/review @crates/ui/src/views/feed.rs — show the last commit and check the diff"}}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting Cargo.toml diff and checking the Rust render path in crates/ui/src/views/feed.rs."}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t8","name":"Bash","input":{"command":"git show --stat HEAD | head -n 20"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t8","type":"tool_result","content":"commit 36e772a\n Cargo.toml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)","is_error":false}]}}
 {"type":"result","subtype":"success","total_cost_usd":0.01,"usage":{"input_tokens":2,"cache_read_input_tokens":17000,"cache_creation_input_tokens":800},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":1000000}}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n```diff\n@@ -1,2 +1,2 @@\n [workspace.package]\n-version = \"0.5.4\"\n+version = \"0.5.5\"\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
-{"type":"user","uuid":"u2","message":{"role":"user","content":"Apply it."}}
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"}}]}}
-{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9","input":{"file_path":"/work/src/main.rs","old_string":"fn main() {}","new_string":"fn main() {\n    println!(\"hi\");\n}"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"## Last commit\n\nThe version is bumped in `Cargo.toml`, see **36e772a**:\n\n| File | Change | Status |\n|:---|---:|:---:|\n| `Cargo.toml` | `+1 −1` | **ok** |\n| `Cargo.lock` | `+1 −1` | **ok** |\n\n```rust\npub fn greet(name: &str) -> String {\n    // Return a greeting for the user\n    format!(\"Hello, {name}!\")\n}\n```\n\n- `Cargo.lock` changes the same way\n- nothing else is *touched*\n\n> Untracked files are not in `git diff`."}]}}
+{"type":"user","uuid":"u2","message":{"role":"user","content":"Apply the edit to @crates/ui/src/main.rs"}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Edit","input":{"file_path":"/work/crates/ui/src/main.rs","old_string":"fn main() {\n    let app = App::new();\n}","new_string":"fn main() {\n    let app = App::with_theme();\n    println!(\"ready\");\n}"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t9","type":"tool_result","content":"Updated /work/crates/ui/src/main.rs","is_error":false}]},"tool_use_result":{"structuredPatch":[{"oldStart":140,"newStart":140,"lines":[" fn main() {","-    let app = App::new();","+    let app = App::with_theme();","+    println!(\"ready\");"," }"]}]}}
+{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"t9b","input":{"file_path":"/work/crates/ui/src/main.rs","old_string":"fn main() {\n    let app = App::new();\n}","new_string":"fn main() {\n    let app = App::with_theme();\n    println!(\"ready\");\n}"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}
 {"type":"control_request","request_id":"r10","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"t10","input":{"questions":[{"question":"Which test runner?","header":"Runner","multiSelect":false,"options":[{"label":"cargo test","description":"std"},{"label":"nextest","description":"faster"}]}]}}}
 "###;
     let fixture = include_str!("../../../../core/tests/fixtures/feed.jsonl");
     protoagent_ui_lib::termw::feed_chunks(&t.shared, fixture.as_bytes());
     protoagent_ui_lib::termw::feed_chunks(&t.shared, edit.as_bytes());
-    let writing = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Applying the edit once you"}}}
+    let writing = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Applying the edit once you approve it…"}}}
 "#;
     protoagent_ui_lib::termw::feed_chunks(&t.shared, writing.as_bytes());
-    let mut t = t;
+    t.toggled.insert("t8".into());
+    t.toggled.insert("t9".into());
     t.queued.push(("Then run the tests.".into(), usize::MAX));
     t.rewind = Some((
         "u1".into(),
@@ -45,10 +46,6 @@ fn feed_pane() {
                 "insertions": 1, "deletions": 1}),
         ),
     ));
-    t.editing.insert(
-        "r9".into(),
-        iced::widget::text_editor::Content::with_text("fn main() {\n    println!(\"hello\");\n}"),
-    );
     t.picks.insert(
         "r10".into(),
         [(
@@ -57,9 +54,43 @@ fn feed_pane() {
         )]
         .into(),
     );
+    t.files = vec![
+        "crates/ui/src/views/feed/mod.rs".into(),
+        "crates/ui/src/views/feed/diff.rs".into(),
+        "crates/ui/src/views/feed/composer.rs".into(),
+        "crates/ui/src/theme.rs".into(),
+        "crates/core/src/feed.rs".into(),
+    ];
+    t
+}
+
+/// A headless Claude session's feed: messages, real GFM table, syntax-highlighted code and Bash,
+/// unified diffs with real file line numbers and word-diff, permission cards, and composer.
+#[test]
+fn feed_pane() {
+    let t = rich_feed_screen();
     check_el(
         "feed-pane",
         (900.0, 1400.0),
+        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
+    );
+}
+
+/// The headless feed's composer with an open `/` slash-command popover, `@file` highlight,
+/// and an attached clipboard image chip.
+#[test]
+fn feed_composer() {
+    let mut t = rich_feed_screen();
+    t.set_draft("Inspect @crates/ui/src/theme.rs then /co");
+    t.attachments.push(workspace::AttachedImage {
+        label: "1280×720 PNG".into(),
+        media_type: "image/png".into(),
+        base64: String::new(),
+        size_kb: 42,
+    });
+    check_el(
+        "feed-composer",
+        (900.0, 560.0),
         views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
     );
 }

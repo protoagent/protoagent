@@ -25,6 +25,26 @@ pub enum TermMsg {
     SendRaw(SessionKey, Vec<u8>),
     /// the feed's input line changed
     FeedDraft(SessionKey, String),
+    /// an action on the feed's multiline composer editor
+    FeedEditorAction(SessionKey, iced::widget::text_editor::Action),
+    /// move selection in the `/` or `@` completion popup (`-1` up, `+1` down)
+    FeedCompleteMove(SessionKey, i32),
+    /// accept a completion item (replaces the active `/prefix` or `@prefix` token)
+    FeedCompletePick(SessionKey, String),
+    /// dismiss the active completion popup until the query changes
+    FeedCompleteDismiss(SessionKey),
+    /// insert `/` or `@` from the composer toolbar buttons
+    FeedInsertPrefix(SessionKey, char),
+    /// project file list loaded for `@file` completion
+    FeedFilesLoaded(SessionKey, Vec<String>),
+    /// copy code block or diff text to clipboard
+    FeedCopy(String),
+    /// remove an attached clipboard image from the composer by index
+    FeedRemoveAttachment(SessionKey, usize),
+    /// step through previously sent prompts (`-1` older, `+1` newer)
+    FeedHistory(SessionKey, i32),
+    /// cycle permission mode (`Shift+Tab`: default → acceptEdits → plan [→ auto])
+    FeedCycleMode(SessionKey),
     /// the feed's input line goes to the agent as its next message
     FeedSend(SessionKey),
     /// a permission question answered from the feed: request id, the CLI's answer object
@@ -65,6 +85,9 @@ impl TermMsg {
     fn feed_input(&self) -> Option<&SessionKey> {
         match self {
             TermMsg::FeedDraft(s, _)
+            | TermMsg::FeedEditorAction(s, _)
+            | TermMsg::FeedCompletePick(s, _)
+            | TermMsg::FeedInsertPrefix(s, _)
             | TermMsg::FeedSend(s)
             | TermMsg::FeedAnswer(s, ..)
             | TermMsg::FeedDenyWith(s, _)
@@ -92,13 +115,45 @@ impl App {
             self.ws.pin(&k);
         }
         if let Some(k) = raw_to.filter(|k| self.shows_feed(k)) {
-            // the app's paste chord never reaches the input line: the clipboard text goes
-            // into the draft instead
-            if matches!(msg, TermMsg::Paste | TermMsg::CtrlV) {
-                let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
-                if let (Some(t), Ok(text)) = (self.ws.terms.get_mut(&k), text) {
-                    t.draft.push_str(&text);
+            match msg {
+                TermMsg::Paste | TermMsg::CtrlV => {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        if let Ok(text) = cb.get_text() {
+                            if let Some(t) = self.ws.terms.get_mut(&k) {
+                                t.draft_editor
+                                    .perform(iced::widget::text_editor::Action::Edit(
+                                        iced::widget::text_editor::Edit::Paste(
+                                            std::sync::Arc::new(text),
+                                        ),
+                                    ));
+                                t.draft = t.draft_editor.text();
+                            }
+                        } else if let Ok(img) = cb.get_image() {
+                            if let (Some(t), Ok(att)) =
+                                (self.ws.terms.get_mut(&k), encode_clipboard_png(&img))
+                            {
+                                t.attachments.push(att);
+                            }
+                        }
+                    }
                 }
+                TermMsg::FileDropped(path) => {
+                    if let Some(t) = self.ws.terms.get_mut(&k) {
+                        let rel = path
+                            .strip_prefix(&t.project.path)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                        let mut text = t.draft_editor.text();
+                        if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                            text.push(' ');
+                        }
+                        text.push('@');
+                        text.push_str(&rel);
+                        text.push(' ');
+                        t.set_draft(&text);
+                    }
+                }
+                _ => {}
             }
             return Task::none();
         }
@@ -106,9 +161,162 @@ impl App {
             TermMsg::Output(_) => Task::none(),
             TermMsg::FeedDraft(session, s) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
-                    t.draft = s;
+                    t.set_draft(&s);
                 }
                 Task::none()
+            }
+            TermMsg::FeedEditorAction(session, action) => {
+                let mut tasks = Vec::new();
+                let (want_models, want_files, project_path) = {
+                    let Some(t) = self.ws.terms.get_mut(&session) else {
+                        return Task::none();
+                    };
+                    let prev = t.draft.clone();
+                    t.draft_editor.perform(action);
+                    let cur = t.draft_editor.text();
+                    if cur != prev {
+                        t.draft = cur;
+                        t.complete_idx = 0;
+                        t.complete_dismissed = None;
+                    }
+                    let q = crate::views::feed::composer::active_query(&t.draft_editor);
+                    let wm = matches!(q, Some(crate::views::feed::composer::Query::Slash { .. }))
+                        && t.models.is_empty()
+                        && t.commands.is_empty();
+                    let wf = matches!(q, Some(crate::views::feed::composer::Query::File { .. }))
+                        && !t.files_loaded;
+                    if wf {
+                        t.files_loaded = true;
+                    }
+                    (wm, wf, t.project.path.clone())
+                };
+                if want_models {
+                    tasks.push(self.handle_term(TermMsg::FeedModels(session.clone())));
+                }
+                if want_files && session.node.is_local() {
+                    tasks.push(load_project_files(session, project_path));
+                }
+                Task::batch(tasks)
+            }
+            TermMsg::FeedCompleteMove(session, delta) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    let count = crate::views::feed::composer::candidate_count(t);
+                    if count > 0 {
+                        let cur = t.complete_idx.min(count - 1) as isize;
+                        let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                        t.complete_idx = next;
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedCompletePick(session, replacement) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    crate::views::feed::composer::apply_completion(t, &replacement);
+                }
+                Task::none()
+            }
+            TermMsg::FeedCompleteDismiss(session) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.complete_dismissed =
+                        crate::views::feed::composer::active_query(&t.draft_editor)
+                            .map(|q| q.raw_key());
+                }
+                Task::none()
+            }
+            TermMsg::FeedInsertPrefix(session, ch) => {
+                let mut tasks = Vec::new();
+                let (want_models, want_files, project_path) = {
+                    let Some(t) = self.ws.terms.get_mut(&session) else {
+                        return Task::none();
+                    };
+                    let mut text = t.draft_editor.text();
+                    if matches!(ch, '/' | '@')
+                        && !text.is_empty()
+                        && !text.ends_with('\n')
+                        && !text.ends_with(' ')
+                    {
+                        text.push(' ');
+                    }
+                    text.push(ch);
+                    t.set_draft(&text);
+                    t.complete_idx = 0;
+                    t.complete_dismissed = None;
+                    let wm = ch == '/' && t.models.is_empty() && t.commands.is_empty();
+                    let wf = ch == '@' && !t.files_loaded;
+                    if wf {
+                        t.files_loaded = true;
+                    }
+                    (wm, wf, t.project.path.clone())
+                };
+                if want_models {
+                    tasks.push(self.handle_term(TermMsg::FeedModels(session.clone())));
+                }
+                if want_files && session.node.is_local() {
+                    tasks.push(load_project_files(session, project_path));
+                }
+                Task::batch(tasks)
+            }
+            TermMsg::FeedFilesLoaded(session, files) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.files = files;
+                }
+                Task::none()
+            }
+            TermMsg::FeedCopy(text) => {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(text);
+                }
+                Task::none()
+            }
+            TermMsg::FeedRemoveAttachment(session, idx) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if idx < t.attachments.len() {
+                        t.attachments.remove(idx);
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedHistory(session, delta) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if t.history.is_empty() {
+                        return Task::none();
+                    }
+                    let next = match (t.history_idx, delta < 0) {
+                        (None, true) => Some(t.history.len() - 1),
+                        (None, false) => None,
+                        (Some(i), true) => Some(i.saturating_sub(1)),
+                        (Some(i), false) if i + 1 < t.history.len() => Some(i + 1),
+                        (Some(_), false) => None,
+                    };
+                    t.history_idx = next;
+                    match next {
+                        Some(i) => {
+                            let h = t.history[i].clone();
+                            t.set_draft(&h);
+                        }
+                        None => t.set_draft(""),
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedCycleMode(session) => {
+                let Some(t) = self.ws.terms.get(&session) else {
+                    return Task::none();
+                };
+                let feed_mode = t
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .feed
+                    .lock()
+                    .unwrap()
+                    .feed()
+                    .permission_mode
+                    .clone();
+                let cur = t.mode.as_deref().unwrap_or(&feed_mode);
+                let next = crate::views::feed::composer::next_mode(cur, t.supports_auto_mode);
+                let r = serde_json::json!({"subtype": "set_permission_mode", "mode": next});
+                control(session, r, TermMsg::FeedControlled)
             }
             TermMsg::FeedSend(session) => {
                 // each agent reads its own message line (`AgentKind::headless_user_message`)
@@ -120,15 +328,31 @@ impl App {
                 let Some(t) = self.ws.terms.get_mut(&session) else {
                     return Task::none();
                 };
-                let text = std::mem::take(&mut t.draft);
-                if !text.trim().is_empty() {
+                let text = t.take_draft();
+                let attachments = std::mem::take(&mut t.attachments);
+                t.history_idx = None;
+                if !text.trim().is_empty() || !attachments.is_empty() {
+                    if !text.trim().is_empty()
+                        && t.history.last().map(String::as_str) != Some(text.as_str())
+                    {
+                        t.history.push(text.clone());
+                    }
                     let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
                     let f = feed.lock().unwrap();
                     t.queued
                         .retain(|(q, at)| !crate::views::feed::echoed(&f.feed().items, q, *at));
-                    t.queued.push((text.clone(), f.feed().items.len()));
+                    let queued_label = if text.trim().is_empty() {
+                        format!("[{} image(s)]", attachments.len())
+                    } else {
+                        text.clone()
+                    };
+                    t.queued.push((queued_label, f.feed().items.len()));
                     drop(f);
-                    let line = kind.headless_user_message(&text);
+                    let imgs: Vec<(String, String)> = attachments
+                        .into_iter()
+                        .map(|a| (a.media_type, a.base64))
+                        .collect();
+                    let line = kind.headless_user_message_with_images(&text, &imgs);
                     term_cmd(&session, TermCmd::Send(line.into_bytes()));
                 }
                 Task::none()
@@ -176,6 +400,15 @@ impl App {
                     Ok(v) => {
                         if let Some(t) = self.ws.terms.get_mut(&session) {
                             t.models = crate::views::feed::models(&v);
+                            t.supports_auto_mode = v["models"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|m| m["supportsAutoMode"].as_bool().unwrap_or(false));
+                            let cmds = crate::views::feed::commands(&v);
+                            if !cmds.is_empty() {
+                                t.commands = cmds;
+                            }
                         }
                     }
                     Err(e) => self.push_event(&format!("error: models: {e}"), Some(session)),
@@ -300,7 +533,7 @@ impl App {
                 let Some(t) = self.ws.terms.get_mut(&session) else {
                     return Task::none();
                 };
-                let message = std::mem::take(&mut t.draft);
+                let message = t.take_draft();
                 let answer = protoagent_core::feed::Answer::deny(&message);
                 self.handle_term(TermMsg::FeedAnswer(session, request_id, answer))
             }
@@ -353,6 +586,7 @@ impl App {
             }
             TermMsg::Widget(session, m) => self.on_term_widget(session, m),
             TermMsg::Conn(session, c) => {
+                let mut auto_init = false;
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
@@ -360,7 +594,23 @@ impl App {
                         self.push_event(&text, Some(session));
                         return Task::none();
                     }
+                    if matches!(c, Conn::Connected) && !t.init_requested {
+                        auto_init = true;
+                    }
                     t.conn = c;
+                }
+                if auto_init && self.shows_feed(&session) {
+                    let supports_ctrl = self.find(&session).is_some_and(|(_, a)| {
+                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                            .caps()
+                            .control_requests
+                    });
+                    if supports_ctrl {
+                        if let Some(t) = self.ws.terms.get_mut(&session) {
+                            t.init_requested = true;
+                        }
+                        return self.handle_term(TermMsg::FeedModels(session));
+                    }
                 }
                 Task::none()
             }
@@ -540,14 +790,142 @@ fn control(
     )
 }
 
+/// Lists up to 500 project-relative file paths for `@file` completion in the headless composer.
+fn load_project_files(session: SessionKey, project_path: String) -> Task<Msg> {
+    perform(
+        move || list_files(&project_path),
+        move |files| Msg::Term(TermMsg::FeedFilesLoaded(session, files)),
+    )
+}
+
+fn list_files(root: &str) -> Vec<String> {
+    const LIMIT: usize = 500;
+    if let Ok(out) = std::process::Command::new("git")
+        .args([
+            "-C",
+            root,
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut files: Vec<String> = s
+                .lines()
+                .filter(|l| !l.is_empty())
+                .take(LIMIT)
+                .map(str::to_string)
+                .collect();
+            files.sort();
+            return files;
+        }
+    }
+    let mut files = Vec::new();
+    let base = std::path::Path::new(root);
+    walk_dir(base, base, 0, LIMIT, &mut files);
+    files.sort();
+    files
+}
+
+fn walk_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    limit: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 6 || out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(
+            name.as_ref(),
+            ".git" | "target" | "node_modules" | ".next" | "dist" | "build"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            walk_dir(root, &path, depth + 1, limit, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// Encode an RGBA clipboard image as PNG + base64 for an Anthropic multimodal message block.
+fn encode_clipboard_png(
+    img: &arboard::ImageData,
+) -> anyhow::Result<crate::workspace::AttachedImage> {
+    let mut data = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut data, img.width as u32, img.height as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&img.bytes)?;
+    }
+    let size_kb = data.len().div_ceil(1024);
+    Ok(crate::workspace::AttachedImage {
+        label: format!("{}×{} PNG", img.width, img.height),
+        media_type: "image/png".to_string(),
+        base64: base64_encode(&data),
+        size_kb,
+    })
+}
+
+/// Standard RFC 4648 base64 encoding without adding an extra crate dependency.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::quote_path;
+    use super::{base64_encode, quote_path};
 
     #[test]
     fn quote_path_wraps_only_when_needed() {
         assert_eq!(quote_path("/a/b.png"), "/a/b.png");
         assert_eq!(quote_path("/a b/c.png"), "'/a b/c.png'");
         assert_eq!(quote_path("/it's"), "'/it'\\''s'");
+    }
+
+    #[test]
+    fn base64_encodes_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 }

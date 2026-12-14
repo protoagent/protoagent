@@ -17,15 +17,37 @@ pub struct TermScreen {
     pub session: SessionKey,
     pub shared: Arc<Mutex<TermShared>>,
     pub conn: Conn,
-    /// the next message of a headless session's feed, as typed
+    /// the next message of a headless session's feed, as typed (kept in sync with `draft_editor`)
     pub draft: String,
+    /// multiline composer content for a headless session's feed
+    pub draft_editor: iced::widget::text_editor::Content,
     /// permission questions answered from this pane, by request id
     pub answered: std::collections::HashSet<String>,
-    /// tool calls opened or closed by hand in the feed, by tool use id
+    /// tool calls and thinking blocks opened or closed by hand in the feed, by id
     pub toggled: std::collections::HashSet<String>,
     /// the models the headless agent offers (its `initialize` reply), asked when the picker
     /// first opens
     pub models: Vec<ModelOpt>,
+    /// slash commands reported by `initialize`, with descriptions and argument hints
+    pub commands: Vec<SlashCmd>,
+    /// cached project-relative file paths for `@file` mentions in the feed composer
+    pub files: Vec<String>,
+    /// whether project files have already been requested for `@` completion
+    pub files_loaded: bool,
+    /// selected row index in the active `/` or `@` completion popup
+    pub complete_idx: usize,
+    /// completion query dismissed with Escape (stays hidden until the query changes)
+    pub complete_dismissed: Option<String>,
+    /// whether `initialize` has already been requested for this headless pane
+    pub init_requested: bool,
+    /// whether the active model catalog advertises `auto` permission mode
+    pub supports_auto_mode: bool,
+    /// previously sent prompts in this pane, for `↑`/`↓` recall in the composer
+    pub history: Vec<String>,
+    /// current cursor into `history` (`None` = typing a fresh draft)
+    pub history_idx: Option<usize>,
+    /// clipboard images attached to the next headless message
+    pub attachments: Vec<AttachedImage>,
     /// the model and permission mode set from this pane, until the next turn reports them
     pub model: Option<String>,
     pub mode: Option<String>,
@@ -57,6 +79,23 @@ impl std::fmt::Display for ModelOpt {
     }
 }
 
+/// A slash command offered in the headless feed's `/` completion menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCmd {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: String,
+}
+
+/// An image pasted into the headless composer, ready to send as an Anthropic image block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedImage {
+    pub label: String,
+    pub media_type: String,
+    pub base64: String,
+    pub size_kb: usize,
+}
+
 impl TermScreen {
     pub fn new(project: ProjectKey, session: SessionKey) -> Self {
         Self {
@@ -65,9 +104,20 @@ impl TermScreen {
             shared: Arc::new(Mutex::new(TermShared::new(80, 24))),
             conn: Conn::Connecting,
             draft: String::new(),
+            draft_editor: iced::widget::text_editor::Content::new(),
             answered: Default::default(),
             toggled: Default::default(),
             models: Vec::new(),
+            commands: Vec::new(),
+            files: Vec::new(),
+            files_loaded: false,
+            complete_idx: 0,
+            complete_dismissed: None,
+            init_requested: false,
+            supports_auto_mode: false,
+            history: Vec::new(),
+            history_idx: None,
+            attachments: Vec::new(),
             model: None,
             mode: None,
             queued: Vec::new(),
@@ -76,6 +126,32 @@ impl TermScreen {
             stopping: false,
             picks: HashMap::new(),
         }
+    }
+
+    /// Replace the composer draft in both the editor buffer and the plain mirror.
+    pub fn set_draft(&mut self, text: &str) {
+        self.draft = text.to_string();
+        self.draft_editor = iced::widget::text_editor::Content::with_text(text);
+        // Move cursor to the end of the inserted text.
+        self.draft_editor
+            .perform(iced::widget::text_editor::Action::Move(
+                iced::widget::text_editor::Motion::DocumentEnd,
+            ));
+    }
+
+    /// Take the composer draft text and clear the editor.
+    pub fn take_draft(&mut self) -> String {
+        let editor_text = self.draft_editor.text();
+        let text = if editor_text.trim().is_empty() && !self.draft.trim().is_empty() {
+            std::mem::take(&mut self.draft)
+        } else {
+            self.draft.clear();
+            editor_text
+        };
+        self.draft_editor = iced::widget::text_editor::Content::new();
+        self.complete_idx = 0;
+        self.complete_dismissed = None;
+        text
     }
 }
 

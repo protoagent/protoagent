@@ -83,6 +83,25 @@ pub const GH_LINK: Color = color(0x44, 0x93, 0xf8);
 // ——— B4: diff, muted so it never reads as a state ———
 pub const POS: Color = color(0x6c, 0xc5, 0x96);
 pub const NEG: Color = color(0xd9, 0x9a, 0x9a);
+/// Diff row and gutter background tints, only inside the headless feed diff view.
+pub const DIFF_POS_BG: Color = rgba(0x3f, 0xb9, 0x50, 0.11);
+pub const DIFF_POS_GUTTER: Color = rgba(0x3f, 0xb9, 0x50, 0.20);
+pub const DIFF_POS_WORD: Color = rgba(0x3f, 0xb9, 0x50, 0.28);
+pub const DIFF_NEG_BG: Color = rgba(0xf8, 0x51, 0x49, 0.11);
+pub const DIFF_NEG_GUTTER: Color = rgba(0xf8, 0x51, 0x49, 0.20);
+pub const DIFF_NEG_WORD: Color = rgba(0xf8, 0x51, 0x49, 0.28);
+pub const DIFF_HUNK_BG: Color = rgba(0x70, 0xb8, 0xff, 0.08);
+
+// ——— Headless feed syntax & command highlighting, only inside views/feed/* (SYSTEM.md §1) ———
+pub const SYN_KW: Color = color(0xc7, 0x92, 0xea);
+pub const SYN_FN: Color = color(0x82, 0xaa, 0xff);
+pub const SYN_STR: Color = color(0xa5, 0xd6, 0xa7);
+pub const SYN_NUM: Color = color(0xf0, 0xb8, 0x75);
+pub const SYN_TYPE: Color = color(0x7e, 0xc8, 0xc8);
+pub const SYN_COMMENT: Color = color(0x74, 0x78, 0x86);
+pub const SYN_OP: Color = color(0x9a, 0x9e, 0xab);
+pub const SYN_CMD_BG: Color = rgba(0xc7, 0x92, 0xea, 0.14);
+pub const SYN_FILE_BG: Color = rgba(0x82, 0xaa, 0xff, 0.14);
 
 // ——— Agent brand accents, only for agent glyphs in components/primitives.rs (SYSTEM.md §1) ———
 pub const AGENT_CLAUDE: Color = color(0xe0, 0x84, 0x63);
@@ -172,11 +191,15 @@ const fn white(a: f32) -> Color {
 }
 
 const fn color(r: u8, g: u8, b: u8) -> Color {
+    rgba(r, g, b, 1.0)
+}
+
+const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color {
         r: r as f32 / 255.0,
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
-        a: 1.0,
+        a,
     }
 }
 
@@ -292,7 +315,7 @@ mod tests {
         ),
         ("termw/widget.rs", "RUN", "terminal link underline"),
         (
-            "views/feed.rs",
+            "views/feed/markdown.rs",
             "RUN",
             "Markdown link, as the terminal link underline",
         ),
@@ -310,6 +333,13 @@ mod tests {
     ];
     const STATE_OWNERS: &[&str] = &["components/state.rs", "components/blocks.rs"];
     const GH_OWNERS: &[&str] = &["components/pr.rs"];
+    const SYN_OWNERS: &[&str] = &[
+        "views/feed/mod.rs",
+        "views/feed/markdown.rs",
+        "views/feed/highlight.rs",
+        "views/feed/diff.rs",
+        "views/feed/composer.rs",
+    ];
     /// `--ok` ● (system healthy): the header, and since M6 the node marks of NodeHeader,
     /// Step and the node screen (FLEET-DESIGN.md § Компоненты), all through `state::node_mark`.
     const OK_MARK_OWNERS: &[&str] = &[
@@ -424,6 +454,8 @@ mod tests {
                     !STATE_OWNERS.contains(&rel)
                 } else if w.starts_with("GH_") {
                     !GH_OWNERS.contains(&rel)
+                } else if w.starts_with("SYN_") || w.starts_with("DIFF_") {
+                    !SYN_OWNERS.contains(&rel)
                 } else {
                     qualified.contains(&w)
                         && (REMOVED.contains(&w)
@@ -516,6 +548,11 @@ mod tests {
             ("project.rs", include_str!("views/project.rs")),
             ("rail.rs", include_str!("views/rail.rs")),
             ("terminal.rs", include_str!("views/terminal.rs")),
+            ("feed/mod.rs", include_str!("views/feed/mod.rs")),
+            ("feed/markdown.rs", include_str!("views/feed/markdown.rs")),
+            ("feed/diff.rs", include_str!("views/feed/diff.rs")),
+            ("feed/highlight.rs", include_str!("views/feed/highlight.rs")),
+            ("feed/composer.rs", include_str!("views/feed/composer.rs")),
             ("../modal.rs", include_str!("modal.rs")),
             ("../modal/launch.rs", include_str!("modal/launch.rs")),
             ("../modal/project.rs", include_str!("modal/project.rs")),

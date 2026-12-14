@@ -33,6 +33,8 @@ regex = { workspace = true }
 arboard = "3"
 # clipboard images go to the agent as PNG files; already in the tree through iced
 png = "0.17"
+# GFM Markdown (with real tables) for the headless feed; already in the tree through iced
+pulldown-cmark = { version = "0.12", default-features = false }
 tokio = { version = "1", features = ["io-util", "net", "time", "rt-multi-thread", "macros", "sync"] }
 
 # NSOpenPanel for "Open folder": a Mac has no zenity. Linux keeps zenity until it can be

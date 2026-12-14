@@ -1,0 +1,784 @@
+//! VS Code-style multiline composer for the headless feed (Variant C: Claude Accent):
+//! - Live `/slash-command` and `@file` highlighting inside `text_editor`
+//! - Floating autocomplete popover for `/` commands (from `initialize` + `system/init` + built-ins)
+//!   and `@` project files, with keyboard navigation (`↑`/`↓`/`Tab`/`Enter`/`Esc`)
+//! - Attached clipboard image chips, prompt history (`↑`/`↓`), `Shift+Tab` mode cycling
+//! - Integrated bottom toolbar: permission mode, model, `/` & `@` triggers, context meter,
+//!   and Stop (`■`) / warm terracotta Send (`↑`) controls.
+
+use super::diff::split_path;
+use super::highlight::{composer_format, ComposerHighlighter};
+use crate::views::El;
+use crate::workspace::{ModelOpt, SlashCmd, TermScreen};
+use crate::{Msg, TermMsg};
+use iced::keyboard::{self, key};
+use iced::widget::text_editor::{self, Binding, KeyPress};
+use iced::widget::{
+    button, container, mouse_area, pick_list, row, space, text_editor as editor_widget, Column, Row,
+};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use protoagent_ui_lib::components::{
+    edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE_CODE,
+    ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_STOP,
+};
+use protoagent_ui_lib::theme::{
+    AGENT_CLAUDE, BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI,
+    OVERLAY, PICKED, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2, SP3, SP_S,
+    SP_XS, SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
+};
+use serde_json::json;
+
+/// Base permission modes the picker offers; `auto` is added when the model catalog supports it.
+const BASE_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+/// Built-in slash commands always available as fallback before `initialize` responds.
+const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "compact",
+        "Compact conversation context to free tokens",
+        "[focus]",
+    ),
+    ("clear", "Clear conversation history and start fresh", ""),
+    ("plan", "Switch to plan mode for read-only analysis", ""),
+    (
+        "review",
+        "Review current changes or a pull request",
+        "[target]",
+    ),
+    (
+        "model",
+        "Switch the active model for this session",
+        "[name]",
+    ),
+    ("cost", "Show token usage and session cost breakdown", ""),
+    ("context", "Inspect current context window usage", ""),
+    ("help", "Show available slash commands and shortcuts", ""),
+];
+
+/// Max completion candidates shown in the floating popover.
+const MAX_POPUP_ITEMS: usize = 7;
+
+/// Next permission mode in the `Shift+Tab` cycle.
+pub(crate) fn next_mode(current: &str, supports_auto: bool) -> &'static str {
+    let modes: &[&str] = if supports_auto {
+        &["default", "acceptEdits", "plan", "auto"]
+    } else {
+        &BASE_MODES
+    };
+    let idx = modes.iter().position(|m| *m == current).unwrap_or(0);
+    modes[(idx + 1) % modes.len()]
+}
+
+/// An active `/command` or `@file` completion token at the composer cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Query {
+    Slash {
+        line: usize,
+        start: usize,
+        end: usize,
+        prefix: String,
+    },
+    File {
+        line: usize,
+        start: usize,
+        end: usize,
+        prefix: String,
+    },
+}
+
+impl Query {
+    pub(crate) fn raw_key(&self) -> String {
+        match self {
+            Self::Slash { prefix, .. } => format!("/{prefix}"),
+            Self::File { prefix, .. } => format!("@{prefix}"),
+        }
+    }
+}
+
+/// Detect whether the cursor sits at the end of a `/prefix` or `@prefix` token.
+pub(crate) fn active_query(content: &text_editor::Content) -> Option<Query> {
+    let cursor = content.cursor();
+    let line_idx = cursor.position.line;
+    let col = cursor.position.column;
+    let line = content.line(line_idx)?;
+    let line_str = line.text;
+    let end = col.min(line_str.len());
+    if !line_str.is_char_boundary(end) {
+        return None;
+    }
+    let before = &line_str[..end];
+    let token_start = before.rfind(char::is_whitespace).map_or(0, |i| {
+        i + before[i..].chars().next().map_or(1, char::len_utf8)
+    });
+    let token = &before[token_start..];
+    if let Some(rest) = token.strip_prefix('/') {
+        if !rest.contains('/') {
+            return Some(Query::Slash {
+                line: line_idx,
+                start: token_start,
+                end,
+                prefix: rest.to_string(),
+            });
+        }
+    } else if let Some(rest) = token.strip_prefix('@') {
+        return Some(Query::File {
+            line: line_idx,
+            start: token_start,
+            end,
+            prefix: rest.to_string(),
+        });
+    }
+    None
+}
+
+/// A rendered item inside the completion popover.
+#[derive(Debug, Clone)]
+enum Candidate {
+    Command(SlashCmd),
+    File(String),
+}
+
+impl Candidate {
+    fn replacement(&self) -> String {
+        match self {
+            Self::Command(c) => format!("/{} ", c.name),
+            Self::File(path) => format!("@{path} "),
+        }
+    }
+}
+
+/// Build the merged, filtered list of completion candidates for `pane`.
+fn candidates(pane: &TermScreen, feed_cmds: &[String], query: &Query) -> Vec<Candidate> {
+    match query {
+        Query::Slash { prefix, .. } => {
+            let needle = prefix.to_ascii_lowercase();
+            let mut merged: Vec<SlashCmd> = pane.commands.clone();
+            for name in feed_cmds {
+                if !merged.iter().any(|c| c.name == *name) {
+                    let desc = BUILTIN_COMMANDS
+                        .iter()
+                        .find(|(n, ..)| *n == name.as_str())
+                        .map_or("", |(_, d, _)| *d);
+                    let hint = BUILTIN_COMMANDS
+                        .iter()
+                        .find(|(n, ..)| *n == name.as_str())
+                        .map_or("", |(_, _, h)| *h);
+                    merged.push(SlashCmd {
+                        name: name.clone(),
+                        description: desc.to_string(),
+                        argument_hint: hint.to_string(),
+                    });
+                }
+            }
+            for (name, desc, hint) in BUILTIN_COMMANDS {
+                if !merged.iter().any(|c| c.name == *name) {
+                    merged.push(SlashCmd {
+                        name: (*name).to_string(),
+                        description: (*desc).to_string(),
+                        argument_hint: (*hint).to_string(),
+                    });
+                }
+            }
+            let mut filtered: Vec<SlashCmd> = merged
+                .into_iter()
+                .filter(|c| {
+                    needle.is_empty()
+                        || c.name.to_ascii_lowercase().contains(&needle)
+                        || c.description.to_ascii_lowercase().contains(&needle)
+                })
+                .collect();
+            filtered.sort_by_key(|c| {
+                let low = c.name.to_ascii_lowercase();
+                (!low.starts_with(&needle), low)
+            });
+            filtered
+                .into_iter()
+                .take(MAX_POPUP_ITEMS)
+                .map(Candidate::Command)
+                .collect()
+        }
+        Query::File { prefix, .. } => {
+            let needle = prefix.to_ascii_lowercase();
+            let mut matched: Vec<String> = pane
+                .files
+                .iter()
+                .filter(|f| needle.is_empty() || f.to_ascii_lowercase().contains(&needle))
+                .cloned()
+                .collect();
+            matched.sort_by_key(|f| {
+                let (_, name) = split_path(f);
+                let name_low = name.to_ascii_lowercase();
+                (
+                    !name_low.starts_with(&needle),
+                    !name_low.contains(&needle),
+                    f.len(),
+                )
+            });
+            matched
+                .into_iter()
+                .take(MAX_POPUP_ITEMS)
+                .map(Candidate::File)
+                .collect()
+        }
+    }
+}
+
+/// Number of currently visible completion items for keyboard wrapping (`FeedCompleteMove`).
+pub(crate) fn candidate_count(pane: &TermScreen) -> usize {
+    let Some(q) = active_query(&pane.draft_editor) else {
+        return 0;
+    };
+    if pane.complete_dismissed.as_deref() == Some(q.raw_key().as_str()) {
+        return 0;
+    }
+    let feed_cmds = pane
+        .shared
+        .lock()
+        .unwrap()
+        .feed
+        .lock()
+        .unwrap()
+        .feed()
+        .slash_commands
+        .clone();
+    candidates(pane, &feed_cmds, &q).len()
+}
+
+/// Replace the active `/prefix` or `@prefix` token in `pane.draft_editor` with `replacement`.
+pub(crate) fn apply_completion(pane: &mut TermScreen, replacement: &str) {
+    let Some(q) = active_query(&pane.draft_editor) else {
+        return;
+    };
+    let (target_line, start, end) = match q {
+        Query::Slash {
+            line, start, end, ..
+        }
+        | Query::File {
+            line, start, end, ..
+        } => (line, start, end),
+    };
+    let mut lines: Vec<String> = pane
+        .draft_editor
+        .lines()
+        .map(|l| l.text.to_string())
+        .collect();
+    if let Some(l) = lines.get_mut(target_line) {
+        if start <= end && end <= l.len() {
+            l.replace_range(start..end, replacement);
+        }
+    }
+    let joined = lines.join("\n");
+    pane.set_draft(&joined);
+    pane.complete_idx = 0;
+    pane.complete_dismissed = None;
+}
+
+/// Render the floating completion popup + VS Code-style multiline composer dock.
+pub(crate) fn composer<'a>(
+    pane: &'a TermScreen,
+    (model, mode, used, window): (String, String, u64, u64),
+    feed_cmds: &[String],
+    busy: bool,
+    controls: bool,
+) -> El<'a> {
+    let key = &pane.session;
+    let query = active_query(&pane.draft_editor)
+        .filter(|q| pane.complete_dismissed.as_deref() != Some(q.raw_key().as_str()));
+    let items: Vec<Candidate> = query
+        .as_ref()
+        .map(|q| candidates(pane, feed_cmds, q))
+        .unwrap_or_default();
+    let popup_open = !items.is_empty();
+    let selected_idx = if popup_open {
+        pane.complete_idx.min(items.len() - 1)
+    } else {
+        0
+    };
+    let selected_replacement = popup_open.then(|| items[selected_idx].replacement());
+    let can_history =
+        !pane.history.is_empty() && (pane.draft.is_empty() || pane.history_idx.is_some());
+
+    let k_bind = key.clone();
+    let editor =
+        editor_widget(&pane.draft_editor)
+            .placeholder("Message Claude…  Type / for commands, @ for files")
+            .font(SANS)
+            .size(T_BODY)
+            .padding(Padding::from([SP2, SP3]))
+            .height(Length::Shrink)
+            .min_height(46.0)
+            .max_height(180.0)
+            .on_action({
+                let k = key.clone();
+                move |a| Msg::Term(TermMsg::FeedEditorAction(k.clone(), a))
+            })
+            .highlight_with::<ComposerHighlighter>((), composer_format)
+            .key_binding(move |kp: KeyPress| {
+                let named = match kp.key.as_ref() {
+                    keyboard::Key::Named(n) => Some(n),
+                    _ => None,
+                };
+                if popup_open {
+                    match named {
+                        Some(key::Named::ArrowUp) => {
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedCompleteMove(
+                                k_bind.clone(),
+                                -1,
+                            ))));
+                        }
+                        Some(key::Named::ArrowDown) => {
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedCompleteMove(
+                                k_bind.clone(),
+                                1,
+                            ))));
+                        }
+                        Some(key::Named::Tab) => {
+                            if let Some(rep) = &selected_replacement {
+                                return Some(Binding::Custom(Msg::Term(
+                                    TermMsg::FeedCompletePick(k_bind.clone(), rep.clone()),
+                                )));
+                            }
+                        }
+                        Some(key::Named::Enter) if !kp.modifiers.shift() => {
+                            if let Some(rep) = &selected_replacement {
+                                return Some(Binding::Custom(Msg::Term(
+                                    TermMsg::FeedCompletePick(k_bind.clone(), rep.clone()),
+                                )));
+                            }
+                        }
+                        Some(key::Named::Escape) => {
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedCompleteDismiss(
+                                k_bind.clone(),
+                            ))));
+                        }
+                        _ => {}
+                    }
+                } else if can_history && kp.modifiers.is_empty() {
+                    match named {
+                        Some(key::Named::ArrowUp) => {
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
+                                k_bind.clone(),
+                                -1,
+                            ))));
+                        }
+                        Some(key::Named::ArrowDown) => {
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
+                                k_bind.clone(),
+                                1,
+                            ))));
+                        }
+                        _ => {}
+                    }
+                }
+                if named == Some(key::Named::Enter) && !kp.modifiers.shift() {
+                    return Some(Binding::Custom(Msg::Term(TermMsg::FeedSend(
+                        k_bind.clone(),
+                    ))));
+                }
+                Binding::from_key_press(kp)
+            })
+            .style(|_, _| text_editor::Style {
+                background: Color::TRANSPARENT.into(),
+                border: Border::default(),
+                placeholder: FG_3,
+                value: FG,
+                selection: PICKED,
+            });
+
+    let current_model = pane.model.clone().unwrap_or(model);
+    let selected_model = (pane.models.iter())
+        .find(|m| m.resolved == current_model || m.value == current_model)
+        .cloned()
+        .or_else(|| {
+            (!current_model.is_empty()).then(|| ModelOpt {
+                value: current_model.clone(),
+                resolved: current_model.clone(),
+                label: short_model(&current_model),
+            })
+        });
+    let set_model = {
+        let key = key.clone();
+        move |m: ModelOpt| {
+            let r = json!({"subtype": "set_model", "model": m.value});
+            Msg::Term(TermMsg::FeedControl(key.clone(), r))
+        }
+    };
+    let model_opts = if pane.models.is_empty() {
+        selected_model.iter().cloned().collect()
+    } else {
+        pane.models.clone()
+    };
+    let model_picker = pick_list(model_opts, selected_model, set_model)
+        .placeholder("model")
+        .on_open(Msg::Term(TermMsg::FeedModels(key.clone())))
+        .width(Length::Shrink)
+        .text_size(T_CAP)
+        .padding([3.0, SP2])
+        .style(|_, s| subtle_picker_style(s));
+
+    let cur_mode = pane.mode.clone().unwrap_or(mode);
+    let set_mode = {
+        let key = key.clone();
+        move |m: String| {
+            let r = json!({"subtype": "set_permission_mode", "mode": m});
+            Msg::Term(TermMsg::FeedControl(key.clone(), r))
+        }
+    };
+    let mut mode_opts: Vec<String> = BASE_MODES.map(String::from).to_vec();
+    if pane.supports_auto_mode || cur_mode == "auto" {
+        mode_opts.push("auto".to_string());
+    }
+    let mode_picker = row![
+        icon(ICON_SHIELD, 12.0, FG_3),
+        pick_list(
+            mode_opts,
+            Some(cur_mode).filter(|m| !m.is_empty()),
+            set_mode,
+        )
+        .placeholder("mode")
+        .width(Length::Shrink)
+        .text_size(T_CAP)
+        .padding([3.0, SP1 + SP_XS])
+        .style(|_, s| subtle_picker_style(s)),
+    ]
+    .spacing(SP_XS)
+    .align_y(Alignment::Center);
+
+    let slash_btn = icon_btn_s(
+        ICON_SLASH,
+        Kind::Quiet,
+        Msg::Term(TermMsg::FeedInsertPrefix(key.clone(), '/')),
+    );
+    let at_btn = icon_btn_s(
+        ICON_AT,
+        Kind::Quiet,
+        Msg::Term(TermMsg::FeedInsertPrefix(key.clone(), '@')),
+    );
+
+    let context_el: Option<El<'a>> = (window > 0).then(|| {
+        let pct = ((used * 100) / window).min(100);
+        let fill_w = (36.0 * (pct as f32 / 100.0)).max(if used > 0 { 3.0 } else { 0.0 });
+        let bar = container(
+            container(space::horizontal())
+                .width(fill_w)
+                .height(4)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(FG_2)),
+                    border: Border {
+                        radius: R_PILL.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        )
+        .width(36)
+        .height(4)
+        .style(|_| container::Style {
+            background: Some(Background::Color(LINE_2)),
+            border: Border {
+                radius: R_PILL.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        row![
+            bar,
+            t(
+                format!("{pct}% · {}/{}", super::tokens(used), super::tokens(window)),
+                T_CAP,
+                FG_3,
+            )
+        ]
+        .spacing(SP1 + SP_XS)
+        .align_y(Alignment::Center)
+        .into()
+    });
+
+    let has_payload = !pane.draft.trim().is_empty()
+        || !pane.draft_editor.text().trim().is_empty()
+        || !pane.attachments.is_empty();
+    let send_btn = send_button(key.clone(), has_payload);
+    let stop_btn = (busy && controls).then(|| stop_button(key.clone(), pane.stopping));
+
+    let mut toolbar = row![].spacing(SP1 + SP_XS).align_y(Alignment::Center);
+    if controls {
+        toolbar = toolbar.push(mode_picker).push(model_picker);
+    }
+    toolbar = toolbar
+        .push(slash_btn)
+        .push(at_btn)
+        .push(space::horizontal());
+    if let Some(ctx) = context_el {
+        toolbar = toolbar.push(ctx);
+    }
+    if let Some(stop) = stop_btn {
+        toolbar = toolbar.push(stop);
+    }
+    toolbar = toolbar.push(send_btn);
+
+    let toolbar = container(toolbar)
+        .padding(Padding {
+            top: SP1,
+            right: SP2,
+            bottom: SP2,
+            left: SP2,
+        })
+        .width(Length::Fill);
+
+    let mut card_col = Column::new().width(Length::Fill);
+    if !pane.attachments.is_empty() {
+        let mut chips = Row::new().spacing(SP1 + SP_XS).align_y(Alignment::Center);
+        for (idx, att) in pane.attachments.iter().enumerate() {
+            let chip = container(
+                row![
+                    icon(ICON_IMAGE, 12.0, SYN_FN),
+                    t(format!("{} · {} KB", att.label, att.size_kb), T_CAP, FG_2).font(MONO),
+                    icon_btn_s(
+                        ICON_CLOSE,
+                        Kind::Quiet,
+                        Msg::Term(TermMsg::FeedRemoveAttachment(key.clone(), idx)),
+                    ),
+                ]
+                .spacing(SP1)
+                .align_y(Alignment::Center),
+            )
+            .padding([SP_XS, SP2])
+            .style(|_| container::Style {
+                background: Some(Background::Color(OVERLAY)),
+                border: edge(LINE_2, R_S),
+                ..Default::default()
+            });
+            chips = chips.push(chip);
+        }
+        card_col = card_col.push(container(chips).padding(Padding {
+            top: SP2,
+            right: SP3,
+            bottom: 0.0,
+            left: SP3,
+        }));
+    }
+    card_col = card_col.push(editor).push(toolbar);
+
+    let card = container(card_col)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(RAISED)),
+            border: edge(DECOR, R_L),
+            shadow: Shadow {
+                color: SCRIM,
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 14.0,
+            },
+            ..Default::default()
+        });
+
+    let mut stack_col = Column::new().spacing(SP1).width(Length::Fill);
+    if popup_open {
+        stack_col = stack_col.push(completion_popup(key, &items, selected_idx, query.as_ref()));
+    }
+    stack_col = stack_col.push(card);
+
+    container(container(stack_col).max_width(super::READ_WIDTH))
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: SP1,
+            right: SP3,
+            bottom: SP3,
+            left: SP3,
+        })
+        .into()
+}
+
+/// Floating autocomplete menu for `/` slash commands and `@` file mentions.
+fn completion_popup<'a>(
+    key: &crate::SessionKey,
+    items: &[Candidate],
+    selected: usize,
+    query: Option<&Query>,
+) -> El<'a> {
+    let title = match query {
+        Some(Query::Slash { .. }) => "Commands",
+        Some(Query::File { .. }) => "Files",
+        None => "",
+    };
+    let mut rows: Vec<El<'a>> = Vec::with_capacity(items.len() + 1);
+    rows.push(
+        container(
+            row![
+                t(title.to_string(), T_CAP, FG_3).font(SANS_SEMI),
+                space::horizontal(),
+                t("Tab to complete", T_CAP, FG_3),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([SP1, SP2 + SP_XS])
+        .into(),
+    );
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_sel = idx == selected;
+        let rep = item.replacement();
+        let row_body: El<'a> = match item {
+            Candidate::Command(cmd) => {
+                let mut r = row![t(format!("/{}", cmd.name), T_META, SYN_KW).font(MONO_SEMI)]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center);
+                if !cmd.argument_hint.is_empty() {
+                    r = r.push(t(cmd.argument_hint.clone(), T_CAP, FG_3).font(MONO));
+                }
+                if !cmd.description.is_empty() {
+                    r = r.push(space::horizontal()).push(t(
+                        cmd.description.clone(),
+                        T_CAP,
+                        if is_sel { FG_2 } else { FG_3 },
+                    ));
+                }
+                r.into()
+            }
+            Candidate::File(path) => {
+                let (dir, name) = split_path(path);
+                let mut r = row![
+                    icon(ICON_FILE_CODE, 13.0, SYN_FN),
+                    t(name.to_string(), T_META, FG).font(MONO_SEMI),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center);
+                if !dir.is_empty() {
+                    r = r.push(t(dir.to_string(), T_CAP, FG_3).font(MONO));
+                }
+                r.into()
+            }
+        };
+
+        let item_el = mouse_area(
+            container(row_body)
+                .padding([SP_S, SP2 + SP_XS])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if is_sel {
+                        PICKED
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    border: Border {
+                        radius: R_S.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        )
+        .on_press(Msg::Term(TermMsg::FeedCompletePick(key.clone(), rep)))
+        .interaction(iced::mouse::Interaction::Pointer);
+
+        rows.push(item_el.into());
+    }
+
+    container(Column::with_children(rows).spacing(1.0).padding(SP1))
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(OVERLAY)),
+            border: edge(LINE_2, R_M),
+            shadow: Shadow {
+                color: SCRIM,
+                offset: Vector::new(0.0, -2.0),
+                blur_radius: 12.0,
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn send_button<'a>(key: crate::SessionKey, active: bool) -> El<'a> {
+    let (bg, fg) = if active {
+        (AGENT_CLAUDE, CANVAS)
+    } else {
+        (BTN_BG, FG_3)
+    };
+    button(container(icon(ICON_ARROW_UP, 14.0, fg)).center(H_CTL))
+        .padding(0)
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hot && !active { HOVER } else { bg })),
+                border: edge(if active { bg } else { LINE_2 }, R_PILL),
+                ..Default::default()
+            }
+        })
+        .on_press(Msg::Term(TermMsg::FeedSend(key)))
+        .into()
+}
+
+fn stop_button<'a>(key: crate::SessionKey, stopping: bool) -> El<'a> {
+    let fg = if stopping { FG_3 } else { FG };
+    button(container(icon(ICON_STOP, 12.0, fg)).center(H_CTL))
+        .padding(0)
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hot { OVERLAY } else { BTN_BG })),
+                border: edge(if hot { DECOR } else { LINE_2 }, R_PILL),
+                ..Default::default()
+            }
+        })
+        .on_press(Msg::Term(TermMsg::FeedStop(key)))
+        .into()
+}
+
+fn subtle_picker_style(s: pick_list::Status) -> pick_list::Style {
+    let hot = matches!(
+        s,
+        pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+    );
+    pick_list::Style {
+        text_color: if hot { FG } else { FG_2 },
+        placeholder_color: FG_3,
+        handle_color: FG_3,
+        background: if hot { HOVER } else { Color::TRANSPARENT }.into(),
+        border: edge(if hot { LINE_2 } else { Color::TRANSPARENT }, R_S),
+    }
+}
+
+fn short_model(raw: &str) -> String {
+    raw.strip_prefix("claude-").unwrap_or(raw).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_slash_and_file_queries_at_cursor() {
+        let mut c = text_editor::Content::with_text("/com");
+        c.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        assert_eq!(
+            active_query(&c),
+            Some(Query::Slash {
+                line: 0,
+                start: 0,
+                end: 4,
+                prefix: "com".into(),
+            })
+        );
+
+        let mut c2 = text_editor::Content::with_text("check @src/main");
+        c2.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        assert_eq!(
+            active_query(&c2),
+            Some(Query::File {
+                line: 0,
+                start: 6,
+                end: 15,
+                prefix: "src/main".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn cycles_permission_modes_with_and_without_auto() {
+        assert_eq!(next_mode("default", false), "acceptEdits");
+        assert_eq!(next_mode("plan", false), "default");
+        assert_eq!(next_mode("plan", true), "auto");
+        assert_eq!(next_mode("auto", true), "default");
+    }
+}

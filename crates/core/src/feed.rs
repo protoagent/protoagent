@@ -8,6 +8,15 @@ mod agy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One unified-diff hunk carried in Claude's `tool_use_result.structuredPatch`, with real
+/// 1-based file line numbers (`oldStart` / `newStart`) and prefixed lines (`' '`, `'-'`, `'+'`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchHunk {
+    pub old_start: usize,
+    pub new_start: usize,
+    pub lines: Vec<String>,
+}
+
 /// One entry of the feed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
@@ -30,6 +39,9 @@ pub enum Item {
         input: Value,
         result: Option<String>,
         is_error: bool,
+        /// Structured diff hunks from `tool_use_result.structuredPatch`, when present.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patch: Vec<PatchHunk>,
     },
     /// A `can_use_tool` question from the CLI.
     Permission {
@@ -185,6 +197,12 @@ pub struct Feed {
     /// the text the assistant is writing now (`--include-partial-messages` deltas), until
     /// its whole message arrives
     pub partial: String,
+    /// slash commands and skills reported by `system`/`init`
+    #[serde(default)]
+    pub slash_commands: Vec<String>,
+    /// working directory reported by `system`/`init`, "" before one
+    #[serde(default)]
+    pub cwd: String,
 }
 
 impl Feed {
@@ -216,12 +234,16 @@ impl Feed {
                     uuid: s(&ev["uuid"]),
                 }),
                 Value::Array(blocks) => {
+                    let patch = parse_structured_patch(&ev["tool_use_result"])
+                        .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
+                        .unwrap_or_default();
                     for b in blocks {
                         match b["type"].as_str() {
                             Some("tool_result") => self.resolve(
                                 b["tool_use_id"].as_str().unwrap_or_default(),
                                 content_text(&b["content"]),
                                 b["is_error"].as_bool().unwrap_or(false),
+                                patch.clone(),
                             ),
                             Some("text") => self.items.push(Item::User {
                                 text: s(&b["text"]),
@@ -251,6 +273,7 @@ impl Feed {
                             input: b["input"].clone(),
                             result: None,
                             is_error: false,
+                            patch: Vec::new(),
                         },
                         _ => continue,
                     };
@@ -295,6 +318,24 @@ impl Feed {
             "system" if ev["subtype"] == "init" => {
                 self.model = s(&ev["model"]);
                 self.permission_mode = s(&ev["permissionMode"]);
+                let cwd = s(&ev["cwd"]);
+                if !cwd.is_empty() {
+                    self.cwd = cwd;
+                }
+                let mut cmds: Vec<String> = Vec::new();
+                for key in ["slash_commands", "skills"] {
+                    for v in ev[key].as_array().into_iter().flatten() {
+                        if let Some(name) = v.as_str().filter(|c| !c.is_empty()) {
+                            let clean = name.trim_start_matches('/').to_string();
+                            if !cmds.iter().any(|c| c == &clean) {
+                                cmds.push(clean);
+                            }
+                        }
+                    }
+                }
+                if !cmds.is_empty() {
+                    self.slash_commands = cmds;
+                }
             }
             "result" => {
                 self.partial.clear();
@@ -366,7 +407,13 @@ impl Feed {
     }
 
     /// A tool result fills its call and settles a question still pending about it.
-    fn resolve(&mut self, tool_use_id: &str, text: String, error: bool) {
+    fn resolve(
+        &mut self,
+        tool_use_id: &str,
+        text: String,
+        error: bool,
+        patch_hunks: Vec<PatchHunk>,
+    ) {
         if let Some(state) = self.permission(|_, tid| tid == tool_use_id) {
             if *state == PermissionState::Pending {
                 *state = PermissionState::Resolved;
@@ -377,12 +424,16 @@ impl Feed {
                 id,
                 result,
                 is_error,
+                patch,
                 ..
             } = item
             {
                 if id == tool_use_id {
                     *result = Some(text);
                     *is_error = error;
+                    if !patch_hunks.is_empty() {
+                        *patch = patch_hunks;
+                    }
                     return;
                 }
             }
@@ -414,6 +465,31 @@ fn content_text(v: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// Extract `structuredPatch` hunks from a `tool_use_result` / `toolUseResult` object.
+fn parse_structured_patch(tur: &Value) -> Option<Vec<PatchHunk>> {
+    let arr = tur["structuredPatch"].as_array()?;
+    let hunks: Vec<PatchHunk> = arr
+        .iter()
+        .filter_map(|h| {
+            let lines: Vec<String> = h["lines"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if lines.is_empty() {
+                return None;
+            }
+            Some(PatchHunk {
+                old_start: h["oldStart"].as_u64().unwrap_or(1) as usize,
+                new_start: h["newStart"].as_u64().unwrap_or(1) as usize,
+                lines,
+            })
+        })
+        .collect();
+    (!hunks.is_empty()).then_some(hunks)
 }
 
 /// The `type` of the one line that carries a whole feed (`Stream::snapshot`): the daemon
@@ -677,6 +753,34 @@ mod tests {
                 request_id: "pa-2".into(),
                 result: Err("no such model".into()),
             })
+        );
+    }
+
+    #[test]
+    fn init_captures_slash_commands_skills_and_cwd() {
+        let f = Feed::from_lines([
+            r#"{"type":"system","subtype":"init","cwd":"/work/app","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["/compact","review"],"skills":["review","ui-design"]}"#,
+        ]);
+        assert_eq!(f.cwd, "/work/app");
+        assert_eq!(f.slash_commands, ["compact", "review", "ui-design"]);
+    }
+
+    #[test]
+    fn tool_result_attaches_structured_patch_hunks() {
+        let f = Feed::from_lines([
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/a.rs","old_string":"a","new_string":"b"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"tool_use_result":{"structuredPatch":[{"oldStart":42,"newStart":42,"lines":[" ctx","-a","+b"]}]}}"#,
+        ]);
+        let Item::Tool { patch, .. } = &f.items[0] else {
+            panic!("expected tool item");
+        };
+        assert_eq!(
+            patch,
+            &[PatchHunk {
+                old_start: 42,
+                new_start: 42,
+                lines: vec![" ctx".into(), "-a".into(), "+b".into()],
+            }]
         );
     }
 }
