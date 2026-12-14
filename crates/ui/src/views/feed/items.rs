@@ -1,0 +1,266 @@
+//! One feed item to its element: user and assistant messages, thinking, notices and turn ends.
+
+use super::*;
+use iced::widget::{column, row};
+
+pub(super) fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item, controls: bool) -> El<'a> {
+    match item {
+        Item::User { text, uuid } => user(pane, text, uuid),
+        Item::Text { text } => assistant_text(pane, idx, &feed_md::parse(text), text),
+        Item::Thinking { text } => thinking(pane, idx, text),
+        Item::Tool {
+            id,
+            name,
+            input,
+            result,
+            is_error,
+            patch,
+            substeps,
+        } => tool(
+            pane,
+            id,
+            name,
+            input,
+            result.as_deref(),
+            *is_error,
+            patch,
+            substeps,
+            controls,
+        ),
+        Item::Permission {
+            request_id,
+            tool_name,
+            input,
+            suggestions,
+            state,
+            ..
+        } => permission(pane, request_id, tool_name, input, suggestions, *state),
+        Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
+        Item::Notice { text } => notice_line(text),
+        Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_CAP, FG_3)
+            .font(MONO)
+            .into(),
+    }
+}
+
+/// Detect CLI-synthesized interruption messages so they render as quiet notices, not user cards.
+pub(super) fn is_interruption_notice(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("[Request interrupted by user") && t.ends_with(']')
+}
+
+pub(super) fn notice_line<'a>(text: &str) -> El<'a> {
+    let rule = || {
+        container(space::horizontal())
+            .height(1)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(LINE)),
+                ..Default::default()
+            })
+    };
+    row![rule(), t(text.to_string(), T_CAP, FG_3), rule()]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+pub(super) fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
+    match error {
+        Some(e) => {
+            let s = if cost_usd > 0.0 {
+                format!("turn failed: {e} · ${cost_usd:.4}")
+            } else {
+                format!("turn failed: {e}")
+            };
+            container(state_word_at(SessionState::Error, &s, T_CAP).wrapping(Wrapping::Word))
+                .padding([SP_XS, SP2])
+                .style(|_| surface(RAISED, LINE, R_S))
+                .into()
+        }
+        None => {
+            let rule = container(space::horizontal())
+                .height(1)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(LINE)),
+                    ..Default::default()
+                });
+            if cost_usd > 0.0 {
+                row![rule, t(format!("${cost_usd:.4}"), T_CAP, FG_3).font(MONO)]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                rule.into()
+            }
+        }
+    }
+}
+
+/// Collapsible thinking trace: one quiet line until expanded.
+pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> {
+    let fold_id = format!("think-{idx}");
+    let open = pane.toggled.contains(&fold_id);
+    let lines_n = text.lines().count().max(1);
+    let head = mouse_area(
+        row![
+            chevron(open),
+            icon(ICON_SPARK, 12.0, FG_3),
+            t("Thought", T_CAP, FG_3).font(SANS_SEMI),
+            t(
+                if lines_n == 1 {
+                    "1 line".to_string()
+                } else {
+                    format!("{lines_n} lines")
+                },
+                T_CAP,
+                FG_3,
+            ),
+        ]
+        .spacing(SP1 + SP_XS)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Msg::Term(TermMsg::FeedFold(pane.session.clone(), fold_id)))
+    .interaction(iced::mouse::Interaction::Pointer);
+
+    if !open {
+        return head.into();
+    }
+    let body = container(prose(text, T_META, FG_3))
+        .padding(Padding::from([SP1, SP3]))
+        .width(Length::Fill);
+    let quoted = row![
+        container(space::vertical())
+            .width(2)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(LINE_2)),
+                ..Default::default()
+            }),
+        body,
+    ]
+    .height(Length::Shrink);
+
+    column![head, quoted].spacing(SP1).into()
+}
+
+/// A right-aligned user bubble (Variant C) with warm terracotta accent dot, Fork & Undo actions,
+/// and highlighted `/commands` and `@files`.
+pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
+    if is_interruption_notice(text) {
+        let clean = text.trim().trim_start_matches('[').trim_end_matches(']');
+        return notice_line(clean);
+    }
+
+    let key = &pane.session;
+    let msg_text = rich_text(user_message_spans(text))
+        .size(T_BODY)
+        .wrapping(Wrapping::Word)
+        .width(Length::Fill);
+
+    let mut body = row![msg_text].spacing(SP2).align_y(Alignment::Start);
+    let asked = pane.rewind.as_ref().filter(|(u, _)| u == uuid);
+    if !uuid.is_empty() && asked.is_none() {
+        let fork = Msg::Session(crate::SessionMsg::ForkAt {
+            session: key.clone(),
+            at: uuid.to_string(),
+        });
+        let undo = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), true));
+        body = body.push(
+            row![
+                btn("Fork", Kind::Quiet, true, None, fork),
+                btn("Undo", Kind::Quiet, true, None, undo),
+            ]
+            .spacing(SP_XS)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut col = column![body].spacing(SP2);
+    if let Some((_, dry)) = asked {
+        let cancel = btn(
+            "Cancel",
+            Kind::Normal,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedRewindCancel(key.clone())),
+        );
+        let line = match dry {
+            None => row![t("checking what would change…", T_META, FG_3), cancel],
+            Some(v) => {
+                let files: Vec<&str> = (v["filesChanged"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .collect();
+                if files.is_empty() || v["canRewind"] == false {
+                    row![
+                        t("no file changes to undo since here", T_META, FG_3),
+                        cancel
+                    ]
+                } else {
+                    let names: Vec<&str> = files
+                        .iter()
+                        .map(|f| f.rsplit('/').next().unwrap_or(f))
+                        .collect();
+                    let what = format!(
+                        "restore {} file{} (+{} −{}): {}",
+                        files.len(),
+                        if files.len() == 1 { "" } else { "s" },
+                        v["insertions"].as_u64().unwrap_or(0),
+                        v["deletions"].as_u64().unwrap_or(0),
+                        names.join(", ")
+                    );
+                    let go = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), false));
+                    row![
+                        prose(&what, T_META, FG_2).width(Length::Fill),
+                        btn("Restore", Kind::Danger, true, None, go),
+                        cancel
+                    ]
+                }
+            }
+        };
+        col = col.push(line.spacing(SP2).align_y(Alignment::Center));
+    }
+
+    let bubble = container(col)
+        .padding(Padding::from([SP2 + SP_XS, SP3]))
+        .width(Length::FillPortion(4))
+        .style(|_| container::Style {
+            background: Some(Background::Color(OVERLAY)),
+            border: Border {
+                color: LINE_2,
+                width: 1.0,
+                radius: R_L.into(),
+            },
+            ..Default::default()
+        });
+
+    row![
+        space::horizontal().width(Length::FillPortion(1)),
+        container(space::horizontal())
+            .width(6)
+            .height(6)
+            .style(|_| container::Style {
+                background: Some(Background::Color(AGENT_CLAUDE)),
+                border: Border {
+                    radius: R_PILL.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        bubble,
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Text that wraps at word boundaries.
+pub(super) fn prose<'a>(s: &str, size: f32, color: Color) -> iced::widget::Text<'a> {
+    t(s.to_string(), size, color)
+        .line_height(1.45)
+        .wrapping(Wrapping::Word)
+}
