@@ -924,11 +924,12 @@ fn every_event_is_idempotent() {
     }
 }
 
-/// A step marked headless runs `claude -p … stream-json` only in a run whose client allowed it;
-/// without that it runs in its terminal, as an ordinary step.
+/// A step marked headless sets `spec.headless = true` (stream-json pipes, feed pane, and
+/// permission prompts routed to the queue) only in a run whose client allowed it; without that
+/// it runs in its terminal, as an ordinary step.
 #[test]
 fn a_headless_step_needs_the_runs_consent() {
-    use protoagent_core::pipeline::{HEADLESS_ARGS, HEADLESS_CONTRACT};
+    use protoagent_core::pipeline::HEADLESS_CONTRACT;
     let mut s = agent("plan");
     s.headless = true;
     let start = |headless: bool| {
@@ -941,16 +942,11 @@ fn a_headless_step_needs_the_runs_consent() {
         spec.clone()
     };
     let off = start(false);
-    assert!(!off.args.iter().any(|a| a == "-p"), "{:?}", off.args);
+    assert!(!off.headless);
     assert!(!off.prompt.contains(HEADLESS_CONTRACT));
 
     let on = start(true);
-    assert!(
-        on.args.ends_with(&HEADLESS_ARGS.map(String::from)),
-        "{:?}",
-        on.args
-    );
-    // the variadic --allowedTools must not swallow the prompt: it stays the first word
+    assert!(on.headless);
     assert_eq!(on.args[..2], ["--model", "opus"]);
     assert!(on.prompt.ends_with(HEADLESS_CONTRACT), "{}", on.prompt);
 }

@@ -163,9 +163,9 @@ pub struct Prefs {
     /// on them only while this is on (`Request::Project { summarize }`)
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub summaries: bool,
-    /// experimental: pipeline steps marked `headless` run without their TUI (`claude` / `agy`);
-    /// sent with each run start (`Request::RunStart { headless }`)
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// pipeline steps marked `headless` run in stream-json feed mode (with permission prompts
+    /// routed to the queue); sent with each run start (`Request::RunStart { headless }`)
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub headless_steps: bool,
     /// the rail shows a second line under a session: subagents and resources over the line
     #[serde(default = "yes", skip_serializing_if = "is_true")]
@@ -296,7 +296,7 @@ impl Default for Prefs {
             option_as_meta: true,
             hide_empty: false,
             summaries: true,
-            headless_steps: false,
+            headless_steps: true,
             rail_details: true,
             cpu_warn: default_cpu_warn(),
             ram_warn: default_ram_warn(),
