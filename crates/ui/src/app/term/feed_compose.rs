@@ -1,0 +1,221 @@
+//! The feed composer: the draft and its editor, `/` and `@` completion, attachments,
+//! prompt history and sending.
+
+use super::*;
+
+impl App {
+    pub(in crate::app) fn handle_feed_compose(&mut self, msg: TermMsg) -> Task<Msg> {
+        match msg {
+            TermMsg::FeedDraft(session, s) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.set_draft(&s);
+                }
+                Task::none()
+            }
+            TermMsg::FeedEditorAction(session, action) => {
+                let mut tasks = Vec::new();
+                let (want_models, want_files, project_path) = {
+                    let Some(t) = self.ws.terms.get_mut(&session) else {
+                        return Task::none();
+                    };
+                    let prev = t.draft.clone();
+                    t.draft_editor.perform(action);
+                    let cur = t.draft_editor.text();
+                    if cur != prev {
+                        t.draft = cur;
+                        t.complete_idx = 0;
+                        t.complete_dismissed = None;
+                    }
+                    let q = crate::views::feed::composer::active_query(&t.draft_editor);
+                    let wm = matches!(q, Some(crate::views::feed::composer::Query::Slash { .. }))
+                        && t.models.is_empty()
+                        && t.commands.is_empty();
+                    let wf = matches!(q, Some(crate::views::feed::composer::Query::File { .. }))
+                        && !t.files_loaded;
+                    if wf {
+                        t.files_loaded = true;
+                    }
+                    (wm, wf, t.project.path.clone())
+                };
+                if want_models {
+                    tasks.push(self.handle_term(TermMsg::FeedModels(session.clone())));
+                }
+                if want_files {
+                    if session.node.is_local() {
+                        tasks.push(load_project_files(session, project_path));
+                    } else {
+                        let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
+                        let p = project_path.clone();
+                        tasks.push(control(session, req, move |s, r| {
+                            TermMsg::FeedRemoteFilesLoaded(s, p, r)
+                        }));
+                    }
+                }
+                Task::batch(tasks)
+            }
+            TermMsg::FeedCompleteMove(session, delta) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    let count = crate::views::feed::composer::candidate_count(t);
+                    if count > 0 {
+                        let cur = t.complete_idx.min(count - 1) as isize;
+                        let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                        t.complete_idx = next;
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedCompletePick(session, replacement) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    crate::views::feed::composer::apply_completion(t, &replacement);
+                }
+                Task::none()
+            }
+            TermMsg::FeedCompleteDismiss(session) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.complete_dismissed =
+                        crate::views::feed::composer::active_query(&t.draft_editor)
+                            .map(|q| q.raw_key());
+                }
+                Task::none()
+            }
+            TermMsg::FeedInsertPrefix(session, ch) => {
+                let mut tasks = Vec::new();
+                let (want_models, want_files, project_path) = {
+                    let Some(t) = self.ws.terms.get_mut(&session) else {
+                        return Task::none();
+                    };
+                    let mut text = t.draft_editor.text();
+                    if matches!(ch, '/' | '@')
+                        && !text.is_empty()
+                        && !text.ends_with('\n')
+                        && !text.ends_with(' ')
+                    {
+                        text.push(' ');
+                    }
+                    text.push(ch);
+                    t.set_draft(&text);
+                    t.complete_idx = 0;
+                    t.complete_dismissed = None;
+                    let wm = ch == '/' && t.models.is_empty() && t.commands.is_empty();
+                    let wf = ch == '@' && !t.files_loaded;
+                    if wf {
+                        t.files_loaded = true;
+                    }
+                    (wm, wf, t.project.path.clone())
+                };
+                if want_models {
+                    tasks.push(self.handle_term(TermMsg::FeedModels(session.clone())));
+                }
+                if want_files {
+                    if session.node.is_local() {
+                        tasks.push(load_project_files(session, project_path));
+                    } else {
+                        let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
+                        let p = project_path.clone();
+                        tasks.push(control(session, req, move |s, r| {
+                            TermMsg::FeedRemoteFilesLoaded(s, p, r)
+                        }));
+                    }
+                }
+                Task::batch(tasks)
+            }
+            TermMsg::FeedFilesLoaded(session, files) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.files = files;
+                }
+                Task::none()
+            }
+            TermMsg::FeedRemoteFilesLoaded(session, project_path, res) => {
+                let files = res
+                    .ok()
+                    .map(|v| extract_file_suggestions(&v))
+                    .unwrap_or_default();
+                if !files.is_empty() {
+                    if let Some(t) = self.ws.terms.get_mut(&session) {
+                        t.files = files;
+                    }
+                    return Task::none();
+                }
+                // Older remote daemons or CLIs without `file_suggestions`: fall back silently to `list_files`.
+                load_remote_files_fallback(session, project_path)
+            }
+            TermMsg::FeedCopy(text) => {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(text);
+                }
+                Task::none()
+            }
+            TermMsg::FeedRemoveAttachment(session, idx) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if idx < t.attachments.len() {
+                        t.attachments.remove(idx);
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedHistory(session, delta) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if t.history.is_empty() {
+                        return Task::none();
+                    }
+                    let next = match (t.history_idx, delta < 0) {
+                        (None, true) => Some(t.history.len() - 1),
+                        (None, false) => None,
+                        (Some(i), true) => Some(i.saturating_sub(1)),
+                        (Some(i), false) if i + 1 < t.history.len() => Some(i + 1),
+                        (Some(_), false) => None,
+                    };
+                    t.history_idx = next;
+                    match next {
+                        Some(i) => {
+                            let h = t.history[i].clone();
+                            t.set_draft(&h);
+                        }
+                        None => t.set_draft(""),
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedSend(session) => {
+                // each agent reads its own message line (`AgentKind::headless_user_message`)
+                let kind = self
+                    .find(&session)
+                    .map_or(protoagent_core::agent::AgentKind::Claude, |(_, a)| {
+                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                    });
+                let Some(t) = self.ws.terms.get_mut(&session) else {
+                    return Task::none();
+                };
+                let text = t.take_draft();
+                let attachments = std::mem::take(&mut t.attachments);
+                t.history_idx = None;
+                if !text.trim().is_empty() || !attachments.is_empty() {
+                    if !text.trim().is_empty()
+                        && t.history.last().map(String::as_str) != Some(text.as_str())
+                    {
+                        t.history.push(text.clone());
+                    }
+                    let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
+                    let f = feed.lock().unwrap();
+                    t.queued
+                        .retain(|(q, at)| !crate::views::feed::echoed(&f.feed().items, q, *at));
+                    let queued_label = if text.trim().is_empty() {
+                        format!("[{} image(s)]", attachments.len())
+                    } else {
+                        text.clone()
+                    };
+                    t.queued.push((queued_label, f.feed().items.len()));
+                    drop(f);
+                    let imgs: Vec<(String, String)> = attachments
+                        .into_iter()
+                        .map(|a| (a.media_type, a.base64))
+                        .collect();
+                    let line = kind.headless_user_message_with_images(&text, &imgs);
+                    term_cmd(&session, TermCmd::Send(line.into_bytes()));
+                }
+                Task::none()
+            }
+            _ => unreachable!("routed by handle_term"),
+        }
+    }
+}
