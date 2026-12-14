@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::fs::{
-    create_dir_path, create_project, delete_fs_path, find_files, git_file_diff, list_dirs,
-    list_files, read_chunk, rename_fs_path, search_files, stat_file, write_fs_file,
+    create_dir_path, create_project, delete_fs_path, find_files, git_file_diff, git_repo_status,
+    git_revert_file, list_dirs, list_files, read_chunk, rename_fs_path, replace_in_files,
+    search_files, stat_file, write_fs_file,
 };
 use std::ops::ControlFlow;
 
@@ -127,9 +128,37 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
             root,
             query,
             case_sensitive,
+            regex,
+            include_glob,
             limit,
-        } => answer(search_files(&root, &query, case_sensitive, limit)),
+        } => answer(search_files(
+            &root,
+            &query,
+            case_sensitive,
+            regex,
+            &include_glob,
+            limit,
+        )),
+        Request::ReplaceInFiles {
+            root,
+            query,
+            replacement,
+            case_sensitive,
+            regex,
+            include_glob,
+            paths,
+        } => answer(replace_in_files(
+            &root,
+            &query,
+            &replacement,
+            case_sensitive,
+            regex,
+            &include_glob,
+            &paths,
+        )),
         Request::GitFileDiff { path } => answer(git_file_diff(&path)),
+        Request::GitRepoStatus { root } => answer(git_repo_status(&root)),
+        Request::GitRevertFile { path } => wrap_ok(git_revert_file(&path)),
         Request::ListDirs { path } => answer(list_dirs(&manager.reg.home, &path)),
         other => return ControlFlow::Continue(other),
     };

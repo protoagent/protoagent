@@ -244,8 +244,8 @@ impl App {
                 };
                 if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
                     doc.md_images_in_flight.remove(&url);
-                    let handle = bytes.and_then(|b| decode_full_image(&b).map(|(h, _, _)| h));
-                    doc.md_images.insert(url, handle);
+                    let img = bytes.and_then(|b| decode_md_image(&url, b));
+                    doc.md_images.insert(url, img);
                 }
                 Task::none()
             }
@@ -298,6 +298,26 @@ impl App {
             .collect();
         Task::batch(tasks)
     }
+}
+
+/// Decodes an image referenced by a Markdown document, supporting both vector `.svg` files
+/// and standard raster formats.
+fn decode_md_image(url: &str, bytes: Vec<u8>) -> Option<MdImage> {
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    let is_svg_ext = path_only
+        .rsplit('.')
+        .next()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    if is_svg_ext || looks_like_svg(&bytes) {
+        return Some(MdImage::Svg(iced::widget::svg::Handle::from_memory(bytes)));
+    }
+    decode_full_image(&bytes).map(|(h, _, _)| MdImage::Raster(h))
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).unwrap_or("");
+    let trimmed = head.trim_start();
+    trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
 }
 
 /// Splits a Markdown relative href into `(path_part, Option<1-based line number>)`.

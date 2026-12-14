@@ -565,16 +565,55 @@ impl Connection {
         case_sensitive: bool,
         limit: u32,
     ) -> Result<super::SearchFilesResult> {
+        self.search_files_opts(root, query, case_sensitive, false, "", limit)
+    }
+
+    /// Searches UTF-8 text files under `root` with optional regex and glob include filters.
+    pub fn search_files_opts(
+        &mut self,
+        root: &str,
+        query: &str,
+        case_sensitive: bool,
+        regex: bool,
+        include_glob: &str,
+        limit: u32,
+    ) -> Result<super::SearchFilesResult> {
         match self.call(&Request::SearchFiles {
             root: root.into(),
             query: query.into(),
             case_sensitive,
+            regex,
+            include_glob: include_glob.into(),
             limit,
         }) {
             Ok(resp) => Self::data(resp),
             Err(e) if super::is_unknown_request(&e) => Ok(super::SearchFilesResult::default()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Atomically replaces all occurrences of `query` with `replacement` across files under `root`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_in_files(
+        &mut self,
+        root: &str,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+        regex: bool,
+        include_glob: &str,
+        paths: Vec<String>,
+    ) -> Result<super::ReplaceFilesResult> {
+        let resp = self.call(&Request::ReplaceInFiles {
+            root: root.into(),
+            query: query.into(),
+            replacement: replacement.into(),
+            case_sensitive,
+            regex,
+            include_glob: include_glob.into(),
+            paths,
+        })?;
+        Self::data(resp)
     }
 
     /// Computes per-line git working-tree changes against `HEAD` for absolute file `path`.
@@ -585,6 +624,22 @@ impl Connection {
             Err(e) if super::is_unknown_request(&e) => Ok(super::GitFileDiffResult::default()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Returns working-tree git status entries for the repository containing `root`.
+    /// Older daemons that do not know `git_repo_status` return an empty map.
+    pub fn git_repo_status(&mut self, root: &str) -> Result<super::GitRepoStatusResult> {
+        match self.call(&Request::GitRepoStatus { root: root.into() }) {
+            Ok(resp) => Self::data(resp),
+            Err(e) if super::is_unknown_request(&e) => Ok(super::GitRepoStatusResult::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reverts a tracked file at absolute `path` back to `HEAD`.
+    pub fn git_revert_file(&mut self, path: &str) -> Result<()> {
+        self.call(&Request::GitRevertFile { path: path.into() })?;
+        Ok(())
     }
 
     /// The session's artifacts as raw JSON (`[]` if none).

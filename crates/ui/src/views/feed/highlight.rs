@@ -55,7 +55,7 @@ impl TokenKind {
 
 /// Infer a `syntect` / `two-face` syntax token from a file path for syntax-highlighted diffs.
 pub(crate) fn lang_from_path(path: &str) -> &'static str {
-    protoagent_ui_lib::files_model::syntax_for_path(path)
+    protoagent_ui_lib::components::markdown::lang_from_path(path)
 }
 
 fn is_shell_lang(lang: &str) -> bool {
@@ -65,22 +65,13 @@ fn is_shell_lang(lang: &str) -> bool {
     )
 }
 
-/// Convert a single line of code into monospace `rich_text` spans via `syntect` + `two-face`
-/// (or the tailored B4 Bash tokenizer for shell languages).
+/// Convert a single line of code into monospace `rich_text` spans via the shared `syntect` +
+/// `two-face` engine (or the tailored B4 Bash tokenizer for shell languages).
 pub(crate) fn code_spans(lang: &str, line: &str) -> Vec<Span<'static, ()>> {
     if is_shell_lang(lang) {
         return bash_spans(line);
     }
-    if lang.trim().is_empty() {
-        return vec![Span::new(line.to_string()).font(MONO).color(FG)];
-    }
-    protoagent_ui_lib::components::markdown::highlight_code(line, lang)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| vec![(line.to_string(), FG)])
-        .into_iter()
-        .map(|(text, color)| Span::new(text).font(MONO).color(color))
-        .collect()
+    protoagent_ui_lib::components::markdown::code_spans(lang, line)
 }
 
 /// Highlight a multi-line fenced code block with cross-line `syntect` + `two-face` state.
@@ -88,21 +79,7 @@ pub(crate) fn code_block_spans(lang: &str, lines: &[String]) -> Vec<Vec<Span<'st
     if is_shell_lang(lang) {
         return lines.iter().map(|l| bash_spans(l)).collect();
     }
-    if lang.trim().is_empty() {
-        return lines
-            .iter()
-            .map(|l| vec![Span::new(l.clone()).font(MONO).color(FG)])
-            .collect();
-    }
-    let joined = lines.join("\n");
-    protoagent_ui_lib::components::markdown::highlight_code(&joined, lang)
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|(text, color)| Span::new(text).font(MONO).color(color))
-                .collect()
-        })
-        .collect()
+    protoagent_ui_lib::components::markdown::code_block_spans(lang, lines)
 }
 
 /// Highlight a Bash command string into monospace `rich_text` spans.

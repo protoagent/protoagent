@@ -63,6 +63,8 @@ struct RunningServer {
 pub struct LspHub {
     servers: HashMap<(String, String), RunningServer>,
     unavailable: HashSet<(String, String)>,
+    /// Active progress labels keyed by `(server_key, token)`.
+    progress: HashMap<(String, String), String>,
 }
 
 impl std::fmt::Debug for LspHub {
@@ -123,10 +125,46 @@ impl LspHub {
         out
     }
 
+    /// Records or clears an active LSP progress token for `server_key`.
+    pub fn update_progress(
+        &mut self,
+        server_key: String,
+        token: String,
+        title: String,
+        message: Option<String>,
+        percentage: Option<u32>,
+        done: bool,
+    ) {
+        let key = (server_key, token);
+        if done {
+            self.progress.remove(&key);
+            return;
+        }
+        let label = match (percentage, message.as_deref().filter(|s| !s.is_empty())) {
+            (Some(pct), _) => format!("{pct}%"),
+            (None, Some(msg)) => msg.to_string(),
+            (None, None) => title,
+        };
+        if label.is_empty() {
+            self.progress.remove(&key);
+        } else {
+            self.progress.insert(key, label);
+        }
+    }
+
+    /// Returns a concise active progress label for `server_key`, if any.
+    pub fn progress_for(&self, server_key: &str) -> Option<&str> {
+        self.progress
+            .iter()
+            .find(|((sk, _), _)| sk == server_key)
+            .map(|(_, v)| v.as_str())
+    }
+
     /// Stops and clears all active servers and cached availability failures.
     pub fn shutdown_all(&mut self) {
         self.servers.clear();
         self.unavailable.clear();
+        self.progress.clear();
     }
 }
 

@@ -151,6 +151,11 @@ pub struct ProjectSearch {
     pub open: bool,
     pub query: String,
     pub case_sensitive: bool,
+    pub regex: bool,
+    pub include_glob: String,
+    pub replace: String,
+    pub confirm_replace: bool,
+    pub replacing: bool,
     pub loading: bool,
     pub matches: Vec<protoagent_protocol::FileSearchMatch>,
     pub truncated: bool,
@@ -165,6 +170,11 @@ impl Default for ProjectSearch {
             open: false,
             query: String::new(),
             case_sensitive: false,
+            regex: false,
+            include_glob: String::new(),
+            replace: String::new(),
+            confirm_replace: false,
+            replacing: false,
             loading: false,
             matches: Vec::new(),
             truncated: false,
@@ -196,6 +206,8 @@ pub struct FilesUi {
     pub project_files_loading: Option<(NodeId, String)>,
     /// Project-wide full-text search state (`Ctrl+Shift+F`).
     pub search: ProjectSearch,
+    /// Working-tree git status badges keyed by absolute file path for the current repo.
+    pub git_status: HashMap<String, protoagent_protocol::GitFileStatus>,
     pub(super) last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -214,6 +226,7 @@ impl Default for FilesUi {
             project_files: None,
             project_files_loading: None,
             search: ProjectSearch::default(),
+            git_status: HashMap::new(),
             last_click: None,
         }
     }
@@ -267,7 +280,14 @@ pub enum FilesMsg {
     CloseProjectSearch,
     SearchQuery(String),
     SearchToggleCase,
+    SearchToggleRegex,
+    SearchGlob(String),
     SearchSubmit,
+    ReplaceQuery(String),
+    ReplaceRequest,
+    ReplaceConfirm,
+    ReplaceCancel,
+    ReplaceDone(Result<protoagent_protocol::ReplaceFilesResult, String>),
     SearchLoaded {
         gen: u64,
         res: Result<protoagent_protocol::SearchFilesResult, String>,
@@ -276,6 +296,11 @@ pub enum FilesMsg {
         node: NodeId,
         root: String,
         res: Result<protoagent_protocol::FindFilesResult, String>,
+    },
+    /// Background `GitRepoStatus` update for the current browser root.
+    GitStatusLoaded {
+        node: NodeId,
+        entries: HashMap<String, protoagent_protocol::GitFileStatus>,
     },
     Editor(EditorMsg),
     Loaded {

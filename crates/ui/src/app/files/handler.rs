@@ -50,7 +50,7 @@ impl App {
             FilesMsg::Refresh => {
                 self.files.menu = None;
                 let cwd = self.files.model.cwd.clone();
-                self.fetch_dir(cwd, 0, false, true)
+                Task::batch([self.fetch_dir(cwd, 0, false, true), self.fetch_git_status()])
             }
             FilesMsg::LoadMore => {
                 let cwd = self.files.model.cwd.clone();
@@ -457,7 +457,7 @@ impl App {
                     }
                     self.push_event(&note, None);
                     let cwd = self.files.model.cwd.clone();
-                    self.fetch_dir(cwd, 0, false, true)
+                    Task::batch([self.fetch_dir(cwd, 0, false, true), self.fetch_git_status()])
                 }
                 Err(e) => {
                     self.push_event(&e, None);
@@ -474,7 +474,8 @@ impl App {
                     let cwd = self.files.model.cwd.clone();
                     let refresh = self.fetch_dir(cwd, 0, false, true);
                     let open = self.open_file_in_editor(path, true);
-                    Task::batch([refresh, open])
+                    let git = self.fetch_git_status();
+                    Task::batch([refresh, open, git])
                 }
                 Err(e) => {
                     self.push_event(&e, None);
@@ -518,7 +519,86 @@ impl App {
                     Task::none()
                 }
             }
+            FilesMsg::SearchToggleRegex => {
+                self.files.search.regex = !self.files.search.regex;
+                if !self.files.search.query.trim().is_empty() {
+                    self.run_project_search()
+                } else {
+                    Task::none()
+                }
+            }
+            FilesMsg::SearchGlob(g) => {
+                self.files.search.include_glob = g;
+                if !self.files.search.query.trim().is_empty() {
+                    self.run_project_search()
+                } else {
+                    Task::none()
+                }
+            }
             FilesMsg::SearchSubmit => self.run_project_search(),
+            FilesMsg::ReplaceQuery(r) => {
+                self.files.search.replace = r;
+                self.files.search.confirm_replace = false;
+                Task::none()
+            }
+            FilesMsg::ReplaceRequest => {
+                if !self.files.search.query.trim().is_empty()
+                    && !self.files.search.matches.is_empty()
+                    && !self.files.search.replacing
+                {
+                    self.files.search.confirm_replace = true;
+                }
+                Task::none()
+            }
+            FilesMsg::ReplaceCancel => {
+                self.files.search.confirm_replace = false;
+                Task::none()
+            }
+            FilesMsg::ReplaceConfirm => self.run_project_replace(),
+            FilesMsg::ReplaceDone(res) => {
+                self.files.search.replacing = false;
+                self.files.search.confirm_replace = false;
+                match res {
+                    Ok(r) => {
+                        self.push_event(
+                            &format!(
+                                "replaced {} occurrences in {} files",
+                                r.replacements, r.files_changed
+                            ),
+                            None,
+                        );
+                        let changed: HashSet<&str> =
+                            r.changed_paths.iter().map(String::as_str).collect();
+                        let mut reload_idxs = Vec::new();
+                        let cur_node = self.files.node.clone();
+                        for (idx, tab) in self.files.editor.tabs.iter_mut().enumerate() {
+                            if tab.key.node == cur_node && changed.contains(tab.key.path.as_str()) {
+                                if tab.is_dirty() {
+                                    if let TabBody::Text(doc) = &mut tab.body {
+                                        doc.conflict = Some(
+                                            "File was modified on disk by Replace in Files".into(),
+                                        );
+                                    }
+                                } else {
+                                    reload_idxs.push(idx);
+                                }
+                            }
+                        }
+                        let mut tasks = Vec::new();
+                        for idx in reload_idxs {
+                            tasks.push(self.reload_tab(idx));
+                        }
+                        tasks.push(self.run_project_search());
+                        tasks.push(self.fetch_git_status());
+                        Task::batch(tasks)
+                    }
+                    Err(e) => {
+                        self.files.search.error = Some(e.clone());
+                        self.push_event(&format!("replace failed: {e}"), None);
+                        Task::none()
+                    }
+                }
+            }
             FilesMsg::SearchLoaded { gen, res } => {
                 if gen != self.files.search.gen {
                     return Task::none();
@@ -555,6 +635,12 @@ impl App {
                         let items = self.palette_items();
                         self.palette.update_items(&items);
                     }
+                }
+                Task::none()
+            }
+            FilesMsg::GitStatusLoaded { node, entries } => {
+                if node == self.files.node {
+                    self.files.git_status = entries;
                 }
                 Task::none()
             }

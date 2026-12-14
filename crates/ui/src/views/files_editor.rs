@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::app::{
-    DiffOverlay, DiffTag, EditorDivider, EditorMsg, FilesMsg, OpenFileTab, TabBody, TextDoc,
+    DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FilesMsg, OpenFileTab, TabBody, TextDoc,
 };
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, icon_btn_s, semi, surface, t, view_markdown, vline,
@@ -20,8 +20,8 @@ use protoagent_ui_lib::files_model::{
     is_image_ext, is_markdown_ext, MdMode, LARGE_FILE_PAGE_BYTES,
 };
 use theme::{
-    CANVAS, FG, FG_2, FG_3, LINE, LINE_2, MONO, NEG, OVERLAY, PICKED, POS, RAISED, R_L, R_S, SP1,
-    SP2, SP3, SP4, T_BODY, T_CAP, T_META,
+    CANVAS, FG, FG_2, FG_3, LINE, LINE_2, MONO, OVERLAY, PICKED, RAISED, R_L, R_S, SP1, SP2, SP3,
+    SP4, T_BODY, T_CAP, T_META,
 };
 
 // one monospace text helper for both Files views
@@ -67,7 +67,8 @@ pub(super) fn editor_pane(app: &App) -> El<'_> {
     let head = file_toolbar(app, tab);
     let banner = status_banner(tab);
     let body = tab_body(app, tab);
-    let footer = editor_status_bar(tab);
+    let problems = problems_drawer(app, tab);
+    let footer = editor_status_bar(app, tab);
 
     container(column![
         tabs_bar,
@@ -78,6 +79,7 @@ pub(super) fn editor_pane(app: &App) -> El<'_> {
         hline(),
         banner,
         body,
+        problems,
         hline(),
         footer,
     ])

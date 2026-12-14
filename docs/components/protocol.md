@@ -50,8 +50,11 @@ create_dir {path}                    // создать папку на ноде
 rename_path {from, to}               // переименовать/перенести (без перезаписи существующего `to`)
 delete_path {path, recursive?}       // удалить файл/симлинк/папку (отказывает на `/` и `$HOME`)
 find_files {root, limit?}            // рекурсивный список файлов проекта (`FindFilesResult`, учитывает `.gitignore`)
-search_files {root, query, case_sensitive?, limit?} // поиск подстроки по проекту или внутри одного большого файла (`SearchFilesResult`)
+search_files {root, query, case_sensitive?, regex?, include_glob?, limit?} // поиск подстроки/regex по проекту (с glob-фильтром) или внутри одного большого файла (`SearchFilesResult`)
+replace_in_files {root, query, replacement, case_sensitive?, regex?, include_glob?, paths?} // атомарная замена по проекту (`ReplaceFilesResult`)
 git_file_diff {path}                 // изменённые строки файла относительно `HEAD` и unified diff (`GitFileDiffResult`)
+git_repo_status {root}               // статусы working tree (`M`/`A`/`U`/`D`/`R`) репозитория (`GitRepoStatusResult`)
+git_revert_file {path}               // откат отслеживаемого файла к `HEAD` (`git checkout HEAD -- <file>`)
 halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}

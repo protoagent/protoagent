@@ -3,6 +3,7 @@
 //! view-model structs (`SessionView`, `PrView`) and are generic over the message type.
 
 mod blocks;
+pub mod diff;
 mod fleet;
 pub mod markdown;
 mod pipeline;
@@ -13,8 +14,9 @@ mod state;
 mod text;
 
 pub use blocks::*;
+pub use diff::{view_diff, view_diff_with, view_markdown_diff, DiffRenderOpts};
 pub use fleet::*;
-pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading};
+pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading, MdImage};
 pub use pipeline::*;
 pub use pr::*;
 pub use primitives::*;

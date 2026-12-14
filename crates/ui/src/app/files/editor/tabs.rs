@@ -184,6 +184,11 @@ impl App {
                 _ => None,
             };
             let edit = matches!(restored_md_mode, Some(MdMode::Split | MdMode::Source));
+            let pending_jump = if item.line > 0 || item.col > 0 {
+                Some((item.line, item.col))
+            } else {
+                None
+            };
             self.files.editor.tabs.push(OpenFileTab {
                 key: key.clone(),
                 name,
@@ -191,7 +196,8 @@ impl App {
                 body: TabBody::Loading,
                 preview: item.preview,
                 restored_md_mode,
-                pending_jump: None,
+                restored_wrap: item.wrap,
+                pending_jump,
             });
             tasks.push(self.fetch_file_for_tab(key, gen, edit));
         }
@@ -241,6 +247,7 @@ impl App {
             body: TabBody::Loading,
             preview: false,
             restored_md_mode: None,
+            restored_wrap: None,
             pending_jump: None,
         });
         self.files.editor.active = Some(self.files.editor.tabs.len() - 1);
@@ -280,6 +287,7 @@ impl App {
                 body: TabBody::Loading,
                 preview: true,
                 restored_md_mode: None,
+                restored_wrap: None,
                 pending_jump: None,
             };
             self.files.editor.active = Some(prev_idx);
@@ -292,6 +300,7 @@ impl App {
                 body: TabBody::Loading,
                 preview: true,
                 restored_md_mode: None,
+                restored_wrap: None,
                 pending_jump: None,
             });
             self.files.editor.active = Some(self.files.editor.tabs.len() - 1);

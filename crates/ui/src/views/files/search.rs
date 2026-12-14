@@ -43,12 +43,74 @@ pub(in crate::views) fn search_sidebar(app: &App, width: Length) -> El<'_> {
         None,
         Msg::Files(FilesMsg::SearchToggleCase),
     );
-    let controls = container(
-        row![input, case_btn]
+    let regex_btn = btn(
+        ".*",
+        if s.regex { Kind::Primary } else { Kind::Quiet },
+        false,
+        None,
+        Msg::Files(FilesMsg::SearchToggleRegex),
+    );
+    let glob_input = text_input("Files to include (e.g. *.rs)", &s.include_glob)
+        .size(T_CAP)
+        .padding([SP1, SP2])
+        .on_input(|g| Msg::Files(FilesMsg::SearchGlob(g)))
+        .on_submit(Msg::Files(FilesMsg::SearchSubmit));
+
+    let replace_input = text_input("Replace with…", &s.replace)
+        .size(T_CAP)
+        .padding([SP1, SP2])
+        .on_input(|r| Msg::Files(FilesMsg::ReplaceQuery(r)));
+    let can_replace = !s.query.trim().is_empty() && !s.matches.is_empty() && !s.replacing;
+    let replace_btn = btn(
+        if s.replacing { "Replacing…" } else { "All" },
+        Kind::Quiet,
+        !can_replace,
+        None,
+        Msg::Files(FilesMsg::ReplaceRequest),
+    );
+
+    let mut controls_col = column![
+        row![input, case_btn, regex_btn]
             .spacing(SP1)
             .align_y(Alignment::Center),
-    )
-    .padding([SP1, SP2]);
+        row![replace_input, replace_btn]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+        glob_input,
+    ]
+    .spacing(SP1);
+
+    if s.confirm_replace {
+        controls_col = controls_col.push(
+            container(
+                row![
+                    t("Replace all matches?", T_CAP, FG_2),
+                    space::horizontal(),
+                    btn(
+                        "Replace",
+                        Kind::Primary,
+                        false,
+                        None,
+                        Msg::Files(FilesMsg::ReplaceConfirm),
+                    ),
+                    btn(
+                        "Cancel",
+                        Kind::Quiet,
+                        false,
+                        None,
+                        Msg::Files(FilesMsg::ReplaceCancel),
+                    ),
+                ]
+                .spacing(SP1)
+                .align_y(Alignment::Center),
+            )
+            .padding([SP1, SP2])
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_S)),
+        );
+    }
+
+    let controls = container(controls_col).padding([SP1, SP2]);
 
     let mut summary_text = if s.loading {
         "Searching…".to_string()
