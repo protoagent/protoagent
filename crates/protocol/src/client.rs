@@ -533,6 +533,60 @@ impl Connection {
         Ok(())
     }
 
+    /// Whether the connected daemon reports [`super::cap::WRITE_FILE`] (or predates `caps`, in
+    /// which case saving falls back to trying `WriteFile` and checking `is_unknown_request`).
+    pub fn supports_write_file(&self) -> bool {
+        !self.lacks(super::cap::WRITE_FILE)
+    }
+
+    /// Recursively lists project file paths under absolute directory `root`.
+    /// Older daemons that do not know `find_files` return an empty result.
+    pub fn find_files(&mut self, root: &str, limit: u32) -> Result<super::FindFilesResult> {
+        match self.call(&Request::FindFiles {
+            root: root.into(),
+            limit,
+        }) {
+            Ok(resp) => Self::data(resp),
+            Err(e) if super::is_unknown_request(&e) => Ok(super::FindFilesResult {
+                root: root.into(),
+                files: Vec::new(),
+                truncated: false,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Searches UTF-8 text files under absolute directory `root` (or inside a single file) for
+    /// `query`. Older daemons that do not know `search_files` return an empty result.
+    pub fn search_files(
+        &mut self,
+        root: &str,
+        query: &str,
+        case_sensitive: bool,
+        limit: u32,
+    ) -> Result<super::SearchFilesResult> {
+        match self.call(&Request::SearchFiles {
+            root: root.into(),
+            query: query.into(),
+            case_sensitive,
+            limit,
+        }) {
+            Ok(resp) => Self::data(resp),
+            Err(e) if super::is_unknown_request(&e) => Ok(super::SearchFilesResult::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Computes per-line git working-tree changes against `HEAD` for absolute file `path`.
+    /// Older daemons that do not know `git_file_diff` return an untracked empty result.
+    pub fn git_file_diff(&mut self, path: &str) -> Result<super::GitFileDiffResult> {
+        match self.call(&Request::GitFileDiff { path: path.into() }) {
+            Ok(resp) => Self::data(resp),
+            Err(e) if super::is_unknown_request(&e) => Ok(super::GitFileDiffResult::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The session's artifacts as raw JSON (`[]` if none).
     pub fn artifacts(&mut self, name: &str) -> Result<serde_json::Value> {
         let resp = self.call(&Request::Artifacts { name: name.into() })?;

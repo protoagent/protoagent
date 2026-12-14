@@ -175,7 +175,7 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
         line(
-            format!("{} + wheel, lines", app.keys.mouse_label()),
+            format!("{} + wheel, lines", app.keys.map.mouse_label()),
             choice(
                 app.prefs.ctrl_scroll,
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
@@ -276,8 +276,90 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
     ];
+    let ed = &app.prefs.editor;
+    let ed_font = [12.0, 13.0, 14.0, 15.0, 17.0]
+        .into_iter()
+        .find(|x| near(f64::from(*x), f64::from(ed.font_size)))
+        .unwrap_or(ed.font_size);
+    let editor_rows = vec![
+        line(
+            "Editor font size",
+            choice(
+                ed_font,
+                &[
+                    (12.0, "12 px"),
+                    (13.0, "13 px"),
+                    (14.0, "14 px"),
+                    (15.0, "15 px"),
+                    (17.0, "17 px"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetEditorFont(x)),
+            ),
+        ),
+        line(
+            "Indentation",
+            choice(
+                ed.indent.as_str(),
+                &[
+                    ("spaces_2", "2 spaces"),
+                    ("spaces_4", "4 spaces"),
+                    ("tabs", "Tabs"),
+                ],
+                |s| Msg::Pref(PrefMsg::SetEditorIndent(s.to_string())),
+            ),
+        ),
+        line(
+            "Default Markdown view",
+            choice(
+                ed.md_default.as_str(),
+                &[
+                    ("preview", "Preview"),
+                    ("split", "Split"),
+                    ("source", "Source"),
+                ],
+                |m| Msg::Pref(PrefMsg::SetEditorMdDefault(m.to_string())),
+            ),
+        ),
+        line(
+            "Show whitespace characters",
+            toggle(
+                ed.show_whitespace,
+                Msg::Pref(PrefMsg::ToggleEditorWhitespace),
+            ),
+        ),
+        line(
+            "Indent guides",
+            toggle(
+                ed.indent_guides,
+                Msg::Pref(PrefMsg::ToggleEditorIndentGuides),
+            ),
+        ),
+        line(
+            "Sticky scroll headers",
+            toggle(
+                ed.sticky_scroll,
+                Msg::Pref(PrefMsg::ToggleEditorStickyScroll),
+            ),
+        ),
+        line(
+            "Rainbow bracket pairs",
+            toggle(
+                ed.rainbow_brackets,
+                Msg::Pref(PrefMsg::ToggleEditorRainbowBrackets),
+            ),
+        ),
+        line(
+            "Vim mode by default",
+            toggle(ed.vim_default, Msg::Pref(PrefMsg::ToggleEditorVimDefault)),
+        ),
+        line(
+            "Local LSP servers (rust-analyzer, TS, pyright)",
+            toggle(ed.lsp_enabled, Msg::Pref(PrefMsg::ToggleEditorLsp)),
+        ),
+    ];
     let groups = [
         section("Appearance & terminal", appearance),
+        section("Editor", editor_rows),
         section("Rail", rail_rows),
         section("Resource warnings", alert_rows),
         section("Files from nodes", cache_rows),
@@ -326,11 +408,11 @@ fn shortcuts(app: &App) -> El<'_> {
             ),
         ),
     ];
-    for w in &app.key_warnings {
+    for w in &app.keys.warnings {
         general_rows.push(t(format!("ui.json keys: {w}"), T_META, FG_2).into());
     }
     let mut secs: Vec<El<'_>> = vec![section("Keymap", general_rows)];
-    let capturing = |a, slot| app.rebinding == Some(crate::app::Rebind { action: a, slot });
+    let capturing = |a, slot| app.keys.rebinding == Some(crate::app::Rebind { action: a, slot });
     let groups = [
         Group::Nav,
         Group::Selected,
@@ -344,7 +426,7 @@ fn shortcuts(app: &App) -> El<'_> {
         let mut rows_in: Vec<El<'_>> = Vec::new();
         for &a in ALL.iter().filter(|a| a.group() == g) {
             let mut slots = row![].spacing(SP_S).align_y(Alignment::Center);
-            for (i, chord) in app.keys.chords(a).iter().enumerate() {
+            for (i, chord) in app.keys.map.chords(a).iter().enumerate() {
                 slots = slots.push(if capturing(a, Some(i)) {
                     btn(
                         "Press keys… (Esc cancels, ⌫ removes)",
@@ -355,7 +437,7 @@ fn shortcuts(app: &App) -> El<'_> {
                     )
                 } else {
                     btn(
-                        &app.keys.chord_label(*chord),
+                        &app.keys.map.chord_label(*chord),
                         Kind::Normal,
                         true,
                         None,
@@ -394,7 +476,7 @@ fn shortcuts(app: &App) -> El<'_> {
                 .spacing(SP2)
                 .align_y(Alignment::Center)]
             .spacing(SP1);
-            if let Some(n) = app.rebind_note.as_ref().filter(|n| n.action == a) {
+            if let Some(n) = app.keys.note.as_ref().filter(|n| n.action == a) {
                 entry = entry.push(if n.refused {
                     let word = components::state_word_as(crate::data::SessionState::Error, &n.text);
                     if n.pending.is_some() {
@@ -423,7 +505,7 @@ fn shortcuts(app: &App) -> El<'_> {
         }
         secs.push(section(g.title(), rows_in));
     }
-    let other_rows: Vec<El<'_>> = crate::app::hotkey_list(&app.keys)
+    let other_rows: Vec<El<'_>> = crate::app::hotkey_list(&app.keys.map)
         .into_iter()
         .map(|(k, what)| {
             row![t(what, T_BODY, FG), space::horizontal(), kbd(&k)]

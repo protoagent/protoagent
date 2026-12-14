@@ -369,7 +369,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             // the selection is drawn below, on top of a colour tag
             on: false,
             num: (n < 10).then_some(n),
-            show_num: app.digit_mods_held,
+            show_num: app.keys.digit_mods_held,
             // an open session shows its group's number at the right, inside the hover tint
             end: open_mark(app, &session),
             right: app

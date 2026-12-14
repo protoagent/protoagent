@@ -18,14 +18,21 @@ impl App {
         match msg {
             PaletteMsg::Open => {
                 self.palette.open(&self.palette_items());
-                iced::widget::operation::focus(palette::INPUT_ID)
+                let (node, root) = self.default_files_root();
+                Task::batch([
+                    iced::widget::operation::focus(palette::INPUT_ID),
+                    self.ensure_project_files(node, root),
+                ])
             }
             PaletteMsg::Close => {
                 self.palette.close();
                 Task::none()
             }
             PaletteMsg::Query(q) => {
-                self.palette.query(q, &self.palette_items());
+                // Quick Open filters project files by the query: store it before the items
+                self.palette.query = q.clone();
+                let items = self.palette_items();
+                self.palette.query(q, &items);
                 Task::none()
             }
             PaletteMsg::Move(d) => {
@@ -65,10 +72,84 @@ impl App {
         self.palette_sessions(&mut items);
         // разговоры агентов текущего проекта, ещё без задания
         self.palette_earlier(&mut items, &here);
+        // open editor tabs and cached files in the current browser directory (Quick Open)
+        self.palette_files(&mut items);
         palette_view(&mut items);
         self.palette_layout(&mut items);
         self.palette_nodes(&mut items);
         items
+    }
+
+    /// Quick Open entries for open file tabs, recursive project files (when indexed), and
+    /// fallback cached entries in the current browser directory.
+    fn palette_files(&self, items: &mut Vec<palette::Item>) {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        for (idx, tab) in self.files.editor.tabs.iter().enumerate() {
+            seen.insert(tab.key.path.clone());
+            let mark = if tab.is_dirty() { " ●" } else { "" };
+            items.push(palette::Item {
+                section: "Files",
+                label: format!(
+                    "Open tab: {}{mark} ({})",
+                    tab.name,
+                    views::tilde(&tab.key.path)
+                ),
+                msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::SelectTab(idx))),
+            });
+        }
+        items.push(palette::Item {
+            section: "Files",
+            label: "Search in project files (Ctrl+Shift+F)".into(),
+            msg: Msg::Files(FilesMsg::OpenProjectSearch),
+        });
+        if let Some(index) = &self.files.project_files {
+            let q = self.palette.query.trim().to_lowercase();
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            let mut added = 0usize;
+            for rel in &index.files {
+                if !tokens.is_empty() {
+                    let rl = rel.to_lowercase();
+                    if !tokens.iter().all(|tok| rl.contains(tok)) {
+                        continue;
+                    }
+                }
+                let full = format!("{}/{}", index.root.trim_end_matches('/'), rel);
+                if !seen.insert(full.clone()) {
+                    continue;
+                }
+                items.push(palette::Item {
+                    section: "Files",
+                    label: format!("File: {rel}"),
+                    // the index's node, which need not be the browser's
+                    msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::OpenOn {
+                        node: index.node.clone(),
+                        path: full,
+                    })),
+                });
+                added += 1;
+                if added >= 80 {
+                    break;
+                }
+            }
+            if added > 0 {
+                return;
+            }
+        }
+        let cwd = &self.files.model.cwd;
+        for entry in self.files.model.visible_entries(cwd).into_iter().take(60) {
+            if entry.is_dir_like() || !seen.insert(entry.path.clone()) {
+                continue;
+            }
+            items.push(palette::Item {
+                section: "Files",
+                label: format!("File: {} ({})", entry.name, views::tilde(&entry.path)),
+                msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Open {
+                    path: entry.path.clone(),
+                    edit: false,
+                })),
+            });
+        }
     }
 
     /// Group layout commands (`arrange::commands`), while terminals are open.

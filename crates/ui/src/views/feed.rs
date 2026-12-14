@@ -3,14 +3,16 @@
 
 use super::*;
 use crate::data::SessionState;
-use components::{btn, chevron, state_mark, state_word_at, surface, t, wait_ring, Kind};
+use components::{
+    btn, chevron, state_mark, state_word_at, surface, t, view_markdown_blocks, wait_ring, Kind,
+    MdDoc,
+};
 use iced::widget::text::Wrapping;
-use iced::widget::{markdown, mouse_area, pick_list, rich_text, scrollable, text_input};
+use iced::widget::{mouse_area, pick_list, scrollable, text_input};
 use protoagent_core::feed::{diff_lines, Answer, Item, PermissionState};
 use serde_json::{json, Value};
 use theme::{
-    FG, FG_2, FG_3, LINE, MONO, NEG, POS, RAISED, R_L, R_S, SP1, SP2, SP3, TERM_ASK, T_BODY,
-    T_HEAD, T_META, T_PAGE, T_TITLE,
+    FG, FG_2, FG_3, LINE, MONO, NEG, POS, RAISED, R_L, R_S, SP1, SP2, SP3, TERM_ASK, T_BODY, T_META,
 };
 
 /// Lines of a tool's result or diff shown under its call; the rest is cut with a count.
@@ -37,7 +39,7 @@ pub(crate) fn feed_pane<'a>(
         let mut f = feed.lock().unwrap();
         let (feed, md) = f.parts();
         let partial =
-            (!feed.partial.is_empty()).then(|| blocks(&key.node, &md_items(&feed.partial)));
+            (!feed.partial.is_empty()).then(|| blocks(&key.node, &MdDoc::parse(&feed.partial)));
         let queued: Vec<El> = (pane.queued.iter())
             .filter(|(q, at)| !echoed(&feed.items, q, *at))
             .map(|(q, _)| {
@@ -64,7 +66,7 @@ pub(crate) fn feed_pane<'a>(
             (earlier.into_iter())
                 .chain(all.iter().enumerate().skip(skip).map(|(n, i)| match i {
                     Item::Text { text } => {
-                        let parsed = md.entry(n).or_insert_with(|| md_items(text));
+                        let parsed = md.entry(n).or_insert_with(|| MdDoc::parse(text));
                         blocks(&key.node, parsed)
                     }
                     _ => item(pane, i),
@@ -204,7 +206,7 @@ fn tokens(n: u64) -> String {
 fn item<'a>(pane: &'a TermScreen, item: &Item) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => blocks(&pane.session.node, &md_items(text)),
+        Item::Text { text } => blocks(&pane.session.node, &MdDoc::parse(text)),
         Item::Thinking { text } => prose(text, T_META, FG_3).into(),
         Item::Tool {
             id,
@@ -395,214 +397,11 @@ fn tool<'a>(
         .into()
 }
 
-/// The look of the assistant's Markdown: the house fonts and colors.
-fn md_style() -> markdown::Style {
-    markdown::Style {
-        font: theme::SANS,
-        inline_code_highlight: markdown::Highlight {
-            background: RAISED.into(),
-            border: iced::border::rounded(R_S),
-        },
-        inline_code_padding: Padding::from([0.0, 3.0]),
-        inline_code_color: FG,
-        inline_code_font: MONO,
-        code_block_font: MONO,
-        link_color: theme::RUN,
-    }
-}
-
-/// Markdown's spans with `**strong**` in the loaded Geist SemiBold: iced asks for Bold, a face
-/// the UI does not load, and each OS then substitutes a system font of its own.
-fn spans(
-    text: &markdown::Text,
-    style: markdown::Style,
-) -> Vec<iced::widget::text::Span<'static, markdown::Uri>> {
-    text.spans(style)
-        .iter()
-        .cloned()
-        .map(|mut s| {
-            if let Some(f) = s.font.as_mut().filter(|f| f.family == theme::SANS.family) {
-                if f.weight == iced::font::Weight::Bold {
-                    f.weight = iced::font::Weight::Semibold;
-                }
-            }
-            s
-        })
-        .collect()
-}
-
-/// The assistant's Markdown as house widgets. Built from `markdown::Item`s rather than with
-/// `markdown::view`, which borrows the items: here they sit behind the feed's lock.
-fn blocks<'a>(node: &crate::NodeId, items: &[markdown::Item]) -> El<'a> {
-    Column::with_children(items.iter().map(|i| block(node, i)))
-        .spacing(SP2)
-        .width(Length::Fill)
-        .into()
-}
-
-fn block<'a>(node: &crate::NodeId, item: &markdown::Item) -> El<'a> {
-    let style = md_style();
-    let rich = |text: &markdown::Text, size: f32| {
-        let node = node.clone();
-        rich_text(spans(text, style))
-            .size(size)
-            .color(FG)
-            .wrapping(Wrapping::Word)
-            .on_link_click(move |url: markdown::Uri| Msg::Window(WindowMsg::open_on(&node, url)))
-    };
-    match item {
-        markdown::Item::Heading(level, text) => {
-            let size = match level {
-                markdown::HeadingLevel::H1 => T_PAGE,
-                markdown::HeadingLevel::H2 => T_HEAD,
-                _ => T_TITLE,
-            };
-            rich(text, size).font(theme::SANS_SEMI).into()
-        }
-        markdown::Item::Paragraph(text) => rich(text, T_BODY).into(),
-        markdown::Item::CodeBlock {
-            language, lines, ..
-        } => {
-            let diff = language.as_deref() == Some("diff");
-            let rows = lines.iter().map(|line| {
-                // a span carries its own font, so the block's style sets the monospace one
-                let mono = markdown::Style {
-                    font: MONO,
-                    ..style
-                };
-                let r = rich_text(line.spans(mono))
-                    .size(T_META)
-                    .color(FG)
-                    .wrapping(Wrapping::None);
-                // a diff block colors whole lines by their sign, as the tool diffs do
-                let first = line
-                    .spans(style)
-                    .first()
-                    .and_then(|s| s.text.chars().next());
-                match first {
-                    Some('+') if diff => r.color(POS),
-                    Some('-') if diff => r.color(NEG),
-                    Some('@') if diff => r.color(FG_3),
-                    _ => r,
-                }
-                .into()
-            });
-            container(
-                scrollable(Column::with_children(rows).padding(SP2))
-                    .direction(scrollable::Direction::Horizontal(Default::default())),
-            )
-            .width(Length::Fill)
-            .style(|_| surface(RAISED, LINE, R_S))
-            .into()
-        }
-        markdown::Item::List { start, bullets } => {
-            Column::with_children(bullets.iter().enumerate().map(|(n, b)| {
-                let (items, mark) = match b {
-                    markdown::Bullet::Point { items } => (
-                        items,
-                        match start {
-                            Some(s) => format!("{}.", s + n as u64),
-                            None => "•".into(),
-                        },
-                    ),
-                    markdown::Bullet::Task { items, done } => {
-                        (items, if *done { "[x]" } else { "[ ]" }.into())
-                    }
-                };
-                row![t(mark, T_BODY, FG_3), blocks(node, items)]
-                    .spacing(SP2)
-                    .into()
-            }))
-            .spacing(SP1)
-            .into()
-        }
-        markdown::Item::Quote(items) => row![iced::widget::rule::vertical(2), blocks(node, items)]
-            .spacing(SP3)
-            .height(Length::Shrink)
-            .into(),
-        markdown::Item::Rule => container(space())
-            .height(1)
-            .width(Length::Fill)
-            .style(|_| surface(LINE, LINE, 0.0))
-            .into(),
-        markdown::Item::Image { alt, .. } => rich(alt, T_BODY).color(FG_3).into(),
-        // `md_items` turns tables into code blocks; this is only reached for one it missed
-        markdown::Item::Table { columns, .. } => {
-            Row::with_children(columns.iter().map(|c| blocks(node, &c.header)))
-                .spacing(SP3)
-                .into()
-        }
-    }
-}
-
-/// Markdown items of `text`. A table becomes a code block of aligned columns first: iced 0.14
-/// parses its rows but keeps them private (`markdown::Row::cells`), so it could not be drawn.
-/// shortcut: cell text keeps its Markdown marks; draw real cells once iced exposes rows
-fn md_items(text: &str) -> Vec<markdown::Item> {
-    markdown::parse(&tables_as_code(text)).collect()
-}
-
-/// GFM tables (a `|` header line, then a `|---|` separator) as fenced blocks, columns padded.
-fn tables_as_code(text: &str) -> String {
-    let cells = |l: &str| -> Vec<String> {
-        let l = l.trim().trim_start_matches('|').trim_end_matches('|');
-        l.split('|').map(|c| c.trim().to_string()).collect()
-    };
-    let sep = |l: &str| {
-        let l = l.trim();
-        l.starts_with('|') && l.contains('-') && l.chars().all(|c| "|-: ".contains(c))
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    let (mut out, mut i, mut fence) = (String::new(), 0, false);
-    while i < lines.len() {
-        let l = lines[i];
-        fence ^= l.trim_start().starts_with("```");
-        let table =
-            !fence && l.trim_start().starts_with('|') && lines.get(i + 1).is_some_and(|n| sep(n));
-        if !table {
-            out += l;
-            out.push('\n');
-            i += 1;
-            continue;
-        }
-        let mut rows = vec![cells(l)];
-        i += 2;
-        while i < lines.len() && lines[i].trim_start().starts_with('|') {
-            rows.push(cells(lines[i]));
-            i += 1;
-        }
-        let n = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let width = |c: usize| {
-            rows.iter()
-                .filter_map(|r| r.get(c))
-                .map(|s| s.chars().count())
-                .max()
-                .unwrap_or(0)
-        };
-        let widths: Vec<usize> = (0..n).map(width).collect();
-        let line = |r: &[String]| {
-            let padded = (0..n).map(|c| {
-                let s = r.get(c).map_or("", String::as_str);
-                format!("{s}{}", " ".repeat(widths[c] - s.chars().count()))
-            });
-            padded.collect::<Vec<_>>().join("  ").trim_end().to_string()
-        };
-        out += "```\n";
-        out += &line(&rows[0]);
-        out.push('\n');
-        out += &widths
-            .iter()
-            .map(|w| "-".repeat(*w))
-            .collect::<Vec<_>>()
-            .join("  ");
-        out.push('\n');
-        for r in &rows[1..] {
-            out += &line(r);
-            out.push('\n');
-        }
-        out += "```\n";
-    }
-    out
+/// Renders the assistant's Markdown through the shared GFM component (`components::markdown`),
+/// which handles real tables, tasklists, and syntax-highlighted code blocks while keeping house
+/// muted diff colors.
+fn blocks<'a>(node: &'a crate::NodeId, doc: &MdDoc) -> El<'a> {
+    view_markdown_blocks(doc, move |url| Msg::Window(WindowMsg::open_on(node, url)))
 }
 
 /// Text that wraps at word boundaries (the house `t` keeps one line).
@@ -850,17 +649,18 @@ pub(super) fn saves(suggestions: &Value) -> String {
 mod tests {
     use super::*;
 
-    /// A table's rows survive as an aligned code block; a `|` line inside a fence stays.
+    /// Real GFM tables are parsed into structured `MdBlock::Table` nodes; fenced `|` blocks stay
+    /// code blocks.
     #[test]
     fn a_table_keeps_its_rows() {
+        use protoagent_ui_lib::components::markdown::MdBlock;
         let md = "Sizes:\n\n| file | lines |\n|---|--:|\n| a.rs | 12 |\n| long.rs | 3 |\n\n```\n| not | a table |\n|---|---|\n```\n";
-        assert_eq!(
-            tables_as_code(md),
-            "Sizes:\n\n```\nfile     lines\n-------  -----\na.rs     12\nlong.rs  3\n```\n\n```\n| not | a table |\n|---|---|\n```\n"
-        );
-        assert!(md_items(md)
-            .iter()
-            .all(|i| !matches!(i, markdown::Item::Table { .. })));
+        let doc = MdDoc::parse(md);
+        assert!(matches!(
+            &doc.blocks[1],
+            MdBlock::Table { headers, rows, .. } if headers.len() == 2 && rows.len() == 2
+        ));
+        assert!(matches!(&doc.blocks[2], MdBlock::CodeBlock { .. }));
     }
 
     /// A queued message counts as taken only by an echo after it was sent.

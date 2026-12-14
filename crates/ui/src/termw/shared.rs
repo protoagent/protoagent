@@ -97,7 +97,7 @@ pub struct FeedBuf {
     stream: protoagent_core::feed::Stream,
     /// Parsed Markdown of the feed's text items by index: a text item never changes once
     /// pushed, and the view is rebuilt every frame.
-    pub md: std::collections::HashMap<usize, Vec<iced::widget::markdown::Item>>,
+    pub md: std::collections::HashMap<usize, crate::components::MdDoc>,
 }
 
 impl FeedBuf {
@@ -110,7 +110,7 @@ impl FeedBuf {
         &mut self,
     ) -> (
         &protoagent_core::feed::Feed,
-        &mut std::collections::HashMap<usize, Vec<iced::widget::markdown::Item>>,
+        &mut std::collections::HashMap<usize, crate::components::MdDoc>,
     ) {
         (&self.stream.feed, &mut self.md)
     }

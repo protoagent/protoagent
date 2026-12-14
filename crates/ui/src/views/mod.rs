@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub(crate) mod adapt;
 pub(crate) mod feed;
 pub(crate) mod files;
+mod files_editor;
 mod fleet;
 mod header;
 mod history;
@@ -220,7 +221,7 @@ pub fn short(s: &str, n: usize) -> String {
     }
 }
 
-fn tilde(path: &str) -> String {
+pub(crate) fn tilde(path: &str) -> String {
     // called per row per frame; HOME does not change while the UI runs
     static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     // tests: no home, so snapshots of the fixture's paths do not depend on the machine

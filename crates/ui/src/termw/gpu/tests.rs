@@ -249,6 +249,17 @@ fn block_cursor_shows_the_glyph_under_it() {
     assert!(c.glyph.is_none());
 }
 
+/// The GPU tests take turns: run in parallel, each creating its own instance and device, the
+/// test binary crashed with SIGSEGV now and then (the app makes one device).
+static GPU_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// This test's turn on the GPU, held until it ends; a failed test does not block the others.
+fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A device, its queue and a pipeline for the GPU tests; `None` and a "skipped" line
 /// without a wgpu adapter, a panic instead when `PROTOAGENT_REQUIRE_GPU` is set.
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue, Pipeline)> {
@@ -276,6 +287,7 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue, Pipeline)> {
 /// uploaded again, a moved one is.
 #[test]
 fn ascii_fast_path_and_cursor_reuse() {
+    let _turn = gpu_turn();
     use shader::Primitive as _;
     let Some((device, queue, mut pipeline)) = gpu() else {
         return;
@@ -328,6 +340,7 @@ fn ascii_fast_path_and_cursor_reuse() {
 /// again (#305). Skipped without a wgpu adapter.
 #[test]
 fn a_glyph_refused_for_space_is_not_cached_as_missing() {
+    let _turn = gpu_turn();
     let Some((_, queue, mut pipeline)) = gpu() else {
         return;
     };
@@ -356,6 +369,7 @@ fn a_glyph_refused_for_space_is_not_cached_as_missing() {
 /// uvs and no pane has to rebuild (#363). Skipped without a wgpu adapter.
 #[test]
 fn growth_keeps_the_glyphs_in_place() {
+    let _turn = gpu_turn();
     let Some((_, queue, mut pipeline)) = gpu() else {
         return;
     };
@@ -375,6 +389,7 @@ fn growth_keeps_the_glyphs_in_place() {
 /// with the guard reset, until the stack overflowed (#212). Skipped without a wgpu adapter.
 #[test]
 fn atlas_overflow_in_one_pane_terminates() {
+    let _turn = gpu_turn();
     use shader::Primitive as _;
     let Some((device, queue, mut pipeline)) = gpu() else {
         return;
@@ -447,6 +462,7 @@ fn atlas_overflow_in_one_pane_terminates() {
 #[test]
 #[ignore = "benchmark: needs a wgpu adapter and PROTOAGENT_UI_PROF=1"]
 fn frame_lock_bench() {
+    let _turn = gpu_turn();
     use crate::termw::prof;
     use shader::{Pipeline as _, Primitive as _};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -612,6 +628,7 @@ fn frame_lock_bench() {
 #[test]
 #[ignore = "benchmark: needs a wgpu adapter"]
 fn alt_screen_damage_bench() {
+    let _turn = gpu_turn();
     use alacritty_terminal::term::TermDamage;
     use shader::{Pipeline as _, Primitive as _};
     use std::fmt::Write as _;

@@ -185,6 +185,7 @@ fn ui_state_prefs_keep_flat_keys() {
             bind: [("new_terminal".to_string(), vec!["Ctrl+N".to_string()])].into(),
             ..Default::default()
         },
+        editor: EditorPrefs::default(),
     };
     assert_eq!(ui.prefs, want);
     assert!(!ui.rail_open);

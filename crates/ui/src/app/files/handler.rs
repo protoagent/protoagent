@@ -19,6 +19,12 @@ impl App {
                 self.open_files_at(node, path)
             }
             FilesMsg::Close => {
+                if self.files.editor.is_any_dirty() {
+                    self.files.editor.confirm_close_all = true;
+                    return Task::none();
+                }
+                self.files.editor.confirm_close_all = false;
+                self.files.editor.blur_active();
                 self.files.menu = None;
                 self.files.drag = FileDrag::Idle;
                 self.ws.close_session(&SessionKey::files());
@@ -26,6 +32,7 @@ impl App {
             }
             FilesMsg::Navigate(path) => {
                 self.files.menu = None;
+                self.files.editor.blur_active();
                 self.files.model.navigate(path);
                 let cwd = self.files.model.cwd.clone();
                 let mut tasks = vec![self.fetch_dir(cwd, 0, false, false)];
@@ -76,6 +83,7 @@ impl App {
                 Task::none()
             }
             FilesMsg::Filter(q) => {
+                self.files.editor.blur_active();
                 self.files.model.filter = q;
                 Task::none()
             }
@@ -94,6 +102,7 @@ impl App {
             }
             FilesMsg::RowPress(path) => {
                 self.files.menu = None;
+                self.files.editor.blur_active();
                 let now = std::time::Instant::now();
                 let is_double = self.files.last_click.as_ref().is_some_and(|(p, t)| {
                     p == &path && now.duration_since(*t).as_millis() <= DOUBLE_CLICK_MS
@@ -106,9 +115,9 @@ impl App {
                 self.files.last_click = Some((path.clone(), now));
 
                 let order = self.visible_paths_for_selection();
-                let mode = if self.shift_held {
+                let mode = if self.keys.shift_held {
                     SelectMode::Range
-                } else if self.cmd_held {
+                } else if self.keys.cmd_held {
                     SelectMode::Toggle
                 } else {
                     SelectMode::Single
@@ -123,6 +132,18 @@ impl App {
                 };
                 if self.files.model.view == ViewMode::Columns {
                     return self.request_selected_preview();
+                }
+                // VS Code ergonomics: while editor tabs are open, single-clicking a regular file
+                // in the Explorer sidebar opens it in the reusable preview tab (italic title).
+                if self.files.editor.has_tabs() && !self.keys.shift_held && !self.keys.cmd_held {
+                    let is_file = self
+                        .files
+                        .model
+                        .find_entry(&path)
+                        .is_some_and(|e| !e.is_dir_like());
+                    if is_file {
+                        return self.open_file_preview(path);
+                    }
                 }
                 Task::none()
             }
@@ -176,17 +197,7 @@ impl App {
                         return self.handle_files(FilesMsg::Navigate(path));
                     }
                 }
-                if self.files.node.is_local() {
-                    if let Err(e) = protoagent_sys::open_path(&path) {
-                        self.push_event(&format!("open failed: {e}"), None);
-                    }
-                    Task::none()
-                } else {
-                    self.handle(Msg::Window(WindowMsg::OpenRemote(
-                        self.files.node.clone(),
-                        path,
-                    )))
-                }
+                self.open_file_in_editor(path, false)
             }
             FilesMsg::Reveal(path) => {
                 self.files.menu = None;
@@ -257,8 +268,17 @@ impl App {
                 self.files.menu = target;
                 Task::none()
             }
+            FilesMsg::PromptNewFile => {
+                self.files.menu = None;
+                self.files.editor.blur_active();
+                self.files.inline = Some(InlineAction::NewFile {
+                    name: String::new(),
+                });
+                Task::none()
+            }
             FilesMsg::PromptNewFolder => {
                 self.files.menu = None;
+                self.files.editor.blur_active();
                 self.files.inline = Some(InlineAction::NewFolder {
                     name: String::new(),
                 });
@@ -266,6 +286,7 @@ impl App {
             }
             FilesMsg::PromptRename(path) => {
                 self.files.menu = None;
+                self.files.editor.blur_active();
                 let name = std::path::Path::new(&path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -275,6 +296,7 @@ impl App {
             }
             FilesMsg::PromptDelete(path) => {
                 self.files.menu = None;
+                self.files.editor.blur_active();
                 let name = std::path::Path::new(&path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -289,7 +311,8 @@ impl App {
             }
             FilesMsg::InlineInput(s) => {
                 match &mut self.files.inline {
-                    Some(InlineAction::NewFolder { name })
+                    Some(InlineAction::NewFile { name })
+                    | Some(InlineAction::NewFolder { name })
                     | Some(InlineAction::Rename { name, .. }) => *name = s,
                     _ => {}
                 }
@@ -303,8 +326,40 @@ impl App {
                 let Some(action) = self.files.inline.take() else {
                     return Task::none();
                 };
-                let d = Daemon::for_node(&self.files.node);
+                let node = self.files.node.clone();
+                let d = Daemon::for_node(&node);
                 match action {
+                    InlineAction::NewFile { name } => {
+                        let name = name.trim().to_string();
+                        if name.is_empty()
+                            || name.contains('/')
+                            || name.contains('\\')
+                            || name == "."
+                            || name == ".."
+                        {
+                            self.push_event("invalid file name", None);
+                            return Task::none();
+                        }
+                        let target = std::path::Path::new(&self.files.model.cwd)
+                            .join(&name)
+                            .to_string_lossy()
+                            .into_owned();
+                        perform(
+                            move || {
+                                if d.with_conn(|c| c.stat_file(&target)).is_ok() {
+                                    return Err(format!("file already exists: {name}"));
+                                }
+                                match d.with_conn(|c| c.write_file(&target, b"", None)) {
+                                    Ok(_) => Ok(target),
+                                    Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                        Err(FilesError::UnsupportedDaemon.to_string())
+                                    }
+                                    Err(e) => Err(e.to_string()),
+                                }
+                            },
+                            |res| Msg::Files(FilesMsg::FileCreated(res)),
+                        )
+                    }
                     InlineAction::NewFolder { name } => {
                         let name = name.trim().to_string();
                         if name.is_empty()
@@ -328,7 +383,12 @@ impl App {
                                 }
                                 Err(e) => Err(e.to_string()),
                             },
-                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                            |res| {
+                                Msg::Files(FilesMsg::Mutated {
+                                    res,
+                                    effect: MutationEffect::None,
+                                })
+                            },
                         )
                     }
                     InlineAction::Rename { path, name } => {
@@ -349,6 +409,11 @@ impl App {
                         if to == path {
                             return Task::none();
                         }
+                        let eff = MutationEffect::Renamed {
+                            node,
+                            from: path.clone(),
+                            to: to.clone(),
+                        };
                         perform(
                             move || match d.with_conn(|c| c.rename_path(&path, &to)) {
                                 Ok(()) => Ok(format!("renamed to {name}")),
@@ -357,11 +422,15 @@ impl App {
                                 }
                                 Err(e) => Err(e.to_string()),
                             },
-                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                            move |res| Msg::Files(FilesMsg::Mutated { res, effect: eff }),
                         )
                     }
                     InlineAction::ConfirmDelete { path, name, is_dir } => {
                         self.files.model.selection.remove(&path);
+                        let eff = MutationEffect::Deleted {
+                            node,
+                            path: path.clone(),
+                        };
                         perform(
                             move || match d.with_conn(|c| c.delete_path(&path, is_dir)) {
                                 Ok(()) => Ok(format!("deleted {name}")),
@@ -370,13 +439,22 @@ impl App {
                                 }
                                 Err(e) => Err(e.to_string()),
                             },
-                            |res| Msg::Files(FilesMsg::Mutated(res)),
+                            move |res| Msg::Files(FilesMsg::Mutated { res, effect: eff }),
                         )
                     }
                 }
             }
-            FilesMsg::Mutated(res) => match res {
+            FilesMsg::Mutated { res, effect } => match res {
                 Ok(note) => {
+                    match effect {
+                        MutationEffect::None => {}
+                        MutationEffect::Renamed { node, from, to } => {
+                            self.files.editor.sync_renamed(&node, &from, &to);
+                        }
+                        MutationEffect::Deleted { node, path } => {
+                            self.files.editor.mark_deleted(&node, &path);
+                        }
+                    }
                     self.push_event(&note, None);
                     let cwd = self.files.model.cwd.clone();
                     self.fetch_dir(cwd, 0, false, true)
@@ -386,6 +464,101 @@ impl App {
                     Task::none()
                 }
             },
+            FilesMsg::FileCreated(res) => match res {
+                Ok(path) => {
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    self.push_event(&format!("created file {name}"), None);
+                    let cwd = self.files.model.cwd.clone();
+                    let refresh = self.fetch_dir(cwd, 0, false, true);
+                    let open = self.open_file_in_editor(path, true);
+                    Task::batch([refresh, open])
+                }
+                Err(e) => {
+                    self.push_event(&e, None);
+                    Task::none()
+                }
+            },
+            FilesMsg::OpenProjectSearch => {
+                let mut tasks = Vec::new();
+                let files = SessionKey::files();
+                if self.screen != crate::Screen::Terminal || self.ws.focused_key() != Some(&files) {
+                    let (node, path) = self.default_files_root();
+                    tasks.push(self.open_files_at(node, path));
+                }
+                self.files.editor.blur_active();
+                self.files.editor.sidebar_open = true;
+                self.files.search.open = true;
+                tasks.push(iced::widget::operation::focus(
+                    self.files.search.input_id.clone(),
+                ));
+                Task::batch(tasks)
+            }
+            FilesMsg::CloseProjectSearch => {
+                self.files.search.open = false;
+                Task::none()
+            }
+            FilesMsg::SearchQuery(q) => {
+                self.files.search.query = q;
+                if self.files.search.query.trim().len() >= 2
+                    || self.files.search.query.trim().is_empty()
+                {
+                    self.run_project_search()
+                } else {
+                    Task::none()
+                }
+            }
+            FilesMsg::SearchToggleCase => {
+                self.files.search.case_sensitive = !self.files.search.case_sensitive;
+                if !self.files.search.query.trim().is_empty() {
+                    self.run_project_search()
+                } else {
+                    Task::none()
+                }
+            }
+            FilesMsg::SearchSubmit => self.run_project_search(),
+            FilesMsg::SearchLoaded { gen, res } => {
+                if gen != self.files.search.gen {
+                    return Task::none();
+                }
+                self.files.search.loading = false;
+                match res {
+                    Ok(r) => {
+                        self.files.search.matches = r.matches;
+                        self.files.search.truncated = r.truncated;
+                        self.files.search.error = None;
+                    }
+                    Err(e) => {
+                        self.files.search.matches.clear();
+                        self.files.search.truncated = false;
+                        self.files.search.error = Some(e);
+                    }
+                }
+                Task::none()
+            }
+            FilesMsg::ProjectFilesLoaded { node, root, res } => {
+                // a slower answer for a root asked about before the current one
+                if self.files.project_files_loading != Some((node.clone(), root.clone())) {
+                    return Task::none();
+                }
+                self.files.project_files_loading = None;
+                if let Ok(r) = res {
+                    self.files.project_files = Some(ProjectFileIndex {
+                        node,
+                        root,
+                        files: r.files,
+                        truncated: r.truncated,
+                    });
+                    if self.palette.open {
+                        let items = self.palette_items();
+                        self.palette.update_items(&items);
+                    }
+                }
+                Task::none()
+            }
+            FilesMsg::Editor(em) => self.handle_editor(em),
             FilesMsg::Loaded {
                 node,
                 path,
