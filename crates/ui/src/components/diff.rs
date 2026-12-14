@@ -160,11 +160,49 @@ fn build_split_indices(lines: &[PrecomputedLine]) -> Vec<SplitIndex> {
 
 /// Renders a [`PrecomputedDiff`] using viewport windowing so only visible rows (± overscan) are
 /// materialized in `view()`.
-pub fn view_precomputed_diff<'a, M: 'a>(
+pub fn view_precomputed_diff<'a, M: Clone + 'a>(
     diff: &'a PrecomputedDiff,
     mode: DiffViewMode,
     scroll_y: f32,
     viewport_h: f32,
+) -> Element<'a, M> {
+    let no_click: Option<&dyn Fn(u32, &'static str) -> M> = None;
+    let no_slot: Option<&dyn Fn(u32, &'static str) -> Option<Element<'a, M>>> = None;
+    render_precomputed_window(diff, mode, scroll_y, viewport_h, no_click, no_slot)
+}
+
+/// Interactive variant of [`view_precomputed_diff`] for the PR Viewer: renders a clickable `+`
+/// button on each code line's gutter (`on_comment_line(line, side)`) and optional inline widgets
+/// (review threads, inline comment composer) directly below matching lines (`slot_after`).
+pub fn view_precomputed_diff_interactive<'a, M: Clone + 'a, FClick, FSlot>(
+    diff: &'a PrecomputedDiff,
+    mode: DiffViewMode,
+    scroll_y: f32,
+    viewport_h: f32,
+    on_comment_line: FClick,
+    slot_after: FSlot,
+) -> Element<'a, M>
+where
+    FClick: Fn(u32, &'static str) -> M,
+    FSlot: Fn(u32, &'static str) -> Option<Element<'a, M>>,
+{
+    render_precomputed_window(
+        diff,
+        mode,
+        scroll_y,
+        viewport_h,
+        Some(&on_comment_line),
+        Some(&slot_after),
+    )
+}
+
+fn render_precomputed_window<'a, M: Clone + 'a>(
+    diff: &'a PrecomputedDiff,
+    mode: DiffViewMode,
+    scroll_y: f32,
+    viewport_h: f32,
+    on_comment_line: Option<&dyn Fn(u32, &'static str) -> M>,
+    slot_after: Option<&dyn Fn(u32, &'static str) -> Option<Element<'a, M>>>,
 ) -> Element<'a, M> {
     let total = diff.row_count(mode);
     if total == 0 {
@@ -177,19 +215,46 @@ pub fn view_precomputed_diff<'a, M: 'a>(
     let top_h = first as f32 * DIFF_ROW_H;
     let bot_h = (total.saturating_sub(end)) as f32 * DIFF_ROW_H;
 
-    let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(end.saturating_sub(first) + 2);
+    let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(end.saturating_sub(first) + 8);
     if top_h > 0.0 {
         rows.push(space::vertical().height(top_h).into());
     }
     match mode {
         DiffViewMode::Unified => {
             for p in &diff.lines[first..end] {
-                rows.push(render_precomputed_unified_row(p));
+                rows.push(render_precomputed_unified_row(p, on_comment_line));
+                if let Some(slot_fn) = slot_after {
+                    if let Some((ln, side)) = line_target(&p.line) {
+                        if let Some(el) = slot_fn(ln, side) {
+                            rows.push(el);
+                        }
+                    }
+                }
             }
         }
         DiffViewMode::Split => {
             for &pair in &diff.split[first..end] {
-                rows.push(render_precomputed_split_row(&diff.lines, pair));
+                rows.push(render_precomputed_split_row(
+                    &diff.lines,
+                    pair,
+                    on_comment_line,
+                ));
+                if let Some(slot_fn) = slot_after {
+                    let target = match pair {
+                        SplitIndex::Both(i) => line_target(&diff.lines[i].line),
+                        SplitIndex::Side { right: Some(i), .. } => line_target(&diff.lines[i].line),
+                        SplitIndex::Side {
+                            left: Some(i),
+                            right: None,
+                        } => line_target(&diff.lines[i].line),
+                        _ => None,
+                    };
+                    if let Some((ln, side)) = target {
+                        if let Some(el) = slot_fn(ln, side) {
+                            rows.push(el);
+                        }
+                    }
+                }
             }
         }
     }
@@ -202,7 +267,25 @@ pub fn view_precomputed_diff<'a, M: 'a>(
         .into()
 }
 
-fn render_precomputed_unified_row<'a, M: 'a>(p: &'a PrecomputedLine) -> Element<'a, M> {
+fn line_target(l: &DiffLine) -> Option<(u32, &'static str)> {
+    match l.sign {
+        '@' => None,
+        '-' => l
+            .old_no
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|n| (n, "LEFT")),
+        _ => l
+            .new_no
+            .or(l.old_no)
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|n| (n, "RIGHT")),
+    }
+}
+
+fn render_precomputed_unified_row<'a, M: Clone + 'a>(
+    p: &'a PrecomputedLine,
+    on_comment_line: Option<&dyn Fn(u32, &'static str) -> M>,
+) -> Element<'a, M> {
     let l = &p.line;
     if l.sign == '@' {
         return container(t(l.text.clone(), T_CAP, FG_3).font(MONO))
@@ -225,24 +308,37 @@ fn render_precomputed_unified_row<'a, M: 'a>(p: &'a PrecomputedLine) -> Element<
 
     let old_s = l.old_no.map_or_else(String::new, |n| n.to_string());
     let new_s = l.new_no.map_or_else(String::new, |n| n.to_string());
-    let gutter = container(
-        row![
-            container(t(old_s, T_CAP, SYN_COMMENT).font(MONO))
-                .width(34)
-                .align_x(Alignment::End),
-            container(t(new_s, T_CAP, SYN_COMMENT).font(MONO))
-                .width(34)
-                .align_x(Alignment::End),
-        ]
-        .spacing(SP1),
-    )
-    .padding([0.0, SP1 + SP_XS])
-    .height(Length::Fixed(DIFF_ROW_H))
-    .align_y(Alignment::Center)
-    .style(move |_| container::Style {
-        background: gutter_bg.map(Background::Color),
-        ..Default::default()
-    });
+    let mut gutter_row = row![
+        container(t(old_s, T_CAP, SYN_COMMENT).font(MONO))
+            .width(34)
+            .align_x(Alignment::End),
+        container(t(new_s, T_CAP, SYN_COMMENT).font(MONO))
+            .width(34)
+            .align_x(Alignment::End),
+    ]
+    .spacing(SP1)
+    .align_y(Alignment::Center);
+    if let (Some(cb), Some((ln, side))) = (on_comment_line, line_target(l)) {
+        gutter_row = gutter_row.push(
+            iced::widget::mouse_area(
+                container(t("+", T_CAP, FG_3).font(MONO_SEMI))
+                    .width(16)
+                    .height(Length::Fixed(DIFF_ROW_H))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_press(cb(ln, side)),
+        );
+    }
+    let gutter = container(gutter_row)
+        .padding([0.0, SP1 + SP_XS])
+        .height(Length::Fixed(DIFF_ROW_H))
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: gutter_bg.map(Background::Color),
+            ..Default::default()
+        });
 
     let sign_cell = container(t(l.sign.to_string(), T_META, sign_color).font(MONO_SEMI))
         .width(16)
@@ -282,9 +378,10 @@ fn render_precomputed_unified_row<'a, M: 'a>(p: &'a PrecomputedLine) -> Element<
     .into()
 }
 
-fn render_precomputed_split_row<'a, M: 'a>(
+fn render_precomputed_split_row<'a, M: Clone + 'a>(
     lines: &'a [PrecomputedLine],
     pair: SplitIndex,
+    on_comment_line: Option<&dyn Fn(u32, &'static str) -> M>,
 ) -> Element<'a, M> {
     let cell = |idx: Option<usize>, is_right: bool| -> Element<'a, M> {
         let Some(p) = idx.and_then(|i| lines.get(i)) else {
@@ -301,11 +398,26 @@ fn render_precomputed_split_row<'a, M: 'a>(
             _ => (None, None, FG_3, if is_right { l.new_no } else { l.old_no }),
         };
         let n_s = num.map_or_else(String::new, |n| n.to_string());
-        let gutter = container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
-            .width(34)
-            .height(Length::Fixed(DIFF_ROW_H))
-            .align_x(Alignment::End)
-            .align_y(Alignment::Center)
+        let gutter_inner: Element<'a, M> =
+            match (on_comment_line, num.and_then(|n| u32::try_from(n).ok())) {
+                (Some(cb), Some(ln)) => iced::widget::mouse_area(
+                    container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
+                        .width(34)
+                        .height(Length::Fixed(DIFF_ROW_H))
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::Center),
+                )
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_press(cb(ln, if is_right { "RIGHT" } else { "LEFT" }))
+                .into(),
+                _ => container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
+                    .width(34)
+                    .height(Length::Fixed(DIFF_ROW_H))
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Center)
+                    .into(),
+            };
+        let gutter = container(gutter_inner)
             .padding([0.0, SP1])
             .style(move |_| container::Style {
                 background: gutter_bg.map(Background::Color),

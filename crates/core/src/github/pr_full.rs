@@ -177,6 +177,16 @@ pub struct PrFileDiff {
     pub truncated: bool,
 }
 
+/// Before/after raw image bytes (base64-encoded) for a changed image file in a PR.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrImageDiff {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_b64: Option<String>,
+}
+
 pub fn overview_query(owner: &str, repo: &str, number: u64) -> String {
     format!(
         "query {{ repository(owner: {}, name: {}) {{
