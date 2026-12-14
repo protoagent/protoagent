@@ -26,7 +26,9 @@ pub const HEADLESS_ARGS: [&str; 4] = ["-p", "--output-format", "stream-json", "-
 /// Added to the contract of a headless step: nobody answers a permission prompt there, and
 /// Claude checks each part of `a && b | c` on its own, so a compound command is denied when
 /// any part is not allowed (seen in the experiment, `research/context-permissions.md`).
-pub const HEADLESS_CONTRACT: &str = "No one can answer permission prompts in this session: run one command per Bash call, without `&&`, `;` or `|`.";
+/// Extra contract appended to headless pipeline step prompts. Permission prompts route to
+/// protoagent's queue and feed view via `--permission-prompt-tool stdio`.
+pub const HEADLESS_CONTRACT: &str = "This is a headless pipeline step: permission prompts are answered by the operator in protoagent; run `protoagent handoff` when the step is complete.";
 
 /// Step `step` runs headless: marked so, in a run whose client allowed it.
 pub fn headless(run: &Run, step: usize) -> bool {
@@ -462,8 +464,7 @@ impl Step {
                     .extend(["--allowedTools".into(), HANDOFF_ALLOW.into()]);
             }
             if headless(&self.r, i) {
-                spec.args
-                    .extend(kind.headless_pipeline_args().iter().map(|s| (*s).into()));
+                spec.headless = true;
             }
         }
         Some(spec)

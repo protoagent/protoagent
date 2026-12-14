@@ -201,24 +201,25 @@ resume. Команда или скрипт run-шага обязаны выде�
 повторный push безопасен, деплой сверяет версию. Кодом это не закрывается; так написаны
 `steps/*.sh` фабрики (`pr.sh`, FACTORY §5.2).
 
-### 3.5. Headless-шаги (эксперимент)
+### 3.5. Headless-шаги
 
-`headless = true` у шага `agent`/`role` агента с `AgentCaps::headless` (Claude и `agy`): шаг идёт
-без TUI — к args добавляются `AgentKind::headless_pipeline_args` (для Claude — `-p --output-format
-stream-json --verbose`, для `agy` — `--output-format stream-json` с промптом через `-p`), в лог
-сессии пишется NDJSON. PTY, лог, бюджеты, reaper и правила завершения (handoff — `Done`, выход без
+`headless = true` у шага `agent`/`role` агента с `AgentCaps::headless` (Claude и `agy`): движок ставит
+`spec.headless = true` у задания шага — демон запускает процесс через `PtyChild::spawn_pipes` с
+`AgentKind::headless_interactive_args` (у Claude — `-p --input-format stream-json --output-format
+stream-json --verbose --replay-user-messages --include-partial-messages --permission-prompt-tool stdio`,
+у `agy` — `--input-format stream-json --output-format stream-json`), отправляет промпт в stdin и
+пишет NDJSON в лог сессии. Бюджеты, reaper и правила завершения (handoff — `Done`, выход без
 handoff — провал, timeout) те же, что у обычного шага. `parse` отклоняет флаг у неподдерживаемых
 агентов и у `run`/`gate`.
 
-- **Согласие.** Флаг работает, только если клиент разрешил: `RunStart { headless }` из
-  настройки UI «Headless pipeline steps, no terminal (experimental)» (по умолчанию выкл.) или
-  `protoagent run --headless`. Согласие пишется в `Run.headless` и переживает рестарт демона;
-  без него шаг идёт в терминале, как обычный.
-- **Разрешения.** Спросить некому: всё, что требует разрешения, отклоняется. Роли
-  headless-шага нужен режим, который не спрашивает (`--permission-mode acceptEdits` или
-  `dontAsk` с явным `--allowedTools`), — `research/context-permissions.md`. К договору шага
-  добавляется `HEADLESS_CONTRACT`: одна команда за вызов Bash, без `&&`, `;`, `|` — Claude
-  проверяет части составной команды по отдельности.
+- **Согласие.** Включено по умолчанию (`prefs.headless_steps = true`, можно отключить в Settings);
+  согласие `RunStart { headless }` пишется в `Run.headless` и переживает рестарт демона; без него
+  шаг идёт в терминале, как обычный.
+- **Разрешения и UI.** Вопросы `can_use_tool` перехватывает `HeadlessStreamScanner` и кладёт в
+  `Session::asks` → очередь внимания (`needs_me` / peek) и `feed_pane`, где оператор отвечает
+  кнопками, а открытие сессии шага показывает полную headless-ленту. Для автономных шагов без
+  участия человека роли по-прежнему можно дать `--permission-mode acceptEdits` или `dontAsk` с
+  явным `--allowedTools` (`research/context-permissions.md`).
 - **Итог шага.** `step_result` читает последнее событие `result` из хвоста лога (стоимость,
   ходы, длительность, `is_error`, число `permission_denials`); `step_results` собирает их для
   headless-шагов показанных прогонов, снимок проекта несёт `step_results` по id задания. Итог

@@ -174,7 +174,7 @@ fn ui_state_prefs_keep_flat_keys() {
         hide_empty: false,
         // a ui.json from before the setting has summaries on
         summaries: true,
-        headless_steps: false,
+        headless_steps: true,
         rail_details: true,
         cpu_warn: 25.0,
         ram_warn: 1.0,

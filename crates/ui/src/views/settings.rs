@@ -244,7 +244,7 @@ fn general(app: &App) -> El<'_> {
             toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify)),
         ),
         line(
-            "Headless pipeline steps, no terminal (experimental)",
+            "Headless pipeline steps (feed view, permission prompts in queue)",
             toggle(
                 app.prefs.headless_steps,
                 Msg::Pref(PrefMsg::ToggleHeadlessSteps),
