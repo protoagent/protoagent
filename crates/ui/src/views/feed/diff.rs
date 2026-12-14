@@ -10,8 +10,8 @@ use iced::widget::{column, container, mouse_area, rich_text, row, space, Column}
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use protoagent_core::feed::{diff_lines, PatchHunk};
 use protoagent_ui_lib::components::{
-    chevron, icon, icon_btn_s, state_mark, surface, t, Kind, ICON_COPY, ICON_FILE_DIFF,
-    ICON_VIEW_COLS,
+    chevron, icon, icon_btn_s, state_mark, surface, t, Kind, ICON_COPY, ICON_EXTERNAL,
+    ICON_FILE_DIFF, ICON_VIEW_COLS,
 };
 use protoagent_ui_lib::theme::{
     CANVAS, DEPTH, DIFF_HUNK_BG, DIFF_NEG_BG, DIFF_NEG_GUTTER, DIFF_NEG_WORD, DIFF_POS_BG,
@@ -252,6 +252,7 @@ pub(crate) fn tool_diff_card<'a>(
     split: bool,
     on_toggle: Msg,
     on_split: Msg,
+    on_open: Option<Msg>,
 ) -> El<'a> {
     let (added, removed) = diff_stats(lines);
     let (dir, name) = split_path(file_path);
@@ -298,35 +299,34 @@ pub(crate) fn tool_diff_card<'a>(
     .interaction(iced::mouse::Interaction::Pointer);
 
     let split_kind = if split { Kind::Normal } else { Kind::Quiet };
-    let header = container(
-        row![
-            header_left,
-            icon_btn_s(ICON_VIEW_COLS, split_kind, on_split),
-            icon_btn_s(
-                ICON_COPY,
-                Kind::Quiet,
-                Msg::Term(TermMsg::FeedCopy(copy_text)),
-            ),
-        ]
-        .spacing(SP1)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([SP1 + SP_XS, SP2]))
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(RAISED)),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: iced::border::Radius {
-                top_left: R_M,
-                top_right: R_M,
-                bottom_right: if open { 0.0 } else { R_M },
-                bottom_left: if open { 0.0 } else { R_M },
+    let mut header_row = row![header_left].spacing(SP1).align_y(Alignment::Center);
+    if let Some(open_msg) = on_open {
+        header_row = header_row.push(icon_btn_s(ICON_EXTERNAL, Kind::Quiet, open_msg));
+    }
+    header_row = header_row
+        .push(icon_btn_s(ICON_VIEW_COLS, split_kind, on_split))
+        .push(icon_btn_s(
+            ICON_COPY,
+            Kind::Quiet,
+            Msg::Term(TermMsg::FeedCopy(copy_text)),
+        ));
+    let header = container(header_row)
+        .padding(Padding::from([SP1 + SP_XS, SP2]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(RAISED)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: iced::border::Radius {
+                    top_left: R_M,
+                    top_right: R_M,
+                    bottom_right: if open { 0.0 } else { R_M },
+                    bottom_left: if open { 0.0 } else { R_M },
+                },
             },
-        },
-        ..Default::default()
-    });
+            ..Default::default()
+        });
 
     if !open {
         return container(header)

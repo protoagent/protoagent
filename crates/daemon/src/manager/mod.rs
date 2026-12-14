@@ -27,6 +27,11 @@ pub const CONTROL_SUBTYPES: &[&str] = &[
     "set_permission_mode",
     "get_context_usage",
     "rewind_files",
+    "file_suggestions",
+    "apply_flag_settings",
+    "set_max_thinking_tokens",
+    "mcp_status",
+    "stop_task",
 ];
 
 /// How long `Manager::control` waits for the CLI's reply.

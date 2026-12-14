@@ -1,7 +1,7 @@
 //! Syntax, Bash command, and composer (`/command`, `@file`) highlighting for the headless feed.
 //!
-//! Uses only the B4 syntax tokens in `theme` (`SYN_*`), with zero external grammar crates so
-//! highlighting stays deterministic, instant per frame, and harmonious with the dark UI surfaces.
+//! Fenced code blocks and file diffs share the app's `syntect` + `two-face` engine (150+ languages),
+//! while Bash command headers and composer `/command` / `@file` tokens use the B4 `SYN_*` palette.
 
 use crate::theme::{
     self, FG, MONO, MONO_SEMI, R_S, SANS, SYN_CMD_BG, SYN_COMMENT, SYN_FILE_BG, SYN_FN, SYN_KW,
@@ -53,44 +53,54 @@ impl TokenKind {
     }
 }
 
-/// Infer a language tag from a file path extension for syntax-highlighted diffs.
+/// Infer a `syntect` / `two-face` syntax token from a file path for syntax-highlighted diffs.
 pub(crate) fn lang_from_path(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => "rust",
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "ts",
-        "py" | "pyi" => "python",
-        "go" => "go",
-        "c" | "h" | "cc" | "cpp" | "hpp" => "c",
-        "sh" | "bash" | "zsh" => "bash",
-        "json" | "jsonl" => "json",
-        "toml" => "toml",
-        "yml" | "yaml" => "yaml",
-        "sql" => "sql",
-        "md" | "markdown" => "md",
-        _ => "",
-    }
+    protoagent_ui_lib::files_model::syntax_for_path(path)
 }
 
-/// Convert tokenized code into monospace `rich_text` spans.
+fn is_shell_lang(lang: &str) -> bool {
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "shell" | "console"
+    )
+}
+
+/// Convert a single line of code into monospace `rich_text` spans via `syntect` + `two-face`
+/// (or the tailored B4 Bash tokenizer for shell languages).
 pub(crate) fn code_spans(lang: &str, line: &str) -> Vec<Span<'static, ()>> {
-    let tokens = match normalize_lang(lang) {
-        Lang::Bash => tokenize_bash(line),
-        Lang::Json => tokenize_json(line),
-        Lang::Toml => tokenize_toml(line),
-        Lang::Code(kind) => tokenize_code(line, kind),
-        Lang::Plain => return vec![Span::new(line.to_string()).font(MONO).color(FG)],
-    };
-    tokens
+    if is_shell_lang(lang) {
+        return bash_spans(line);
+    }
+    if lang.trim().is_empty() {
+        return vec![Span::new(line.to_string()).font(MONO).color(FG)];
+    }
+    protoagent_ui_lib::components::markdown::highlight_code(line, lang)
         .into_iter()
-        .map(|(r, k)| {
-            Span::new(line[r].to_string())
-                .font(k.font_mono())
-                .color(k.color())
+        .next()
+        .unwrap_or_else(|| vec![(line.to_string(), FG)])
+        .into_iter()
+        .map(|(text, color)| Span::new(text).font(MONO).color(color))
+        .collect()
+}
+
+/// Highlight a multi-line fenced code block with cross-line `syntect` + `two-face` state.
+pub(crate) fn code_block_spans(lang: &str, lines: &[String]) -> Vec<Vec<Span<'static, ()>>> {
+    if is_shell_lang(lang) {
+        return lines.iter().map(|l| bash_spans(l)).collect();
+    }
+    if lang.trim().is_empty() {
+        return lines
+            .iter()
+            .map(|l| vec![Span::new(l.clone()).font(MONO).color(FG)])
+            .collect();
+    }
+    let joined = lines.join("\n");
+    protoagent_ui_lib::components::markdown::highlight_code(&joined, lang)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(text, color)| Span::new(text).font(MONO).color(color))
+                .collect()
         })
         .collect()
 }
@@ -231,40 +241,6 @@ pub(crate) fn scan_composer_tokens(line: &str) -> Vec<(Range<usize>, TokenKind)>
     out
 }
 
-#[derive(Clone, Copy)]
-enum CodeDialect {
-    Rust,
-    Js,
-    Python,
-    Go,
-    C,
-    Sql,
-}
-
-#[derive(Clone, Copy)]
-enum Lang {
-    Bash,
-    Json,
-    Toml,
-    Code(CodeDialect),
-    Plain,
-}
-
-fn normalize_lang(lang: &str) -> Lang {
-    match lang.trim().to_ascii_lowercase().as_str() {
-        "sh" | "bash" | "zsh" | "shell" | "console" => Lang::Bash,
-        "json" | "jsonl" => Lang::Json,
-        "toml" | "ini" | "yaml" | "yml" => Lang::Toml,
-        "rs" | "rust" => Lang::Code(CodeDialect::Rust),
-        "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => Lang::Code(CodeDialect::Js),
-        "py" | "python" => Lang::Code(CodeDialect::Python),
-        "go" | "golang" => Lang::Code(CodeDialect::Go),
-        "c" | "cpp" | "c++" | "cc" | "h" | "hpp" => Lang::Code(CodeDialect::C),
-        "sql" => Lang::Code(CodeDialect::Sql),
-        _ => Lang::Plain,
-    }
-}
-
 /// Tokenize a shell / Bash command line: commands, flags, strings, env vars, pipes, comments.
 pub(crate) fn tokenize_bash(line: &str) -> Vec<(Range<usize>, TokenKind)> {
     let mut out = Vec::new();
@@ -394,437 +370,6 @@ fn is_shell_kw(w: &str) -> bool {
     )
 }
 
-fn tokenize_json(line: &str) -> Vec<(Range<usize>, TokenKind)> {
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-    while i < n {
-        let b = bytes[i];
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            while i < n {
-                if bytes[i] == b'\\' && i + 1 < n {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            // Look ahead past spaces for `:` to distinguish keys from values.
-            let mut j = i;
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let kind = if j < n && bytes[j] == b':' {
-                TokenKind::Type
-            } else {
-                TokenKind::String
-            };
-            out.push((start..i, kind));
-        } else if b.is_ascii_digit() || (b == b'-' && i + 1 < n && bytes[i + 1].is_ascii_digit()) {
-            let start = i;
-            i += 1;
-            while i < n
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'+' | b'-'))
-            {
-                i += 1;
-            }
-            out.push((start..i, TokenKind::Number));
-        } else if b.is_ascii_alphabetic() {
-            let start = i;
-            while i < n && bytes[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            let kind = match &line[start..i] {
-                "true" | "false" | "null" => TokenKind::Keyword,
-                _ => TokenKind::Plain,
-            };
-            out.push((start..i, kind));
-        } else {
-            let start = i;
-            i += 1;
-            while i < n && !matches!(bytes[i], b'"' | b'-') && !bytes[i].is_ascii_alphanumeric() {
-                i += 1;
-            }
-            out.push((start..i, TokenKind::Operator));
-        }
-    }
-    out
-}
-
-fn tokenize_toml(line: &str) -> Vec<(Range<usize>, TokenKind)> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with('#') {
-        return vec![(0..line.len(), TokenKind::Comment)];
-    }
-    if trimmed.starts_with('[') && trimmed.trim_end().ends_with(']') {
-        return vec![(0..line.len(), TokenKind::Keyword)];
-    }
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-    let mut seen_eq = false;
-    while i < n {
-        let b = bytes[i];
-        if b == b'#' {
-            out.push((i..n, TokenKind::Comment));
-            break;
-        }
-        if b == b'"' || b == b'\'' {
-            let q = b;
-            let start = i;
-            i += 1;
-            while i < n {
-                if bytes[i] == b'\\' && q == b'"' && i + 1 < n {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push((start..i, TokenKind::String));
-        } else if b == b'=' || b == b':' {
-            out.push((i..i + 1, TokenKind::Operator));
-            seen_eq = true;
-            i += 1;
-        } else if !seen_eq && (b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
-            let start = i;
-            while i < n
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
-            {
-                i += 1;
-            }
-            out.push((start..i, TokenKind::Type));
-        } else if seen_eq && b.is_ascii_digit() {
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_')) {
-                i += 1;
-            }
-            out.push((start..i, TokenKind::Number));
-        } else if seen_eq && b.is_ascii_alphabetic() {
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || b == b'_') {
-                i += 1;
-            }
-            let k = match &line[start..i] {
-                "true" | "false" => TokenKind::Keyword,
-                _ => TokenKind::Plain,
-            };
-            out.push((start..i, k));
-        } else {
-            let start = i;
-            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-            out.push((start..i, TokenKind::Plain));
-        }
-    }
-    out
-}
-
-fn tokenize_code(line: &str, dialect: CodeDialect) -> Vec<(Range<usize>, TokenKind)> {
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-
-    while i < n {
-        let b = bytes[i];
-        // Line comments
-        let is_comment = match dialect {
-            CodeDialect::Python => b == b'#',
-            CodeDialect::Sql => b == b'-' && i + 1 < n && bytes[i + 1] == b'-',
-            _ => b == b'/' && i + 1 < n && bytes[i + 1] == b'/',
-        };
-        if is_comment {
-            out.push((i..n, TokenKind::Comment));
-            break;
-        }
-        // Rust attribute `#[...]`
-        if matches!(dialect, CodeDialect::Rust) && b == b'#' && i + 1 < n && bytes[i + 1] == b'[' {
-            let start = i;
-            while i < n && bytes[i] != b']' {
-                i += 1;
-            }
-            if i < n {
-                i += 1;
-            }
-            out.push((start..i, TokenKind::Type));
-            continue;
-        }
-        // Strings
-        if b == b'"' || (b == b'\'' && !matches!(dialect, CodeDialect::Rust)) || b == b'`' {
-            let q = b;
-            let start = i;
-            i += 1;
-            while i < n {
-                if bytes[i] == b'\\' && i + 1 < n {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push((start..i, TokenKind::String));
-            continue;
-        }
-        // Numbers
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_')) {
-                i += 1;
-            }
-            out.push((start..i, TokenKind::Number));
-            continue;
-        }
-        // Identifiers / keywords / function calls / PascalCase types
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            // Rust macros (`println!`)
-            let is_macro = matches!(dialect, CodeDialect::Rust) && i < n && bytes[i] == b'!';
-            if is_macro {
-                i += 1;
-            }
-            let word = &line[start..i];
-            let next_non_ws = bytes[i..]
-                .iter()
-                .find(|c| !c.is_ascii_whitespace())
-                .copied();
-            let kind = if is_macro {
-                TokenKind::Function
-            } else if is_keyword(word, dialect) {
-                TokenKind::Keyword
-            } else if next_non_ws == Some(b'(') {
-                TokenKind::Function
-            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                TokenKind::Type
-            } else {
-                TokenKind::Plain
-            };
-            out.push((start..i, kind));
-            continue;
-        }
-        // Whitespace or punctuation (UTF-8 safe)
-        let start = i;
-        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-        let kind = if b.is_ascii_punctuation() {
-            TokenKind::Operator
-        } else {
-            TokenKind::Plain
-        };
-        out.push((start..i, kind));
-    }
-    out
-}
-
-fn is_keyword(word: &str, dialect: CodeDialect) -> bool {
-    match dialect {
-        CodeDialect::Rust => matches!(
-            word,
-            "fn" | "let"
-                | "mut"
-                | "pub"
-                | "struct"
-                | "enum"
-                | "impl"
-                | "trait"
-                | "use"
-                | "mod"
-                | "match"
-                | "if"
-                | "else"
-                | "for"
-                | "while"
-                | "loop"
-                | "return"
-                | "break"
-                | "continue"
-                | "const"
-                | "static"
-                | "type"
-                | "where"
-                | "async"
-                | "await"
-                | "move"
-                | "ref"
-                | "crate"
-                | "super"
-                | "self"
-                | "Self"
-                | "true"
-                | "false"
-                | "in"
-                | "as"
-        ),
-        CodeDialect::Js => matches!(
-            word,
-            "function"
-                | "const"
-                | "let"
-                | "var"
-                | "return"
-                | "if"
-                | "else"
-                | "for"
-                | "while"
-                | "import"
-                | "export"
-                | "from"
-                | "default"
-                | "async"
-                | "await"
-                | "class"
-                | "extends"
-                | "interface"
-                | "type"
-                | "new"
-                | "try"
-                | "catch"
-                | "throw"
-                | "true"
-                | "false"
-                | "null"
-                | "undefined"
-                | "switch"
-                | "case"
-                | "break"
-                | "in"
-                | "of"
-        ),
-        CodeDialect::Python => matches!(
-            word,
-            "def"
-                | "class"
-                | "return"
-                | "if"
-                | "elif"
-                | "else"
-                | "for"
-                | "while"
-                | "in"
-                | "is"
-                | "not"
-                | "and"
-                | "or"
-                | "import"
-                | "from"
-                | "as"
-                | "with"
-                | "try"
-                | "except"
-                | "finally"
-                | "raise"
-                | "pass"
-                | "break"
-                | "continue"
-                | "yield"
-                | "lambda"
-                | "async"
-                | "await"
-                | "True"
-                | "False"
-                | "None"
-        ),
-        CodeDialect::Go => matches!(
-            word,
-            "func"
-                | "var"
-                | "const"
-                | "type"
-                | "struct"
-                | "interface"
-                | "package"
-                | "import"
-                | "return"
-                | "if"
-                | "else"
-                | "for"
-                | "range"
-                | "switch"
-                | "case"
-                | "default"
-                | "defer"
-                | "go"
-                | "chan"
-                | "select"
-                | "map"
-                | "true"
-                | "false"
-                | "nil"
-        ),
-        CodeDialect::C => matches!(
-            word,
-            "if" | "else"
-                | "for"
-                | "while"
-                | "return"
-                | "struct"
-                | "enum"
-                | "typedef"
-                | "const"
-                | "static"
-                | "void"
-                | "int"
-                | "char"
-                | "bool"
-                | "auto"
-                | "class"
-                | "public"
-                | "private"
-                | "namespace"
-                | "template"
-                | "typename"
-                | "true"
-                | "false"
-                | "nullptr"
-        ),
-        CodeDialect::Sql => matches!(
-            word.to_ascii_uppercase().as_str(),
-            "SELECT"
-                | "FROM"
-                | "WHERE"
-                | "INSERT"
-                | "INTO"
-                | "VALUES"
-                | "UPDATE"
-                | "SET"
-                | "DELETE"
-                | "CREATE"
-                | "TABLE"
-                | "INDEX"
-                | "JOIN"
-                | "LEFT"
-                | "RIGHT"
-                | "INNER"
-                | "ON"
-                | "GROUP"
-                | "ORDER"
-                | "BY"
-                | "LIMIT"
-                | "AND"
-                | "OR"
-                | "NOT"
-                | "NULL"
-                | "AS"
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,5 +402,20 @@ mod tests {
         assert_eq!(tokens[4], ("--nocapture", TokenKind::Type));
         assert_eq!(tokens[5], ("|", TokenKind::Operator));
         assert_eq!(tokens[6], ("head", TokenKind::Function));
+    }
+
+    #[test]
+    fn highlights_code_blocks_with_two_face_and_maps_paths() {
+        assert_eq!(lang_from_path("/work/Dockerfile"), "dockerfile");
+        assert_eq!(lang_from_path("/work/Cargo.toml"), "toml");
+        assert_eq!(lang_from_path("/work/src/main.rs"), "rs");
+        let lines = vec![
+            "pub fn greet(name: &str) -> String {".to_string(),
+            "    format!(\"hi {name}\")".to_string(),
+            "}".to_string(),
+        ];
+        let rows = code_block_spans("rust", &lines);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].len() > 2);
     }
 }

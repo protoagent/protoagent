@@ -3,7 +3,7 @@
 //! syntax-highlighted code blocks with Copy buttons.
 
 use super::diff::markdown_diff_rows;
-use super::highlight::code_spans;
+use super::highlight::code_block_spans;
 use crate::views::El;
 use crate::{Msg, TermMsg, WindowMsg};
 use iced::widget::text::{Span, Wrapping};
@@ -255,13 +255,13 @@ fn code_block<'a>(lang: &str, lines: &[String]) -> El<'a> {
     let body: El<'a> = if lang.eq_ignore_ascii_case("diff") {
         markdown_diff_rows(lines)
     } else {
-        let rows: Vec<El<'a>> = lines
-            .iter()
-            .map(|l| {
-                if l.is_empty() {
+        let rows: Vec<El<'a>> = code_block_spans(lang, lines)
+            .into_iter()
+            .map(|spans| {
+                if spans.is_empty() || (spans.len() == 1 && spans[0].text.is_empty()) {
                     t(" ", T_META, FG).font(MONO).into()
                 } else {
-                    rich_text(code_spans(lang, l))
+                    rich_text(spans)
                         .size(T_META)
                         .line_height(1.4)
                         .wrapping(Wrapping::None)

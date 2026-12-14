@@ -387,10 +387,22 @@ pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
 pub(crate) fn models(init: &Value) -> Vec<crate::workspace::ModelOpt> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     (init["models"].as_array().into_iter().flatten())
-        .map(|m| crate::workspace::ModelOpt {
-            value: s(&m["value"]),
-            resolved: s(&m["resolvedModel"]),
-            label: s(&m["displayName"]),
+        .map(|m| {
+            let mut effort_levels: Vec<String> = m["supportedEffortLevels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            if effort_levels.is_empty() && m["supportsEffort"].as_bool().unwrap_or(false) {
+                effort_levels = vec!["low".into(), "medium".into(), "high".into()];
+            }
+            crate::workspace::ModelOpt {
+                value: s(&m["value"]),
+                resolved: s(&m["resolvedModel"]),
+                label: s(&m["displayName"]),
+                effort_levels,
+            }
         })
         .collect()
 }
@@ -695,8 +707,21 @@ fn tool<'a>(
             let path = input["file_path"].as_str().unwrap_or_default();
             let split = pane.split_diffs.contains(id);
             let split_msg = Msg::Term(TermMsg::FeedSplitDiff(pane.session.clone(), id.to_string()));
+            let open_msg = (!path.is_empty()).then(|| {
+                let target = if path.starts_with('/') || pane.project.path.is_empty() {
+                    path.to_string()
+                } else {
+                    format!("{}/{}", pane.project.path.trim_end_matches('/'), path)
+                };
+                Msg::Files(crate::app::FilesMsg::Editor(
+                    crate::app::EditorMsg::OpenOn {
+                        node: pane.session.node.clone(),
+                        path: target,
+                    },
+                ))
+            });
             return tool_diff_card(
-                state, name, path, &diff, shown, open, split, toggle_msg, split_msg,
+                state, name, path, &diff, shown, open, split, toggle_msg, split_msg, open_msg,
             );
         }
     }
@@ -1238,7 +1263,8 @@ mod tests {
     fn models_and_commands_come_from_initialize() {
         let init = serde_json::json!({
             "models": [{"value": "sonnet", "resolvedModel": "claude-sonnet-5-5",
-                "displayName": "Sonnet 5.5", "description": "x"}],
+                "displayName": "Sonnet 5.5", "description": "x",
+                "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "max"]}],
             "commands": [{"name": "/review", "description": "Review PR", "argumentHint": "[pr]"}]
         });
         let m = models(&init);
@@ -1250,6 +1276,7 @@ mod tests {
             ),
             ("sonnet", "claude-sonnet-5-5", "Sonnet 5.5")
         );
+        assert_eq!(m[0].effort_levels, vec!["low", "medium", "high", "max"]);
         let c = commands(&init);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].name, "review");

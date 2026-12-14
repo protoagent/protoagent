@@ -19,7 +19,7 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use protoagent_ui_lib::components::{
     edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE_CODE,
-    ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_STOP,
+    ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
 };
 use protoagent_ui_lib::theme::{
     AGENT_CLAUDE, BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI,
@@ -394,8 +394,35 @@ pub(crate) fn composer<'a>(
                 value: current_model.clone(),
                 resolved: current_model.clone(),
                 label: short_model(&current_model),
+                effort_levels: Vec::new(),
             })
         });
+    let mut effort_opts: Vec<String> = selected_model
+        .as_ref()
+        .map(|m| m.effort_levels.clone())
+        .unwrap_or_default();
+    if let Some(cur_e) = pane.effort.as_ref() {
+        if !cur_e.is_empty() && !effort_opts.iter().any(|e| e == cur_e) {
+            effort_opts.push(cur_e.clone());
+        }
+    }
+    let effort_picker: Option<El<'a>> = (!effort_opts.is_empty()).then(|| {
+        let key = key.clone();
+        row![
+            icon(ICON_SPARK, 11.0, FG_3),
+            pick_list(effort_opts, pane.effort.clone(), move |lvl: String| {
+                Msg::Term(TermMsg::FeedSetEffort(key.clone(), lvl))
+            })
+            .placeholder("effort")
+            .width(Length::Shrink)
+            .text_size(T_CAP)
+            .padding([3.0, SP2])
+            .style(|_, s| subtle_picker_style(s)),
+        ]
+        .spacing(SP_XS)
+        .align_y(Alignment::Center)
+        .into()
+    });
     let set_model = {
         let key = key.clone();
         move |m: ModelOpt| {
@@ -506,6 +533,9 @@ pub(crate) fn composer<'a>(
     let mut toolbar = row![].spacing(SP1 + SP_XS).align_y(Alignment::Center);
     if controls {
         toolbar = toolbar.push(mode_picker).push(model_picker);
+        if let Some(eff) = effort_picker {
+            toolbar = toolbar.push(eff);
+        }
     }
     toolbar = toolbar
         .push(slash_btn)

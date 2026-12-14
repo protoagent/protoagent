@@ -37,6 +37,12 @@ pub enum TermMsg {
     FeedInsertPrefix(SessionKey, char),
     /// project file list loaded for `@file` completion
     FeedFilesLoaded(SessionKey, Vec<String>),
+    /// remote `@file` suggestions returned by `file_suggestions` control request (falls back to `list_files`)
+    FeedRemoteFilesLoaded(SessionKey, String, Result<serde_json::Value, String>),
+    /// set reasoning effort level (`low` / `medium` / `high` / `max`) via `apply_flag_settings`
+    FeedSetEffort(SessionKey, String),
+    /// reply to `apply_flag_settings` for effort level
+    FeedEffortSet(SessionKey, String, Result<serde_json::Value, String>),
     /// copy code block or diff text to clipboard
     FeedCopy(String),
     /// remove an attached clipboard image from the composer by index
@@ -199,8 +205,16 @@ impl App {
                 if want_models {
                     tasks.push(self.handle_term(TermMsg::FeedModels(session.clone())));
                 }
-                if want_files && session.node.is_local() {
-                    tasks.push(load_project_files(session, project_path));
+                if want_files {
+                    if session.node.is_local() {
+                        tasks.push(load_project_files(session, project_path));
+                    } else {
+                        let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
+                        let p = project_path.clone();
+                        tasks.push(control(session, req, move |s, r| {
+                            TermMsg::FeedRemoteFilesLoaded(s, p, r)
+                        }));
+                    }
                 }
                 Task::batch(tasks)
             }
@@ -257,14 +271,58 @@ impl App {
                 if want_models {
                     tasks.push(self.handle_term(TermMsg::FeedModels(session.clone())));
                 }
-                if want_files && session.node.is_local() {
-                    tasks.push(load_project_files(session, project_path));
+                if want_files {
+                    if session.node.is_local() {
+                        tasks.push(load_project_files(session, project_path));
+                    } else {
+                        let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
+                        let p = project_path.clone();
+                        tasks.push(control(session, req, move |s, r| {
+                            TermMsg::FeedRemoteFilesLoaded(s, p, r)
+                        }));
+                    }
                 }
                 Task::batch(tasks)
             }
             TermMsg::FeedFilesLoaded(session, files) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.files = files;
+                }
+                Task::none()
+            }
+            TermMsg::FeedRemoteFilesLoaded(session, project_path, res) => {
+                let files = res
+                    .ok()
+                    .map(|v| extract_file_suggestions(&v))
+                    .unwrap_or_default();
+                if !files.is_empty() {
+                    if let Some(t) = self.ws.terms.get_mut(&session) {
+                        t.files = files;
+                    }
+                    return Task::none();
+                }
+                // Older remote daemons or CLIs without `file_suggestions`: fall back silently to `list_files`.
+                load_remote_files_fallback(session, project_path)
+            }
+            TermMsg::FeedSetEffort(session, level) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.effort = Some(level.clone());
+                }
+                let req = serde_json::json!({
+                    "subtype": "apply_flag_settings",
+                    "settings": { "effortLevel": level },
+                });
+                let lvl = level;
+                control(session, req, move |s, r| TermMsg::FeedEffortSet(s, lvl, r))
+            }
+            TermMsg::FeedEffortSet(session, level, res) => {
+                if let Err(e) = res {
+                    if let Some(t) = self.ws.terms.get_mut(&session) {
+                        if t.effort.as_deref() == Some(level.as_str()) {
+                            t.effort = None;
+                        }
+                    }
+                    self.push_event(&format!("error: effort: {e}"), Some(session));
                 }
                 Task::none()
             }
@@ -952,9 +1010,55 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Fallback for remote `@file` completion when the remote daemon/CLI doesn't support `file_suggestions`.
+fn load_remote_files_fallback(session: SessionKey, project_path: String) -> Task<Msg> {
+    let d = Daemon::for_node(&session.node);
+    perform(
+        move || {
+            d.with_conn(|c| c.find_files(&project_path, 400))
+                .map(|res| res.files)
+                .unwrap_or_default()
+        },
+        move |files| Msg::Term(TermMsg::FeedFilesLoaded(session, files)),
+    )
+}
+
+/// Extract relative file paths from a `file_suggestions` control response.
+fn extract_file_suggestions(v: &serde_json::Value) -> Vec<String> {
+    let arr = v["suggestions"]
+        .as_array()
+        .or_else(|| v["files"].as_array())
+        .or_else(|| v.as_array());
+    let mut out = Vec::new();
+    for item in arr.into_iter().flatten() {
+        let p = item
+            .as_str()
+            .or_else(|| item["path"].as_str())
+            .or_else(|| item["filePath"].as_str())
+            .or_else(|| item["relativePath"].as_str());
+        if let Some(s) = p {
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, quote_path};
+    use super::{base64_encode, extract_file_suggestions, quote_path};
+
+    #[test]
+    fn extract_file_suggestions_handles_strings_and_objects() {
+        let v1 = serde_json::json!({"suggestions": ["src/main.rs", "Cargo.toml"]});
+        assert_eq!(
+            extract_file_suggestions(&v1),
+            vec!["src/main.rs", "Cargo.toml"]
+        );
+        let v2 = serde_json::json!({"files": [{"path": "a.rs"}, {"filePath": "b.rs"}]});
+        assert_eq!(extract_file_suggestions(&v2), vec!["a.rs", "b.rs"]);
+    }
 
     #[test]
     fn quote_path_wraps_only_when_needed() {
