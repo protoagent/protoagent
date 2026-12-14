@@ -18,6 +18,78 @@ impl App {
                     _ => Task::none(),
                 }
             }
+            EditorMsg::PasteMdImage => {
+                let Some(tab) = self.files.editor.active_tab() else {
+                    return Task::none();
+                };
+                if !tab.text_doc().is_some_and(|d| d.is_markdown) {
+                    return self.handle_editor(EditorMsg::PasteClipboard);
+                }
+                let img = arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.get_image())
+                    .ok();
+                let Some(img) = img else {
+                    return self.handle_editor(EditorMsg::PasteClipboard);
+                };
+                let key = tab.key.clone();
+                let Some(parent) = std::path::Path::new(&key.path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                else {
+                    return Task::none();
+                };
+                let width = img.width as u32;
+                let height = img.height as u32;
+                let rgba = img.bytes.into_owned();
+                let d = Daemon::for_node(&key.node);
+                perform(
+                    move || {
+                        let png_bytes = encode_rgba_png(width, height, &rgba)?;
+                        let ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|t| t.as_millis())
+                            .unwrap_or(0);
+                        let name = format!("paste-{ms}.png");
+                        let assets_dir = format!("{}/assets", parent.trim_end_matches('/'));
+                        let abs_path = format!("{assets_dir}/{name}");
+                        let _ = d.with_conn(|c| c.create_dir(&assets_dir));
+                        d.with_conn(|c| c.write_file(&abs_path, &png_bytes, None))
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!("./assets/{name}"))
+                    },
+                    move |res| Msg::Files(FilesMsg::Editor(EditorMsg::MdImagePasted { key, res })),
+                )
+            }
+            EditorMsg::MdImagePasted { key, res } => {
+                let Some(idx) = self.files.editor.find_tab(&key) else {
+                    return Task::none();
+                };
+                match res {
+                    Ok(rel) => {
+                        let snippet = format!("![image]({rel})");
+                        let mut tasks = Vec::new();
+                        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
+                            tasks.push(
+                                doc.editor
+                                    .update(&CodeMsg::Paste(snippet))
+                                    .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
+                            );
+                            doc.sync_markdown_preview();
+                        }
+                        tasks.push(self.request_md_images(idx));
+                        self.push_event(&format!("pasted image {rel}"), None);
+                        Task::batch(tasks)
+                    }
+                    Err(e) => {
+                        self.push_event(&format!("image paste failed: {e}"), None);
+                        Task::none()
+                    }
+                }
+            }
+            EditorMsg::ToggleProblems => {
+                self.files.editor.problems_open = !self.files.editor.problems_open;
+                Task::none()
+            }
             EditorMsg::LspOverlay(omsg) => {
                 let Some(idx) = self.files.editor.active else {
                     return Task::none();
@@ -121,6 +193,10 @@ impl App {
                         if doc.lsp_server.is_some() {
                             doc.lsp_overlay.set_hover_position(pt);
                             doc.editor.lsp_request_hover_at(pt);
+                        }
+                    } else if let CodeMsg::MouseClick(pt) = ev {
+                        if self.keys.cmd_held && doc.lsp_server.is_some() {
+                            doc.editor.lsp_request_definition_at(pt);
                         }
                     }
                     tasks.push(
@@ -540,14 +616,11 @@ impl App {
                     if let Some(path) = file_uri_to_path(&uri) {
                         let key = FileTabKey {
                             node: NodeId::local(),
-                            path: path.clone(),
+                            path,
                         };
                         if let Some(idx) = self.files.editor.find_tab(&key) {
                             if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
-                                let mut merged = validate_config(&path, &doc.editor.content());
-                                merged.extend(diagnostics);
-                                doc.editor.set_diagnostics(merged.clone());
-                                doc.diagnostics = merged;
+                                doc.set_lsp_diagnostics(diagnostics);
                             }
                         }
                     }
@@ -607,7 +680,19 @@ impl App {
                         }
                     }
                 }
-                LspEvent::Progress { .. } | LspEvent::Log { .. } => {}
+                LspEvent::Progress {
+                    token,
+                    server_key,
+                    title,
+                    message,
+                    percentage,
+                    done,
+                } => {
+                    self.files.editor.lsp.update_progress(
+                        server_key, token, title, message, percentage, done,
+                    );
+                }
+                LspEvent::Log { .. } => {}
             }
         }
         Task::batch(tasks)
@@ -697,4 +782,30 @@ pub(in crate::app::files) fn text_hash(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
+}
+
+/// Encodes raw RGBA8 pixels from the system clipboard into PNG bytes.
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("clipboard image is empty".into());
+    }
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if rgba.len() < expected {
+        return Err("clipboard image buffer truncated".into());
+    }
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| format!("png header: {e}"))?;
+        writer
+            .write_image_data(&rgba[..expected])
+            .map_err(|e| format!("png write: {e}"))?;
+    }
+    Ok(buf)
 }

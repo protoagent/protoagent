@@ -209,6 +209,15 @@ pub struct SavedFileTab {
     pub md_mode: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preview: bool,
+    /// Last 0-based cursor line in this tab.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub line: usize,
+    /// Last 0-based cursor column in this tab.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub col: usize,
+    /// Per-tab word-wrap override, if explicitly toggled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
 }
 
 /// Built-in code & Markdown editor preferences stored in `ui.json`.

@@ -67,7 +67,8 @@ pub(super) fn editor_pane(app: &App) -> El<'_> {
     let head = file_toolbar(app, tab);
     let banner = status_banner(tab);
     let body = tab_body(app, tab);
-    let footer = editor_status_bar(tab);
+    let problems = problems_drawer(app, tab);
+    let footer = editor_status_bar(app, tab);
 
     container(column![
         tabs_bar,
@@ -78,6 +79,7 @@ pub(super) fn editor_pane(app: &App) -> El<'_> {
         hline(),
         banner,
         body,
+        problems,
         hline(),
         footer,
     ])

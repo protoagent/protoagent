@@ -82,6 +82,10 @@ pub struct TextDoc {
     pub md_images: HashMap<String, Option<MdImage>>,
     md_images_in_flight: HashSet<String>,
     /// Live config validation diagnostics (JSON / TOML / YAML).
+    config_diagnostics: Vec<Diagnostic>,
+    /// Diagnostics published by the attached local LSP server.
+    lsp_diagnostics: Vec<Diagnostic>,
+    /// Merged view of config + LSP diagnostics rendered in the editor and Problems drawer.
     pub diagnostics: Vec<Diagnostic>,
     pub mtime_ms: Option<i64>,
     pub size: u64,
@@ -198,6 +202,8 @@ impl TextDoc {
             md_rendered_src,
             md_images: HashMap::new(),
             md_images_in_flight: HashSet::new(),
+            config_diagnostics: diagnostics.clone(),
+            lsp_diagnostics: Vec::new(),
             diagnostics,
             mtime_ms,
             size,
@@ -254,12 +260,27 @@ impl TextDoc {
         self.editor.is_modified()
     }
 
+    /// Recomputes the merged diagnostics list from config + LSP sources and pushes it to the editor.
+    fn recompute_diagnostics(&mut self) {
+        let mut merged =
+            Vec::with_capacity(self.config_diagnostics.len() + self.lsp_diagnostics.len());
+        merged.extend(self.config_diagnostics.iter().cloned());
+        merged.extend(self.lsp_diagnostics.iter().cloned());
+        self.editor.set_diagnostics(merged.clone());
+        self.diagnostics = merged;
+    }
+
     /// Re-runs live config diagnostics and updates `CodeEditor` underlines.
     pub fn refresh_diagnostics(&mut self, path: &str) {
         let content = self.editor.content();
-        let diags = validate_config(path, &content);
-        self.editor.set_diagnostics(diags.clone());
-        self.diagnostics = diags;
+        self.config_diagnostics = validate_config(path, &content);
+        self.recompute_diagnostics();
+    }
+
+    /// Replaces the LSP diagnostics for this tab without clobbering config diagnostics.
+    pub fn set_lsp_diagnostics(&mut self, diags: Vec<Diagnostic>) {
+        self.lsp_diagnostics = diags;
+        self.recompute_diagnostics();
     }
 
     /// Re-parses `md_doc` if this is a Markdown file with a visible preview and the buffer changed.
@@ -319,6 +340,8 @@ pub struct OpenFileTab {
     pub preview: bool,
     /// Restored Markdown mode to apply once async loading completes.
     pub restored_md_mode: Option<MdMode>,
+    /// Restored word-wrap override to apply once async loading completes.
+    pub restored_wrap: Option<bool>,
     /// Deferred `(0-based line, 0-based col)` jump applied as soon as the file finishes loading.
     pub pending_jump: Option<(usize, usize)>,
 }
@@ -407,6 +430,8 @@ pub struct EditorTabs {
     pub confirm_close: Option<usize>,
     /// Confirmation guard when closing the entire `Files` workspace tab while tabs are dirty.
     pub confirm_close_all: bool,
+    /// Whether the collapsible Problems drawer is open at the bottom of the editor pane.
+    pub problems_open: bool,
     /// Optional local-node LSP server manager (`prefs.editor.lsp_enabled`).
     pub lsp: LspHub,
     ext_check_in_flight: bool,
@@ -426,6 +451,7 @@ impl Default for EditorTabs {
             tab_menu: None,
             confirm_close: None,
             confirm_close_all: false,
+            problems_open: false,
             lsp: LspHub::default(),
             ext_check_in_flight: false,
             next_gen: 1,
@@ -574,6 +600,13 @@ impl EditorTabs {
                     })
                     .unwrap_or("")
                     .to_string();
+                let (line, col, wrap) = t
+                    .text_doc()
+                    .map(|d| {
+                        let (l, c) = d.editor.cursor_position();
+                        (l, c, Some(d.editor.wrap_enabled()))
+                    })
+                    .unwrap_or((0, 0, None));
                 crate::persist::SavedFileTab {
                     path: t.key.path.clone(),
                     node: if t.key.node.is_local() {
@@ -583,6 +616,9 @@ impl EditorTabs {
                     },
                     md_mode,
                     preview: t.preview,
+                    line,
+                    col,
+                    wrap,
                 }
             })
             .collect()
@@ -756,6 +792,16 @@ pub enum EditorMsg {
     Event(CodeMsg),
     /// Reads the system clipboard and dispatches `CodeMsg::Paste` (used for non-Latin `Ctrl+V`).
     PasteClipboard,
+    /// Pastes a clipboard image into `assets/paste-<ms>.png` beside the active Markdown file
+    /// and inserts a relative `![image](...)` link (`Ctrl+Shift+V`).
+    PasteMdImage,
+    /// Result of saving a pasted Markdown clipboard image via the daemon.
+    MdImagePasted {
+        key: FileTabKey,
+        res: Result<String, String>,
+    },
+    /// Toggles the collapsible Problems drawer at the bottom of the editor pane.
+    ToggleProblems,
     /// Interaction with the local LSP hover / completion overlay.
     LspOverlay(LspOverlayMessage),
     /// Requests LSP completions at the cursor (`Ctrl+Space`).
@@ -854,6 +900,9 @@ impl App {
             | EditorMsg::LargeSearchSubmit
             | EditorMsg::LargeSearchLoaded { .. } => self.handle_editor_load(msg),
             EditorMsg::PasteClipboard
+            | EditorMsg::PasteMdImage
+            | EditorMsg::MdImagePasted { .. }
+            | EditorMsg::ToggleProblems
             | EditorMsg::LspOverlay(..)
             | EditorMsg::LspRequestCompletion
             | EditorMsg::LspGotoDefinition

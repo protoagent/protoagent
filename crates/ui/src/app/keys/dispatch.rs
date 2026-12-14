@@ -177,6 +177,11 @@ impl App {
                 if m.shift() && m.alt() && !cmd && is_ch("f") {
                     return Task::done(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::Format)));
                 }
+                if cmd && m.shift() && !m.alt() && is_ch("v") {
+                    return Task::done(Msg::Files(FilesMsg::Editor(
+                        crate::app::EditorMsg::PasteMdImage,
+                    )));
+                }
                 if cmd && !m.alt() && !m.shift() {
                     match &key {
                         _ if is_ch("w") => {

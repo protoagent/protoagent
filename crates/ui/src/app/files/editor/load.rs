@@ -27,6 +27,7 @@ impl App {
                         can_write,
                     }) => {
                         let forced_md = self.files.editor.tabs[idx].restored_md_mode.take();
+                        let forced_wrap = self.files.editor.tabs[idx].restored_wrap.take();
                         let mut doc = TextDoc::new(TextDocInit {
                             path: &key.path,
                             text: &text,
@@ -37,6 +38,9 @@ impl App {
                             prefs: &self.prefs.editor,
                             forced_md_mode: forced_md,
                         });
+                        if let Some(w) = forced_wrap {
+                            doc.editor.set_wrap_enabled(w);
+                        }
                         doc.editor
                             .set_reveal_in_file_manager_enabled(key.node.is_local());
                         if !doc.is_markdown || edit {
