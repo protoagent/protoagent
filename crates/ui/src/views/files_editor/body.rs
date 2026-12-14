@@ -113,6 +113,30 @@ pub(in crate::views) fn tab_body<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'
                 .height(Length::Fill)
                 .into()
         }
+        TabBody::Svg { handle, size } => {
+            let content = Column::new()
+                .spacing(SP3)
+                .align_x(Alignment::Center)
+                .push(iced::widget::svg(handle.clone()).width(Length::Shrink))
+                .push(
+                    row![
+                        mono(format!("SVG · {}", format_size(*size)), T_CAP, FG_3),
+                        btn(
+                            "Edit XML",
+                            Kind::Quiet,
+                            false,
+                            None,
+                            Msg::Files(FilesMsg::Editor(EditorMsg::EditSvgSource)),
+                        ),
+                    ]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center),
+                );
+            scrollable(container(content).padding(SP4).center_x(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
         TabBody::Text(doc) => text_doc_body(app, doc),
     }
 }

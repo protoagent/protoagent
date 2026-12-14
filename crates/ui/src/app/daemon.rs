@@ -182,13 +182,13 @@ impl App {
                 }
                 // Live auto-reload check while the Files workspace tab is visible on screen (even
                 // in a split pane beside a running AI agent terminal).
-                if self.screen == Screen::Terminal
-                    && self.files.editor.has_tabs()
-                    && self.ws.shown().any(|k| k.is_files())
-                {
-                    tasks.push(self.check_active_tab_external());
-                    if self.prefs.editor.lsp_enabled {
-                        tasks.push(self.pump_lsp_events());
+                if self.screen == Screen::Terminal && self.ws.shown().any(|k| k.is_files()) {
+                    tasks.push(self.tick_git_status());
+                    if self.files.editor.has_tabs() {
+                        tasks.push(self.check_active_tab_external());
+                        if self.prefs.editor.lsp_enabled {
+                            tasks.push(self.pump_lsp_events());
+                        }
                     }
                 }
                 Task::batch(tasks)

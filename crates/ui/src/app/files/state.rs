@@ -208,6 +208,8 @@ pub struct FilesUi {
     pub search: ProjectSearch,
     /// Working-tree git status badges keyed by absolute file path for the current repo.
     pub git_status: HashMap<String, protoagent_protocol::GitFileStatus>,
+    pub(super) git_status_in_flight: bool,
+    pub(super) git_status_tick: u8,
     pub(super) last_click: Option<(String, std::time::Instant)>,
 }
 
@@ -227,6 +229,8 @@ impl Default for FilesUi {
             project_files_loading: None,
             search: ProjectSearch::default(),
             git_status: HashMap::new(),
+            git_status_in_flight: false,
+            git_status_tick: 0,
             last_click: None,
         }
     }

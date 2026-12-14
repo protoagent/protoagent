@@ -98,6 +98,12 @@ impl App {
                             };
                         }
                     },
+                    Ok(LoadedFile::Svg { bytes, size }) => {
+                        self.files.editor.tabs[idx].body = TabBody::Svg {
+                            handle: iced::widget::svg::Handle::from_memory(bytes),
+                            size,
+                        };
+                    }
                     Ok(LoadedFile::Unsupported { reason, size }) => {
                         self.files.editor.tabs[idx].body = TabBody::Unsupported { reason, size };
                     }
@@ -244,6 +250,19 @@ impl App {
                 }
                 Task::none()
             }
+            EditorMsg::EditSvgSource => {
+                let Some(idx) = self.files.editor.active else {
+                    return Task::none();
+                };
+                if !matches!(self.files.editor.tabs[idx].body, TabBody::Svg { .. }) {
+                    return Task::none();
+                }
+                let key = self.files.editor.tabs[idx].key.clone();
+                let gen = self.files.editor.alloc_gen();
+                self.files.editor.tabs[idx].gen = gen;
+                self.files.editor.tabs[idx].body = TabBody::Loading;
+                self.fetch_file_for_tab(key, gen, true)
+            }
             _ => unreachable!("handle_editor routes only this module's variants"),
         }
     }
@@ -304,6 +323,7 @@ impl App {
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let image_candidate = is_image_ext(&ext);
+        let svg_candidate = !edit && ext == "svg";
 
         perform(
             move || {
@@ -368,6 +388,9 @@ impl App {
                 let size = meta.as_ref().map_or(bytes.len() as u64, |m| m.size);
                 if image_candidate {
                     return Ok(LoadedFile::Image { bytes, size });
+                }
+                if svg_candidate {
+                    return Ok(LoadedFile::Svg { bytes, size });
                 }
                 if looks_binary(&bytes) {
                     return Ok(LoadedFile::Unsupported {
