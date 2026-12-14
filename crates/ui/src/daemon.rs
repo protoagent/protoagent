@@ -137,7 +137,14 @@ impl Daemon {
     /// errors drop the connection so the next call reconnects.
     pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut f = Some(f);
-        self.with_conn_inner(false, || self.connect(), |c| (f.take().unwrap())(c))
+        self.with_conn_inner(
+            false,
+            || self.connect(),
+            |c| {
+                (f.take()
+                    .expect("with_conn_inner without retry calls f once"))(c)
+            },
+        )
     }
 
     /// Like [`Self::with_conn`] for read-only / idempotent calls: if a pooled connection fails
