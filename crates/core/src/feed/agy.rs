@@ -75,6 +75,7 @@ fn step(feed: &mut Feed, u: &Value) {
                 result,
                 is_error,
                 patch: Vec::new(),
+                substeps: Vec::new(),
             };
             let open = feed
                 .items
@@ -125,6 +126,7 @@ mod tests {
                     result: Some(String::new()),
                     is_error: false,
                     patch: Vec::new(),
+                    substeps: Vec::new(),
                 },
                 Item::Text {
                     text: "Created t.txt".into()

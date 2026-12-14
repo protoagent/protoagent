@@ -48,6 +48,10 @@ pub struct TermScreen {
     pub history_idx: Option<usize>,
     /// clipboard images attached to the next headless message
     pub attachments: Vec<AttachedImage>,
+    /// diff cards toggled to side-by-side Split view, by tool use id
+    pub split_diffs: std::collections::HashSet<String>,
+    /// assistant messages or tool outputs opened in read-only selectable text mode, by block id
+    pub selecting: HashMap<String, iced::widget::text_editor::Content>,
     /// the model and permission mode set from this pane, until the next turn reports them
     pub model: Option<String>,
     pub mode: Option<String>,
@@ -118,6 +122,8 @@ impl TermScreen {
             history: Vec::new(),
             history_idx: None,
             attachments: Vec::new(),
+            split_diffs: Default::default(),
+            selecting: HashMap::new(),
             model: None,
             mode: None,
             queued: Vec::new(),

@@ -11,6 +11,7 @@ use iced::{Alignment, Background, Border, Color, Length, Padding};
 use protoagent_core::feed::{diff_lines, PatchHunk};
 use protoagent_ui_lib::components::{
     chevron, icon, icon_btn_s, state_mark, surface, t, Kind, ICON_COPY, ICON_FILE_DIFF,
+    ICON_VIEW_COLS,
 };
 use protoagent_ui_lib::theme::{
     CANVAS, DEPTH, DIFF_HUNK_BG, DIFF_NEG_BG, DIFF_NEG_GUTTER, DIFF_NEG_WORD, DIFF_POS_BG,
@@ -239,7 +240,7 @@ pub(crate) fn split_path(path: &str) -> (&str, &str) {
 }
 
 /// A full diff card for a file tool (`Edit`, `MultiEdit`, `Write`): collapsible header with
-/// file path, `+N −M` counts, copy button, and tinted syntax-highlighted diff body.
+/// file path, `+N −M` counts, Unified/Split toggle, copy button, and tinted syntax-highlighted body.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tool_diff_card<'a>(
     state: crate::data::SessionState,
@@ -248,7 +249,9 @@ pub(crate) fn tool_diff_card<'a>(
     lines: &[DiffLine],
     shown: usize,
     open: bool,
+    split: bool,
     on_toggle: Msg,
+    on_split: Msg,
 ) -> El<'a> {
     let (added, removed) = diff_stats(lines);
     let (dir, name) = split_path(file_path);
@@ -294,9 +297,11 @@ pub(crate) fn tool_diff_card<'a>(
     .on_press(on_toggle)
     .interaction(iced::mouse::Interaction::Pointer);
 
+    let split_kind = if split { Kind::Normal } else { Kind::Quiet };
     let header = container(
         row![
             header_left,
+            icon_btn_s(ICON_VIEW_COLS, split_kind, on_split),
             icon_btn_s(
                 ICON_COPY,
                 Kind::Quiet,
@@ -330,7 +335,11 @@ pub(crate) fn tool_diff_card<'a>(
             .into();
     }
 
-    let body = diff_rows(lines, shown, lang);
+    let body = if split {
+        split_diff_rows(lines, shown, lang)
+    } else {
+        diff_rows(lines, shown, lang)
+    };
     let divider = container(space::horizontal())
         .width(Length::Fill)
         .height(1)
@@ -489,6 +498,204 @@ fn diff_rows<'a>(lines: &[DiffLine], shown: usize, lang: &str) -> El<'a> {
         });
 
         rows.push(line_el.into());
+    }
+
+    if lines.len() > shown {
+        rows.push(
+            container(t(format!("… {} more lines", lines.len() - shown), T_CAP, FG_3).font(MONO))
+                .padding([SP1, SP3])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(CANVAS)),
+                    ..Default::default()
+                })
+                .into(),
+        );
+    }
+
+    Column::with_children(rows)
+        .padding([SP1, 0.0])
+        .width(Length::Fill)
+        .into()
+}
+
+/// Side-by-side Split diff rows: pairs consecutive `-` and `+` blocks onto left/right halves.
+fn split_diff_rows<'a>(lines: &[DiffLine], shown: usize, lang: &str) -> El<'a> {
+    enum Pair<'b> {
+        Hunk(&'b DiffLine),
+        Both(&'b DiffLine),
+        Side(Option<&'b DiffLine>, Option<&'b DiffLine>),
+    }
+
+    let capped = &lines[..lines.len().min(shown)];
+    let mut pairs: Vec<Pair<'_>> = Vec::with_capacity(capped.len());
+    let mut i = 0;
+    while i < capped.len() {
+        match capped[i].sign {
+            '@' => {
+                pairs.push(Pair::Hunk(&capped[i]));
+                i += 1;
+            }
+            ' ' => {
+                pairs.push(Pair::Both(&capped[i]));
+                i += 1;
+            }
+            '-' => {
+                let d0 = i;
+                while i < capped.len() && capped[i].sign == '-' {
+                    i += 1;
+                }
+                let d1 = i;
+                let a0 = i;
+                while i < capped.len() && capped[i].sign == '+' {
+                    i += 1;
+                }
+                let a1 = i;
+                let n = (d1 - d0).max(a1 - a0);
+                for k in 0..n {
+                    let left = (d0 + k < d1).then(|| &capped[d0 + k]);
+                    let right = (a0 + k < a1).then(|| &capped[a0 + k]);
+                    pairs.push(Pair::Side(left, right));
+                }
+            }
+            '+' => {
+                pairs.push(Pair::Side(None, Some(&capped[i])));
+                i += 1;
+            }
+            _ => {
+                pairs.push(Pair::Both(&capped[i]));
+                i += 1;
+            }
+        }
+    }
+
+    let cell = |line: Option<&DiffLine>, is_right: bool| -> El<'a> {
+        let Some(l) = line else {
+            return container(t(" ", T_META, FG_3).font(MONO))
+                .width(Length::FillPortion(1))
+                .padding([1.0, SP2])
+                .into();
+        };
+        let (row_bg, gutter_bg, word_bg, sign_color, num) = match l.sign {
+            '+' => (
+                Some(DIFF_POS_BG),
+                Some(DIFF_POS_GUTTER),
+                DIFF_POS_WORD,
+                POS,
+                l.new_no,
+            ),
+            '-' => (
+                Some(DIFF_NEG_BG),
+                Some(DIFF_NEG_GUTTER),
+                DIFF_NEG_WORD,
+                NEG,
+                l.old_no,
+            ),
+            _ => (
+                None,
+                None,
+                Color::TRANSPARENT,
+                FG_3,
+                if is_right { l.new_no } else { l.old_no },
+            ),
+        };
+        let n_s = num.map_or_else(String::new, |n| n.to_string());
+        let gutter = container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
+            .width(30)
+            .align_x(Alignment::End)
+            .padding([1.0, SP1])
+            .style(move |_| container::Style {
+                background: gutter_bg.map(Background::Color),
+                ..Default::default()
+            });
+        let sign = container(t(l.sign.to_string(), T_META, sign_color).font(MONO_SEMI))
+            .width(14)
+            .align_x(Alignment::Center);
+        let code: El<'a> = if l.text.is_empty() {
+            t(" ", T_META, FG).font(MONO).into()
+        } else {
+            rich_text(emphasized_code_spans(
+                lang,
+                &l.text,
+                l.emphasis.as_ref(),
+                word_bg,
+            ))
+            .size(T_META)
+            .line_height(1.4)
+            .wrapping(Wrapping::Word)
+            .into()
+        };
+        container(
+            row![
+                gutter,
+                sign,
+                container(code)
+                    .padding([1.0, SP1 + SP_XS])
+                    .width(Length::Fill),
+            ]
+            .align_y(Alignment::Start)
+            .width(Length::Fill),
+        )
+        .width(Length::FillPortion(1))
+        .style(move |_| container::Style {
+            background: row_bg.map(Background::Color),
+            ..Default::default()
+        })
+        .into()
+    };
+
+    let mut rows: Vec<El<'a>> = Vec::with_capacity(pairs.len() + 1);
+    for p in pairs {
+        match p {
+            Pair::Hunk(h) => {
+                rows.push(
+                    container(t(h.text.clone(), T_CAP, FG_3).font(MONO))
+                        .padding([SP_XS, SP3])
+                        .width(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(DIFF_HUNK_BG)),
+                            ..Default::default()
+                        })
+                        .into(),
+                );
+            }
+            Pair::Both(l) => {
+                rows.push(
+                    row![
+                        cell(Some(l), false),
+                        container(space::vertical())
+                            .width(1)
+                            .height(Length::Fill)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(LINE)),
+                                ..Default::default()
+                            }),
+                        cell(Some(l), true),
+                    ]
+                    .height(Length::Shrink)
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+            Pair::Side(l, r) => {
+                rows.push(
+                    row![
+                        cell(l, false),
+                        container(space::vertical())
+                            .width(1)
+                            .height(Length::Fill)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(LINE)),
+                                ..Default::default()
+                            }),
+                        cell(r, true),
+                    ]
+                    .height(Length::Shrink)
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+        }
     }
 
     if lines.len() > shown {
