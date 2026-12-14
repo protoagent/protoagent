@@ -111,7 +111,12 @@ impl App {
                     None => adapt::pr_action(v, st, s),
                 },
             ),
-            _ => Some(Msg::Window(WindowMsg::OpenUrl(st.url.clone()))),
+            _ => Some(Msg::PrViewer(PrViewerMsg::Open {
+                node: s.node.clone(),
+                url: st.url.clone(),
+                session: Some(s.clone()),
+                workdir: String::new(),
+            })),
         }
     }
 

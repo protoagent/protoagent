@@ -14,7 +14,10 @@ mod state;
 mod text;
 
 pub use blocks::*;
-pub use diff::{view_diff, view_diff_with, view_markdown_diff, DiffRenderOpts};
+pub use diff::{
+    view_diff, view_diff_with, view_markdown_diff, view_precomputed_diff, DiffRenderOpts,
+    PrecomputedDiff, PrecomputedLine, SplitIndex,
+};
 pub use fleet::*;
 pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading, MdImage};
 pub use pipeline::*;

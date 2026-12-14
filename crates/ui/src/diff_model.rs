@@ -1,9 +1,12 @@
-//! Pure diff model (no iced): unified line representation, intra-line word-diff emphasis,
-//! bounded LCS line diffing, unified `git diff` parsing, and zero-copy split-row pairing.
+//! Pure diff model (no iced): unified line representation, multi-span intra-line word-diff
+//! emphasis, Histogram line diffing (`imara-diff`), unified `git diff` / GitHub patch parsing,
+//! generated/lockfile detection, and zero-copy split-row pairing.
 //!
 //! Shared by the headless feed (`views/feed/diff.rs`), the Files editor conflict/git diff overlay
-//! (`views/files_editor/body.rs`), and Markdown `diff` fences (`components/markdown/render.rs`).
+//! (`views/files_editor/body.rs`), Markdown `diff` fences (`components/markdown/render.rs`), and
+//! the built-in PR Viewer (`views/pr_viewer/`).
 
+use imara_diff::{Algorithm, Diff, InternedInput};
 use std::ops::Range;
 
 /// One line of a unified diff (or a hunk separator header with `sign == '@'`).
@@ -14,8 +17,9 @@ pub struct DiffLine {
     /// `' '` context, `'+'` added, `'-'` removed, `'@'` hunk header.
     pub sign: char,
     pub text: String,
-    /// Optional byte range within `text` that changed relative to its paired `-`/`+` line.
-    pub emphasis: Option<Range<usize>>,
+    /// Sorted, non-overlapping byte ranges within `text` that changed relative to its paired
+    /// `-`/`+` line.
+    pub emphasis: Vec<Range<usize>>,
 }
 
 /// Display layout for a diff view.
@@ -54,9 +58,9 @@ pub enum SplitPair<'a> {
 /// use protoagent_ui_lib::diff_model::{diff_stats, DiffLine};
 ///
 /// let lines = vec![
-///     DiffLine { old_no: Some(1), new_no: None, sign: '-', text: "a".into(), emphasis: None },
-///     DiffLine { old_no: None, new_no: Some(1), sign: '+', text: "b".into(), emphasis: None },
-///     DiffLine { old_no: None, new_no: Some(2), sign: '+', text: "c".into(), emphasis: None },
+///     DiffLine { old_no: Some(1), new_no: None, sign: '-', text: "a".into(), emphasis: vec![] },
+///     DiffLine { old_no: None, new_no: Some(1), sign: '+', text: "b".into(), emphasis: vec![] },
+///     DiffLine { old_no: None, new_no: Some(2), sign: '+', text: "c".into(), emphasis: vec![] },
 /// ];
 /// assert_eq!(diff_stats(&lines), (2, 1));
 /// ```
@@ -80,7 +84,34 @@ pub fn split_path(path: &str) -> (&str, &str) {
     }
 }
 
-/// Pairs consecutive `-` and `+` blocks and marks the differing middle byte range on each paired line.
+/// Returns `true` for lockfiles and common auto-generated artifacts that should start collapsed
+/// in PR diffs to reduce review noise.
+pub fn is_generated_or_lockfile(path: &str) -> bool {
+    let (_, name) = split_path(path);
+    matches!(
+        name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "uv.lock"
+            | "poetry.lock"
+            | "Gemfile.lock"
+            | "go.sum"
+            | "composer.lock"
+            | "flake.lock"
+    ) || name.ends_with(".pb.go")
+        || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".js.map")
+        || name.ends_with(".css.map")
+        || name.ends_with(".snap")
+}
+
+/// Pairs consecutive `-` and `+` blocks and marks the differing token byte ranges on each paired
+/// line using `imara-diff`'s Histogram algorithm.
 pub fn mark_word_diffs(lines: &mut [DiffLine]) {
     let mut i = 0;
     while i < lines.len() {
@@ -98,7 +129,7 @@ pub fn mark_word_diffs(lines: &mut [DiffLine]) {
             i += 1;
         }
         let add_end = i;
-        let pairs = (del_end - del_start).min(add_end - add_start);
+        let pairs = (del_end - del_start).min(add_end - add_start).min(64);
         for p in 0..pairs {
             let (old_r, new_r) =
                 changed_ranges(&lines[del_start + p].text, &lines[add_start + p].text);
@@ -108,42 +139,98 @@ pub fn mark_word_diffs(lines: &mut [DiffLine]) {
     }
 }
 
-/// Finds the changed middle byte range of two similar lines by stripping shared prefix and suffix.
-fn changed_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
-    if old == new || old.is_empty() || new.is_empty() {
-        return (None, None);
+/// Tokenizes a line into `(byte_range, slice)` runs: identifier/word runs, whitespace runs, or
+/// single punctuation characters.
+fn tokenize_line(s: &str) -> Vec<(Range<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_alphanumeric() || ch == '_' {
+            chars.next();
+            let mut end = start + ch.len_utf8();
+            while let Some(&(i, c)) = chars.peek() {
+                if c.is_alphanumeric() || c == '_' {
+                    end = i + c.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push((start..end, &s[start..end]));
+        } else if ch.is_whitespace() {
+            chars.next();
+            let mut end = start + ch.len_utf8();
+            while let Some(&(i, c)) = chars.peek() {
+                if c.is_whitespace() {
+                    end = i + c.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push((start..end, &s[start..end]));
+        } else {
+            chars.next();
+            let end = start + ch.len_utf8();
+            out.push((start..end, &s[start..end]));
+        }
     }
-    let a: Vec<(usize, char)> = old.char_indices().collect();
-    let b: Vec<(usize, char)> = new.char_indices().collect();
-    let mut pre = 0;
-    while pre < a.len() && pre < b.len() && a[pre].1 == b[pre].1 {
-        pre += 1;
+    out
+}
+
+/// Computes non-overlapping changed byte ranges for two paired lines. Returns empty vectors when
+/// the lines share too little context (< 30% shared bytes or < 3 chars) to avoid noisy highlights.
+fn changed_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if old == new || old.is_empty() || new.is_empty() || old.len() > 2048 || new.len() > 2048 {
+        return (Vec::new(), Vec::new());
     }
-    let mut suf = 0;
-    while suf < a.len() - pre
-        && suf < b.len() - pre
-        && a[a.len() - 1 - suf].1 == b[b.len() - 1 - suf].1
-    {
-        suf += 1;
+    let old_toks = tokenize_line(old);
+    let new_toks = tokenize_line(new);
+    let old_slices: Vec<&str> = old_toks.iter().map(|(_, t)| *t).collect();
+    let new_slices: Vec<&str> = new_toks.iter().map(|(_, t)| *t).collect();
+
+    let mut input = InternedInput::default();
+    input.update_before(old_slices.iter().copied());
+    input.update_after(new_slices.iter().copied());
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+
+    let mut old_ranges: Vec<Range<usize>> = Vec::new();
+    let mut new_ranges: Vec<Range<usize>> = Vec::new();
+    let mut old_changed_bytes = 0usize;
+    let mut new_changed_bytes = 0usize;
+
+    for hunk in diff.hunks() {
+        if !hunk.before.is_empty() {
+            let start = old_toks[hunk.before.start as usize].0.start;
+            let end = old_toks[hunk.before.end as usize - 1].0.end;
+            old_changed_bytes += end - start;
+            push_merged(&mut old_ranges, start..end);
+        }
+        if !hunk.after.is_empty() {
+            let start = new_toks[hunk.after.start as usize].0.start;
+            let end = new_toks[hunk.after.end as usize - 1].0.end;
+            new_changed_bytes += end - start;
+            push_merged(&mut new_ranges, start..end);
+        }
     }
-    if pre + suf < 3 {
-        return (None, None);
+
+    let old_shared = old.len().saturating_sub(old_changed_bytes);
+    let new_shared = new.len().saturating_sub(new_changed_bytes);
+    let max_len = old.len().max(new.len());
+    if old_shared.min(new_shared) < 3 || (old_shared + new_shared) * 10 < max_len * 6 {
+        return (Vec::new(), Vec::new());
     }
-    let to_range =
-        |s: &str, chars: &[(usize, char)], pre: usize, suf: usize| -> Option<Range<usize>> {
-            let start = if pre < chars.len() {
-                chars[pre].0
-            } else {
-                s.len()
-            };
-            let end = if suf == 0 {
-                s.len()
-            } else {
-                chars[chars.len() - suf].0
-            };
-            (start < end).then_some(start..end)
-        };
-    (to_range(old, &a, pre, suf), to_range(new, &b, pre, suf))
+    (old_ranges, new_ranges)
+}
+
+fn push_merged(out: &mut Vec<Range<usize>>, r: Range<usize>) {
+    if let Some(last) = out.last_mut() {
+        if last.end >= r.start {
+            last.end = last.end.max(r.end);
+            return;
+        }
+    }
+    out.push(r);
 }
 
 /// Pairs unified diff lines into side-by-side [`SplitPair`] rows without cloning any line text.
@@ -194,12 +281,9 @@ pub fn pair_split_rows(lines: &[DiffLine]) -> Vec<SplitPair<'_>> {
     pairs
 }
 
-/// Maximum number of lines per side for full O(N*M) LCS diff; larger files fall back to a fast
-/// prefix/suffix-trimmed block diff so UI responsiveness never degrades.
-const MAX_LCS_LINES: usize = 1_500;
-
-/// Computes a unified diff between `old` (e.g. disk copy) and `new` (e.g. editor buffer),
-/// keeping `context` unchanged lines around each changed hunk and marking intra-line word diffs.
+/// Computes a unified diff between `old` (e.g. disk copy) and `new` (e.g. editor buffer) using
+/// `imara-diff`'s Histogram algorithm, keeping `context` unchanged lines around each changed hunk
+/// and marking intra-line word diffs.
 pub fn unified_diff_lines(old: &str, new: &str, context: usize) -> Vec<DiffLine> {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
@@ -207,126 +291,63 @@ pub fn unified_diff_lines(old: &str, new: &str, context: usize) -> Vec<DiffLine>
         return Vec::new();
     }
 
-    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-    let mut suffix = 0usize;
-    while suffix + prefix < a.len()
-        && suffix + prefix < b.len()
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let a_mid = &a[prefix..a.len() - suffix];
-    let b_mid = &b[prefix..b.len() - suffix];
+    let mut input = InternedInput::default();
+    input.update_before(a.iter().copied());
+    input.update_after(b.iter().copied());
+    let diff = Diff::compute(Algorithm::Histogram, &input);
 
     let mut raw: Vec<DiffLine> = Vec::with_capacity(a.len().max(b.len()) + 8);
-    for (i, line) in a[..prefix].iter().enumerate() {
-        raw.push(DiffLine {
-            old_no: Some(i + 1),
-            new_no: Some(i + 1),
-            sign: ' ',
-            text: (*line).to_string(),
-            emphasis: None,
-        });
-    }
+    let (mut old_i, mut new_i) = (0usize, 0usize);
 
-    if a_mid.len() <= MAX_LCS_LINES && b_mid.len() <= MAX_LCS_LINES {
-        let m = a_mid.len();
-        let n = b_mid.len();
-        let stride = n + 1;
-        let mut dp = vec![0u32; (m + 1) * stride];
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i * stride + j] = if a_mid[i] == b_mid[j] {
-                    dp[(i + 1) * stride + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-                };
-            }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if a_mid[i] == b_mid[j] {
-                raw.push(DiffLine {
-                    old_no: Some(prefix + i + 1),
-                    new_no: Some(prefix + j + 1),
-                    sign: ' ',
-                    text: a_mid[i].to_string(),
-                    emphasis: None,
-                });
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-                raw.push(DiffLine {
-                    old_no: Some(prefix + i + 1),
-                    new_no: None,
-                    sign: '-',
-                    text: a_mid[i].to_string(),
-                    emphasis: None,
-                });
-                i += 1;
-            } else {
-                raw.push(DiffLine {
-                    old_no: None,
-                    new_no: Some(prefix + j + 1),
-                    sign: '+',
-                    text: b_mid[j].to_string(),
-                    emphasis: None,
-                });
-                j += 1;
-            }
-        }
-        while i < m {
+    for hunk in diff.hunks() {
+        let before_start = hunk.before.start as usize;
+        let before_end = hunk.before.end as usize;
+        let after_start = hunk.after.start as usize;
+        let after_end = hunk.after.end as usize;
+
+        while old_i < before_start && new_i < after_start {
             raw.push(DiffLine {
-                old_no: Some(prefix + i + 1),
-                new_no: None,
-                sign: '-',
-                text: a_mid[i].to_string(),
-                emphasis: None,
+                old_no: Some(old_i + 1),
+                new_no: Some(new_i + 1),
+                sign: ' ',
+                text: a[old_i].to_string(),
+                emphasis: Vec::new(),
             });
-            i += 1;
+            old_i += 1;
+            new_i += 1;
         }
-        while j < n {
+        for (idx, line) in a.iter().enumerate().take(before_end).skip(before_start) {
             raw.push(DiffLine {
-                old_no: None,
-                new_no: Some(prefix + j + 1),
-                sign: '+',
-                text: b_mid[j].to_string(),
-                emphasis: None,
-            });
-            j += 1;
-        }
-    } else {
-        for (i, line) in a_mid.iter().enumerate() {
-            raw.push(DiffLine {
-                old_no: Some(prefix + i + 1),
+                old_no: Some(idx + 1),
                 new_no: None,
                 sign: '-',
                 text: (*line).to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         }
-        for (j, line) in b_mid.iter().enumerate() {
+        for (idx, line) in b.iter().enumerate().take(after_end).skip(after_start) {
             raw.push(DiffLine {
                 old_no: None,
-                new_no: Some(prefix + j + 1),
+                new_no: Some(idx + 1),
                 sign: '+',
                 text: (*line).to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         }
+        old_i = before_end;
+        new_i = after_end;
     }
 
-    for k in 0..suffix {
-        let ai = a.len() - suffix + k;
-        let bi = b.len() - suffix + k;
+    while old_i < a.len() && new_i < b.len() {
         raw.push(DiffLine {
-            old_no: Some(ai + 1),
-            new_no: Some(bi + 1),
+            old_no: Some(old_i + 1),
+            new_no: Some(new_i + 1),
             sign: ' ',
-            text: a[ai].to_string(),
-            emphasis: None,
+            text: a[old_i].to_string(),
+            emphasis: Vec::new(),
         });
+        old_i += 1;
+        new_i += 1;
     }
 
     let mut out = collapse_context(raw, context);
@@ -359,7 +380,7 @@ fn collapse_context(raw: Vec<DiffLine>, context: usize) -> Vec<DiffLine> {
                     new_no: None,
                     sign: '@',
                     text: format!("@@ -{old_s} +{new_s} @@"),
-                    emphasis: None,
+                    emphasis: Vec::new(),
                 });
                 in_hunk = true;
             }
@@ -371,7 +392,8 @@ fn collapse_context(raw: Vec<DiffLine>, context: usize) -> Vec<DiffLine> {
     out
 }
 
-/// Parses raw `git diff --no-color -U3` output into [`DiffLine`] entries with word-diff emphasis.
+/// Parses raw `git diff --no-color -U3` output (or a GitHub REST per-file `patch`) into
+/// [`DiffLine`] entries with multi-span word-diff emphasis.
 pub fn parse_unified_diff(unified: &str) -> Vec<DiffLine> {
     let mut out = Vec::new();
     let (mut old_ln, mut new_ln) = (0usize, 0usize);
@@ -399,7 +421,7 @@ pub fn parse_unified_diff(unified: &str) -> Vec<DiffLine> {
                 new_no: None,
                 sign: '@',
                 text: raw.to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
             continue;
         }
@@ -412,7 +434,7 @@ pub fn parse_unified_diff(unified: &str) -> Vec<DiffLine> {
                 new_no: Some(new_ln),
                 sign: '+',
                 text: text.to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
             new_ln += 1;
         } else if let Some(text) = raw.strip_prefix('-') {
@@ -421,7 +443,7 @@ pub fn parse_unified_diff(unified: &str) -> Vec<DiffLine> {
                 new_no: None,
                 sign: '-',
                 text: text.to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
             old_ln += 1;
         } else if let Some(text) = raw.strip_prefix(' ') {
@@ -430,7 +452,7 @@ pub fn parse_unified_diff(unified: &str) -> Vec<DiffLine> {
                 new_no: Some(new_ln),
                 sign: ' ',
                 text: text.to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
             old_ln += 1;
             new_ln += 1;
@@ -440,7 +462,7 @@ pub fn parse_unified_diff(unified: &str) -> Vec<DiffLine> {
                 new_no: None,
                 sign: '@',
                 text: raw.to_string(),
-                emphasis: None,
+                emphasis: Vec::new(),
             });
         }
     }
@@ -469,12 +491,18 @@ mod tests {
             .find(|l| l.sign == '+' && l.new_no == Some(3))
             .unwrap();
         assert_eq!(
-            del.emphasis.as_ref().map(|r| &del.text[r.clone()]),
-            Some("1")
+            del.emphasis
+                .iter()
+                .map(|r| &del.text[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["1"]
         );
         assert_eq!(
-            add.emphasis.as_ref().map(|r| &add.text[r.clone()]),
-            Some("42")
+            add.emphasis
+                .iter()
+                .map(|r| &add.text[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["42"]
         );
 
         let pairs = pair_split_rows(&lines);
@@ -488,6 +516,28 @@ mod tests {
     }
 
     #[test]
+    fn multi_span_word_diff_marks_both_edits_separately() {
+        let (old_r, new_r) = changed_ranges(
+            "fn handle(foo: u32, bar: String) -> bool",
+            "fn handle(baz: u32, qux: String) -> bool",
+        );
+        assert_eq!(
+            old_r
+                .iter()
+                .map(|r| &"fn handle(foo: u32, bar: String) -> bool"[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["foo", "bar"]
+        );
+        assert_eq!(
+            new_r
+                .iter()
+                .map(|r| &"fn handle(baz: u32, qux: String) -> bool"[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["baz", "qux"]
+        );
+    }
+
+    #[test]
     fn parse_unified_diff_tracks_line_numbers_and_marks_word_diffs() {
         let u = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -2,2 +2,3 @@\n ctx\n-let v = old;\n+let v = new;\n+extra\n";
         let lines = parse_unified_diff(u);
@@ -498,16 +548,27 @@ mod tests {
         assert_eq!(
             lines[2]
                 .emphasis
-                .as_ref()
-                .map(|r| &lines[2].text[r.clone()]),
-            Some("old")
+                .iter()
+                .map(|r| &lines[2].text[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["old"]
         );
         assert_eq!(
             lines[3]
                 .emphasis
-                .as_ref()
-                .map(|r| &lines[3].text[r.clone()]),
-            Some("new")
+                .iter()
+                .map(|r| &lines[3].text[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["new"]
         );
+    }
+
+    #[test]
+    fn generated_and_lockfile_detection() {
+        assert!(is_generated_or_lockfile("Cargo.lock"));
+        assert!(is_generated_or_lockfile("web/pnpm-lock.yaml"));
+        assert!(is_generated_or_lockfile("proto/api.pb.go"));
+        assert!(is_generated_or_lockfile("dist/bundle.min.js"));
+        assert!(!is_generated_or_lockfile("crates/ui/src/diff_model.rs"));
     }
 }

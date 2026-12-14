@@ -71,6 +71,52 @@ pub struct SessionKey {
     pub id: String,
 }
 
+/// A pull request tab key: node, GitHub owner/repo, and PR number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PrKey {
+    pub node: NodeId,
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+impl PrKey {
+    /// Parses a GitHub PR URL (`https://github.com/owner/repo/pull/N`) into a [`PrKey`].
+    pub fn from_url(node: NodeId, url: &str) -> Option<Self> {
+        match protoagent_core::github::Target::from_url(url)? {
+            protoagent_core::github::Target::Pr {
+                owner,
+                repo,
+                number,
+            } => Some(Self {
+                node,
+                owner,
+                repo,
+                number,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!(
+            "https://github.com/{}/{}/pull/{}",
+            self.owner, self.repo, self.number
+        )
+    }
+
+    pub fn tab_id(&self) -> String {
+        format!(
+            "{PR_TAB_PREFIX}{}/{}#{}",
+            self.owner, self.repo, self.number
+        )
+    }
+
+    pub fn short_label(&self) -> String {
+        format!("PR #{}", self.number)
+    }
+}
+
 impl SessionKey {
     pub fn local(id: impl Into<String>) -> Self {
         SessionKey {
@@ -89,7 +135,42 @@ impl SessionKey {
     pub fn is_files(&self) -> bool {
         self.id == FILES_TAB && self.node.is_local()
     }
+
+    /// A PR viewer workspace tab: a tab without a terminal. Many PRs can be open at once.
+    pub fn pr(key: &PrKey) -> Self {
+        SessionKey {
+            node: key.node.clone(),
+            id: key.tab_id(),
+        }
+    }
+
+    /// This key is a PR viewer tab (`pr`).
+    pub fn is_pr(&self) -> bool {
+        self.id.starts_with(PR_TAB_PREFIX)
+    }
+
+    /// Any non-terminal workspace tool tab (`Files` or a PR viewer).
+    pub fn is_tool_tab(&self) -> bool {
+        self.is_files() || self.is_pr()
+    }
+
+    /// Extracts the [`PrKey`] if this is a PR viewer tab.
+    pub fn pr_key(&self) -> Option<PrKey> {
+        let rest = self.id.strip_prefix(PR_TAB_PREFIX)?;
+        let (repo_part, num_str) = rest.rsplit_once('#')?;
+        let (owner, repo) = repo_part.split_once('/')?;
+        let number = num_str.parse().ok()?;
+        Some(PrKey {
+            node: self.node.clone(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number,
+        })
+    }
 }
 
 /// The id of the file browser's tab; no agent session id starts with `:`.
 pub const FILES_TAB: &str = ":files";
+
+/// Prefix for PR viewer workspace tabs (`:pr:<owner>/<repo>#<number>`).
+pub const PR_TAB_PREFIX: &str = ":pr:";

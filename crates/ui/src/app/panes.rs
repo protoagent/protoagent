@@ -196,12 +196,15 @@ impl App {
             }
             PaneMsg::Close(session) => {
                 let session = session.or_else(|| self.ws.focused_key().cloned());
-                // the file browser's tab has no agent to detach from
-                if let Some(files) = session.as_ref().filter(|s| s.is_files()) {
-                    self.ws.close_session(files);
+                // non-terminal workspace tabs (file browser, PR viewer) have no agent to detach
+                if let Some(tool) = session.as_ref().filter(|s| s.is_tool_tab()) {
+                    if let Some(pr_key) = tool.pr_key() {
+                        self.pr_viewer.open.remove(&pr_key);
+                    }
+                    self.ws.close_session(tool);
                     return self.after_close();
                 }
-                if let Some(session) = session.filter(|s| !s.is_files()) {
+                if let Some(session) = session.filter(|s| !s.is_tool_tab()) {
                     let name = self.name_of(&session);
                     self.ws.close_session(&session);
                     self.push_event(

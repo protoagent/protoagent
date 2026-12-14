@@ -4,8 +4,8 @@
 use crate::data::{self, HomeCard, ProjectState};
 use crate::{
     App, Conn, DaemonMsg, InspectorTab, LayoutMsg, ModalMsg, Msg, NavMsg, NeedKey, PaletteMsg,
-    PaneMsg, PrMsg, ProjectKey, RoleMsg, Screen, SessionKey, SessionMsg, TermMsg, TermScreen,
-    ViewMsg, WindowMsg,
+    PaneMsg, PrMsg, PrViewerMsg, ProjectKey, RoleMsg, Screen, SessionKey, SessionMsg, TermMsg,
+    TermScreen, ViewMsg, WindowMsg,
 };
 
 use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
@@ -24,6 +24,7 @@ mod header;
 mod history;
 mod home;
 mod inspector;
+mod pr_viewer;
 mod project;
 mod prs;
 mod queue;

@@ -31,6 +31,7 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
         let body = match ws.terms.get(id) {
             Some(t) => pane_body(app, t),
             None if id.is_files() => super::files::panel(app),
+            None if id.is_pr() => super::pr_viewer::panel(app, id),
             None => loading(),
         };
         // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
@@ -187,8 +188,8 @@ fn group_head<'a>(
     let strip =
         iced::widget::responsive(move |size| tab_strip(app, pane, grp, focused, size.width));
     let strip = container(strip).height(TAB_H);
-    // the file browser has its own toolbar: no session header
-    if key.is_files() {
+    // the file browser and PR viewer have their own headers: no session header
+    if key.is_tool_tab() {
         return strip.into();
     }
     // the strip starts at the group's edge; the header keeps its inset
@@ -313,16 +314,20 @@ fn tab_strip<'a>(
 
 /// A tab's name and its font: a preview tab's is italic.
 fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
-    let name = match key.is_files() {
-        true => {
-            let dot = if app.files.editor.is_any_dirty() {
-                " ●"
-            } else {
-                ""
-            };
-            format!("Files · {}{dot}", app.node_host(&app.files.node))
-        }
-        false => view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name),
+    let name = if key.is_files() {
+        let dot = if app.files.editor.is_any_dirty() {
+            " ●"
+        } else {
+            ""
+        };
+        format!("Files · {}{dot}", app.node_host(&app.files.node))
+    } else if let Some(pr_key) = key.pr_key() {
+        app.pr_viewer
+            .open
+            .get(&pr_key)
+            .map_or_else(|| pr_key.short_label(), crate::app::PrTabState::tab_title)
+    } else {
+        view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name)
     };
     let font = if app.ws.is_preview(key) {
         theme::ITALIC

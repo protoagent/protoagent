@@ -18,11 +18,15 @@ impl Workspace {
     }
 
     pub(super) fn save_pane(&self, key: &SessionKey) -> SavedNode {
-        if key.is_files() {
+        if key.is_tool_tab() {
             return SavedNode::Pane {
                 path: String::new(),
                 id: key.id.clone(),
-                node: String::new(),
+                node: if key.is_files() {
+                    String::new()
+                } else {
+                    saved_node(&key.node)
+                },
                 toggled: Vec::new(),
             };
         }
@@ -196,10 +200,13 @@ impl Workspace {
         else {
             return None;
         };
-        // the file browser's tab comes back without a terminal
+        // the file browser's tab comes back without a terminal; PR tabs are ephemeral
         if id == crate::ids::FILES_TAB {
             let files = SessionKey::files();
             return self.locate(&files).is_none().then_some(files);
+        }
+        if id.starts_with(crate::ids::PR_TAB_PREFIX) {
+            return None;
         }
         let node = if node.is_empty() {
             NodeId::local()

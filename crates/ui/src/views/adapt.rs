@@ -2,7 +2,7 @@
 
 use super::{mb, session_label};
 use crate::data::{self, ProjectState, SessionState};
-use crate::{Msg, PrMsg, SessionKey, WindowMsg};
+use crate::{Msg, PrMsg, SessionKey};
 use protoagent_core::github::{Checks, Review, State, Status};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::SessionInfo;
@@ -177,7 +177,12 @@ pub fn pr_action(v: &PrView, s: &Status, session: &SessionKey) -> Msg {
             url: s.url.clone(),
             session: session.clone(),
         }),
-        _ => Msg::Window(WindowMsg::OpenUrl(s.url.clone())),
+        _ => Msg::PrViewer(crate::PrViewerMsg::Open {
+            node: session.node.clone(),
+            url: s.url.clone(),
+            session: Some(session.clone()),
+            workdir: String::new(),
+        }),
     }
 }
 

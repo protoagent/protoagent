@@ -80,7 +80,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 | Клавиши | `components/keys.md` |
 | Удалённые ноды (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
 | macOS, крейт `sys` | `components/macos.md` |
-| GitHub | `components/github.md` |
+| GitHub | `components/github.md`, `components/pr-viewer.md` |
 | Конвейеры | `components/pipeline.md` |
 | Верификация, оркестрация (планы) | `components/verification.md`, `components/orchestration.md` |
 | Исследования | `research/` |

@@ -27,13 +27,13 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, FilesMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg,
-    PrMsg, RoleMsg, RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
+    PrMsg, PrViewerMsg, RoleMsg, RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
 };
 use daemon::Daemon;
 use data::{HomeData, ProjectState};
 use iced::widget::pane_grid;
 use iced::{keyboard, Element, Subscription, Task};
-pub use ids::{NodeId, ProjectKey, SessionKey};
+pub use ids::{NodeId, PrKey, ProjectKey, SessionKey};
 use persist::{PrefMsg, SavedScreen, UiState};
 use protoagent_core::profiles;
 use protoagent_core::store::{project_exists, Assignment};
@@ -160,6 +160,8 @@ pub enum Msg {
     Pref(PrefMsg),
     /// the PR screen and its actions, handled by `App::handle_prs`
     Pr(PrMsg),
+    /// the built-in PR Viewer workspace tabs, handled by `App::handle_pr_viewer`
+    PrViewer(PrViewerMsg),
     /// the Roles tab and the role editor, handled by `App::handle_roles`
     Role(RoleMsg),
     /// the run screen and the Pipelines tab, handled by `App::handle_runs`
@@ -203,6 +205,8 @@ pub struct App {
     pub states: HashMap<ProjectKey, ProjectState>,
     /// PR screen: search, side, cursor
     pub prs: app::PrsUi,
+    /// built-in PR Viewer workspace tabs, keyed by PR
+    pub pr_viewer: app::PrViewerUi,
     /// открытые терминалы: вкладки × панели
     pub ws: Workspace,
     /// следующий открытый терминал встанет сплитом рядом с активной панелью
@@ -283,6 +287,7 @@ impl Default for App {
             activity: HashMap::new(),
             favicons: HashMap::new(),
             prs: app::PrsUi::default(),
+            pr_viewer: app::PrViewerUi::default(),
             queue: views::QueueUi::default(),
             palette: palette::Palette::default(),
             modal: None,
@@ -439,6 +444,13 @@ impl App {
     }
 
     fn name_of(&self, s: &SessionKey) -> String {
+        if let Some(pr_key) = s.pr_key() {
+            return self
+                .pr_viewer
+                .open
+                .get(&pr_key)
+                .map_or_else(|| pr_key.short_label(), app::PrTabState::tab_title);
+        }
         self.find(s)
             .map(|(_, a)| a.name.clone())
             .unwrap_or_else(|| s.id.clone())
@@ -610,6 +622,7 @@ impl App {
                 Task::none()
             }
             Msg::Pr(m) => self.handle_prs(m),
+            Msg::PrViewer(m) => self.handle_pr_viewer(m),
             Msg::Role(m) => self.handle_roles(m),
             Msg::Run(m) => self.handle_runs(m),
             Msg::Queue(m) => self.handle_queue(m),

@@ -167,6 +167,58 @@ pub fn github_ci_log(conn: &mut Connection, url: &str, lines: u32) -> Result<cra
     )
 }
 
+/// Full PR overview for the built-in PR Viewer, fetched by the node.
+pub fn github_pr_overview(conn: &mut Connection, url: &str) -> Result<crate::github::PrOverview> {
+    if conn.lacks(protoagent_protocol::cap::PR_VIEWER) {
+        anyhow::bail!("daemon on this node needs an update for the built-in PR viewer");
+    }
+    call_as(conn, &Request::GithubPrOverview { url: url.into() })
+}
+
+/// Unified diff of a single file in a PR (local git fast-path or GitHub REST fallback).
+pub fn github_pr_file_diff(
+    conn: &mut Connection,
+    url: &str,
+    path: &str,
+    base_oid: &str,
+    head_oid: &str,
+    workdir: &str,
+) -> Result<crate::github::PrFileDiff> {
+    if conn.lacks(protoagent_protocol::cap::PR_VIEWER) {
+        anyhow::bail!("daemon on this node needs an update for the built-in PR viewer");
+    }
+    call_as(
+        conn,
+        &Request::GithubPrFileDiff {
+            url: url.into(),
+            path: path.into(),
+            base_oid: base_oid.into(),
+            head_oid: head_oid.into(),
+            workdir: workdir.into(),
+        },
+    )
+}
+
+/// Safe log tail of a specific Actions job, fetched by the node.
+pub fn github_job_log(
+    conn: &mut Connection,
+    url: &str,
+    job_id: u64,
+    lines: u32,
+) -> Result<crate::github::CiLog> {
+    if conn.lacks(protoagent_protocol::cap::PR_VIEWER) {
+        anyhow::bail!("daemon on this node needs an update for the built-in PR viewer");
+    }
+    call_as(
+        conn,
+        &Request::GithubJobLog {
+            url: url.into(),
+            job_id,
+            lines,
+        },
+    )
+}
+
 /// Writes a new assignment; with `start` it also opens it, with `fork_from` starts it as a
 /// fork of that conversation.
 pub fn new_assignment(

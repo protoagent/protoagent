@@ -352,6 +352,29 @@ fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, R
         Request::GithubCiLog { url, lines } => gh_answer(with_github(manager, |c| {
             github::ci_log(c, &url, lines as usize)
         })),
+        Request::GithubPrOverview { url } => {
+            gh_answer(with_github(manager, |c| github::pr_overview(c, &url)))
+        }
+        Request::GithubPrFileDiff {
+            url,
+            path,
+            base_oid,
+            head_oid,
+            workdir,
+        } => {
+            if let Some(diff) =
+                crate::git_diff::local_pr_file_diff(&workdir, &base_oid, &head_oid, &path)
+            {
+                json_ok(diff)
+            } else {
+                gh_answer(with_github(manager, |c| {
+                    github::rest_file_diff(c, &url, &path)
+                }))
+            }
+        }
+        Request::GithubJobLog { url, job_id, lines } => gh_answer(with_github(manager, |c| {
+            github::job_log_tail(c, &url, job_id, lines as usize)
+        })),
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)

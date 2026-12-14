@@ -16,6 +16,7 @@ mod modal;
 mod nav;
 mod palette;
 mod panes;
+mod pr_viewer;
 mod prs;
 mod roles;
 mod runs;
@@ -49,6 +50,9 @@ pub(crate) use nav::NavMsg;
 pub(crate) use palette::PaletteMsg;
 pub(crate) use panes::PaneMsg;
 pub(crate) use panes::TabDrag;
+pub(crate) use pr_viewer::{
+    FileDiffLoad, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab, PrViewerUi,
+};
 pub(crate) use prs::{PrMsg, PrsUi};
 pub(crate) use roles::{RoleMsg, RolesUi};
 pub(crate) use runs::{RunMsg, RunsUi};
