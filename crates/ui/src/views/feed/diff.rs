@@ -2,6 +2,7 @@
 //! previews, and Markdown `diff` fences), delegating core diff math and row/split rendering to
 //! [`protoagent_ui_lib::diff_model`] and [`protoagent_ui_lib::components::diff`].
 
+use super::fs;
 use super::highlight::{code_spans, lang_from_path};
 use crate::views::El;
 use crate::{Msg, TermMsg};
@@ -159,15 +160,15 @@ pub(crate) fn tool_diff_card<'a>(
 
     let mut path_text = row![].align_y(Alignment::Center);
     if !dir.is_empty() {
-        path_text = path_text.push(t(dir.to_string(), T_META, FG_3).font(MONO));
+        path_text = path_text.push(t(dir.to_string(), fs(T_META), FG_3).font(MONO));
     }
-    path_text = path_text.push(t(name.to_string(), T_META, FG).font(MONO_SEMI));
+    path_text = path_text.push(t(name.to_string(), fs(T_META), FG).font(MONO_SEMI));
 
     let path_row = row![
         chevron(open),
         state_mark(state),
         icon(ICON_FILE_DIFF, 13.0, FG_3),
-        t(tool_name.to_string(), T_META, FG_2).font(MONO_SEMI),
+        t(tool_name.to_string(), fs(T_META), FG_2).font(MONO_SEMI),
         path_text,
     ]
     .spacing(SP1 + SP_XS)
@@ -175,10 +176,10 @@ pub(crate) fn tool_diff_card<'a>(
 
     let mut stats = row![].spacing(SP1).align_y(Alignment::Center);
     if added > 0 {
-        stats = stats.push(t(format!("+{added}"), T_CAP, POS).font(MONO_SEMI));
+        stats = stats.push(t(format!("+{added}"), fs(T_CAP), POS).font(MONO_SEMI));
     }
     if removed > 0 {
-        stats = stats.push(t(format!("−{removed}"), T_CAP, NEG).font(MONO_SEMI));
+        stats = stats.push(t(format!("−{removed}"), fs(T_CAP), NEG).font(MONO_SEMI));
     }
 
     let copy_text: String = lines

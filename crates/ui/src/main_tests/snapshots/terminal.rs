@@ -72,7 +72,13 @@ fn feed_pane() {
     check_el(
         "feed-pane",
         (900.0, 1400.0),
-        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Claude.caps(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+        ),
     );
 }
 
@@ -104,7 +110,13 @@ fn feed_composer() {
     check_el(
         "feed-composer",
         (900.0, 560.0),
-        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Claude.caps(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+        ),
     );
 }
 
@@ -136,7 +148,13 @@ fn feed_focus_plan() {
     check_el(
         "feed-focus-plan",
         (900.0, 1200.0),
-        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Claude.caps()),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Claude.caps(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+        ),
     );
 }
 
@@ -163,7 +181,13 @@ fn feed_agy() {
     check_el(
         "feed-agy",
         (900.0, 720.0),
-        views::feed::feed_pane(&t, true, protoagent_core::agent::AgentKind::Agy.caps()),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Agy.caps(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+        ),
     );
 }
 

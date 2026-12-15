@@ -3,6 +3,7 @@
 //! syntax-highlighted code blocks with Copy buttons.
 
 use super::diff::markdown_diff_rows;
+use super::fs;
 use super::highlight::code_block_spans;
 use crate::views::El;
 use crate::{Msg, TermMsg, WindowMsg};
@@ -28,15 +29,15 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
     match block {
         MdBlock::Heading { level, spans } => {
             let size = match level {
-                1 => T_PAGE,
-                2 => T_HEAD,
-                _ => T_TITLE,
+                1 => fs(T_PAGE),
+                2 => fs(T_HEAD),
+                _ => fs(T_TITLE),
             };
             container(render_inlines(node, spans, size, true))
                 .padding(Padding::ZERO.top(SP1))
                 .into()
         }
-        MdBlock::Paragraph(spans) => render_inlines(node, spans, T_BODY, false),
+        MdBlock::Paragraph(spans) => render_inlines(node, spans, fs(T_BODY), false),
         MdBlock::CodeBlock { lang, lines } => code_block(lang, lines),
         MdBlock::Table {
             alignments,
@@ -54,7 +55,7 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
                     },
                 };
                 row![
-                    container(t(mark, T_BODY, FG_3)).padding([0.0, SP_XS]),
+                    container(t(mark, fs(T_BODY), FG_3)).padding([0.0, SP_XS]),
                     render_blocks(node, &item.blocks),
                 ]
                 .spacing(SP2)
@@ -170,8 +171,10 @@ fn render_table<'a>(
         let mut r = Row::new().width(Length::Fill);
         for c in 0..cols {
             let content: El<'a> = match cells.get(c) {
-                Some(spans) if !spans.is_empty() => render_inlines(node, spans, T_META, is_head),
-                _ => t(" ", T_META, FG_2).into(),
+                Some(spans) if !spans.is_empty() => {
+                    render_inlines(node, spans, fs(T_META), is_head)
+                }
+                _ => t(" ", fs(T_META), FG_2).into(),
             };
             r = r.push(
                 container(content)
@@ -222,7 +225,7 @@ fn code_block<'a>(lang: &str, lines: &[String]) -> El<'a> {
     let label = if lang.is_empty() { "code" } else { lang };
     let header = container(
         row![
-            t(label.to_string(), T_CAP, FG_3).font(MONO_SEMI),
+            t(label.to_string(), fs(T_CAP), FG_3).font(MONO_SEMI),
             space::horizontal(),
             icon_btn_s(
                 ICON_COPY,
@@ -259,10 +262,10 @@ fn code_block<'a>(lang: &str, lines: &[String]) -> El<'a> {
             .into_iter()
             .map(|spans| {
                 if spans.is_empty() || (spans.len() == 1 && spans[0].text.is_empty()) {
-                    t(" ", T_META, FG).font(MONO).into()
+                    t(" ", fs(T_META), FG).font(MONO).into()
                 } else {
                     rich_text(spans)
-                        .size(T_META)
+                        .size(fs(T_META))
                         .line_height(1.4)
                         .wrapping(Wrapping::None)
                         .into()

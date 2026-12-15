@@ -7,6 +7,7 @@
 //!   and Stop (`■`) / warm terracotta Send (`↑`) controls.
 
 use super::diff::split_path;
+use super::fs;
 use super::highlight::{composer_format, ComposerHighlighter};
 use crate::views::El;
 use crate::workspace::{ModelOpt, SlashCmd, TermScreen};
@@ -315,7 +316,7 @@ pub(crate) fn composer<'a>(
         editor_widget(&pane.draft_editor)
             .placeholder(placeholder_text)
             .font(SANS)
-            .size(T_BODY)
+            .size(fs(T_BODY))
             .padding(Padding::from([SP2, SP3]))
             .height(Length::Shrink)
             .min_height(46.0)
@@ -437,7 +438,7 @@ pub(crate) fn composer<'a>(
             })
             .placeholder("effort")
             .width(Length::Shrink)
-            .text_size(T_CAP)
+            .text_size(fs(T_CAP))
             .padding([3.0, SP2])
             .style(|_, s| subtle_picker_style(s)),
         ]
@@ -461,7 +462,7 @@ pub(crate) fn composer<'a>(
         .placeholder("model")
         .on_open(Msg::Term(TermMsg::FeedModels(key.clone())))
         .width(Length::Shrink)
-        .text_size(T_CAP)
+        .text_size(fs(T_CAP))
         .padding([3.0, SP2])
         .style(|_, s| subtle_picker_style(s));
 
@@ -489,7 +490,7 @@ pub(crate) fn composer<'a>(
         )
         .placeholder("mode")
         .width(Length::Shrink)
-        .text_size(T_CAP)
+        .text_size(fs(T_CAP))
         .padding([3.0, SP2])
         .style(|_, s| subtle_picker_style(s)),
     ]
@@ -537,7 +538,7 @@ pub(crate) fn composer<'a>(
             bar,
             t(
                 format!("{pct}% · {}/{}", super::tokens(used), super::tokens(window)),
-                T_CAP,
+                fs(T_CAP),
                 FG_3,
             )
         ]
@@ -585,14 +586,14 @@ pub(crate) fn composer<'a>(
             toolbar = toolbar.push(
                 row![
                     icon(ICON_SHIELD, 12.0, FG_3),
-                    t(cur_mode_label, T_CAP, FG_3)
+                    t(cur_mode_label, fs(T_CAP), FG_3)
                 ]
                 .spacing(SP_XS)
                 .align_y(Alignment::Center),
             );
         }
         if !current_model.is_empty() {
-            toolbar = toolbar.push(t(short_model(&current_model), T_CAP, FG_3));
+            toolbar = toolbar.push(t(short_model(&current_model), fs(T_CAP), FG_3));
         }
     }
     toolbar = toolbar.push(slash_btn).push(at_btn);
@@ -624,7 +625,12 @@ pub(crate) fn composer<'a>(
             let chip = container(
                 row![
                     icon(ICON_IMAGE, 12.0, SYN_FN),
-                    t(format!("{} · {} KB", att.label, att.size_kb), T_CAP, FG_2).font(MONO),
+                    t(
+                        format!("{} · {} KB", att.label, att.size_kb),
+                        fs(T_CAP),
+                        FG_2
+                    )
+                    .font(MONO),
                     icon_btn_s(
                         ICON_CLOSE,
                         Kind::Quiet,
@@ -672,7 +678,7 @@ pub(crate) fn composer<'a>(
     }
     stack_col = stack_col.push(card);
 
-    container(container(stack_col).max_width(super::READ_WIDTH))
+    container(container(stack_col).max_width(super::read_width()))
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
@@ -690,9 +696,9 @@ fn mcp_popup<'a>(servers: &[protoagent_core::feed::McpServer]) -> El<'a> {
     rows.push(
         container(
             row![
-                t("MCP servers", T_CAP, FG_3).font(SANS_SEMI),
+                t("MCP servers", fs(T_CAP), FG_3).font(SANS_SEMI),
                 space::horizontal(),
-                t(format!("{} configured", servers.len()), T_CAP, FG_3),
+                t(format!("{} configured", servers.len()), fs(T_CAP), FG_3),
             ]
             .align_y(Alignment::Center),
         )
@@ -720,9 +726,9 @@ fn mcp_popup<'a>(servers: &[protoagent_core::feed::McpServer]) -> El<'a> {
             container(
                 row![
                     dot,
-                    t(s.name.clone(), T_META, FG).font(MONO_SEMI),
+                    t(s.name.clone(), fs(T_META), FG).font(MONO_SEMI),
                     space::horizontal(),
-                    t(s.status.clone(), T_CAP, dot_color).font(MONO),
+                    t(s.status.clone(), fs(T_CAP), dot_color).font(MONO),
                 ]
                 .spacing(SP2)
                 .align_y(Alignment::Center)
@@ -766,9 +772,9 @@ fn completion_popup<'a>(
     rows.push(
         container(
             row![
-                t(title.to_string(), T_CAP, FG_3).font(SANS_SEMI),
+                t(title.to_string(), fs(T_CAP), FG_3).font(SANS_SEMI),
                 space::horizontal(),
-                t("Tab to complete", T_CAP, FG_3),
+                t("Tab to complete", fs(T_CAP), FG_3),
             ]
             .align_y(Alignment::Center),
         )
@@ -781,18 +787,18 @@ fn completion_popup<'a>(
         let rep = item.replacement();
         let row_body: El<'a> = match item {
             Candidate::Command(cmd) => {
-                let mut r = row![t(format!("/{}", cmd.name), T_META, SYN_KW).font(MONO_SEMI)]
+                let mut r = row![t(format!("/{}", cmd.name), fs(T_META), SYN_KW).font(MONO_SEMI)]
                     .spacing(SP2)
                     .align_y(Alignment::Center)
                     .width(Length::Fill);
                 if !cmd.argument_hint.is_empty() {
-                    r = r.push(t(cmd.argument_hint.clone(), T_CAP, FG_3).font(MONO));
+                    r = r.push(t(cmd.argument_hint.clone(), fs(T_CAP), FG_3).font(MONO));
                 }
                 if !cmd.description.is_empty() {
                     let desc = crate::views::short(cmd.description.trim(), 68);
                     r = r.push(
                         container(
-                            t(desc, T_CAP, if is_sel { FG_2 } else { FG_3 })
+                            t(desc, fs(T_CAP), if is_sel { FG_2 } else { FG_3 })
                                 .wrapping(iced::widget::text::Wrapping::None),
                         )
                         .width(Length::Fill)
@@ -806,7 +812,7 @@ fn completion_popup<'a>(
                 let (dir, name) = split_path(path);
                 let mut r = row![
                     icon(ICON_FILE_CODE, 13.0, SYN_FN),
-                    t(name.to_string(), T_META, FG).font(MONO_SEMI),
+                    t(name.to_string(), fs(T_META), FG).font(MONO_SEMI),
                 ]
                 .spacing(SP2)
                 .align_y(Alignment::Center)
@@ -814,7 +820,7 @@ fn completion_popup<'a>(
                 if !dir.is_empty() {
                     r = r.push(
                         container(
-                            t(dir.to_string(), T_CAP, FG_3)
+                            t(dir.to_string(), fs(T_CAP), FG_3)
                                 .font(MONO)
                                 .wrapping(iced::widget::text::Wrapping::None),
                         )

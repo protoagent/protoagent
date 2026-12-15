@@ -37,7 +37,7 @@ pub(super) fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item, controls: 
         } => permission(pane, request_id, tool_name, input, suggestions, *state),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
         Item::Notice { text } => notice_line(text),
-        Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_CAP, FG_3)
+        Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)
             .font(MONO)
             .into(),
     }
@@ -59,7 +59,7 @@ pub(super) fn notice_line<'a>(text: &str) -> El<'a> {
                 ..Default::default()
             })
     };
-    row![rule(), t(text.to_string(), T_CAP, FG_3), rule()]
+    row![rule(), t(text.to_string(), fs(T_CAP), FG_3), rule()]
         .spacing(SP2)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -74,7 +74,7 @@ pub(super) fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
             } else {
                 format!("turn failed: {e}")
             };
-            container(state_word_at(SessionState::Error, &s, T_CAP).wrapping(Wrapping::Word))
+            container(state_word_at(SessionState::Error, &s, fs(T_CAP)).wrapping(Wrapping::Word))
                 .padding([SP_XS, SP2])
                 .style(|_| surface(RAISED, LINE, R_S))
                 .into()
@@ -88,11 +88,14 @@ pub(super) fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
                     ..Default::default()
                 });
             if cost_usd > 0.0 {
-                row![rule, t(format!("${cost_usd:.4}"), T_CAP, FG_3).font(MONO)]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .into()
+                row![
+                    rule,
+                    t(format!("${cost_usd:.4}"), fs(T_CAP), FG_3).font(MONO)
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
             } else {
                 rule.into()
             }
@@ -109,14 +112,14 @@ pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> 
         row![
             chevron(open),
             icon(ICON_SPARK, 12.0, FG_3),
-            t("Thought", T_CAP, FG_3).font(SANS_SEMI),
+            t("Thought", fs(T_CAP), FG_3).font(SANS_SEMI),
             t(
                 if lines_n == 1 {
                     "1 line".to_string()
                 } else {
                     format!("{lines_n} lines")
                 },
-                T_CAP,
+                fs(T_CAP),
                 FG_3,
             ),
         ]
@@ -129,7 +132,7 @@ pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> 
     if !open {
         return head.into();
     }
-    let body = container(prose(text, T_META, FG_3))
+    let body = container(prose(text, fs(T_META), FG_3))
         .padding(Padding::from([SP1, SP3]))
         .width(Length::Fill);
     let quoted = row![
@@ -157,7 +160,7 @@ pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
 
     let key = &pane.session;
     let msg_text = rich_text(user_message_spans(text))
-        .size(T_BODY)
+        .size(fs(T_BODY))
         .wrapping(Wrapping::Word)
         .width(Length::Fill);
 
@@ -189,14 +192,14 @@ pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
             Msg::Term(TermMsg::FeedRewindCancel(key.clone())),
         );
         let line = match dry {
-            None => row![t("checking what would change…", T_META, FG_3), cancel],
+            None => row![t("checking what would change…", fs(T_META), FG_3), cancel],
             Some(v) => {
                 let files: Vec<&str> = (v["filesChanged"].as_array().into_iter().flatten())
                     .filter_map(Value::as_str)
                     .collect();
                 if files.is_empty() || v["canRewind"] == false {
                     row![
-                        t("no file changes to undo since here", T_META, FG_3),
+                        t("no file changes to undo since here", fs(T_META), FG_3),
                         cancel
                     ]
                 } else {
@@ -214,7 +217,7 @@ pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
                     );
                     let go = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), false));
                     row![
-                        prose(&what, T_META, FG_2).width(Length::Fill),
+                        prose(&what, fs(T_META), FG_2).width(Length::Fill),
                         btn("Restore", Kind::Danger, true, None, go),
                         cancel
                     ]

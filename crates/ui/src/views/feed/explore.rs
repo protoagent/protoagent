@@ -93,7 +93,7 @@ pub(super) fn explore_group<'a>(pane: &'a TermScreen, group: &[Item]) -> El<'a> 
         row![
             chevron(open),
             state_mark(SessionState::Done),
-            t(explore_summary(group), T_META, FG_2),
+            t(explore_summary(group), fs(T_META), FG_2),
         ]
         .spacing(SP1 + SP_XS)
         .align_y(Alignment::Center)

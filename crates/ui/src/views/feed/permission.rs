@@ -29,7 +29,7 @@ pub(super) fn permission<'a>(
         } else {
             format!("Allow {tool_name}?")
         },
-        T_BODY,
+        fs(T_BODY),
     )
     .wrapping(Wrapping::Word);
     let state_line = state_line.or(pane.answered.contains(request_id).then_some("sending"));
@@ -37,7 +37,7 @@ pub(super) fn permission<'a>(
     if let Some(word) = state_line {
         return t(
             format!("{word}: {tool_name} {}", summary(input)),
-            T_CAP,
+            fs(T_CAP),
             FG_3,
         )
         .font(MONO)
@@ -50,11 +50,11 @@ pub(super) fn permission<'a>(
         head_row = head_row.push(if tool_name == "Bash" {
             El::from(
                 rich_text(bash_spans(&target))
-                    .size(T_META)
+                    .size(fs(T_META))
                     .wrapping(Wrapping::Word),
             )
         } else {
-            t(target, T_META, FG_2).font(MONO).into()
+            t(target, fs(T_META), FG_2).font(MONO).into()
         });
     }
 
@@ -122,7 +122,7 @@ pub(super) fn permission<'a>(
                 opts = opts.push(btn(label, kind, true, None, pick));
             }
             col = col
-                .push(semi(question.to_string(), T_BODY, FG).wrapping(Wrapping::Word))
+                .push(semi(question.to_string(), fs(T_BODY), FG).wrapping(Wrapping::Word))
                 .push(opts);
             match chosen {
                 Some(c) => {
@@ -224,7 +224,7 @@ pub(super) fn permission<'a>(
         let editor = iced::widget::text_editor(c)
             .on_action(move |a| Msg::Term(TermMsg::FeedEditAction(key.clone(), rid.clone(), a)))
             .font(MONO)
-            .size(T_META)
+            .size(fs(T_META))
             .height(Length::Shrink)
             .max_height(320)
             .padding(SP2)
@@ -246,7 +246,7 @@ pub(super) fn permission<'a>(
     }
     col = col.push(buttons);
     if !saved.is_empty() && !is_plan {
-        col = col.push(t(format!("Always saves: {saved}"), T_CAP, FG_3));
+        col = col.push(t(format!("Always saves: {saved}"), fs(T_CAP), FG_3));
     }
     container(col)
         .padding(SP3)

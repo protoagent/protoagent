@@ -60,11 +60,11 @@ pub(super) fn tool<'a>(
     let summary_el: El<'a> = if is_bash {
         let cmd = summary(input);
         rich_text(bash_spans(&cmd))
-            .size(T_META)
+            .size(fs(T_META))
             .wrapping(Wrapping::Word)
             .into()
     } else {
-        t(summary(input), T_META, FG_2)
+        t(summary(input), fs(T_META), FG_2)
             .font(MONO)
             .wrapping(Wrapping::Word)
             .into()
@@ -78,7 +78,7 @@ pub(super) fn tool<'a>(
         head = head.push(icon(ICON_TERM, 13.0, FG_3));
     }
     head = head
-        .push(t(name.to_string(), T_META, FG).font(MONO_SEMI))
+        .push(t(name.to_string(), fs(T_META), FG).font(MONO_SEMI))
         .push(container(summary_el).width(Length::Fill));
 
     if !substeps.is_empty() {
@@ -99,14 +99,14 @@ pub(super) fn tool<'a>(
             ),
             None => String::new(),
         };
-        head = head.push(t(label, T_CAP, FG_3).font(MONO));
+        head = head.push(t(label, fs(T_CAP), FG_3).font(MONO));
     } else if !open && total > 0 {
         let n = if total == 1 {
             "1 line".to_string()
         } else {
             format!("{total} lines")
         };
-        head = head.push(t(n, T_CAP, FG_3).font(MONO));
+        head = head.push(t(n, fs(T_CAP), FG_3).font(MONO));
     }
 
     let head = mouse_area(head)
@@ -158,7 +158,7 @@ pub(super) fn tool<'a>(
         }
         if is_running_subagent {
             let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
-                t("stopping…", T_CAP, FG_3).into()
+                t("stopping…", fs(T_CAP), FG_3).into()
             } else {
                 icon_btn_s(
                     ICON_STOP,
@@ -197,13 +197,13 @@ pub(super) fn tool<'a>(
     }
     for s in substeps.iter().take(shown) {
         let mut r = row![
-            t("↳".to_string(), T_CAP, FG_3),
-            t(s.name.clone(), T_CAP, FG_2).font(MONO_SEMI),
+            t("↳".to_string(), fs(T_CAP), FG_3),
+            t(s.name.clone(), fs(T_CAP), FG_2).font(MONO_SEMI),
         ]
         .spacing(SP1)
         .align_y(Alignment::Center);
         if !s.summary.is_empty() {
-            r = r.push(t(s.summary.clone(), T_CAP, FG_3).font(MONO));
+            r = r.push(t(s.summary.clone(), fs(T_CAP), FG_3).font(MONO));
         }
         body.push(r.into());
     }
@@ -219,14 +219,14 @@ pub(super) fn tool<'a>(
     } else {
         for l in lines.iter().take(shown) {
             body.push(
-                state_word_at(body_state, l, T_META)
+                state_word_at(body_state, l, fs(T_META))
                     .font(MONO)
                     .wrapping(Wrapping::Word)
                     .into(),
             );
         }
         if total > shown {
-            body.push(t(format!("… {} more lines", total - shown), T_CAP, FG_3).into());
+            body.push(t(format!("… {} more lines", total - shown), fs(T_CAP), FG_3).into());
         }
     }
 

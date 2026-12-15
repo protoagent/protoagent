@@ -52,15 +52,32 @@ const DRAWN: usize = 200;
 /// Lines of a tool call opened by hand.
 const OPENED: usize = 500;
 
-/// Comfortable centered reading column width (Variant C).
-pub(super) const READ_WIDTH: f32 = 820.0;
+thread_local! {
+    /// (text zoom, column width) of the feed being drawn, from `Prefs` (set by `feed_pane`)
+    static LOOK: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1.0, 820.0)) };
+}
+
+/// A feed text size, scaled by the feed font setting.
+pub(super) fn fs(px: f32) -> f32 {
+    px * LOOK.with(|l| l.get().0)
+}
+
+/// The centered reading column width; `f32::INFINITY` when the setting is "full width".
+pub(super) fn read_width() -> f32 {
+    LOOK.with(|l| l.get().1)
+}
 
 /// A headless session's pane body.
 pub(crate) fn feed_pane<'a>(
     pane: &'a TermScreen,
     busy: bool,
     caps: &protoagent_core::agent::AgentCaps,
+    font: f32,
+    width: f32,
 ) -> El<'a> {
+    // every feed text size scales with the body size (`Prefs::feed_font`); width 0 is the pane
+    let width = if width > 0.0 { width } else { f32::INFINITY };
+    LOOK.with(|l| l.set((font / theme::T_BODY, width)));
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let (items, facts, feed_cmds, feed_mcps, suggestion): (
         Vec<El>,
@@ -82,9 +99,9 @@ pub(crate) fn feed_pane<'a>(
                 let bubble = container(
                     column![
                         rich_text(user_message_spans(q))
-                            .size(T_BODY)
+                            .size(fs(T_BODY))
                             .wrapping(Wrapping::Word),
-                        t("queued", T_CAP, FG_3),
+                        t("queued", fs(T_CAP), FG_3),
                     ]
                     .spacing(SP1),
                 )
@@ -109,7 +126,7 @@ pub(crate) fn feed_pane<'a>(
         let skip = all.len().saturating_sub(DRAWN);
         let mut rendered: Vec<El> = Vec::with_capacity(all.len().saturating_sub(skip) + 4);
         if skip > 0 {
-            rendered.push(t(format!("{skip} earlier items"), T_META, FG_3).into());
+            rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
         }
         // Focus View: group runs of 2+ completed read-only tool calls into one scannable row.
         let mut i = skip;
@@ -145,7 +162,7 @@ pub(crate) fn feed_pane<'a>(
         .spacing(SP3)
         .width(Length::Fill);
 
-    let framed_col = container(container(feed_col).max_width(READ_WIDTH))
+    let framed_col = container(container(feed_col).max_width(read_width()))
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
@@ -196,7 +213,7 @@ fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
         LivePhase::ToolInput { name } => format!("Preparing {name}…"),
     };
     Some(
-        row![icon(ICON_SPARK, 12.0, FG_3), t(text, T_META, FG_3)]
+        row![icon(ICON_SPARK, 12.0, FG_3), t(text, fs(T_META), FG_3)]
             .spacing(SP1 + SP_XS)
             .align_y(Alignment::Center)
             .into(),
@@ -268,7 +285,7 @@ fn readonly_editor<'a>(
     iced::widget::text_editor(content)
         .on_action(on_action)
         .font(MONO)
-        .size(T_META)
+        .size(fs(T_META))
         .height(Length::Shrink)
         .max_height(360)
         .padding(SP2)
