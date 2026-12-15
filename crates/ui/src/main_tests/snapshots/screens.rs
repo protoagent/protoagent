@@ -99,6 +99,7 @@ fn project_history() {
         id: id.into(),
         title: title.into(),
         updated: data::NOW.with(|n| n.get()).unwrap_or(0) - ago,
+        turns: 0,
         busy: live,
         live_in: live.then(|| "Warp".into()),
     };

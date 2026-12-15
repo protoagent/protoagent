@@ -96,7 +96,8 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
         .into_iter()
         .filter_map(|(path, mtime_ns)| {
             let updated = mtime_ns / 1_000_000_000;
-            let title = jsonl_title(std::path::Path::new(&path), mtime_ns)?;
+            let (title, turns) = jsonl_meta(std::path::Path::new(&path), mtime_ns);
+            let title = title?;
             Some(AgentSession {
                 id: std::path::Path::new(&path)
                     .file_stem()?
@@ -104,6 +105,7 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
                     .into(),
                 title,
                 updated,
+                turns,
                 // процесс не найден, но файл только что писали — тоже занят
                 busy: now - updated < 60,
                 live_in: None,
@@ -132,27 +134,40 @@ pub(super) fn session_titles(
             let path = claude_transcript(&profile.detect.dir, cwd, id);
             let mt = std::fs::metadata(&path).ok()?.modified().ok()?;
             let mtime_ns = mt.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i64;
-            Some((id.to_string(), jsonl_title(&path, mtime_ns)?))
+            Some((id.to_string(), jsonl_meta(&path, mtime_ns).0?))
         })
         .collect()
 }
 
-/// A title `jsonl_title` has not been asked for in this long is dropped when another one is
+pub(super) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
+    sessions
+        .iter()
+        .filter_map(|&(cwd, id)| {
+            let path = claude_transcript(&profile.detect.dir, cwd, id);
+            let mt = std::fs::metadata(&path).ok()?.modified().ok()?;
+            let mtime_ns = mt.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i64;
+            let turns = jsonl_meta(&path, mtime_ns).1;
+            (turns > 0).then(|| (id.to_string(), turns))
+        })
+        .collect()
+}
+
+/// An entry `jsonl_meta` has not been asked for in this long is dropped when another one is
 /// added: a long-lived daemon otherwise holds every transcript it ever saw. By idle time, not by
 /// count: the history list asks for every conversation of a folder at once.
 const TITLE_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Заголовок разговора Claude: customTitle › aiTitle › первый настоящий запрос.
-/// None: no title and no request in the conversation. Cached by mtime:
-/// файлы бывают по десяткам МБ, а UI спрашивает каждые 2 с.
-fn jsonl_title(path: &std::path::Path, mtime_ns: i64) -> Option<String> {
+/// Заголовок разговора Claude (customTitle › aiTitle › первый настоящий запрос) и число
+/// запросов пользователя. Cached by mtime: файлы бывают по десяткам МБ, а UI спрашивает
+/// каждые 2 с.
+fn jsonl_meta(path: &std::path::Path, mtime_ns: i64) -> (Option<String>, u32) {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Instant;
-    /// путь → (mtime, заголовок, last asked)
-    type TitleCache = HashMap<std::path::PathBuf, (i64, Option<String>, Instant)>;
-    static CACHE: Mutex<Option<TitleCache>> = Mutex::new(None);
-    if let Some((m, t, used)) = CACHE
+    /// путь → (mtime, заголовок, число запросов, last asked)
+    type MetaCache = HashMap<std::path::PathBuf, (i64, Option<String>, u32, Instant)>;
+    static CACHE: Mutex<Option<MetaCache>> = Mutex::new(None);
+    if let Some((m, t, turns, used)) = CACHE
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
@@ -160,44 +175,61 @@ fn jsonl_title(path: &std::path::Path, mtime_ns: i64) -> Option<String> {
     {
         if *m == mtime_ns {
             *used = Instant::now();
-            return t.clone();
+            return (t.clone(), *turns);
         }
     }
-    let t = read_jsonl_title(path);
+    let (t, turns) = read_jsonl_meta(path);
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
     if !cache.contains_key(path) {
-        cache.retain(|_, e| e.2.elapsed() < TITLE_IDLE);
+        cache.retain(|_, e| e.3.elapsed() < TITLE_IDLE);
     }
-    cache.insert(path.to_path_buf(), (mtime_ns, t.clone(), Instant::now()));
-    t
+    cache.insert(
+        path.to_path_buf(),
+        (mtime_ns, t.clone(), turns, Instant::now()),
+    );
+    (t, turns)
 }
 
-fn read_jsonl_title(path: &std::path::Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    const WINDOW: u64 = 256 * 1024;
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    // начало — первый запрос; хвост — последний aiTitle/customTitle (переписываются)
-    let mut head = Vec::new();
-    (&mut f).take(WINDOW).read_to_end(&mut head).ok()?;
-    let mut tail = Vec::new();
-    if len > WINDOW {
-        f.seek(SeekFrom::Start(len - WINDOW)).ok()?;
-        f.read_to_end(&mut tail).ok()?;
-    }
+fn read_jsonl_meta(path: &std::path::Path) -> (Option<String>, u32) {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = std::fs::File::open(path) else {
+        return (None, 0);
+    };
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
     let mut first_prompt = None;
     let (mut ai, mut custom) = (None, None);
-    for chunk in [&head, &tail] {
-        for line in String::from_utf8_lossy(chunk).lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue; // обрезанная строка на краю окна
-            };
-            match v["type"].as_str() {
-                Some("custom-title") => custom = v["customTitle"].as_str().map(String::from),
-                Some("ai-title") => ai = v["aiTitle"].as_str().map(String::from),
-                Some("summary") if ai.is_none() => ai = v["summary"].as_str().map(String::from),
-                Some("user") if first_prompt.is_none() && v["isMeta"] != true => {
+    let mut turns: u32 = 0;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Fast pre-filter: skip assistant/progress/etc. lines without JSON parsing.
+        if !line.contains("\"user\"") && !line.contains("-title\"") && !line.contains("\"summary\"")
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("custom-title") => custom = v["customTitle"].as_str().map(String::from),
+            Some("ai-title") => ai = v["aiTitle"].as_str().map(String::from),
+            Some("summary") if ai.is_none() => ai = v["summary"].as_str().map(String::from),
+            Some("user") if v["isSidechain"] != true && v["isMeta"] != true => {
+                if matches!(
+                    crate::activity::prompt(&v),
+                    Some((
+                        crate::activity::Origin::Person | crate::activity::Origin::Command,
+                        _
+                    ))
+                ) {
+                    turns = turns.saturating_add(1);
+                }
+                if first_prompt.is_none() {
                     // a string, or parts when an image is attached: the first text part
                     let c = &v["message"]["content"];
                     let text = c.as_str().or_else(|| {
@@ -211,12 +243,12 @@ fn read_jsonl_title(path: &std::path::Path) -> Option<String> {
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     // Claude titles a conversation only once it has a request (one started by a /command too)
-    custom.or(ai).or(first_prompt)
+    (custom.or(ai).or(first_prompt), turns)
 }
 
 #[cfg(test)]
@@ -260,6 +292,40 @@ mod tests {
         assert!(dir.join("b.jsonl").exists());
         assert!(delete_session(&profile, "/w", "../b").is_err());
         assert!(delete_session(&profile, "/w", "a").is_err(), "already gone");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn session_turns_counts_user_requests_and_skips_tool_results() {
+        let dir = std::env::temp_dir().join(format!("pa-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let transcript = concat!(
+            r#"{"type":"user","message":{"content":"first question"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#,
+            "\n",
+            r#"{"type":"user","isSidechain":true,"message":{"content":"subagent prompt"}}"#,
+            "\n",
+            r#"{"type":"user","isMeta":true,"message":{"content":"meta prompt"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"second question"}}"#,
+            "\n",
+            r#"{"type":"ai-title","aiTitle":"My Session"}"#,
+            "\n",
+        );
+        std::fs::write(dir.join("s1.jsonl"), transcript).expect("write");
+        let mut profile = Profile::default();
+        profile.detect.kind = DetectKind::FileGlob;
+        profile.detect.dir = dir.to_string_lossy().into_owned();
+        let listed = super::list_sessions(&profile, "/w");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "My Session");
+        assert_eq!(listed[0].turns, 2);
+        let turns = super::session_turns(&profile, &[("/w", "s1")]);
+        assert_eq!(turns, vec![("s1".into(), 2)]);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

@@ -79,6 +79,7 @@ pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
             id: r.get(0)?,
             title: r.get(1)?,
             updated: r.get::<_, i64>(2)? / 1000,
+            turns: 0,
             busy: false,
             live_in: None,
         })

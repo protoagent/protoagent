@@ -193,3 +193,29 @@ fn flat_sessions_numbers_include_collapsed_projects() {
         .collect();
     assert_eq!(got, ["a1", "a2", "b3", "b1", "b2"]);
 }
+
+#[test]
+fn state_from_sorts_closed_sessions_newest_first() {
+    let mk = |id: &str, updated_at: &str, closed: bool| Assignment {
+        id: id.into(),
+        updated_at: updated_at.into(),
+        closed,
+        ..Default::default()
+    };
+    let snap = protoagent_core::project::ProjectSnapshot {
+        path: "/p".into(),
+        assignments: vec![
+            mk("mid", "2026-12-15T09:00:00Z", true),
+            mk("open", "2026-12-15T11:00:00Z", false),
+            mk("old", "2026-12-14T08:00:00Z", true),
+            mk("fresh", "2026-12-15T10:59:00Z", true),
+        ],
+        turns: HashMap::from([("s1".into(), 4)]),
+        ..Default::default()
+    };
+    let st = state_from(&NodeId::local(), snap, false);
+    let closed_ids: Vec<&str> = st.closed.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(closed_ids, ["fresh", "mid", "old"]);
+    assert_eq!(st.assignments.len(), 1);
+    assert_eq!(st.turns.get("s1"), Some(&4));
+}

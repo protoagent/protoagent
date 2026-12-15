@@ -54,6 +54,8 @@ pub struct ProjectState {
     pub closed: Vec<Assignment>,
     /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
     pub titles: HashMap<String, String>,
+    /// user turn counts of linked conversations: agent_session_id → turns
+    pub turns: HashMap<String, u32>,
     /// session summaries by assignment id (`core::summary`)
     pub summaries: HashMap<String, protoagent_core::summary::Summary>,
     /// what headless pipeline steps reported at their end, by assignment id
@@ -373,7 +375,9 @@ pub(crate) fn state_from(
             name: p.name,
         })
         .collect();
-    let (closed, assignments) = snap.assignments.into_iter().partition(shelved);
+    let (mut closed, assignments): (Vec<_>, Vec<_>) =
+        snap.assignments.into_iter().partition(shelved);
+    closed.sort_by_key(|a| std::cmp::Reverse(secs(&a.updated_at).unwrap_or(0)));
     let mut state = ProjectState {
         node: node.clone(),
         path: snap.path,
@@ -387,6 +391,7 @@ pub(crate) fn state_from(
         profiles,
         history,
         titles: snap.titles,
+        turns: snap.turns,
         summaries: snap.summaries,
         step_results: snap.step_results,
         commands: snap.commands,
