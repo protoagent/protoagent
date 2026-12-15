@@ -922,7 +922,86 @@ mod tests {
         assert!(sliced.starts_with("привет"));
         assert!(sliced.ends_with("мир"));
         // Reversed range is normalized.
-        assert_eq!(safe_slice("abcdef", 4..2), "cd");
+        assert_eq!(safe_slice("abcdef", Range { start: 4, end: 2 }), "cd");
         assert_eq!(safe_slice("", 0..10), "");
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum TestMsg {
+        Select(Option<SelectionRange>),
+        Link(String),
+    }
+
+    fn test_session() -> SessionKey {
+        SessionKey {
+            node: crate::NodeId::local(),
+            id: "test-session".to_string(),
+        }
+    }
+
+    #[test]
+    fn simulator_drag_emits_selection_range_across_paragraphs() {
+        std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+        let content = iced::widget::column![
+            selectable_rich::<(), TestMsg>(vec![Span::new("First selectable paragraph")])
+                .size(16.0),
+            selectable_rich::<(), TestMsg>(vec![Span::new("Second selectable paragraph")])
+                .size(16.0),
+        ]
+        .spacing(8.0);
+        let el: Element<'_, TestMsg, Theme, iced::Renderer> =
+            selection_area(test_session(), content, TestMsg::Select).into();
+
+        let mut ui = iced_test::Simulator::with_size(iced::Settings::default(), (400.0, 120.0), el);
+        ui.point_at(Point::new(10.0, 10.0));
+        let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+        ui.point_at(Point::new(180.0, 45.0));
+        let _ = ui.simulate([
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(180.0, 45.0),
+            }),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+        let msgs: Vec<TestMsg> = ui.into_messages().collect();
+        let last_sel = msgs
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                TestMsg::Select(Some(r)) => Some(*r),
+                _ => None,
+            })
+            .expect("drag should emit SelectionRange");
+        assert_eq!(last_sel.anchor, Point::new(10.0, 10.0));
+        assert_eq!(last_sel.focus, Point::new(180.0, 45.0));
+    }
+
+    #[test]
+    fn simulator_short_click_triggers_link_without_selection() {
+        std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+        let content = selectable_rich::<String, TestMsg>(vec![
+            Span::new("click here").link("https://example.com".to_string())
+        ])
+        .size(16.0)
+        .on_link_click(TestMsg::Link);
+        let el: Element<'_, TestMsg, Theme, iced::Renderer> =
+            selection_area(test_session(), content, TestMsg::Select).into();
+
+        let mut ui = iced_test::Simulator::with_size(iced::Settings::default(), (400.0, 80.0), el);
+        ui.point_at(Point::new(15.0, 10.0));
+        let _ = ui.simulate([
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+        let msgs: Vec<TestMsg> = ui.into_messages().collect();
+        assert!(
+            msgs.contains(&TestMsg::Link("https://example.com".to_string())),
+            "short click should trigger on_link_click, got: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, TestMsg::Select(Some(_)))),
+            "short click must not create a drag selection, got: {msgs:?}"
+        );
     }
 }
