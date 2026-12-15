@@ -33,7 +33,7 @@ use components::{
 use diff::{diff_from_tool, inline_diff, numbered_diff, tool_diff_card};
 use highlight::{bash_spans, user_message_spans};
 use iced::widget::text::Wrapping;
-use iced::widget::{column, mouse_area, rich_text, scrollable, space, Column};
+use iced::widget::{column, mouse_area, scrollable, space, Column};
 use iced::{Background, Border, Color, Padding};
 use markdown::render_blocks;
 use protoagent_core::feed::{Answer, Item, LivePhase, PatchHunk, PermissionState, SubStep};
@@ -56,6 +56,14 @@ const OPENED: usize = 500;
 thread_local! {
     /// (text zoom, column width) of the feed being drawn, from `Prefs` (set by `feed_pane`)
     static LOOK: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1.0, 820.0)) };
+    /// Active mouse selection range of the feed being drawn (set by `feed_pane`).
+    static FEED_SELECTION: std::cell::Cell<Option<selectable::SelectionRange>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Active mouse selection range of the feed currently being rendered.
+pub(super) fn current_selection() -> Option<selectable::SelectionRange> {
+    FEED_SELECTION.with(std::cell::Cell::get)
 }
 
 /// A feed text size, scaled by the feed font setting.
@@ -79,6 +87,7 @@ pub(crate) fn feed_pane<'a>(
     // every feed text size scales with the body size (`Prefs::feed_font`); width 0 is the pane
     let width = if width > 0.0 { width } else { f32::INFINITY };
     LOOK.with(|l| l.set((font / theme::T_BODY, width)));
+    FEED_SELECTION.with(|s| s.set(pane.feed_selection));
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let (items, facts, feed_cmds, feed_mcps, suggestion): (
         Vec<El>,
@@ -99,7 +108,8 @@ pub(crate) fn feed_pane<'a>(
             .map(|(q, _)| {
                 let bubble = container(
                     column![
-                        rich_text(user_message_spans(q))
+                        selectable::selectable_rich(user_message_spans(q))
+                            .selection(current_selection())
                             .size(fs(T_BODY))
                             .wrapping(Wrapping::Word),
                         t("queued", fs(T_CAP), FG_3),
@@ -173,10 +183,15 @@ pub(crate) fn feed_pane<'a>(
             left: SP4,
         });
 
-    let list = scrollable(framed_col)
-        .anchor_bottom()
-        .height(Length::Fill)
-        .width(Length::Fill);
+    let sel_key = pane.session.clone();
+    let list = scrollable(selectable::selection_area(
+        pane.session.clone(),
+        framed_col,
+        move |sel| Msg::Term(TermMsg::FeedSelect(sel_key.clone(), sel)),
+    ))
+    .anchor_bottom()
+    .height(Length::Fill)
+    .width(Length::Fill);
 
     let mcps = if pane.mcp_servers.is_empty() {
         &feed_mcps
@@ -221,90 +236,25 @@ fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
     )
 }
 
-/// An assistant Markdown block with Copy and a read-only Select toggle (for mouse selection).
+/// An assistant Markdown block with a Copy button (mouse selection is handled natively by `SelectionArea`).
 fn assistant_text<'a>(
     pane: &'a TermScreen,
-    idx: usize,
+    _idx: usize,
     blocks: &[feed_md::MdBlock],
     raw: &str,
 ) -> El<'a> {
-    let block_id = format!("text-{idx}");
-    let key = &pane.session;
-    let selecting = pane.selecting.get(&block_id);
-    let body: El<'a> = if let Some(c) = selecting {
-        let (k, bid) = (key.clone(), block_id.clone());
-        readonly_editor(c, move |a| {
-            Msg::Term(TermMsg::FeedSelectAction(k.clone(), bid.clone(), a))
-        })
-    } else {
-        render_blocks(&pane.session.node, blocks)
-    };
-    let select_btn = match selecting {
-        Some(_) => btn(
-            "Done",
-            Kind::Normal,
-            true,
-            None,
-            Msg::Term(TermMsg::FeedSelectToggle(key.clone(), block_id, None)),
-        ),
-        None => btn(
-            "Select",
-            Kind::Quiet,
-            true,
-            None,
-            Msg::Term(TermMsg::FeedSelectToggle(
-                key.clone(),
-                block_id,
-                Some(raw.to_string()),
-            )),
-        ),
-    };
     row![
-        container(body).width(Length::Fill),
-        row![
-            select_btn,
-            icon_btn_s(
-                ICON_COPY,
-                Kind::Quiet,
-                Msg::Term(TermMsg::FeedCopy(raw.to_string())),
-            ),
-        ]
-        .spacing(SP_XS)
-        .align_y(Alignment::Center),
+        container(render_blocks(&pane.session.node, blocks)).width(Length::Fill),
+        icon_btn_s(
+            ICON_COPY,
+            Kind::Quiet,
+            Msg::Term(TermMsg::FeedCopy(raw.to_string())),
+        ),
     ]
     .spacing(SP1)
     .align_y(Alignment::Start)
     .width(Length::Fill)
     .into()
-}
-
-/// Read-only selectable `text_editor` used when the user clicks `Select` on a feed block.
-fn readonly_editor<'a>(
-    content: &'a iced::widget::text_editor::Content,
-    on_action: impl Fn(iced::widget::text_editor::Action) -> Msg + 'a,
-) -> El<'a> {
-    iced::widget::text_editor(content)
-        .on_action(on_action)
-        .font(MONO)
-        .size(fs(T_META))
-        .height(Length::Shrink)
-        .max_height(360)
-        .padding(SP2)
-        .style(|_, s| iced::widget::text_editor::Style {
-            background: DEPTH.into(),
-            border: components::edge(
-                if matches!(s, iced::widget::text_editor::Status::Focused { .. }) {
-                    theme::DECOR
-                } else {
-                    LINE_2
-                },
-                R_S,
-            ),
-            placeholder: FG_3,
-            value: FG,
-            selection: theme::PICKED,
-        })
-        .into()
 }
 
 /// Whether the agent took a message sent when the feed had `at` items: its echo came since.

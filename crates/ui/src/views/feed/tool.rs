@@ -59,7 +59,8 @@ pub(super) fn tool<'a>(
 
     let summary_el: El<'a> = if is_bash {
         let cmd = summary(input);
-        rich_text(bash_spans(&cmd))
+        selectable::selectable_rich(bash_spans(&cmd))
+            .selection(current_selection())
             .size(fs(T_META))
             .wrapping(Wrapping::Word)
             .into()
@@ -208,49 +209,24 @@ pub(super) fn tool<'a>(
         body.push(r.into());
     }
 
-    let out_id = format!("out-{id}");
-    let key = &pane.session;
-    let selecting = pane.selecting.get(&out_id);
-    if let Some(c) = selecting {
-        let (k, bid) = (key.clone(), out_id.clone());
-        body.push(readonly_editor(c, move |a| {
-            Msg::Term(TermMsg::FeedSelectAction(k.clone(), bid.clone(), a))
-        }));
-    } else {
-        for l in lines.iter().take(shown) {
-            body.push(
-                state_word_at(body_state, l, fs(T_META))
-                    .font(MONO)
-                    .wrapping(Wrapping::Word)
-                    .into(),
-            );
-        }
-        if total > shown {
-            body.push(t(format!("… {} more lines", total - shown), fs(T_CAP), FG_3).into());
-        }
+    let _ = body_state;
+    for l in lines.iter().take(shown) {
+        let color = if is_error { theme::ERR } else { FG_2 };
+        body.push(
+            selectable::selectable_rich(vec![iced::widget::text::Span::<()>::new(l.to_string())
+                .font(MONO)
+                .color(color)])
+            .selection(current_selection())
+            .size(fs(T_META))
+            .wrapping(Wrapping::Word)
+            .into(),
+        );
+    }
+    if total > shown {
+        body.push(t(format!("… {} more lines", total - shown), fs(T_CAP), FG_3).into());
     }
 
     let copy_out = result.unwrap_or_default().to_string();
-    let select_btn = (!copy_out.is_empty()).then(|| match selecting {
-        Some(_) => btn(
-            "Done",
-            Kind::Normal,
-            true,
-            None,
-            Msg::Term(TermMsg::FeedSelectToggle(key.clone(), out_id, None)),
-        ),
-        None => btn(
-            "Select",
-            Kind::Quiet,
-            true,
-            None,
-            Msg::Term(TermMsg::FeedSelectToggle(
-                key.clone(),
-                out_id,
-                Some(copy_out.clone()),
-            )),
-        ),
-    });
 
     let divider = container(space::horizontal())
         .width(Length::Fill)
@@ -261,9 +237,6 @@ pub(super) fn tool<'a>(
         });
 
     let mut head_bar = row![head_el].spacing(SP1).align_y(Alignment::Center);
-    if let Some(sb) = select_btn {
-        head_bar = head_bar.push(sb);
-    }
     if !copy_out.is_empty() {
         head_bar = head_bar.push(icon_btn_s(
             ICON_COPY,

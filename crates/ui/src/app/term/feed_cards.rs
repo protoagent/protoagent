@@ -44,33 +44,6 @@ impl App {
                 }
                 Task::none()
             }
-            TermMsg::FeedSelectToggle(session, id, text) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
-                    match text {
-                        Some(s) => {
-                            t.selecting
-                                .insert(id, iced::widget::text_editor::Content::with_text(&s));
-                        }
-                        None => {
-                            t.selecting.remove(&id);
-                        }
-                    }
-                }
-                Task::none()
-            }
-            TermMsg::FeedSelectAction(session, id, action) => {
-                if !matches!(action, iced::widget::text_editor::Action::Edit(_)) {
-                    if let Some(c) = self
-                        .ws
-                        .terms
-                        .get_mut(&session)
-                        .and_then(|t| t.selecting.get_mut(&id))
-                    {
-                        c.perform(action);
-                    }
-                }
-                Task::none()
-            }
             TermMsg::FeedAnswered(session, request_id, r) => {
                 if let Err(e) = r {
                     if let Some(t) = self.ws.terms.get_mut(&session) {

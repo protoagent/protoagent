@@ -2,16 +2,20 @@
 //! previews, and Markdown `diff` fences), delegating core diff math and row/split rendering to
 //! [`protoagent_ui_lib::diff_model`] and [`protoagent_ui_lib::components::diff`].
 
+use super::current_selection;
 use super::fs;
 use super::highlight::{code_spans, lang_from_path};
+use super::selectable::selectable_rich;
 use crate::views::El;
 use crate::{Msg, TermMsg};
+use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, mouse_area, row, space};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use protoagent_core::feed::{diff_lines, PatchHunk};
 use protoagent_ui_lib::components::{
-    chevron, icon, icon_btn_s, state_mark, surface, t, view_diff_with, view_markdown_diff,
-    DiffRenderOpts, Kind, ICON_COPY, ICON_EXTERNAL, ICON_FILE_DIFF, ICON_VIEW_COLS,
+    chevron, icon, icon_btn_s, state_mark, surface, t, view_diff_with_renderer,
+    view_markdown_diff_with, DiffRenderOpts, Kind, ICON_COPY, ICON_EXTERNAL, ICON_FILE_DIFF,
+    ICON_VIEW_COLS,
 };
 use protoagent_ui_lib::diff_model::mark_word_diffs;
 pub(crate) use protoagent_ui_lib::diff_model::{diff_stats, split_path, DiffLine, DiffViewMode};
@@ -240,7 +244,12 @@ pub(crate) fn tool_diff_card<'a>(
     } else {
         DiffViewMode::Unified
     };
-    let body = view_diff_with(lines, DiffRenderOpts { lang, shown, mode }, code_spans);
+    let body = view_diff_with_renderer(
+        lines,
+        DiffRenderOpts { lang, shown, mode },
+        code_spans,
+        render_diff_spans,
+    );
     let divider = container(space::horizontal())
         .width(Length::Fill)
         .height(1)
@@ -259,7 +268,7 @@ pub(crate) fn tool_diff_card<'a>(
 /// Embedded diff preview inside an `Allow Edit?` / `Allow Write?` permission card.
 pub(crate) fn inline_diff<'a>(file_path: &str, lines: &[DiffLine], shown: usize) -> El<'a> {
     let lang = lang_from_path(file_path);
-    container(view_diff_with(
+    container(view_diff_with_renderer(
         lines,
         DiffRenderOpts {
             lang,
@@ -267,6 +276,7 @@ pub(crate) fn inline_diff<'a>(file_path: &str, lines: &[DiffLine], shown: usize)
             mode: DiffViewMode::Unified,
         },
         code_spans,
+        render_diff_spans,
     ))
     .width(Length::Fill)
     .clip(true)
@@ -276,5 +286,14 @@ pub(crate) fn inline_diff<'a>(file_path: &str, lines: &[DiffLine], shown: usize)
 
 /// Render a fenced Markdown `diff` block with row tints and hunk header bands.
 pub(crate) fn markdown_diff_rows<'a>(raw_lines: &[String]) -> El<'a> {
-    view_markdown_diff(raw_lines)
+    view_markdown_diff_with(raw_lines, render_diff_spans)
+}
+
+fn render_diff_spans<'a>(spans: Vec<Span<'static, ()>>) -> El<'a> {
+    selectable_rich(spans)
+        .selection(current_selection())
+        .size(T_META)
+        .line_height(1.4)
+        .wrapping(Wrapping::Word)
+        .into()
 }
