@@ -209,6 +209,7 @@ fn ui_state_prefs_keep_flat_keys() {
         density: protoagent_ui_lib::theme::Density::Compact,
         notify: true,
         option_as_meta: false,
+        pr_viewer_mod: "alt".to_string(),
         hide_empty: false,
         // a ui.json from before the setting has summaries on
         summaries: true,

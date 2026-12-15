@@ -61,6 +61,10 @@ pub struct KeysUi {
     pub shift_held: bool,
     /// Cmd (macOS) or Ctrl is held: multi-select toggle in the file browser
     pub cmd_held: bool,
+    /// Ctrl is held (distinct from Cmd on macOS)
+    pub ctrl_held: bool,
+    /// Alt (Option on macOS) is held: opens a PR in the built-in viewer on click
+    pub alt_held: bool,
 }
 
 /// A chord being captured in Settings: the action and the slot it replaces (`None` adds one).
