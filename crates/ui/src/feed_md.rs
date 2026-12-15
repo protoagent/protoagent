@@ -123,7 +123,115 @@ fn parse_inlines<'a>(parser: &mut Parser<'a>, stop: impl Fn(&TagEnd) -> bool) ->
             _ => {}
         }
     }
-    spans
+    autolink_spans(spans)
+}
+
+fn autolink_spans(spans: Vec<InlineSpan>) -> Vec<InlineSpan> {
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.code || span.link.is_some() {
+            out.push(span);
+            continue;
+        }
+        split_bare_urls(span, &mut out);
+    }
+    out
+}
+
+fn split_bare_urls(span: InlineSpan, out: &mut Vec<InlineSpan>) {
+    let s = span.text.as_str();
+    let mut cursor = 0;
+
+    while let Some((start, end)) = find_next_url(s, cursor) {
+        if start > cursor {
+            out.push(InlineSpan {
+                text: s[cursor..start].to_string(),
+                link: None,
+                ..span.clone()
+            });
+        }
+        let url = &s[start..end];
+        out.push(InlineSpan {
+            text: url.to_string(),
+            link: Some(url.to_string()),
+            ..span.clone()
+        });
+        cursor = end;
+    }
+
+    if cursor == 0 {
+        out.push(span);
+    } else if cursor < s.len() {
+        out.push(InlineSpan {
+            text: s[cursor..].to_string(),
+            link: None,
+            ..span
+        });
+    }
+}
+
+fn find_next_url(s: &str, from: usize) -> Option<(usize, usize)> {
+    let mut search = from;
+    while search < s.len() {
+        let rest = &s[search..];
+        let rel = match (rest.find("https://"), rest.find("http://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let start = search + rel;
+        let scheme_len = if s[start..].starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+
+        // Don't match if immediately preceded by an ASCII alphanumeric char.
+        if let Some(prev) = s[..start].chars().next_back() {
+            if prev.is_ascii_alphanumeric() {
+                search = start + scheme_len;
+                continue;
+            }
+        }
+
+        let mut end = s.len();
+        for (off, ch) in s[start..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                end = start + off;
+                break;
+            }
+        }
+
+        let trimmed = trim_url_trailing(&s[start..end]);
+        let trimmed_end = start + trimmed.len();
+        if trimmed.len() > scheme_len {
+            return Some((start, trimmed_end));
+        }
+        search = start + scheme_len;
+    }
+    None
+}
+
+fn trim_url_trailing(mut url: &str) -> &str {
+    loop {
+        let Some(last) = url.chars().next_back() else {
+            break;
+        };
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => url.matches(')').count() > url.matches('(').count(),
+            ']' => url.matches(']').count() > url.matches('[').count(),
+            '}' => url.matches('}').count() > url.matches('{').count(),
+            _ => false,
+        };
+        if strip {
+            url = &url[..url.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    url
 }
 
 fn parse_blocks<'a>(parser: &mut Parser<'a>, stop_on: Option<TagEnd>) -> Vec<MdBlock> {
@@ -133,7 +241,7 @@ fn parse_blocks<'a>(parser: &mut Parser<'a>, stop_on: Option<TagEnd>) -> Vec<MdB
 
     let flush_loose = |loose: &mut Vec<InlineSpan>, out: &mut Vec<MdBlock>| {
         if !loose.is_empty() {
-            out.push(MdBlock::Paragraph(std::mem::take(loose)));
+            out.push(MdBlock::Paragraph(autolink_spans(std::mem::take(loose))));
         }
     };
 
@@ -264,7 +372,9 @@ fn parse_list(parser: &mut Parser<'_>) -> Vec<ListItem> {
                         Event::TaskListMarker(done) => task = Some(done),
                         Event::Start(Tag::Paragraph) => {
                             if !loose.is_empty() {
-                                blocks.push(MdBlock::Paragraph(std::mem::take(&mut loose)));
+                                blocks.push(MdBlock::Paragraph(autolink_spans(std::mem::take(
+                                    &mut loose,
+                                ))));
                             }
                             let spans = parse_inlines(parser, |t| matches!(t, TagEnd::Paragraph));
                             if !spans.is_empty() {
@@ -273,7 +383,9 @@ fn parse_list(parser: &mut Parser<'_>) -> Vec<ListItem> {
                         }
                         Event::Start(Tag::List(start)) => {
                             if !loose.is_empty() {
-                                blocks.push(MdBlock::Paragraph(std::mem::take(&mut loose)));
+                                blocks.push(MdBlock::Paragraph(autolink_spans(std::mem::take(
+                                    &mut loose,
+                                ))));
                             }
                             let sub = parse_list(parser);
                             if !sub.is_empty() {
@@ -282,7 +394,9 @@ fn parse_list(parser: &mut Parser<'_>) -> Vec<ListItem> {
                         }
                         Event::Start(Tag::CodeBlock(kind)) => {
                             if !loose.is_empty() {
-                                blocks.push(MdBlock::Paragraph(std::mem::take(&mut loose)));
+                                blocks.push(MdBlock::Paragraph(autolink_spans(std::mem::take(
+                                    &mut loose,
+                                ))));
                             }
                             let lang = match kind {
                                 CodeBlockKind::Fenced(l) => {
@@ -322,7 +436,7 @@ fn parse_list(parser: &mut Parser<'_>) -> Vec<ListItem> {
                     }
                 }
                 if !loose.is_empty() {
-                    blocks.push(MdBlock::Paragraph(loose));
+                    blocks.push(MdBlock::Paragraph(autolink_spans(loose)));
                 }
                 items.push(ListItem { task, blocks });
             }
@@ -415,5 +529,41 @@ mod tests {
             &blocks[1],
             MdBlock::CodeBlock { lang, lines } if lang == "rust" && lines == &["fn x() {}"]
         ));
+    }
+
+    #[test]
+    fn autolinks_bare_urls_and_trims_surrounding_punctuation() {
+        let md = "PR открыт: https://github.com/mikeshukshin/protoagent/pull/696.\n\nSee (https://en.wikipedia.org/wiki/Rust_(programming_language)) and `https://example.com/code`.";
+        let blocks = parse(md);
+        assert_eq!(blocks.len(), 2);
+
+        let MdBlock::Paragraph(first) = &blocks[0] else {
+            panic!("expected Paragraph");
+        };
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].text, "PR открыт: ");
+        assert_eq!(first[0].link, None);
+        assert_eq!(
+            first[1].text,
+            "https://github.com/mikeshukshin/protoagent/pull/696"
+        );
+        assert_eq!(
+            first[1].link.as_deref(),
+            Some("https://github.com/mikeshukshin/protoagent/pull/696")
+        );
+        assert_eq!(first[2].text, ".");
+        assert_eq!(first[2].link, None);
+
+        let MdBlock::Paragraph(second) = &blocks[1] else {
+            panic!("expected Paragraph");
+        };
+        assert!(second.iter().any(|s| {
+            s.text == "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+                && s.link.as_deref()
+                    == Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
+        }));
+        assert!(second
+            .iter()
+            .any(|s| s.code && s.text == "https://example.com/code" && s.link.is_none()));
     }
 }
