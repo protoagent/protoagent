@@ -105,6 +105,13 @@ pub enum TermMsg {
     FeedSelectToggle(SessionKey, String, Option<String>),
     /// cursor/selection/scroll action inside a read-only selectable feed block (edits ignored)
     FeedSelectAction(SessionKey, String, iced::widget::text_editor::Action),
+    /// update or clear the active mouse text selection in a headless feed
+    FeedSelect(
+        SessionKey,
+        Option<crate::views::feed::selectable::SelectionRange>,
+    ),
+    /// result of `CollectSelection` operation triggered by `TermMsg::Copy` in a headless feed
+    FeedSelectionCollected(Option<String>),
 }
 
 impl TermMsg {
@@ -325,6 +332,15 @@ impl App {
                 Task::none()
             }
             TermMsg::Copy => {
+                if let Some(t) = self.ws.focused() {
+                    if t.feed_selection.is_some() {
+                        let op = crate::views::feed::selectable::CollectSelection::new(
+                            t.session.clone(),
+                        );
+                        return iced::advanced::widget::operate(op)
+                            .map(|text| Msg::Term(TermMsg::FeedSelectionCollected(text)));
+                    }
+                }
                 let text = self
                     .ws
                     .focused()
@@ -344,6 +360,29 @@ impl App {
                     None => {
                         self.push_event("nothing selected — drag over the terminal to select", None)
                     }
+                }
+                Task::none()
+            }
+            TermMsg::FeedSelect(session, range) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.feed_selection = range;
+                }
+                Task::none()
+            }
+            TermMsg::FeedSelectionCollected(text) => {
+                match text {
+                    Some(s) => {
+                        let ok = super::window::set_clipboard(s);
+                        self.push_event(
+                            if ok {
+                                "selection copied"
+                            } else {
+                                "clipboard unavailable"
+                            },
+                            None,
+                        );
+                    }
+                    None => self.push_event("nothing selected", None),
                 }
                 Task::none()
             }

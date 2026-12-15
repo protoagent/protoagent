@@ -44,7 +44,7 @@ const SELECTION_BG: Color = Color {
 
 /// Active selection range in content coordinates (inside `scrollable`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct SelectionRange {
+pub struct SelectionRange {
     pub anchor: Point,
     pub focus: Point,
 }
