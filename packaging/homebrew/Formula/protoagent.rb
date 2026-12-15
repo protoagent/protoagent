@@ -2,7 +2,7 @@ class Protoagent < Formula
   desc "Native desktop app and daemon for managing CLI coding agent sessions"
   homepage "https://github.com/mikeshukshin/protoagent"
   version "@VERSION@"
-  license "MIT"
+  license "GPL-3.0-only"
 
   depends_on :linux
 
@@ -15,6 +15,7 @@ class Protoagent < Formula
 
   def install
     bin.install "protoagent", "protoagentd", "protoagent-ui"
+    prefix.install "LICENSE"
     (share/"applications").install "protoagent.desktop"
     (share/"icons/hicolor/scalable/apps").install "protoagent.svg"
   end
