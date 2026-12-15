@@ -190,11 +190,13 @@ pub(crate) fn feed_pane<'a>(
 
     let sel_key = pane.session.clone();
     let scroll_key = pane.session.clone();
+    let copy_key = pane.session.clone();
     let list = scrollable(
         selectable::selection_area(pane.session.clone(), framed_col, move |sel| {
             Msg::Term(TermMsg::FeedSelect(sel_key.clone(), sel))
         })
-        .on_auto_scroll(move |dy| Msg::Term(TermMsg::FeedAutoScroll(scroll_key.clone(), dy))),
+        .on_auto_scroll(move |dy| Msg::Term(TermMsg::FeedAutoScroll(scroll_key.clone(), dy)))
+        .on_select_end(move || Msg::Term(TermMsg::FeedCopySelection(copy_key.clone()))),
     )
     .id(feed_scroll_id(&pane.session))
     .anchor_bottom()

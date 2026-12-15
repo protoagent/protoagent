@@ -110,6 +110,8 @@ pub enum TermMsg {
     FeedSelectionCollected(Option<String>),
     /// auto-scroll the feed scrollable while dragging a text selection near/past viewport edges
     FeedAutoScroll(SessionKey, f32),
+    /// copy the current feed text selection immediately on mouse release (copy-on-select)
+    FeedCopySelection(SessionKey),
 }
 
 impl TermMsg {
@@ -374,6 +376,11 @@ impl App {
                     crate::views::feed::feed_scroll_id(&session),
                     iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: -dy },
                 )
+            }
+            TermMsg::FeedCopySelection(session) => {
+                let op = crate::views::feed::selectable::CollectSelection::new(session);
+                iced::advanced::widget::operate(op)
+                    .map(|text| Msg::Term(TermMsg::FeedSelectionCollected(text)))
             }
             TermMsg::FeedSelectionCollected(text) => {
                 match text {

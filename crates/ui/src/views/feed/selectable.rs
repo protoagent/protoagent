@@ -665,6 +665,7 @@ pub(crate) struct SelectionArea<'a, Message> {
     content: Element<'a, Message, Theme, iced::Renderer>,
     on_select: Box<dyn Fn(Option<SelectionRange>) -> Message + 'a>,
     on_auto_scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
+    on_select_end: Option<Box<dyn Fn() -> Message + 'a>>,
 }
 
 /// Convenience constructor for [`SelectionArea`].
@@ -678,6 +679,7 @@ pub(crate) fn selection_area<'a, Message>(
         content: content.into(),
         on_select: Box::new(on_select),
         on_auto_scroll: None,
+        on_select_end: None,
     }
 }
 
@@ -688,11 +690,19 @@ impl<'a, Message> SelectionArea<'a, Message> {
         self.on_auto_scroll = Some(Box::new(f));
         self
     }
+
+    /// Registers a callback invoked when a non-empty drag or multi-click selection finishes
+    /// (used for copy-on-select, matching terminal behavior).
+    pub fn on_select_end(mut self, f: impl Fn() -> Message + 'a) -> Self {
+        self.on_select_end = Some(Box::new(f));
+        self
+    }
 }
 
 #[derive(Default)]
 struct AreaState {
     dragging: bool,
+    dragged: bool,
     press_origin: Option<Point>,
     last_click: Option<(Instant, Point, u8)>,
 }
@@ -792,6 +802,7 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for SelectionArea<'a, M
                     state.last_click = Some((now, pos, clicks));
                     state.press_origin = Some(pos);
                     state.dragging = true;
+                    state.dragged = false;
 
                     if clicks == 3 {
                         // Triple-click: select full horizontal span at this Y.
@@ -799,6 +810,7 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for SelectionArea<'a, M
                             anchor: Point::new(bounds.x, pos.y),
                             focus: Point::new(bounds.x + bounds.width, pos.y),
                         };
+                        state.dragged = true;
                         shell.publish((self.on_select)(Some(range)));
                     } else {
                         shell.publish((self.on_select)(None));
@@ -810,6 +822,7 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for SelectionArea<'a, M
                 // `scrollable` passes `Cursor::Levitating` outside the viewport.
                 if let (Some(origin), Some(pos)) = (state.press_origin, cursor.position()) {
                     if origin.distance(pos) >= DRAG_THRESHOLD {
+                        state.dragged = true;
                         shell.publish((self.on_select)(Some(SelectionRange {
                             anchor: origin,
                             focus: pos,
@@ -840,6 +853,11 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for SelectionArea<'a, M
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                 state.dragging = false;
                 state.press_origin = None;
+                if std::mem::take(&mut state.dragged) {
+                    if let Some(cb) = &self.on_select_end {
+                        shell.publish(cb());
+                    }
+                }
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key::Named::Escape),
