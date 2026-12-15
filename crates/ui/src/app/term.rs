@@ -401,19 +401,20 @@ impl App {
     /// События виджета терминала (мышь, ссылки, фокус).
     pub(crate) fn on_term_widget(&mut self, session: SessionKey, m: TermWidgetMsg) -> Task<Msg> {
         match m {
-            TermWidgetMsg::Focus => {
-                if let Some((pane, i)) = self.ws.locate(&session) {
-                    self.ws.activate(pane, i);
-                }
-                Task::none()
+            TermWidgetMsg::Focus => self.focus_session_pane(&session),
+            TermWidgetMsg::MousePress(bytes) => {
+                let task = self.focus_session_pane(&session);
+                term_cmd(&session, TermCmd::Input(bytes));
+                task
             }
             TermWidgetMsg::Input(bytes) => {
                 term_cmd(&session, TermCmd::Input(bytes));
                 Task::none()
             }
-            TermWidgetMsg::OpenUrl(url) => {
-                Task::done(Msg::Window(WindowMsg::open_on(&session.node, url)))
-            }
+            TermWidgetMsg::OpenUrl(url) => Task::batch([
+                self.focus_session_pane(&session),
+                Task::done(Msg::Window(WindowMsg::open_on(&session.node, url))),
+            ]),
             TermWidgetMsg::Changed => Task::none(),
             TermWidgetMsg::Selected(text) => {
                 if !super::window::set_clipboard(text) {
@@ -421,6 +422,30 @@ impl App {
                 }
                 Task::none()
             }
+        }
+    }
+
+    /// Активирует панель сессии и сбрасывает фокус с виджетов `iced` (например `text_editor`
+    /// в соседней feed-ленте), если активная панель — обычный терминал.
+    pub(in crate::app) fn focus_session_pane(&mut self, session: &SessionKey) -> Task<Msg> {
+        if let Some((pane, i)) = self.ws.locate(session) {
+            self.ws.activate(pane, i);
+        }
+        self.unfocus_for_pane(None)
+    }
+
+    /// Сбрасывает фокус виджетов `iced`, когда фокус перешёл на другую панель или
+    /// на обычный терминал (чтобы скрытый/соседний `text_editor` не перехватывал клавиши).
+    pub(in crate::app) fn unfocus_for_pane(&self, prev: Option<&SessionKey>) -> Task<Msg> {
+        let Some(cur) = self.ws.focused_key() else {
+            return Task::none();
+        };
+        let switched = prev.is_some_and(|p| p != cur);
+        let raw_term = !self.shows_feed(cur) && !cur.is_tool_tab();
+        if (switched && !cur.is_tool_tab()) || raw_term {
+            iced::widget::operation::focus(iced::widget::Id::unique())
+        } else {
+            Task::none()
         }
     }
 }

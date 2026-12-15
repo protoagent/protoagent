@@ -527,3 +527,32 @@ fn budget_apply_closes_modal() {
     }));
     assert!(app.modal.is_none());
 }
+
+#[test]
+fn mouse_press_in_split_pane_switches_focus() {
+    let mut app = App::default();
+    let p = ProjectKey::local("/p");
+    let s1 = SessionKey::local("a1");
+    let s2 = SessionKey::local("a2");
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/p", vec![adhoc("a1"), adhoc("a2")]),
+        false,
+    )));
+    let _ = app.update(Msg::Session(SessionMsg::OpenTerminal {
+        project: p.clone(),
+        session: s1.clone(),
+    }));
+    let left_pane = app.ws.focus_at().expect("left pane");
+    let _ = app.ws.place(&p, &s2, left_pane, workspace::Zone::Right);
+    assert_eq!(app.ws.focused_key(), Some(&s2));
+
+    // Focus back on s1, then simulate a TUI mouse press on s2
+    let _ = app.update(Msg::Term(TermMsg::Widget(s1.clone(), TermWidgetMsg::Focus)));
+    assert_eq!(app.ws.focused_key(), Some(&s1));
+
+    let _ = app.update(Msg::Term(TermMsg::Widget(
+        s2.clone(),
+        TermWidgetMsg::MousePress(b"\x1b[<0;1;1M".to_vec()),
+    )));
+    assert_eq!(app.ws.focused_key(), Some(&s2));
+}

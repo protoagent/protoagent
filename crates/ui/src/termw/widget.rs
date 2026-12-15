@@ -53,7 +53,9 @@ pub fn mouse_report(
 pub enum TermWidgetMsg {
     /// клик в панель — она становится активной
     Focus,
-    /// байты для PTY (события мыши для TUI, стрелки alternate-scroll)
+    /// нажатие кнопки мыши для TUI в `MOUSE_MODE` (также фокусирует панель)
+    MousePress(Vec<u8>),
+    /// байты для PTY (движение/отпускание мыши для TUI, скролл)
     Input(Vec<u8>),
     /// Ctrl+клик по ссылке
     OpenUrl(String),
@@ -260,7 +262,7 @@ impl TerminalWidget {
         if app_mouse {
             st.reporting = Some(code);
             let bytes = mouse_report(mode, code, col, row, true, st.mods);
-            return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+            return (Status::Captured, Some(TermWidgetMsg::MousePress(bytes)));
         }
         if btn != Button::Left {
             return (Status::Captured, Some(TermWidgetMsg::Focus));
