@@ -432,3 +432,34 @@ fn osc8_hyperlinks_resolve_across_wraps_and_reject_unknown_schemes() {
         "unsupported URI scheme must not be clickable"
     );
 }
+
+#[test]
+fn app_mouse_press_emits_mouse_press_so_pane_can_focus() {
+    let shared = Arc::new(Mutex::new(TermShared::new(20, 5)));
+    // Enable SGR mouse click reporting (like Claude Code / Antigravity CLI)
+    shared.lock().unwrap().feed(b"\x1b[?1000h\x1b[?1006h");
+    let w = TerminalWidget {
+        shared,
+        ctrl_scroll: 3,
+        mouse_mods: keyboard::Modifiers::CTRL,
+    };
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 1000.0));
+    let at = Cursor::Available(Point::new(PAD_X + 1.0, PAD_Y + 1.0));
+
+    let press = Event::Mouse(mouse::Event::ButtonPressed(Button::Left));
+    let (status, msg) = w.handle::<TermWidgetMsg>(&mut st, press, bounds, at);
+    assert_eq!(status, Status::Captured);
+    assert!(
+        matches!(msg, Some(TermWidgetMsg::MousePress(ref b)) if b == b"\x1b[<0;1;1M"),
+        "expected MousePress, got {msg:?}"
+    );
+
+    let release = Event::Mouse(mouse::Event::ButtonReleased(Button::Left));
+    let (status, msg) = w.handle::<TermWidgetMsg>(&mut st, release, bounds, at);
+    assert_eq!(status, Status::Captured);
+    assert!(
+        matches!(msg, Some(TermWidgetMsg::Input(ref b)) if b == b"\x1b[<0;1;1m"),
+        "expected Input on release, got {msg:?}"
+    );
+}

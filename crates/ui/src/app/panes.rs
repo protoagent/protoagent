@@ -79,9 +79,10 @@ impl App {
                 Task::none()
             }
             PaneMsg::TabPress(pane, i) => {
+                let prev = self.ws.focused_key().cloned();
                 self.ws.activate(pane, i);
                 self.tab_drag.tab = self.ws.focused_key().cloned();
-                Task::none()
+                self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::DropHover(pane, zone) => {
                 self.tab_drag.over = Some((pane, zone));
@@ -140,24 +141,27 @@ impl App {
                 Task::none()
             }
             PaneMsg::Layout(tab, cmd) => {
+                let prev = self.ws.focused_key().cloned();
                 self.tab_drag.menu = None;
                 if let Some((pane, i)) = tab {
                     self.ws.activate(pane, i);
                 }
                 self.ws.run(cmd);
-                Task::none()
+                self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::Pointer(id, p) => {
                 self.tab_drag.at = self.dragged().is_some().then_some((id, p));
                 Task::none()
             }
             PaneMsg::CycleTab(d) => {
+                let prev = self.ws.focused_key().cloned();
                 self.ws.cycle_tab(d);
-                Task::none()
+                self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::Clicked(pane) => {
+                let prev = self.ws.focused_key().cloned();
                 self.ws.focus(pane);
-                Task::none()
+                self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::Resized(win, pane_grid::ResizeEvent { split, ratio }) => {
                 if let Some(g) = self.ws.areas.get_mut(&win) {
@@ -175,11 +179,12 @@ impl App {
             }
             PaneMsg::ToNewWindow(at) => self.move_to_new_window(at),
             PaneMsg::FocusAdjacent(dir) => {
+                let prev = self.ws.focused_key().cloned();
                 let win = self.ws.win;
                 if let Some(p) = (self.ws.area(win)).and_then(|g| g.grid.adjacent(g.focus, dir)) {
                     self.ws.focus(At { win, pane: p });
                 }
-                Task::none()
+                self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::Split(axis) => {
                 // как в Warp: сплит = новый терминал рядом (тот же агент и проект)
