@@ -584,10 +584,12 @@ pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
             let updated = crate::time::secs(&ts).unwrap_or(0);
             let title = pick_title(&title, &preview);
             let busy = status == "CASCADE_RUN_STATUS_RUNNING" || (now - updated < 60);
+            let turns = transcript_turns(&id);
             AgentSession {
                 id,
                 title,
                 updated,
+                turns,
                 busy,
                 live_in: None,
             }
@@ -629,6 +631,91 @@ pub(super) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String
             (!t.is_empty()).then_some((id, t))
         })
         .collect()
+}
+
+/// User turn counts of `agy` conversations from their `transcript.jsonl`, cached by mtime.
+pub(super) fn session_turns(sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
+    sessions
+        .iter()
+        .filter_map(|&(_, id)| {
+            let n = transcript_turns(id);
+            (n > 0).then(|| (id.to_string(), n))
+        })
+        .collect()
+}
+
+fn transcript_turns(id: &str) -> u32 {
+    let path = crate::paths::agy_transcript_path(id);
+    transcript_turns_at(&path)
+}
+
+fn transcript_turns_at(path: &Path) -> u32 {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const IDLE: Duration = Duration::from_secs(3600);
+    type Cache = HashMap<PathBuf, (i64, u32, Instant)>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    let Ok(mt) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return 0;
+    };
+    let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) else {
+        return 0;
+    };
+    let mtime_ns = dur.as_nanos() as i64;
+
+    if let Some((m, turns, used)) = CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .get_mut(path)
+    {
+        if *m == mtime_ns {
+            *used = Instant::now();
+            return *turns;
+        }
+    }
+
+    let turns = count_agy_turns(path);
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(path) {
+        cache.retain(|_, e| e.2.elapsed() < IDLE);
+    }
+    cache.insert(path.to_path_buf(), (mtime_ns, turns, Instant::now()));
+    turns
+}
+
+fn count_agy_turns(path: &Path) -> u32 {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
+    let mut turns: u32 = 0;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !line.contains("\"USER_INPUT\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if v["type"].as_str() == Some("USER_INPUT") {
+            let raw = v["content"].as_str().unwrap_or_default();
+            if !crate::activity::agy::extract_user_request(raw).is_empty() {
+                turns = turns.saturating_add(1);
+            }
+        }
+    }
+    turns
 }
 
 /// Removes an `agy` conversation via `agy conversations clean --yes <id>` (using `spawn_own` so
@@ -1156,6 +1243,27 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
             .unwrap();
         assert_eq!(title, "Move me");
         assert_eq!(uris, r#"["file:///new/my%20project"]"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_agy_turns_counts_non_empty_user_inputs() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let data = concat!(
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nhello\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","output_tokens":10}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","content":"   "}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","content":"follow up"}"#,
+            "\n",
+        );
+        std::fs::write(&file, data).unwrap();
+        assert_eq!(count_agy_turns(&file), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

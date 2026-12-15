@@ -41,6 +41,8 @@ pub struct AgentSession {
     pub title: String,
     /// unix-секунды последней активности
     pub updated: i64,
+    /// number of user turns/requests in the conversation (0 if unknown)
+    pub turns: u32,
     /// разговор открыт в живом процессе — вторую копию открывать нельзя (только Fork)
     pub busy: bool,
     /// где он открыт: «Warp», «VS Code», …
@@ -222,6 +224,16 @@ pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(Stri
             Vec::new()
         }
         DetectKind::None => Vec::new(),
+    }
+}
+
+/// User turn counts of the given conversations, each `(cwd, session id)`, as `(session id, turns)`.
+/// Conversations with 0 or unknown turns are left out.
+pub fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
+    match profile.detect.kind {
+        DetectKind::FileGlob => claude::session_turns(profile, sessions),
+        DetectKind::Agy => agy::session_turns(sessions),
+        DetectKind::Sqlite | DetectKind::None => Vec::new(),
     }
 }
 

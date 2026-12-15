@@ -32,7 +32,7 @@ pub(crate) fn unquote_arg(v: &Value) -> String {
     }
 }
 
-fn extract_user_request(content: &str) -> &str {
+pub(crate) fn extract_user_request(content: &str) -> &str {
     if let Some(start) = content.find("<USER_REQUEST>") {
         let after = &content[start + "<USER_REQUEST>".len()..];
         if let Some(end) = after.find("</USER_REQUEST>") {

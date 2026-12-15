@@ -496,7 +496,7 @@ fn deny(steps: &mut [Step], i: usize, d: &Value) {
 }
 
 /// A person's prompt, a slash command or a task notification; None for tool results.
-fn prompt(v: &Value) -> Option<(Origin, String)> {
+pub(crate) fn prompt(v: &Value) -> Option<(Origin, String)> {
     if v["type"] != "user" {
         return None;
     }

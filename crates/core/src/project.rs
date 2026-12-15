@@ -96,6 +96,9 @@ pub struct ProjectSnapshot {
     /// agent stores (a remote client cannot read them)
     #[serde(default)]
     pub titles: HashMap<String, String>,
+    /// user turn counts of the sessions, by agent session id
+    #[serde(default)]
+    pub turns: HashMap<String, u32>,
     /// the sessions' summaries (`summary.rs`), by assignment id
     #[serde(default)]
     pub summaries: HashMap<String, crate::summary::Summary>,
@@ -172,6 +175,7 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
     let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
     Ok(ProjectSnapshot {
         titles: titles(&profiles, &assignments),
+        turns: turns(&profiles, &assignments),
         summaries,
         profiles,
         step_results: crate::pipeline::step_results(home, &runs),
@@ -378,6 +382,23 @@ fn titles(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, S
         .iter()
         .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
         .flat_map(|p| crate::detect::session_titles(p, &linked))
+        .collect()
+}
+
+/// User turn counts of the sessions in `assignments`, by agent session id.
+fn turns(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, u32> {
+    let linked: Vec<(&str, &str)> = assignments
+        .iter()
+        .filter(|a| !a.agent_session_id.is_empty())
+        .map(|a| (a.cwd(), a.agent_session_id.as_str()))
+        .collect();
+    if linked.is_empty() {
+        return HashMap::new();
+    }
+    profiles
+        .iter()
+        .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
+        .flat_map(|p| crate::detect::session_turns(p, &linked))
         .collect()
 }
 
