@@ -404,6 +404,28 @@ fn prs_screen() {
 }
 
 #[test]
+fn pr_menu() {
+    let mut app = live(Screen::Home);
+    let node = NodeId::local();
+    let (st, a) = (app.states.values())
+        .flat_map(|st| st.assignments.iter().map(move |a| (st, a)))
+        .find(|(_, a)| app.own_pr(&node, a).is_some())
+        .expect("the fixture has a session with its own PR");
+    let (p, s) = (st.key(), SessionKey::local(a.id.clone()));
+    app.selected = Some((p.clone(), s.clone()));
+    app.screen = Screen::Prs(p, s.clone());
+    let first_url = app
+        .pr_rows(&s)
+        .first()
+        .expect("the session has at least one PR")
+        .1
+        .url
+        .clone();
+    app.prs.menu = Some((app::PrMenuAt::Prs, first_url));
+    check("pr-menu", &app);
+}
+
+#[test]
 fn settings_screens() {
     check(
         "settings-general",

@@ -135,11 +135,11 @@ pub(super) fn artifacts<'a>(
         let viewed = |x: &&Pr| x.class.relation == Relation::Viewed;
         let list: Vec<&Pr> = prs.iter().filter(viewed).collect();
         let session = p.key().session(&a.id);
-        col = pr_section(col, "Viewed", &list, &session);
+        col = pr_section(app, col, "Viewed", &list, &session);
         let closed =
             |x: &&Pr| x.class.relation == Relation::Authored && x.class.group == Group::Closed;
         let list: Vec<&Pr> = prs.iter().filter(closed).collect();
-        col = pr_section(col, "Closed", &list, &session);
+        col = pr_section(app, col, "Closed", &list, &session);
     }
     let node = &p.key().node;
     let project = p.key().path.clone();

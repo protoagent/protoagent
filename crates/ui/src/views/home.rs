@@ -129,13 +129,20 @@ pub(super) fn home(app: &App) -> El<'_> {
                         diff: true,
                         ..Default::default()
                     };
-                    let open = Msg::PrViewer(PrViewerMsg::Open {
+                    let open = Msg::Pr(PrMsg::Click {
                         node: crate::NodeId::local(),
-                        url,
+                        url: url.clone(),
                         session: None,
                         workdir: String::new(),
                     });
-                    pr_row(&v, o, open.clone(), open)
+                    super::prs::pr_row_menu(
+                        app,
+                        crate::app::PrMenuAt::Home,
+                        &url,
+                        crate::NodeId::local(),
+                        None,
+                        pr_row(&v, o, open.clone(), open),
+                    )
                 })
                 .collect(),
         )

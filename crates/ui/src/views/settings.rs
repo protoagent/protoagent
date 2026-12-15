@@ -224,6 +224,24 @@ fn general(app: &App) -> El<'_> {
                 Msg::Pref(PrefMsg::ToggleDensity),
             ),
         ),
+        line(
+            "Open PR in built-in viewer",
+            choice(
+                app.prefs.pr_viewer_mod.as_str(),
+                &[
+                    (
+                        "alt",
+                        if crate::MAC {
+                            "Option + Click"
+                        } else {
+                            "Alt + Click"
+                        },
+                    ),
+                    ("ctrl", "Ctrl + Click"),
+                ],
+                |m| Msg::Pref(PrefMsg::SetPrViewerMod(m.to_string())),
+            ),
+        ),
     ];
     // the Option key exists on a Mac only
     if crate::MAC {

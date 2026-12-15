@@ -177,7 +177,7 @@ pub fn pr_action(v: &PrView, s: &Status, session: &SessionKey) -> Msg {
             url: s.url.clone(),
             session: session.clone(),
         }),
-        _ => Msg::PrViewer(crate::PrViewerMsg::Open {
+        _ => Msg::Pr(PrMsg::Click {
             node: session.node.clone(),
             url: s.url.clone(),
             session: Some(session.clone()),

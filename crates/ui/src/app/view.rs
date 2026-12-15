@@ -63,6 +63,8 @@ impl App {
                 self.keys.digit_mods_held = self.keys.map.digit_mods() == Some(m);
                 self.keys.shift_held = m.shift();
                 self.keys.cmd_held = m.command() || m.control();
+                self.keys.ctrl_held = m.control();
+                self.keys.alt_held = m.alt();
                 Task::none()
             }
             ViewMsg::WindowFocused(on) => {

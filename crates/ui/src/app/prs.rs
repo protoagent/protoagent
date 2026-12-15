@@ -15,6 +15,15 @@ use std::collections::HashSet;
 /// Lines of a CI log sent to the agent.
 const LOG_LINES: usize = 150;
 
+/// Where a PR row's right-click menu is anchored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrMenuAt {
+    Inspector,
+    Prs,
+    Home,
+    Queue,
+}
+
 /// PR screen messages, `Msg::Pr`: the list (search, side, cursor) and the row actions.
 #[derive(Debug, Clone)]
 pub enum PrMsg {
@@ -22,6 +31,26 @@ pub enum PrMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// Default PR activation: opens in the browser, or in the built-in viewer when Alt is held.
+    Click {
+        node: NodeId,
+        url: String,
+        session: Option<SessionKey>,
+        workdir: String,
+    },
+    /// Context menu: open in the built-in PR viewer.
+    OpenInViewer {
+        node: NodeId,
+        url: String,
+        session: Option<SessionKey>,
+        workdir: String,
+    },
+    /// Context menu: open in the external browser.
+    OpenInBrowser(String),
+    /// Context menu: copy the PR URL to the clipboard.
+    CopyLink(String),
+    /// Right-click context menu on a PR row (`None` closes it).
+    Menu(Option<(PrMenuAt, String)>),
     Query(String),
     /// Open (false) / Merged (true) side of the PR screen
     MergedTab(bool),
@@ -52,6 +81,8 @@ pub struct PrsUi {
     pub sel: usize,
     /// PR urls whose CI log is on its way: a second press must not send it again
     pub sending: HashSet<String>,
+    /// Open right-click menu on a PR row
+    pub menu: Option<(PrMenuAt, String)>,
 }
 
 impl App {
@@ -111,7 +142,7 @@ impl App {
                     None => adapt::pr_action(v, st, s),
                 },
             ),
-            _ => Some(Msg::PrViewer(PrViewerMsg::Open {
+            _ => Some(Msg::Pr(PrMsg::Click {
                 node: s.node.clone(),
                 url: st.url.clone(),
                 session: Some(s.clone()),
@@ -126,6 +157,26 @@ impl App {
             .is_some_and(|(p, a)| p.dot_status(a) == data::SessionState::Waiting)
     }
 
+    /// Whether the configured modifier key for opening a PR in the built-in viewer is held.
+    pub(crate) fn pr_viewer_mod_held(&self) -> bool {
+        if self.prefs.pr_viewer_mod == "ctrl" {
+            self.keys.ctrl_held
+        } else {
+            self.keys.alt_held
+        }
+    }
+
+    /// Short hint for the PR context menu (`Alt+Click`, `Option+Click`, or `Ctrl+Click`).
+    pub(crate) fn pr_viewer_mod_hint(&self) -> &'static str {
+        if self.prefs.pr_viewer_mod == "ctrl" {
+            "Ctrl+Click"
+        } else if crate::MAC {
+            "Option+Click"
+        } else {
+            "Alt+Click"
+        }
+    }
+
     pub(crate) fn handle_prs(&mut self, msg: PrMsg) -> Task<Msg> {
         match msg {
             PrMsg::Open { project, session } => {
@@ -134,6 +185,52 @@ impl App {
                 self.screen = Screen::Prs(project, session);
                 self.prs = PrsUi::default();
             }
+            PrMsg::Click {
+                node,
+                url,
+                session,
+                workdir,
+            } => {
+                self.prs.menu = None;
+                if self.pr_viewer_mod_held() {
+                    return self.handle(Msg::PrViewer(PrViewerMsg::Open {
+                        node,
+                        url,
+                        session,
+                        workdir,
+                    }));
+                }
+                return self.handle(Msg::Window(WindowMsg::OpenUrl(url)));
+            }
+            PrMsg::OpenInViewer {
+                node,
+                url,
+                session,
+                workdir,
+            } => {
+                self.prs.menu = None;
+                return self.handle(Msg::PrViewer(PrViewerMsg::Open {
+                    node,
+                    url,
+                    session,
+                    workdir,
+                }));
+            }
+            PrMsg::OpenInBrowser(url) => {
+                self.prs.menu = None;
+                return self.handle(Msg::Window(WindowMsg::OpenUrl(url)));
+            }
+            PrMsg::CopyLink(url) => {
+                self.prs.menu = None;
+                let ok = super::window::set_clipboard(url);
+                let note = if ok {
+                    "PR link copied"
+                } else {
+                    "clipboard unavailable"
+                };
+                self.push_event(note, None);
+            }
+            PrMsg::Menu(m) => self.prs.menu = m,
             PrMsg::Query(q) => {
                 self.prs.query = q;
                 self.prs.sel = 0;

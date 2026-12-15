@@ -1,6 +1,8 @@
 //! Pull requests of a session (B4 `prs`): Open / Merged header, search, wide rows.
 
 use super::*;
+use crate::app::PrMenuAt;
+use crate::NodeId;
 use iced::widget::{column, text_input};
 use protoagent_ui_lib::components::*;
 use protoagent_ui_lib::theme::*;
@@ -44,11 +46,19 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
                 action_off: adapt::action_off(v, st),
                 ..Default::default()
             };
-            pr_row(
+            let row_el = pr_row(
                 v,
                 o,
                 Msg::Pr(PrMsg::Select(i)),
                 adapt::pr_action(v, st, session),
+            );
+            pr_row_menu(
+                app,
+                PrMenuAt::Prs,
+                &st.url,
+                session.node.clone(),
+                Some(session.clone()),
+                row_el,
             )
         })
         .collect();
@@ -106,4 +116,61 @@ pub(super) fn prs<'a>(app: &'a App, project: &'a ProjectKey, session: &'a Sessio
     .spacing(SP3)
     .padding(SP4)
     .into()
+}
+
+/// Wraps a PR row with a right-click context menu: open in browser, open here, copy link.
+pub(in crate::views) fn pr_row_menu<'a>(
+    app: &'a App,
+    at: PrMenuAt,
+    url: &str,
+    node: NodeId,
+    session: Option<SessionKey>,
+    row_el: El<'a>,
+) -> El<'a> {
+    let key = (at, url.to_string());
+    let open = app.prs.menu.as_ref() == Some(&key);
+    let trigger = iced::widget::mouse_area(row_el).on_right_press(Msg::Pr(PrMsg::Menu(Some(key))));
+    let menu =
+        open.then(|| pr_context_menu(node, url.to_string(), session, app.pr_viewer_mod_hint()));
+    crate::w::popover(trigger, menu, Msg::Pr(PrMsg::Menu(None)))
+}
+
+fn pr_context_menu<'a>(
+    node: NodeId,
+    url: String,
+    session: Option<SessionKey>,
+    mod_hint: &'static str,
+) -> El<'a> {
+    let open_browser = Msg::Pr(PrMsg::OpenInBrowser(url.clone()));
+    let open_here = Msg::Pr(PrMsg::OpenInViewer {
+        node,
+        url: url.clone(),
+        session,
+        workdir: String::new(),
+    });
+    let copy_link = Msg::Pr(PrMsg::CopyLink(url));
+
+    let item =
+        |label: &'static str, ic: &'static str, hint: Option<&'static str>, msg: Msg| -> El<'a> {
+            let mut r = row![icon(ic, 14.0, FG_2), t(label, T_META, FG)]
+                .spacing(SP2)
+                .align_y(Alignment::Center);
+            if let Some(h) = hint {
+                r = r
+                    .push(space::horizontal())
+                    .push(t(h, T_CAP, FG_3).font(MONO));
+            }
+            area(r.padding([5.0, SP2]), false, msg)
+                .width(Length::Fill)
+                .into()
+        };
+    let c = column![
+        item("Open in browser", ICON_EXTERNAL, None, open_browser),
+        item("Open here", ICON_EYE, Some(mod_hint), open_here),
+        hline(),
+        item("Copy link", ICON_COPY, None, copy_link),
+    ]
+    .spacing(1)
+    .width(Length::Fixed(228.0));
+    boxed(c, OVERLAY, LINE_2, R_L).padding(SP1).into()
 }

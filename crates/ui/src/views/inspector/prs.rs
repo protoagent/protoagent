@@ -14,6 +14,7 @@ pub(in crate::views) const ORDER: [PrState; 5] = [
 
 /// A labelled list of PRs outside the groups; a closed PR gets the same row in the closed style.
 pub(super) fn pr_section<'a>(
+    app: &'a App,
     col: Column<'a, Msg>,
     name: &str,
     list: &[&Pr<'a>],
@@ -24,40 +25,50 @@ pub(super) fn pr_section<'a>(
     }
     let rows: Vec<El<'a>> = list
         .iter()
-        .map(|x| match adapt::pr_view(x.st) {
-            Some(v) => pr_row(
-                &v,
-                PrOpt {
-                    narrow: true,
-                    no_action: true,
-                    ..Default::default()
-                },
-                Msg::PrViewer(PrViewerMsg::Open {
-                    node: session.node.clone(),
-                    url: x.st.url.clone(),
-                    session: Some(session.clone()),
-                    workdir: String::new(),
-                }),
-                adapt::pr_action(&v, x.st, session),
-            ),
-            None => {
-                let open = Msg::PrViewer(PrViewerMsg::Open {
-                    node: session.node.clone(),
-                    url: x.st.url.clone(),
-                    session: Some(session.clone()),
-                    workdir: String::new(),
-                });
-                pr_row(
-                    &adapt::pr_row_view(x.st),
+        .map(|x| {
+            let row_el = match adapt::pr_view(x.st) {
+                Some(v) => pr_row(
+                    &v,
                     PrOpt {
                         narrow: true,
                         no_action: true,
                         ..Default::default()
                     },
-                    open.clone(),
-                    open,
-                )
-            }
+                    Msg::Pr(PrMsg::Click {
+                        node: session.node.clone(),
+                        url: x.st.url.clone(),
+                        session: Some(session.clone()),
+                        workdir: String::new(),
+                    }),
+                    adapt::pr_action(&v, x.st, session),
+                ),
+                None => {
+                    let open = Msg::Pr(PrMsg::Click {
+                        node: session.node.clone(),
+                        url: x.st.url.clone(),
+                        session: Some(session.clone()),
+                        workdir: String::new(),
+                    });
+                    pr_row(
+                        &adapt::pr_row_view(x.st),
+                        PrOpt {
+                            narrow: true,
+                            no_action: true,
+                            ..Default::default()
+                        },
+                        open.clone(),
+                        open,
+                    )
+                }
+            };
+            super::super::prs::pr_row_menu(
+                app,
+                crate::app::PrMenuAt::Inspector,
+                &x.st.url,
+                session.node.clone(),
+                Some(session.clone()),
+                row_el,
+            )
         })
         .collect();
     col.push(lhead(
@@ -113,7 +124,7 @@ pub(super) fn pr_area<'a>(
             ))
             .push(gh_box(
                 None,
-                pr_rows(g, if open { usize::MAX } else { 3 }, &session),
+                pr_rows(app, g, if open { usize::MAX } else { 3 }, &session),
             ));
         if g.len() > 3 {
             col = col.push(show_toggle(k, open, g.len()));
@@ -248,24 +259,37 @@ fn pr_card<'a>(
 }
 
 /// The first `n` PRs of a group as rows.
-fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, session: &SessionKey) -> Vec<El<'a>> {
+fn pr_rows<'a>(
+    app: &'a App,
+    g: &[&(PrView, &Status)],
+    n: usize,
+    session: &SessionKey,
+) -> Vec<El<'a>> {
     g.iter()
         .take(n)
         .map(|(v, st)| {
-            pr_row(
+            let row_el = pr_row(
                 v,
                 PrOpt {
                     narrow: true,
                     action_off: adapt::action_off(v, st),
                     ..Default::default()
                 },
-                Msg::PrViewer(PrViewerMsg::Open {
+                Msg::Pr(PrMsg::Click {
                     node: session.node.clone(),
                     url: st.url.clone(),
                     session: Some(session.clone()),
                     workdir: String::new(),
                 }),
                 adapt::pr_action(v, st, session),
+            );
+            super::super::prs::pr_row_menu(
+                app,
+                crate::app::PrMenuAt::Inspector,
+                &st.url,
+                session.node.clone(),
+                Some(session.clone()),
+                row_el,
             )
         })
         .collect()
@@ -273,14 +297,14 @@ fn pr_rows<'a>(g: &[&(PrView, &Status)], n: usize, session: &SessionKey) -> Vec<
 
 /// Merged PRs: one collapsed row, or the full list with a "Show less" toggle.
 fn merged_group<'a>(
-    app: &App,
+    app: &'a App,
     mut col: Column<'a, Msg>,
     merged: &[&(PrView, &Status)],
     session: &SessionKey,
 ) -> Column<'a, Msg> {
     let open = app.insp.open.contains(&PrState::Merged);
     let list = if open {
-        pr_rows(merged, usize::MAX, session)
+        pr_rows(app, merged, usize::MAX, session)
     } else {
         let tail: Vec<String> = merged
             .iter()
@@ -416,7 +440,7 @@ pub(super) fn reviewer<'a>(
     let card = reviewer_card(prs, need, &rv);
     let rows: Vec<El<'a>> = rv
         .iter()
-        .map(|(x, v, at)| reviewed_row(node, x, *v, at))
+        .map(|(x, v, at)| reviewed_row(app, node, x, *v, at))
         .collect();
     column![
         boxed(card, RAISED, LINE, R_L)
@@ -491,7 +515,13 @@ fn reviewer_card<'a>(
 }
 
 /// A reviewed PR with our latest verdict on it.
-fn reviewed_row<'a>(node: &crate::NodeId, x: &Pr<'a>, v: Verdict, at: &str) -> El<'a> {
+fn reviewed_row<'a>(
+    app: &'a App,
+    node: &crate::NodeId,
+    x: &Pr<'a>,
+    v: Verdict,
+    at: &str,
+) -> El<'a> {
     let said = match v {
         Verdict::Approved => "You approved",
         Verdict::ChangesRequested => "You requested changes",
@@ -527,7 +557,7 @@ fn reviewed_row<'a>(node: &crate::NodeId, x: &Pr<'a>, v: Verdict, at: &str) -> E
     } else {
         PrState::ReviewRequired
     };
-    area(
+    let row_el = area(
         row![
             pr_icon(icon),
             column![fit(x.st.title.clone(), T_BODY, FG, SANS_SEMI), meta]
@@ -538,7 +568,7 @@ fn reviewed_row<'a>(node: &crate::NodeId, x: &Pr<'a>, v: Verdict, at: &str) -> E
         .spacing(SP2)
         .padding([SP2, SP3]),
         false,
-        Msg::PrViewer(PrViewerMsg::Open {
+        Msg::Pr(PrMsg::Click {
             node: node.clone(),
             url: x.st.url.clone(),
             session: None,
@@ -546,7 +576,15 @@ fn reviewed_row<'a>(node: &crate::NodeId, x: &Pr<'a>, v: Verdict, at: &str) -> E
         }),
     )
     .width(Length::Fill)
-    .into()
+    .into();
+    super::super::prs::pr_row_menu(
+        app,
+        crate::app::PrMenuAt::Inspector,
+        &x.st.url,
+        node.clone(),
+        None,
+        row_el,
+    )
 }
 
 /// Our latest submitted review of `st`: its verdict and time.

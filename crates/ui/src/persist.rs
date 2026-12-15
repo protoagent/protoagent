@@ -168,6 +168,12 @@ pub struct Prefs {
     /// a Mac: Option + key reaches the agent as Meta (ESC b), not as the character it types
     #[serde(default = "yes")]
     pub option_as_meta: bool,
+    /// modifier key that opens a PR in the built-in viewer on click ("alt" or "ctrl")
+    #[serde(
+        default = "default_pr_viewer_mod",
+        skip_serializing_if = "is_default_pr_viewer_mod"
+    )]
+    pub pr_viewer_mod: String,
     /// the rail leaves out projects without sessions (the open and pinned ones stay)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_empty: bool,
@@ -317,6 +323,7 @@ impl Default for Prefs {
             density: Default::default(),
             notify: false,
             option_as_meta: true,
+            pr_viewer_mod: default_pr_viewer_mod(),
             hide_empty: false,
             summaries: true,
             headless_steps: true,
@@ -376,6 +383,13 @@ impl Prefs {
             PrefMsg::ToggleDensity => self.density = self.density.toggle(),
             PrefMsg::ToggleNotify => self.notify = !self.notify,
             PrefMsg::ToggleOptionMeta => self.option_as_meta = !self.option_as_meta,
+            PrefMsg::SetPrViewerMod(m) => {
+                self.pr_viewer_mod = if m == "ctrl" {
+                    "ctrl".to_string()
+                } else {
+                    "alt".to_string()
+                };
+            }
             PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
             PrefMsg::ToggleSummaries => self.summaries = !self.summaries,
             PrefMsg::ToggleHeadlessSteps => self.headless_steps = !self.headless_steps,
@@ -420,6 +434,7 @@ pub enum PrefMsg {
     ToggleDensity,
     ToggleNotify,
     ToggleOptionMeta,
+    SetPrViewerMod(String),
     ToggleHideEmpty,
     ToggleSummaries,
     ToggleHeadlessSteps,
@@ -450,6 +465,14 @@ fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
 
 pub fn default_ctrl_scroll() -> u32 {
     10
+}
+
+fn default_pr_viewer_mod() -> String {
+    "alt".to_string()
+}
+
+fn is_default_pr_viewer_mod(s: &str) -> bool {
+    s.is_empty() || s == "alt"
 }
 
 fn default_cpu_warn() -> f32 {
