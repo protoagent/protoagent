@@ -101,10 +101,6 @@ pub enum TermMsg {
     FeedFold(SessionKey, String),
     /// toggle Unified vs Split view on a diff card, by tool use id
     FeedSplitDiff(SessionKey, String),
-    /// open (`Some(text)`) or close (`None`) a read-only selectable text view for a feed block
-    FeedSelectToggle(SessionKey, String, Option<String>),
-    /// cursor/selection/scroll action inside a read-only selectable feed block (edits ignored)
-    FeedSelectAction(SessionKey, String, iced::widget::text_editor::Action),
     /// update or clear the active mouse text selection in a headless feed
     FeedSelect(
         SessionKey,
@@ -428,8 +424,6 @@ impl App {
             | TermMsg::FeedEditAction(..)
             | TermMsg::FeedFold(..)
             | TermMsg::FeedSplitDiff(..)
-            | TermMsg::FeedSelectToggle(..)
-            | TermMsg::FeedSelectAction(..)
             | TermMsg::FeedAnswered(..)
             | TermMsg::FeedPick(..)
             | TermMsg::FeedDenyWith(..)

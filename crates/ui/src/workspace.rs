@@ -50,8 +50,6 @@ pub struct TermScreen {
     pub attachments: Vec<AttachedImage>,
     /// diff cards toggled to side-by-side Split view, by tool use id
     pub split_diffs: std::collections::HashSet<String>,
-    /// assistant messages or tool outputs opened in read-only selectable text mode, by block id
-    pub selecting: HashMap<String, iced::widget::text_editor::Content>,
     /// active mouse text selection range in a headless feed (content coordinates inside `scrollable`)
     pub feed_selection: Option<crate::views::feed::selectable::SelectionRange>,
     /// the model, permission mode, and effort level set from this pane
@@ -134,7 +132,6 @@ impl TermScreen {
             history_idx: None,
             attachments: Vec::new(),
             split_diffs: Default::default(),
-            selecting: HashMap::new(),
             feed_selection: None,
             model: None,
             mode: None,

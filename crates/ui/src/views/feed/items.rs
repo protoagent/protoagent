@@ -159,7 +159,8 @@ pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
     }
 
     let key = &pane.session;
-    let msg_text = rich_text(user_message_spans(text))
+    let msg_text = selectable::selectable_rich(user_message_spans(text))
+        .selection(current_selection())
         .size(fs(T_BODY))
         .wrapping(Wrapping::Word)
         .width(Length::Fill);

@@ -2,13 +2,15 @@
 //! headings, paragraphs, links, real GFM tables, lists/task checkboxes, blockquotes, and
 //! syntax-highlighted code blocks with Copy buttons.
 
+use super::current_selection;
 use super::diff::markdown_diff_rows;
 use super::fs;
 use super::highlight::code_block_spans;
+use super::selectable::selectable_rich;
 use crate::views::El;
 use crate::{Msg, TermMsg, WindowMsg};
 use iced::widget::text::{Span, Wrapping};
-use iced::widget::{column, container, rich_text, row, scrollable, space, Column, Row};
+use iced::widget::{column, container, row, scrollable, space, Column, Row};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use protoagent_ui_lib::components::{icon_btn_s, surface, t, Kind, ICON_COPY};
 use protoagent_ui_lib::feed_md::{InlineSpan, MdBlock, TableAlign};
@@ -138,7 +140,8 @@ fn render_inlines<'a>(
         .collect();
 
     let node = node.clone();
-    rich_text(out)
+    selectable_rich(out)
+        .selection(current_selection())
         .size(size)
         .line_height(1.45)
         .color(FG)
@@ -264,7 +267,8 @@ fn code_block<'a>(lang: &str, lines: &[String]) -> El<'a> {
                 if spans.is_empty() || (spans.len() == 1 && spans[0].text.is_empty()) {
                     t(" ", fs(T_META), FG).font(MONO).into()
                 } else {
-                    rich_text(spans)
+                    selectable_rich(spans)
+                        .selection(current_selection())
                         .size(fs(T_META))
                         .line_height(1.4)
                         .wrapping(Wrapping::None)

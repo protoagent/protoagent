@@ -49,7 +49,8 @@ pub(super) fn permission<'a>(
     if tool_name != "AskUserQuestion" && !is_plan && !target.is_empty() {
         head_row = head_row.push(if tool_name == "Bash" {
             El::from(
-                rich_text(bash_spans(&target))
+                selectable::selectable_rich(bash_spans(&target))
+                    .selection(current_selection())
                     .size(fs(T_META))
                     .wrapping(Wrapping::Word),
             )
