@@ -464,6 +464,29 @@ fn navigation_home_project_terminal() {
     assert!(app.ws.is_empty());
 }
 
+/// A push reloads only the open projects, so a tab of another project reads its own again.
+#[test]
+fn switching_to_a_tab_of_another_project_reloads_it() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    for (path, id) in [("/a", "a1"), ("/b", "b1")] {
+        let loaded = NavMsg::ProjectLoaded(state(path, vec![adhoc(id)]), false);
+        let _ = app.update(Msg::Nav(loaded));
+        let _ = app.update(Msg::Session(SessionMsg::OpenTerminal {
+            project: ProjectKey::local(path),
+            session: SessionKey::local(id),
+        }));
+    }
+    assert_eq!(app.current_project(), Some(ProjectKey::local("/b")));
+    let (pane, _) = app.ws.locate(&SessionKey::local("a1")).expect("a1 is open");
+    let mut press = |i| app.update(Msg::Pane(PaneMsg::TabPress(pane, i))).units();
+    let back = press(0);
+    let same = press(0);
+    assert_eq!(back, same + 1, "only the switch reloads the project");
+}
+
 #[test]
 fn modals_open_and_close() {
     let mut app = App::default();

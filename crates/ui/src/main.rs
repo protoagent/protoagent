@@ -538,7 +538,12 @@ impl App {
                 return Task::none();
             }
         }
+        let open = self.open_projects();
         let mut task = self.handle(msg);
+        // a push reloads only the open projects: one shown again may have missed some
+        for p in self.open_projects().iter().filter(|p| !open.contains(p)) {
+            task = Task::batch([task, self.refresh(p)]);
+        }
         // a window whose groups are gone closes (`app::windows`)
         if !self.os.open.is_empty() {
             task = Task::batch([task, self.sync_windows()]);

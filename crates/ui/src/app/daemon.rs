@@ -154,18 +154,23 @@ impl App {
             || (self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS))
     }
 
+    /// The projects a reload reads: the current one and the one of the selected session.
+    pub(crate) fn open_projects(&self) -> Vec<ProjectKey> {
+        let mut v: Vec<ProjectKey> = self.current_project().into_iter().collect();
+        if let Some((p, _)) = &self.selected {
+            if !v.contains(p) {
+                v.push(p.clone());
+            }
+        }
+        v
+    }
+
     /// Reloads the cards and the open projects of every node, or of `only`.
     fn reload(&mut self, only: Option<&NodeId>) -> Task<Msg> {
         let mut tasks = self.load_homes(only);
         let on = |p: &ProjectKey| only.is_none_or(|o| *o == p.node);
-        if let Some(p) = self.current_project().filter(|p| on(p)) {
-            tasks.push(self.refresh(&p));
-        }
-        if let Some((p, _)) = &self.selected {
-            if on(p) && Some(p) != self.current_project().as_ref() {
-                tasks.push(self.refresh(p));
-            }
-        }
+        let open = self.open_projects();
+        tasks.extend(open.iter().filter(|p| on(p)).map(|p| self.refresh(p)));
         Task::batch(tasks)
     }
 
