@@ -31,6 +31,26 @@ use std::time::{Duration, Instant};
 /// Minimum pointer travel (in logical px) before a press becomes a drag selection.
 const DRAG_THRESHOLD: f32 = 4.0;
 
+/// Distance from the top/bottom edge of the scrollable viewport that triggers drag auto-scroll.
+const AUTO_SCROLL_EDGE: f32 = 36.0;
+
+/// Maximum per-frame auto-scroll step in logical px.
+const AUTO_SCROLL_MAX_STEP: f32 = 36.0;
+
+/// Computes the vertical content-space scroll delta (`< 0` = scroll up, `> 0` = scroll down)
+/// when `cursor_y` is near or outside the top/bottom edge of `viewport`.
+pub(crate) fn auto_scroll_delta(cursor_y: f32, viewport: Rectangle) -> f32 {
+    let top_zone = viewport.y + AUTO_SCROLL_EDGE;
+    let bottom_zone = viewport.y + viewport.height - AUTO_SCROLL_EDGE;
+    if cursor_y < top_zone {
+        -((top_zone - cursor_y) * 0.25).clamp(4.0, AUTO_SCROLL_MAX_STEP)
+    } else if cursor_y > bottom_zone {
+        ((cursor_y - bottom_zone) * 0.25).clamp(4.0, AUTO_SCROLL_MAX_STEP)
+    } else {
+        0.0
+    }
+}
+
 /// Maximum interval between clicks to count as a double- or triple-click.
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
@@ -644,6 +664,7 @@ pub(crate) struct SelectionArea<'a, Message> {
     session: SessionKey,
     content: Element<'a, Message, Theme, iced::Renderer>,
     on_select: Box<dyn Fn(Option<SelectionRange>) -> Message + 'a>,
+    on_auto_scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
 }
 
 /// Convenience constructor for [`SelectionArea`].
@@ -656,6 +677,16 @@ pub(crate) fn selection_area<'a, Message>(
         session,
         content: content.into(),
         on_select: Box::new(on_select),
+        on_auto_scroll: None,
+    }
+}
+
+impl<'a, Message> SelectionArea<'a, Message> {
+    /// Registers a callback invoked with a vertical content-space delta (`< 0` up, `> 0` down)
+    /// while dragging near or past the top/bottom edges of the scrollable viewport.
+    pub fn on_auto_scroll(mut self, f: impl Fn(f32) -> Message + 'a) -> Self {
+        self.on_auto_scroll = Some(Box::new(f));
+        self
     }
 }
 
@@ -783,6 +814,26 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for SelectionArea<'a, M
                             anchor: origin,
                             focus: pos,
                         })));
+                        if self.on_auto_scroll.is_some()
+                            && auto_scroll_delta(pos.y, *viewport) != 0.0
+                        {
+                            shell.request_redraw();
+                        }
+                    }
+                }
+            }
+            Event::Window(iced::window::Event::RedrawRequested(_)) if state.dragging => {
+                if let (Some(cb), Some(origin), Some(pos)) =
+                    (&self.on_auto_scroll, state.press_origin, cursor.position())
+                {
+                    let dy = auto_scroll_delta(pos.y, *viewport);
+                    if dy != 0.0 {
+                        shell.publish(cb(dy));
+                        shell.publish((self.on_select)(Some(SelectionRange {
+                            anchor: origin,
+                            focus: Point::new(pos.x, pos.y + dy),
+                        })));
+                        shell.request_redraw();
                     }
                 }
             }
@@ -1003,5 +1054,20 @@ mod tests {
             !msgs.iter().any(|m| matches!(m, TestMsg::Select(Some(_)))),
             "short click must not create a drag selection, got: {msgs:?}"
         );
+    }
+
+    #[test]
+    fn auto_scroll_delta_computes_signed_speed_at_edges() {
+        let vp = Rectangle {
+            x: 0.0,
+            y: 100.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        assert_eq!(auto_scroll_delta(250.0, vp), 0.0);
+        assert!(auto_scroll_delta(110.0, vp) < 0.0);
+        assert!(auto_scroll_delta(80.0, vp) < auto_scroll_delta(110.0, vp));
+        assert!(auto_scroll_delta(390.0, vp) > 0.0);
+        assert!(auto_scroll_delta(440.0, vp) > auto_scroll_delta(390.0, vp));
     }
 }
