@@ -4,7 +4,9 @@
 Связи: [`components/pipeline.md`](components/pipeline.md) (движок, на котором строится фабрика),
 [`components/verification.md`](components/verification.md) (отпечаток, `requires`, вердикты),
 [`components/orchestration.md`](components/orchestration.md) (граница агент/человек, внимание,
-супервизор), `PLAN.md` §1 (видение: фабрика в него внесена 2026-11-07).
+супервизор), [`research/code-factory.md`](research/code-factory.md) (ресерч рынка 2026 и идеи
+усиления поверх v0.3: `spawn_pipes`/`feed_pane`, `parallel_group`, `Diff Viewer`, `triggers.toml` +
+`Refinery`, `StepCache`, Fleet-шаги), `PLAN.md` §1 (видение: фабрика в него внесена 2026-11-07).
 
 **Изменения против 0.2:**
 - автомёрж — цель v1: отдельный конвейер `pr-merge` проверяет PR и мёржит, если всё прошло (§5.3);

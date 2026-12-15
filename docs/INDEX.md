@@ -84,7 +84,7 @@ opencode): демон держит PTY-сессии, клиенты (окно ic
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
 | Конвейеры | `components/pipeline.md` |
 | Верификация, оркестрация (планы) | `components/verification.md`, `components/orchestration.md` |
-| Исследования | `research/` |
+| Исследования | `research/` (сигналы, права, структурный вывод, рендер, `research/code-factory.md` — фабрика кода и мультиагентные воркфлоу) |
 
 ## Команды
 
