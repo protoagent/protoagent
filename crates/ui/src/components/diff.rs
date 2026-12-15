@@ -516,10 +516,37 @@ pub fn view_diff_with<'a, M: 'a, F>(
 where
     F: Fn(&str, &str) -> Vec<Span<'static, ()>>,
 {
+    view_diff_with_renderer(lines, opts, span_fn, default_diff_spans)
+}
+
+/// Renders a diff with both a custom span highlighter and a custom span-to-element renderer
+/// (used by the headless feed to render rows with `SelectableRich`).
+pub fn view_diff_with_renderer<'a, M: 'a, F, R>(
+    lines: &[DiffLine],
+    opts: DiffRenderOpts<'a>,
+    span_fn: F,
+    render_spans: R,
+) -> Element<'a, M>
+where
+    F: Fn(&str, &str) -> Vec<Span<'static, ()>>,
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
+{
     match opts.mode {
-        DiffViewMode::Unified => unified_diff_rows(lines, opts.shown, opts.lang, &span_fn),
-        DiffViewMode::Split => split_diff_rows(lines, opts.shown, opts.lang, &span_fn),
+        DiffViewMode::Unified => {
+            unified_diff_rows(lines, opts.shown, opts.lang, &span_fn, &render_spans)
+        }
+        DiffViewMode::Split => {
+            split_diff_rows(lines, opts.shown, opts.lang, &span_fn, &render_spans)
+        }
     }
+}
+
+fn default_diff_spans<'a, M: 'a>(spans: Vec<Span<'static, ()>>) -> Element<'a, M> {
+    rich_text(spans)
+        .size(T_META)
+        .line_height(1.4)
+        .wrapping(Wrapping::Word)
+        .into()
 }
 
 /// Applies optional multi-span intra-line word-diff emphasis background over syntax-highlighted
@@ -591,14 +618,16 @@ where
     out
 }
 
-fn unified_diff_rows<'a, M: 'a, F>(
+fn unified_diff_rows<'a, M: 'a, F, R>(
     lines: &[DiffLine],
     shown: usize,
     lang: &str,
     span_fn: &F,
+    render_spans: &R,
 ) -> Element<'a, M>
 where
     F: Fn(&str, &str) -> Vec<Span<'static, ()>>,
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
 {
     let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(lines.len().min(shown) + 1);
 
@@ -649,17 +678,13 @@ where
         let code_cell: Element<'a, M> = if l.text.is_empty() {
             t(" ", T_META, FG).font(MONO).into()
         } else {
-            rich_text(emphasized_code_spans(
+            render_spans(emphasized_code_spans(
                 lang,
                 &l.text,
                 &l.emphasis,
                 word_bg,
                 span_fn,
             ))
-            .size(T_META)
-            .line_height(1.4)
-            .wrapping(Wrapping::Word)
-            .into()
         };
 
         let line_el = container(
@@ -699,14 +724,16 @@ where
         .into()
 }
 
-fn split_diff_rows<'a, M: 'a, F>(
+fn split_diff_rows<'a, M: 'a, F, R>(
     lines: &[DiffLine],
     shown: usize,
     lang: &str,
     span_fn: &F,
+    render_spans: &R,
 ) -> Element<'a, M>
 where
     F: Fn(&str, &str) -> Vec<Span<'static, ()>>,
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
 {
     let capped = &lines[..lines.len().min(shown)];
     let pairs = pair_split_rows(capped);
@@ -756,17 +783,13 @@ where
         let code: Element<'a, M> = if l.text.is_empty() {
             t(" ", T_META, FG).font(MONO).into()
         } else {
-            rich_text(emphasized_code_spans(
+            render_spans(emphasized_code_spans(
                 lang,
                 &l.text,
                 &l.emphasis,
                 word_bg,
                 span_fn,
             ))
-            .size(T_META)
-            .line_height(1.4)
-            .wrapping(Wrapping::Word)
-            .into()
         };
         container(
             row![
@@ -862,6 +885,17 @@ where
 
 /// Renders a fenced Markdown `diff` block with row tints and hunk header bands.
 pub fn view_markdown_diff<'a, M: 'a>(raw_lines: &[String]) -> Element<'a, M> {
+    view_markdown_diff_with(raw_lines, default_diff_spans)
+}
+
+/// Renders a fenced Markdown `diff` block using a custom span-to-element renderer.
+pub fn view_markdown_diff_with<'a, M: 'a, R>(
+    raw_lines: &[String],
+    render_spans: R,
+) -> Element<'a, M>
+where
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
+{
     let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(raw_lines.len());
     for text in raw_lines {
         let (bg, fg, font) = if text.starts_with("@@") {
@@ -879,19 +913,14 @@ pub fn view_markdown_diff<'a, M: 'a>(raw_lines: &[String]) -> Element<'a, M> {
             text.clone()
         };
         rows.push(
-            container(
-                t(display, T_META, fg)
-                    .font(font)
-                    .line_height(1.4)
-                    .wrapping(Wrapping::Word),
-            )
-            .padding([1.0, SP3])
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: bg.map(Background::Color),
-                ..Default::default()
-            })
-            .into(),
+            container(render_spans(vec![Span::new(display).font(font).color(fg)]))
+                .padding([1.0, SP3])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: bg.map(Background::Color),
+                    ..Default::default()
+                })
+                .into(),
         );
     }
     Column::with_children(rows)

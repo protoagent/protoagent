@@ -15,9 +15,9 @@ mod text;
 
 pub use blocks::*;
 pub use diff::{
-    view_diff, view_diff_with, view_markdown_diff, view_precomputed_diff,
-    view_precomputed_diff_interactive, DiffRenderOpts, PrecomputedDiff, PrecomputedLine,
-    SplitIndex,
+    view_diff, view_diff_with, view_diff_with_renderer, view_markdown_diff,
+    view_markdown_diff_with, view_precomputed_diff, view_precomputed_diff_interactive,
+    DiffRenderOpts, PrecomputedDiff, PrecomputedLine, SplitIndex,
 };
 pub use fleet::*;
 pub use markdown::{view_markdown, view_markdown_blocks, MdDoc, MdHeading, MdImage};
