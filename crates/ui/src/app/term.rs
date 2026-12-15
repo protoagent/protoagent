@@ -108,6 +108,10 @@ pub enum TermMsg {
     ),
     /// result of `CollectSelection` operation triggered by `TermMsg::Copy` in a headless feed
     FeedSelectionCollected(Option<String>),
+    /// auto-scroll the feed scrollable while dragging a text selection near/past viewport edges
+    FeedAutoScroll(SessionKey, f32),
+    /// copy the current feed text selection immediately on mouse release (copy-on-select)
+    FeedCopySelection(SessionKey),
 }
 
 impl TermMsg {
@@ -364,6 +368,19 @@ impl App {
                     t.feed_selection = range;
                 }
                 Task::none()
+            }
+            TermMsg::FeedAutoScroll(session, dy) => {
+                // The feed `scrollable` uses `.anchor_bottom()` (`Anchor::End`), where `offset_y`
+                // grows upward from the bottom, so content-space `dy` is negated.
+                iced::widget::operation::scroll_by(
+                    crate::views::feed::feed_scroll_id(&session),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: -dy },
+                )
+            }
+            TermMsg::FeedCopySelection(session) => {
+                let op = crate::views::feed::selectable::CollectSelection::new(session);
+                iced::advanced::widget::operate(op)
+                    .map(|text| Msg::Term(TermMsg::FeedSelectionCollected(text)))
             }
             TermMsg::FeedSelectionCollected(text) => {
                 match text {

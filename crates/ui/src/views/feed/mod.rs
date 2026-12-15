@@ -61,6 +61,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Deterministic `scrollable` widget id for a headless feed pane (used for drag auto-scroll).
+pub(crate) fn feed_scroll_id(session: &SessionKey) -> iced::widget::Id {
+    iced::widget::Id::from(format!("feed-scroll:{}:{}", session.node, session.id))
+}
+
 /// Active mouse selection range of the feed currently being rendered.
 pub(super) fn current_selection() -> Option<selectable::SelectionRange> {
     FEED_SELECTION.with(std::cell::Cell::get)
@@ -184,11 +189,16 @@ pub(crate) fn feed_pane<'a>(
         });
 
     let sel_key = pane.session.clone();
-    let list = scrollable(selectable::selection_area(
-        pane.session.clone(),
-        framed_col,
-        move |sel| Msg::Term(TermMsg::FeedSelect(sel_key.clone(), sel)),
-    ))
+    let scroll_key = pane.session.clone();
+    let copy_key = pane.session.clone();
+    let list = scrollable(
+        selectable::selection_area(pane.session.clone(), framed_col, move |sel| {
+            Msg::Term(TermMsg::FeedSelect(sel_key.clone(), sel))
+        })
+        .on_auto_scroll(move |dy| Msg::Term(TermMsg::FeedAutoScroll(scroll_key.clone(), dy)))
+        .on_select_end(move || Msg::Term(TermMsg::FeedCopySelection(copy_key.clone()))),
+    )
+    .id(feed_scroll_id(&pane.session))
     .anchor_bottom()
     .height(Length::Fill)
     .width(Length::Fill);
