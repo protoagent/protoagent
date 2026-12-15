@@ -10,18 +10,31 @@ fn lit(s: &str) -> String {
     serde_json::to_string(s).expect("a string serializes")
 }
 
+/// One queued inline review thread submitted atomically with [`PrAction::SubmitReview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingThread {
+    pub path: String,
+    pub line: u32,
+    #[serde(default = "default_right")]
+    pub side: String,
+    pub body: String,
+}
+
 /// An explicit user action on a Pull Request (`Request::GithubPrAction`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
     /// Top-level conversation comment on the PR.
     AddComment { pr_id: String, body: String },
-    /// Submit a review (`event`: `"APPROVE" | "REQUEST_CHANGES" | "COMMENT"`).
+    /// Submit a review (`event`: `"APPROVE" | "REQUEST_CHANGES" | "COMMENT"`) with optional
+    /// batched inline review threads.
     SubmitReview {
         pr_id: String,
         event: String,
         #[serde(default)]
         body: String,
+        #[serde(default)]
+        threads: Vec<PendingThread>,
     },
     /// Post a single inline review comment thread on `path:line` (`side`: `"LEFT" | "RIGHT"`).
     AddInlineComment {
@@ -71,16 +84,42 @@ pub fn build_mutation(action: &PrAction) -> Result<Option<String>, String> {
                 lit(body)
             )))
         }
-        PrAction::SubmitReview { pr_id, event, body } => {
+        PrAction::SubmitReview {
+            pr_id,
+            event,
+            body,
+            threads,
+        } => {
             let ev = match event.as_str() {
                 "APPROVE" | "REQUEST_CHANGES" | "COMMENT" => event.as_str(),
                 other => return Err(format!("invalid review event: {other}")),
             };
-            if ev != "APPROVE" && body.trim().is_empty() {
-                return Err("review body is required for Comment / Request changes".into());
+            if ev != "APPROVE" && body.trim().is_empty() && threads.is_empty() {
+                return Err("review body or inline comment is required for Comment / Request changes".into());
             }
+            let threads_gql = if threads.is_empty() {
+                String::new()
+            } else {
+                let mut items = Vec::with_capacity(threads.len());
+                for th in threads {
+                    if th.line == 0 || th.body.trim().is_empty() {
+                        return Err("pending thread requires line >= 1 and non-empty body".into());
+                    }
+                    let side = match th.side.as_str() {
+                        "LEFT" | "RIGHT" => th.side.as_str(),
+                        other => return Err(format!("invalid diff side: {other}")),
+                    };
+                    items.push(format!(
+                        "{{path: {}, line: {}, side: {side}, body: {}}}",
+                        lit(&th.path),
+                        th.line,
+                        lit(&th.body)
+                    ));
+                }
+                format!(", threads: [{}]", items.join(", "))
+            };
             Ok(Some(format!(
-                "mutation {{ addPullRequestReview(input: {{pullRequestId: {}, event: {ev}, body: {}}}) {{ pullRequestReview {{ id state }} }} }}",
+                "mutation {{ addPullRequestReview(input: {{pullRequestId: {}, event: {ev}, body: {}{threads_gql}}}) {{ pullRequestReview {{ id state }} }} }}",
                 lit(pr_id),
                 lit(body)
             )))
@@ -231,15 +270,32 @@ mod tests {
             pr_id: "PR_1".into(),
             event: "APPROVE".into(),
             body: String::new(),
+            threads: Vec::new(),
         })
         .expect("approve allows empty body")
         .unwrap();
         assert!(m.contains("event: APPROVE"));
 
+        let batch = build_mutation(&PrAction::SubmitReview {
+            pr_id: "PR_1".into(),
+            event: "COMMENT".into(),
+            body: String::new(),
+            threads: vec![PendingThread {
+                path: "a.rs".into(),
+                line: 7,
+                side: "RIGHT".into(),
+                body: "nit".into(),
+            }],
+        })
+        .expect("batch comment with thread allows empty summary")
+        .unwrap();
+        assert!(batch.contains("threads: [{path: \"a.rs\", line: 7, side: RIGHT, body: \"nit\"}]"));
+
         assert!(build_mutation(&PrAction::SubmitReview {
             pr_id: "PR_1".into(),
             event: "REQUEST_CHANGES".into(),
             body: String::new(),
+            threads: Vec::new(),
         })
         .is_err());
 

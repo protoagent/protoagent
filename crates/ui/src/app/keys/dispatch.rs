@@ -293,6 +293,14 @@ impl App {
         if let Some(h) = self.key_hit(&key, &typed, m, latin.as_ref()) {
             return self.action_msg(h).map_or(Task::none(), Task::done);
         }
+        if ctx == Ctx::Terminal {
+            if let Some(pr_key) = self.ws.focused_key().and_then(|k| k.pr_key()) {
+                if let Some(msg) = pr_viewer_key(self, pr_key, &key, latin.as_ref(), m) {
+                    return Task::done(msg);
+                }
+                return Task::none();
+            }
+        }
         // a feed pane takes text in its input line; raw keys would corrupt the agent's stdin
         let feed = self.ws.focused_key().is_some_and(|k| self.shows_feed(k));
         if ctx == Ctx::Terminal && feed {
@@ -528,4 +536,102 @@ pub(in crate::app) fn projects_key(key: &Key, on_create: bool) -> Option<FleetMs
         Key::Named(Named::Enter) => FleetMsg::Enter,
         _ => return None,
     })
+}
+
+/// Keyboard shortcuts when a PR Viewer workspace tab is focused.
+fn pr_viewer_key(
+    app: &App,
+    pr_key: crate::PrKey,
+    key: &Key,
+    latin: Option<&Key>,
+    m: keyboard::Modifiers,
+) -> Option<Msg> {
+    use crate::app::{PrViewerMsg, PrViewerTab};
+    use protoagent_ui_lib::diff_model::DiffViewMode;
+
+    let st = app.pr_viewer.open.get(&pr_key)?;
+    if *key == Key::Named(Named::Escape) {
+        if st.inline_target.is_some() {
+            return Some(Msg::PrViewer(PrViewerMsg::CloseInline(pr_key)));
+        }
+        if st.review_open {
+            return Some(Msg::PrViewer(PrViewerMsg::ToggleReview(pr_key)));
+        }
+        return None;
+    }
+    if !m.is_empty() || st.is_typing() {
+        return None;
+    }
+    let is_ch = |ch: &str| {
+        [Some(key), latin]
+            .into_iter()
+            .flatten()
+            .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case(ch)))
+    };
+    if is_ch("1") {
+        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
+            pr_key,
+            PrViewerTab::Overview,
+        )));
+    }
+    if is_ch("2") {
+        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
+            pr_key,
+            PrViewerTab::Files,
+        )));
+    }
+    if is_ch("3") {
+        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
+            pr_key,
+            PrViewerTab::Checks,
+        )));
+    }
+    if is_ch("4") {
+        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
+            pr_key,
+            PrViewerTab::Commits,
+        )));
+    }
+    if is_ch("j") {
+        return Some(Msg::PrViewer(PrViewerMsg::StepSelection(pr_key, 1)));
+    }
+    if is_ch("k") {
+        return Some(Msg::PrViewer(PrViewerMsg::StepSelection(pr_key, -1)));
+    }
+    if is_ch("u") && st.tab == PrViewerTab::Files {
+        return Some(Msg::PrViewer(PrViewerMsg::SetDiffMode(
+            pr_key,
+            DiffViewMode::Unified,
+        )));
+    }
+    if is_ch("s") && st.tab == PrViewerTab::Files {
+        return Some(Msg::PrViewer(PrViewerMsg::SetDiffMode(
+            pr_key,
+            DiffViewMode::Split,
+        )));
+    }
+    if is_ch("w") && st.tab == PrViewerTab::Files {
+        return Some(Msg::PrViewer(PrViewerMsg::ToggleIgnoreWs(pr_key)));
+    }
+    if is_ch("r") {
+        return Some(Msg::PrViewer(PrViewerMsg::ToggleReview(pr_key)));
+    }
+    if is_ch("v") && st.tab == PrViewerTab::Files {
+        if let Some(path) = st.selected_file.clone() {
+            let viewed = st
+                .overview
+                .as_ref()
+                .and_then(|ov| ov.files.iter().find(|f| f.path == path))
+                .is_some_and(|f| f.viewed);
+            return Some(Msg::PrViewer(PrViewerMsg::ToggleFileViewed(
+                pr_key, path, !viewed,
+            )));
+        }
+    }
+    if is_ch("e") && st.tab == PrViewerTab::Files && !st.workdir.is_empty() {
+        if let Some(path) = st.selected_file.clone() {
+            return Some(Msg::PrViewer(PrViewerMsg::OpenFileInEditor(pr_key, path)));
+        }
+    }
+    None
 }

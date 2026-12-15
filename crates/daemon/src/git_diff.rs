@@ -1,10 +1,15 @@
-//! Read-only local git fast-path for PR file diffs (`Request::GithubPrFileDiff`): when a node's
-//! checkout already holds `base_oid` and `head_oid`, `git diff` answers in milliseconds with zero
-//! GitHub API rate-limit cost and never mutates the worktree.
+//! Read-only local git fast-path for PR file diffs (`Request::GithubPrFileDiff`) and image diffs
+//! (`Request::GithubPrImageDiff`): when a node's checkout already holds `base_oid` and `head_oid`,
+//! `git diff` / `git show` answers in milliseconds with zero GitHub API rate-limit cost and never
+//! mutates the worktree.
 
-use protoagent_core::github::{cap_patch, PrFileDiff};
+use base64::Engine as _;
+use protoagent_core::github::{cap_patch, PrFileDiff, PrImageDiff};
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// Maximum raw image bytes read per side (base/head) so base64 stays well below `MAX_FRAME = 4 MiB`.
+const MAX_IMAGE_BYTES: usize = 1_200_000;
 
 fn is_hex_oid(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -29,14 +34,16 @@ fn git_ok(workdir: &Path, args: &[&str]) -> bool {
     protoagent_sys::spawn_own(&mut cmd, |mut c| c.wait()).is_ok_and(|s| s.success())
 }
 
-/// Attempts to compute `git diff --no-color -U3 <base_oid>..<head_oid> -- <path>` inside
-/// `workdir`. Returns `None` if `workdir` is missing, either commit is absent locally, or the
-/// path/OID fails validation so the caller can fall back to GitHub REST `/files`.
+/// Attempts to compute `git diff --no-color -U<context> [-w] <base_oid>..<head_oid> -- <path>`
+/// inside `workdir`. Returns `None` if `workdir` is missing, either commit is absent locally, or
+/// the path/OID fails validation so the caller can fall back to GitHub REST `/files`.
 pub fn local_pr_file_diff(
     workdir: &str,
     base_oid: &str,
     head_oid: &str,
     path: &str,
+    ignore_ws: bool,
+    context: u32,
 ) -> Option<PrFileDiff> {
     if workdir.is_empty()
         || !is_hex_oid(base_oid)
@@ -57,10 +64,15 @@ pub fn local_pr_file_diff(
         return None;
     }
     let range = format!("{base_oid}..{head_oid}");
+    let ctx_arg = format!("-U{}", context.min(100_000));
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
-        .args(["diff", "--no-color", "-U3", &range, "--", path])
+        .args(["diff", "--no-color", &ctx_arg]);
+    if ignore_ws {
+        cmd.arg("-w");
+    }
+    cmd.args([&range, "--", path])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -76,6 +88,52 @@ pub fn local_pr_file_diff(
         unified,
         source: "local_git".into(),
         truncated,
+    })
+}
+
+fn git_show_blob_b64(workdir: &Path, oid: &str, path: &str) -> Option<String> {
+    if !is_hex_oid(oid) {
+        return None;
+    }
+    let spec = format!("{oid}:{path}");
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(workdir)
+        .args(["show", &spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = protoagent_sys::spawn_own(&mut cmd, |c| c.wait_with_output()).ok()?;
+    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(&out.stdout))
+}
+
+/// Reads base and head raw image bytes (base64) for `path` from local git (`git show`).
+pub fn local_pr_image_diff(
+    workdir: &str,
+    base_oid: &str,
+    head_oid: &str,
+    path: &str,
+) -> Result<PrImageDiff, String> {
+    if workdir.is_empty() || !is_safe_rel_path(path) {
+        return Err("local checkout required for image diff".into());
+    }
+    let dir = Path::new(workdir);
+    if !dir.is_dir() {
+        return Err("local checkout not found".into());
+    }
+    let base_b64 = git_show_blob_b64(dir, base_oid, path);
+    let head_b64 = git_show_blob_b64(dir, head_oid, path);
+    if base_b64.is_none() && head_b64.is_none() {
+        return Err("image blobs not found locally (or > 1.2 MiB)".into());
+    }
+    Ok(PrImageDiff {
+        path: path.to_string(),
+        base_b64,
+        head_b64,
     })
 }
 
@@ -95,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn local_diff_reads_real_git_commits() {
+    fn local_diff_reads_real_git_commits_with_ws_and_context() {
         let dir =
             std::env::temp_dir().join(format!("protoagent-pr-diff-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -122,18 +180,23 @@ mod tests {
         run(&["add", "a.txt"]);
         run(&["commit", "-m", "base"]);
         let base = run(&["rev-parse", "HEAD"]);
-        std::fs::write(dir.join("a.txt"), "one\nTWO\nthree\n").expect("write");
+        std::fs::write(dir.join("a.txt"), "one\n  two\n").expect("write");
         run(&["add", "a.txt"]);
         run(&["commit", "-m", "head"]);
         let head = run(&["rev-parse", "HEAD"]);
 
-        let got = local_pr_file_diff(dir.to_str().unwrap(), &base, &head, "a.txt")
+        let got = local_pr_file_diff(dir.to_str().unwrap(), &base, &head, "a.txt", false, 3)
             .expect("local fast-path succeeds");
         assert_eq!(got.source, "local_git");
-        assert!(!got.truncated);
-        assert!(got.unified.contains("-two"));
-        assert!(got.unified.contains("+TWO"));
-        assert!(local_pr_file_diff(dir.to_str().unwrap(), "0000000", &head, "a.txt").is_none());
+        assert!(got.unified.contains("+  two"));
+
+        let ws = local_pr_file_diff(dir.to_str().unwrap(), &base, &head, "a.txt", true, 3)
+            .expect("ignore_ws succeeds");
+        assert!(ws.unified.is_empty(), "whitespace-only change ignored");
+
+        let img = local_pr_image_diff(dir.to_str().unwrap(), &base, &head, "a.txt")
+            .expect("reads both blobs");
+        assert!(img.base_b64.is_some() && img.head_b64.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -27,6 +27,7 @@ use protoagent_ui_lib::files_model::{
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+mod disk;
 mod edit;
 mod load;
 mod tabs;
@@ -917,8 +918,8 @@ impl App {
             | EditorMsg::LspOverlay(..)
             | EditorMsg::LspRequestCompletion
             | EditorMsg::LspGotoDefinition
-            | EditorMsg::Event(..)
-            | EditorMsg::Save { .. }
+            | EditorMsg::Event(..) => self.handle_editor_edit(msg),
+            EditorMsg::Save { .. }
             | EditorMsg::Saved { .. }
             | EditorMsg::Reload
             | EditorMsg::ExternalChecked { .. }
@@ -931,7 +932,7 @@ impl App {
             | EditorMsg::ConfirmRevert
             | EditorMsg::CancelRevert
             | EditorMsg::Reverted { .. }
-            | EditorMsg::CloseDiff => self.handle_editor_edit(msg),
+            | EditorMsg::CloseDiff => self.handle_editor_disk(msg),
             EditorMsg::SetMdMode(..)
             | EditorMsg::CycleMdMode
             | EditorMsg::SetOutline(..)
