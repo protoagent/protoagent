@@ -38,15 +38,32 @@ const DRAWN: usize = 200;
 /// Lines of a tool call opened by hand.
 const OPENED: usize = 500;
 
-/// Comfortable centered reading column width (Variant C).
-pub(super) const READ_WIDTH: f32 = 820.0;
+thread_local! {
+    /// (text zoom, column width) of the feed being drawn, from `Prefs` (set by `feed_pane`)
+    static LOOK: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1.0, 820.0)) };
+}
+
+/// A feed text size, scaled by the feed font setting.
+pub(super) fn fs(px: f32) -> f32 {
+    px * LOOK.with(|l| l.get().0)
+}
+
+/// The centered reading column width; `f32::INFINITY` when the setting is "full width".
+pub(super) fn read_width() -> f32 {
+    LOOK.with(|l| l.get().1)
+}
 
 /// A headless session's pane body.
 pub(crate) fn feed_pane<'a>(
     pane: &'a TermScreen,
     busy: bool,
     caps: &protoagent_core::agent::AgentCaps,
+    font: f32,
+    width: f32,
 ) -> El<'a> {
+    // every feed text size scales with the body size (`Prefs::feed_font`); width 0 is the pane
+    let width = if width > 0.0 { width } else { f32::INFINITY };
+    LOOK.with(|l| l.set((font / theme::T_BODY, width)));
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
     let (items, facts, feed_cmds, feed_mcps, suggestion): (
         Vec<El>,
@@ -68,9 +85,9 @@ pub(crate) fn feed_pane<'a>(
                 let bubble = container(
                     column![
                         rich_text(user_message_spans(q))
-                            .size(T_BODY)
+                            .size(fs(T_BODY))
                             .wrapping(Wrapping::Word),
-                        t("queued", T_CAP, FG_3),
+                        t("queued", fs(T_CAP), FG_3),
                     ]
                     .spacing(SP1),
                 )
@@ -95,7 +112,7 @@ pub(crate) fn feed_pane<'a>(
         let skip = all.len().saturating_sub(DRAWN);
         let mut rendered: Vec<El> = Vec::with_capacity(all.len().saturating_sub(skip) + 4);
         if skip > 0 {
-            rendered.push(t(format!("{skip} earlier items"), T_META, FG_3).into());
+            rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
         }
         // Focus View: group runs of 2+ completed read-only tool calls into one scannable row.
         let mut i = skip;
@@ -131,7 +148,7 @@ pub(crate) fn feed_pane<'a>(
         .spacing(SP3)
         .width(Length::Fill);
 
-    let framed_col = container(container(feed_col).max_width(READ_WIDTH))
+    let framed_col = container(container(feed_col).max_width(read_width()))
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .padding(Padding {
@@ -182,7 +199,7 @@ fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
         LivePhase::ToolInput { name } => format!("Preparing {name}…"),
     };
     Some(
-        row![icon(ICON_SPARK, 12.0, FG_3), t(text, T_META, FG_3)]
+        row![icon(ICON_SPARK, 12.0, FG_3), t(text, fs(T_META), FG_3)]
             .spacing(SP1 + SP_XS)
             .align_y(Alignment::Center)
             .into(),
@@ -279,7 +296,7 @@ fn explore_group<'a>(pane: &'a TermScreen, group: &[Item]) -> El<'a> {
         row![
             chevron(open),
             state_mark(SessionState::Done),
-            t(explore_summary(group), T_META, FG_2),
+            t(explore_summary(group), fs(T_META), FG_2),
         ]
         .spacing(SP1 + SP_XS)
         .align_y(Alignment::Center)
@@ -380,7 +397,7 @@ fn readonly_editor<'a>(
     iced::widget::text_editor(content)
         .on_action(on_action)
         .font(MONO)
-        .size(T_META)
+        .size(fs(T_META))
         .height(Length::Shrink)
         .max_height(360)
         .padding(SP2)
@@ -489,7 +506,7 @@ fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item, controls: bool) -> El
         } => permission(pane, request_id, tool_name, input, suggestions, *state),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
         Item::Notice { text } => notice_line(text),
-        Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), T_CAP, FG_3)
+        Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)
             .font(MONO)
             .into(),
     }
@@ -511,7 +528,7 @@ fn notice_line<'a>(text: &str) -> El<'a> {
                 ..Default::default()
             })
     };
-    row![rule(), t(text.to_string(), T_CAP, FG_3), rule()]
+    row![rule(), t(text.to_string(), fs(T_CAP), FG_3), rule()]
         .spacing(SP2)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -526,7 +543,7 @@ fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
             } else {
                 format!("turn failed: {e}")
             };
-            container(state_word_at(SessionState::Error, &s, T_CAP).wrapping(Wrapping::Word))
+            container(state_word_at(SessionState::Error, &s, fs(T_CAP)).wrapping(Wrapping::Word))
                 .padding([SP_XS, SP2])
                 .style(|_| surface(RAISED, LINE, R_S))
                 .into()
@@ -540,11 +557,14 @@ fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
                     ..Default::default()
                 });
             if cost_usd > 0.0 {
-                row![rule, t(format!("${cost_usd:.4}"), T_CAP, FG_3).font(MONO)]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .into()
+                row![
+                    rule,
+                    t(format!("${cost_usd:.4}"), fs(T_CAP), FG_3).font(MONO)
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
             } else {
                 rule.into()
             }
@@ -561,14 +581,14 @@ fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> {
         row![
             chevron(open),
             icon(ICON_SPARK, 12.0, FG_3),
-            t("Thought", T_CAP, FG_3).font(SANS_SEMI),
+            t("Thought", fs(T_CAP), FG_3).font(SANS_SEMI),
             t(
                 if lines_n == 1 {
                     "1 line".to_string()
                 } else {
                     format!("{lines_n} lines")
                 },
-                T_CAP,
+                fs(T_CAP),
                 FG_3,
             ),
         ]
@@ -581,7 +601,7 @@ fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> {
     if !open {
         return head.into();
     }
-    let body = container(prose(text, T_META, FG_3))
+    let body = container(prose(text, fs(T_META), FG_3))
         .padding(Padding::from([SP1, SP3]))
         .width(Length::Fill);
     let quoted = row![
@@ -609,7 +629,7 @@ fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
 
     let key = &pane.session;
     let msg_text = rich_text(user_message_spans(text))
-        .size(T_BODY)
+        .size(fs(T_BODY))
         .wrapping(Wrapping::Word)
         .width(Length::Fill);
 
@@ -641,14 +661,14 @@ fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
             Msg::Term(TermMsg::FeedRewindCancel(key.clone())),
         );
         let line = match dry {
-            None => row![t("checking what would change…", T_META, FG_3), cancel],
+            None => row![t("checking what would change…", fs(T_META), FG_3), cancel],
             Some(v) => {
                 let files: Vec<&str> = (v["filesChanged"].as_array().into_iter().flatten())
                     .filter_map(Value::as_str)
                     .collect();
                 if files.is_empty() || v["canRewind"] == false {
                     row![
-                        t("no file changes to undo since here", T_META, FG_3),
+                        t("no file changes to undo since here", fs(T_META), FG_3),
                         cancel
                     ]
                 } else {
@@ -666,7 +686,7 @@ fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
                     );
                     let go = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), false));
                     row![
-                        prose(&what, T_META, FG_2).width(Length::Fill),
+                        prose(&what, fs(T_META), FG_2).width(Length::Fill),
                         btn("Restore", Kind::Danger, true, None, go),
                         cancel
                     ]
@@ -767,11 +787,11 @@ fn tool<'a>(
     let summary_el: El<'a> = if is_bash {
         let cmd = summary(input);
         rich_text(bash_spans(&cmd))
-            .size(T_META)
+            .size(fs(T_META))
             .wrapping(Wrapping::Word)
             .into()
     } else {
-        t(summary(input), T_META, FG_2)
+        t(summary(input), fs(T_META), FG_2)
             .font(MONO)
             .wrapping(Wrapping::Word)
             .into()
@@ -785,7 +805,7 @@ fn tool<'a>(
         head = head.push(icon(ICON_TERM, 13.0, FG_3));
     }
     head = head
-        .push(t(name.to_string(), T_META, FG).font(MONO_SEMI))
+        .push(t(name.to_string(), fs(T_META), FG).font(MONO_SEMI))
         .push(container(summary_el).width(Length::Fill));
 
     if !substeps.is_empty() {
@@ -806,14 +826,14 @@ fn tool<'a>(
             ),
             None => String::new(),
         };
-        head = head.push(t(label, T_CAP, FG_3).font(MONO));
+        head = head.push(t(label, fs(T_CAP), FG_3).font(MONO));
     } else if !open && total > 0 {
         let n = if total == 1 {
             "1 line".to_string()
         } else {
             format!("{total} lines")
         };
-        head = head.push(t(n, T_CAP, FG_3).font(MONO));
+        head = head.push(t(n, fs(T_CAP), FG_3).font(MONO));
     }
 
     let head = mouse_area(head)
@@ -824,7 +844,7 @@ fn tool<'a>(
         controls && result.is_none() && matches!(name, "Agent" | "Task" | "invoke_subagent");
     let head_el: El<'a> = if is_running_subagent {
         let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
-            t("stopping…", T_CAP, FG_3).into()
+            t("stopping…", fs(T_CAP), FG_3).into()
         } else {
             icon_btn_s(
                 ICON_STOP,
@@ -859,13 +879,13 @@ fn tool<'a>(
     let mut body: Vec<El<'a>> = Vec::new();
     for s in substeps.iter().take(shown) {
         let mut r = row![
-            t("↳".to_string(), T_CAP, FG_3),
-            t(s.name.clone(), T_CAP, FG_2).font(MONO_SEMI),
+            t("↳".to_string(), fs(T_CAP), FG_3),
+            t(s.name.clone(), fs(T_CAP), FG_2).font(MONO_SEMI),
         ]
         .spacing(SP1)
         .align_y(Alignment::Center);
         if !s.summary.is_empty() {
-            r = r.push(t(s.summary.clone(), T_CAP, FG_3).font(MONO));
+            r = r.push(t(s.summary.clone(), fs(T_CAP), FG_3).font(MONO));
         }
         body.push(r.into());
     }
@@ -881,14 +901,14 @@ fn tool<'a>(
     } else {
         for l in lines.iter().take(shown) {
             body.push(
-                state_word_at(body_state, l, T_META)
+                state_word_at(body_state, l, fs(T_META))
                     .font(MONO)
                     .wrapping(Wrapping::Word)
                     .into(),
             );
         }
         if total > shown {
-            body.push(t(format!("… {} more lines", total - shown), T_CAP, FG_3).into());
+            body.push(t(format!("… {} more lines", total - shown), fs(T_CAP), FG_3).into());
         }
     }
 
@@ -999,7 +1019,7 @@ fn permission<'a>(
         } else {
             format!("Allow {tool_name}?")
         },
-        T_BODY,
+        fs(T_BODY),
     )
     .wrapping(Wrapping::Word);
     let state_line = state_line.or(pane.answered.contains(request_id).then_some("sending"));
@@ -1007,7 +1027,7 @@ fn permission<'a>(
     if let Some(word) = state_line {
         return t(
             format!("{word}: {tool_name} {}", summary(input)),
-            T_CAP,
+            fs(T_CAP),
             FG_3,
         )
         .font(MONO)
@@ -1020,11 +1040,11 @@ fn permission<'a>(
         head_row = head_row.push(if tool_name == "Bash" {
             El::from(
                 rich_text(bash_spans(&target))
-                    .size(T_META)
+                    .size(fs(T_META))
                     .wrapping(Wrapping::Word),
             )
         } else {
-            t(target, T_META, FG_2).font(MONO).into()
+            t(target, fs(T_META), FG_2).font(MONO).into()
         });
     }
 
@@ -1092,7 +1112,7 @@ fn permission<'a>(
                 opts = opts.push(btn(label, kind, true, None, pick));
             }
             col = col
-                .push(semi(question.to_string(), T_BODY, FG).wrapping(Wrapping::Word))
+                .push(semi(question.to_string(), fs(T_BODY), FG).wrapping(Wrapping::Word))
                 .push(opts);
             match chosen {
                 Some(c) => {
@@ -1194,7 +1214,7 @@ fn permission<'a>(
         let editor = iced::widget::text_editor(c)
             .on_action(move |a| Msg::Term(TermMsg::FeedEditAction(key.clone(), rid.clone(), a)))
             .font(MONO)
-            .size(T_META)
+            .size(fs(T_META))
             .height(Length::Shrink)
             .max_height(320)
             .padding(SP2)
@@ -1216,7 +1236,7 @@ fn permission<'a>(
     }
     col = col.push(buttons);
     if !saved.is_empty() && !is_plan {
-        col = col.push(t(format!("Always saves: {saved}"), T_CAP, FG_3));
+        col = col.push(t(format!("Always saves: {saved}"), fs(T_CAP), FG_3));
     }
     container(col)
         .padding(SP3)

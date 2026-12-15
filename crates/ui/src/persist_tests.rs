@@ -203,6 +203,8 @@ fn ui_state_prefs_keep_flat_keys() {
     let want = Prefs {
         scale: 1.15,
         term_font: 18.0,
+        feed_font: default_feed_font(),
+        feed_width: default_feed_width(),
         ctrl_scroll: 20,
         density: protoagent_ui_lib::theme::Density::Compact,
         notify: true,

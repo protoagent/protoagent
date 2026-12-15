@@ -144,6 +144,18 @@ pub struct Prefs {
     /// terminal font size, px (independent of `scale`)
     #[serde(default = "default_term_font")]
     pub term_font: f32,
+    /// headless feed body text, px; the feed's other text sizes scale with it
+    #[serde(
+        default = "default_feed_font",
+        skip_serializing_if = "is_default_feed_font"
+    )]
+    pub feed_font: f32,
+    /// headless feed reading column width, px; 0 fills the pane
+    #[serde(
+        default = "default_feed_width",
+        skip_serializing_if = "is_default_feed_width"
+    )]
+    pub feed_width: f32,
     /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
     #[serde(default = "default_ctrl_scroll")]
     pub ctrl_scroll: u32,
@@ -299,6 +311,8 @@ impl Default for Prefs {
         Self {
             scale: default_scale(),
             term_font: default_term_font(),
+            feed_font: default_feed_font(),
+            feed_width: default_feed_width(),
             ctrl_scroll: default_ctrl_scroll(),
             density: Default::default(),
             notify: false,
@@ -334,6 +348,11 @@ impl Prefs {
         Self {
             scale: self.scale.clamp(0.8, 2.0),
             term_font: self.term_font.clamp(*font.start(), *font.end()),
+            feed_font: self.feed_font.clamp(11.0, 22.0),
+            feed_width: match self.feed_width {
+                w if w <= 0.0 => 0.0,
+                w => w.clamp(600.0, 4000.0),
+            },
             ctrl_scroll: self.ctrl_scroll.clamp(1, 200),
             editor,
             ..self
@@ -351,6 +370,8 @@ impl Prefs {
                 // the clamped value, as panes see it
                 self.term_font = protoagent_ui_lib::termw::font_size();
             }
+            PrefMsg::SetFeedFont(px) => self.feed_font = px,
+            PrefMsg::SetFeedWidth(px) => self.feed_width = px,
             PrefMsg::SetCtrlScroll(n) => self.ctrl_scroll = n,
             PrefMsg::ToggleDensity => self.density = self.density.toggle(),
             PrefMsg::ToggleNotify => self.notify = !self.notify,
@@ -393,6 +414,8 @@ impl Prefs {
 pub enum PrefMsg {
     SetScale(f64),
     SetTermFont(f32),
+    SetFeedFont(f32),
+    SetFeedWidth(f32),
     SetCtrlScroll(u32),
     ToggleDensity,
     ToggleNotify,
@@ -716,6 +739,20 @@ pub fn default_term_font() -> f32 {
         // `FONT_DEFAULT` is fixed in the lib build, which tests do not rebuild: Linux's value
         false => 15.0,
     }
+}
+
+pub fn default_feed_font() -> f32 {
+    protoagent_ui_lib::theme::T_BODY
+}
+fn is_default_feed_font(px: &f32) -> bool {
+    *px == default_feed_font()
+}
+
+pub fn default_feed_width() -> f32 {
+    820.0
+}
+fn is_default_feed_width(px: &f32) -> bool {
+    *px == default_feed_width()
 }
 
 /// UI scale setting (90/100/115/130 %); sizes in code are mockup pixels.

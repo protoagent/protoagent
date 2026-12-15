@@ -146,6 +146,11 @@ fn general(app: &App) -> El<'_> {
         .into_iter()
         .find(|x| near(f64::from(*x), f64::from(font)))
         .unwrap_or(font);
+    let feed_font = [13.0, 14.0, 15.0, 16.0, 18.0]
+        .into_iter()
+        .find(|x| near(f64::from(*x), f64::from(app.prefs.feed_font)))
+        .unwrap_or(app.prefs.feed_font);
+    let feed_width = app.prefs.feed_width;
     let dens = if app.prefs.density == Density::Compact {
         "compact"
     } else {
@@ -172,6 +177,33 @@ fn general(app: &App) -> El<'_> {
                     (18.0, "18 px"),
                 ],
                 |x| Msg::Pref(PrefMsg::SetTermFont(x)),
+            ),
+        ),
+        line(
+            "Feed font",
+            choice(
+                feed_font,
+                &[
+                    (13.0, "13 px"),
+                    (14.0, "14 px"),
+                    (15.0, "15 px"),
+                    (16.0, "16 px"),
+                    (18.0, "18 px"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetFeedFont(x)),
+            ),
+        ),
+        line(
+            "Feed width",
+            choice(
+                feed_width,
+                &[
+                    (820.0, "820 px"),
+                    (1100.0, "1100 px"),
+                    (1400.0, "1400 px"),
+                    (0.0, "Full"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetFeedWidth(x)),
             ),
         ),
         line(
