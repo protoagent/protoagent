@@ -5,14 +5,14 @@
 fn second_daemon_cannot_take_the_lock() {
     let dir = std::env::temp_dir().join(format!("pa-lock-{}", std::process::id()));
     let lock = dir.join("daemon.lock");
-    let first = protoagent_daemon::server::acquire_lock(&lock).expect("первый берёт");
+    let first = protoagent_daemon::server::acquire_lock(&lock).expect("first acquires the lock");
     assert!(
         protoagent_daemon::server::acquire_lock(&lock).is_err(),
-        "второй — нет"
+        "second does not"
     );
     drop(first);
     assert!(
         protoagent_daemon::server::acquire_lock(&lock).is_ok(),
-        "после выхода первого — можно"
+        "after the first releases it, acquiring succeeds"
     );
 }

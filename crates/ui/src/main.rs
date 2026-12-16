@@ -1,6 +1,6 @@
 //! protoagent UI (iced): dashboard + embedded terminal.
 //! Look: docs/ui/mockup/b4.html, rules: docs/ui/SYSTEM.md.
-//! IO только в `Task::perform` / потоке воркера; update/view не блокируют.
+//! IO runs only in `Task::perform` / worker threads; update/view never block.
 
 mod app;
 mod arrange;
@@ -45,14 +45,14 @@ use termworker::{debug, term_cmd, Conn, TermCmd};
 use views::QueueMsg;
 pub use workspace::{TermScreen, Workspace};
 
-// ═══ модель ═══
+// ═══ model ═══
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub enum Screen {
     #[default]
     Home,
     Project(ProjectKey),
-    /// вкладки и панели — в `App::ws`
+    /// tabs and panes live in `App::ws`
     Terminal,
     /// pull requests of a session
     Prs(ProjectKey, SessionKey),
@@ -108,17 +108,17 @@ pub struct Event {
     pub session: Option<SessionKey>,
 }
 
-// ═══ сообщения ═══
+// ═══ messages ═══
 
-// сообщения живут один update — размер варианта не важен
+// messages live for a single update — variant size does not matter
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Msg {
     /// a message with nothing to do (a task's ignored result, an inert widget)
     Noop,
-    /// результат фоновой операции: Ok(событие) / Err(ошибка), с привязкой к заданию
+    /// background operation result: Ok(event) / Err(error), tied to an assignment
     Done(Result<String, String>, Option<SessionKey>),
-    /// (клавиша без модификаторов — для хоткеев, с Shift/раскладкой — для ввода, модификаторы)
+    /// (unmodified key for hotkeys, key with Shift/layout for input, modifiers)
     /// key, key with Shift applied, modifiers, the US-layout key for a non-Latin press
     KeyInput(
         keyboard::Key,
@@ -174,7 +174,7 @@ pub enum Msg {
     Keys(app::KeysMsg),
 }
 
-// ═══ приложение ═══
+// ═══ application ═══
 
 /// What floats over the shell.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -201,15 +201,15 @@ pub struct App {
     pub nodes: BTreeMap<NodeId, app::NodeView>,
     /// the remote nodes' tunnels and facts, the fleet dialogs and toast (`app/fleet.rs`)
     pub fl: app::FleetUi,
-    /// загруженные проекты по каноническому пути
+    /// loaded projects by canonical path
     pub states: HashMap<ProjectKey, ProjectState>,
     /// PR screen: search, side, cursor
     pub prs: app::PrsUi,
     /// built-in PR Viewer workspace tabs, keyed by PR
     pub pr_viewer: app::PrViewerUi,
-    /// открытые терминалы: вкладки × панели
+    /// open terminals: tabs × panes
     pub ws: Workspace,
-    /// следующий открытый терминал встанет сплитом рядом с активной панелью
+    /// next opened terminal splits beside the active pane
     pending_split: Option<pane_grid::Axis>,
     /// a tab dragged over the groups
     pub tab_drag: app::TabDrag,
@@ -257,7 +257,7 @@ pub struct App {
     pub settings_back: Screen,
     /// the session in the inspector outside the terminal screen
     pub selected: Option<(ProjectKey, SessionKey)>,
-    /// экран из ui.json, открывается когда демон готов
+    /// screen from ui.json, opened once the daemon is ready
     restore: Option<UiState>,
     saved: UiState,
 }
@@ -315,7 +315,7 @@ fn perform<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
     map: impl FnOnce(T) -> Msg + Send + 'static,
 ) -> Task<Msg> {
-    // map — FnOnce (захватывает id и т.п.), поэтому вызываем его внутри future
+    // map is FnOnce (captures id, etc.), so call it inside the future
     Task::perform(
         async move { map(tokio::task::spawn_blocking(f).await.expect("blocking task")) },
         |m| m,
@@ -390,7 +390,7 @@ impl App {
         }
     }
 
-    /// Проект текущего экрана (для терминала — его проект).
+    /// Project of the current screen (for a terminal, its project).
     pub fn current_project(&self) -> Option<ProjectKey> {
         match &self.screen {
             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) => Some(p.clone()),
@@ -399,7 +399,7 @@ impl App {
         }
     }
 
-    /// Куда «New terminal»: текущий проект или General.
+    /// Target for "New terminal": current project or General.
     pub fn new_terminal_msg(&self) -> Msg {
         Msg::Session(SessionMsg::NewAdhoc {
             project: self
@@ -409,7 +409,7 @@ impl App {
         })
     }
 
-    /// Сессия в инспекторе: открытый терминал, иначе выбранная, иначе первая в проекте.
+    /// Session shown in the inspector: open terminal, else selected, else first in the project.
     pub fn inspected(&self) -> Option<(&ProjectState, &Assignment)> {
         let (project, session) = match (&self.screen, self.ws.focused(), &self.selected) {
             (Screen::Terminal, Some(t), _) => (t.project.clone(), Some(&t.session)),

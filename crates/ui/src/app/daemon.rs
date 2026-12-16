@@ -318,7 +318,7 @@ impl App {
                     n.ok = ok;
                 }
                 let mut tasks = self.load_homes(None);
-                // UI открывается там, где был: вкладки с панелями, затем экран
+                // UI opens where it left off: tabs with panes, then the screen
                 if let Some(ui) = self.restore.take() {
                     tasks.extend(self.restore_ui(ui));
                 }

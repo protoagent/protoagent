@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::profiles::ExtractCfg;
 
-/// Артефакт, извлечённый из потока вывода агента.
+/// Artifact extracted from an agent's output stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
     pub kind: String,
@@ -15,7 +15,7 @@ pub struct Artifact {
     pub first_seen: String,
     pub last_seen: String,
     pub count: u32,
-    /// ссылка пришла гиперссылкой терминала (OSC 8), а не из текста
+    /// link came from a terminal hyperlink (OSC 8), not plain text
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hyper: bool,
     /// the session opened this PR itself (seen in its transcript)
@@ -29,7 +29,7 @@ pub struct Artifact {
 #[derive(Debug)]
 pub struct Extractor {
     set: RegexSet,
-    kinds: Vec<(String, regex::Regex)>, // (kind, тот же паттерн, что в set)
+    kinds: Vec<(String, regex::Regex)>, // (kind, same pattern as in set)
     buf: String,
     /// OSC sequences of the output: hyperlinks here, notifications for `feed_notify`
     osc: OscNotify,
@@ -53,7 +53,7 @@ fn read_artifacts(path: &std::path::Path) -> (Vec<Artifact>, bool) {
             .and_then(|d| serde_json::from_slice(&d).ok())
             .unwrap_or_default(),
     );
-    // файлы старых версий: PR/issue записаны как link — уточняем вид
+    // older version files: PR/issue recorded as link — refine the kind
     for a in arts.iter_mut().filter(|a| a.kind == "link") {
         if link_kind(&a.text) != "link" {
             a.kind = link_kind(&a.text).to_string();
@@ -63,8 +63,8 @@ fn read_artifacts(path: &std::path::Path) -> (Vec<Artifact>, bool) {
     (arts, dirty)
 }
 
-/// Ссылки из текста (до OSC 8) — мусор: склеенные слова, примеры из вывода.
-/// Остаются только гиперссылки терминала.
+/// Plain-text links (before OSC 8) are junk: concatenated words, examples from output.
+/// Only terminal hyperlinks remain.
 fn tidy(arts: Vec<Artifact>) -> (Vec<Artifact>, bool) {
     let n = arts.len();
     let out: Vec<Artifact> = arts
@@ -75,7 +75,7 @@ fn tidy(arts: Vec<Artifact>) -> (Vec<Artifact>, bool) {
     (out, changed)
 }
 
-/// pr / issue / link — по виду URL.
+/// pr / issue / link — by URL shape.
 fn link_kind(url: &str) -> &'static str {
     static RE: std::sync::OnceLock<[(&str, regex::Regex); 2]> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -313,9 +313,9 @@ impl Extractor {
         })
     }
 
-    /// Подача байтов вывода (ANSI в них останется — strip делаем здесь).
-    /// true — появился новый артефакт (его стоит сразу сбросить на диск:
-    /// агент мог напечатать ссылку и замолчать).
+    /// Feed output bytes (ANSI may remain — stripped here).
+    /// Returns true if a new artifact appeared (worth flushing to disk right away:
+    /// the agent may have printed a link and gone quiet).
     pub fn feed(&mut self, data: &[u8]) -> bool {
         self.feed_notify(data).0
     }
@@ -367,7 +367,7 @@ impl Extractor {
         }
         buf.drain(..start);
         if buf.len() > MAX_LINE {
-            buf.clear(); // слишком длинная строка без \n — сброс
+            buf.clear(); // overly long line without \n — reset
         }
         self.buf = buf;
         sig.added = added;
@@ -380,11 +380,11 @@ impl Extractor {
         }
         let mut end = line.len().min(MAX_LINE);
         while !line.is_char_boundary(end) {
-            end -= 1; // не режем многобайтовый символ (кириллица) — иначе паника
+            end -= 1; // do not split a multibyte character (e.g. Cyrillic) — otherwise panic
         }
         let line = &line[..end];
-        // все совпадения строки; один текст = одна находка с самым точным видом
-        // (PR-ссылка ловится и общим `link`, и `pr` — побеждает `pr`)
+        // all matches on the line; same text = one finding with the most specific kind
+        // (a PR URL matches both general `link` and `pr` — `pr` wins)
         let mut found: Vec<(String, String)> = Vec::new();
         for idx in self.set.matches(line).into_iter() {
             let (kind, re) = &self.kinds[idx];
@@ -421,13 +421,13 @@ impl Extractor {
                     a.count += 1;
                     a.last_seen = now.clone();
                     if a.kind == "link" && kind != "link" {
-                        a.kind = kind; // старые файлы: PR, записанный как link
+                        a.kind = kind; // old files: PR recorded as link
                     }
                 }
                 None => {
                     added = true;
                     self.artifacts.push(Artifact {
-                        // открывается только то, что похоже на URL (TODO — нет)
+                        // only URL-like artifacts are openable (TODO is not)
                         url: if text.starts_with("http") {
                             text.clone()
                         } else {
@@ -453,8 +453,8 @@ impl Extractor {
         added
     }
 
-    /// Чтение артефактов из файла (для UI/протокола).
-    /// Файлы старых версий: PR/issue записаны как link — вид уточняется на чтении.
+    /// Read artifacts from file (for UI/protocol).
+    /// Older version files: PR/issue recorded as link — kind is refined on read.
     pub fn load_artifacts(path: PathBuf) -> Vec<Artifact> {
         read_artifacts(&path).0
     }
@@ -464,7 +464,7 @@ impl Extractor {
         !self.set.is_empty()
     }
 
-    /// Без экстракции (экстракция выключена в профиле).
+    /// No extraction (extraction disabled in profile).
     pub fn disabled(path: PathBuf) -> Self {
         Self {
             set: RegexSet::empty(),
@@ -478,7 +478,7 @@ impl Extractor {
         }
     }
 
-    /// Сброс на диск (вызывается по таймеру демона и при завершении сессии).
+    /// Flush to disk (called on daemon timer and at session exit).
     pub fn flush(&mut self) -> Result<()> {
         if !self.dirty {
             return Ok(());
@@ -511,7 +511,7 @@ pub fn history_marker(extracted: &std::path::Path) -> PathBuf {
     extracted.with_extension("scanned")
 }
 
-/// Удаление ANSI escape-последовательностей (state machine).
+/// Strip ANSI escape sequences (state machine).
 pub fn strip_ansi(data: &[u8]) -> String {
     let mut out = Vec::with_capacity(data.len());
     strip_ansi_into(data, &mut out);

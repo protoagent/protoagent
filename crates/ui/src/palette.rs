@@ -1,4 +1,4 @@
-//! Командная палитра Ctrl+P (SPEC 4.5, прототип `#palette`).
+//! Command palette Ctrl+P (SPEC 4.5, mockup `#palette`).
 
 use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text_input, Column};
 use iced::{Element, Length};
@@ -65,7 +65,7 @@ impl Palette {
     }
 }
 
-/// Фильтр по подстроке в названии или секции (как в прототипе).
+/// Substring filter on label or section (as in the mockup).
 pub fn filtered<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
     let q = query.to_lowercase();
     items
@@ -217,7 +217,7 @@ pub fn view<'a>(p: &Palette) -> Element<'a, Msg> {
     )
     .width(560);
 
-    // клик мимо палитры — закрыть; по самой палитре — нет (opaque)
+    // click outside the palette closes it; inside the palette does not (opaque)
     mouse_area(
         container(opaque(body))
             .width(Length::Fill)

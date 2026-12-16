@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 /// A signal sender of the session's processes.
 type Signal = Box<dyn Fn() + Send + Sync>;
 
-/// Живой PTY-процесс сессии.
+/// Live PTY process of a session.
 pub struct PtyChild {
     pub pid: i32,
     terminate: Signal,
@@ -48,8 +48,8 @@ fn signals(pid: i32) -> (Signal, Signal) {
 }
 
 impl PtyChild {
-    /// Запуск `sh -c <cmd_line>` в PTY. portable-pty делает setsid +
-    /// controlling terminal → группа процессов ребёнка = его pid.
+    /// Launches `sh -c <cmd_line>` in a PTY. portable-pty sets up setsid +
+    /// controlling terminal → the child's process group equals its pid.
     pub fn spawn(
         cmd_line: &str,
         workdir: &str,
@@ -69,7 +69,7 @@ impl PtyChild {
         cmd.arg("-c");
         cmd.arg(cmd_line);
         cmd.cwd(workdir);
-        // агент — самостоятельная сессия, не дочерняя той, что запустила демон
+        // the agent is an independent session, not a child of the one that started the daemon
         for k in protoagent_protocol::foreign_session_vars() {
             cmd.env_remove(k);
         }

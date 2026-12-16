@@ -14,11 +14,11 @@ pub use protoagent_core::project::ProjectArtifact as UiArtifact;
 #[derive(Debug, Clone)]
 pub struct ProfileInfo {
     pub name: String,
-    /// memory_max профиля (с проектными наложениями), None = без лимита
+    /// profile's memory_max (with project overrides), None = unlimited
     pub mem_max: Option<String>,
-    /// профиль узнаёт session id (детект или назначение при запуске)
+    /// profile resolves session id (detected or assigned at launch)
     pub detects: bool,
-    /// умеет продолжить чужой разговор копией (шаблон `fork`)
+    /// can continue another conversation as a copy (`fork` template)
     pub forks: bool,
     /// offered in agent pickers (`profiles::pickable`)
     pub pickable: bool,
@@ -40,19 +40,19 @@ pub struct ProjectState {
     /// `artifacts.len()` when `artifacts_by_assign` was built: a different length means
     /// `artifacts` was written directly and the index is stale
     pub artifacts_indexed: usize,
-    /// пик памяти по заданию (КБ): максимум из stats.json и живого значения демона
+    /// peak memory per assignment (KB): max of stats.json and the live daemon value
     pub peaks: HashMap<String, u64>,
-    /// CPU (мс) завершённых запусков задания из stats.json
+    /// CPU (ms) of finished runs for the assignment from stats.json
     pub cpu_hist: HashMap<String, u64>,
-    /// место на диске по заданию (байты): логи, артефакты, статистика, JSON
+    /// disk usage per assignment (bytes): logs, artifacts, stats, JSON
     pub data_bytes: HashMap<String, u64>,
     pub profiles: Vec<ProfileInfo>,
-    /// разговоры из хранилищ агентов для этой папки, ещё не привязанные к
-    /// заданию: (профиль, сессия) — их можно открыть (resume)
+    /// conversations from agent stores for this folder not yet linked to an
+    /// assignment: (profile, session) — can be opened (resume)
     pub history: Vec<(String, protoagent_core::detect::AgentSession)>,
     /// sessions the user closed: out of every list, reopened from History
     pub closed: Vec<Assignment>,
-    /// заголовки разговоров, привязанных к заданиям: agent_session_id → title
+    /// titles of conversations linked to assignments: agent_session_id → title
     pub titles: HashMap<String, String>,
     /// user turn counts of linked conversations: agent_session_id → turns
     pub turns: HashMap<String, u32>,
@@ -175,7 +175,7 @@ impl ProjectState {
     }
 }
 
-/// Карточка проекта на Home / пункт рельса.
+/// Project card on Home / rail item.
 #[derive(Debug, Clone, Default)]
 pub struct HomeCard {
     /// the node whose daemon listed it
@@ -412,7 +412,7 @@ pub(crate) fn state_from(
     state
 }
 
-/// Разговоры агентов в этой папке, которых нет среди заданий (свежие первыми).
+/// Agent conversations in this folder not present among assignments (newest first).
 fn agent_history(
     profiles: &[protoagent_core::profiles::Profile],
     workdir: &str,
@@ -432,7 +432,7 @@ fn agent_history(
                 .into_iter()
                 .map(|s| (p.name.clone(), s))
         })
-        // профили-варианты одного агента смотрят в одно хранилище — без дублей
+        // profile variants of the same agent point to the same store — deduplicate
         .filter(|(_, s)| !linked.contains(s.id.as_str()) && seen.insert(s.id.clone()))
         .collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.1.updated));
@@ -440,7 +440,7 @@ fn agent_history(
     out
 }
 
-// ——— время ———
+// ——— time ———
 
 #[cfg(test)]
 thread_local! {

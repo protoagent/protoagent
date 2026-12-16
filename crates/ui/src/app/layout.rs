@@ -7,7 +7,7 @@ use crate::*;
 pub enum LayoutMsg {
     ToggleRail,
     ToggleInspector,
-    /// Some(true) — тянем границу левой панели, Some(false) — правой, None — отпустили
+    /// Some(true): dragging the left panel border, Some(false): the right, None: released
     PanelDrag(Option<bool>),
     /// Dragging the file browser split divider.
     /// the cursor moved while a border is dragged
@@ -20,7 +20,7 @@ pub enum LayoutMsg {
 pub struct Layout {
     pub rail_open: bool,
     pub inspector_open: bool,
-    /// ширина левой панели и идёт ли перетаскивание её границы
+    /// left panel width and whether its border is being dragged
     pub rail_w: f32,
     pub insp_w: f32,
     pub panel_drag: Option<bool>,

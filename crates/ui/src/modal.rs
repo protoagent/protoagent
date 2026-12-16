@@ -1,5 +1,5 @@
-//! Модалки (SPEC 4.6, прототип `.modal`): Pin / Delete / Budget / Init.
-//! Esc или клик мимо — закрыть.
+//! Modals (SPEC 4.6, mockup `.modal`): Pin / Delete / Budget / Init.
+//! Esc or clicking outside closes.
 
 use iced::widget::{column, container, mouse_area, opaque, row, scrollable, space, text_input};
 use iced::{Alignment, Element, Length, Padding};
@@ -29,7 +29,7 @@ pub enum Kind {
     Pin {
         project: ProjectKey,
         session: SessionKey,
-        /// куда сохранится роль (показывается пользователю)
+        /// where the role will be saved (shown to the user)
         dest: String,
     },
     Delete {
@@ -59,7 +59,7 @@ pub enum Kind {
     Init {
         project: ProjectKey,
     },
-    /// настройки запуска новых сессий claude
+    /// launch settings for new claude sessions
     Launch {
         agent: String,
     },
@@ -129,7 +129,7 @@ pub const MOVE_STEPS: [&str; 3] = [
     "Start here",
 ];
 
-/// Поля ввода модалки: имя (Pin/Init) и описание (Init).
+/// Modal input fields: name (Pin/Init) and description (Init).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fields {
     pub name: String,
@@ -160,7 +160,7 @@ fn label<'a>(s: &str) -> Element<'a, Msg> {
     t(s.to_string(), T_META, FG_2).into()
 }
 
-/// Абзац из цветных кусков с переносом по словам.
+/// Word-wrapped paragraph of colored spans.
 fn para<'a>(parts: Vec<(String, iced::Color)>) -> Element<'a, Msg> {
     let spans: Vec<iced::widget::text::Span<'a, Msg, iced::Font>> = parts
         .into_iter()

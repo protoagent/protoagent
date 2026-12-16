@@ -24,7 +24,7 @@ crossbeam-channel = "0.5"
 base64 = "0.22"
 imara-diff = "0.2"
 
-# зависимости (iced/wgpu/cosmic-text/alacritty) в debug в разы медленнее — оптимизируем их, свой код собирается быстро
+# Dependencies (iced/wgpu/cosmic-text/alacritty) are much slower in debug; optimize them while our crates compile fast.
 [profile.dev.package."*"]
 opt-level = 3
 

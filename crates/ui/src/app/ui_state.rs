@@ -133,7 +133,7 @@ impl App {
             prefs: self.prefs.clone(),
             ..self.saved.clone()
         };
-        // пока не восстановили экран — не затираем сохранённый
+        // do not overwrite the saved screen before restore completes
         if self.restore.is_some() {
             return state;
         }
@@ -145,11 +145,11 @@ impl App {
         }
     }
 
-    /// Восстановление окна из ui.json: вкладки (каждой сессии — ensure), экран.
+    /// Restores the window from ui.json: tabs (calling ensure for each session) and screen.
     pub(crate) fn restore_ui(&mut self, ui: UiState) -> Vec<Task<Msg>> {
         let mut tasks = Vec::new();
         let mut tabs = ui.tabs.clone();
-        // формат до вкладок: одна сессия на экране терминала
+        // pre-tab format: a single session on the terminal screen
         if let SavedScreen::Terminal { path, id } = &ui.screen {
             if tabs.is_empty() && !id.is_empty() {
                 tabs.push(persist::SavedTab {

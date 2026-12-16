@@ -1,4 +1,4 @@
-//! E2E: полный жизненный цикл сессии через Manager (реальный PTY).
+//! E2E: full session lifecycle through Manager (real PTY).
 
 mod common;
 
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use protoagent_daemon::log::RotatingLog;
 use protoagent_protocol::client::{AttachEvent, AttachStream, Connection};
 
-/// Копит вывод, пока не придёт событие, удовлетворяющее `want` (или 3с).
+/// Collects output until an event matching `want` arrives (or 3s elapses).
 fn pump_until(
     stream: &mut AttachStream,
     want: impl Fn(&AttachEvent) -> bool,
@@ -41,7 +41,7 @@ fn log_tail_is_newest_after_rotation() {
     }
     assert_eq!(log.tail(12), b"bbbbcccccccc");
     assert_eq!(log.total_len(), 24);
-    // новый RotatingLog поверх существующего файла видит его размер
+    // a new RotatingLog on top of an existing file sees its size
     assert_eq!(RotatingLog::new(dir.join("s"), dir).total_len(), 24);
 }
 
@@ -56,7 +56,7 @@ fn session_lifecycle_echo_input_resume() {
     let workdir = home.join("work");
     std::fs::create_dir_all(&workdir).unwrap();
 
-    // профиль-эхоагент: читает строку из stdin, отвечает
+    // echo-agent profile: reads a line from stdin, replies
     let agents_dir = workdir.join(".protoagent").join("agents.d");
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::write(
@@ -91,10 +91,10 @@ kind = "none"
 
     let session = manager.reg.get("e2e").unwrap();
 
-    // подписка на вывод
+    // subscribe to output
     let (sub_id, rx) = session.hub.subscribe();
 
-    // ввод → агент должен ответить "got:hello"
+    // input → agent should reply "got:hello"
     session
         .child
         .lock()
@@ -122,9 +122,9 @@ kind = "none"
         }
     }
     session.hub.unsubscribe(sub_id);
-    assert!(got, "эхо от агента не получено");
+    assert!(got, "echo from agent not received");
 
-    // attach через настоящий сокет: хвост → tail_end с offset = длина лога
+    // attach over a real socket: tail → tail_end with offset = log length
     common::listen(&manager, &sock);
     let mut conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", 0).unwrap();
@@ -134,7 +134,7 @@ kind = "none"
     assert!(matches!(ev, Some(AttachEvent::TailEnd { offset }) if offset == total));
     assert_eq!(stream.cursor, total);
 
-    // resize не падает
+    // resize does not panic or error
     session
         .child
         .lock()
@@ -144,7 +144,7 @@ kind = "none"
         .resize(100, 30)
         .unwrap();
 
-    // stop → stopped, быстро (раньше ждал 5с+3с: флаг done не выставлялся)
+    // stop → stopped, quickly (previously waited 5s+3s because the done flag was not set)
     let t = Instant::now();
     manager.stop("e2e").unwrap();
     assert!(
@@ -152,7 +152,7 @@ kind = "none"
         "stop: {:?}",
         t.elapsed()
     );
-    // attach-клиент получает статус (раньше событие не парсилось)
+    // attach client receives status (previously the event was not parsed)
     let (_, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::Status { .. }));
     assert!(matches!(ev, Some(AttachEvent::Status { ref status, .. }) if status == "stopped"));
     let cursor = stream.cursor;
@@ -169,18 +169,18 @@ kind = "none"
     assert!(String::from_utf8_lossy(&out).contains("got:hello"));
     drop(last);
 
-    // ноль зомби после остановки
+    // zero zombies after stop
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         !protoagent_sys::proc_info(info.pid).is_some_and(|p| p.zombie),
-        "зомби-процесс после stop"
+        "zombie process after stop"
     );
 
-    // лог сохранился
+    // log was preserved
     let tail = session.log.lock().unwrap().tail(4096);
     assert!(String::from_utf8_lossy(&tail).contains("got:hello"));
 
-    // ensure → рестарт без потери лога
+    // ensure → restart without losing log
     manager
         .ensure(
             "e2e",
@@ -195,17 +195,17 @@ kind = "none"
     let tail2 = s2.log.lock().unwrap().tail(8192);
     assert!(
         String::from_utf8_lossy(&tail2).contains("got:hello"),
-        "история пропала после рестарта"
+        "history lost after restart"
     );
 
-    // реконнект с cursor: старое не повторяется
+    // reconnect with cursor: old output is not repeated
     let mut conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", cursor).unwrap();
     let (out, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::TailEnd { .. }));
     assert!(ev.is_some());
     assert!(
         !String::from_utf8_lossy(&out).contains("got:hello"),
-        "дубль истории"
+        "duplicate history"
     );
     drop(stream);
 
@@ -214,10 +214,10 @@ kind = "none"
     assert!(manager.reg.get("e2e").is_err());
     assert!(
         !home.join("logs/e2e.log").exists() && !home.join("logs/e2e.log.deleted").exists(),
-        "лог удалён целиком"
+        "log completely deleted"
     );
 
-    // ── resume-on-start: shutdown демона → новый демон поднимает running-сессии
+    // ── resume-on-start: daemon shutdown → new daemon brings up running sessions
     let wd = workdir.to_string_lossy().to_string();
     let store = protoagent_core::store::Store::open_in(&home, &wd).unwrap();
     for id in ["keep", "user-stopped"] {
@@ -246,10 +246,10 @@ kind = "none"
         .write(b"before\n")
         .unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    // пользователь остановил сам → при следующем старте не поднимать
+    // stopped by the user → do not resume on next start
     manager.stop("user-stopped").unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    // путь SIGTERM-обработчика демона
+    // daemon SIGTERM handler path
     manager.reg.persist_now();
     manager
         .shutdown
@@ -261,14 +261,14 @@ kind = "none"
     assert_eq!(
         names,
         vec!["keep".to_string()],
-        "поднимаем только бывшие running"
+        "resume only previously running sessions"
     );
     manager2.resume_on_start(&names);
     let s = manager2.reg.get("keep").unwrap();
     assert_eq!(s.status(), protoagent_daemon::registry::Status::Running);
     assert!(
         String::from_utf8_lossy(&s.log.lock().unwrap().tail(4096)).contains("got:before"),
-        "история после resume-on-start"
+        "history after resume-on-start"
     );
     assert_ne!(
         manager2.reg.get("user-stopped").unwrap().status(),
@@ -276,7 +276,7 @@ kind = "none"
     );
     manager2.stop("keep").unwrap();
 
-    // ── discovery в демоне: id без назначения находится в фоне и пишется в задание
+    // ── discovery in daemon: unassigned id is found in background and written to assignment
     let sessions_dir = home.join("agent-store");
     std::fs::write(
         agents_dir.join("disc.toml"),
@@ -316,7 +316,7 @@ kind = "none"
     );
     manager2.stop("disc1").unwrap();
 
-    // ── fork: запуск по шаблону `fork` с id исходного разговора
+    // ── fork: launch from the `fork` template with the source conversation id
     std::fs::write(
         agents_dir.join("forky.toml"),
         "name = \"forky\"\nlaunch = \"cat\"\nfork = \"echo forked-from-{session_id}; cat\"\n[detect]\nkind = \"none\"\n",
@@ -329,13 +329,13 @@ kind = "none"
     let s = manager2.reg.get("f1").unwrap();
     assert!(
         String::from_utf8_lossy(&s.log.lock().unwrap().tail(4096)).contains("forked-from-orig-123"),
-        "fork-шаблон с id исходного разговора"
+        "fork template with source conversation id"
     );
     assert!(
         manager2
             .fork("f2", "probe", &wd, "x", BTreeMap::new())
             .is_err(),
-        "профиль без fork"
+        "profile without fork"
     );
     manager2.stop("f1").unwrap();
     let _ = home;

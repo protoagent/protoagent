@@ -43,7 +43,7 @@ its lessons wait for a human merge but already apply.
    if it exists, else from `origin/main`), push, and keep **one** open PR for it
    (`gh pr list --head skill/pr-merger-lessons`; create it if missing). Never mix skill edits into a fix PR.
 3. A lesson for the whole project → a CLAUDE.md "Engineering lessons" line in that same PR.
-4. End the final message with a line `Рефлексия: <the lesson, or "нового урока нет" and why>`.
+4. End the final message with a line `Reflection: <the lesson, or "no new lesson" and why>`.
    A Stop hook checks this line.
 
 ## Lessons

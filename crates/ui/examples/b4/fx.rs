@@ -123,11 +123,11 @@ pub fn projects() -> Vec<Project> {
     ]
 }
 
-const Q_CC: &str = "<g>● Update(crates/ui/src/views.rs)</g>\n  ⎿  Updated <b>crates/ui/src/views.rs</b> with 42 additions and 9 removals\n\n● Теперь прогоню тесты и clippy по UI.\n\n<q><b>Bash command</b>\n\n  <c>cargo clippy -p protoagent-ui --all-targets -- -D warnings</c>\n  Lint the UI crate\n\n<b>Do you want to proceed?</b>\n<s>❯ 1. Yes</s>\n  2. Yes, and don't ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</q>";
-const Q_WT: &str = "● Тест удаления грязного worktree проходит. Остался вопрос по поведению.\n\n<q>  Если в ветке задания есть коммиты, которых нет на remote,\n  сейчас worktree <b>остаётся</b> на диске. Варианты:\n\n  <b>A.</b> оставить как есть и писать причину в лог\n  <b>B.</b> спрашивать пользователя в UI перед удалением\n  <b>C.</b> пушить ветку и удалять worktree</q>";
-const Q_MG: &str = "<g>● Write(migrations/0042_events_v2.sql)</g>\n  ⎿  Wrote 64 lines\n\n● Миграция готова. Для проверки нужно применить её к dev-базе.\n\n<q><b>Bash command</b>\n\n  <c>psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</c>\n  Apply migration to the dev database\n\n<b>Do you want to proceed?</b>\n<s>❯ 1. Yes</s>\n  2. Yes, and don't ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</q>";
+const Q_CC: &str = "<g>● Update(crates/ui/src/views.rs)</g>\n  ⎿  Updated <b>crates/ui/src/views.rs</b> with 42 additions and 9 removals\n\n● Now I'll run the UI tests and clippy.\n\n<q><b>Bash command</b>\n\n  <c>cargo clippy -p protoagent-ui --all-targets -- -D warnings</c>\n  Lint the UI crate\n\n<b>Do you want to proceed?</b>\n<s>❯ 1. Yes</s>\n  2. Yes, and don't ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</q>";
+const Q_WT: &str = "● Dirty worktree removal test passes. One behavior question remains.\n\n<q>  If the assignment branch has commits not on the remote,\n  currently the worktree <b>stays</b> on disk. Options:\n\n  <b>A.</b> keep it as is and log the reason\n  <b>B.</b> ask the user in the UI before deleting\n  <b>C.</b> push the branch and delete the worktree</q>";
+const Q_MG: &str = "<g>● Write(migrations/0042_events_v2.sql)</g>\n  ⎿  Wrote 64 lines\n\n● Migration is ready. To verify it, I need to apply it to the dev database.\n\n<q><b>Bash command</b>\n\n  <c>psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</c>\n  Apply migration to the dev database\n\n<b>Do you want to proceed?</b>\n<s>❯ 1. Yes</s>\n  2. Yes, and don't ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</q>";
 const T_SSH: &str = "$ ssh-add ~/.ssh/id_ed25519\n<b>Could not open a connection to your authentication agent.</b>\n$ eval $(ssh-agent -s)\n<b>ssh-agent: /run/user/1000/ssh-agent.sock: Permission denied</b>";
-pub const T_RC: &str = "<g>● Read(crates/daemon/src/registry.rs)</g>\n  ⎿  Read 412 lines\n\n● Счётчики CPU берутся из cgroup <c>cpu.stat</c>, добавлю\n  накопление по запускам в stats.json.\n\n<g>● Update(crates/core/src/stats.rs)</g>\n  ⎿  Updated with 58 additions and 3 removals\n\n<o>✻ Brewing… (1m 12s · ↓ 2.1k tokens)</o>";
+pub const T_RC: &str = "<g>● Read(crates/daemon/src/registry.rs)</g>\n  ⎿  Read 412 lines\n\n● CPU counters come from cgroup <c>cpu.stat</c>; I'll add\n  per-run accumulation in stats.json.\n\n<g>● Update(crates/core/src/stats.rs)</g>\n  ⎿  Updated with 58 additions and 3 removals\n\n<o>✻ Brewing… (1m 12s · ↓ 2.1k tokens)</o>";
 
 pub fn sessions() -> Vec<Session> {
     let base = Session {
@@ -152,7 +152,7 @@ pub fn sessions() -> Vec<Session> {
     vec![
         Session {
             id: "cc",
-            name: "Командный центр для терминала",
+            name: "Terminal command center",
             st: St::Waiting,
             age: "2m",
             why: "Wants to run cargo clippy -p protoagent-ui",
@@ -171,10 +171,10 @@ pub fn sessions() -> Vec<Session> {
         },
         Session {
             id: "wt",
-            name: "Тесты для worktree",
+            name: "Worktree tests",
             st: St::Waiting,
             age: "6m",
-            why: "Какой вариант выбрать? A / B / C",
+            why: "Which option to choose? A / B / C",
             branch: "pa/worktree-tests",
             ram: "410 MB",
             term: Q_WT,
@@ -183,7 +183,7 @@ pub fn sessions() -> Vec<Session> {
         },
         Session {
             id: "rc",
-            name: "Отслеживание затрат ресурсов",
+            name: "Resource cost tracking",
             st: St::Running,
             age: "12m",
             why: "Edit crates/core/src/stats.rs",
@@ -196,7 +196,7 @@ pub fn sessions() -> Vec<Session> {
         },
         Session {
             id: "wp",
-            name: "Задержка при наборе в Warp",
+            name: "Typing latency in Warp",
             st: St::Ready,
             age: "1h",
             why: "PR #47 review required",
@@ -217,7 +217,7 @@ pub fn sessions() -> Vec<Session> {
         },
         Session {
             id: "ap",
-            name: "Запуск приложения",
+            name: "App launch",
             st: St::Done,
             age: "3h",
             why: "No changes",
@@ -228,7 +228,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "mg",
             pid: "meta",
-            name: "Миграция схемы событий",
+            name: "Event schema migration",
             st: St::Waiting,
             age: "1m",
             why: "Wants to run psql -f migrations/0042_events_v2.sql",
@@ -246,7 +246,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "au",
             pid: "meta",
-            name: "Аудит PR команды",
+            name: "Team PR audit",
             st: St::Running,
             age: "8m",
             why: "Reviewing cancore/web#819",
@@ -260,7 +260,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "idx",
             pid: "meta",
-            name: "Индексы для отчётов",
+            name: "Report indexes",
             st: St::Running,
             age: "4m",
             why: "Bash cargo test -p reports",
@@ -273,7 +273,7 @@ pub fn sessions() -> Vec<Session> {
         Session {
             id: "ssh",
             pid: "general",
-            name: "Почему не стартует ssh-agent",
+            name: "Why ssh-agent fails to start",
             st: St::Error,
             age: "40s",
             why: "Exited with code 1 after 40s",
@@ -484,28 +484,28 @@ pub fn reviewed() -> Vec<Reviewed> {
 pub const HIST: &[(&str, &str, &str, &str, bool)] = &[
     (
         "claude",
-        "Задержка при наборе текста в Warp",
+        "Typing latency in Warp",
         "7e5555eb-651b",
         "live",
         false,
     ),
     (
         "claude",
-        "Задержка при наборе · fork",
+        "Typing latency · fork",
         "49ebcef2-7fdd",
         "yesterday",
         true,
     ),
     (
         "claude",
-        "Конфликт в PR protoagent #6",
+        "Merge conflict in protoagent PR #6",
         "12e6243b-fd43",
         "yesterday",
         false,
     ),
     (
         "claude",
-        "Дублирование сессий при спаме",
+        "Duplicate sessions on spam",
         "55bcb339-73f4",
         "2 days ago",
         false,
@@ -519,7 +519,7 @@ pub const HIST: &[(&str, &str, &str, &str, bool)] = &[
     ),
     (
         "claude",
-        "Замена видеокарты на RTX 3090",
+        "GPU upgrade to RTX 3090",
         "6aef6230-5acc",
         "4 days ago",
         false,
@@ -528,12 +528,12 @@ pub const HIST: &[(&str, &str, &str, &str, bool)] = &[
 
 /// (name, agent, prompt, starred, live session)
 pub const ROLES: &[(&str, &str, &str, bool, Option<&str>)] = &[
-    ("Test writer", "claude", "Покрывай тестами изменения в текущей ветке. Сначала интеграционные тесты демона, затем юнит-тесты.", true, Some("wt")),
-    ("Resource tracker", "claude", "Следи за затратами CPU/RAM сессий, собирай статистику по запускам в stats.json и предлагай лимиты.", true, Some("rc")),
-    ("PR reviewer", "claude", "Проверь открытые PR проекта: корректность, тесты, CLAUDE.md. Оставляй ревью через gh pr review, не мержи.", true, None),
-    ("Release manager", "claude", "Собери changelog с прошлого тега, проверь CI на main, подготовь тег и черновик релиза.", true, None),
-    ("Refactor: UI", "claude", "Дроби большие функции в crates/ui, логику не меняй. Один PR на домен.", false, None),
-    ("Docs keeper", "opencode", "Синхронизируй docs/components с кодом после каждого мержа в main.", false, None),
+    ("Test writer", "claude", "Cover changes on the current branch with tests. Daemon integration tests first, then unit tests.", true, Some("wt")),
+    ("Resource tracker", "claude", "Track session CPU/RAM usage, collect per-run stats in stats.json, and suggest limits.", true, Some("rc")),
+    ("PR reviewer", "claude", "Review open project PRs for correctness, tests, and CLAUDE.md. Leave feedback via gh pr review; do not merge.", true, None),
+    ("Release manager", "claude", "Collect the changelog since the last tag, verify CI on main, and prepare the tag and draft release.", true, None),
+    ("Refactor: UI", "claude", "Split large functions in crates/ui without changing logic. One PR per domain.", false, None),
+    ("Docs keeper", "opencode", "Sync docs/components with the code after each merge into main.", false, None),
 ];
 
 /// keymap: every hint is rendered from this table (SYSTEM.md § 8)

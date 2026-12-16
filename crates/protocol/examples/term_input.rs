@@ -1,5 +1,5 @@
-//! Ввод в PTY сессии демона: `cargo run --release -p protoagent-protocol --example term_input -- <сессия> <текст>`.
-//! Для стенда замеров рендера (docs/components/terminal-render.md, фаза 0); `\n` в тексте — Enter.
+//! Send input to a daemon session PTY: `cargo run --release -p protoagent-protocol --example term_input -- <session> <text>`.
+//! Used by the render benchmark harness (docs/components/terminal-render.md, phase 0); `\n` in text sends Enter.
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(name), Some(text)) = (args.next(), args.next()) else {

@@ -1,11 +1,11 @@
 //! Live conversations: scanning the process table for running agent sessions and their host app.
 
-/// id разговора → где он открыт («Warp», «VS Code», «protoagent», …).
-/// Claude передаёт `CLAUDE_CODE_SESSION_ID` своим дочерним процессам (хуки,
-/// MCP-серверы живут всю сессию), `agy` — `ANTIGRAVITY_CONVERSATION_ID`;
-/// продолженные разговоры видны и в аргументах (`--resume <id>`, `--session-id <id>`,
+/// Conversation id -> where it is open ("Warp", "VS Code", "protoagent", …).
+/// Claude passes `CLAUDE_CODE_SESSION_ID` to its child processes (hooks and
+/// MCP servers live for the whole session), `agy` passes `ANTIGRAVITY_CONVERSATION_ID`;
+/// resumed conversations are also visible in arguments (`--resume <id>`, `--session-id <id>`,
 /// `--conversation <id>`, opencode `-s/--session <id>`).
-/// Кэш на 2 с: UI спрашивает при каждом обновлении.
+/// Cached for 2 s: UI polls on every refresh.
 pub fn live_sessions() -> std::collections::HashMap<String, String> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -60,7 +60,7 @@ fn cached_ids(
 /// `ANTIGRAVITY_CONVERSATION_ID`.
 fn session_ids(pid: i32) -> Vec<String> {
     let mut ids = Vec::new();
-    // аргументы агента
+    // agent arguments
     if let Some(args) = protoagent_sys::args(pid) {
         let prog = args
             .first()
@@ -80,7 +80,7 @@ fn session_ids(pid: i32) -> Vec<String> {
             }
         }
     }
-    // дочерние процессы агентов: id сессии в окружении
+    // agent child processes: session id in environment
     let env = protoagent_sys::env(pid).unwrap_or_default();
     for prefix in ["CLAUDE_CODE_SESSION_ID=", "ANTIGRAVITY_CONVERSATION_ID="] {
         if let Some(id) = env.iter().find_map(|kv| kv.strip_prefix(prefix)) {
@@ -100,11 +100,11 @@ fn scan_live_with(
     let me = std::process::id() as i32;
     for pid in pids {
         if pid == me {
-            continue; // сам читатель (UI/CLI) мог унаследовать id — он не владелец
+            continue; // the reader itself (UI/CLI) may have inherited the id — it is not the owner
         }
         for id in ids_of(pid) {
-            // узнаваемое приложение важнее «another terminal» (процесс мог унаследовать
-            // id и отвязаться от дерева — например, окно, запущенное из сессии claude)
+            // a recognizable app takes priority over "another terminal" (a process could inherit
+            // the id and detach from the tree — e.g. a window launched from a claude session)
             if out.get(&id).is_none_or(|h| h == "another terminal") {
                 // host is not cached: an ancestor can exit and the process gets re-parented
                 out.insert(id, host_of(pid));
@@ -131,7 +131,7 @@ fn mac_app(exe: &std::path::Path) -> Option<String> {
     )
 }
 
-/// Приложение, в котором работает процесс: первый узнаваемый предок.
+/// App the process runs in: first recognizable ancestor.
 fn host_of(pid: i32) -> String {
     let mut p = pid;
     for _ in 0..24 {

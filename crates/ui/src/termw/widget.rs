@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Ссылки в строке: (начало, конец) в байтах; хвостовая пунктуация отрезается.
+/// Links in a line: byte (start, end) offsets; trailing punctuation is trimmed.
 pub fn url_spans(s: &str) -> Vec<(usize, usize)> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re =
@@ -17,7 +17,7 @@ pub fn url_spans(s: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Кодирование событий мыши для TUI (xterm): SGR `CSI < b;x;y M/m` или X10.
+/// Encode mouse events for a TUI (xterm): SGR `CSI < b;x;y M/m` or X10.
 pub fn mouse_report(
     mode: TermMode,
     button: u8,
@@ -40,26 +40,26 @@ pub fn mouse_report(
     if mode.contains(TermMode::SGR_MOUSE) {
         format!("\x1b[<{b};{x};{y}{}", if pressed { 'M' } else { 'm' }).into_bytes()
     } else {
-        // X10/normal: отпускание = кнопка 3; координаты ограничены 223
+        // X10/normal: release = button 3; coordinates are clamped to 223
         let b = if pressed { b } else { 3 + (b & !3) };
         let enc = |v: usize| (32 + v.min(223)) as u8;
         vec![0x1b, b'[', b'M', 32 + b, enc(x), enc(y)]
     }
 }
 
-// ——— виджет ———
+// ——— widget ———
 
 #[derive(Debug, Clone)]
 pub enum TermWidgetMsg {
-    /// клик в панель — она становится активной
+    /// click inside the pane — makes it active
     Focus,
-    /// нажатие кнопки мыши для TUI в `MOUSE_MODE` (также фокусирует панель)
+    /// mouse button press for a TUI in `MOUSE_MODE` (also focuses the pane)
     MousePress(Vec<u8>),
-    /// байты для PTY (движение/отпускание мыши для TUI, скролл)
+    /// raw bytes for the PTY (TUI mouse motion/release, scroll)
     Input(Vec<u8>),
-    /// Ctrl+клик по ссылке
+    /// Ctrl+click on a link
     OpenUrl(String),
-    /// выделение/скролл изменили картинку — нужна перерисовка
+    /// selection or scroll changed the view — redraw needed
     Changed,
     /// a mouse selection ended with this text: it goes to the clipboard
     Selected(String),
@@ -68,7 +68,7 @@ pub enum TermWidgetMsg {
 #[derive(Clone)]
 pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
-    /// строк за щелчок колеса с Ctrl
+    /// lines per wheel notch when Ctrl is held
     pub ctrl_scroll: u32,
     /// Held for a link click, its hover and the `ctrl_scroll` wheel step: Ctrl on Linux,
     /// Cmd on a Mac (the key preset's)
@@ -93,7 +93,7 @@ pub struct WidgetState {
     /// content generation of the last draw: frames with new content feed the profiler
     drawn_gen: Cell<u64>,
     selecting: bool,
-    /// кнопка, зажатая в режиме мыши TUI (для drag-отчётов)
+    /// button currently held in TUI mouse mode (for drag reports)
     reporting: Option<u8>,
     last_click: Option<(Instant, usize, usize, u8)>,
     /// the selection's end at the last move: moves within one cell change nothing
@@ -124,7 +124,7 @@ impl Default for WidgetState {
     }
 }
 
-/// Позиция курсора мыши → (колонка, строка вьюпорта, сторона ячейки).
+/// Mouse cursor position → (column, viewport row, cell side).
 pub(super) fn cell_at(p: Point, s: &TermShared) -> (usize, usize, Side) {
     let fx = ((p.x - PAD_X) / cell_w()).max(0.0);
     let col = (fx as usize).min(s.dim.cols.saturating_sub(1));
@@ -186,7 +186,7 @@ impl TerminalWidget {
         }
         let mut s = self.shared.lock().unwrap();
         let mode = s.mode();
-        // мышь TUI (claude/opencode включают режим) — Shift оставляет выделение нам
+        // TUI mouse mode (enabled by claude/opencode) — Shift keeps selection for us
         let app_mouse = mode.intersects(TermMode::MOUSE_MODE) && !st.mods.shift();
 
         let (status, m) = match ev {
@@ -267,7 +267,7 @@ impl TerminalWidget {
         if btn != Button::Left {
             return (Status::Captured, Some(TermWidgetMsg::Focus));
         }
-        // двойной клик — слово, тройной — строка (alacritty: Semantic/Lines)
+        // double-click selects a word, triple-click selects a line (alacritty: Semantic/Lines)
         let clicks = match st.last_click {
             Some((t, c, r, n))
                 if t.elapsed() < Duration::from_millis(400) && c == col && r == row =>
@@ -320,7 +320,7 @@ impl TerminalWidget {
                 return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
             }
         }
-        // подсветка ссылки под курсором при зажатом Ctrl
+        // highlight the link under the cursor while Ctrl is held
         let link = if st.mods.contains(self.mouse_mods) {
             // within one cell the link is the same: `link_at` builds strings and runs
             // a regex
@@ -361,7 +361,7 @@ impl TerminalWidget {
             return (Status::Captured, None);
         }
         let (col, row, _) = cell_at(p, s);
-        // Ctrl: заданное в настройках число строк за щелчок
+        // Ctrl: configured number of lines per wheel notch
         let ctrl = st
             .mods
             .contains(self.mouse_mods)
@@ -369,14 +369,14 @@ impl TerminalWidget {
         if app_mouse {
             let code = if lines > 0 { 64 } else { 65 };
             let n = ctrl.map_or(lines.unsigned_abs().min(5), |c| c.unsigned_abs());
-            // Ctrl — наш шаг, не модификатор для TUI: Ctrl+колесо Claude Code не прокручивает
+            // Ctrl controls our scroll step, not a TUI modifier: Claude Code ignores Ctrl+wheel
             let mods = st.mods.difference(self.mouse_mods);
             let bytes: Vec<u8> = (0..n)
                 .flat_map(|_| mouse_report(mode, code, col, row, true, mods))
                 .collect();
             return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
         }
-        // alternate screen без мыши (less, man): колесо = стрелки
+        // alternate screen without mouse mode (less, man): map wheel to arrow keys
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             let app = mode.contains(TermMode::APP_CURSOR);
             let key: &[u8] = match (lines > 0, app) {
@@ -506,7 +506,7 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
 
 pub(super) fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
     let display_offset = s.term.grid().display_offset() as i32;
-    // ссылка под курсором (Ctrl): подчёркивание
+    // link under cursor (Ctrl): underline
     if let Some(l) = &s.hover_link {
         for &(row, start, end) in &l.segments {
             let Some(row) = row.checked_sub(s.crop()) else {
@@ -523,7 +523,7 @@ pub(super) fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size
         }
     }
 
-    // скроллбар истории: виден, когда прокручено вверх
+    // scrollback scrollbar: visible when scrolled up
     let history = s.term.grid().history_size();
     if display_offset > 0 && history > 0 {
         let total = (history + s.rows()) as f32;

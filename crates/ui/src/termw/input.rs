@@ -151,7 +151,7 @@ pub fn key_to_input(
     Some(out)
 }
 
-/// Вставка в PTY: bracketed paste, если TUI его включил (многострочное не исполнится построчно).
+/// Paste into the PTY: uses bracketed paste when the TUI enables it (prevents multiline text from running line by line).
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return text.replace('\n', "\r").into_bytes();

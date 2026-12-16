@@ -331,7 +331,7 @@ fn xterm_256_palette() {
 fn links_in_row_map_to_columns() {
     let mut t = TermShared::new(80, 5);
     t.feed("см. https://github.com/o/r/pull/7, ок".as_bytes());
-    let l = t.link_at(0, 10).expect("ссылка под колонкой 10");
+    let l = t.link_at(0, 10).expect("link under column 10");
     assert_eq!(l.url, "https://github.com/o/r/pull/7");
     assert_eq!(l.segments, vec![(0, 4, 4 + l.url.len())]);
     assert!(t.link_at(0, 1).is_none());
@@ -339,10 +339,10 @@ fn links_in_row_map_to_columns() {
 
 #[test]
 fn wrapped_link_is_whole() {
-    // 20 колонок: ссылка переносится на вторую строку
+    // 20 columns: link wraps onto the second line
     let mut t = TermShared::new(20, 5);
     t.feed(b"go https://example.com/a/very/long ok");
-    let l = t.link_at(1, 2).expect("клик по второй половине");
+    let l = t.link_at(1, 2).expect("click on second half");
     assert_eq!(l.url, "https://example.com/a/very/long");
     assert_eq!(l.segments.len(), 2);
     assert_eq!(t.link_at(0, 5).map(|l| l.url), Some(l.url));

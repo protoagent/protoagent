@@ -187,7 +187,7 @@ impl App {
                 self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::Split(axis) => {
-                // как в Warp: сплит = новый терминал рядом (тот же агент и проект)
+                // like Warp: split = new terminal beside it (same agent and project)
                 let Some(t) = self.ws.focused() else {
                     return Task::done(self.new_terminal_msg());
                 };
@@ -222,7 +222,7 @@ impl App {
         }
     }
 
-    /// После закрытия панели/вкладки: терминалов не осталось — к проекту.
+    /// After closing a pane/tab: if no terminals remain, return to the project screen.
     pub(crate) fn after_close(&mut self) -> Task<Msg> {
         if self.ws.is_empty() && self.screen == Screen::Terminal {
             self.screen = match self.selected.as_ref() {

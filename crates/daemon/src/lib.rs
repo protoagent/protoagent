@@ -17,7 +17,7 @@ pub mod server;
 pub mod summarizer;
 pub mod turn;
 
-/// Запуск демона (используется бинарем protoagentd и автостартом клиентов).
+/// Starts the daemon (used by the protoagentd binary and client autostart).
 pub fn run_daemon() -> anyhow::Result<()> {
     server::run()
 }

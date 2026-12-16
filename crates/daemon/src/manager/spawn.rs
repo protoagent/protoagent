@@ -69,7 +69,7 @@ impl Manager {
             self.reg.home.to_string_lossy().into_owned(),
         );
 
-        // id неизвестен и профиль его не назначает (opencode) — снимок до запуска
+        // id is unknown and the profile does not assign it (opencode) — snapshot before launch
         let discover_from = session_id
             .is_empty()
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
@@ -182,9 +182,9 @@ impl Manager {
         Ok(session.snapshot())
     }
 
-    /// Discovery session id в фоне (для всех клиентов и для resume-on-start).
-    /// Агент может завести сессию только после первого запроса — ждём до 10 мин.
-    /// Найденный id → в сессию (sessions.json) и в файл задания.
+    /// Background session id discovery (for all clients and for resume-on-start).
+    /// An agent may create the session only after the first request — wait up to 10 min.
+    /// Found id → written to the session (sessions.json) and to the assignment file.
     pub(super) fn spawn_discovery(
         &self,
         session: &Arc<Session>,
@@ -203,8 +203,8 @@ impl Manager {
                 let deadline = std::time::Instant::now() + Duration::from_secs(600);
                 let store = protoagent_core::store::Store::open_in(&reg.home, &workdir).ok();
                 let mut marker = marker;
-                // новый файл может оказаться разговором параллельного запуска —
-                // такой id пропускаем и ищем дальше
+                // a new file might belong to a concurrent launch's conversation —
+                // skip that id and keep looking
                 let sid = loop {
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
                     let Ok(sid) = protoagent_core::detect::discover_until(
@@ -236,7 +236,7 @@ impl Manager {
                     }
                     marker.known.push(sid);
                 };
-                // сессию за это время могли пересоздать (ensure) — пишем в актуальную
+                // the session might have been recreated in the meantime (ensure) — write to the current one
                 if let Ok(cur) = reg.get(&session.name) {
                     let mut info = cur.info.lock().unwrap();
                     if info.agent_session_id.is_empty() {
@@ -279,7 +279,7 @@ fn build_command(
         "invalid Codex session id: {session_id:?}"
     );
     let (session_id, mut cmdline, fresh) = match fork_from {
-        // форк: новый id даст агент, его найдёт discovery
+        // fork: the agent assigns a new id, and discovery finds it
         Some(from) => {
             let mut cmd = profile.fork_cmd(from).ok_or_else(|| {
                 anyhow::anyhow!("profile \"{}\" cannot fork sessions", profile.name)
@@ -303,8 +303,8 @@ fn build_command(
                 "" => profile.preassigned_id().unwrap_or_default(),
                 sid => sid.to_string(),
             };
-            // resume только если агент успел сохранить сессию: назначенный заранее
-            // id без единого сообщения ещё не существует → обычный launch с тем же id
+            // resume only if the agent already saved the session: a pre-assigned id
+            // with no messages yet does not exist yet → plain launch with the same id
             let resume = !sid.is_empty() && session_exists(&sid);
             let cmd = if resume {
                 profile.resume_cmd(&sid)
@@ -323,14 +323,14 @@ fn build_command(
         cmdline += " ";
         cmdline += arg;
     }
-    // настройки запуска из задания (модель, effort, prompt) — до обёртки бюджетов
+    // launch settings from the assignment (model, effort, prompt) — before budget wrapping
     if let Some(a) = assignment {
         cmdline += &a.cmd_suffix(fresh && headless.is_none());
     }
     let first_input = headless
         .filter(|a| fresh && !a.prompt.trim().is_empty())
         .map(|a| kind.headless_user_message(&a.prompt));
-    // бюджеты профиля (4.5.2): обёртка systemd-run/prlimit
+    // profile budgets (4.5.2): systemd-run/prlimit wrapper
     cmdline =
         protoagent_core::budgets::wrap_command(&cmdline, &session_budgets(profile, assignment));
     Ok((session_id, cmdline, first_input))

@@ -1,4 +1,4 @@
-//! Fleet components (docs/ui/FLEET-DESIGN.md § Компоненты): NodeHeader, Gauge, Step, Where,
+//! Fleet components (docs/ui/FLEET-DESIGN.md § Components): NodeHeader, Gauge, Step, Where,
 //! Toast. B4 tokens only; node marks come from `state::node_mark`.
 
 use super::primitives::{area, boxed, surface};

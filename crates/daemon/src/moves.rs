@@ -1,4 +1,4 @@
-//! Moving a session to another node (docs/components/fleet.md, "Перенос сессии"). The source
+//! Moving a session to another node (docs/components/fleet.md, "Moving a session"). The source
 //! packs it under `<home>/moves/<token>`, the client copies the files into the target's
 //! package folder (`MoveRead` / `MoveWrite`), and the target unpacks and starts it. Daemons
 //! never talk to each other.

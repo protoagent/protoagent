@@ -53,7 +53,7 @@ pub const INSPECTOR_W: f32 = 310.0;
 
 type El<'a> = Element<'a, Msg>;
 
-// ═══ каркас ═══
+// ═══ shell ═══
 
 pub fn shell(app: &App) -> El<'_> {
     let center: El = match &app.screen {
@@ -74,7 +74,7 @@ pub fn shell(app: &App) -> El<'_> {
     let mut main = Row::new().height(Length::Fill);
     if app.layout.rail_open {
         main = main.push(rail(app));
-        // граница-ручка: курсор «↔», тянется мышью
+        // resize handle: "↔" cursor, dragged with mouse
         main = main.push(drag_handle(true));
     }
     // the first slot stays when empty: the banner must not shift `center` in the widget tree
@@ -143,7 +143,7 @@ pub fn shell(app: &App) -> El<'_> {
         )
         .padding(Padding::ZERO.right(theme::SP2).bottom(theme::SP2)),
     );
-    // обёртка постоянна (дерево виджетов не меняется); движение слушаем только во время перетаскивания
+    // wrapper stays mounted so the widget tree doesn't change; listen for moves only while dragging
     let mut main =
         iced::widget::mouse_area(main).on_release(Msg::Layout(LayoutMsg::PanelDrag(None)));
     if app.layout.panel_drag.is_some() {
@@ -191,7 +191,7 @@ pub fn pr_order(s: protoagent_ui_lib::model::PrState) -> usize {
         .unwrap_or(9)
 }
 
-/// Граница боковой панели (`left` — левой): курсор «↔», тянется мышью.
+/// Sidebar border (`left` for the left rail): "↔" cursor, dragged with mouse.
 fn drag_handle<'a>(left: bool) -> El<'a> {
     iced::widget::mouse_area(
         container(components::vline())

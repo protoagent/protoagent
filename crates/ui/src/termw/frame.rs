@@ -151,7 +151,7 @@ fn named_color(n: NamedColor, is_fg: bool) -> Color {
             }
         }
         Cursor => FG,
-        // 0–7 обычные, 8–15 яркие — та же таблица, что и для индексов
+        // 0–7 normal, 8–15 bright — same table as indexed colors
         Black => ANSI[0],
         Red => ANSI[1],
         Green => ANSI[2],

@@ -22,13 +22,13 @@ pub struct Assignment {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_opened_at: String,
-    /// Ad-hoc сессия: без роли, авто-имя <agent>-xxxx; пинится в роль.
+    /// Ad-hoc session: no role, auto-name <agent>-xxxx; pins into a role.
     #[serde(default, skip_serializing_if = "is_false")]
     pub adhoc: bool,
-    /// доп. аргументы агента (модель, effort, bypass) — к каждому запуску и resume
+    /// extra agent args (model, effort, bypass) — appended to every launch and resume
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// начальный контекст: позиционный prompt, только при первом запуске
+    /// initial context: positional prompt, first launch only
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
     /// git worktree the agent runs in; empty: it runs in `workdir`. `workdir` stays the
@@ -143,8 +143,8 @@ impl AssignmentStatus {
 }
 
 impl Assignment {
-    /// Статус для показа: демон — источник правды о процессе. Демон сессию не
-    /// знает → она не запущена, даже если в файле осталось "running".
+    /// Status for display: the daemon is the source of truth for the process. If the daemon
+    /// does not know the session -> it is not running, even if the file still says "running".
     pub fn effective_status(&self, daemon: &[protoagent_protocol::SessionInfo]) -> String {
         match daemon.iter().find(|i| i.name == self.id) {
             Some(i) => i.status.as_str().into(),
@@ -158,7 +158,7 @@ impl Assignment {
     }
 }
 
-/// UUID v4 (для профилей, назначающих session id сами, напр. claude --session-id).
+/// UUID v4 (for profiles that assign session id themselves, e.g. `claude --session-id`).
 pub fn new_uuid() -> String {
     let mut b = random_bytes::<16>().unwrap_or_else(|| {
         let t = std::time::SystemTime::now()
@@ -255,7 +255,7 @@ impl Store {
                 }
             }
         }
-        // по созданию, не по обновлению — иначе список прыгает при каждой активности
+        // by creation time, not update time — otherwise the list jumps on every activity
         out.sort_by(|x, y| (&y.created_at, &y.id).cmp(&(&x.created_at, &x.id)));
         // then the manual order; ids not in it (new ones) go first, newest first
         let order = self.order();
@@ -303,8 +303,8 @@ impl Store {
             .any(|a| a.name == name)
     }
 
-    /// Все данные задания на диске: JSON, артефакты, статистика, история вывода.
-    /// Один список и для размера в дашборде, и для удаления — не разойдутся.
+    /// All assignment data on disk: JSON, artifacts, stats, output history.
+    /// Shared list for both dashboard size reporting and deletion so they stay in sync.
     pub fn data_files(&self, id: &str) -> Vec<PathBuf> {
         let mut v = vec![
             self.path(id),
@@ -320,7 +320,7 @@ impl Store {
         v
     }
 
-    /// Сколько задание занимает на диске (байты).
+    /// Disk usage of the assignment (bytes).
     pub fn data_bytes(&self, id: &str) -> u64 {
         self.data_files(id)
             .iter()
@@ -329,8 +329,8 @@ impl Store {
             .sum()
     }
 
-    /// Удаление задания со всеми его данными, включая логи (на случай, если демон
-    /// недоступен и сам их не стёр). Разговор в хранилище самого агента не трогается.
+    /// Delete the assignment and all its data, including logs (in case the daemon is
+    /// unreachable and did not remove them itself). The conversation in the agent's own store is untouched.
     pub fn delete(&self, key: &str) -> Result<Assignment> {
         let a = self.get(key)?;
         std::fs::remove_file(self.path(&a.id))?;
@@ -453,10 +453,10 @@ pub struct Recent {
     pub projects: Vec<RecentEntry>,
 }
 
-/// Псевдо-проект General: `~/.protoagent/general/` (SPEC 3.2).
-/// General — домашняя папка: агенты запускаются в `~`, видна их история оттуда.
-/// Его `.protoagent/` совпадает с домом protoagent (задания — в `~/.protoagent/assignments`).
-/// Нестандартный PROTOAGENT_HOME (тесты, второй дом) — прежнее место, `$HOME` не трогаем.
+/// General pseudo-project: `~/.protoagent/general/` (SPEC 3.2).
+/// General is the home folder: agents run in `~`, and their history there is visible.
+/// Its `.protoagent/` coincides with protoagent home (assignments live in `~/.protoagent/assignments`).
+/// For a custom PROTOAGENT_HOME (tests, second home) — keep the old location and leave `$HOME` alone.
 pub fn general_dir(home: &Path) -> PathBuf {
     match std::env::var("HOME") {
         Ok(h) if !h.is_empty() && Path::new(&h).join(".protoagent") == home => PathBuf::from(h),
@@ -473,7 +473,7 @@ pub fn general_store(home: &Path) -> Result<Store> {
     Store::open_in(home, &dir.to_string_lossy())
 }
 
-/// Предложение бюджета по пику (p95-подобный запас).
+/// Budget suggestion from peak usage (p95-like headroom).
 #[allow(clippy::manual_div_ceil)]
 pub fn suggest_budget(peak_mb: u64) -> (String, String) {
     let step = 256u64;

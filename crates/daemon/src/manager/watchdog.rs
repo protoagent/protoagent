@@ -7,8 +7,8 @@ use protoagent_core::stats::LoopScan;
 use std::sync::atomic::AtomicU64;
 
 impl Manager {
-    /// Reaper: subreaper + waitpid(-1) — дети-агенты и внуки агентов.
-    /// Блокирующий: спит, пока кто-то не завершится (опрос будил демон 50 раз/с впустую).
+    /// Reaper: subreaper + waitpid(-1) — agent children and grandchildren.
+    /// Blocking: sleeps until a child exits (polling used to wake the daemon 50 times/sec in vain).
     /// One thread per process, whatever the number of Managers: a wait on any child takes
     /// the children of all of them, so each exit goes to every registered registry (the one
     /// whose session it was finds its pid; the others keep an unused code until pruning).
@@ -33,7 +33,7 @@ impl Manager {
                                 _ => None,
                             },
                             Ok(None) => None,
-                            // детей нет — ждать нечего; waitpid вернётся сразу, поэтому спим.
+                            // no children — nothing to wait for; waitpid would return immediately, so sleep.
                             // 500 ms < the reader's 1500 ms wait for the code (`Registry::wait_exit`)
                             Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                                 std::thread::sleep(Duration::from_millis(500));
@@ -70,7 +70,7 @@ impl Manager {
         });
     }
 
-    /// Watchdog: пики памяти, prune exits.
+    /// Watchdog: memory peaks, prune exits.
     pub(super) fn spawn_watchdog(&self) {
         let reg = self.reg.clone();
         std::thread::Builder::new()
@@ -87,8 +87,8 @@ impl Manager {
                     let mut any_running = false;
                     let mut badge_changed = false;
                     {
-                        // дерево процессов сессии, а не только `sh -c` (агент — его ребёнок);
-                        // обход всех процессов (~100 мс/с при сотнях) — только для сессий без scope
+                        // the session's process tree, not just `sh -c` (the agent is its child);
+                        // walking all processes (~100 ms/s at hundreds) — only for sessions without a scope
                         let mut usage = None;
                         // a snapshot: /proc reads and the process walk run without the registry
                         // lock, which every request, attach and the reaper wait on
@@ -99,11 +99,11 @@ impl Manager {
                                 continue;
                             }
                             any_running = true;
-                            // child отпускаем до info: set_status берёт их в обратном порядке
+                            // release child before info: set_status acquires them in the reverse order
                             let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) else {
                                 continue;
                             };
-                            // своя cgroup точнее sid: setsid-потомки и tmpfs; иначе — по sid
+                            // own cgroup is more accurate than sid: setsid descendants and tmpfs; otherwise — by sid
                             let scope =
                                 cached_scope(&s.scope, pid, protoagent_core::stats::own_scope);
                             let u = scope
@@ -129,9 +129,9 @@ impl Manager {
                             s.rss_kb.store(u.rss_kb, Ordering::Relaxed);
                             s.pids.store(u.pids, Ordering::Relaxed);
                             s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);
-                            // max: процесс, умерший без reap, уносит свои тики/байты
+                            // max: a process that died without being reaped takes its ticks/bytes with it
                             let prev = s.cpu_ms.fetch_max(u.cpu_ms, Ordering::Relaxed);
-                            // тик раз в секунду: Δмс/10 = % ядра
+                            // tick once per second: Δms/10 = % of one core
                             s.cpu_pct
                                 .store(u.cpu_ms.saturating_sub(prev) / 10, Ordering::Relaxed);
                             s.disk_read.fetch_max(u.disk_read, Ordering::Relaxed);
@@ -141,7 +141,7 @@ impl Manager {
                             info.scope = scope.map(|p| p.display().to_string()).unwrap_or_default();
                             let kind =
                                 protoagent_core::agent::AgentKind::from_name(&s.profile_name);
-                            // обход дерева дорогой — раз в 10 с и без блокировок
+                            // walking the tree is expensive — once every 10 s and without locks
                             if tick % 10 == 0 && !info.agent_session_id.is_empty() {
                                 let tmp = match kind {
                                     protoagent_core::agent::AgentKind::Agy => {

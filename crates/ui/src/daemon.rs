@@ -241,8 +241,8 @@ impl Daemon {
     }
 }
 
-/// Демон для окна: поднять, если нет; устаревший (старый бинарь) — обновить,
-/// когда никто не работает (рестарт прервал бы агентов на полуслове).
+/// Daemon for the window: start if missing; if stale (old binary), update
+/// when nothing is running (a restart would interrupt active agents mid-run).
 pub fn bring_up_daemon(daemon: &Daemon) -> Result<String, String> {
     match daemon.connect_fresh().map_err(|e| format!("{e:#}"))?.1 {
         DaemonBuild::Current => Ok("daemon ready".into()),

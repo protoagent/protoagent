@@ -11,7 +11,7 @@ pub(in crate::views) fn mb(kb: u64) -> String {
     }
 }
 
-/// Объём вывода: KB до мегабайта, дальше MB.
+/// Output size: KB up to a megabyte, then MB.
 pub(super) fn bytes(n: u64) -> String {
     if n < 1024 {
         format!("{n} B")

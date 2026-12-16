@@ -1,4 +1,4 @@
-//! The node's poller: the daemon polls GitHub with its own token (fleet.md, Р7).
+//! The node's poller: the daemon polls GitHub with its own token (fleet.md, P7).
 
 use super::auth::{connect, fetch, Client, Problem};
 use super::query::{load_cache, plan, save_cache, Cache, Rate, RATE_FLOOR};

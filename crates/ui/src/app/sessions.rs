@@ -10,7 +10,7 @@ pub(crate) use spawn::*;
 /// Session messages, `Msg::Session`.
 #[derive(Debug, Clone)]
 pub enum SessionMsg {
-    /// выбор строки в таблице — детали в инспекторе
+    /// selecting a table row shows its details in the inspector
     Select {
         project: ProjectKey,
         session: SessionKey,
@@ -41,14 +41,14 @@ pub enum SessionMsg {
         session: SessionKey,
         after: Option<String>,
     },
-    /// разговор из хранилища агента → задание с этим session id → терминал (resume)
+    /// conversation from the agent store → assignment with this session id → terminal (resume)
     Adopt {
         project: ProjectKey,
         agent: String,
         /// the agent's own conversation id, not ours
         conversation: String,
         title: String,
-        /// разговор открыт где-то ещё — продолжить копией (fork), не трогая оригинал
+        /// conversation is open elsewhere — continue as a fork without touching the original
         fork: bool,
     },
     /// a new session from a session's conversation up to one of its messages (the CLI's
@@ -235,7 +235,7 @@ impl App {
                     Some(session.clone()),
                 );
                 self.screen = Screen::Terminal;
-                // уже открыта — переход к панели; иначе новая вкладка или сплит
+                // already open — focus its pane; otherwise open a new tab or split
                 let split = self.pending_split.take();
                 self.ws.open(&project, &session, split);
                 self.attached(project, session)
@@ -374,7 +374,7 @@ impl App {
                 let (path, i2) = (project.path, session.id.clone());
                 perform(
                     move || {
-                        // Restart из терминала работающей сессии = stop + resume
+                        // Restart from the terminal of a running session = stop + resume
                         if let Ok(mut c) = d.connect() {
                             if c.list()?.iter().any(|i| {
                                 i.name == i2 && i.status == protoagent_protocol::Status::Running

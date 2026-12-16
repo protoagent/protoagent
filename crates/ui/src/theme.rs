@@ -1,6 +1,6 @@
 //! Theme tokens and fonts. B4 tokens are one to one with `:root` in docs/ui/mockup/b4.html
 //! (rules: docs/ui/SYSTEM.md §1–3).
-//! Ни один view не должен содержать цветовых литералов.
+//! No view should contain raw color literals.
 
 use iced::{font, Color, Font};
 
@@ -163,7 +163,7 @@ pub const H_ROW_C: f32 = 34.0;
 pub const H_ROW: f32 = 52.0;
 pub const H_HEADER: f32 = 48.0;
 
-/// ANSI 0–15 Warp Dark: обычные, затем яркие.
+/// ANSI 0–15 Warp Dark: normal, then bright.
 pub const ANSI: [Color; 16] = [
     color(0x61, 0x61, 0x61),
     color(0xff, 0x82, 0x72),
@@ -235,7 +235,7 @@ pub const ITALIC: Font = Font {
     ..MONO
 };
 
-/// Плотность интерфейса (прототип: comfortable 18/10/13px, compact 10/6/12px).
+/// UI density (prototype: comfortable 18/10/13px, compact 10/6/12px).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Density {
     #[default]
@@ -379,7 +379,7 @@ mod tests {
         "views/feed/composer.rs",
     ];
     /// `--ok` ● (system healthy): the header, and since M6 the node marks of NodeHeader,
-    /// Step and the node screen (FLEET-DESIGN.md § Компоненты), all through `state::node_mark`.
+    /// Step and the node screen (FLEET-DESIGN.md § Components), all through `state::node_mark`.
     const OK_MARK_OWNERS: &[&str] = &[
         "components/state.rs",
         "views/header.rs",

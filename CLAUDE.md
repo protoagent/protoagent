@@ -7,9 +7,7 @@ Start with `docs/INDEX.md` (map of crates, modules and docs) and `docs/ARCHITECT
 
 ## Language
 
-- Code comments, commit messages, PR titles and PR descriptions: **English only**.
-  Existing Russian comments stay as they are; new and edited comments are in English.
-- Conversation with the user: Russian.
+- Code, comments, documentation, commit messages, PR titles, and PR descriptions: **English only**.
 
 ## Releases
 

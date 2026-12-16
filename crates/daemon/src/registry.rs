@@ -30,7 +30,7 @@ pub fn reports_turns(profile_name: &str, cmd: &str) -> bool {
             .osc7501_turns
 }
 
-/// Сессия демона. name = assignment id.
+/// Daemon session. name = assignment id.
 pub struct Session {
     pub name: String,
     pub profile_name: String,
@@ -53,7 +53,7 @@ pub struct Session {
     pub user_stopped: AtomicBool,
     pub out_bytes: AtomicU64,
     pub peak_mem_kb: AtomicU64,
-    /// текущие RSS (КБ) и число процессов дерева сессии — пишет watchdog
+    /// current RSS (KB) and process count of the session tree — written by watchdog
     pub rss_kb: AtomicU64,
     pub pids: AtomicU64,
     pub cpu_ms: AtomicU64,
@@ -306,7 +306,7 @@ impl Session {
         self.hub.send_status(s.as_str(), code);
     }
 
-    /// Снимок + живые метрики (у остановленной сессии rss/pids = 0).
+    /// Snapshot + live metrics (stopped sessions have rss/pids = 0).
     pub fn snapshot(&self) -> SessionInfo {
         // lock order: turn, then info (`Registry` doc comment), so status and turn cannot tear
         // across a concurrent `set_status`
@@ -344,7 +344,7 @@ impl Session {
         info
     }
 
-    /// Финализация (идемпотентна).
+    /// Finalization (idempotent).
     pub fn finalize(&self, exit_code: i32) {
         if self.finalizing.swap(true, Ordering::SeqCst) {
             return;
@@ -373,7 +373,7 @@ pub const FEED_ITEMS: usize = 2000;
 
 pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 
-/// Клонируемый реестр: Arc-внутри.
+/// Cloneable registry: Arc inside.
 ///
 /// # Lock order
 ///
@@ -411,7 +411,7 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Registry {
     pub sessions: Arc<Ranked<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>>,
-    /// pid → exit code. Пишет reaper-поток, читает ридер сессии при EOF.
+    /// pid → exit code. Written by the reaper thread, read by the session reader on EOF.
     /// The condvar wakes readers waiting for a code (`record_exit`, `wait_exit`).
     pub exits: Arc<(
         Ranked<HashMap<i32, i32>, { lock_order::SIGNAL }>,
@@ -421,10 +421,10 @@ pub struct Registry {
     /// recents, General and the GitHub cache all derive from it
     pub home: PathBuf,
     pub logs_dir: PathBuf,
-    /// Демон гасится: сессии останавливает он сам — в sessions.json они
-    /// остаются running, чтобы следующий старт их поднял (resume-on-start).
+    /// Daemon is shutting down: it stops sessions itself — in sessions.json they remain
+    /// running so the next start brings them back (resume-on-start).
     pub shutdown: Arc<AtomicBool>,
-    /// снимок+запись sessions.json по одному — поздний снимок не затирается ранним.
+    /// snapshot+write sessions.json one at a time — a later snapshot is not overwritten by an earlier one.
     persist_lock: Arc<Ranked<(), { lock_order::PERSIST }>>,
     persist_worker: Arc<PersistWorker>,
     /// generation of the session list; watchers wait on it (`notify`, `wait_change`)
@@ -549,7 +549,7 @@ impl Registry {
         *g.wait_timeout_while(cv, timeout, |g| *g == seen).unwrap().0
     }
 
-    /// sessions.json (формат v1). Во время shutdown не пишется (см. `shutdown`).
+    /// sessions.json (v1 format). Not written during shutdown (see `shutdown`).
     /// Coalesces burst updates onto a lazy background writer thread; use `persist_now()`
     /// when a synchronous flush is required (e.g. shutdown).
     pub fn persist(&self) {
@@ -655,7 +655,7 @@ impl Registry {
         }
     }
 
-    /// id разговора уже у другой сессии демона
+    /// conversation id is already held by another daemon session
     pub fn sid_taken(&self, sid: &str, except: &str) -> bool {
         self.sessions
             .lock()

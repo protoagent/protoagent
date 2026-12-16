@@ -3,7 +3,7 @@
     "id": "aee721b4",
     "name": "Issue Loop",
     "agent": "claude",
-    "prompt": "/loop 15 минут /issue-loop",
+    "prompt": "/loop 15m /issue-loop",
     "args": [
       "--dangerously-skip-permissions",
       "--model",
@@ -22,7 +22,7 @@
     "id": "f0c3e028",
     "name": "PR Merger",
     "agent": "claude",
-    "prompt": "/loop 15 минут /pr-merger",
+    "prompt": "/loop 15m /pr-merger",
     "args": [
       "--dangerously-skip-permissions",
       "--model",

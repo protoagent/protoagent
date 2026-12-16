@@ -7,7 +7,7 @@ use super::{live_sessions, AgentSession, Marker};
 use crate::paths;
 use crate::profiles::Profile;
 
-/// (*.jsonl путь, mtime нс) в каталоге.
+/// (*.jsonl path, mtime ns) in directory.
 fn jsonl_files(dir: &PathBuf) -> Vec<(String, i64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -69,12 +69,12 @@ pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result
     let live = live_sessions();
     let newest = jsonl_files(&dir)
         .into_iter()
-        // known: пути до запуска и id, уже занятые другими сессиями
+        // known: paths before launch and ids already claimed by other sessions
         .filter(|(p, _)| {
             let id = std::path::Path::new(p).file_stem().unwrap_or_default();
             !before.known.iter().any(|k| k == p || **k == *id)
         })
-        // новый разговор, открытый в другом приложении той же папки, — не наш
+        // a new conversation opened in another app for the same folder is not ours
         .filter(|(p, _)| {
             let id = std::path::Path::new(p).file_stem().unwrap_or_default();
             live.get(&*id.to_string_lossy())
@@ -106,7 +106,7 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
                 title,
                 updated,
                 turns,
-                // процесс не найден, но файл только что писали — тоже занят
+                // process not found, but file was just written — also busy
                 busy: now - updated < 60,
                 live_in: None,
             })
@@ -157,14 +157,13 @@ pub(super) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec
 /// count: the history list asks for every conversation of a folder at once.
 const TITLE_IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Заголовок разговора Claude (customTitle › aiTitle › первый настоящий запрос) и число
-/// запросов пользователя. Cached by mtime: файлы бывают по десяткам МБ, а UI спрашивает
-/// каждые 2 с.
+/// Claude conversation title (customTitle › aiTitle › first real prompt) and user request
+/// count. Cached by mtime: files can be tens of MB, and UI polls every 2 s.
 fn jsonl_meta(path: &std::path::Path, mtime_ns: i64) -> (Option<String>, u32) {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Instant;
-    /// путь → (mtime, заголовок, число запросов, last asked)
+    /// path → (mtime, title, turn count, last asked)
     type MetaCache = HashMap<std::path::PathBuf, (i64, Option<String>, u32, Instant)>;
     static CACHE: Mutex<Option<MetaCache>> = Mutex::new(None);
     if let Some((m, t, turns, used)) = CACHE
@@ -237,7 +236,7 @@ fn read_jsonl_meta(path: &std::path::Path) -> (Option<String>, u32) {
                     });
                     if let Some(s) = text {
                         let s = s.trim();
-                        // служебное: <command-name>, <local-command-stdout>…
+                        // internal/meta: <command-name>, <local-command-stdout>…
                         if !s.is_empty() && !s.starts_with('<') {
                             first_prompt = Some(s.lines().next().unwrap_or(s).to_string());
                         }

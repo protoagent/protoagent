@@ -1,7 +1,7 @@
-//! protoagent-protocol — wire-протокол v2 (фрейминг + типы).
+//! protoagent-protocol — wire protocol v2 (framing + types).
 //!
-//! Фрейм: `[u32 LE len][u8 flags][payload]`; flags bit0 = binary payload
-//! (сырые данные PTY), иначе payload — JSON. Управляющие сообщения — JSON.
+//! Frame: `[u32 LE len][u8 flags][payload]`; flags bit0 = binary payload
+//! (raw PTY data), otherwise JSON. Control messages are JSON.
 //!
 //! # Wire protocol
 //!
@@ -152,13 +152,13 @@ pub struct SessionInfo {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_id: Option<String>,
-    /// Session id агента (claude/opencode) — для resume после рестарта демона.
+    /// Agent session id (claude/opencode) — used to resume after a daemon restart.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_session_id: String,
-    /// memory_max профиля при запуске ("" = без лимита, режим наблюдения).
+    /// Profile `memory_max` at startup ("" = unlimited, observe-only mode).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mem_limit: String,
-    /// Живые метрики дерева процессов сессии (только в ответе list).
+    /// Live metrics for the session's process tree (populated in `list` responses only).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rss_kb: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -167,24 +167,24 @@ pub struct SessionInfo {
     pub pids: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub out_bytes: u64,
-    /// CPU (user+sys) дерева процессов за текущий запуск, мс.
+    /// Process tree CPU time (user+sys) for the current run, ms.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cpu_ms: u64,
-    /// загрузка CPU за последнюю секунду, % одного ядра
+    /// CPU usage over the last second, % of a single core
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cpu_pct: u64,
-    /// диск за текущий запуск, байты
+    /// disk I/O for the current run, bytes
     #[serde(default, skip_serializing_if = "is_zero")]
     pub disk_read: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub disk_write: u64,
-    /// tmpfs (/tmp, /dev/shm) на счету cgroup сессии, КБ — входит в rss_kb
+    /// tmpfs (/tmp, /dev/shm) charged to the session cgroup, KB — included in `rss_kb`
     #[serde(default, skip_serializing_if = "is_zero")]
     pub shmem_kb: u64,
-    /// cgroup, по которой мерится сессия ("" — по session id процессов)
+    /// cgroup used to measure the session ("" — matched by process session id)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scope: String,
-    /// временная папка агента и её размер (байты)
+    /// agent temporary directory and its size (bytes)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tmp_dir: String,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -310,7 +310,7 @@ pub enum Request {
         session_id: Option<String>,
         #[serde(default)]
         env: std::collections::BTreeMap<String, String>,
-        /// создать сессию форком чужого разговора (шаблон `fork` профиля)
+        /// create the session by forking an existing conversation (profile `fork` template)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_from: Option<String>,
     },
@@ -1431,7 +1431,7 @@ pub fn is_unknown_request(e: &anyhow::Error) -> bool {
         .is_some_and(|d| d.code.is_none() && d.message.contains("unknown variant"))
 }
 
-/// События на attach-соединении (JSON-фреймы).
+/// Events sent on an attach stream (JSON frames).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AttachEvent {
@@ -1439,12 +1439,12 @@ pub enum AttachEvent {
         status: String,
         exit_code: i32,
     },
-    /// Конец хвоста истории; offset — позиция в логе для cursor-реконнекта.
+    /// End of the history tail; `offset` is the log position for cursor-based reconnect.
     TailEnd {
         #[serde(default)]
         offset: u64,
     },
-    /// Cursor протух: дальше идёт полный хвост, клиенту надо сбросить экран.
+    /// Cursor expired: a full history tail follows, so the client should clear the screen.
     Gap {
         dropped: u64,
     },
@@ -1456,7 +1456,7 @@ pub enum AttachEvent {
     },
 }
 
-// ---------- фрейминг ----------
+// ---------- framing ----------
 
 /// Why reading or writing a frame failed.
 #[derive(Debug, thiserror::Error)]
@@ -1551,7 +1551,7 @@ pub fn read_json<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T, 
     Ok(serde_json::from_slice(&payload)?)
 }
 
-/// Формат запроса на проводе: {id, ...action}.
+/// On-the-wire request format: `{id, ...action}`.
 #[derive(Debug, Deserialize)]
 pub struct WireRequest {
     pub id: u64,
@@ -1559,13 +1559,13 @@ pub struct WireRequest {
     pub action: Request,
 }
 
-// ---------- окружение ----------
+// ---------- environment ----------
 
-/// Маркеры *чужой* сессии агента в окружении: если демон запустили изнутри
-/// Claude Code (или opencode), агенты унаследовали бы их и считали себя её
-/// дочерними — Claude тогда выключает сохранение истории («Transcript saving
-/// is off — inherited CLAUDE_CODE_CHILD_SESSION»). Пользовательская
-/// конфигурация (CLAUDE_CONFIG_DIR, ANTHROPIC_*, CLAUDE_CODE_USE_* …) не трогается.
+/// Environment markers of a *foreign* agent session: if the daemon was started from
+/// inside Claude Code (or opencode), spawned agents would inherit them and treat
+/// themselves as child sessions — Claude then disables history ("Transcript saving
+/// is off — inherited CLAUDE_CODE_CHILD_SESSION"). User configuration
+/// (CLAUDE_CONFIG_DIR, ANTHROPIC_*, CLAUDE_CODE_USE_* …) is left untouched.
 ///
 /// Also the identity of the terminal the daemon was started from: agents run in protoagent's
 /// terminal, not there. Inherited `TERM_PROGRAM=WarpTerminal` + `WARP_*` made Claude's Warp
@@ -1604,7 +1604,7 @@ pub fn is_foreign_session_var(name: &str) -> bool {
             .any(|m| name.contains(m)))
 }
 
-/// Имена таких переменных в текущем окружении.
+/// Names of such variables present in the current environment.
 pub fn foreign_session_vars() -> Vec<String> {
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
@@ -1612,13 +1612,13 @@ pub fn foreign_session_vars() -> Vec<String> {
         .collect()
 }
 
-// ---------- вспомогательное ----------
+// ---------- helpers ----------
 
 pub fn now_rfc3339() -> String {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    // Лёгкий RFC3339 без внешних крейтов: секунды → ISO
+    // Lightweight RFC3339 without external crates: seconds → ISO
     format_epoch(d.as_secs())
 }
 

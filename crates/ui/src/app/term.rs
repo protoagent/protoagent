@@ -15,7 +15,7 @@ use requests::*;
 pub enum TermMsg {
     /// a program in the terminal wrote the clipboard (OSC 52), live output only
     Clipboard(String),
-    /// воркер дописал вывод в TermShared — перерисовка
+    /// worker appended output to TermShared — trigger redraw
     Output(SessionKey),
     TailEnd(SessionKey),
     Conn(SessionKey, Conn),
@@ -29,7 +29,7 @@ pub enum TermMsg {
     /// a file dropped on the window: its path goes into the focused session as typed text
     FileDropped(std::path::PathBuf),
     Copy,
-    /// второй шаг отправки из редактора: Enter отдельной записью
+    /// second step of sending from the editor: Enter as a separate write
     SendRaw(SessionKey, Vec<u8>),
     /// the feed's input line changed
     FeedDraft(SessionKey, String),
@@ -201,7 +201,7 @@ impl App {
                 let shared = std::sync::Arc::clone(&t.shared);
                 let size = move || shared.lock().unwrap().want();
                 let (id, d) = (t.session.id.clone(), Daemon::for_node(&t.session.node));
-                // SIGWINCH ping-pong: TUI перерисовывается под текущий размер
+                // SIGWINCH ping-pong: forces the TUI to redraw for the current size
                 perform(
                     move || {
                         let _ = d.with_conn(|conn| {
@@ -274,7 +274,7 @@ impl App {
             }
             TermMsg::Key(bytes) => {
                 if let Some(t) = self.ws.focused() {
-                    // ввод — к живому экрану, а не к прокрученной истории; выделение снимается
+                    // input goes to the live screen rather than scrolled history; clear selection
                     let mut s = t.shared.lock().unwrap();
                     s.scroll_to_bottom();
                     s.clear_selection();
@@ -448,7 +448,7 @@ impl App {
         }
     }
 
-    /// События виджета терминала (мышь, ссылки, фокус).
+    /// Terminal widget events (mouse, links, focus).
     pub(crate) fn on_term_widget(&mut self, session: SessionKey, m: TermWidgetMsg) -> Task<Msg> {
         match m {
             TermWidgetMsg::Focus => self.focus_session_pane(&session),
@@ -475,8 +475,8 @@ impl App {
         }
     }
 
-    /// Активирует панель сессии и сбрасывает фокус с виджетов `iced` (например `text_editor`
-    /// в соседней feed-ленте), если активная панель — обычный терминал.
+    /// Activates the session pane and clears focus from `iced` widgets (e.g. `text_editor`
+    /// in an adjacent feed) when the active pane is a raw terminal.
     pub(in crate::app) fn focus_session_pane(&mut self, session: &SessionKey) -> Task<Msg> {
         if let Some((pane, i)) = self.ws.locate(session) {
             self.ws.activate(pane, i);
@@ -484,8 +484,8 @@ impl App {
         self.unfocus_for_pane(None)
     }
 
-    /// Сбрасывает фокус виджетов `iced`, когда фокус перешёл на другую панель или
-    /// на обычный терминал (чтобы скрытый/соседний `text_editor` не перехватывал клавиши).
+    /// Clears focus from `iced` widgets when focus moves to another pane or
+    /// a raw terminal (so a hidden or adjacent `text_editor` does not intercept keys).
     pub(in crate::app) fn unfocus_for_pane(&self, prev: Option<&SessionKey>) -> Task<Msg> {
         let Some(cur) = self.ws.focused_key() else {
             return Task::none();

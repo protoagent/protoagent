@@ -186,7 +186,7 @@ fn ui_state_roundtrip_and_defaults() {
     // no overrides — no `keys` in the file
     let plain = serde_json::to_string(&UiState::default()).unwrap();
     assert!(!plain.contains("\"keys\""), "{plain}");
-    // старый/пустой файл → дефолты, а не ошибка
+    // old/empty file → defaults, not an error
     let empty: UiState = serde_json::from_str("{}").unwrap();
     assert!(empty.rail_open && !empty.prefs.notify && empty.screen == SavedScreen::Home);
     assert_eq!(empty, UiState::default());

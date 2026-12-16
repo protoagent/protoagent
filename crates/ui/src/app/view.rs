@@ -41,7 +41,7 @@ pub enum ViewMsg {
     InspectorTail(String, Vec<(String, bool)>),
     /// the session's Activity turns from its daemon; None: nothing to show
     Activity(SessionKey, Option<crate::ActivityFeed>),
-    /// выбрать сессию и открыть её лимиты (вкладка Resources инспектора)
+    /// select a session and open its limits (inspector Resources tab)
     ShowLimits {
         project: ProjectKey,
         session: SessionKey,

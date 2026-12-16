@@ -289,7 +289,7 @@ impl Workspace {
         self.focus(at);
     }
 
-    /// Сплошной курсор — только у активной панели. No `gen` bump: the frame does not use
+    /// Solid cursor only on the active pane. No `gen` bump: the frame does not use
     /// `focused`, the cursor is built on every draw (`gpu.rs` `cursor`).
     pub fn sync_focus(&mut self) {
         let focused = self.focused_key().cloned();

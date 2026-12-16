@@ -348,7 +348,7 @@ impl App {
                 .focused()
                 .map(|t| t.shared.lock().unwrap().key_mode())
                 .unwrap_or_default();
-            // Ctrl+С in a Russian layout is ^C, as in xterm and VTE; plain keys keep their text
+            // Ctrl+C in a Russian layout is ^C, as in xterm and VTE; plain keys keep their text
             let key = match latin {
                 Some(l) if ctrl => l,
                 _ => key,

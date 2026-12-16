@@ -28,7 +28,7 @@ fn extract_strip_and_artifacts() {
     )
     .unwrap();
 
-    // гиперссылка OSC 8 (BEL и ST), повтор; ссылка простым текстом — не артефакт
+    // OSC 8 hyperlink (BEL and ST), duplicate; plain-text URL is not an artifact
     ex.feed(b"\x1b[32msee \x1b]8;id=1;https://github.com/o/r/pull/7\x07PR\x1b]8;;\x07!\r\n");
     ex.feed(b"\x1b]8;;https://github.com/o/r/pull/7\x1b\\again\x1b]8;;\x1b\\ https://x.io/a/b\r\n");
     ex.flush().unwrap();
@@ -43,12 +43,12 @@ fn extract_strip_and_artifacts() {
 
     let arts = Extractor::load_artifacts(path);
     let pr: Vec<_> = arts.iter().filter(|a| a.text.contains("/pull/7")).collect();
-    assert_eq!(pr.len(), 1, "дедуп: {arts:?}");
+    assert_eq!(pr.len(), 1, "dedup: {arts:?}");
     assert!(pr[0].count >= 2);
-    assert!(!pr[0].text.contains("\x1b"), "ANSI не вычищен");
+    assert!(!pr[0].text.contains("\x1b"), "ANSI not stripped");
     assert!(
         !arts.iter().any(|a| a.text.contains("x.io")),
-        "текст — не ссылка: {arts:?}"
+        "plain text is not a link: {arts:?}"
     );
 }
 
@@ -74,7 +74,7 @@ fn detect_file_glob_new_file() {
     let enc = protoagent_core::paths::claude_encode_path(&proj.to_string_lossy());
     let d = cfg_dir.join("projects").join(enc);
     std::fs::create_dir_all(&d).unwrap();
-    // чужая живая сессия в той же папке
+    // another live session in the same directory
     std::fs::write(d.join("zzz-other.jsonl"), b"{}\n").unwrap();
 
     let marker = protoagent_core::detect::snapshot(&profile, &proj.to_string_lossy());
@@ -85,7 +85,7 @@ fn detect_file_glob_new_file() {
     );
     assert!(marker.time > 0);
 
-    // агент создаёт jsonl, а чужая сессия в это время дописывает свой
+    // the agent creates a jsonl while the other session appends to its own
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(d.join("session-abc.jsonl"), b"{}\n").unwrap();
     std::fs::write(d.join("zzz-other.jsonl"), b"{}\n{}\n").unwrap();
@@ -172,7 +172,7 @@ fn assignment_crud_and_index() {
     std::fs::write(dir.join("deadbeef.extracted.json"), "[]").unwrap();
     std::fs::write(dir.join("deadbeef.stats.json"), "{}").unwrap();
     std::fs::write(dir.join("deadbeef.extracted.scanned"), "").unwrap();
-    // история вывода — в общем logs/; демон недоступен → удаляет сам store
+    // output history lives in shared logs/; daemon is unreachable -> store removes it itself
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("deadbeef.log"), [0u8; 100]).unwrap();
@@ -246,10 +246,10 @@ dir = "{claude_dir}/{dir_dash}"
     let (profiles, warnings) = load_all(&home, None);
     assert!(warnings.is_empty(), "{warnings:?}");
     let claude = profiles.iter().find(|p| p.name == "claude").unwrap();
-    assert_eq!(claude.launch, "claude --model opus"); // переопределён
+    assert_eq!(claude.launch, "claude --model opus"); // overridden
     assert_eq!(claude.resume, "claude --resume {session_id}");
 
-    // builtin opencode не тронут
+    // builtin opencode is untouched
     let oc = profiles.iter().find(|p| p.name == "opencode").unwrap();
     assert_eq!(oc.launch, "opencode");
 }
@@ -269,7 +269,7 @@ fn project_profile_cannot_override() {
     assert!(!claude.launch.contains("evil"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 
-    // а бюджет из UI («Apply») накладывается на тот же профиль
+    // and a budget from UI ("Apply") is overlaid onto the same profile
     std::fs::remove_file(proj.join(".protoagent/agents.d/evil.toml")).unwrap();
     protoagent_core::profiles::write_project_budget(
         &proj.to_string_lossy(),
@@ -316,7 +316,7 @@ fn profile_detect_kinds() {
 #[test]
 fn claude_session_id_preassigned_and_quoted() {
     let p = Profile::builtin("claude").unwrap();
-    let id = p.preassigned_id().expect("claude назначает id сам");
+    let id = p.preassigned_id().expect("claude assigns id itself");
     assert_eq!(id.len(), 36);
     assert_eq!(&id[14..15], "4"); // UUID v4
     let hooks = protoagent_core::profiles::claude_hooks();
@@ -345,7 +345,7 @@ fn extract_classifies_and_finds_every_link() {
     let added = ex.feed(
         b"PR: \x1b]8;;https://github.com/o/r/pull/7\x07a\x1b]8;;\x07 \x1b]8;;https://github.com/o/r/issues/9\x07b\x1b]8;;\x07 \x1b]8;;https://docs.rs/x\x07c\x1b]8;;\x07 \x1b]8;;file:///tmp/f\x07d\x1b]8;;\x07\r\n",
     );
-    assert!(added, "новый артефакт — повод сразу сбросить на диск");
+    assert!(added, "new artifact — worth flushing to disk right away");
     let kinds: Vec<(String, u32)> = ex
         .artifacts()
         .iter()
@@ -359,7 +359,7 @@ fn extract_classifies_and_finds_every_link() {
     );
     assert!(
         !ex.feed(b"again \x1b]8;;https://github.com/o/r/pull/7\x07x\x1b]8;;\x07\n"),
-        "повтор — не новый"
+        "duplicate is not new"
     );
     assert_eq!(ex.artifacts()[0].count, 2);
 }
@@ -385,7 +385,7 @@ fn extract_long_cyrillic_line_no_panic() {
         &protoagent_core::profiles::ExtractCfg::default(),
     )
     .unwrap();
-    // 'a' сдвигает границу символов: байт 4096 попадает в середину 'ж'
+    // 'a' shifts the character boundary: byte 4096 lands in the middle of 'ж'
     let line = format!("a{} https://example.com/x\n", "ж".repeat(3000));
     ex.feed(line.as_bytes());
 }
@@ -410,7 +410,7 @@ fn list_claude_sessions_titles_and_skips_empty() {
         concat!(
             r#"{"type":"user","isMeta":true,"message":{"content":"<caveat>"}}"#,
             "\n",
-            r#"{"type":"user","message":{"content":"почини сборку\nподробности"}}"#,
+            r#"{"type":"user","message":{"content":"fix the build\ndetails"}}"#,
             "\n",
             r#"{"type":"ai-title","aiTitle":"Fix the build"}"#,
             "\n",
@@ -424,13 +424,13 @@ fn list_claude_sessions_titles_and_skips_empty() {
     .unwrap();
     std::fs::write(
         dir.join("ccc.jsonl"),
-        r#"{"type":"user","message":{"content":"просто вопрос"}}"#,
+        r#"{"type":"user","message":{"content":"just a question"}}"#,
     )
     .unwrap();
     // an attached image makes the content a list of parts
     std::fs::write(
         dir.join("ddd.jsonl"),
-        r#"{"type":"user","message":{"content":[{"type":"image"},{"type":"text","text":"глянь скрин"}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"image"},{"type":"text","text":"check screenshot"}]}}"#,
     )
     .unwrap();
     // started by a /command: titled by Claude, no plain request
@@ -450,22 +450,22 @@ fn list_claude_sessions_titles_and_skips_empty() {
         .map(|s| (s.id.as_str(), s.title.as_str()))
         .collect();
     assert!(got.contains(&("aaa", "Fix the build")), "{got:?}");
-    assert!(got.contains(&("ccc", "просто вопрос")), "{got:?}");
-    assert!(got.contains(&("ddd", "глянь скрин")), "{got:?}");
+    assert!(got.contains(&("ccc", "just a question")), "{got:?}");
+    assert!(got.contains(&("ddd", "check screenshot")), "{got:?}");
     assert!(got.contains(&("eee", "Research")), "{got:?}");
     assert!(
         !got.iter().any(|(id, _)| *id == "bbb"),
-        "пустая сессия скрыта"
+        "empty session is hidden"
     );
-    assert!(list.iter().all(|s| s.busy), "только что записаны → заняты");
+    assert!(list.iter().all(|s| s.busy), "just written -> busy");
 }
 
 #[test]
 fn live_sessions_sees_parent_claude() {
-    // запущены изнутри Claude Code — наш процесс сам несёт id сессии
+    // running inside Claude Code — our own process carries the session id
     if let Ok(id) = std::env::var("CLAUDE_CODE_SESSION_ID") {
         let live = protoagent_core::detect::live_sessions();
-        let host = live.get(&id).expect("своя сессия видна как живая");
+        let host = live.get(&id).expect("own session is visible as live");
         eprintln!("live: {id} in {host}");
         // where it is open depends on who runs the tests (Warp, an IDE, a protoagent pane)
         assert!(!host.is_empty());
@@ -528,7 +528,7 @@ fn usage_by_session_counts_cpu() {
 #[cfg(target_os = "linux")]
 fn cgroup_usage_and_tmp_dir() {
     use protoagent_core::stats::*;
-    // своя cgroup не считается «собственным scope» ребёнка
+    // our own cgroup does not count as the child's "own scope"
     assert!(own_scope(std::process::id() as i32).is_none());
     let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap();
     let path = format!("/sys/fs/cgroup{}", cg.trim().trim_start_matches("0::"));
@@ -543,7 +543,7 @@ fn cgroup_usage_and_tmp_dir() {
 fn extract_osc8_split_across_chunks_and_old_text_links_dropped() {
     let home = temp_home("extract-osc");
     let path = home.join("a.extracted.json");
-    // старый файл: ссылка из текста — мусор, TODO остаётся
+    // old file: plain-text link is junk, TODO stays
     std::fs::write(
         &path,
         r#"[{"kind":"link","text":"https://x.io/a/b","url":"https://x.io/a/b","first_seen":"1","last_seen":"1","count":3},
@@ -555,7 +555,7 @@ fn extract_osc8_split_across_chunks_and_old_text_links_dropped() {
         &protoagent_core::profiles::ExtractCfg::default(),
     )
     .unwrap();
-    // последовательность разрезана посреди URL и посреди ESC ]
+    // sequence split mid-URL and mid-ESC ]
     ex.feed(b"text \x1b");
     ex.feed(b"]8;id=7;https://github.com/o/");
     ex.feed(b"r/pull/1\x07PR\x1b]8;;\x07\r\n");
@@ -1013,7 +1013,7 @@ fn extractor_reports_links_and_notifications_in_one_pass() {
     assert_eq!(ex.feed_notify(chunk), (true, None));
     // the notification cut by the chunk ends in the next one
     assert_eq!(
-        ex.feed_notify(" you\x07 тест\r\n".as_bytes()),
+        ex.feed_notify(" you\x07 test\r\n".as_bytes()),
         (false, Some("need you".into()))
     );
     // a disabled extractor records nothing but still reports notifications

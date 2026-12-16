@@ -41,7 +41,7 @@ pub struct Manager {
     pub reg: Registry,
     pub daemon_pid: i32,
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
-    /// check-then-spawn в create/ensure атомарен: два open (UI+CLI) ≠ два агента.
+    /// check-then-spawn in create/ensure is atomic: two opens (UI+CLI) ≠ two agents.
     spawn_lock: crate::lock_order::Ranked<(), { crate::lock_order::SPAWN }>,
     /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery); holds
     /// the `(workdir, name)` of assignments whose worktree is being added outside the lock
@@ -96,8 +96,8 @@ impl Manager {
             .ok_or_else(|| anyhow::anyhow!("profile \"{profile_name}\" not found"))
     }
 
-    /// Загрузка sessions.json (формат v1): всё running → stopped.
-    /// Возвращает имена сессий, которые были running (кандидаты resume-on-start).
+    /// Loads sessions.json (v1 format): all running → stopped.
+    /// Returns the names of sessions that were running (resume-on-start candidates).
     pub fn load_persisted(&self) -> Vec<String> {
         let path = protoagent_core::paths::sessions_file(&self.reg.home);
         let Some(infos) = protoagent_core::paths::read_json_or_set_aside::<Vec<SessionInfo>>(&path)
@@ -129,9 +129,9 @@ impl Manager {
         was_running
     }
 
-    /// resume-on-start (PLAN 4.5.5): сессии, которые были running при падении
-    /// или остановке демона, поднимаются тем же session id. Политика —
-    /// `PROTOAGENT_RESUME_ON_START=manual` отключает.
+    /// resume-on-start (PLAN 4.5.5): sessions that were running when the daemon crashed
+    /// or stopped are restarted with the same session id. Policy —
+    /// `PROTOAGENT_RESUME_ON_START=manual` disables it.
     pub fn resume_on_start(&self, names: &[String]) {
         if std::env::var("PROTOAGENT_RESUME_ON_START").as_deref() == Ok("manual") {
             return;
@@ -139,8 +139,8 @@ impl Manager {
         for name in names {
             let Ok(s) = self.reg.get(name) else { continue };
             let info = s.snapshot();
-            // задание — источник правды: удалено → не поднимаем; id берём оттуда,
-            // если демон его не знал (sessions.json от старых версий)
+            // assignment is the source of truth: deleted → do not resume; take the id from
+            // there if the daemon did not know it (sessions.json from older versions)
             let workdir = std::path::Path::new(&info.workdir);
             let Some(a) = protoagent_core::store::read_assignment(workdir, name) else {
                 dwarn!("daemon", "resume {name}: assignment file gone, skipped");
@@ -214,13 +214,13 @@ impl Manager {
             anyhow::bail!("session \"{name}\" already exists");
         }
         let profile = self.resolve_profile(workdir, profile_name)?;
-        // id назначает профиль (claude --session-id) или клиент находит его
-        // discovery после запуска; в ответе — agent_session_id, если известен.
+        // the id is assigned by the profile (claude --session-id) or the client finds it
+        // via discovery after launch; the response includes agent_session_id if known.
         let sid = session_id.unwrap_or_default();
         self.spawn_session(name, &profile, workdir, &sid, env, None)
     }
 
-    /// Идемпотентный запуск: running → ок; stopped → рестарт без потери лога.
+    /// Idempotent launch: running → ok; stopped → restart without losing the log.
     pub fn ensure(
         &self,
         name: &str,
@@ -246,8 +246,8 @@ impl Manager {
         }
     }
 
-    /// Форк разговора `from` в новую сессию `name` (уже есть — обычный ensure:
-    /// после первого запуска у форка свой id, его нашёл discovery).
+    /// Forks conversation `from` into a new session `name` (if it already exists, plain ensure:
+    /// after the first run the fork has its own id, found by discovery).
     pub fn fork(
         &self,
         name: &str,

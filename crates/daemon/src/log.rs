@@ -1,8 +1,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Append-only лог сессии (история вывода). Ротация: активный + 3 архивных сегмента
-/// по 64МБ (`.log`, `.log.1`…`.log.3`) — до 256МБ на сессию.
+/// Append-only session log (output history). Rotation: active + 3 archived segments
+/// of 64 MB each (`.log`, `.log.1`…`.log.3`) — up to 256 MB per session.
 pub struct RotatingLog {
     base: PathBuf,
     dir: PathBuf,
@@ -21,7 +21,7 @@ pub struct RotatingLog {
 
 impl RotatingLog {
     pub fn new(base: PathBuf, logs_dir: PathBuf) -> Self {
-        // ensure/рестарт демона дописывают в существующий файл (O_APPEND)
+        // ensure / daemon restart append to the existing file (O_APPEND)
         let written = std::fs::metadata(base.with_extension("log"))
             .map(|m| m.len())
             .unwrap_or(0);
@@ -105,7 +105,7 @@ impl RotatingLog {
         if self.keep > 0 {
             self.archived += self.written;
         }
-        // сдвиг: 2 → удалить, 1 → 2, 0 → 1, новый 0
+        // shift: 2 → delete, 1 → 2, 0 → 1, new 0
         for g in (0..self.keep as u64).rev() {
             let _ = std::fs::rename(self.segment_name(g), self.segment_name(g + 1));
         }
@@ -117,7 +117,7 @@ impl RotatingLog {
         let _ = self.open();
     }
 
-    /// Хвост истории: последние `limit` байт по всем сегментам (в порядке записи).
+    /// History tail: the last `limit` bytes across all segments (in write order).
     pub fn tail(&self, limit: usize) -> Vec<u8> {
         // from the active (newest) segment back until `limit`: (segment, bytes to take)
         let mut takes = Vec::new();
@@ -149,7 +149,7 @@ impl RotatingLog {
         out
     }
 
-    /// Итоговая длина истории (для cursor).
+    /// Total history length (for cursor).
     pub fn total_len(&self) -> u64 {
         self.dropped + self.archived + self.written
     }

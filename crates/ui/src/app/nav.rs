@@ -89,7 +89,7 @@ impl App {
             NavMsg::ProjectLoaded(mut state, navigate) => {
                 let key = state.key();
                 if let Some(ord) = self.rail.order.get(&key) {
-                    // новые (нет в списке) — сверху, как раньше; остальные — в ручном порядке
+                    // new items (not in the list) go on top as before; the rest keep manual order
                     state
                         .assignments
                         .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));

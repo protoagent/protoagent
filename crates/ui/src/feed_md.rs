@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn autolinks_bare_urls_and_trims_surrounding_punctuation() {
-        let md = "PR открыт: https://github.com/mikeshukshin/protoagent/pull/696.\n\nSee (https://en.wikipedia.org/wiki/Rust_(programming_language)) and `https://example.com/code`.";
+        let md = "PR opened: https://github.com/mikeshukshin/protoagent/pull/696.\n\nSee (https://en.wikipedia.org/wiki/Rust_(programming_language)) and `https://example.com/code`.";
         let blocks = parse(md);
         assert_eq!(blocks.len(), 2);
 
@@ -541,7 +541,7 @@ mod tests {
             panic!("expected Paragraph");
         };
         assert_eq!(first.len(), 3);
-        assert_eq!(first[0].text, "PR открыт: ");
+        assert_eq!(first[0].text, "PR opened: ");
         assert_eq!(first[0].link, None);
         assert_eq!(
             first[1].text,
