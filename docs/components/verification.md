@@ -1,99 +1,101 @@
-# План: верификация в конвейерах (примитивы инструмента)
+# Plan: Verification in Pipelines (Tool Primitives)
 
-Версия: 0.3 (2026-11-07) · Статус: план, кода нет
-Изменения против 0.2: личность клиента — `ctl.sock` сессии и песочница (orchestration.md §6.1),
-а не peer pid (P3, P9, V4); автомёрж — конвейер `pr-merge` (FACTORY §5.3), §6.2 и §6.4 сведены
-с ним; ответы на §9 п. 3 и п. 5.
-Изменения против 0.1: добавлены §1a (наблюдения за текущим состоянием фабрики) и §10 (что нужно
-фабрике вне движка); в §9 — вопросы про правило мёржера и гейт для `perf`.
-Связи: [`pipeline.md`](pipeline.md) (движок, на который это накладывается), [`../FACTORY.md`](../FACTORY.md)
-(этапы A/B, разбор G1–G19), [`orchestration.md`](orchestration.md) (граница агент/человек,
-петля обратной связи §8).
-Основание: код `main` на `90a4ebd` — `core/src/pipeline/{spec,run,next,trust,metrics}.rs`,
+Version: 0.3 (2026-11-07) · Status: plan, no code yet
+Changes vs. 0.2: client identity — session `ctl.sock` and sandbox (orchestration.md §6.1),
+not peer pid (P3, P9, V4); automerge — `pr-merge` pipeline (FACTORY §5.3), §6.2 and §6.4 aligned
+with it; answers to §9 items 3 and 5.
+Changes vs. 0.1: added §1a (observations of current factory state) and §10 (what the factory
+needs outside the engine); in §9 — questions about the merger rule and the `perf` gate.
+Links: [`pipeline.md`](pipeline.md) (the engine this builds on), [`../FACTORY.md`](../FACTORY.md)
+(stages A/B, G1–G19 breakdown), [`orchestration.md`](orchestration.md) (agent/human boundary,
+feedback loop §8).
+Basis: `main` code at `90a4ebd` — `core/src/pipeline/{spec,run,next,trust,metrics}.rs`,
 `daemon/src/pipelines.rs`, `cli/src/main.rs` (`handoff`).
 
 ---
 
-## 1. Зачем
+## 1. Why
 
-Сегодня «проверено» значит: агент сам запустил `ci.sh` и написал об этом. Движок решает по
-**exit code** run-шага, по **handoff** агента и по **approve** человека — и это всё. Чего он не умеет:
+Today "verified" means: the agent ran `ci.sh` itself and wrote about it. The engine decides based
+on a run step's **exit code**, the agent's **handoff**, and human **approve** — and that is all.
+What it cannot do:
 
-1. **Знать, что именно проверено.** Гейт прошёл на одном состоянии кода, потом агент (или
-   человек, через `retry`/`skip`) изменил файлы, и PR уходит с кодом, которого никто не проверял.
-2. **Не верить слову агента.** Вердикт ревью — это файл или фраза, которую может написать кто
-   угодно, в том числе автор. Сессия определяется переменной `PROTOAGENT_SESSION`: любой процесс с
-   этим значением выдаёт себя за шаг (G10).
-3. **Запретить шаг, пока не выполнены условия.** `merge` не должен стартовать без свежего гейта и
-   вердикта ревью; сейчас это договорённость в промпте.
-4. **Считать качество.** `aggregate` знает попытки и время, но не знает, сколько раз ревью отклонило
-   работу, сколько проверок устарело и сколько раз человек перекрыл автомат.
+1. **Know what exactly was verified.** A gate passed on one code state, then the agent (or a human
+   via `retry`/`skip`) modified files, and the PR goes out with code nobody checked.
+2. **Avoid trusting the agent's word.** A review verdict is a file or phrase that anyone can
+   write, including the author. Session identity comes from `PROTOAGENT_SESSION`: any process with
+   this value impersonates a step (G10).
+3. **Block a step until conditions are met.** `merge` must not start without a fresh gate and
+   review verdict; right now that is only a prompt convention.
+4. **Measure quality.** `aggregate` knows attempts and duration, but does not know how many times
+   review rejected work, how many checks went stale, or how many times a human overrode the
+   automation.
 
-Этот документ — набор **универсальных примитивов** в движке. Правила конкретного проекта (что
-считать нарушением, какие классы тикетов, какие пути критичны) в него не входят и живут в
-`.protoagent/steps/` проекта (§7, пример).
+This document is a set of **universal primitives** in the engine. Project-specific rules (what
+counts as a violation, which ticket classes exist, which paths are critical) do not belong here
+and live in the project's `.protoagent/steps/` (§7, example).
 
-## 1a. Текущее состояние (наблюдения 2026-11-07)
+## 1a. Current State (Observations 2026-11-07)
 
-Снято с репозитория `protoagent`, `origin/main` на `90a4ebd`. Это не оценка, а исходные данные для
-плана.
+Captured from the `protoagent` repository, `origin/main` at `90a4ebd`. This is not an evaluation,
+but baseline input data for the plan.
 
-- **Воркер issue — не конвейер.** Роль `Issue Loop` в `.protoagent/roles.json`:
-  `/loop 30 минут /rust-engineer возьми самое старое issue …`, `--dangerously-skip-permissions`,
-  модель opus. Свободный агент без шагов и гейтов движка. Всё из `FACTORY.md` §4 про A5 и G18
-  (агент одобряет себя, наследует токены пользователя) относится к нему уже сейчас.
-- **Воркер-мёржер не найден.** В `roles.json` его нет, каталогов `.protoagent/pipelines` и `steps`
-  в репозитории нет. Правило, по которому он сливает PR, неизвестно.
-- **Ревью нет.** 12 последних смёрженных PR (#297–#325): автор и мёржер — один аккаунт
-  `mikeshukshin`, ревью 0. Агентный мёрж нельзя отличить от ручного.
-- **GitHub CI не даёт сигнала.** Проверки красные на каждом PR, включая смёрженные, но задачи
-  падают с 0 шагов: раннер не стартует (инфраструктура, не код). Красный стал шумом, а независимого
-  зелёного нет. «Проверено» сегодня значит «агент сам запустил `ci.sh`».
-- **Параллельные PR сталкиваются.** Issue #319: «Open PRs #270 #273 #280 #282 #291: rebase notes».
-- **Документ расходился с практикой.** `FACTORY.md` 0.2 фиксировал «автомёрж — не цель v1», а
-  мёржер работает. Снято в FACTORY 0.3: автомёрж — цель v1 через конвейер `pr-merge`, мёрж в обход
-  конвейера выводится (B11).
+- **The issue worker is not a pipeline.** The `Issue Loop` role in `.protoagent/roles.json`:
+  `/loop 30 minutes /rust-engineer pick the oldest issue …`, `--dangerously-skip-permissions`,
+  model opus. A free-form agent without engine steps or gates. Everything from `FACTORY.md` §4
+  about A5 and G18 (the agent approves itself, inherits user tokens) applies to it right now.
+- **No merger worker found.** It is not in `roles.json`, and `.protoagent/pipelines` and `steps`
+  directories do not exist in the repo. The rule it uses to merge PRs is unknown.
+- **No reviews.** The last 12 merged PRs (#297–#325): author and merger are the same account
+  `mikeshukshin`, 0 reviews. An agent merge cannot be distinguished from a manual one.
+- **GitHub CI gives no signal.** Checks are red on every PR, including merged ones, because jobs
+  fail with 0 steps: the runner does not start (infrastructure, not code). Red became noise, and
+  there is no independent green. "Verified" today means "the agent ran `ci.sh` itself".
+- **Parallel PRs collide.** Issue #319: "Open PRs #270 #273 #280 #282 #291: rebase notes".
+- **Docs diverged from practice.** `FACTORY.md` 0.2 stated "automerge is not a v1 goal", while
+  the merger is already running. Removed in FACTORY 0.3: automerge is a v1 goal via the `pr-merge`
+  pipeline, and merging outside the pipeline is being phased out (B11).
 
-## 2. Что не меняем (и почему)
+## 2. What We Do Not Change (and Why)
 
-- `next` остаётся чистой функцией без IO и часов. Всё новое входит в неё событиями, как `Event::Now`.
-- Единственный писатель `run.json` — поток движка. Вердикты и отпечатки пишет только он.
-- Автомёрж остаётся **шагом проекта** (`steps/merge.sh`), а не функцией движка. Движок отвечает
-  только за то, чтобы шаг не стартовал без условий (`requires`).
-- Условий в TOML не вводим (решение 2026-11-07). «Критичные пути» остаются run-шагом, который
-  падает без `on_fail` и ставит прогон на паузу.
+- `next` remains a pure function without IO or clocks. Everything new enters it as events, like `Event::Now`.
+- The sole writer of `run.json` is the engine thread. Only it writes verdicts and fingerprints.
+- Automerge remains a **project step** (`steps/merge.sh`), not an engine feature. The engine is
+  only responsible for ensuring a step does not start without its conditions (`requires`).
+- We do not introduce conditionals in TOML (decision 2026-11-07). "Critical paths" remain a run
+  step that fails without `on_fail` and pauses the run.
 
-## 3. Примитивы
+## 3. Primitives
 
-### P1. Отпечаток содержимого (tree fingerprint)
+### P1. Content Fingerprint (Tree Fingerprint)
 
-**Что.** Хеш дерева файлов worktree прогона: содержимое отслеживаемых и неотслеженных файлов, без
-игнорируемых. Берётся через временный индекс:
+**What.** A hash of the run worktree's file tree: contents of tracked and untracked files,
+excluding ignored ones. Computed via a temporary index:
 
 ```sh
 GIT_INDEX_FILE=$(mktemp) git -C "$worktree" add -A && git -C "$worktree" write-tree
 ```
 
-Реальный индекс агента не трогается. Отпечаток — это **tree-хеш, а не SHA коммита**: коммит с тем
-же содержимым (его делает шаг `pr`) отпечаток не меняет, правка — меняет.
+The agent's real index is untouched. The fingerprint is a **tree hash, not a commit SHA**: a commit
+with identical content (created by the `pr` step) does not change the fingerprint; an edit does.
 
-**Зачем.** Привязать результат проверки к тому, что проверено. Без этого «гейт зелёный» ничего не
-говорит о коде, который уйдёт в PR.
+**Why.** Bind check results to what was actually checked. Without this, "the gate is green" says
+nothing about the code that goes into the PR.
 
-**Как работает.**
-- `Run.base` — коммит, от которого создан worktree (пишется при `CreateWorktree`).
-- `Run.tree` — последний отпечаток, который движок передал автомату (`Event::Tree`, как `Event::Now`).
-- `StepRun.tree` — отпечаток на момент закрытия шага (`finish` копирует `Run.tree`).
-- Движок снимает отпечаток **только в моменты закрытия** (перед `Handoff`, `Session` с
-  `alive = false`, `Approve`) и перед стартом шага с `requires`. На каждом тике не снимает: иначе
-  `run.json` переписывался бы при каждой правке агента.
+**How it works.**
+- `Run.base` — the commit from which the worktree was created (recorded at `CreateWorktree`).
+- `Run.tree` — the latest fingerprint the engine passed to the state machine (`Event::Tree`, like `Event::Now`).
+- `StepRun.tree` — the fingerprint at step closure (`finish` copies `Run.tree`).
+- The engine captures the fingerprint **only at closure points** (before `Handoff`, `Session` with
+  `alive = false`, `Approve`) and before starting a step with `requires`. It does not capture it
+  on every tick: otherwise `run.json` would be rewritten on every agent edit.
 
-**Предел.** Не видит игнорируемых файлов и состояния вне worktree (кэши cargo, окружение, сеть).
-Гейт, зависящий от них, отпечаток не покроет.
+**Limit.** Does not see ignored files or state outside the worktree (cargo caches, environment,
+network). A gate that depends on those is not covered by the fingerprint.
 
-### P2. Условия шага (`requires`)
+### P2. Step Preconditions (`requires`)
 
-**Что.** Поле шага, список id **более ранних** шагов:
+**What.** A step field listing IDs of **earlier** steps:
 
 ```toml
 [[step]]
@@ -102,27 +104,27 @@ run = ".protoagent/steps/merge.sh"
 requires = ["gate", "policy", "review"]
 ```
 
-**Зачем.** Сделать проверку в движке, а не в промпте агента: шаг не стартует, пока условия не
-выполнены.
+**Why.** Enforce the check in the engine rather than in the agent's prompt: the step does not start
+until the conditions are satisfied.
 
-**Как работает.** Перед стартом шага автомат проверяет каждый id из `requires`:
-- шаг `Done` и `StepRun.tree == Run.tree`; иначе провал с причиной
-  `stale: <id> was checked on <tree7>, the tree is now <tree8>` или `missing: <id> is not done`;
-- если у шага `verdict = true` — вердикт есть и `ok` (P3).
+**How it works.** Before starting a step, the state machine checks each ID in `requires`:
+- step is `Done` and `StepRun.tree == Run.tree`; otherwise it fails with reason
+  `stale: <id> was checked on <tree7>, the tree is now <tree8>` or `missing: <id> is not done`;
+- if the step has `verdict = true` — a verdict exists and is `ok` (P3).
 
-Провал идёт обычным путём: `on_fail` и `max_attempts`, иначе пауза. Устаревшая проверка
-вернёт прогон на `code` и перезапустит гейт и ревью.
+Failure follows the usual path: `on_fail` and `max_attempts`, otherwise pause. A stale check sends
+the run back to `code` and re-runs the gate and review.
 
-**`Skip` человеком** закрывает шаг как выполненный, и `requires` его принимает: это явное решение
-человека, оно записано в историю (`skipped`). Поэтому A5 (запрет агенту нажимать `run skip`) —
-условие доверия к `requires`.
+**Human `Skip`** closes the step as completed, and `requires` accepts it: this is an explicit
+human decision recorded in history (`skipped`). Therefore A5 (forbidding the agent from pressing
+`run skip`) is a trust prerequisite for `requires`.
 
-**Валидация в `parse`:** `requires` ссылается только на более ранние шаги; новая ошибка
+**Validation in `parse`:** `requires` may only reference earlier steps; new error
 `SpecError::BadRequires { step, target }`.
 
-### P3. Вердикт шага (`verdict`)
+### P3. Step Verdict (`verdict`)
 
-**Что.** Агент-шаг с `verdict = true` обязан закончить не просто `protoagent handoff`, а:
+**What.** An agent step with `verdict = true` must finish not with plain `protoagent handoff`, but:
 
 ```sh
 protoagent handoff --verdict ok
@@ -130,142 +132,148 @@ protoagent handoff --verdict reject --finding "crates/core/src/x.rs:42 unwrap on
                                     --finding "no test for the empty file case"
 ```
 
-**Зачем.** Ревью — структурный результат: `ok` или набор замечаний. Движок автоматически
-возвращает работу автору, не разбирая текст.
+**Why.** Review produces a structured result: `ok` or a list of findings. The engine automatically
+returns work to the author without parsing prose.
 
-**Как работает.**
-- Протокол: `Request::Handoff` получает необязательное `verdict` (`#[serde(default)]`, старый демон
-  его игнорирует; CLI должен предупреждать про старый демон, как это сделано для pipeline-запросов).
-- Тип в `core::pipeline::verdict`: `Verdict { ok, findings: Vec<String> }`, `parse`/проверка:
-  не более 50 замечаний по 2 КБ; пустой `reject` без замечаний отвергается.
-- `Event::Verdict { assignment, ok, findings }` приходит **перед** `Handoff`. Вердикт принадлежит
-  шагу, чьё задание имеет этот `assignment`: демон определяет шаг по сессии, а не по тексту.
-- `handoff` без вердикта у шага с `verdict = true` — провал `no verdict`.
-- `ok = false` — провал с причиной из замечаний: они попадают в `feedback-<step>-<n>.md`, и
-  автор получает их тем же механизмом возврата (`go_back`), что и сейчас.
-- Отпечаток вердикта — `StepRun.tree` шага (P1), так что вердикт «ок» на старой версии не
-  пройдёт `requires`.
+**How it works.**
+- Protocol: `Request::Handoff` gains an optional `verdict` (`#[serde(default)]`, an old daemon
+  ignores it; the CLI must warn about an old daemon, as done for pipeline requests).
+- Type in `core::pipeline::verdict`: `Verdict { ok, findings: Vec<String> }`, `parse`/validation:
+  at most 50 findings of 2 KB each; an empty `reject` with no findings is rejected.
+- `Event::Verdict { assignment, ok, findings }` arrives **before** `Handoff`. The verdict belongs
+  to the step whose assignment matches this `assignment`: the daemon identifies the step from the
+  session, not from text.
+- `handoff` without a verdict on a `verdict = true` step fails with `no verdict`.
+- `ok = false` fails with the findings as the reason: they go into `feedback-<step>-<n>.md`, and
+  the author receives them via the same `go_back` mechanism used today.
+- The verdict's fingerprint is the step's `StepRun.tree` (P1), so an `ok` verdict on an older
+  version will not satisfy `requires`.
 
-**Условие доверия.** Сейчас CLI определяет сессию по `PROTOAGENT_SESSION`, а `handoff` всегда
-выходит с 0 за 1 с (G6). Для вердикта это недопустимо: нужны A5 и A2 (CLI ждёт ack и печатает
-ошибку). A5 — это `ctl.sock` сессии (вердикт приходит через сокет шага, демон берёт шаг из
-сокета, а не из переменной) и песочница, закрывающая агенту главный сокет и чужие `ctl.sock`
-(orchestration.md §6.1, O1, O1b). Проверка по peer pid отклонена: агент того же uid обходит её
-через `ssh` и туннели нод. Без A5 и A2 вердикт можно подделать из другой сессии или потерять молча.
+**Trust prerequisite.** Currently the CLI determines the session from `PROTOAGENT_SESSION`, and
+`handoff` always exits 0 in 1 s (G6). That is unacceptable for verdicts: A5 and A2 are required
+(CLI waits for ack and prints errors). A5 is the session `ctl.sock` (the verdict arrives via the
+step's socket, and the daemon identifies the step from the socket rather than an env var) plus a
+sandbox blocking the main socket and other steps' `ctl.sock` files (orchestration.md §6.1, O1, O1b).
+Checking peer pid was rejected: an agent running under the same uid bypasses it via `ssh` and
+node tunnels. Without A5 and A2, a verdict can be forged from another session or silently lost.
 
-### P4. Контекст ревью
+### P4. Review Context
 
-**Что.** Ревью-шаг получает только задачу и изменения, а не рассуждения автора.
+**What.** The review step receives only the task and the diff, not the author's reasoning.
 
-**Как.** Подстановка `{base}` в промпт (коммит `Run.base`) и переменные окружения run-шагов
-`PROTOAGENT_BASE`, `PROTOAGENT_TREE` (вместе с A1). Роль ревьюера в `roles.json` ссылается только на
-`{task}` и `{base}` и не использует `{handoff}`; права ограничены в `args`:
-`--allowedTools Read Grep "Bash(git diff:*)"`.
+**How.** `{base}` substitution in prompts (the `Run.base` commit) and run-step environment
+variables `PROTOAGENT_BASE`, `PROTOAGENT_TREE` (together with A1). The reviewer role in
+`roles.json` references only `{task}` and `{base}` and does not use `{handoff}`; permissions are
+restricted in `args`: `--allowedTools Read Grep "Bash(git diff:*)"`.
 
-**Предел (честно).** Это изоляция на уровне промпта и прав инструментов, не жёсткая: `run_dir` с
-файлами `handoff-*.md` доступен через `--add-dir`, и ревьюер технически может их прочитать.
-Жёсткая изоляция (отдельная папка входов) — отдельная задача, если данные покажут, что ревью
-«заражается» рассуждением автора.
+**Limit (honestly).** This is prompt-level and tool-permission isolation, not hard isolation:
+`run_dir` containing `handoff-*.md` files is accessible via `--add-dir`, so the reviewer could
+technically read them. Hard isolation (a separate inputs directory) is a separate task if data
+shows that reviews get "contaminated" by the author's reasoning.
 
-### P5. Хук политики на diff
+### P5. Diff Policy Hook
 
-**Что.** Ничего нового в движке. Политика — обычный run-шаг, читающий изменения по
-`PROTOAGENT_BASE` (`git diff "$PROTOAGENT_BASE"`) и возвращающий exit code.
+**What.** Nothing new in the engine. Policy is a regular run step reading changes from
+`PROTOAGENT_BASE` (`git diff "$PROTOAGENT_BASE"`) and returning an exit code.
 
-**Зачем.** Правила проекта (удалены тесты, `unsafe` без `SAFETY`, правки `.github/`, `.protoagent/`)
-меняются чаще, чем движок. Инструмент даёт только переменные окружения (A1 + P4).
+**Why.** Project rules (deleted tests, `unsafe` without `SAFETY`, edits to `.github/`,
+`.protoagent/`) change more often than the engine. The tool only provides environment variables
+(A1 + P4).
 
-### P6. Маршрутизация тикета на конвейер
+### P6. Ticket-to-Pipeline Routing
 
-**Что.** Соглашение, без поля в конфиге: приём тикетов берёт конвейер с именем лейбла
-(`.protoagent/pipelines/<label>.toml`), иначе `default`.
+**What.** A convention, with no config field: ticket intake picks the pipeline named after the
+label (`.protoagent/pipelines/<label>.toml`), otherwise `default`.
 
-**Зачем.** Класс тикета (`bug`, `refactor`, `perf`, `docs`) выбирает набор проверок, а сами классы
-и проверки определяет проект. Движок ничего не знает про классы.
+**Why.** The ticket class (`bug`, `refactor`, `perf`, `docs`) selects the set of checks, while the
+classes and checks themselves are defined by the project. The engine knows nothing about classes.
 
-**Где.** В `factory.sh` (B2): `protoagent run "$pipeline" --task-file "$task"`.
+**Where.** In `factory.sh` (B2): `protoagent run "$pipeline" --task-file "$task"`.
 
-### P7. Связка тикет → PR → мёрж → откат
+### P7. Ticket → PR → Merge → Revert Chain
 
-**Что.** `Run.ticket` и `Run.links` (PR, мёрж-коммит), заполняются командой
-`protoagent run link <key> <value>` из шага; демон записывает по сессии шага, а не по тексту.
+**What.** `Run.ticket` and `Run.links` (PR, merge commit), populated by running
+`protoagent run link <key> <value>` from a step; the daemon records it by step session, not text.
 
-**Зачем.** Единственная метрика, которую агент не может подогнать: доля прогонов, чей PR откатили
-или тикет переоткрыли за N дней. Для неё нужна цепочка в `run.json` (B3) и запрос в `github.rs`.
+**Why.** The one metric an agent cannot game: the share of runs whose PR was reverted or ticket
+reopened within N days. It requires the chain in `run.json` (B3) and a query in `github.rs`.
 
-**Порядок.** Только после того, как накопятся данные (≥ 10 прогонов).
+**Order.** Only after enough data accumulates (≥ 10 runs).
 
-### P8. Статус коммита и остановка
+### P8. Commit Status and Emergency Stop
 
-**Что.** Шаги проекта публикуют результат гейта как commit status (`gh api …/statuses/<sha>`);
-флаг-файл `.protoagent/PAUSE` проверяется приёмом тикетов перед каждым тикетом и `RunStart`.
+**What.** Project steps publish the gate result as a commit status (`gh api …/statuses/<sha>`);
+a flag file `.protoagent/PAUSE` is checked by ticket intake before each ticket and `RunStart`.
 
-**Зачем.** Branch protection с required status работает без GitHub-раннеров (CI мёртв).
-Остановка фабрики — одним файлом, а не убийством сессии.
+**Why.** Branch protection with required statuses works without GitHub runners (CI is dead).
+Stopping the factory is a single file instead of killing a session.
 
-**Предел.** Статус пишет локальная машина; доверие к нему равно доверию к машине, где запущен демон.
+**Limit.** The status is written by the local machine; trust in it equals trust in the machine
+running the daemon.
 
-### P9. Личность и секреты (A5/G18)
+### P9. Identity and Secrets (A5/G18)
 
-**Что.** Отдельное требование, не новая функциональность: токены GitHub — только у доверенных
-run-шагов без песочницы (`pr.sh`, `merge.sh`), остальные сессии — в песочнице с окружением без
-секретов; `ctl.sock` шага не принимает `RunAction approve/reject/skip` и `RunStart{trust}`, а
-главный сокет из песочницы недоступен (orchestration.md §6.1, §6.2).
+**What.** A separate requirement, not new functionality: GitHub tokens are available only to
+trusted unsandboxed run steps (`pr.sh`, `merge.sh`); all other sessions run in a sandbox with a
+secret-free environment; a step's `ctl.sock` rejects `RunAction approve/reject/skip` and
+`RunStart{trust}`, and the main socket is unreachable from the sandbox (orchestration.md §6.1, §6.2).
 
-**Зачем.** Без этого P2 и P3 — формальность: агент с токеном обходит любые `requires`, подтверждая
-всё сам.
+**Why.** Without this, P2 and P3 are a formality: an agent with a token bypasses any `requires`
+by approving everything itself.
 
-## 4. Метрики (расширение `aggregate`)
+## 4. Metrics (`aggregate` Extension)
 
-Из `run.json` без часов:
-- `verdicts[step] = {ok, rejected}` — доля отклонений ревью и число кругов до `ok`;
-- `stale` — сколько раз `requires` вернул прогон по устаревшей проверке;
-- `skips` — сколько раз человек перекрыл шаг (`skipped`), по шагам;
-- причины провалов группируются по **префиксу до `:`** (`stale`, `missing`, `verdict`, `exit code`,
-  `timeout`, `no verdict`): сейчас `failures` ключуется полным текстом и растёт без предела.
+From `run.json`, without clocks:
+- `verdicts[step] = {ok, rejected}` — review rejection rate and number of rounds to `ok`;
+- `stale` — how many times `requires` sent a run back due to a stale check;
+- `skips` — how many times a human overrode a step (`skipped`), per step;
+- failure reasons grouped by **prefix before `:`** (`stale`, `missing`, `verdict`, `exit code`,
+  `timeout`, `no verdict`): currently `failures` is keyed by full text and grows unboundedly.
 
-Для P7 позже: `reverted_rate`, `reopened_rate`.
+For P7 later: `reverted_rate`, `reopened_rate`.
 
-## 5. Задачи
+## 5. Tasks
 
-Каждая — отдельный issue и PR, проверка `./scripts/ci.sh`. **Задачи V1–V6 меняют сам движок и
-вносятся человеком, а не фабрикой:** конвейер, правящий собственный автомат, нельзя считать
-проверенным его же гейтом (риск «самомодификация» из `FACTORY.md` §8).
+Each is a separate issue and PR, verified with `./scripts/ci.sh`. **Tasks V1–V6 modify the engine
+itself and are submitted by a human, not the factory:** a pipeline modifying its own state machine
+cannot be considered verified by its own gate (the "self-modification" risk from `FACTORY.md` §8).
 
-| # | Что | Файлы | Зависит | Тесты |
+| # | What | Files | Depends on | Tests |
 |---|---|---|---|---|
-| V1 | Поля `requires`, `verdict` в `Step`; `BadRequires`; валидация; примеры в `pipeline.md` §3.1 | `core/pipeline/spec.rs` | — | `requires` на более поздний шаг, на неизвестный id; `verdict` у run/gate |
-| V2 | Отпечаток: `core/pipeline/tree.rs::fingerprint(worktree)`; `Run.base`, `Run.tree`, `StepRun.tree`; `Event::Tree`; в `finish` копируется; демон снимает его в моменты закрытия | `core/pipeline/{tree,run,mod,next}.rs`, `daemon/pipelines.rs` | — | временный git-репозиторий: правка, коммит того же содержимого, игнорируемый файл, пустое дерево; `next` сохраняет отпечаток шага |
-| V3 | Исполнение `requires` в `start`: `stale`/`missing`; провал идёт в `fail` | `core/pipeline/next.rs` | V1, V2 | гейт `Done`, дерево изменилось → `merge` не стартует и возвращает на `code`; нет изменений → стартует; `Skip` засчитывается |
-| V4 | Вердикт: `Verdict`, `Event::Verdict`, `Request::Handoff{verdict}` через `ctl.sock` шага, флаги CLI `--verdict/--finding`; `no verdict`; замечания в feedback | `core/pipeline/{verdict,next,mod}.rs`, `protocol/lib.rs`, `cli/main.rs`, `daemon/pipelines.rs` | V1, **A2, A5** (= O1, O1b orchestration.md) | `ok` и `reject`; `handoff` без вердикта; лимиты размера; старый демон не падает |
-| V5 | Окружение и подстановки: `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE/TREE`, `{base}` (это A1 плюс два пункта) | `daemon/manager/spawn.rs`, `core/pipeline/next.rs` | A1 | run-шаг пишет окружение в файл; `{base}` в промпте |
-| V6 | Метрики: `verdicts`, `stale`, `skips`, группировка причин по префиксу | `core/pipeline/metrics.rs` | V3, V4 | фикстуры `run.json` |
-| V7 | Связка тикет → PR → мёрж: `Run.ticket`, `Run.links`, `run link`, показ в `runs` | `core/pipeline/run.rs`, `protocol`, `cli` | V5 | прогон с PR-ссылкой, перезапуск демона |
-| V8 | Метрика откатов: запрос к `github.rs`, `runs --stats` | `core/github.rs`, `cli` | V7, данные | — |
-| V9 | UI: вердикт, `stale` и `skip` в графе прогона | `ui/views/…` | V3, V4 | — |
+| V1 | `requires`, `verdict` fields in `Step`; `BadRequires`; validation; examples in `pipeline.md` §3.1 | `core/pipeline/spec.rs` | — | `requires` pointing to a later step or unknown id; `verdict` on run/gate |
+| V2 | Fingerprint: `core/pipeline/tree.rs::fingerprint(worktree)`; `Run.base`, `Run.tree`, `StepRun.tree`; `Event::Tree`; copied in `finish`; daemon captures at closure points | `core/pipeline/{tree,run,mod,next}.rs`, `daemon/pipelines.rs` | — | temp git repo: edit, commit with same content, ignored file, empty tree; `next` preserves step fingerprint |
+| V3 | `requires` enforcement in `start`: `stale`/`missing`; failure goes to `fail` | `core/pipeline/next.rs` | V1, V2 | gate `Done`, tree changed → `merge` does not start and returns to `code`; no changes → starts; `Skip` counts as satisfied |
+| V4 | Verdict: `Verdict`, `Event::Verdict`, `Request::Handoff{verdict}` via step `ctl.sock`, CLI flags `--verdict/--finding`; `no verdict`; findings in feedback | `core/pipeline/{verdict,next,mod}.rs`, `protocol/lib.rs`, `cli/main.rs`, `daemon/pipelines.rs` | V1, **A2, A5** (= O1, O1b orchestration.md) | `ok` and `reject`; `handoff` without verdict; size limits; old daemon does not crash |
+| V5 | Environment and substitutions: `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE/TREE`, `{base}` (this is A1 plus two items) | `daemon/manager/spawn.rs`, `core/pipeline/next.rs` | A1 | run step writes env to file; `{base}` in prompt |
+| V6 | Metrics: `verdicts`, `stale`, `skips`, failure grouping by prefix | `core/pipeline/metrics.rs` | V3, V4 | `run.json` fixtures |
+| V7 | Ticket → PR → merge chain: `Run.ticket`, `Run.links`, `run link`, display in `runs` | `core/pipeline/run.rs`, `protocol`, `cli` | V5 | run with PR link, daemon restart |
+| V8 | Revert metric: query in `github.rs`, `runs --stats` | `core/github.rs`, `cli` | V7, data | — |
+| V9 | UI: verdict, `stale`, and `skip` in the run graph | `ui/views/…` | V3, V4 | — |
 
-Порядок: **V1 → V2 → V3** (отпечаток и условия, дают защиту от устаревших проверок без LLM) →
-**V5** (по плану A1) → **A2, A5** (плана `FACTORY.md`) → **V4** (вердикты) → **V6** → остальное по
-данным. V3 уже даёт ценность без ревью-агента, поэтому ревью не блокирует остальное.
+Order: **V1 → V2 → V3** (fingerprint and preconditions, providing stale-check protection without an
+LLM) → **V5** (per A1 plan) → **A2, A5** (from `FACTORY.md` plan) → **V4** (verdicts) → **V6** →
+the rest based on data. V3 already delivers value without a review agent, so review does not block
+the rest.
 
-## 6. Как это использовать в фабрике
+## 6. How to Use This in the Factory
 
-### 6.1. Слои проверки одного тикета
+### 6.1. Verification Layers for a Single Ticket
 
-| Слой | Чем реализован | Решает |
+| Layer | Implemented by | Solves |
 |---|---|---|
-| Механический гейт | run-шаг `gate` (`ci.sh`), отпечаток P1 | «проходит ли сборка и тесты на **этом** содержимом» |
-| Политика на diff | run-шаг `policy`, P5 | правила проекта, самомодификация фабрики |
-| Независимое ревью | agent-шаг `review` с `verdict = true`, P3/P4 | «решает ли это тикет», то, чего тесты не видят |
-| Критичные пути | run-шаг `critical` без `on_fail`: падает → пауза (решение 2026-11-07) | человек на необратимом |
-| Условия мёржа | `requires` на шаге `merge`, P2 | гейт, политика и ревью свежие для этого содержимого |
-| После мёржа | P7/V8 | настоящее качество: откаты и переоткрытия |
+| Mechanical gate | run step `gate` (`ci.sh`), fingerprint P1 | "do build and tests pass on **this** content" |
+| Diff policy | run step `policy`, P5 | project rules, factory self-modification |
+| Independent review | agent step `review` with `verdict = true`, P3/P4 | "does this solve the ticket", what tests miss |
+| Critical paths | run step `critical` without `on_fail`: fails → pause (decision 2026-11-07) | human in the loop on irreversible changes |
+| Merge preconditions | `requires` on `merge` step, P2 | gate, policy, and review are fresh for this content |
+| Post-merge | P7/V8 | true quality: reverts and reopenings |
 
-### 6.2. Конвейер фабрики (пример `default`)
+### 6.2. Factory Pipeline (`default` Example)
 
-Мёрж в фабрике делает отдельный конвейер `pr-merge` (FACTORY §5.3): тот же набор `gate`,
-`policy`, `review`, `critical` и `merge` с `requires`, но для любого PR и без `on_fail`. Пример ниже —
-вариант «тикет до мёржа одним прогоном»; правила «всё хорошо» должны совпадать с `pr-merge`.
+Merging in the factory is handled by a separate `pr-merge` pipeline (FACTORY §5.3): the same set
+of `gate`, `policy`, `review`, `critical`, and `merge` with `requires`, but for any PR and without
+`on_fail`. The example below is the "ticket-to-merge in one run" variant; the "all good" rules must
+match `pr-merge`.
 
 ```toml
 name = "default"
@@ -274,21 +282,21 @@ max_minutes = 180
 
 [[step]]
 id = "code"
-role = "issue-worker"        # плюс {feedback} при возврате
+role = "issue-worker"        # plus {feedback} on return
 
 [[step]]
 id = "gate"
-run = ".protoagent/steps/gate.sh"        # ci.sh и commit status по отпечатку
+run = ".protoagent/steps/gate.sh"        # ci.sh and commit status by fingerprint
 on_fail = "code"
 
 [[step]]
 id = "policy"
-run = ".protoagent/steps/policy.sh"      # проектные правила на diff
+run = ".protoagent/steps/policy.sh"      # project rules on diff
 on_fail = "code"
 
 [[step]]
 id = "review"
-role = "reviewer"                         # только чтение, видит {task} и {base}
+role = "reviewer"                         # read-only, sees {task} and {base}
 verdict = true
 requires = ["gate"]
 on_fail = "code"
@@ -296,7 +304,7 @@ max_attempts = 2
 
 [[step]]
 id = "critical"
-run = ".protoagent/steps/critical.sh"    # без on_fail: прогон встаёт на паузу
+run = ".protoagent/steps/critical.sh"    # no on_fail: run pauses
 
 [[step]]
 id = "pr"
@@ -305,79 +313,80 @@ requires = ["gate", "policy", "review"]
 
 [[step]]
 id = "merge"
-run = ".protoagent/steps/merge.sh"       # gh pr merge --match-head-commit, токен только здесь
+run = ".protoagent/steps/merge.sh"       # gh pr merge --match-head-commit, token only here
 requires = ["gate", "policy", "review", "critical", "pr"]
 ```
 
-Любая правка после `review` (даже у agent-шага `pr`-писателя) делает проверки устаревшими, и
-`requires` вернёт прогон на `code` вместо тихой отправки непроверенного кода.
+Any edit after `review` (even by a `pr`-writing agent step) invalidates the checks, and `requires`
+returns the run to `code` instead of silently shipping unverified code.
 
-`merge.sh` перед слиянием сверяет tree-хеш головы PR (`git rev-parse <head>^{tree}`) с
-`$PROTOAGENT_TREE` и использует `gh pr merge --match-head-commit <sha>`: GitHub отказывает, если
-голова PR изменилась.
+Before merging, `merge.sh` compares the PR head's tree hash (`git rev-parse <head>^{tree}`) with
+`$PROTOAGENT_TREE` and uses `gh pr merge --match-head-commit <sha>`: GitHub rejects the merge if
+the PR head has changed.
 
-### 6.3. Маршрутизация (P6)
+### 6.3. Routing (P6)
 
-Приём тикетов берёт `pipelines/<label>.toml`: `bug.toml` (с шагом red-check), `refactor.toml`
-(шаг «тесты не менялись»), `perf.toml` (замер до/после), иначе `default.toml`. Содержимое этих шагов —
-проект, не инструмент.
+Ticket intake selects `pipelines/<label>.toml`: `bug.toml` (with a red-check step), `refactor.toml`
+(a "tests unchanged" step), `perf.toml` (before/after benchmark), otherwise `default.toml`. The
+contents of those steps belong to the project, not the tool.
 
-### 6.4. Что остаётся на человеке
+### 6.4. What Stays with the Human
 
-Правила «всё хорошо» (`policy.sh`, `critical.sh`, роль `reviewer`) и при необходимости классы
-тикетов, которым автомёрж запрещён. Решение 2026-11-07 (FACTORY §10): автомёрж включён для всего,
-что прошло `pr-merge`; сужается по данным V8. Набор `critical_paths`, разбор паузы после `critical`
-и `skip`. Все перекрытия человеком пишутся в историю
-и попадают в метрику `skips`.
+The "all good" rules (`policy.sh`, `critical.sh`, the `reviewer` role) and, if needed, ticket
+classes barred from automerge. Decision 2026-11-07 (FACTORY §10): automerge is enabled for
+everything that passes `pr-merge`; narrowed later based on V8 data. The `critical_paths` set,
+handling pauses after `critical`, and `skip`. All human overrides are recorded in history and
+counted in the `skips` metric.
 
-## 7. Что здесь проект, а не инструмент (пример для protoagent)
+## 7. What Is Project-Specific vs. Tooling (Example for protoagent)
 
-Не вносится в движок, лежит в `.protoagent/steps/` и `pipelines/` репозитория:
-- `gate.sh`: `scripts/ci.sh`, публикация commit status;
-- `policy.sh`: запрет `unwrap()` вне тестов и `unsafe` без `// SAFETY:` (из `CLAUDE.md`), удалённые
-  тесты, `#[ignore]`, правки `.github/`, `.protoagent/`, `CLAUDE.md`;
-- `critical.sh`: пути `crates/daemon/`, `crates/protocol/`;
-- роль `reviewer` и её промпт; классы тикетов и их конвейеры.
+Not added to the engine; lives in the repository's `.protoagent/steps/` and `pipelines/`:
+- `gate.sh`: `scripts/ci.sh`, publishing commit status;
+- `policy.sh`: banning `unwrap()` outside tests and `unsafe` without `// SAFETY:` (from `CLAUDE.md`),
+  deleted tests, `#[ignore]`, edits to `.github/`, `.protoagent/`, `CLAUDE.md`;
+- `critical.sh`: paths `crates/daemon/`, `crates/protocol/`;
+- `reviewer` role and its prompt; ticket classes and their pipelines.
 
-## 8. Риски и пределы
+## 8. Risks and Limits
 
-| Риск | Что делаем |
+| Risk | Mitigation |
 |---|---|
-| Ревью-агент соглашается со всем | вердикт — свидетельство, а не доказательство; точность ревью измеряется откатами (V8), при низкой точности — жёсткие проверки вместо ревью |
-| Проверка зависит от состояния вне worktree | предел P1; гейт должен быть воспроизводимым (`cargo` в чистом окружении) |
-| Агент подделывает вердикт или одобряет себя | A5 (`ctl.sock` + песочница) — обязательное условие V4 |
-| Молча потерянный вердикт | A2 — CLI ждёт ack и печатает ошибку |
-| `skip` человеком обходит все проверки | осознанное решение: оно в истории и в метрике `skips` |
-| Правки движка делает сама фабрика | V1–V6 вносит человек (см. §5) |
-| Рост `run.json` из-за отпечатков | отпечаток — 40 символов на шаг, снимается только при закрытии |
+| Review agent rubber-stamps everything | a verdict is evidence, not proof; review accuracy is measured by reverts (V8), and if accuracy is low, replace with hard checks |
+| Check depends on state outside the worktree | P1 limit; the gate must be reproducible (`cargo` in a clean environment) |
+| Agent forges a verdict or approves itself | A5 (`ctl.sock` + sandbox) is a hard prerequisite for V4 |
+| Silently dropped verdict | A2 — CLI waits for ack and prints an error |
+| Human `skip` bypasses all checks | deliberate decision: it is recorded in history and in the `skips` metric |
+| Engine changes made by the factory itself | V1–V6 are submitted by a human (see §5) |
+| `run.json` growth from fingerprints | a fingerprint is 40 chars per step, captured only at closure |
 
-## 9. Открытые вопросы
+## 9. Open Questions
 
-1. Нужен ли отдельный `StepState` для «пропущено человеком», или достаточно записи в истории?
-2. Принимать ли вердикт через флаги CLI (как в §P3) или файлом в `run_dir` с валидацией
-   (проще для длинных замечаний, но файл доступен автору для записи)?
-3. ~~Какие классы тикетов вообще допускаются к автомёржу?~~ Решено 2026-11-07: всё, что прошло
-   `pr-merge`; сужается по откатам (V8). Открыто: нужен ли список исключений с первого дня.
-4. Снимать отпечаток и для run-шагов, которые ничего не меняют (`gate`, `policy`) — да, это
-   нужно для `requires`; цена — один `git add`/`write-tree` на закрытие шага.
-5. По какому правилу сейчас сливает мёржер и где он описан? Не выяснено; вопрос закрывается
-   выводом мёржера в пользу `pr-merge` (FACTORY B11).
-6. Достаточно ли `ci.sh` как единственного гейта для тикетов `perf` (нужен замер до и после) и
-   `refactor` (нужно «поведение не изменилось, тесты не менялись»)? Эти классы не покрываются
-   red-check, и их шаги пишет проект (§7).
+1. Do we need a separate `StepState` for "skipped by human", or is a history entry sufficient?
+2. Should the verdict be passed via CLI flags (as in §P3) or a validated file in `run_dir`
+   (easier for long findings, but the file is writable by the author)?
+3. ~~Which ticket classes are eligible for automerge at all?~~ Decided 2026-11-07: everything that
+   passes `pr-merge`; narrowed based on reverts (V8). Open: whether an exclusion list is needed from
+   day one.
+4. Should fingerprints also be captured for run steps that modify nothing (`gate`, `policy`) — yes,
+   `requires` needs them; the cost is one `git add`/`write-tree` per step closure.
+5. What rule does the current merger use to merge, and where is it defined? Not determined; the
+   question is closed by phasing out the merger in favor of `pr-merge` (FACTORY B11).
+6. Is `ci.sh` sufficient as the sole gate for `perf` tickets (needs before/after measurement) and
+   `refactor` tickets (needs "behavior unchanged, tests unchanged")? These classes are not covered
+   by red-check, and their steps are written by the project (§7).
 
-## 10. Вне движка: что ещё нужно фабрике
+## 10. Outside the Engine: What Else the Factory Needs
 
-Не примитивы движка, а условия, без которых верификация из §3 слабее, чем кажется.
+Not engine primitives, but conditions without which the verification in §3 is weaker than it looks.
 
-| Что | Зачем | Где решается |
+| What | Why | Where it is solved |
 |---|---|---|
-| **Бот-аккаунт или GitHub App** с минимальными правами | автор, мёржер и человек — разные личности в истории GitHub; токен агента не равен токену владельца | настройки GitHub, P9 |
-| **Починить или отключить мёртвый CI** | красное снова должно что-то значить; пока CI не работает, источник сигнала — локальный гейт и commit status (P8) | `.github/workflows`, P8 |
-| **Аварийная остановка и дневной лимит** | остановить фабрику файлом `.protoagent/PAUSE`, а не убийством сессии; ограничить расходы в сутки | P8, B5 в `FACTORY.md` |
-| **Защита от повторов** | если PR откатили, тикет не должен автоматически браться с тем же решением | приём тикетов (B2), метрика откатов P7/V8 |
-| **Качество входа** | расплывчатый тикет даёт PR, который проходит гейт и не решает задачу; критерий готовности в тикете — часть верификации | шаблон issue проекта |
-| **Конфликты параллельных PR** | каждый тикет стартует от `origin/main`; `requires` ловит устаревшее содержимое, но не изменения базы | проверка актуальности ветки перед `merge` (шаг проекта) |
+| **Bot account or GitHub App** with minimal permissions | author, merger, and human are distinct identities in GitHub history; agent token does not equal owner token | GitHub settings, P9 |
+| **Fix or disable dead CI** | red must mean something again; while CI is broken, the signal comes from the local gate and commit status (P8) | `.github/workflows`, P8 |
+| **Emergency stop and daily limit** | stop the factory with `.protoagent/PAUSE` instead of killing the session; cap daily spend | P8, B5 in `FACTORY.md` |
+| **Retry protection** | if a PR was reverted, the ticket must not automatically be picked up with the same solution | ticket intake (B2), revert metric P7/V8 |
+| **Input quality** | a vague ticket produces a PR that passes the gate without solving the problem; acceptance criteria in the ticket are part of verification | project issue template |
+| **Parallel PR conflicts** | each ticket starts from `origin/main`; `requires` catches stale content, not base-branch drift | branch freshness check before `merge` (project step) |
 
-Принцип разделения: всё, что зависит от классов тикетов, критичных путей и `CLAUDE.md` проекта,
-остаётся проекту (§7); движку принадлежат только механизмы §3.
+Principle of separation: everything depending on ticket classes, critical paths, and the project's
+`CLAUDE.md` stays with the project (§7); only the §3 mechanisms belong to the engine.

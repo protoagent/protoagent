@@ -1,55 +1,58 @@
-# Компонент: настраиваемые клавиши
+# Component: Configurable Keybindings
 
-Связь: `docs/ui/SYSTEM.md` §8 (таблица клавиш), `components/macos.md` этап 4 (Cmd-хоткеи).
+Related: `docs/ui/SYSTEM.md` §8 (key table), `components/macos.md` stage 4 (Cmd hotkeys).
 
-Статус: этапы 1–4 сделаны (#102, #103, #386) — таблица действий, пресеты `linux`/`macos`,
-`keys` в `ui.json`, редактор в Settings → Keyboard shortcuts.
+Status: stages 1–4 done (#102, #103, #386) — action table, `linux`/`macos` presets,
+`keys` in `ui.json`, editor in Settings → Keyboard shortcuts.
 
-## Назначение
+## Purpose
 
-Клавиши приложения задаются в конфиге и в Settings, а не в коде. Пресеты по ОС (Linux — Ctrl,
-macOS — Cmd) и пользовательские правки поверх пресета.
+App keybindings are configured in config and Settings rather than hardcoded. OS presets
+(Linux — Ctrl, macOS — Cmd) with user overrides on top of the preset.
 
-## Решения (2026-10-31)
+## Decisions (2026-10-31)
 
-| # | Вопрос | Решение |
+| # | Question | Decision |
 |---|---|---|
-| К1 | Где хранить | **`ui.json`**, поле `keys`, рядом с остальными настройками |
-| К2 | Семейства (↑/↓, 1–0, стрелки панелей, вкладки) | **Разделить**: направления — отдельные действия (`session_next`/`session_prev`, `focus_left`/…); у цифр настраивается только модификатор |
-| К3 | Несколько клавиш на действие | **Да, список.** SYSTEM.md §8: «одна клавиша — одно действие» вместо «одно действие — одна клавиша» |
-| К4 | Бинд отбирает у агента Ctrl+C/D/R/… | **Предупреждать** в редакторе. Без Ctrl, Alt или Cmd в терминале бинд не срабатывает никогда |
+| K1 | Where to store | **`ui.json`**, `keys` field, alongside other settings |
+| K2 | Families (↑/↓, 1–0, pane arrows, tabs) | **Split**: directions are separate actions (`session_next`/`session_prev`, `focus_left`/…); for digits, only the modifier is configurable |
+| K3 | Multiple keys per action | **Yes, a list.** SYSTEM.md §8: "one key — one action" instead of "one action — one key" |
+| K4 | Binding steals Ctrl+C/D/R/… from agent | **Warn** in the editor. Without Ctrl, Alt, or Cmd in terminal, a binding never fires |
 
-## Модель
+## Model
 
-- **`Action`** — одна таблица на все действия (35). Enum, порядок `ALL` и id для конфига
-  объявляет один макрос `actions!`, поэтому действие не может выпасть из `ALL` или остаться без
-  id. `Keymap` хранит сочетания массивом по `Action as usize`: правка заменяет запись, но не
-  дублирует и не теряет её. В таблице B4, бывшие `HOTKEYS`, модификатор номеров. У действия: id для конфига (`snake_case`, стабильный), группа, текст,
-  контексты (`Terminal`, `Screen`, `Queue`, `Peek`, `Pr`) — явно, вместо эвристики по подписи.
-  `Queue` отдельно от `Screen`: клавиши панелей и вкладок оверлей забирает, B4-клавиши — нет.
-- **`Chord`** = `{ctrl, alt, shift, cmd, key}`, `key` — именованная клавиша или символ; для
-  «модификатор + цифра» — `key = Digit`. Текстовая форма для конфига: `"Ctrl+Shift+J"`,
-  `"Cmd+T"`, `"Alt+Up"`, `"Ctrl+Digit"`. Разбор и печать — одна пара функций с roundtrip-тестом.
-- **Подпись** строится из `Chord` под ОС: `⌘ ⇧ T` на macOS, `Ctrl ⇧ T` на Linux. Подсказки, `?` и
-  Settings печатают её; `key_of` возвращает `String`.
-- **Совпадение**: символ, набранный с Shift (`?`), не требует Shift в сочетании — как сейчас.
-  Сравнение букв без учёта регистра.
-- **Раскладка.** Сочетания пишутся латиницей и работают в любой раскладке: если нажатие дало
-  не-латинский символ (русская раскладка), ищется ещё US-клавиша на том же месте
-  (`keys_table::latin_key`). Ctrl в терминал уходит так же: Ctrl+С — это `^C`, как в xterm и VTE.
-  Латинские раскладки (Dvorak) сохраняют свои буквы; простой ввод кириллицы не меняется.
-- **Модификатор-действия** (ссылка, колесо, подсветка номеров) хранят `Chord` без клавиши.
+- **`Action`** — a single table for all actions (35). The enum, `ALL` order, and config id are
+  declared by one `actions!` macro, so an action cannot be omitted from `ALL` or lack an
+  id. `Keymap` stores bindings in an array indexed by `Action as usize`: editing replaces the
+  entry without duplicating or losing it. Covers table B4, former `HOTKEYS`, and the digit
+  modifier. Each action has: config id (`snake_case`, stable), group, label,
+  contexts (`Terminal`, `Screen`, `Queue`, `Peek`, `Pr`) — explicit rather than inferred from the label.
+  `Queue` is separate from `Screen`: the overlay captures pane and tab keys, but not B4 keys.
+- **`Chord`** = `{ctrl, alt, shift, cmd, key}`, `key` is a named key or character; for
+  "modifier + digit", `key = Digit`. Config string form: `"Ctrl+Shift+J"`,
+  `"Cmd+T"`, `"Alt+Up"`, `"Ctrl+Digit"`. Parsing and formatting are a single pair of functions with
+  a roundtrip test.
+- **Label** is built from `Chord` per OS: `⌘ ⇧ T` on macOS, `Ctrl ⇧ T` on Linux. Tooltips, `?`, and
+  Settings print it; `key_of` returns `String`.
+- **Matching**: a character typed with Shift (`?`) does not require Shift in the chord — same as before.
+  Letter comparison is case-insensitive.
+- **Layout.** Bindings are written in Latin and work under any keyboard layout: if a key press yields
+  a non-Latin character (e.g., Russian layout), the US key at the same physical position is also
+  checked (`keys_table::latin_key`). Ctrl passes through to the terminal the same way: Ctrl+С
+  (Cyrillic `С`) sends `^C`, as in xterm and VTE. Latin layouts (Dvorak) keep their own letters;
+  plain Cyrillic text input is unchanged.
+- **Modifier-only actions** (link click, wheel, digit highlights) store a `Chord` with no key.
 
-## Пресеты
+## Presets
 
-- `linux` — текущие клавиши 1:1. Первый PR поведение не меняет.
-- `macos` — преобразование `linux`: у клавиш приложения Ctrl заменяется на Cmd, Ctrl целиком
-  уходит агенту. Свои клавиши Mac (`mac_own`): `⌘D` / `⌘⇧D` — сплиты, `⌘⌥←→↑↓` — фокус панелей
-  (Option-стрелки остаются прыжками по словам в шелле), `⌘⇧]` / `⌘⇧[` и Ctrl Tab — вкладки,
-  `⌘C` / `⌘V`. `⌘`-клик по ссылке. `logo()` в агента не кодируется (`termw/input.rs:24,53`).
-- Пресет по умолчанию — по `target_os`; другой — `keys.preset` в `ui.json` (выбор в Settings).
+- `linux` — current keys 1:1. First PR does not change behavior.
+- `macos` — transformation of `linux`: for app keys Ctrl is replaced with Cmd, and Ctrl goes entirely
+  to the agent. Mac-specific keys (`mac_own`): `⌘D` / `⌘⇧D` — splits, `⌘⌥←→↑↓` — pane focus
+  (Option+arrows remain word jumps in the shell), `⌘⇧]` / `⌘⇧[` and Ctrl Tab — tabs,
+  `⌘C` / `⌘V`. `⌘`-click on links. `logo()` is not encoded to the agent (`termw/input.rs:24,53`).
+- Default preset follows `target_os`; another can be chosen via `keys.preset` in `ui.json` (selected in Settings).
 
-## Конфиг в `ui.json`
+## Config in `ui.json`
 
 ```json
 "keys": {
@@ -58,67 +61,67 @@ macOS — Cmd) и пользовательские правки поверх п�
 }
 ```
 
-- Сочетание: модификаторы (`Ctrl`, `Alt`, `Shift`, `Cmd`) и клавиша через `+`. Клавиша — буква,
-  символ, `Digit` или имя из `NAMED`: `Up`, `Down`, `Left`, `Right`, `Space`, `Enter`, `Esc`,
-  `Tab`, `PageUp`, `PageDown`, `Home`, `End`, `Delete` (на Mac `⌦`), `Insert`, `F1`…`F12`.
-  Backspace в захвате удаляет сочетание, поэтому сам не назначается.
-- `mouse` — модификаторы клика по ссылке и шага колеса без клавиши (`"Alt"`, `"Ctrl+Shift"`);
-  пустой → пресета (Ctrl на Linux, Cmd на macOS). Неразборное значение или пустой набор —
-  предупреждение, остаётся пресет; Shift — предупреждение (его занимает «Shift drag»).
-- `preset` пустой → по ОС. `bind` — только отличия: действие из `bind` целиком заменяет
-  клавиши пресета; `[]` — действие без клавиши.
-- Неизвестный пресет, действие или неразборное сочетание — запись пропускается, действие
-  остаётся на клавише пресета, Settings (и stderr) показывает предупреждение. UI не падает.
-- Правки применяются вместе, потом ищутся конфликты (`Keymap::conflicts`): поменять клавиши
-  двух действий местами можно. Правка, занявшая чужое сочетание, откатывается к пресету; из двух
-  правок на одно сочетание уступает та, что ниже в таблице.
-- `keys` хранится как записан (`KeysConfig`), UI сохраняет его без изменений.
-- UI переписывает `ui.json` при любом изменении состояния: ручная правка при запущенном UI
-  потеряется. Править руками незачем — есть редактор; если всё же руками, то при закрытом UI.
+- Chord: modifiers (`Ctrl`, `Alt`, `Shift`, `Cmd`) and key joined with `+`. Key is a letter,
+  symbol, `Digit`, or a name from `NAMED`: `Up`, `Down`, `Left`, `Right`, `Space`, `Enter`, `Esc`,
+  `Tab`, `PageUp`, `PageDown`, `Home`, `End`, `Delete` (`⌦` on Mac), `Insert`, `F1`…`F12`.
+  Backspace clears a binding during capture, so it cannot be bound itself.
+- `mouse` — link click and wheel step modifiers without a key (`"Alt"`, `"Ctrl+Shift"`);
+  empty → preset (Ctrl on Linux, Cmd on macOS). Unparseable value or empty set →
+  warning, preset stays; Shift → warning (taken by "Shift drag").
+- Empty `preset` → by OS. `bind` — overrides only: an action in `bind` completely replaces the
+  preset's keys; `[]` — unbound action.
+- Unknown preset, action, or unparseable chord — entry is skipped, the action keeps its
+  preset key, Settings (and stderr) shows a warning. UI does not crash.
+- Overrides are applied together, then conflicts are checked (`Keymap::conflicts`): swapping
+  two actions' keys works. An override that takes another action's chord falls back to the preset;
+  between two overrides claiming the same chord, the lower one in the table yields.
+- `keys` is stored as written (`KeysConfig`); UI preserves it unchanged.
+- UI rewrites `ui.json` on any state change: manual edits while UI is running will be lost.
+  There is no need to edit by hand — use the editor; if editing by hand, do so with the UI closed.
 
-## Проверки (в рантайме и в тестах)
+## Checks (Runtime and Tests)
 
-- **Конфликт** — одно сочетание у двух действий в общем контексте; ищет `Keymap::conflicts`
-  по правилам совпадения (цифра покрывает `Digit`, у символов Shift не различается; пары вида
-  `/` и `?` зависят от раскладки и не ловятся). Редактор отказывает и
-  называет занятое действие; из конфига — побеждает пресет, предупреждение в Settings.
-  Тест: в каждом пресете конфликтов нет (бывший `no_key_does_two_things_in_one_context`).
-- **Терминал**: сочетание без Ctrl, Alt или Cmd в контексте `Terminal` не срабатывает (буквы — агенту).
-- **Управляющие клавиши агента** (`Ctrl+C/D/R/Z/L/A/E/U/W`, Ctrl+стрелки) в контексте `Terminal`
-  — предупреждение «агент не получит Ctrl+R» (К4).
-- Буква O не используется (SYSTEM.md §8) — проверка пресетов; редактор предупреждает.
+- **Conflict** — the same chord on two actions in a shared context; checked by `Keymap::conflicts`
+  using matching rules (a digit covers `Digit`, Shift is ignored on symbols; layout-dependent pairs
+  like `/` and `?` are not caught). The editor rejects it and
+  names the occupying action; from config — the preset wins, with a warning in Settings.
+  Test: no preset has conflicts (formerly `no_key_does_two_things_in_one_context`).
+- **Terminal**: a chord without Ctrl, Alt, or Cmd in `Terminal` context never fires (letters go to the agent).
+- **Agent control keys** (`Ctrl+C/D/R/Z/L/A/E/U/W`, Ctrl+arrows) in `Terminal` context
+  — warning "agent will not receive Ctrl+R" (K4).
+- Letter O is unused (SYSTEM.md §8) — checked on presets; editor warns.
 
 ## Settings (`views/settings.rs` `shortcuts`, `app/keys.rs` `KeysMsg`)
 
-- Сверху — пресет («This OS» / «Linux» / «macOS») и «Reset all» (очищает `bind`), строка
-  «Link click / wheel modifier» (Preset / Ctrl / Alt / Cmd, `KeysMsg::Mouse`), под ними —
-  предупреждения конфига.
-- Все действия `ALL` по группам `Group` в порядке таблицы; у каждого — кнопка на сочетание, «+»
-  и «Reset», если действие есть в `bind`. Ниже — справочные строки не из таблицы (клик по
-  ссылке, `OTHER_KEYS`).
-- Клик по сочетанию (или «+») начинает захват (`App::rebinding`): Esc — отмена, Backspace —
-  удалить это сочетание. Захват — первые строки `handle_key`, поэтому сочетания приложения и Esc
-  Settings в этот момент не срабатывают. Захват кончается при уходе из Settings и потере фокуса
-  окна. Нажатие → `Chord::from_press` (одиночный модификатор — ждём дальше; клавиша не из
-  `NAMED`, например Backspace, — отказ). У действий с номером (`takes_digit`) меняется только
-  модификатор.
-- Новый список сочетаний проверяется на конфликты (`Keymap::conflicts`, только пары с этим
-  действием); конфликт — отказ строкой под действием с кнопкой «Take over», состояние не
-  меняется. «Take over» (`KeysMsg::TakeOver`) снимает конфликтующее сочетание со всех действий,
-  с которыми оно пересекается (их другие сочетания остаются), и ставит отказанное; всё или
-  ничего, проверка на кандидате. Строка называет снятое: «Ctrl B removed from «…»». Отложенное
-  сочетание сбрасывает любой другой `KeysMsg` и уход со страницы. Иначе `bind`
-  обновляется как разница с пресетом (сочетания пресета — запись удаляется), `App::keys`
-  пересобирается из конфига, предупреждения `Keymap::warnings` (К4, «не сработает в
-  терминале», буква O) — строкой под действием. `ui.json` пишет обычное сохранение.
-- Ограничение: на macOS часть системных сочетаний (`⌘Q`, `⌘H`, `⌘Tab`, `⌘Space`) до iced не
-  доходит и захвачена быть не может.
+- At top — preset ("This OS" / "Linux" / "macOS") and "Reset all" (clears `bind`),
+  "Link click / wheel modifier" row (Preset / Ctrl / Alt / Cmd, `KeysMsg::Mouse`), and
+  config warnings underneath.
+- All `ALL` actions grouped by `Group` in table order; each has a button per chord, "+"
+  and "Reset" if the action is in `bind`. Below — reference rows not in the table (link
+  click, `OTHER_KEYS`).
+- Clicking a chord (or "+") starts capture (`App::rebinding`): Esc — cancel, Backspace —
+  remove this chord. Capture runs at the top of `handle_key`, so app shortcuts and Settings Esc
+  do not fire during capture. Capture ends on leaving Settings or losing window focus.
+  Key press → `Chord::from_press` (bare modifier — keep waiting; key not in
+  `NAMED`, e.g., Backspace — rejected). For digit actions (`takes_digit`), only the
+  modifier changes.
+- The new chord list is checked for conflicts (`Keymap::conflicts`, only pairs involving this
+  action); on conflict — rejected with a line under the action and a "Take over" button, state
+  unchanged. "Take over" (`KeysMsg::TakeOver`) strips the conflicting chord from all overlapping
+  actions (keeping their other chords) and applies the rejected one; all-or-nothing, validated on a
+  candidate. The line names what was removed: "Ctrl B removed from «…»". Any other `KeysMsg` or
+  leaving the page clears the pending chord. Otherwise `bind` is updated as a diff against the
+  preset (matching preset chords removes the entry), `App::keys` is rebuilt from config, and
+  `Keymap::warnings` (K4, "won't fire in terminal", letter O) appear as a line under the action.
+  `ui.json` is written by normal save.
+- Limitation: on macOS some system shortcuts (`⌘Q`, `⌘H`, `⌘Tab`, `⌘Space`) never reach iced
+  and cannot be captured.
 
-## Этапы (один этап — один PR)
+## Stages (One Stage — One PR)
 
-| # | Что | Поведение |
+| # | What | Behavior |
 |---|---|---|
-| 1 ✅ #102 | `Action` + `Chord` (разбор, печать), одна таблица вместо `KEYS`/`HOTKEYS`, пресет `linux`, явные контексты, `Keymap` в `App`; подсветка номеров и закрытие палитры — от клавиш действий | не меняется, кроме `?`: Alt ↑ и Alt ↓ — две строки, ответ в peek — `1–0`. Модификатор Ctrl-клика и Ctrl-колеса и стрелки/Esc экрана PR пока в коде |
-| 2 ✅ #103 | Пресет `macos` по умолчанию на macOS, подписи по ОС (`⌃⌥⇧⌘` в порядке Apple, `Glyphs`); `Keymap::reserved` — модификаторы приложения в терминале (Cmd везде, Ctrl ⇧ на Linux) не уходят агенту и без бинда; модификатор ссылки и колеса — `Keymap::mouse` | macOS: Cmd-клавиши (часть этапа 4 `macos.md`) |
-| 3 ✅ #103 | `ui.json` → `keys`: загрузка (`Keymap::from_config`), `bind` поверх пресета, конфликты, предупреждения | клавиши из конфига |
-| 4 ✅ #386 | Редактор в Settings: захват, конфликты, предупреждения, сброс, пресет | настройка из UI |
+| 1 ✅ #102 | `Action` + `Chord` (parse, format), single table replacing `KEYS`/`HOTKEYS`, `linux` preset, explicit contexts, `Keymap` in `App`; digit highlights and palette close driven by action keys | unchanged, except `?`: Alt ↑ and Alt ↓ are two rows, reply in peek — `1–0`. Ctrl-click / Ctrl-wheel modifier and PR screen arrows/Esc remain in code for now |
+| 2 ✅ #103 | `macos` preset default on macOS, per-OS labels (`⌃⌥⇧⌘` in Apple order, `Glyphs`); `Keymap::reserved` — app modifiers in terminal (Cmd everywhere, Ctrl ⇧ on Linux) are not forwarded to the agent even unbound; link and wheel modifier — `Keymap::mouse` | macOS: Cmd keys (part of stage 4 of `macos.md`) |
+| 3 ✅ #103 | `ui.json` → `keys`: loading (`Keymap::from_config`), `bind` on top of preset, conflicts, warnings | keys from config |
+| 4 ✅ #386 | Editor in Settings: capture, conflicts, warnings, reset, preset | configurable from UI |

@@ -1,100 +1,100 @@
-# Рендер Ghostty 1.4: что изменилось и что применимо к нам
+# Ghostty 1.4 Renderer: What Changed and What Applies to Us
 
-Дата: 2026-10-31. База сравнения: `crates/ui/src/termw/gpu.rs` на `ca96c22`
-(iced 0.14, wgpu 27, alacritty_terminal 0.26). Пути и номера строк ниже — на тот коммит; после
-#620 `termw/gpu.rs` разделён: `Grid::draw`, `build_frame`, `cursor` остались в `termw/gpu.rs`,
-кодирование инстансов — `termw/gpu/encode.rs`, атлас — `termw/gpu/atlas.rs`, шейдер и
-конвейер — `termw/gpu/pipeline.rs`.
+Date: 2026-10-31. Comparison baseline: `crates/ui/src/termw/gpu.rs` at `ca96c22`
+(iced 0.14, wgpu 27, alacritty_terminal 0.26). Paths and line numbers below are as of that commit; after
+#620 `termw/gpu.rs` was split: `Grid::draw`, `build_frame`, `cursor` remained in `termw/gpu.rs`,
+instance encoding — `termw/gpu/encode.rs`, atlas — `termw/gpu/atlas.rs`, shader and
+pipeline — `termw/gpu/pipeline.rs`.
 
-**Релиз существует:** Ghostty 1.4.0 вышел 2026-10-27
-([release notes](https://ghostty.org/docs/install/release-notes/1-4-0), тег `v1.4.0`,
-milestone 1.4.0: 1299 закрытых задач). Числа Ghostty ниже взяты из этих заметок и из PR.
-Оценки выигрыша, трудозатрат и риска для нас — **мои оценки**, а не факты из источников.
+**Release exists:** Ghostty 1.4.0 shipped on 2026-10-27
+([release notes](https://ghostty.org/docs/install/release-notes/1-4-0), tag `v1.4.0`,
+milestone 1.4.0: 1299 closed issues). Ghostty numbers below are taken from these notes and PRs.
+Estimates of gains, effort, and risk for us are **my estimates**, not facts from the sources.
 
-## Вывод
+## Conclusion
 
-Главное для нас — не новый OpenGL-рендер (он решает проблему GTK, которой у нас нет), а работа
-над временем удержания lock на кадр. Наш `build_frame` на полностью цветном экране 286×63 держит
-`TermShared` 3,8 мс (p50) при интервале кадра 8 мс, это в 9 раз дороже простого текста. Часть
-остальных идей 1.4 у нас уже реализована.
+The main takeaway for us is not the new OpenGL renderer (it solves a GTK problem we do not have), but
+reducing per-frame lock hold time. Our `build_frame` on a fully colored 286×63 screen holds
+`TermShared` for 3.8 ms (p50) at an 8 ms frame interval, which is 9× more expensive than plain text.
+Some of the other 1.4 ideas are already implemented in our codebase.
 
-## Что изменилось в Ghostty 1.4
+## What Changed in Ghostty 1.4
 
-| Изменение | Зачем | Числа из источника | Источник |
+| Change | Why | Numbers from Source | Source |
 |---|---|---|---|
-| Linux: рендер через EGL на своём потоке, кадр отдаётся GTK как DMABUF; `GtkGLArea` убран | контекст `GtkGLArea` живёт на main thread и вынуждал держать там GL-вызовы; плохо сочетался с triple buffering | чисел нет; заявлено «should greatly reduce tearing». Без экспорта DMABUF — копирование через CPU | [notes](https://ghostty.org/docs/install/release-notes/1-4-0), [#14052](https://github.com/ghostty-org/ghostty/pull/14052) |
-| EGL display берётся у GTK, когда возможно | иначе можно выбрать другой GPU и получить несовместимые DMABUF-модификаторы | чисел нет | [#14636](https://github.com/ghostty-org/ghostty/pull/14636) |
-| Настоящий дробный scale в GTK | текстура 1:1 с device pixels; текст и box-drawing резкие при 125%/150% | чисел нет | [#14269](https://github.com/ghostty-org/ghostty/pull/14269) |
-| `RenderState.update`: фазы `beginUpdate`/`endUpdate`, обход page chunks, masked vector compares | данные собираются под lock, обрабатываются без него; lock мешает I/O-потоку на цветном скролле | 120×80, M4 Max: clean 202→19 нс; 1 dirty row 290→54 нс; full styled 9,3→2,4 мкс (total 8,0); 250×150 styled 49,9→9,4 мкс (total 31,6); plain 1,9→1,9 мкс | [#13227](https://github.com/ghostty-org/ghostty/pull/13227) |
-| Ключи кэша глифов и кодпоинтов — packed `u64`; таблица nerd-font constraints | дешёвое сравнение и хэш на горячем пути | `renderGlyph` 22%→1,8% профиля, но fps 766→774 (~1%); `CodepointKey` fps 749→772 (3%); `getConstraint` ~16%→0,7%, fps ровный | [#14300](https://github.com/ghostty-org/ghostty/pull/14300), [#14301](https://github.com/ghostty-org/ghostty/pull/14301), [#14420](https://github.com/ghostty-org/ghostty/pull/14420) |
-| Нет аллокаций link-буферов без активных ссылок | буферы растут с viewport и строились на обновлении кадра | чисел нет | [#13258](https://github.com/ghostty-org/ghostty/pull/13258) |
-| macOS: display link паркуется в простое; unfocused-поверхности рисуют по vsync, а не на каждую запись | unfocused делал Metal submit на каждый PTY wakeup; PR отмечает, что интерфейсы AI-агентов любят анимацию | старт/стоп link 103–121 мкс на кадр против 29–35 мкс при постоянном ходе | [#14035](https://github.com/ghostty-org/ghostty/pull/14035), [#14068](https://github.com/ghostty-org/ghostty/pull/14068) |
-| Скрытые поверхности отпускают GPU-ресурсы (macOS); скрытые вкладки GTK не рисуются | ресурсы держались всё время жизни поверхности | 1 видимая + 20 скрытых, Metal: 384,6→18,3 MiB; восстановление 0,43 мс в среднем | [#14017](https://github.com/ghostty-org/ghostty/pull/14017), [#12760](https://github.com/ghostty-org/ghostty/pull/12760) |
-| Рост Metal-буферов без лишней аллокации | баг: двойное умножение на `sizeOf` | чисел нет | [#13490](https://github.com/ghostty-org/ghostty/pull/13490) |
-| Сжатие скроллбэка в простое | резидентная память истории | −70…90% на типичном тексте; лимит по умолчанию 10→50 МБ | [notes](https://ghostty.org/docs/install/release-notes/1-4-0) |
-| Kitty graphics: анимация, relative placements, SIMD-разбор | 100% спецификации | ~16× быстрее разбор 64 MiB, x86_64 Linux | [notes](https://ghostty.org/docs/install/release-notes/1-4-0) |
-| I/O и парсер (не рендер, но влияет на поток) | | ASCII 128→725 МБ/с в бенче парсера; `cat` 150 МБ на macOS 1,5 с→566 мс | [notes](https://ghostty.org/docs/install/release-notes/1-4-0) |
+| Linux: EGL rendering on its own thread, frame handed to GTK as DMABUF; `GtkGLArea` removed | `GtkGLArea` context lives on the main thread and forced GL calls to stay there; interacted poorly with triple buffering | no numbers; claimed "should greatly reduce tearing". Without DMABUF export — copy through CPU | [notes](https://ghostty.org/docs/install/release-notes/1-4-0), [#14052](https://github.com/ghostty-org/ghostty/pull/14052) |
+| EGL display obtained from GTK when possible | otherwise a different GPU could be selected, yielding incompatible DMABUF modifiers | no numbers | [#14636](https://github.com/ghostty-org/ghostty/pull/14636) |
+| Native fractional scale in GTK | 1:1 texture with device pixels; text and box-drawing are sharp at 125%/150% | no numbers | [#14269](https://github.com/ghostty-org/ghostty/pull/14269) |
+| `RenderState.update`: `beginUpdate`/`endUpdate` phases, page-chunk traversal, masked vector compares | data is collected under lock and processed without it; lock stalls the I/O thread during colored scroll | 120×80, M4 Max: clean 202→19 ns; 1 dirty row 290→54 ns; full styled 9.3→2.4 µs (total 8.0); 250×150 styled 49.9→9.4 µs (total 31.6); plain 1.9→1.9 µs | [#13227](https://github.com/ghostty-org/ghostty/pull/13227) |
+| Glyph and codepoint cache keys — packed `u64`; nerd-font constraints table | cheap comparison and hashing on the hot path | `renderGlyph` 22%→1.8% of profile, but fps 766→774 (~1%); `CodepointKey` fps 749→772 (3%); `getConstraint` ~16%→0.7%, fps flat | [#14300](https://github.com/ghostty-org/ghostty/pull/14300), [#14301](https://github.com/ghostty-org/ghostty/pull/14301), [#14420](https://github.com/ghostty-org/ghostty/pull/14420) |
+| No link-buffer allocations without active links | buffers grew with viewport and were built on frame update | no numbers | [#13258](https://github.com/ghostty-org/ghostty/pull/13258) |
+| macOS: display link parks when idle; unfocused surfaces draw on vsync instead of every write | unfocused did a Metal submit on every PTY wakeup; PR notes that AI agent UIs love animations | link start/stop 103–121 µs per frame vs 29–35 µs when running continuously | [#14035](https://github.com/ghostty-org/ghostty/pull/14035), [#14068](https://github.com/ghostty-org/ghostty/pull/14068) |
+| Hidden surfaces release GPU resources (macOS); hidden GTK tabs do not render | resources were held for the entire lifetime of the surface | 1 visible + 20 hidden, Metal: 384.6→18.3 MiB; restore 0.43 ms average | [#14017](https://github.com/ghostty-org/ghostty/pull/14017), [#12760](https://github.com/ghostty-org/ghostty/pull/12760) |
+| Metal buffer growth without extra allocation | bug: double multiplication by `sizeOf` | no numbers | [#13490](https://github.com/ghostty-org/ghostty/pull/13490) |
+| Idle scrollback compression | resident history memory | −70…90% on typical text; default limit 10→50 MB | [notes](https://ghostty.org/docs/install/release-notes/1-4-0) |
+| Kitty graphics: animation, relative placements, SIMD parsing | 100% of spec | ~16× faster parsing 64 MiB, x86_64 Linux | [notes](https://ghostty.org/docs/install/release-notes/1-4-0) |
+| I/O and parser (not renderer, but affects the thread) | | ASCII 128→725 MB/s in parser bench; `cat` 150 MB on macOS 1.5 s→566 ms | [notes](https://ghostty.org/docs/install/release-notes/1-4-0) |
 
-Автор #13227 пишет, что заметной разницы для пользователей не ждёт: этот путь и раньше был
-быстрым. Наш случай другой, см. ниже.
+The author of #13227 writes that they do not expect a noticeable difference for users: that path was
+already fast. Our case is different, see below.
 
-## Наш рендер сейчас
+## Our Renderer Today
 
-- `Grid::draw` на UI-потоке держит `shared.lock()` весь `build_frame` (`gpu.rs:50`); воркер
-  кормит терминал под тем же lock кусками по 64 КиБ (`termworker.rs`), будит UI не чаще 8 мс.
-- Каждый новый `gen` пересобирает кадр и целиком переливает инстансы (`write_buffer`);
-  `Term::damage()` не используется, хотя в alacritty_terminal 0.26 есть.
-- `build_lines` строит `Run` с текстом на каждый участок одного стиля.
-- Глифы: `HashMap<(char, Style), _>` со стандартным хэшем, один lookup на глиф в `prepare`.
-- `ICED_PRESENT_MODE=no_vsync`: по комментарию в `main.rs`, wgpu берёт Immediate, затем Mailbox,
-  затем Fifo.
-- Скрытые панели уже не рисуются, `trim` освобождает их буферы; атлас общий, 4 МБ.
+- `Grid::draw` on the UI thread holds `shared.lock()` for the entire `build_frame` (`gpu.rs:50`); the worker
+  feeds the terminal under the same lock in 64 KiB chunks (`termworker.rs`), waking the UI at most every 8 ms.
+- Every new `gen` rebuilds the frame and re-uploads all instances (`write_buffer`);
+  `Term::damage()` is unused, even though alacritty_terminal 0.26 provides it.
+- `build_lines` constructs a `Run` with text for each span of the same style.
+- Glyphs: `HashMap<(char, Style), _>` with the default hasher, one lookup per glyph in `prepare`.
+- `ICED_PRESENT_MODE=no_vsync`: per the comment in `main.rs`, wgpu picks Immediate, then Mailbox,
+  then Fifo.
+- Hidden panes already skip drawing, `trim` frees their buffers; the atlas is shared, 4 MB.
 
-### Замер (2026-10-31)
+### Benchmark (2026-10-31)
 
-Headless, без GPU, демона и UI: временный `#[ignore]`-тест, в репозиторий не вошёл. Release,
-i9-11900KF. `feed` — 64 МБ через `TermShared::feed`, `build_frame` — 2000 прогонов на готовой
-сетке; это время под lock. Простой машины не обеспечивался, поэтому p99 шумный.
+Headless, without GPU, daemon, or UI: temporary `#[ignore]` test, not committed to the repo. Release,
+i9-11900KF. `feed` — 64 MB through `TermShared::feed`, `build_frame` — 2000 runs on a pre-populated
+grid; this is time under lock. Machine idleness was not enforced, so p99 is noisy.
 
-| Экран | feed, МБ/с | `build_frame` p50 / p99 | глифов | инстансы, КБ |
+| Screen | feed, MB/s | `build_frame` p50 / p99 | glyphs | instances, KB |
 |---|---|---|---|---|
-| plain 286×63 | 52 | 0,43 / 3,8 мс | 17 670 | 897 |
-| кириллица 286×63 | 79 | 0,38 / 4,1 мс | 17 670 | 897 |
-| цветной, смена цвета на каждом глифе, 286×63 | 96 | **3,8 / 10,9 мс** | 8 804 | 447 |
-| тот же цветной, 120×80 | 84 | **1,8 / 6,3 мс** | 4 661 | 236 |
+| plain 286×63 | 52 | 0.43 / 3.8 ms | 17 670 | 897 |
+| Cyrillic 286×63 | 79 | 0.38 / 4.1 ms | 17 670 | 897 |
+| colored, color change on every glyph, 286×63 | 96 | **3.8 / 10.9 ms** | 8 804 | 447 |
+| same colored, 120×80 | 84 | **1.8 / 6.3 ms** | 4 661 | 236 |
 
-`cursor()` — ~40 нс. `Cell` — 24 байта, значит полный скроллбэк 10 000 строк по 286 колонок ≈
-69 МБ. Цветной `feed` выше в МБ/с потому, что байты там в основном escape-последовательности.
-Цветной сценарий — намеренно худший случай, реальный вывод агента мягче. Строки plain и кириллицы
-для 120×80 потеряны при обрезке вывода. `prepare` и ожидание lock здесь не мерились.
+`cursor()` — ~40 ns. `Cell` is 24 bytes, so a full scrollback of 10 000 lines × 286 columns ≈
+69 MB. Colored `feed` is higher in MB/s because the bytes there are mostly escape sequences.
+The colored scenario is intentionally worst-case; real agent output is milder. The plain and Cyrillic rows
+for 120×80 were lost when the output was truncated. `prepare` and lock wait time were not measured here.
 
-**Числа Ghostty и наши напрямую не сравнимы:** их `RenderState.update` — только снимок на другой
-машине; наш `build_frame` ещё строит `Run` и инстансы. Общий вывод один: у нас под lock идёт вся
-сборка кадра.
+**Ghostty's numbers and ours are not directly comparable:** their `RenderState.update` is just a snapshot on a different
+machine; our `build_frame` also builds `Run`s and instances. The overall takeaway is the same: we do the entire
+frame build under lock.
 
-## Применимость идей
+## Applicability of Ideas
 
-| Идея | Применимо | Ожидаемый выигрыш | Трудозатраты | Риск |
+| Idea | Applicable | Expected Gain | Effort | Risk |
 |---|---|---|---|---|
-| Сборка кадра вне lock (`begin/endUpdate`) и без аллокаций на run | да, прямой аналог | lock на цветном экране — с 3,8 мс ориентировочно до долей мс; воркер меньше ждёт; UI-поток выигрывает только от отказа от аллокаций | 0,5–1 день | низкий: `build_frame` покрыт тестами; нужен снимок ячеек, ср. `terminal-render.md` §8 |
-| Быстрый lookup глифов (массив для ASCII/кириллицы вместо `HashMap`) | да | неизвестно: `prepare` не мерили; у Ghostty профиль менялся сильно, fps — на 1–3% | 0,5 дня | низкий; сначала снять `prepare` через `PROTOAGENT_UI_PROF` |
-| Частичное обновление по `Term::damage()` | да, условно | при вводе — одна строка вместо 897 КБ; при скролле выигрыша нет, грязный весь экран | 1–2 дня | средний: устаревшие строки на экране. `terminal-render.md` §3 отложил это до замера |
-| vsync вместо Immediate; кап кадров unfocused-панелей | частично | уже есть слияние 8 мс и рисование по изменению. vsync вернёт задержку ввода, из-за которой его убрали | 0,5 дня на эксперимент | средний: регресс `key→frame` |
-| Свой render thread, DMABUF | нет | present держит iced; проблемы `GtkGLArea` у нас нет | большие | высокий: обход iced |
-| Triple buffering | отдельной работы нет | определяется swapchain wgpu и драйвером | — | — |
-| Дробный scale | уже есть | `Geo` привязывает позиции к экранным пикселям, box-drawing — по точной ячейке; проверить глазами на 125%/150% | — | — |
-| Освобождение ресурсов скрытых панелей | уже есть | `trim`, общий атлас | — | — |
-| Рост буферов | бага нет | `Buf::write` считает в байтах | — | — |
-| Сжатие скроллбэка | нет | это хранилище VT-движка; у нас ≤ ~69 МБ на панель | форк движка | высокий |
-| Kitty graphics | не сейчас | нужен другой VT-движок | большие | см. libghostty |
-| libghostty-vt | рано | API всё ещё WIP, тега нет; заметки ждут его до Ghostty 1.5 (план: март 2027) | — | **`terminal-render.md` §8 устарел**: там стабильный релиз ожидается с 1.4 |
+| Frame assembly outside lock (`begin/endUpdate`) and zero allocations per run | yes, direct analogue | lock on colored screen — from 3.8 ms roughly down to fractions of a ms; worker waits less; UI thread benefits only from dropping allocations | 0.5–1 day | low: `build_frame` is test-covered; needs a cell snapshot, cf. `terminal-render.md` §8 |
+| Fast glyph lookup (array for ASCII/Cyrillic instead of `HashMap`) | yes | unknown: `prepare` wasn't measured; in Ghostty the profile changed a lot, fps by 1–3% | 0.5 day | low; profile `prepare` first via `PROTOAGENT_UI_PROF` |
+| Partial update via `Term::damage()` | yes, conditionally | on typing — one line instead of 897 KB; on scroll no gain, entire screen is dirty | 1–2 days | medium: stale lines on screen. `terminal-render.md` §3 deferred this until measured |
+| vsync instead of Immediate; frame cap on unfocused panes | partially | already have 8 ms coalescing and redraw-on-change. vsync will bring back the input latency it was removed for | 0.5 day for experiment | medium: `key→frame` regression |
+| Custom render thread, DMABUF | no | present is owned by iced; we don't have the `GtkGLArea` problem | large | high: bypassing iced |
+| Triple buffering | no separate work | determined by wgpu swapchain and driver | — | — |
+| Fractional scale | already exists | `Geo` snaps positions to screen pixels, box-drawing uses exact cell bounds; visually verify at 125%/150% | — | — |
+| Freeing resources of hidden panes | already exists | `trim`, shared atlas | — | — |
+| Buffer growth | no bug | `Buf::write` counts in bytes | — | — |
+| Scrollback compression | no | that's VT engine storage; we have ≤ ~69 MB per pane | engine fork | high |
+| Kitty graphics | not now | requires a different VT engine | large | see libghostty |
+| libghostty-vt | too early | API is still WIP, no tag; release notes expect it by Ghostty 1.5 (planned: March 2027) | — | **`terminal-render.md` §8 is outdated**: it expects a stable release starting with 1.4 |
 
-## Рекомендация
+## Recommendation
 
-1. **Сделать:** снять `prepare` и ожидание lock в `prof`, затем вынести сборку кадра из lock и
-   убрать аллокации на `Run`. Единственная идея, которую подтверждает наш замер.
-2. **Сделать после замера:** массив для частых глифов, если `prepare` окажется заметной долей.
-3. **Отложить:** `damage`-обновления; нужны, только если заливка 897 КБ видна в `prepare`.
-4. **Проверить вручную:** фактический present mode и tearing на Wayland, резкость на 125%/150%.
-5. **Не делать:** render thread, DMABUF, сжатие скроллбэка, Kitty graphics, переход на libghostty.
-6. **Поправить документ:** срок libghostty в `terminal-render.md` §8.
+1. **Do:** capture `prepare` and lock wait in `prof`, then move frame assembly out of the lock and
+   eliminate `Run` allocations. The only idea confirmed by our benchmark.
+2. **Do after measuring:** array for common glyphs, if `prepare` turns out to be a noticeable share.
+3. **Defer:** `damage` updates; needed only if uploading 897 KB shows up in `prepare`.
+4. **Verify manually:** actual present mode and tearing on Wayland, sharpness at 125%/150%.
+5. **Do not do:** render thread, DMABUF, scrollback compression, Kitty graphics, migrating to libghostty.
+6. **Update doc:** libghostty timeline in `terminal-render.md` §8.

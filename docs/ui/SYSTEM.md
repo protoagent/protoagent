@@ -1,189 +1,189 @@
-# Дизайн-система protoagent (B4)
+# protoagent Design System (B4)
 
-Эталон: `docs/ui/mockup/b4.html`; на его основе — `fleet.html` (ноды, `docs/ui/FLEET-DESIGN.md`) и `pipeline.html` (граф прогона). Правила ниже обязательны и для макета, и для `crates/ui` (токены переезжают в `theme.rs` один к одному). Значение вне токенов — ошибка, а не стиль.
+Reference: `docs/ui/mockup/b4.html`; built on the same foundation — `fleet.html` (nodes, `docs/ui/FLEET-DESIGN.md`) and `pipeline.html` (run graph). The rules below are mandatory for both the mockup and `crates/ui` (tokens map 1:1 into `theme.rs`). A value outside the tokens is a bug, not a style.
 
-Откуда: два UX-аудита 2026-10-28 (B2 → B3 → B4). Системные пункты S-1…S-9 повторного аудита закрыты этими правилами.
+Origin: two UX audits on 2026-10-28 (B2 → B3 → B4). Systemic items S-1…S-9 from the follow-up audit are closed by these rules.
 
-## 1. Цвет: оттенок значит только состояние
+## 1. Color: Hue Means State Only
 
-| Токен | Значение | Где разрешён |
+| Token | Meaning | Where Allowed |
 |---|---|---|
-| `--run` / `-t` / `-b` | агент работает | StateMark, StateWord, полоса прогресса терминала |
-| `--wait` / `-t` / `-b` | агент спрашивает меня | StateMark, StateWord, рамка панели терминала (`wait_ring`: не строки вопроса — это TUI агента); `-t` жирным — CPU / RAM выше порога из настроек (по умолчанию 25% / 1 GB) в шапке панели и второй строке rail |
-| `--ready` / `-t` / `-b` | агент закончил, есть PR | StateMark, StateWord |
-| `--err` / `-t` / `-b` | агент или система упали | StateMark, StateWord, StateBlock error, баннер демона; `-t` жирным — CPU / RAM выше двойного порога из настроек в шапке панели и второй строке rail |
-| `--done` | сессия завершена | StateMark |
-| `--ok` | система в порядке (демон) | StateMark в шапке |
-| `--pos` / `--neg` | строки диффа | только `+N` / `−N`; приглушены, чтобы не читаться как состояние |
+| `--run` / `-t` / `-b` | agent is running | StateMark, StateWord, terminal progress bar |
+| `--wait` / `-t` / `-b` | agent is asking me | StateMark, StateWord, terminal pane border (`wait_ring`: not question lines — that is the agent's TUI); bold `-t` — CPU / RAM above the configured threshold (default 25% / 1 GB) in the pane header and second rail line |
+| `--ready` / `-t` / `-b` | agent finished, has a PR | StateMark, StateWord |
+| `--err` / `-t` / `-b` | agent or system crashed | StateMark, StateWord, StateBlock error, daemon banner; bold `-t` — CPU / RAM above 2× the configured threshold in the pane header and second rail line |
+| `--done` | session finished | StateMark |
+| `--ok` | system healthy (daemon) | StateMark in header |
+| `--pos` / `--neg` | diff lines | `+N` / `−N` only; muted so they do not read as state |
 
-Всё остальное нейтрально: выделение (`--raised` + полоса `--fg` 2px; в рельсе — рамка `--line-2` вокруг строки, см. § 3), фокус (`--fg`), «непрочитано», ссылки, звезда, субагенты, CPU (полоса ярче `--fg` только выше 50% машины), риск в настройках запуска (⚠ + рамка `--decor`). Исключения с фирменными цветами — иконки сайтов в строках ссылок (см. Row в § 4) и эмблемы агентов (`AGENT_CLAUDE` `#e08463`, `AGENT_AGY` `#9b8cfa`, `AGENT_OPENCODE` `#5ec4b6`, с мягким фоном `11%`; `shell` и `generic` — нейтральный `--fg-2`).
+Everything else is neutral: selection (`--raised` + 2px `--fg` bar; in the rail — `--line-2` border around the row, see § 3), focus (`--fg`), "unread", links, star, subagents, CPU (bar brighter than `--fg` only above 50% of machine capacity), launch settings risk (⚠ + `--decor` border). Branded-color exceptions are site icons in link rows (see Row in § 4) and agent emblems (`AGENT_CLAUDE` `#e08463`, `AGENT_AGY` `#9b8cfa`, `AGENT_OPENCODE` `#5ec4b6`, with a soft `11%` background; `shell` and `generic` use neutral `--fg-2`).
 
-### 1a. Исключение: PR выглядят как на GitHub
+### 1a. Exception: PRs Look Like GitHub
 
-PR каждый день читаются на github.com, поэтому внутри PR-компонентов (`.gh*`, полоса стека `.pb-*`; «changes requested» в полосе — контурный сегмент, штриховки в iced нет) берутся палитра, октиконки и слова GitHub — их не нужно заново учить (закон Якоба). За пределами этих компонентов `--gh-*` не используются.
+PRs are read every day on github.com, so inside PR components (`.gh*`, stack bar `.pb-*`; "changes requested" in the bar uses an outlined segment since iced has no hatching), GitHub's palette, octicons, and wording are used — they do not need to be relearned (Jakob's Law). Outside these components, `--gh-*` tokens must not be used.
 
-| Токен | Значение |
+| Token | Meaning |
 |---|---|
-| `--gh-open` #3fb950 | открытый PR (иконка git-pull-request), CI прошёл ✓, Approved |
-| `--gh-merged` #ab7df8 | merged (иконка git-merge) |
-| `--gh-draft` #9198a1 | draft, Review required в полосе стека |
-| `--gh-closed` #f85149 | CI не прошёл ✗, Changes requested |
-| `--gh-pending` #d29922 | CI идёт ●, New commits после ревью |
-| `--gh-link` #4493f8 | заголовок PR при наведении |
+| `--gh-open` #3fb950 | open PR (`git-pull-request` icon), CI passed ✓, Approved |
+| `--gh-merged` #ab7df8 | merged (`git-merge` icon) |
+| `--gh-draft` #9198a1 | draft, Review required in the stack bar |
+| `--gh-closed` #f85149 | CI failed ✗, Changes requested |
+| `--gh-pending` #d29922 | CI running ●, New commits after review |
+| `--gh-link` #4493f8 | PR title on hover |
 
-Строка PR (как элемент списка GitHub): иконка состояния · заголовок 600 и иконка CI · `#97 opened 20m ago by mikeshukshin · Changes requested` · справа комментарии, аватары ревьюеров (круги с инициалами, без сетевых картинок) и наше действие (Merge / Review / Send log / Open). Список — рамка `--r-m` с разделителями; экран PR — шапка «N Open / N Merged». В узком инспекторе автор опускается и статус ревью идёт первым.
+PR row (like a GitHub list item): state icon · title 600 and CI icon · `#97 opened 20m ago by mikeshukshin · Changes requested` · right side has comments, reviewer avatars (circles with initials, no network images), and our action (Merge / Review / Send log / Open). List — `--r-m` border with dividers; PR screen — `"N Open / N Merged"` header. In a narrow inspector, the author is omitted and review status comes first.
 
-**Проверка:** в `crates/ui/src` это держит тест `theme::tests::tokens_stay_in_their_owners`: цвета состояний только в StateMark / StateWord / StateBlock / banner, `GH_*` только в PR-компонентах, `DIFF_*` и `SYN_*` только в `views/feed/*`. Обоснованные исключения (кнопка необратимого действия, выделение и ссылка в терминале) — его список `EXCEPTIONS`.
+**Verification:** in `crates/ui/src` this is enforced by `theme::tests::tokens_stay_in_their_owners`: state colors only in StateMark / StateWord / StateBlock / banner, `GH_*` only in PR components, `DIFF_*` and `SYN_*` only in `views/feed/*`. Justified exceptions (irreversible action button, selection, and link in terminal) live in its `EXCEPTIONS` list.
 
-### 1b. Исключение: headless-лента (diff, подсветка кода и команд)
+### 1b. Exception: Headless Feed (diff, code and command highlighting)
 
-Внутри headless-ленты (`views/feed/*`) код, команды Bash, `/slash`-команды, `@file`-упоминания и строки диффа используют сдержанную синтаксическую палитру `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) и фоновые тинты диффа `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). Кнопка отправки и маркер реплики пользователя в ленте используют тёплый акцент `AGENT_CLAUDE`. За пределами `views/feed/*` токены `DIFF_*` и `SYN_*` запрещены.
+Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` commands, `@file` mentions, and diff lines use a restrained syntax palette `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) and diff background tints `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). The send button and user-turn marker in the feed use the warm `AGENT_CLAUDE` accent. Outside `views/feed/*`, `DIFF_*` and `SYN_*` tokens are forbidden.
 
-## 2. Текст
+## 2. Typography
 
-| Токен | Размер / строка | Для чего |
+| Token | Size / Line | Purpose |
 |---|---|---|
-| `--t-cap` | 11 / 14 | подпись под названием в шапке сессии (состояние, возраст, «почему») |
-| `--t-meta` | 13 / 17 | вторая строка, метки, подсказки клавиш |
-| `--t-body` | 14 / 18 | основной текст, названия в списках |
-| `--t-title` | 16 / 21 | заголовок карточки |
-| `--t-head` | 18 / 23 | название в шапке сессии (инспектор, peek, панель терминала) |
-| `--t-page` | 20 / 26 | заголовок экрана |
+| `--t-cap` | 11 / 14 | subtitle under the name in session header (state, age, "why") |
+| `--t-meta` | 13 / 17 | second line, labels, key hints |
+| `--t-body` | 14 / 18 | body text, list titles |
+| `--t-title` | 16 / 21 | card title |
+| `--t-head` | 18 / 23 | name in session header (inspector, peek, terminal pane) |
+| `--t-page` | 20 / 26 | screen title |
 
-- Начертания: 400 и 600. Других нет.
-- Цвет текста: `--fg` (#edeef0), `--fg-2` (#b0b4ba), `--fg-3` (#8b8d98, ≥4.8:1 на всех поверхностях). `--decor` и `--line*` — никогда не текст.
-- Моноширинный шрифт только для идентификаторов: пути, ветки, команды, `#номера`, хеши, подсказки клавиш. Состояния, счётчики и время — sans с `tabular-nums`.
-- Метки секций — `--t-meta` 600 `--fg-3`, обычный регистр (без капса с разрядкой).
+- Weights: 400 and 600. No others.
+- Text colors: `--fg` (#edeef0), `--fg-2` (#b0b4ba), `--fg-3` (#8b8d98, ≥4.8:1 on all surfaces). `--decor` and `--line*` are never text.
+- Monospace font only for identifiers: paths, branches, commands, `#numbers`, hashes, key hints. States, counters, and times use sans with `tabular-nums`.
+- Section labels: `--t-meta` 600 `--fg-3`, sentence/normal case (no tracked all-caps).
 
-## 3. Пространство и форма
+## 3. Space and Shape
 
-- Сетка 4px: `--s1` 4 · `--s2` 8 · `--s3` 12 · `--s4` 16 · `--s5` 24.
-- Высоты: строка compact 34, standard 52, Row 44; контролы 28, малые 24.
-- Иконки (`theme.rs`): StateMark `MARK` 14; октиконки в строках `ICON_S` 16 / `ICON_M` 18, глиф состояния PR и issue `ICON_L` 20, плитка строки ссылки или файла `BADGE` 26 (иконка сайта в ней — `ICON_S`), глиф кнопки-иконки в шапке `ICON_BTN` 16 в боксе 28 (`H_CTL`), ниже шапки `ICON_BTN_S` 14 в боксе 24 (`H_CTL_S`), шеврон ▼ ▶ в заголовках ноды и проекта рельсы `ICON_CHEV` 9. Все UI-иконки хром-панелей — единый stroke `1.75` на сетке `24×24`.
-- Кнопки-иконки: только SVG-глиф (`icon_btn` в шапке, `icon_btn_s` ниже), стиль quiet — без рамки и фона, фон только при наведении. Текстовые символы (+ ⋯ ☆ ×) кнопками не бывают: они стоят на базовой линии и не совпадают по размеру. Тогл панели тоже quiet: открыта ли панель, видно по ней самой.
-- Ширина по умолчанию: рельс 300, инспектор 310 (перетаскиваются, ширина сохраняется).
-- Радиусы: `--r-s` 4 (kbd, глиф агента) · `--r-m` 6 (кнопки, поля, строки) · `--r-l` 10 (карточки, оверлеи) · `--r-pill` (фильтры).
-- Поверхности: `--depth` (`#0c0c0e`; рама окна: шапка и рельс), `--canvas` (`#131315`; рабочая плита — центр и инспектор на одной плоскости, `--r-l`, рамка `--line-2`, отступ `--s2` справа и снизу; внутри разделены полупрозрачной линией `--line` `rgba(255,255,255,0.06)`), `--raised` (`#1b1b1e`; карточки, выделенная строка), `--overlay` (`#252529`; поповеры, оверлеи, с тенью), `--line-2` (`rgba(255,255,255,0.105)`), `--decor` (`rgba(255,255,255,0.22)`), фон вторичной кнопки `BTN_BG` (`rgba(255,255,255,0.035)`). Hover — полупрозрачный `--hover`, а не новый уровень. Зона сброса перетаскиваемой вкладки — `DROP` (`rgba(255,255,255,0.10)`, рамка `--fg-3`). Выбранный пункт сегментного переключателя — `PICKED` (`rgba(255,255,255,0.10)`, рамка `--decor`).
-- Рельс: лежит на `--depth`; каждый проект — карточка `--canvas` с рамкой `--line` (`--r-l`), название проекта `--t-title`, бейдж `needs_me` прижат к правому краю. Строки сессий разделены отступом 4. Выбранная строка — рамка `--line-2`; фон — цвет её тега, а без тега `--overlay` (ступень над карточкой).
+- 4px grid: `--s1` 4 · `--s2` 8 · `--s3` 12 · `--s4` 16 · `--s5` 24.
+- Heights: compact row 34, standard 52, Row 44; controls 28, small 24.
+- Icons (`theme.rs`): StateMark `MARK` 14; octicons in rows `ICON_S` 16 / `ICON_M` 18, PR and issue state glyph `ICON_L` 20, link or file row badge `BADGE` 26 (site icon inside it — `ICON_S`), header icon-button glyph `ICON_BTN` 16 in a 28 box (`H_CTL`), below header `ICON_BTN_S` 14 in a 24 box (`H_CTL_S`), chevron ▼ ▶ in rail node and project headers `ICON_CHEV` 9. All chrome UI icons share a `1.75` stroke on a `24×24` grid.
+- Icon buttons: SVG glyph only (`icon_btn` in header, `icon_btn_s` below), quiet style — no border or background, background on hover only. Text characters (+ ⋯ ☆ ×) are never buttons: they sit on the text baseline and mismatch in size. Panel toggles are also quiet: whether a panel is open is visible from the panel itself.
+- Default widths: rail 300, inspector 310 (draggable, width persisted).
+- Radii: `--r-s` 4 (kbd, agent glyph) · `--r-m` 6 (buttons, inputs, rows) · `--r-l` 10 (cards, overlays) · `--r-pill` (filters).
+- Surfaces: `--depth` (`#0c0c0e`; window frame: header and rail), `--canvas` (`#131315`; work slab — center and inspector on the same plane, `--r-l`, `--line-2` border, `--s2` margin on right and bottom; divided inside by translucent `--line` `rgba(255,255,255,0.06)`), `--raised` (`#1b1b1e`; cards, selected row), `--overlay` (`#252529`; popovers, overlays, with shadow), `--line-2` (`rgba(255,255,255,0.105)`), `--decor` (`rgba(255,255,255,0.22)`), secondary button background `BTN_BG` (`rgba(255,255,255,0.035)`). Hover is translucent `--hover`, not a new elevation level. Dragged tab drop zone — `DROP` (`rgba(255,255,255,0.10)`, `--fg-3` border). Selected segmented-control item — `PICKED` (`rgba(255,255,255,0.10)`, `--decor` border).
+- Rail: sits on `--depth`; each project is a `--canvas` card with `--line` border (`--r-l`), project title `--t-title`, `needs_me` badge right-aligned. Session rows have 4px spacing. Selected row — `--line-2` border; background is its tag color, or `--overlay` when untagged (one step above the card).
 
-## 4. Компоненты
+## 4. Components
 
-**StateMark** — цвет + форма + микро-символ в полупрозрачной плашке с контуром (`14px` SVG): running круг с `▶`, waiting круг с `?`, ready скруглённый квадрат с `✓`, error ромб с `!`, done приглушённый круг с `✓`, stopped приглушённый квадрат с `▪`, ok зелёный круг с точкой. Все статичны (§ 9). Форма ◆ больше нигде не используется.
+**StateMark** — color + shape + micro-symbol in a translucent outlined badge (`14px` SVG): running circle with `▶`, waiting circle with `?`, ready rounded square with `✓`, error diamond with `!`, done muted circle with `✓`, stopped muted square with `▪`, ok green circle with dot. All static (§ 9). The ◆ shape is used nowhere else.
 
-**StateWord** — название состояния цветом состояния, 12/600. Единственный цветной текст.
+**StateWord** — state label in the state color, 12/600. The only colored text.
 
-**SessionRow** — одна функция, четыре варианта. Слоты в порядке обрезки:
-1 StateMark · 2 название (многоточие) · 3 StateWord + возраст · 4 «почему» — один токен (вопрос агента, текущее действие, `PR #47 review required`, `Exited with code 1`) · 5 вторичное (агент, ветка, субагенты) · 6 номер Ctrl · 7 действия.
+**SessionRow** — one function, four variants. Slots in truncation order:
+1 StateMark · 2 title (ellipsis) · 3 StateWord + age · 4 "why" — single token (agent's question, current action, `PR #47 review required`, `Exited with code 1`) · 5 secondary (agent, branch, subagents) · 6 Ctrl number · 7 actions.
 
-| Вариант | Где | Слоты |
+| Variant | Where | Slots |
 |---|---|---|
-| compact | рельс | 1, 2, возраст (только waiting/error), эмблема агента (справа, перед номером Ctrl), 6. Вторая строка под названием (`--t-meta`, галочка в настройках, по умолчанию вкл.): `↳ N agents` — только работающие субагенты; CPU / RAM — только выше порога из настроек, жирным `-t`. Сказать нечего — одна строка |
-| standard | таблица сессий, Today | все; в таблице действие следует состоянию: Answer / Restart / Review + терминал; у спокойных `done`-сессий без возраста и «почему» вторая строка опускается, пустая полоса CPU при `< 0.5%` не рисуется |
-| queue | очередь | строка очереди |
-| header | инспектор (пока у сессии нет резюме), peek, панель терминала | 1, 2 (`--t-head`), 3, 4 (`--t-cap`); всегда две строки, фиксированная высота. В панели терминала справа: состояние соединения, кнопки ✕ (Close) и 🗑 (Delete…), остальное в `⋯`; CPU и RAM — во вкладке Resources инспектора |
+| compact | rail | 1, 2, age (waiting/error only), agent emblem (right, before Ctrl number), 6. Second line under title (`--t-meta`, toggle in settings, default on): `↳ N agents` — running subagents only; CPU / RAM — only above configured threshold, bold `-t`. Nothing to say — single line |
+| standard | sessions table, Today | all; in table, action follows state: Answer / Restart / Review + terminal; for quiet `done` sessions with no age or "why", second line is omitted; empty CPU bar `< 0.5%` is not drawn |
+| queue | queue | queue row |
+| header | inspector (while session has no summary), peek, terminal pane | 1, 2 (`--t-head`), 3, 4 (`--t-cap`); always two lines, fixed height. Right side of terminal pane: connection state, ✕ (Close) and 🗑 (Delete…) buttons, rest in `⋯`; CPU and RAM are in the inspector's Resources tab |
 
-**Резюме сессии** — в инспекторе на месте header, когда оно есть: текст `--t-meta` `--fg-2` с переносом, до 4 строк (`SUMMARY_LINES`), отступы `--s3` / `--s4`. Название и состояние не повторяет: их показывают выбранная строка таблицы и рельс. Нет резюме или оно выключено в настройках — header как обычно.
+**Session summary** — replaces header in the inspector when present: `--t-meta` `--fg-2` wrapped text, up to 4 lines (`SUMMARY_LINES`), `--s3` / `--s4` padding. Does not repeat title or state: the selected table row and rail show those. If no summary exists or it is disabled in settings — header as usual.
 
-**PrRow** — PR в стиле GitHub (см. § 1a): одна функция для инспектора, экрана PR, Today и peek. Клик по умолчанию открывает PR в браузере; с модификатором (`Alt+Click` на Linux/Windows, `Option+Click` на macOS, настраивается в `Settings → General` на `Alt/Option` или `Ctrl`) — во встроенном PR-вьюере. Правый клик открывает контекстное меню (`OVERLAY`, рамка `LINE_2`, `R_L`, ширина `228px`): иконки `14px` в `FG_2`, `T_META`, пункты `Open in browser`, `Open here` (справа подсказка модификатора `T_CAP` `MONO` `FG_3`), разделитель, `Copy link`.
+**PrRow** — GitHub-style PR (see § 1a): one function for inspector, PR screen, Today, and peek. Default click opens the PR in the browser; modified click (`Alt+Click` on Linux/Windows, `Option+Click` on macOS, configurable in `Settings → General` to `Alt/Option` or `Ctrl`) opens it in the built-in PR viewer. Right-click opens a context menu (`OVERLAY`, `LINE_2` border, `R_L`, `228px` wide): `14px` icons in `FG_2`, `T_META`, items `Open in browser`, `Open here` (right-aligned modifier hint `T_CAP` `MONO` `FG_3`), divider, `Copy link`.
 
-**Row** — всё остальное, что не сессия (роли, история, ссылки): глиф · заголовок / подзаголовок · действие. Подзаголовок обрезается с конца, первые токены не обрезаются.
-Ссылка и файл в Artifacts: безрамочная плитка `BADGE` (`--overlay`, `--r-m`) · название, прочитанное из URL или пути (`Commit 5278ea8`, `Issue #8569`, слова из slug; файл — имя моноширинным) · откуда (хост, `owner/repo`, папка: `scratchpad/…`, имя worktree, путь от проекта или `~`). В плитке иконка сайта (её спрашивает у самого сайта UI, кэш `~/.protoagent/favicons/`), без неё — первая буква хоста; у файла — расширение с мягким категорийным тинтом (`EXT_*`, фон `12%`). Тёмный силуэт на прозрачном (octocat GitHub) стоит на смягчённой светлой плитке `FAVICON_LIGHT` (`#b4b9c4`), чтобы читаться без ослепляющего белого квадрата. Linear-задачи рисуют родные SVG-иконки статусов (`backlog` пунктир, `todo` кольцо, `started` жёлтый полукруг, `completed` фиолетовый `✓`, `canceled` `×`), моноширинный ID + sans-статус и компактные счётчики. Вкладка `Activity` использует единые `13px` SVG-иконки и статичные микро-полосы (распределение `Total time`, доля кэша в `Cost`, соотношение `+`/`−` в `Changed files`). Роль: ★ и глиф агента слева; живая — состояние и `→`, иначе последний запуск и `▶`.
+**Row** — everything else that is not a session (roles, history, links): glyph · title / subtitle · action. Subtitle truncates from the end; leading tokens are never truncated.
+Links and files in Artifacts: borderless `BADGE` tile (`--overlay`, `--r-m`) · title parsed from URL or path (`Commit 5278ea8`, `Issue #8569`, words from slug; files use monospace filename) · origin (host, `owner/repo`, folder: `scratchpad/…`, worktree name, path relative to project or `~`). The tile holds the site icon (fetched directly from the site by UI, cached in `~/.protoagent/favicons/`), or the host's first letter when absent; files show extension with a soft category tint (`EXT_*`, `12%` background). Dark silhouettes on transparent backgrounds (GitHub octocat) sit on a softened light tile `FAVICON_LIGHT` (`#b4b9c4`) so they stay legible without a glaring white square. Linear issues draw native status SVG icons (`backlog` dashed, `todo` ring, `started` yellow half-circle, `completed` purple `✓`, `canceled` `×`), monospace ID + sans status, and compact counters. The `Activity` tab uses uniform `13px` SVG icons and static micro-bars (`Total time` breakdown, cache share in `Cost`, `+`/`−` ratio in `Changed files`). Role: ★ and agent glyph on left; if live — state and `→`, otherwise last run and `▶`.
 
-**StateBlock** — `empty | loading | error`: строка причины, одно действие. Empty — сплошная рамка `--line-2` (пунктира в iced нет). Error — тинт `--err-b`, хвост вывода моноширинным без переноса. Loading — статичный скелетон. Используется для: нет PR, нет сессий, пустой поиск, GitHub грузится / недоступен, упавшая сессия.
+**StateBlock** — `empty | loading | error`: reason line, single action. Empty — solid `--line-2` border (iced has no dashed borders). Error — `--err-b` tint, unwrapped monospace output tail. Loading — static skeleton. Used for: no PRs, no sessions, empty search, GitHub loading / unavailable, crashed session.
 
-**Banner** — системная ошибка над контентом (демон не запущен). Состояние, которое выбрал
-пользователь, а не отказ (вся работа остановлена), — `banner_quiet`: без оттенка, `--raised`
-с линией `--line`, действие Primary.
+**Banner** — system error above content (daemon not running). A state chosen by the
+user rather than a failure (all work halted) uses `banner_quiet`: untinted, `--raised`
+with `--line` border, Primary action.
 
-**NewSession** (`views/fleet/new_session.rs`, Ctrl N) — диалог в два шага. Шаг 1: поиск (первое слово — имя агента выбирает его), не больше 3 строк «проект on узел» (окно вокруг выбранной, остальные — поиском), под ними агент с метками настроек; Enter запускает, Tab — к шагу 2. Шаг 2: проект (‹ назад), карточки агентов `agent_card` (эмблема над именем, равной ширины, выбранная — `--overlay` с рамкой `--fg-3`; порядок claude, agy, codex, opencode, shell), под ними настройки агента сегментными переключателями `seg` (дорожка `--canvas` с рамкой `--line`, выбранный пункт `PICKED`); подпись строки под стрелками — `--fg`, остальные `--fg-3`. ↑↓ — строка, ←→ — значение, Esc — назад.
+**NewSession** (`views/fleet/new_session.rs`, Ctrl N) — two-step dialog. Step 1: search (first word matching an agent name selects it), at most 3 `"project on node"` rows (window around selected, others via search), agent with config labels below; Enter launches, Tab moves to step 2. Step 2: project (`‹` back), `agent_card` cards (emblem above name, equal width, selected — `--overlay` with `--fg-3` border; order claude, agy, codex, opencode, shell), below them agent settings as segmented controls `seg` (`--canvas` track with `--line` border, selected item `PICKED`); active row label under arrows is `--fg`, others `--fg-3`. ↑↓ — row, ←→ — value, Esc — back.
 
-**Projects** (`views/fleet/projects.rs`, Ctrl ⇧ N) — диалог управления проектами в два шага (ширина `560px`, тот же фрейм, что у `NewSession`). Шаг 1: фильтр, прокручиваемый список проектов (`max_height` 320; с fleet — `name on host`, звезда закрепления, путь моноширинным, счётчики сессий, корзина для проектов без живых агентов), под списком — `Open folder…` (нативный диалог ОС через `rfd` / `zenity`) и `+ Create new project ›` (Tab). Шаг 2: `‹ All projects`, карточка с выбором `Node` (при наличии fleet), `Location` + `Browse…` (нативный диалог на локальной ноде, встроенный браузер `ListDirs` на удалённой с `Use as parent` и `Open as project`), `Name` + превью пути, `Description` и `Git repo` (`Init git` / `None`), Esc — назад. Кнопка `Add project` на экране ноды (локальной и удалённой) открывает шаг 2 с выбранной этой нодой.
+**Projects** (`views/fleet/projects.rs`, Ctrl ⇧ N) — two-step project management dialog (`560px` wide, same frame as `NewSession`). Step 1: filter, scrollable project list (`max_height` 320; with fleet — `name on host`, pin star, monospace path, session counters, trash icon for projects without live agents), below list — `Open folder…` (native OS dialog via `rfd` / `zenity`) and `+ Create new project ›` (Tab). Step 2: `‹ All projects`, card with `Node` picker (when fleet is present), `Location` + `Browse…` (native dialog on local node, built-in `ListDirs` browser on remote with `Use as parent` and `Open as project`), `Name` + path preview, `Description`, and `Git repo` (`Init git` / `None`), Esc — back. The `Add project` button on a node screen (local or remote) opens step 2 with that node preselected.
 
-**PipelineGraph** (`components/pipeline.rs`, макет `pipeline.html`) — граф прогона: шаги-виджеты в одну строку (глиф ноды — эмблема агента `ag()`, shell `>_` для `Run`, SVG-гейт `ICON_GATE` для `Gate`), возвраты — дуги на canvas под ними, текущий шаг на `--raised`; рамка цветом `--wait` / `--err` — только у шага, который ждёт меня. Перерисовка — только при изменении прогона (§ 9). Вкладки проекта `Roles`, `Pipelines` и `History`, а также `Settings → Keyboard shortcuts` группируют списки в безрамочные карточки `--raised` (`--r-l`) с разделителями `--line` и не показывают инспектор сессии (§ 6).
+**PipelineGraph** (`components/pipeline.rs`, mockup `pipeline.html`) — run graph: step widgets in one row (node glyph — agent emblem `ag()`, shell `>_` for `Run`, SVG gate `ICON_GATE` for `Gate`), back-edges are arcs on canvas underneath, current step on `--raised`; `--wait` / `--err` border only on a step waiting for me. Redraws only when the run changes (§ 9). Project tabs `Roles`, `Pipelines`, and `History`, as well as `Settings → Keyboard shortcuts`, group lists in borderless `--raised` cards (`--r-l`) with `--line` dividers and do not show the session inspector (§ 6).
 
-**HeadlessFeed** (`views/feed/*`) — лента headless-сессии (`claude`, `agy`): центрированная колонка чтения (`820px`) на `--canvas`. Реплики пользователя — выровненные вправо бабблы `--overlay` с рамкой `--line-2`, точкой `AGENT_CLAUDE` и подсветкой `/команд` / `@файлов`. Ответы ассистента — кэшированный GFM Markdown (`pulldown-cmark`) с настоящими таблицами, общей подсветкой кода `syntect` + `two-face` (150+ языков) и Bash-подсветкой, кнопкой Copy и переключением в read-only `Select` (`text_editor` для выделения текста мышью); `Thought` — сворачиваемая строка; прерывания `[Request interrupted by user]` — тихий разделитель; `TurnEnd` — тонкая линия со стоимостью. Focus View сворачивает цепочки из 2+ завершённых read-only вызовов (`Read`, `Grep`, `Glob`, `WebFetch`) в одну строку (`Explored N files, M searches`); `Agent`/`Task` агрегируют шаги субагентов (`parent_tool_use_id`) внутри родительской карточки; пока ход стримится до текста, внизу показывается одна статичная строка фазы (`Thinking · 1.2k tokens`, `Preparing Edit…`, без анимаций по § 9). `ExitPlanMode` рисуется как оформленная карточка плана в Markdown (`Approve & accept edits` / `Approve (manual)` / `Edit plan` / `Keep planning`). Правки (`Edit`, `MultiEdit`, `Write` и превью в `Allow Edit?`) рисуют единую diff-карточку: шапка с файлом, `+N −M`, кнопкой открытия файла в редакторе (`ICON_EXTERNAL`), переключателем `Unified | Split` и Copy, двойной гуттер `old | new` (с реальными номерами строк из `structuredPatch`), тинты строк `DIFF_*` и внутристрочный word-diff поверх `syntect`-подсветки. Внизу — многострочный composer (`--raised`, рамка `--decor`, тень `SCRIM`) с живой подсветкой `/команд` и `@файлов` (локально и удалённо через `file_suggestions` с фолбэком на `list_files`), плавающим поповером автодополнения (`--overlay`), чипами вложенных PNG-картинок, встроенным баром (режим прав `Shift+Tab`, модель, `effort`, `/`, `@`, мини-бар контекста, Stop `■` по `Esc`, Send `↑` в `AGENT_CLAUDE`).
+**HeadlessFeed** (`views/feed/*`) — headless session feed (`claude`, `agy`): centered reading column (`820px`) on `--canvas`. User turns — right-aligned `--overlay` bubbles with `--line-2` border, `AGENT_CLAUDE` dot, and `/command` / `@file` highlighting. Assistant responses — cached GFM Markdown (`pulldown-cmark`) with real tables, shared syntax highlighting via `syntect` + `two-face` (150+ languages) and Bash highlighting, Copy button, and read-only `Select` toggle (`text_editor` for mouse text selection); `Thought` — collapsible row; interrupts `[Request interrupted by user]` — quiet divider; `TurnEnd` — thin line with cost. Focus View collapses chains of 2+ completed read-only calls (`Read`, `Grep`, `Glob`, `WebFetch`) into one line (`Explored N files, M searches`); `Agent`/`Task` aggregate subagent steps (`parent_tool_use_id`) inside the parent card; while a turn streams before text arrives, one static phase line is shown at the bottom (`Thinking · 1.2k tokens`, `Preparing Edit…`, no animations per § 9). `ExitPlanMode` renders as a styled Markdown plan card (`Approve & accept edits` / `Approve (manual)` / `Edit plan` / `Keep planning`). Edits (`Edit`, `MultiEdit`, `Write`, and preview in `Allow Edit?`) share a unified diff card: header with file, `+N −M`, open-in-editor button (`ICON_EXTERNAL`), `Unified | Split` toggle and Copy, dual gutter `old | new` (with real line numbers from `structuredPatch`), `DIFF_*` line tints, and inline word-diff over `syntect` highlighting. At the bottom — multiline composer (`--raised`, `--decor` border, `SCRIM` shadow) with live `/command` and `@file` highlighting (locally and remotely via `file_suggestions` falling back to `list_files`), floating autocomplete popover (`--overlay`), attached PNG image chips, inline bar (permission mode `Shift+Tab`, model, `effort`, `/`, `@`, context mini-bar, Stop `■` on `Esc`, Send `↑` in `AGENT_CLAUDE`).
 
-## 5. Внимание
+## 5. Attention
 
-Одно определение, все читают его:
+One definition, read by everything:
 
 ```
-needs_me = waiting ∪ error ∪ (ready и не просмотрена)
-         ∪ прогоны: на гейте → waiting, на паузе → error
-порядок  = waiting > error > ready, внутри — дольше ждёт выше
+needs_me = waiting ∪ error ∪ (ready and unviewed)
+         ∪ runs: at gate → waiting, paused → error
+order    = waiting > error > ready, within group — longest waiting first
 ```
 
-Код: `model::needs_me` (`crates/ui/src/model.rs`), сбор по нодам — `views/rail.rs`.
+Code: `model::needs_me` (`crates/ui/src/model.rs`), per-node aggregation — `views/rail.rs`.
 
-- Прогон не дублирует сессию: если сессия его текущего шага уже в наборе, элемент — она.
-- Сессии недоступной ноды в набор не входят: на их вопрос сейчас не ответить
-  (`FLEET-DESIGN.md`, решение 4).
-- Ограничение: прогоны приходят со снимком загруженного проекта, гейт проекта, не открытого
-  в этом окне, не считается. План — `NeedItem` от демона по всем проектам
+- A run does not duplicate a session: if its current step's session is already in the set, that session is the item.
+- Sessions on an unreachable node are excluded: their question cannot be answered right now
+  (`FLEET-DESIGN.md`, decision 4).
+- Limitation: runs arrive with the loaded project's snapshot, so a gate in a project not open
+  in this window is not counted. Planned fix — `NeedItem` from the daemon across all projects
   (`docs/components/orchestration.md` §7.1).
 
-- Шапка: нейтральная кнопка, внутри `◯3 waiting ◆1 error ■1 ready`. Подсказок клавиш в шапке и подвале рельса нет: они в шпаргалке `?`.
-- Бейдж проекта в рельсе: число needs_me + форма самого срочного состояния.
-- Очередь (оверлей) и Today: полный список needs_me.
-- Ctrl ⇧ J / K: следующая / предыдущая из needs_me, открывает peek.
-- Peek показывает то, что нужно для ответа: waiting — вопрос и варианты, error — хвост и Restart, ready — PR с действиями. Просмотр ready-сессии выводит её из набора.
-- Peek прогона — панель текущего шага, как на экране прогона: гейт — Approve / Reject и handoff, пауза — Resume; Enter открывает экран прогона.
-- Done никогда не входит в набор.
+- Header: neutral button containing `◯3 waiting ◆1 error ■1 ready`. No key hints in header or rail footer: they live in the `?` cheatsheet.
+- Project badge in rail: `needs_me` count + shape of the most urgent state.
+- Queue (overlay) and Today: full `needs_me` list.
+- Ctrl ⇧ J / K: next / previous item in `needs_me`, opens peek.
+- Peek shows what is needed to respond: waiting — question and options, error — output tail and Restart, ready — PR with actions. Viewing a ready session removes it from the set.
+- Run peek — current step panel, same as on the run screen: gate — Approve / Reject and handoff, paused — Resume; Enter opens the run screen.
+- Done never enters the set.
 
-## 6. У каждого факта один владелец
+## 6. Single Owner per Fact
 
-| Место | Владеет | Не показывает |
+| Place | Owns | Does Not Show |
 |---|---|---|
-| Рельс | где я, состояние | PR, роли, субагенты |
-| Today (главная) | всё, что ждёт меня, по всем проектам; PR для меня; проекты (с fleet — по нодам) | копию рельса, пустой инспектор (пока сессия не выбрана) |
-| Таблица сессий | обзор проекта, «почему», ресурсы | детали PR |
-| Инспектор | артефакты выбранной сессии | — ; виден только на вкладке Sessions, в терминале по Ctrl I |
-| Экран PR | работа с PR сессии | инспектор |
-| Вкладка Pipelines | пайплайны проекта, запуск, список прогонов | — |
-| Экран прогона | граф, текущий шаг и его действия, история шагов | инспектор |
-| Экран ноды | машина: состояние, факты, гейджи, её сессии | — |
-| Очередь | внимание | — |
+| Rail | where I am, state | PRs, roles, subagents |
+| Today (home) | everything waiting for me across all projects; PRs for me; projects (grouped by node with fleet) | duplicate rail, empty inspector (until a session is selected) |
+| Sessions table | project overview, "why", resources | PR details |
+| Inspector | artifacts of the selected session | — ; visible only on Sessions tab, in terminal via Ctrl I |
+| PR screen | working with the session's PRs | inspector |
+| Pipelines tab | project pipelines, launch, run list | — |
+| Run screen | graph, current step and its actions, step history | inspector |
+| Node screen | machine: status, facts, gauges, its sessions | — |
+| Queue | attention | — |
 
-## 7. Словарь
+## 7. Vocabulary
 
-Все названия берутся из одной таблицы (в макете `SESSION`, `PR`, `PR_ACT`; в коде — `label()` у enum).
+All labels come from one table (`SESSION`, `PR`, `PR_ACT` in mockup; `label()` on enums in code).
 
-- Сессия: running · waiting · ready · error · done · stopped.
-- PR (слова GitHub): Draft · CI failing · Changes requested · Review required · Approved · Merged.
-- Действия: Answer · Review · Merge · Send log · Open · Restart · Fork.
-- Ревьюер: reviewed · viewed · re-review.
-- Вкладки терминала и шапки называют сессию так же, как рельс.
+- Session: running · waiting · ready · error · done · stopped.
+- PR (GitHub wording): Draft · CI failing · Changes requested · Review required · Approved · Merged.
+- Actions: Answer · Review · Merge · Send log · Open · Restart · Fork.
+- Reviewer: reviewed · viewed · re-review.
+- Terminal tabs and headers name the session identically to the rail.
 
-## 8. Клавиатура
+## 8. Keyboard
 
-Одна таблица `KEYS`, из неё рендерятся все подсказки и шпаргалка `?`. Одна клавиша — одно действие;
-у действия может быть несколько клавиш. Ниже — пресет `linux`; клавиши настраиваются, на macOS
-свой пресет (`components/keys.md`).
+One `KEYS` table renders all hints and the `?` cheatsheet. One key — one action;
+an action may have multiple keys. Below is the `linux` preset; keys are configurable, and macOS
+has its own preset (`components/keys.md`).
 
-| Группа | Клавиши |
+| Group | Keys |
 |---|---|
-| Навигация | Alt ↑↓ — сессии; Ctrl 1–0 — по номеру; Ctrl ⇧ J / K — needs_me; Ctrl ⇧ Q — очередь; Ctrl ⇧ P — PR сессии |
-| Выбранная сессия | Space — peek; Enter — её терминал; Ctrl I — инспектор; Esc |
-| Peek | 1 2 3 — ответ; Enter — отправить |
+| Navigation | Alt ↑↓ — sessions; Ctrl 1–0 — by number; Ctrl ⇧ J / K — needs_me; Ctrl ⇧ Q — queue; Ctrl ⇧ P — session PRs |
+| Selected session | Space — peek; Enter — its terminal; Ctrl I — inspector; Esc |
+| Peek | 1 2 3 — answer; Enter — send |
 | PR | M — merge; R — review; L — send CI log; Enter — open |
-| Приложение | Ctrl T — новый терминал в текущем проекте; Ctrl N — новая сессия (агент и настройки); Ctrl ⇧ N — проекты (открыть, выбрать папку или создать); Ctrl P — поиск; ? — шпаргалка |
+| App | Ctrl T — new terminal in current project; Ctrl N — new session (agent and settings); Ctrl ⇧ N — projects (open, pick folder, or create); Ctrl P — search; ? — cheatsheet |
 
-Space и Enter выбранной сессии работают только на экране: в peek и на строке PR их забирает
-фокус (Enter — отправить / открыть PR).
+Space and Enter for the selected session only work on the screen: inside peek and on a PR row, focus captures
+them (Enter — send / open PR).
 
-Буква O не используется: в моноширинном шрифте она читается как 0.
+The letter O is not used: in a monospace font it reads like 0.
 
-## 9. Движение
+## 9. Motion
 
-**Непрерывных анимаций нет.** В iced (`iced_wgpu` 0.14) нет учёта повреждённых областей:
-любая перерисовка — это всё окно (обход дерева, загрузка примитивов, кадр целиком). Замер в
-галерее B4 на 144 Гц: пульс через сообщение каждый кадр — ~29 % ядра, через перерисовку
-одного canvas на 15 Гц — ~1.8 %, статично — 0. Поэтому:
+**No continuous animations.** In iced (`iced_wgpu` 0.14) there is no dirty-region tracking:
+any redraw repaints the entire window (tree walk, primitive upload, full frame). Measured in the
+B4 gallery at 144 Hz: per-frame pulse via message — ~29% of a core, redrawing a single
+canvas at 15 Hz — ~1.8%, static — 0. Therefore:
 
-- waiting — статичное кольцо ◯; running в панели терминала — статичная линия `--run` 2 px;
-  loading — статичный скелетон;
-- переходы — только в ответ на действие пользователя (hover, нажатие, открытие оверлея),
-  по конкретным свойствам, ease-out, ≤ 300 мс; в iced — один кадр без промежуточных;
-- нажатие: `scale(.97)` в макете, в iced — смена фона;
-- ничто на экране не просит перерисовку по таймеру; часы и «2m ago» обновляются вместе с
-  данными от демона, а не своим тиком.
+- waiting — static ring ◯; running in terminal pane — static 2 px `--run` line;
+  loading — static skeleton;
+- transitions — only in response to user action (hover, press, overlay open),
+  on specific properties, ease-out, ≤ 300 ms; in iced — single frame without intermediates;
+- press: `scale(.97)` in mockup, background change in iced;
+- nothing on screen requests a redraw on a timer; clocks and "2m ago" update together with
+  data from the daemon, not on their own tick.

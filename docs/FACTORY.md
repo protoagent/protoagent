@@ -1,141 +1,141 @@
-# protoagent factory — план «фабрики кода»
+# protoagent factory — "code factory" plan
 
-Версия: 0.3 (2026-11-07) · Статус: план; движок конвейеров готов, фабрики поверх него нет
-Связи: [`components/pipeline.md`](components/pipeline.md) (движок, на котором строится фабрика),
-[`components/verification.md`](components/verification.md) (отпечаток, `requires`, вердикты),
-[`components/orchestration.md`](components/orchestration.md) (граница агент/человек, внимание,
-супервизор), [`research/code-factory.md`](research/code-factory.md) (ресерч рынка 2026 и идеи
-усиления поверх v0.3: `spawn_pipes`/`feed_pane`, `parallel_group`, `Diff Viewer`, `triggers.toml` +
-`Refinery`, `StepCache`, Fleet-шаги), `PLAN.md` §1 (видение: фабрика в него внесена 2026-11-07).
+Version: 0.3 (2026-11-07) · Status: plan; pipeline engine is ready, no factory on top of it yet
+Links: [`components/pipeline.md`](components/pipeline.md) (engine on which the factory is built),
+[`components/verification.md`](components/verification.md) (fingerprint, `requires`, verdicts),
+[`components/orchestration.md`](components/orchestration.md) (agent/human boundary, attention,
+supervisor), [`research/code-factory.md`](research/code-factory.md) (2026 market research and ideas
+for enhancements on top of v0.3: `spawn_pipes`/`feed_pane`, `parallel_group`, `Diff Viewer`, `triggers.toml` +
+`Refinery`, `StepCache`, Fleet steps), `PLAN.md` §1 (vision: factory added to it 2026-11-07).
 
-**Изменения против 0.2:**
-- автомёрж — цель v1: отдельный конвейер `pr-merge` проверяет PR и мёржит, если всё прошло (§5.3);
-- ревью — шаг с вердиктом (`verdict = true`), а не `handoff --blocked`; `pr` и `merge` с `requires`
+**Changes vs 0.2:**
+- auto-merge is a v1 goal: a separate `pr-merge` pipeline verifies the PR and merges it if everything passes (§5.3);
+- review is a step with a verdict (`verdict = true`), not `handoff --blocked`; `pr` and `merge` use `requires`
   (verification.md P2, P3);
-- A5 — это `ctl.sock` сессии и песочница ОС (orchestration.md §6.1), а не проверка по peer pid;
-- секреты шагов закрывает песочница, контейнер не нужен (§5.6).
+- A5 uses per-session `ctl.sock` and OS sandbox (orchestration.md §6.1), rather than a peer pid check;
+- step secrets are isolated by the sandbox, no container needed (§5.6).
 
-**Изменения против 0.1:**
-- фабрика — это **конвейер protoagent** плюс приём тикетов и учёт денег, а не отдельный раннер
-  (`crates/factory` и F9 сняты: движок уже есть в демоне);
-- адаптер проекта — сам TOML конвейера и скрипты `.protoagent/steps/`, без `factory.json`;
-- ledger — `run.json` и `pipeline::metrics`, без `factory.jsonl`;
-- добавлен архитектурный разбор движка (§4): что в нём надо закрыть, прежде чем отдавать ему
-  тикеты без присмотра;
-- этапы пересобраны: A (довести конвейеры) → B (фабрика) (§7).
+**Changes vs 0.1:**
+- the factory is a **protoagent pipeline** plus ticket intake and cost tracking, not a separate runner
+  (`crates/factory` and F9 dropped: the engine is already in the daemon);
+- the project adapter is the pipeline TOML itself and `.protoagent/steps/` scripts, without `factory.json`;
+- ledger is `run.json` and `pipeline::metrics`, without `factory.jsonl`;
+- added an architectural audit of the engine (§4): what needs to be closed in it before handing it
+  unattended tickets;
+- phases reorganized: A (harden pipelines) → B (factory) (§7).
 
 ---
 
-## 1. Цель
+## 1. Goal
 
-Превратить тикет в проверенный PR и смёржить его, если все проверки прошли, на любом проекте.
-Человек остаётся на критичных зонах, доверии к командам и правилах проекта (что считать «всё
-хорошо»); остальное делают агенты по конвейеру с проверяемыми шагами.
+Turn a ticket into a verified PR and merge it if all checks pass, on any project.
+Humans stay on critical zones, command trust, and project rules (what counts as "all
+good"); agents handle the rest through a pipeline with verifiable steps.
 
-Побочная цель: измеримый результат — доля тикетов, дошедших до PR, доля PR, смёрженных без
-доработки, стоимость и время на PR, число возвратов. Это основа для решений «что улучшать» и для
-портфолио.
+Secondary goal: measurable outcomes — share of tickets reaching a PR, share of PRs merged without
+rework, cost and time per PR, number of retries/rollbacks. This informs decisions on "what to improve" and serves
+portfolio tracking.
 
-**Не цели v1:** свой оркестратор моделей, web-интерфейс, параллельные шаги (DAG), споры агентов,
-шаги на других нодах fleet, opencode в agent-шагах.
+**Non-goals for v1:** custom model orchestrator, web UI, parallel steps (DAG), agent debates,
+steps on other fleet nodes, opencode in agent steps.
 
-## 2. Три слоя (harness / loop / graph)
+## 2. Three layers (harness / loop / graph)
 
-Рамка, по которой проверяется каждое решение (идея: пост @techwith.ram, 2026-10-25).
+Framework against which every decision is checked (idea: post by @techwith.ram, 2026-10-25).
 
-| Слой | Вопрос | Чем закрыт в конвейерах | Чего не хватает фабрике |
+| Layer | Question | Covered in pipelines by | Missing for the factory |
 |---|---|---|---|
-| **Harness** | что агент видит и что ему можно | worktree прогона, `args` шага (`--permission-mode`, `--allowedTools`), `--add-dir <run_dir>`, `CLAUDE.md`, доверие к TOML | окружение run-шага, доверие к профилям и ролям, запрет агенту одобрять самого себя, секреты в окружении (§4, A1, A4, A5) |
-| **Loop** | когда продолжать, когда стоп | `on_fail` + `max_attempts`, `timeout` шага, `max_minutes` прогона, пауза | надёжный handoff, деньги на тикет, стоп по «нет прогресса» (A2, B5, B6) |
-| **Graph** | какой шаг следующий, где человек | шаги `agent` / `run` / `gate`, возвраты, needs-me | шаг «критичные пути» и ревью как шаблон, триггер по тикетам (B1, B2) |
+| **Harness** | what the agent sees and what it is allowed to do | run worktree, step `args` (`--permission-mode`, `--allowedTools`), `--add-dir <run_dir>`, `CLAUDE.md`, TOML trust | run-step environment, trust for profiles and roles, preventing agent from approving itself, secrets in environment (§4, A1, A4, A5) |
+| **Loop** | when to continue, when to stop | `on_fail` + `max_attempts`, step `timeout`, run `max_minutes`, pause | reliable handoff, cost per ticket, stop on "no progress" (A2, B5, B6) |
+| **Graph** | which step is next, where the human sits | `agent` / `run` / `gate` steps, back-edges, needs-me | "critical paths" step and review as a template, ticket-driven trigger (B1, B2) |
 
-## 3. Что уже есть
+## 3. What already exists
 
-### 3.1. Движок конвейеров (влит 2026-11-05…06, трекер #180)
+### 3.1. Pipeline engine (merged 2026-11-05…06, tracker #180)
 
-- TOML `.protoagent/pipelines/<name>.toml`: шаги `role`/`agent`, `run` (команда через `sh -c`),
-  `gate` (вопрос человеку); `on_fail` на более ранний шаг, `max_attempts`, `timeout`, `max_minutes`.
-- `core::pipeline::next` — чистый автомат без IO и часов; `run.json` пишет один поток движка в
-  демоне (`daemon/src/pipelines.rs`), атомарно; прогон переживает `kill -9` демона (тесты T10).
-- Каждый шаг `agent`/`run` — обычное задание и сессия: видно в терминале, можно войти, работают
-  бюджеты, reaper, resume.
-- Возврат по `on_fail`: `feedback-<step>-<n>.md` (причина + 200 строк лога), живой сессии агента
-  текст уходит как `Input` только при `idle && !waiting`.
-- Доверие: `RunStart` сверяет TOML и скрипты `.protoagent/steps/` с подтверждённой копией.
-- Метрики для ретро: `pipeline::metrics::aggregate` (попытки, длительности, причины провалов, паузы).
-- UI: вкладка Pipelines, экран прогона с графом, строка прогона в таблице, гейт и пауза в needs-me.
+- TOML `.protoagent/pipelines/<name>.toml`: `role`/`agent` steps, `run` (command via `sh -c`),
+  `gate` (human prompt); `on_fail` to an earlier step, `max_attempts`, `timeout`, `max_minutes`.
+- `core::pipeline::next` — pure state machine with no IO or clock; `run.json` is written atomically by a single
+  engine thread in the daemon (`daemon/src/pipelines.rs`); runs survive `kill -9` of the daemon (tests T10).
+- Each `agent`/`run` step is a regular assignment and session: visible in the terminal, attachable, with
+  budgets, reaper, and resume working.
+- Back-edge via `on_fail`: `feedback-<step>-<n>.md` (reason + 200 log lines); for a live agent session
+  text is sent as `Input` only when `idle && !waiting`.
+- Trust: `RunStart` verifies TOML and `.protoagent/steps/` scripts against the approved copy.
+- Metrics for retro: `pipeline::metrics::aggregate` (attempts, durations, failure reasons, pauses).
+- UI: Pipelines tab, run screen with graph, run row in the table, gate and pause in needs-me.
 - CLI: `protoagent pipelines | run <p> "<task>" [--task-file F] [--trust] | runs | run <verb> <id>`,
   `protoagent handoff [--blocked "<reason>"]`.
-- T0 (§12 `pipeline.md`): `--add-dir` + `acceptEdits` пишет handoff без вопроса; allowlist
-  `Bash(protoagent handoff:*)` добавляется в args шага; промпт 8 КБ проходит; `\r` в `waiting`
-  **одобряет** команду (правило `idle && !waiting` обязательно); `Stop` после Esc не приходит.
-  Найденная там ошибка «`--add-dir` съедает промпт» исправлена в `cmd_suffix`.
+- T0 (§12 `pipeline.md`): `--add-dir` + `acceptEdits` writes handoff without prompting; allowlist
+  `Bash(protoagent handoff:*)` is added to step args; 8 KB prompt goes through; `\r` in `waiting`
+  **approves** the command (the `idle && !waiting` rule is mandatory); `Stop` does not arrive after Esc.
+  The bug found there ("`--add-dir` eats the prompt") is fixed in `cmd_suffix`.
 
-### 3.2. Shell-прототип (PR #140)
+### 3.2. Shell prototype (PR #140)
 
-`scripts/run-issue.sh` и `scripts/factory.sh` (issue → worktree → `claude -p` → гейт `ci.sh` →
-PR, лейблы как замок) ни разу не запускались с настоящим `claude` и удалены 2026-11-07: фабрика
-строится на движке и агентах, а не на shell-обвязке. Код — в истории git (PR #140).
+`scripts/run-issue.sh` and `scripts/factory.sh` (issue → worktree → `claude -p` → `ci.sh` gate →
+PR, labels as lock) were never run against real `claude` and were removed on 2026-11-07: the factory
+is built on the engine and agents, not on shell glue. Code remains in git history (PR #140).
 
-## 4. Разбор движка: что закрыть до фабрики
+## 4. Engine audit: what to close before the factory
 
-Разбор 2026-11-06…07 по коду main (`cee46ed`…`1f49b21`), issues #169–#197 и `pipeline.md` v0.2.
-Ядро цельное: чистый `next`, единственный писатель `run.json`, двухфазный старт шага, durable-ack
-handoff, снимки конвейера и ролей в прогоне. Ниже — где план, issues и код расходятся или где
-механики не хватает для работы без присмотра. Номер G — ссылка из этапов §7.
+Audit 2026-11-06…07 against main (`cee46ed`…`1f49b21`), issues #169–#197, and `pipeline.md` v0.2.
+The core is solid: pure `next`, single writer for `run.json`, two-phase step start, durable-ack
+handoff, snapshots of pipeline and roles in the run. Below is where the plan, issues, and code diverge or where
+mechanics are missing for unattended operation. G-numbers are referenced from phases in §7.
 
-### 4.1. Передача данных между шагами
+### 4.1. Data passing between steps
 
-| # | Проблема | Где | Следствие |
+| # | Issue | Where | Consequence |
 |---|---|---|---|
-| G1 | ~~Промпт agent-шага уходил в `--add-dir`~~ | `store.rs::cmd_suffix` | **закрыто** в T0 |
-| G2 | Нет окружения run-шага: `PROTOAGENT_RUN_DIR`, `_STEP`, `_ATTEMPT`, `_TASK`, `_BRANCH` (обещано §3.2 `pipeline.md` и #175); нет `Assignment.step` | `manager/spawn.rs` | скрипт не знает папку прогона: не прочитает `task.md`/handoff и не напишет свой handoff |
-| G3 | `{handoff}` берётся от ближайшего `Done`-шага с заданием — это и run-шаг, который handoff не пишет | `next.rs::render_prompt` | агент после `test` получает путь к несуществующему `handoff-test.md` |
-| G4 | При `on_fail` в run-шаг feedback пишется, но run-шагу его не передать (подстановок нет) | `next.rs::go_back` | закрывается G2: `$PROTOAGENT_RUN_DIR/feedback-<step>-<n>.md` |
+| G1 | ~~Agent-step prompt went into `--add-dir`~~ | `store.rs::cmd_suffix` | **closed** in T0 |
+| G2 | Missing run-step environment: `PROTOAGENT_RUN_DIR`, `_STEP`, `_ATTEMPT`, `_TASK`, `_BRANCH` (promised in §3.2 `pipeline.md` and #175); no `Assignment.step` | `manager/spawn.rs` | script does not know the run directory: cannot read `task.md`/handoff or write its own handoff |
+| G3 | `{handoff}` is taken from the nearest `Done` step with an assignment — including a run step, which does not write a handoff | `next.rs::render_prompt` | agent after `test` gets a path to a non-existent `handoff-test.md` |
+| G4 | On `on_fail` to a run step, feedback is written, but cannot be passed to the run step (no substitutions) | `next.rs::go_back` | closed by G2: `$PROTOAGENT_RUN_DIR/feedback-<step>-<n>.md` |
 
-### 4.2. Завершение шага
+### 4.2. Step completion
 
-| # | Проблема | Где | Следствие |
+| # | Issue | Where | Consequence |
 |---|---|---|---|
-| G5 | Agent-шаг завершается только явным `protoagent handoff`. Обещанной сверки `handoff-<step>.md` на `Stop`/`Changed` (§4, §10 `pipeline.md`) нет; `idle` движок использует только для `pending_input` | `next.rs`, `pipelines.rs` | агент закончил ход и забыл handoff → шаг висит до таймаута 120 мин |
-| G6 | CLI `handoff` ждёт 1 с и всегда выходит 0; демон держит ответ до записи на диск (до 30 с) | `cli/src/main.rs`, `pipelines.rs::handoff` | очередь полна или движок занят → агент уверен, что сдал шаг, прогон стоит (вместе с G5) |
-| G7 | Время, пока агент ждёт человека (`waiting`, диалог прав), идёт в `timeout` шага | `next.rs::check_deadlines` | ночь без ответа на вопрос прав → провал шага; противоречит «waiting — прогон не трогается» |
-| G8 | После краха демона run-шаг выполняется заново с нуля | `sh` без resume | неидемпотентная команда (`gh pr create`, деплой) сработает дважды; план это не оговаривает |
-| G17 | Крах между файлом задания и `Starting` оставляет лишнее задание (решение есть в #175, не сделано) | `pipelines.rs::exec(CreateStep)` | мусорная строка в таблице, не опасно |
+| G5 | An agent step completes only via explicit `protoagent handoff`. The promised check for `handoff-<step>.md` on `Stop`/`Changed` (§4, §10 `pipeline.md`) is missing; the engine only uses `idle` for `pending_input` | `next.rs`, `pipelines.rs` | agent finishes its turn and forgets handoff → step hangs until the 120 min timeout |
+| G6 | CLI `handoff` waits 1 s and always exits 0; the daemon holds the reply until written to disk (up to 30 s) | `cli/src/main.rs`, `pipelines.rs::handoff` | full queue or busy engine → agent thinks it submitted the step, run stalls (together with G5) |
+| G7 | Time spent while the agent waits for a human (`waiting`, permissions dialog) counts toward the step `timeout` | `next.rs::check_deadlines` | unanswered permission prompt overnight → step fails; contradicts "waiting — run is untouched" |
+| G8 | After a daemon crash, a run step is re-executed from scratch | `sh` without resume | non-idempotent command (`gh pr create`, deploy) runs twice; the plan does not specify this |
+| G17 | Crash between the assignment file and `Starting` leaves an orphan assignment (solution exists in #175, not implemented) | `pipelines.rs::exec(CreateStep)` | junk row in the table, harmless |
 
-### 4.3. Жизненный цикл сессий
+### 4.3. Session lifecycle
 
-| # | Проблема | Где | Следствие |
+| # | Issue | Where | Consequence |
 |---|---|---|---|
-| G9 | Сессии завершённых шагов не останавливаются ни на `Done` шага (это нужно для возвратов), ни на конце прогона; `Abort` гасит только текущий шаг | `next.rs` (Stop только в `stop_live` и по таймауту) | каждый прогон оставляет живой `claude` на каждый agent-шаг; на фабрике — десятки процессов |
-| G12 | Нет защиты от двух прогонов в одном checkout при `worktree = false` (по умолчанию) | `run_start` | два прогона правят одни файлы |
-| G13 | Не проверено, спросит ли Claude доверие к папке worktree прогона; диалог стоит на «No, exit» (§12 `pipeline.md`) | — | при `worktree = true` agent-шаг встаёт на первом же экране |
+| G9 | Sessions of completed steps are stopped neither on step `Done` (needed for back-edges) nor at run end; `Abort` only kills the current step | `next.rs` (Stop only in `stop_live` and on timeout) | every run leaves a live `claude` process per agent step; in a factory that means dozens of processes |
+| G12 | No guard against two runs in the same checkout when `worktree = false` (default) | `run_start` | two runs edit the same files |
+| G13 | Unverified whether Claude prompts for folder trust on a run worktree; dialog defaults to "No, exit" (§12 `pipeline.md`) | — | with `worktree = true`, an agent step stalls on the very first screen |
 
-### 4.4. Доверие и роль человека
+### 4.4. Trust and human role
 
-| # | Проблема | Где | Следствие |
+| # | Issue | Where | Consequence |
 |---|---|---|---|
-| G10 | Сокет демона не различает человека и агента: сессия шага может выполнить `protoagent run approve` своего гейта или `run … --trust` | `server.rs`, CLI | гейт — договорённость, а не контроль; для фабрики без присмотра это главная дыра |
-| G11 | Снимок доверия — TOML и `steps/`. Не входят: проектный `.protoagent/agents.d` (он может **добавить** профиль с произвольным `launch`, `profiles.rs::load_all`) и `roles.json` (args вроде `--dangerously-skip-permissions`) | `pipeline/trust.rs` | `agent = "x"` из чужого репозитория — произвольная команда в обход §7 |
-| G18 | Агент наследует окружение демона, то есть login-shell пользователя: `GH_TOKEN`, ключи облаков из `.zshrc` | `shell_env.rs`, `spawn.rs` | агент может пушить и мёржить от имени человека независимо от `--allowedTools` у `gh` |
+| G10 | Daemon socket does not distinguish human from agent: a step session can run `protoagent run approve` for its own gate or `run … --trust` | `server.rs`, CLI | gate is an honor-system convention, not a control; for an unattended factory this is the main hole |
+| G11 | Trust snapshot covers TOML and `steps/`. Missing: project `.protoagent/agents.d` (it can **add** a profile with arbitrary `launch`, `profiles.rs::load_all`) and `roles.json` (args like `--dangerously-skip-permissions`) | `pipeline/trust.rs` | `agent = "x"` from an untrusted repo runs an arbitrary command bypassing §7 |
+| G18 | Agent inherits daemon environment, i.e., the user's login shell: `GH_TOKEN`, cloud keys from `.zshrc` | `shell_env.rs`, `spawn.rs` | agent can push and merge as the human regardless of `gh` `--allowedTools` |
 
-### 4.5. Документы
+### 4.5. Docs
 
-| # | Проблема |
+| # | Issue |
 |---|---|
-| G14 | **закрыто** `pipeline.md` v0.3 (2026-11-07). Было: `pipeline.md` v0.2: «Статус: план, кода нет»; `Handoff` описан как `try_send` с немедленным ответом (в коде — durable ack); `Notify` описан тремя разными способами (план: `waiting_msg`; #175: только история и лог; код: `waiting` на сессии, в историю не пишет); канал `crossbeam` (в коде `std::sync_channel`). Решения из #175 и #177 в план не перенесены. |
+| G14 | **closed** by `pipeline.md` v0.3 (2026-11-07). Was: `pipeline.md` v0.2 said "Status: plan, no code"; `Handoff` described as `try_send` with immediate reply (code uses durable ack); `Notify` described three different ways (plan: `waiting_msg`; #175: history and log only; code: `waiting` on session, not written to history); channel `crossbeam` (code uses `std::sync_channel`). Decisions from #175 and #177 were not carried into the plan. |
 
-### 4.6. Для фабрики конвейерам не хватает
+### 4.6. Missing from pipelines for the factory
 
-| # | Чего нет | Почему нужно |
+| # | Missing | Why needed |
 |---|---|---|
-| G15 | Учёта денег (не цель v1 конвейеров) | главная метрика фабрики и лимит на тикет |
-| G16 | Триггера: `RunStart` только руками | фабрика берёт тикеты сама |
-| G19 | Связи прогона с тикетом и PR в `run.json` | метрики «тикет → PR → merged» |
+| G15 | Cost tracking (not a v1 goal for pipelines) | primary factory metric and per-ticket budget cap |
+| G16 | Trigger: `RunStart` is manual only | factory picks up tickets on its own |
+| G19 | Link between run, ticket, and PR in `run.json` | "ticket → PR → merged" metrics |
 
-## 5. Архитектура фабрики
+## 5. Factory architecture
 
-### 5.1. Фабрика = источник тикетов + конвейер + учёт
+### 5.1. Factory = ticket source + pipeline + accounting
 
 ```
 issues (label ready) ──claim──▶ task.md ──protoagent run issue --task-file──▶ engine (daemon)
@@ -144,26 +144,26 @@ issues (label ready) ──claim──▶ task.md ──protoagent run issue --t
         └──────────────── ticket intake (B2) ◀── run.json (state, history) ──▶ metrics + cost
 ```
 
-- **Источник** (приём тикетов, B2): выбирает тикет, захватывает его, пишет `task.md`,
-  запускает прогон через CLI, по итогу прогона ставит лейбл. Логики шагов в нём нет.
-- **Конвейер** (`.protoagent/pipelines/issue.toml` + `.protoagent/steps/*.sh`): всё, что делает
-  агент и что проверяется. Это и есть адаптер проекта: другой проект — другой TOML и другие скрипты.
-- **Учёт**: `run.json` (история, причины, попытки) + стоимость из транскриптов Claude (B4) +
-  статус PR из `core::github`.
+- **Source** (ticket intake, B2): picks a ticket, claims it, writes `task.md`,
+  starts a run via CLI, and updates the label based on the run outcome. Contains no step logic.
+- **Pipeline** (`.protoagent/pipelines/issue.toml` + `.protoagent/steps/*.sh`): everything the
+  agent does and everything verified. This is the project adapter: another project means another TOML and other scripts.
+- **Accounting**: `run.json` (history, reasons, attempts) + cost from Claude transcripts (B4) +
+  PR status from `core::github`.
 
-Ядро против адаптера (замена таблицы 5.1 версии 0.1):
+Core vs adapter (replacing table 5.1 from version 0.1):
 
-| Ядро (protoagent, общее) | Адаптер (в проекте) |
+| Core (protoagent, shared) | Adapter (per project) |
 |---|---|
-| движок, сессии, worktree, возвраты, таймауты, доверие, needs-me | `issue.toml`: шаги, модели (`args`), лимиты |
-| метрики, стоимость, `runs --stats` | `steps/gate.sh`: команда гейта (быстрый/полный) |
-| захват тикета, лейблы (приём, B2) | `steps/critical.sh`: критичные пути |
+| engine, sessions, worktree, back-edges, timeouts, trust, needs-me | `issue.toml`: steps, models (`args`), limits |
+| metrics, cost, `runs --stats` | `steps/gate.sh`: gate command (fast/full) |
+| ticket claim, labels (intake, B2) | `steps/critical.sh`: critical paths |
 | — | `steps/pr.sh`: commit, push, PR; `CLAUDE.md` |
 
-### 5.2. Шаблон конвейера
+### 5.2. Pipeline template
 
-Предложение для этого репозитория (формат конвейеров уже заморожен, новых полей не нужно, кроме
-отмеченных):
+Proposal for this repository (the pipeline format is already frozen; no new fields needed except
+those noted):
 
 ```toml
 name = "issue"
@@ -214,27 +214,27 @@ run = ".protoagent/steps/pr.sh"  # idempotent: commit, push, `gh pr view || gh p
 requires = ["gate", "review"]
 ```
 
-Решения, которые шаблон закладывает:
-- **Решает exit code, а не слово агента:** `red-check`, `gate`, `critical` — run-шаги.
-- **Red-first (F6 версии 0.1)** — два шага: агент пишет тесты, скрипт проверяет, что они падают на
-  базе. Как найти новые тесты: агент перечисляет их в handoff, скрипт их запускает (нужен G2).
-- **Ревью (F7)** — отдельная сессия только на чтение с вердиктом: `reject` с замечаниями
-  возвращает в `green`, замечания идут в feedback (verification.md P3). Защита от reward hacking
-  вместе с H1 (B8).
-- **`requires` на `pr`:** правка после гейта или ревью делает их устаревшими (отпечаток дерева,
-  verification.md P1, P2), и прогон возвращается, а не отправляет непроверенный код.
-- **Критичные пути без условий в TOML:** run-шаг без `on_fail` падает, прогон встаёт на паузу,
-  needs-me показывает её; человек жмёт Skip (= одобрить) или Abort. Новый механизм не нужен.
-- **Маршрутизация моделей** — `--model` в `args` шага: дорогая на red/review, дешёвая на green.
-  Окупается ли — по метрикам (B4).
-- **Commit и PR делает скрипт, а не агент:** агенту запрещены commit и push (`CLAUDE.md` и
-  allowlist). `pr.sh` идемпотентен, потому что run-шаг после краха повторяется (G8).
+Design decisions baked into the template:
+- **Exit code decides, not the agent's word:** `red-check`, `gate`, `critical` are run steps.
+- **Red-first (F6 of version 0.1)** — two steps: the agent writes tests, a script verifies they fail on
+  base. How to find the new tests: the agent lists them in handoff, the script runs them (needs G2).
+- **Review (F7)** — separate read-only session with a verdict: `reject` with findings
+  loops back to `green`, findings go into feedback (verification.md P3). Guards against reward hacking
+  together with H1 (B8).
+- **`requires` on `pr`:** edits after gate or review invalidate them (tree fingerprint,
+  verification.md P1, P2), and the run loops back instead of submitting unverified code.
+- **Critical paths without conditionals in TOML:** a run step without `on_fail` fails, pausing the run;
+  needs-me surfaces it; human clicks Skip (= approve) or Abort. No new mechanism needed.
+- **Model routing** via `--model` in step `args`: expensive on red/review, cheap on green.
+  Whether it pays off is judged by metrics (B4).
+- **Commit and PR are done by a script, not the agent:** commit and push are forbidden to the agent (`CLAUDE.md` and
+  allowlist). `pr.sh` is idempotent because a run step may re-run after a crash (G8).
 
-### 5.3. Проверка и мёрж PR: конвейер `pr-merge` (B10)
+### 5.3. PR verification and merge: `pr-merge` pipeline (B10)
 
-Решение 2026-11-07: мёрж делает отдельный конвейер, а не агент и не конец `issue`. Через него
-проходит **любой** PR — от фабрики, от человека, от другого агента, — поэтому правила «всё хорошо»
-живут в одном месте.
+Decision 2026-11-07: merging is handled by a separate pipeline, not by an agent and not at the end of `issue`.
+**Every** PR goes through it — from the factory, from a human, from another agent — so the "all good" rules
+live in one place.
 
 ```toml
 name = "pr-merge"
@@ -271,156 +271,156 @@ run = ".protoagent/steps/merge.sh"
 requires = ["gate", "policy", "review", "critical"]
 ```
 
-- **«Всё хорошо»** = гейт, политика и вердикт ревью `ok` свежие для этого дерева (`requires`),
-  критичные пути не затронуты, голова PR не изменилась (`--match-head-commit`), PR актуален
-  относительно базы (проверка в `merge.sh`).
-- **Нет `on_fail`:** этот конвейер не чинит PR. Провал → прогон `failed`, комментарий в PR с
-  причиной и замечаниями ревью, лейбл `blocked`. Чинит автор (или прогон `issue` по тикету).
-- **Человек:** критичные пути → пауза в needs-me; `skip` = одобрить мёрж, он пишется в историю.
-- **Остановка:** `.protoagent/PAUSE` проверяется перед каждым запуском (verification.md P8).
-- **Цена:** для PR от `issue` гейт и ревью идут второй раз. Окупается ли второе ревью или его
-  можно пропускать, когда отпечаток дерева совпал с прогоном `issue`, — по данным B4.
-- Роль `Issue Loop` (свободный агент с `--dangerously-skip-permissions`, мёржит в обход
-  конвейера, verification.md §1a) — временное отклонение; выводится, когда `pr-merge` и `issue`
-  прошли B1 (B11).
+- **"All good"** = gate, policy, and `ok` review verdict are fresh for this tree (`requires`),
+  no critical paths touched, PR head has not changed (`--match-head-commit`), PR is up to date
+  with base (checked in `merge.sh`).
+- **No `on_fail`:** this pipeline does not fix PRs. Failure → run `failed`, PR comment with
+  reason and review findings, label `blocked`. The author fixes it (or an `issue` run on the ticket).
+- **Human:** critical paths → pause in needs-me; `skip` = approve merge, recorded in history.
+- **Halt switch:** `.protoagent/PAUSE` is checked before every start (verification.md P8).
+- **Cost:** for PRs from `issue`, gate and review run a second time. Whether a second review pays off or can be
+  skipped when the tree fingerprint matches the `issue` run will be decided from B4 data.
+- The `Issue Loop` role (unconstrained agent with `--dangerously-skip-permissions`, merges bypassing
+  the pipeline, verification.md §1a) is a temporary deviation; retired once `pr-merge` and `issue`
+  pass B1 (B11).
 
-### 5.4. Приём тикетов (B2)
+### 5.4. Ticket intake (B2)
 
-- Приём тикетов берёт open issues с `ready`, старые первыми, и для каждого:
-  1. **Захват**: `git push origin <base>:refs/heads/pa/issue-<N>` без `--force` — второй воркер
-     получает отказ (код выхода 75, «занято»). Лейбл `ready → in-progress` ставится после захвата
-     и служит индикатором, а не замком.
-  2. `task.md` = заголовок, тело и ссылка на issue; `protoagent run issue --task-file task.md`.
-  3. Ждёт конца прогона (`protoagent runs`, раз в минуту) и ставит лейбл: `done` → `in-review`;
-     `failed`/`aborted` → `blocked` с комментарием-причиной из истории.
-- Ветка прогона: сейчас `add_worktree` создаёт свою (`pa/<slug>`) **от HEAD текущего checkout**,
-  а не от `origin/main`: на фабрике прогон унаследует то, что открыто у человека. B2 добавляет в
-  `RunStart` необязательные ветку и базу, чтобы прогон работал в захваченной ветке от `origin/main`.
-- Стоп партии: `MAX_ISSUES`, `MAX_BLOCKED` подряд (как в 0.1).
+- Ticket intake picks open issues labeled `ready`, oldest first, and for each:
+  1. **Claim**: `git push origin <base>:refs/heads/pa/issue-<N>` without `--force` — a second worker
+     gets rejected (exit code 75, "busy"). Label `ready → in-progress` is set after claiming
+     and acts as an indicator, not a lock.
+  2. `task.md` = issue title, body, and link; `protoagent run issue --task-file task.md`.
+  3. Polls until run finishes (`protoagent runs`, once per minute) and sets label: `done` → `in-review`;
+     `failed`/`aborted` → `blocked` with a comment explaining the reason from history.
+- Run branch: currently `add_worktree` creates its branch (`pa/<slug>`) **from HEAD of the current checkout**,
+  not from `origin/main`: in a factory, the run would inherit whatever a human has checked out. B2 adds
+  optional branch and base to `RunStart` so the run works on the claimed branch from `origin/main`.
+- Batch limits: `MAX_ISSUES`, `MAX_BLOCKED` in a row (as in 0.1).
 
-### 5.5. Учёт и метрики (B3, B4)
+### 5.5. Accounting and metrics (B3, B4)
 
-- `Run.ticket: String` (serde default, B3): URL тикета, задаётся в `RunStart`. PR берётся из
-  артефактов сессий шагов (экстракция уже ловит URL PR) или из вывода `pr.sh`.
-- Стоимость (B4): Claude пишет `message.usage` (токены) в транскрипт каждой сессии; `core`
-  транскрипты уже читает инкрементально (`stats::claude_transcript`). Нужна таблица цен по моделям
-  в `core` и сумма по заданиям прогона. Точность — до цен в таблице; это оценка, не счёт.
-- `protoagent runs --stats` (S1 версии 0.1): `metrics::aggregate` + стоимость + статус PR
-  (`core::github`): доля прогонов до PR, merged без доработки, средние попытки по шагам,
-  распределение причин провалов, стоимость и время на открытый и на смёрженный PR.
+- `Run.ticket: String` (serde default, B3): ticket URL, set in `RunStart`. PR is taken from
+  step session artifacts (extraction already captures PR URLs) or from `pr.sh` output.
+- Cost (B4): Claude writes `message.usage` (tokens) to each session transcript; `core`
+  already reads transcripts incrementally (`stats::claude_transcript`). Needs a per-model pricing table
+  in `core` and summation across run assignments. Accuracy is up to table prices; this is an estimate, not an invoice.
+- `protoagent runs --stats` (S1 of version 0.1): `metrics::aggregate` + cost + PR status
+  (`core::github`): share of runs reaching PR, merged without rework, average attempts per step,
+  failure reason breakdown, cost and time per opened and per merged PR.
 
-### 5.6. Изоляция (harness)
+### 5.6. Isolation (harness)
 
-- Файлы: worktree прогона. Сеть, хост и секреты worktree не защищает.
-- Секреты (G18) и граница агент/человек (G10): песочница ОС у сессий агентов и run-шагов —
-  Seatbelt на macOS, bubblewrap на Linux; закрыты главный сокет демона, туннели нод, `~/.ssh`,
-  `SSH_AUTH_SOCK`, токены; окружение — allowlist. Связь с демоном — свой `ctl.sock` сессии.
-  Токен GitHub — только у доверенных шагов без песочницы (`pr.sh`, `merge.sh`).
-  Подробно: orchestration.md §6.1 (A5).
-- Контейнер и отдельный uid отклонены: ломают поток работы (orchestration.md §6.1).
+- Files: run worktree. A worktree does not protect network, host, or secrets.
+- Secrets (G18) and agent/human boundary (G10): OS sandbox for agent sessions and run steps —
+  Seatbelt on macOS, bubblewrap on Linux; main daemon socket, node tunnels, `~/.ssh`,
+  `SSH_AUTH_SOCK`, and tokens are blocked; environment uses an allowlist. Daemon communication goes through the session's own `ctl.sock`.
+  GitHub token is exposed only to trusted unsandboxed steps (`pr.sh`, `merge.sh`).
+  Details: orchestration.md §6.1 (A5).
+- Containers and a separate uid were rejected: they break the workflow (orchestration.md §6.1).
 
-## 6. Метрики успеха
+## 6. Success metrics
 
-Из `runs --stats`:
-- доля тикетов, дошедших до PR; доля PR, смёрженных без доработки (merged PR rate);
-- средние возвраты на шаг и распределение причин провалов;
-- стоимость и время на открытый и на смёрженный PR;
-- доля пауз на `critical` и время до решения человека.
+From `runs --stats`:
+- share of tickets reaching PR; share of PRs merged without rework (merged PR rate);
+- average back-edges per step and failure reason breakdown;
+- cost and time per opened and per merged PR;
+- share of pauses on `critical` and time to human decision.
 
-Пороги ставятся после первых 10 тикетов (B1), не раньше. Цель этапа B: по метрикам видно, где
-теряются деньги и время.
+Thresholds are set after the first 10 tickets (B1), not earlier. Goal of phase B: metrics show where
+money and time are being lost.
 
-## 7. Этапы
+## 7. Phases
 
-Каждый пункт — отдельный issue, ветка и PR, проверка `./scripts/ci.sh`. A делает конвейеры
-пригодными для работы без присмотра и полезен сам по себе; B строит фабрику.
+Each item is a separate issue, branch, and PR, verified with `./scripts/ci.sh`. A makes pipelines
+ready for unattended operation and is useful on its own; B builds the factory.
 
-### A. Довести конвейеры
+### A. Harden pipelines
 
-| # | Что | Закрывает | Зависит | Тесты |
+| # | What | Closes | Depends on | Tests |
 |---|---|---|---|---|
-| A1 | Окружение шага (`PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH`) в `spawn.rs` + `Assignment.step`; `{handoff}` — ближайший шаг, чей `handoff-<id>.md` существует (решает движок при `CreateStep`, `next` остаётся чистым: путь передаётся событием или полем `StepRun`) | G2, G3, G4 | — | run-шаг пишет `$PROTOAGENT_RUN_DIR` в файл; agent после run-шага не получает несуществующий путь |
-| A2 | Надёжный handoff: на `Session{alive, idle, !waiting}` движок проверяет `handoff-<step>.md` → `Handoff`; если файла нет — одно напоминание `Input` за ход; CLI `handoff` печатает ошибку при сбое и ждёт ack до 5 с | G5, G6 | A1 | агент написал файл, но не вызвал handoff → шаг завершён; полная очередь → CLI сообщает |
-| A3 | Сессии прогона: `Stop` всех заданий шагов на `Done`/`Failed`/`Aborted` прогона | G9 | — | после `Done` ноль живых процессов прогона |
-| A4 | Доверие: в снимок входят проектные профили, на которые ссылаются `agent`-шаги, и роли `role`-шагов (их args) | G11 | — | правка `agents.d` или args роли снимает доверие |
-| A5 | Человек и агент: `ctl.sock` на сессию с набором запросов по роли, песочница ОС, окружение без секретов (§5.6) — это O0, O1, O2, O1b из orchestration.md §9 | G10, G18 | — | `protoagent run approve` из сессии шага → ошибка; `--node B run approve` из сессии → ошибка |
-| A6 | Удержание часов шага, пока сессия `waiting` | G7 | — | 5 ч в диалоге прав → шаг не падает по таймауту |
-| A7 | `CreateStep` переиспользует незаписанное задание шага после краха | G17 | — | крах между файлом и `Starting` → одно задание |
-| A8 | T0, дополнение: Claude в свежем worktree — есть ли диалог доверия к папке; если да — как снимать (`settings`/предварительное доверие) | G13 | — | ручная проверка, запись в §12 `pipeline.md` |
-| A9 | **сделано** (2026-11-07, раньше A1–A8: остаток плана — §9 `pipeline.md`). `pipeline.md` v0.3: статус, durable ack, `Notify`, решения #175/#177, ссылки на A1–A8 | G14 | A1–A8 | — |
-| A10 | Предупреждение при втором живом прогоне в одном checkout без worktree | G12 | — | — |
+| A1 | Step environment (`PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH`) in `spawn.rs` + `Assignment.step`; `{handoff}` — nearest step whose `handoff-<id>.md` exists (resolved by engine on `CreateStep`, `next` stays pure: path passed via event or `StepRun` field) | G2, G3, G4 | — | run step writes `$PROTOAGENT_RUN_DIR` to a file; agent after a run step does not receive a non-existent path |
+| A2 | Reliable handoff: on `Session{alive, idle, !waiting}` the engine checks `handoff-<step>.md` → `Handoff`; if file is missing — one `Input` reminder per turn; CLI `handoff` prints error on failure and waits up to 5 s for ack | G5, G6 | A1 | agent wrote file without calling handoff → step completes; full queue → CLI reports error |
+| A3 | Run sessions: `Stop` all step assignments on run `Done`/`Failed`/`Aborted` | G9 | — | after `Done`, zero live processes remain from the run |
+| A4 | Trust: snapshot includes project profiles referenced by `agent` steps and roles of `role` steps (their args) | G11 | — | editing `agents.d` or role args invalidates trust |
+| A5 | Human and agent: per-session `ctl.sock` with role-scoped request set, OS sandbox, secret-free environment (§5.6) — this covers O0, O1, O2, O1b from orchestration.md §9 | G10, G18 | — | `protoagent run approve` from a step session → error; `--node B run approve` from a session → error |
+| A6 | Pause step clock while session is `waiting` | G7 | — | 5 h in a permissions dialog → step does not time out |
+| A7 | `CreateStep` reuses an unrecorded step assignment after a crash | G17 | — | crash between file write and `Starting` → single assignment |
+| A8 | T0 follow-up: Claude in a fresh worktree — whether a folder trust dialog appears; if so, how to suppress it (`settings`/pre-trust) | G13 | — | manual check, documented in §12 `pipeline.md` |
+| A9 | **done** (2026-11-07, ahead of A1–A8: remaining plan is in §9 `pipeline.md`). `pipeline.md` v0.3: status, durable ack, `Notify`, decisions #175/#177, links to A1–A8 | G14 | A1–A8 | — |
+| A10 | Warn when a second live run starts in the same checkout without a worktree | G12 | — | — |
 
-G8 (повтор run-шага после краха) кодом не закрывается: правило «run-скрипты идемпотентны»
-пишется в `pipeline.md` (A9) и соблюдается в `steps/*.sh` фабрики.
+G8 (re-running a run step after a crash) is not closed in code: the rule "run scripts must be idempotent"
+is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 
-### B. Фабрика
+### B. Factory
 
-| # | Что | Зависит | Статус |
+| # | What | Depends on | Status |
 |---|---|---|---|
-| B1 | `issue.toml` и `steps/` (red-check, gate, critical, pr) в этом репозитории; ручные прогоны на 10 тикетах | A1, A2, A3, A8 | не начат |
-| B2 | Приём тикетов поверх `protoagent run`: захват веткой, лейблы по итогу, ветка в `RunStart` | B1 | не начат |
-| B3 | `Run.ticket` и PR прогона | — | не начат |
-| B4 | Стоимость из транскриптов + `runs --stats` | B3 | не начат |
-| B5 | Лимит денег на прогон (`max_usd`, проверка на тике движка; мягкий: текущий ход может превысить) | B4 | ждёт данных B4 |
-| B6 | Стоп по «нет прогресса»: feedback возврата совпал с предыдущим → пауза, а не следующая попытка | B1 | ждёт данных B1 |
-| B7 | Воркер по расписанию (`launchd`/`systemd` + `flock`) | B2, A5 | ждёт B1 |
-| B8 | Скрытые проверки (H1): тесты вне worktree и вне видимости агента, run-шаг их запускает | B1 | нужна спека: где лежат, кто пишет, как не утекут в контекст |
-| B9 | UI: фабрика как фильтр прогонов + метрики в инспекторе конвейера | B4 | позже |
-| B10 | Конвейер `pr-merge` и `steps/` (pr-checkout, policy, merge) (§5.3); ручные прогоны на 10 PR | V1–V4 (verification.md), A5 | не начат |
-| B11 | Вывести роль `Issue Loop`: тикеты идут через `issue`, мёрж — через `pr-merge` | B1, B10 | не начат |
+| B1 | `issue.toml` and `steps/` (red-check, gate, critical, pr) in this repository; manual runs on 10 tickets | A1, A2, A3, A8 | not started |
+| B2 | Ticket intake on top of `protoagent run`: branch claim, outcome labels, branch in `RunStart` | B1 | not started |
+| B3 | `Run.ticket` and run PR | — | not started |
+| B4 | Cost from transcripts + `runs --stats` | B3 | not started |
+| B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | waiting for B4 data |
+| B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | waiting for B1 data |
+| B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | waiting for B1 |
+| B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | needs spec: where they live, who writes them, how to prevent context leakage |
+| B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |
+| B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | not started |
+| B11 | Retire the `Issue Loop` role: tickets go through `issue`, merges go through `pr-merge` | B1, B10 | not started |
 
-Порядок: A1 → A2 → A3, параллельно A4, A5, A6, A8 и V1 → V2 → V3 (verification.md) → V4 (после A2,
-A5) → B1 (первые прогоны руками) → B10 → B11 → B3 → B4 → B2 → остальное по данным. A5 и A8
-обязательны до B7: без них фабрику нельзя оставлять одну. Автомёрж без присмотра (`pr-merge` по
-расписанию) — тоже только после A5.
+Order: A1 → A2 → A3, in parallel A4, A5, A6, A8 and V1 → V2 → V3 (verification.md) → V4 (after A2,
+A5) → B1 (first runs manually) → B10 → B11 → B3 → B4 → B2 → the rest driven by data. A5 and A8
+are mandatory before B7: without them the factory cannot be left unattended. Unattended auto-merge (scheduled `pr-merge`)
+also only comes after A5.
 
-Старые этапы 0.1: F0 (тесты скриптов) не нужен — логика уходит из shell в движок, покрытый
-тестами; F1 → адаптер = TOML (§5.1); F2 → `timeout`/`max_minutes` есть, деньги — B5, прогресс — B6;
-F3 → причины уже в истории `run.json`; F4 → B2; F5 → `steps/gate.sh`; F6, F7 → шаблон §5.2;
-F8 → B7; F9 → сделан движком; F10 → B9; S1 → B4; H1 → B8.
+Old 0.1 items: F0 (script tests) is not needed — logic moves from shell into the test-covered engine;
+F1 → adapter = TOML (§5.1); F2 → `timeout`/`max_minutes` already exist, cost is B5, progress is B6;
+F3 → reasons are already in `run.json` history; F4 → B2; F5 → `steps/gate.sh`; F6, F7 → template §5.2;
+F8 → B7; F9 → handled by the engine; F10 → B9; S1 → B4; H1 → B8.
 
-## 8. Риски
+## 8. Risks
 
-| Риск | Митигация |
+| Risk | Mitigation |
 |---|---|
-| Гейт проходится без корректности (reward hacking) | red-check, ревью с вердиктом, `requires` по отпечатку, скрытые проверки (B8), критичные пути у человека, метрика откатов (verification.md V8) |
-| Автомёрж плохого PR | `pr-merge` без `on_fail`, `--match-head-commit`, критичные пути → человек, `PAUSE`; откаты считаются (V8), при росте — сузить, что мёржится само |
-| Агент одобряет свой гейт или доверие | A5 |
-| Агент пушит/мёржит чужим токеном | песочница и окружение без секретов (A5), токен только у `pr.sh` и `merge.sh` |
-| `\r` в диалоге прав одобряет команду | `Input` только при `idle && !waiting`, проверка прямо перед отправкой (есть) |
-| Шаг висит, потому что агент забыл handoff | A2 |
-| Расходы при работе по расписанию | B5, `MAX_ISSUES`, `MAX_BLOCKED`; сначала ручные прогоны (B1) |
-| Процессы копятся | A3 |
-| Двойной PR после краха | идемпотентный `pr.sh` (G8) |
-| Конфликты зависимых тикетов (каждый от `origin/main`) | не брать в одну партию тикеты на одни файлы; мёрж между ними |
-| Самомодификация (фабрика правит свои конвейеры и скрипты) | доверие снимается при правке `pipelines/`, `steps/`, `agents.d` (A4); `policy.sh` отклоняет правки `.protoagent/`, `.github/`, `CLAUDE.md`; такие PR мёржит человек |
-| Преждевременная универсальность | адаптер — только TOML и скрипты, без плагинов и нового формата |
+| Gate passes without correctness (reward hacking) | red-check, verdict-based review, fingerprint `requires`, hidden checks (B8), human on critical paths, rollback metric (verification.md V8) |
+| Bad PR auto-merged | `pr-merge` has no `on_fail`, `--match-head-commit`, critical paths → human, `PAUSE`; rollbacks are tracked (V8), narrow auto-merge scope if they rise |
+| Agent approves its own gate or trust | A5 |
+| Agent pushes/merges with someone else's token | sandbox and secret-free environment (A5), token only in `pr.sh` and `merge.sh` |
+| `\r` in permissions dialog approves a command | `Input` only when `idle && !waiting`, checked right before sending (already implemented) |
+| Step hangs because agent forgot handoff | A2 |
+| Runaway spending on a schedule | B5, `MAX_ISSUES`, `MAX_BLOCKED`; manual runs first (B1) |
+| Processes accumulate | A3 |
+| Duplicate PR after crash | idempotent `pr.sh` (G8) |
+| Conflicts between dependent tickets (each from `origin/main`) | do not batch tickets touching the same files; merge between them |
+| Self-modification (factory edits its own pipelines and scripts) | trust is invalidated on edits to `pipelines/`, `steps/`, `agents.d` (A4); `policy.sh` rejects edits to `.protoagent/`, `.github/`, `CLAUDE.md`; humans merge such PRs |
+| Premature generality | adapter is strictly TOML and scripts, no plugins or new format |
 
-## 9. Открытые вопросы
+## 9. Open questions
 
-1. ~~Вносим ли фабрику в видение `PLAN.md` §1?~~ Решено 2026-11-07: да, PLAN v1.6 §1 и M9.
-2. Контейнер на первом внешнем проекте (Cancore: свой CI, Daml, Solidity, критичные зоны)?
-3. Какие тикеты безопасны для автозапуска: лейбл `ready` ставит человек — достаточно ли этого, или
-   нужен ещё класс риска на тикете? Тот же вопрос для автомёржа: всё, что прошло `pr-merge`, или
-   только классы из списка проекта (verification.md §9 п. 3)?
-4. Цены моделей для B4: таблица в коде или в `~/.protoagent/`? (Меняются, но редко.)
-5. Ветка прогона: отдать `RunStart` имя ветки (B2) или переименовывать захватную ветку после?
+1. ~~Should the factory be added to the `PLAN.md` §1 vision?~~ Resolved 2026-11-07: yes, PLAN v1.6 §1 and M9.
+2. Container on the first external project (Cancore: custom CI, Daml, Solidity, critical zones)?
+3. Which tickets are safe for auto-run: a human sets the `ready` label — is that enough, or
+   do we also need a risk class on the ticket? Same question for auto-merge: anything that passed `pr-merge`, or
+   only risk classes allowed by the project (verification.md §9 item 3)?
+4. Model prices for B4: hardcoded table in code or in `~/.protoagent/`? (They change, though rarely.)
+5. Run branch: pass the branch name to `RunStart` (B2) or rename the claimed branch afterward?
 
-## 10. Журнал решений
+## 10. Decision log
 
-- 2026-11-05: ядро и адаптер проекта разводим; фабрика не привязана к Rust/protoagent.
-- 2026-11-05: сначала shell-прототип, перенос в Rust только по данным ledger.
-- 2026-11-06: план живёт в `docs/FACTORY.md`; тикеты в GitHub создаются из него, не наоборот.
-- 2026-11-07: фабрика строится на движке конвейеров: отдельного раннера (`crates/factory`), формата
-  `factory.json` и `factory.jsonl` не будет. Shell остаётся только для приёма тикетов.
-- 2026-11-07: до фабрики закрываются дыры движка (этап A); без A5 и A8 фабрика не запускается
-  по расписанию.
-- 2026-11-07: shell-прототип (`run-issue.sh`, `factory.sh`) удалён; приём тикетов (B2) — не
-  shell-скрипт, его форма не выбрана. Отменяет «shell остаётся для приёма тикетов» выше.
-- 2026-11-07: критичные пути — run-шаг, который ставит прогон на паузу; условий в TOML не вводим.
-- 2026-11-07: автомёрж — цель v1: конвейер `pr-merge` проверяет любой PR и мёржит, если всё прошло;
-  мёрж в обход конвейера (роль `Issue Loop`) выводится (B11).
-- 2026-11-07: ревью — шаг с вердиктом; `pr` и `merge` — с `requires` (verification.md).
-- 2026-11-07: A5 = `ctl.sock` сессии + песочница ОС; проверка по peer pid, контейнер и отдельный
-  uid отклонены (orchestration.md §6.1).
-- 2026-11-07: фабрика входит в видение protoagent (PLAN v1.6 §1); этапы: M8 — конвейеры, M9 — фабрика.
+- 2026-11-05: separate core and project adapter; factory is not tied to Rust/protoagent.
+- 2026-11-05: shell prototype first, port to Rust only based on ledger data.
+- 2026-11-06: the plan lives in `docs/FACTORY.md`; GitHub issues are created from it, not vice versa.
+- 2026-11-07: factory is built on the pipeline engine: no separate runner (`crates/factory`),
+  `factory.json`, or `factory.jsonl` format. Shell remains only for ticket intake.
+- 2026-11-07: engine gaps are closed before the factory (phase A); without A5 and A8 the factory does not run
+  on a schedule.
+- 2026-11-07: shell prototype (`run-issue.sh`, `factory.sh`) removed; ticket intake (B2) is not
+  a shell script, its form is undecided. Supersedes "shell remains for ticket intake" above.
+- 2026-11-07: critical paths are a run step that pauses the run; no conditionals added to TOML.
+- 2026-11-07: auto-merge is a v1 goal: the `pr-merge` pipeline checks every PR and merges if everything passes;
+  out-of-band merging (the `Issue Loop` role) is being retired (B11).
+- 2026-11-07: review is a verdict step; `pr` and `merge` use `requires` (verification.md).
+- 2026-11-07: A5 = per-session `ctl.sock` + OS sandbox; peer pid check, container, and separate
+  uid rejected (orchestration.md §6.1).
+- 2026-11-07: factory is part of the protoagent vision (PLAN v1.6 §1); milestones: M8 — pipelines, M9 — factory.

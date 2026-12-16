@@ -1,123 +1,123 @@
-# Ресерч: структурный вывод агентов вместо/рядом с PTY (2026-11-11)
+# Research: Structured Agent Output Instead of / Alongside PTY (2026-11-11)
 
-Откуда: вопрос «а что если вывод не терминальный, а JSON, и рендерить его самим». Проверено на
-Claude Code 2.1.310 и opencode 2.2.5 (macOS). Помечено **[проверено]** — видели в живом запуске;
-**[гипотеза]** — надо проверить. Связано с открытым вопросом 2 в `components/orchestration.md` §11.
+Origin: the question "what if output is not a terminal, but JSON, and we render it ourselves." Verified on
+Claude Code 2.1.310 and opencode 2.2.5 (macOS). Marked **[verified]** — observed in a live run;
+**[hypothesis]** — needs verification. Related to open question 2 in `components/orchestration.md` §11.
 
-Сейчас агент живёт в PTY демона, UI рисует его терминал (`components/terminal.md`). Ниже три пути
-получить тот же разговор структурно.
+Currently the agent lives in the daemon's PTY and the UI renders its terminal (`components/terminal.md`). Below are three ways
+to get the same conversation in structured form.
 
-## 1. Transcript JSONL рядом с PTY
+## 1. Transcript JSONL Alongside PTY
 
-Claude пишет разговор в `~/.claude/projects/<cwd>/<session>.jsonl` (субагенты — в
-`<session>/subagents/*.jsonl`). PTY остаётся, transcript читается сбоку.
+Claude writes the conversation to `~/.claude/projects/<cwd>/<session>.jsonl` (subagents go to
+`<session>/subagents/*.jsonl`). The PTY stays; the transcript is read from the side.
 
-- Записи `user` / `assistant` несут `message.content` — блоки Messages API (`text`, `tool_use`,
-  `tool_result`), плюс `timestamp`, `cwd`, `uuid`/`parentUuid`, `isSidechain`, `gitBranch`. **[проверено]**
-- Вокруг много внутренних типов: `attachment`, `api-request`, `api-request-blob`,
+- `user` / `assistant` records carry `message.content` — Messages API blocks (`text`, `tool_use`,
+  `tool_result`), plus `timestamp`, `cwd`, `uuid`/`parentUuid`, `isSidechain`, `gitBranch`. **[verified]**
+- There are many internal types around them: `attachment`, `api-request`, `api-request-blob`,
   `api-request-shape`, `cost-state`, `queue-operation`, `last-prompt`, `atis-latch`,
-  `system/stop_hook_summary`. Их фильтровать; формат не стабилизирован между версиями. **[проверено]**
-- В коде уже есть инкрементальное чтение: `core/src/extract.rs` (`Transcript::update` — смещение,
-  смена inode, хвост без `\n`; разбор блоков в `Scan::lines`). Структурная лента строится на той же
-  механике. `transcript_path` приходит и в хуках (`research/agent-signals.md`).
+  `system/stop_hook_summary`. Filter them out; the format is not stabilized across versions. **[verified]**
+- Incremental reading already exists in code: `core/src/extract.rs` (`Transcript::update` — offset,
+  inode change, trailing line without `\n`; block parsing in `Scan::lines`). A structured feed is built on the same
+  mechanics. `transcript_path` also arrives in hooks (`research/agent-signals.md`).
 
-Плюсы: ничего не теряем из TUI, обратимо, работает для уже живых сессий.
-Минусы: только чтение (ввод и разрешения — по-прежнему в терминале); только Claude.
-Цена: парсер блоков → события в core + панель в UI (через `/design`).
+Pros: nothing lost from TUI, reversible, works for already-live sessions.
+Cons: read-only (input and permissions still happen in the terminal); Claude-only.
+Cost: block parser → events in core + panel in UI (via `/design`).
 
 ## 2. `claude -p --output-format stream-json` (headless)
 
-Запуск без TUI, NDJSON в stdout. Нужен `--verbose`.
+Launch without TUI, NDJSON on stdout. Requires `--verbose`.
 
 ```sh
 echo "Run 'echo hi' with Bash, then reply 'done'." \
   | claude -p --output-format stream-json --verbose --max-turns 3 --allowedTools=Bash
 ```
 
-- Поток живого запуска: `system/hook_started`, `system/hook_response` (хуки пользователя),
+- Live run stream: `system/hook_started`, `system/hook_response` (user hooks),
   `system/init`, `assistant` (`tool_use` Bash), `user` (`tool_result`), `assistant` (`text`),
-  `rate_limit_event`, `result/success`. **[проверено]**
+  `rate_limit_event`, `result/success`. **[verified]**
 - `init`: `session_id`, `cwd`, `model`, `tools`, `slash_commands`, `agents`, `skills`,
-  `mcp_servers`, `permissionMode`, `claude_code_version`. **[проверено]**
+  `mcp_servers`, `permissionMode`, `claude_code_version`. **[verified]**
 - `result`: `total_cost_usd`, `num_turns`, `usage`, `modelUsage`, `duration_ms`, `stop_reason`,
-  `permission_denials`, `is_error`, `session_id`. **[проверено]**
-- `message.content` той же формы, что в transcript: один разбор блоков на оба канала. **[проверено]**
-- Сессия пишет и обычный transcript (`~/.claude/projects/-private-tmp-sj/<id>.jsonl` для cwd
-  `/tmp/sj`). **[проверено]**
-- Ловушка: `--allowedTools` вариативный и съедает позиционный промпт — писать `--allowedTools=Bash`
-  или промпт через stdin. **[проверено]**
-- Ещё флаги из `--help`: `--output-format json` (один объект в конце), `--input-format stream-json`
-  (многоходовая сессия через stdin), `--include-partial-messages` (стрим по токенам),
-  `--replay-user-messages`, `--json-schema` (структурный ответ), `--permission-prompts host|none`
-  (`host` — вопрос уходит SDK-хосту или `--permission-prompt-tool`, `none` — запрет), `--resume`.
-  Многоходовой режим и разрешения через host не пробовали. **[гипотеза]**
-- Claude Agent SDK (TS/Python) — обёртка над этим же протоколом; управляющие сообщения
-  (interrupt, callback разрешений) документированы хуже потока событий. Rust SDK нет. **[гипотеза]**
+  `permission_denials`, `is_error`, `session_id`. **[verified]**
+- `message.content` has the same shape as in transcript: one block parser for both channels. **[verified]**
+- The session also writes the regular transcript (`~/.claude/projects/-private-tmp-sj/<id>.jsonl` for cwd
+  `/tmp/sj`). **[verified]**
+- Gotcha: `--allowedTools` is variadic and consumes the positional prompt — write `--allowedTools=Bash`
+  or pass the prompt via stdin. **[verified]**
+- Other flags from `--help`: `--output-format json` (single object at the end), `--input-format stream-json`
+  (multi-turn session via stdin), `--include-partial-messages` (token-level streaming),
+  `--replay-user-messages`, `--json-schema` (structured response), `--permission-prompts host|none`
+  (`host` — prompt goes to SDK host or `--permission-prompt-tool`, `none` — deny), `--resume`.
+  Multi-turn mode and host-handled permissions have not been tested. **[hypothesis]**
+- Claude Agent SDK (TS/Python) is a wrapper over this same protocol; control messages
+  (interrupt, permission callback) are worse documented than the event stream. No Rust SDK exists. **[hypothesis]**
 
-### Интерактивность и контекст
+### Interactivity and Context
 
-- Интерфейса Claude нет: ни slash-команд, ни пикеров, ни plan mode, ни вопросов о разрешениях в
-  терминале. Разрешения — заранее флагами (`--permission-mode`, `--allowedTools`) или своим
-  обработчиком (`--permission-prompt-tool`, `--permission-prompts host`). Attach терминалом нет.
-- Писать по ходу можно: с `--input-format stream-json` процесс живёт долго, сообщения идут
-  JSON-строками в stdin. Поле ввода, разрешения и отмену тогда делает клиент. **[гипотеза]**
-- Контекст сам не меняется: в одном долгом процессе разговор копится как обычно (с
-  автосжатием); отдельные вызовы с `--resume <id>` продолжают тот же разговор; только вызов
-  `-p` без `--resume` начинает с чистого листа.
+- No Claude UI: no slash commands, no pickers, no plan mode, no terminal permission prompts.
+  Permissions are set upfront via flags (`--permission-mode`, `--allowedTools`) or a custom
+  handler (`--permission-prompt-tool`, `--permission-prompts host`). No terminal attach.
+- You can send input mid-session: with `--input-format stream-json` the process stays alive, and messages go
+  as JSON lines to stdin. The input field, permissions, and cancellation are then handled by the client. **[hypothesis]**
+- Context itself does not change: in one long-lived process the conversation accumulates as usual (with
+  auto-compaction); separate calls with `--resume <id>` continue the same conversation; only calling
+  `-p` without `--resume` starts from a clean slate.
 
-### Как читать и извлекать артефакты
+### How to Read and Extract Artifacts
 
-- **Transcript — основной источник.** Headless-сессия пишет обычный `<session>.jsonl`
-  **[проверено]**, поэтому `extract::Transcript::update` (PR, issue, ссылки, файлы) и
-  `activity::read` (ходы, стоимость, субагенты) работают без изменений; нужен только
-  `agent_session_id` задания.
-- **stdout — живые сигналы.** `system/init` сразу даёт `session_id` (детект по новым файлам в
-  `detect.rs` не нужен); `result` — шаг закончен: `subtype`, `is_error`, `total_cost_usd`,
-  `num_turns`, `permission_denials`, `stop_reason` — готовое «шаг завершён / упал» для движка
-  без хуков и разбора экрана. `assistant`/`user` несут те же блоки `message.content`.
-- Есть ли в событиях `user` из потока поля `toolUseResult` (`structuredPatch`, `gitOperation`,
-  `bashEditDiff`), как в transcript, — не смотрели. **[гипотеза]** На план не влияет: артефакты
-  и ленту берём из transcript.
-- В демоне: второй режим запуска рядом с PTY (`manager/reader.rs` сейчас ведёт лог, зеркало
-  экрана и рассылку) — процесс с pipe и разбор NDJSON из stdout. Зеркала экрана у шага нет; в
-  UI вместо терминала — вкладка Activity.
+- **Transcript is the primary source.** A headless session writes the regular `<session>.jsonl`
+  **[verified]**, so `extract::Transcript::update` (PR, issue, links, files) and
+  `activity::read` (turns, cost, subagents) work unchanged; only the assignment's
+  `agent_session_id` is needed.
+- **stdout provides live signals.** `system/init` immediately gives `session_id` (new-file detection in
+  `detect.rs` is not needed); `result` means step finished: `subtype`, `is_error`, `total_cost_usd`,
+  `num_turns`, `permission_denials`, `stop_reason` — a ready-made "step completed / failed" signal for the engine
+  without hooks or screen scraping. `assistant`/`user` carry the same `message.content` blocks.
+- Whether `user` events from the stream contain `toolUseResult` fields (`structuredPatch`, `gitOperation`,
+  `bashEditDiff`), like in transcript, was not checked. **[hypothesis]** Does not affect the plan: we take artifacts
+  and the feed from transcript.
+- In the daemon: a second launch mode alongside PTY (`manager/reader.rs` currently maintains the log, screen
+  mirror, and broadcast) — a piped process with NDJSON parsing from stdout. The step has no screen mirror; in the
+  UI, the Activity tab replaces the terminal.
 
-Где применить: неинтерактивные шаги конвейера — шаг получает задачу, работает сам и сдаёт
-результат. Сейчас шаг агента — полноценная сессия демона (`daemon/src/pipelines.rs`);
-headless-шаг — новый вид шага в движке, `run.json` и UI прогона.
+Where to apply: non-interactive pipeline steps — a step receives a task, runs autonomously, and hands off
+a result. Currently an agent step is a full daemon session (`daemon/src/pipelines.rs`);
+a headless step is a new step kind in the engine, `run.json`, and the run UI.
 
 ## 3. ACP (Agent Client Protocol, Zed)
 
-Протокол Zed, чтобы редактор говорил с любым агентом одинаково: JSON-RPC 2.0 по stdio, клиент
-(у нас — UI или демон) запускает агента дочерним процессом. Отложено; к этому разделу
-собирались вернуться.
+Zed's protocol so an editor talks to any agent uniformly: JSON-RPC 2.0 over stdio, where the client
+(for us — UI or daemon) spawns the agent as a child process. Deferred; we planned to revisit this
+section later.
 
-### Сообщения
+### Messages
 
-По спецификации; гоняли только `initialize`. **[гипотеза]** для остального.
+Per specification; only `initialize` was tested. **[hypothesis]** for the rest.
 
-- `initialize` — версия и возможности сторон;
-- `session/new`, `session/load` — новая сессия или продолжение; `list`, `fork`, `close` — как
-  расширения (`sessionCapabilities`), у агентов разные;
-- `session/prompt` — сообщение пользователя; `session/cancel` — остановить ход;
-- `session/update` — поток от агента: куски текста, план, вызовы инструментов с видом (чтение,
-  правка, команда), файлами, диффом и статусом;
-- `session/request_permission` — агент спрашивает разрешения, клиент отвечает выбранным
-  вариантом;
-- обратные вызовы к клиенту, если он их объявил: `fs/read_text_file`, `fs/write_text_file`,
-  `terminal/*` — агент читает, правит и запускает через клиента, а не сам.
+- `initialize` — protocol version and capabilities of both sides;
+- `session/new`, `session/load` — new session or resume; `list`, `fork`, `close` — as
+  extensions (`sessionCapabilities`), varying by agent;
+- `session/prompt` — user message; `session/cancel` — stop the current turn;
+- `session/update` — stream from the agent: text chunks, plan, tool calls with kind (read,
+  edit, command), files, diff, and status;
+- `session/request_permission` — agent asks for permission, client replies with the selected
+  option;
+- callbacks to the client if declared: `fs/read_text_file`, `fs/write_text_file`,
+  `terminal/*` — agent reads, edits, and runs commands through the client rather than directly.
 
-### Кто поддерживает
+### Who Supports It
 
-| Агент | Как | Статус |
+| Agent | How | Status |
 |---|---|---|
-| agy | встроен, `agy acp` | **[проверено по `--help`]** (`agy 1.5.30`) |
-| opencode | встроен, `opencode acp` | **[проверено]** — ответ на `initialize` ниже |
-| Claude Code | адаптер `claude-code-acp` (Node, поверх Agent SDK) | **[гипотеза]**, не нужен: есть нативный `stream-json` |
-| Gemini CLI | встроен | **[гипотеза]** |
-| Codex | `codex exec --json`, `codex app-server` (свой JSON-RPC) | **[гипотеза]**, не установлен |
+| agy | built-in, `agy acp` | **[verified via `--help`]** (`agy 1.5.30`) |
+| opencode | built-in, `opencode acp` | **[verified]** — `initialize` response below |
+| Claude Code | adapter `claude-code-acp` (Node, over Agent SDK) | **[hypothesis]**, unnecessary: native `stream-json` exists |
+| Gemini CLI | built-in | **[hypothesis]** |
+| Codex | `codex exec --json`, `codex app-server` (custom JSON-RPC) | **[hypothesis]**, not installed |
 
-opencode 2.2.5 на `initialize` (`protocolVersion: 1`): `loadSession`, `promptCapabilities`
+opencode 2.2.5 response to `initialize` (`protocolVersion: 1`): `loadSession`, `promptCapabilities`
 (image, embeddedContext), `mcpCapabilities.http`, `sessionCapabilities` — `list`, `resume`,
 `fork`, `close`, `delete`, `additionalDirectories`; `authMethods` — `opencode auth login`.
 
@@ -126,68 +126,68 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":
   | opencode acp
 ```
 
-У opencode есть и свои каналы: `opencode run --format json`, `opencode serve` (HTTP API).
-**[проверено по `--help`]**
+opencode also has its own channels: `opencode run --format json`, `opencode serve` (HTTP API).
+**[verified via `--help`]**
 
-### Чем отличается от пути 2
+### How It Differs from Approach 2
 
-ACP сделан для интерактивной работы (так устроена панель агента в Zed): писать по ходу,
-отвечать на вопросы разрешений, останавливать ход; контекст живёт в сессии и продолжается
-через `session/load`. Но интерфейс целиком свой: ввод, кнопки разрешений, рендер диффов и плана,
-отмена. Родного интерфейса Claude нет — что-то адаптер прокидывает, что-то нет.
+ACP is designed for interactive work (that is how Zed's agent panel works): sending messages mid-run,
+answering permission prompts, cancelling a turn; context lives in the session and resumes
+via `session/load`. However, the UI is entirely custom: input, permission buttons, diff and plan rendering,
+cancellation. There is no native Claude UI — some things the adapter forwards, others it does not.
 
-### Плюсы
+### Pros
 
-- Один рендер на claude и opencode (Activity сейчас только для Claude: читает его transcript).
-- Артефакты из самого протокола: вызовы инструментов уже размечены (вид, файлы, дифф), без
-  догадок по командам, как в `extract.rs`.
-- Разрешения кнопками в UI, а не через терминал или режим bypass.
-- Файлы и команды через клиента: демон видит каждую правку и команду и может применять к ним
-  свою песочницу.
+- One renderer for both claude and opencode (Activity is currently Claude-only: it reads Claude's transcript).
+- Artifacts directly from the protocol: tool calls are already structured (kind, files, diff), without
+  guessing from commands as in `extract.rs`.
+- Permission buttons in the UI rather than via terminal or bypass mode.
+- Files and commands routed through the client: the daemon sees every edit and command and can apply
+  its own sandbox to them.
 
-### Минусы
+### Cons
 
-- Свой интерфейс целиком — самый большой объём из трёх путей.
-- Claude через адаптер: лишний Node-процесс, зависимость от Agent SDK, новые возможности Claude
-  появляются в адаптере с задержкой. Пишет ли такая сессия обычный transcript — не проверяли
-  **[гипотеза]**; если пишет, Activity и Artifacts работают как есть.
-- Нет attach терминалом, как и в пути 2.
-- Протокол молодой: версия 1, часть возможностей — расширения (`_meta`,
-  `sessionCapabilities`), у агентов разные.
+- Entirely custom UI — the largest scope of the three approaches.
+- Claude via adapter: extra Node process, dependency on Agent SDK, new Claude features
+  arrive in the adapter with a delay. Whether such a session writes the regular transcript was not checked
+  **[hypothesis]**; if it does, Activity and Artifacts work as-is.
+- No terminal attach, same as Approach 2.
+- Young protocol: version 1, part of the capabilities are extensions (`_meta`,
+  `sessionCapabilities`), differing across agents.
 
-### Когда вернуться (бэклог после v0.8.2)
+### When to Revisit (Post-v0.8.2 Backlog)
 
-Нативная headless-лента (`views/feed/*`: GFM Markdown, `syntect`-диффы, Focus View, Plan Mode,
-Split diff, composer с `/` и `@`, интерактивные разрешения и headless-шаги конвейеров) уже
-построена для Claude и `agy` (`v0.8.2`, PR #674–#680). ACP становится третьим транспортом в
-демоне рядом с PTY и `stream-json`, реиспользуя тот же UI `feed_pane`:
+The native headless feed (`views/feed/*`: GFM Markdown, `syntect` diffs, Focus View, Plan Mode,
+Split diff, composer with `/` and `@`, interactive permissions, and headless pipeline steps) is already
+built for Claude and `agy` (`v0.8.2`, PR #674–#680). ACP becomes a third transport in the
+daemon alongside PTY and `stream-json`, reusing the same `feed_pane` UI:
 
-- **Для `agy` (`agy acp`):** закрывает ограничения `agy --output-format stream-json` —
-  интерактивные разрешения кнопками (`session/request_permission`), чистый `session/cancel`,
-  смена режима и модели без перезапуска.
-- **Для `opencode` (`opencode acp`) и новых агентов:** подключает их к той же нативной ленте
-  `feed_pane` и кнопкам разрешений без отдельного NDJSON-парсера под каждый CLI.
+- **For `agy` (`agy acp`):** closes the limitations of `agy --output-format stream-json` —
+  interactive permission buttons (`session/request_permission`), clean `session/cancel`,
+  switching mode and model without restarting.
+- **For `opencode` (`opencode acp`) and new agents:** connects them to the same native
+  `feed_pane` feed and permission buttons without a separate NDJSON parser per CLI.
 
-Что потребуется при возврате:
-1. JSON-RPC 2.0 транспорт поверх `PtyChild::spawn_pipes` в `daemon/src/manager/` (`initialize` →
-   `session/new` / `session/load`, `session/prompt`, `session/cancel`, ответы на
+What will be needed when revisiting:
+1. JSON-RPC 2.0 transport over `PtyChild::spawn_pipes` in `daemon/src/manager/` (`initialize` →
+   `session/new` / `session/load`, `session/prompt`, `session/cancel`, responses to
    `session/request_permission`).
-2. Маппинг `session/update` в существующие `core::feed::Feed` / `Item` (как сейчас делает
-   `core/src/feed/agy.rs`).
-3. Поддержка в `AgentCaps` (`acp: bool`) и выбор транспорта при старте headless-сессии.
+2. Mapping `session/update` into existing `core::feed::Feed` / `Item` (as `core/src/feed/agy.rs`
+   currently does).
+3. Support in `AgentCaps` (`acp: bool`) and transport selection when starting a headless session.
 
-## Что теряем без PTY (пути 2 и 3)
+## What We Lose Without PTY (Approaches 2 and 3)
 
-- Родной TUI: slash-команды, пикеры, plan mode, меню `/resume`, `!`-команды.
-- Attach к сессии из CLI-терминала (модель демона «живая сессия»).
-- Стабильность: stream-json и transcript — не публичный стабильный API, поля меняются.
+- Native TUI: slash commands, pickers, plan mode, `/resume` menu, `!` commands.
+- Terminal attach from CLI to a session (the daemon's "live session" model).
+- Stability: stream-json and transcript are not public stable APIs; fields change.
 
-## Рекомендация и статус
+## Recommendation and Status
 
-1. Лента из transcript рядом с PTY — **сделано**: вкладка Activity инспектора
-   (`core/src/activity.rs`, запрос `activity`, `ui/SPEC.md` §4.5).
-2. Интерактивный headless (`stream-json`) и headless-шаги конвейеров — **сделано** для Claude и
+1. Transcript feed alongside PTY — **done**: Inspector Activity tab
+   (`core/src/activity.rs`, `activity` request, `ui/SPEC.md` §4.5).
+2. Interactive headless (`stream-json`) and headless pipeline steps — **done** for Claude and
    `agy` (`v0.8.2`, `views/feed/*`, `components/pipeline.md` §3.5).
-3. **ACP (`agy acp`, `opencode acp`) — отложено в бэклог**: вернуться, когда понадобятся
-   интерактивные разрешения / смена модели на лету для `agy` или нативная лента для `opencode`
-   (подробности в §3).
+3. **ACP (`agy acp`, `opencode acp`) — deferred to backlog**: revisit when interactive
+   permissions / on-the-fly model switching for `agy` or a native feed for `opencode` are needed
+   (details in §3).

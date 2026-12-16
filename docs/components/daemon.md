@@ -1,36 +1,37 @@
-# Компонент: `daemon` — супервизор сессий
+# Component: `daemon` — session supervisor
 
-Milestone: M1 (ядро) / M2 (stats) / 4.5 (изоляция) / M5 (health в UI)
-Зависимости: portable-pty, nix (signal, process, fs: waitpid, killpg), libc,
-signal-hook, crossbeam-channel, alacritty_terminal (экран сессии), thiserror,
+Milestone: M1 (core) / M2 (stats) / 4.5 (isolation) / M5 (health in UI)
+Dependencies: portable-pty, nix (signal, process, fs: waitpid, killpg), libc,
+signal-hook, crossbeam-channel, alacritty_terminal (session screen), thiserror,
 serde_json, anyhow; core (profiles, budgets, stats, detect, extract, store, pipeline), protocol,
-sys (процессы, subreaper, `peek_exited`)
+sys (processes, subreaper, `peek_exited`)
 
-## Назначение
+## Purpose
 
-Единственный владелец PTY-процессов агентов и единственный писатель файлов
-заданий; читает проекты и задания для клиентов (`projects` / `project`). Хранит реестр сессий, реализует жизненный цикл, изоляцию (4.5),
-стриминг вывода подписчикам, watch-поток списка сессий, health-API, состояние «ждёт
-пользователя» по хукам агента (`notify`) и движок pipelines (`pipelines.rs`, см. pipeline.md).
+Sole owner of agent PTY processes and sole writer of assignment files; reads
+projects and assignments for clients (`projects` / `project`). Maintains the session registry,
+implements the lifecycle, isolation (4.5), output streaming to subscribers, the session list
+watch stream, the health API, the "waiting for user" state via agent hooks (`notify`), and the
+pipelines engine (`pipelines.rs`, see pipeline.md).
 
-**Важно:** async-рантайма нет — только `std::thread`. Агенты спавнятся через
-portable-pty (`sh -c <cmd>`, setsid → pgid = pid), выход собирает один
-поток-рипер `waitpid(-1)`; `tokio::process` с его SIGCHLD-драйвером
-конфликтовал бы с этим циклом.
+**Important:** No async runtime — only `std::thread`. Agents are spawned via
+portable-pty (`sh -c <cmd>`, setsid → pgid = pid), and exits are reaped by a single
+`waitpid(-1)` reaper thread; `tokio::process` with its SIGCHLD driver would
+conflict with this loop.
 
-## Структуры
+## Data Structures
 
 ```rust
 struct Session {                    // registry.rs; name = assignment id
-  info: Mutex<SessionInfo>,         // статус, pid, timing, agent_session_id, метрики
-  child: Mutex<Option<Arc<PtyChild>>>, // pty master/writer, pid, terminate/kill группы
-  log: Mutex<RotatingLog>,          // log.rs: 64МБ, активный + 3 архива, O_APPEND
-  screen: Mutex<Screen>,            // screen.rs: зеркало терминала (alacritty), 1000 строк истории
-  hub: Hub,                         // hub.rs: fanout подписчикам, drop отстающих
-  out_bytes, peak_mem_kb, rss_kb, pids, cpu_ms, cpu_pct, disk_*: AtomicU64, // пишет watchdog
+  info: Mutex<SessionInfo>,         // status, pid, timing, agent_session_id, metrics
+  child: Mutex<Option<Arc<PtyChild>>>, // pty master/writer, pid, group terminate/kill
+  log: Mutex<RotatingLog>,          // log.rs: 64MB, active + 3 archives, O_APPEND
+  screen: Mutex<Screen>,            // screen.rs: terminal mirror (alacritty), 1000 lines of history
+  hub: Hub,                         // hub.rs: fanout to subscribers, drops lagging ones
+  out_bytes, peak_mem_kb, rss_kb, pids, cpu_ms, cpu_pct, disk_*: AtomicU64, // written by watchdog
   extracted_path, stats_path,       // <workdir>/.protoagent/assignments/<id>.{extracted,stats}.json
 }
-struct Registry {                   // Clone, Arc внутри
+struct Registry {                   // Clone, Arc inside
   sessions: Arc<Ranked<HashMap<String, Arc<Session>>, SESSIONS>>,
   exits: Arc<(Ranked<HashMap<i32, i32>, SIGNAL>, Condvar)>,  // pid → exit code, the reaper writes it
   changes: Arc<(Ranked<u64, SIGNAL>, Condvar)>,   // list generation for Watch
@@ -44,177 +45,181 @@ Lock order: the `Registry` doc comment (registry.rs). `Manager::spawn_lock`,
 held one panics with both names (`spawn_lock` → `persist_lock` → `sessions` → `turn` →
 `info` → `child` → `log` → `screen` → `feed` → `echo` → `Session` leaves → condvar leaves
 `exits`/`changes`/`done`); a condvar wait (`RankedGuard::wait_timeout_while`) drops the rank
-while the lock is released. In release they are a plain `Mutex`. Файлы заданий
-(`assignments.rs`) меняются только под `Manager::assign_lock`; check-then-spawn
-в create/ensure/fork — под `Manager::spawn_lock`.
+while the lock is released. In release they are a plain `Mutex`. Assignment files
+(`assignments.rs`) are modified only under `Manager::assign_lock`; check-then-spawn
+in create/ensure/fork is under `Manager::spawn_lock`.
 
-## Потоки
+## Threads
 
-| Поток | Что делает | Бюджет |
+| Thread | Responsibility | Budget |
 |---|---|---|
-| `out-<name>` (на сессию) | read(pty) → log + screen + hub (под локом лога) → extractor | буфер 8КБ; один `Arc<[u8]>` на чтение, общий для подписчиков |
-| `discover-<name>` (на сессию без id) | discovery agent session id → sessions.json + файл задания | до 10 мин |
-| `reaper` (один) | блокирующий `waitpid(-1)`; ECHILD → сон 500мс | код → `exits`; лидер вышел → SIGTERM группе, через 1с SIGKILL; ЗОМБИ=0 |
-| `watchdog` (один) | RSS/pids/CPU/диск/shmem по своей cgroup сессии или по sid (`sys::processes`); tmp-папка агента раз в 10с; prune `exits`; notify watchers | 1 сек тик |
-| `conn` (на коннект) | handshake → запросы / attach / watch | — |
-| `in-<name>` (на attach) | ввод и resize клиента → PTY | — |
-| `engine` (один) | единственный писатель `run.json`: события (handoff, действия, состояние сессий) → `pipeline::next` → действия; pipeline.md | будится сообщением, изменением реестра или тиком 1с |
-| `pipeline-watch` (один) | изменения реестра → `engine` | — |
-| `summarizer` (один, с первого `project {summarize}`) | резюме сессий по одному: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, с fallback к `conversation_summaries.db` для `agy`); не ставит повторно задание из очереди и провалившееся на том же transcript | очередь 64; ~5 с и ~$0.003 на резюме |
-| сигналы, resume-on-start | SIGTERM/SIGINT → shutdown; подъём сессий после старта | — |
+| `out-<name>` (per session) | read(pty) → log + screen + hub (under log lock) → extractor | 8KB buffer; one `Arc<[u8]>` per read, shared across subscribers |
+| `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | up to 10 min |
+| `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
+| `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
+| `conn` (per connection) | handshake → requests / attach / watch | — |
+| `in-<name>` (per attach) | client input and resize → PTY | — |
+| `engine` (single) | sole writer of `run.json`: events (handoff, actions, session state) → `pipeline::next` → actions; pipeline.md | woken by message, registry change, or 1s tick |
+| `pipeline-watch` (single) | registry changes → `engine` | — |
+| `summarizer` (single, from first `project {summarize}`) | session summaries one by one: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, falling back to `conversation_summaries.db` for `agy`); does not re-queue a pending assignment or one that failed on the same transcript | queue 64; ~5 s and ~$0.003 per summary |
+| signals, resume-on-start | SIGTERM/SIGINT → shutdown; restore sessions after startup | — |
 
-Управляющий запрос коннекта разбирает `server/dispatch.rs`: `dispatch` по очереди отдаёт его
-обработчикам доменов (`sessions`, `fs`, `assignments`, `projects`, `integrations`, `pipelines`,
-`moves`); обработчик отвечает (`ControlFlow::Break`) на свои варианты и возвращает чужие
-(`Continue`), не взятый никем — ошибка «misplaced action». Файловые запросы (`ReadFile`,
-`WriteFile`, `ListFiles`, `StatFile`, `CreateDir`, `RenamePath`, `DeletePath`, `ListDirs`,
-`ProjectCreate`) исполняют хелперы `fs.rs`.
+Control requests on a connection are dispatched by `server/dispatch.rs`: `dispatch` passes them
+sequentially to domain handlers (`sessions`, `fs`, `assignments`, `projects`, `integrations`,
+`pipelines`, `moves`); a handler consumes (`ControlFlow::Break`) its own variants and returns
+others (`Continue`), and an unclaimed request yields a "misplaced action" error. File requests
+(`ReadFile`, `WriteFile`, `ListFiles`, `StatFile`, `CreateDir`, `RenamePath`, `DeletePath`,
+`ListDirs`, `ProjectCreate`) are executed by `fs.rs` helpers.
 
-Ротация лога — в `append` при переполнении сегмента, отдельного тика нет.
+Log rotation happens in `append` when a segment overflows; there is no separate tick.
 
-## Жизненный цикл сессии
+## Session Lifecycle
 
 ```
-create/ensure/fork ──► build_command (launch|resume|fork + аргументы задания)
-                       → budgets::wrap_command → PtyChild::spawn(80×24, env профиля+запроса)
+create/ensure/fork ──► build_command (launch|resume|fork + assignment args)
+                       → budgets::wrap_command → PtyChild::spawn(80×24, profile+request env)
                     │
               ┌─────┴──────┐
               ▼            ▼
-        reader loop    reaper: exit code (сигнал → -sig)
+        reader loop    reaper: exit code (signal → -sig)
               │ EOF
               ▼
-        finalize: stopped (код 0 или stop пользователя) | failed; запись run в *.stats.json
-stop: SIGTERM(группа) → 5с → SIGKILL(группа) → 3с
-      headless: сначала закрыть stdin → 5с (CLI сбрасывает transcript и выходит с 0), потом как выше
+        finalize: stopped (code 0 or user stop) | failed; write run to *.stats.json
+stop: SIGTERM(group) → 5s → SIGKILL(group) → 3s
+      headless: close stdin first → 5s (CLI flushes transcript and exits with 0), then as above
 ```
 
-**Headless (experimental)** — `Assignment.headless`, для агентов с `AgentCaps::headless` (Claude и
-`agy`). Тот же путь, но `PtyChild::spawn_pipes`: `sh -c` в своей сессии (`setsid`), stdin/stdout —
-pipes, stderr — в `logs/<имя>.stderr` и построчно в вывод строкой `{"type":"protoagent_stderr","text":…}`
-(`feed::stderr_line`, на границе строк, как эхо ввода): лента показывает её как Notice — например,
-Claude игнорирует `permissions.allow` недоверенной папки; у Claude ещё
-`CLAUDE_CODE_ENTRYPOINT=sdk-protoagent`. К команде добавляются флаги `AgentKind::headless_interactive_args`
-(для Claude — `-p --input-format stream-json --output-format stream-json --verbose
---replay-user-messages --include-partial-messages --permission-prompt-tool stdio`, для `agy` — `--input-format stream-json
---output-format stream-json`); первое сообщение задания уходит в stdin одной строкой NDJSON
-(`AgentKind::headless_user_message`), а не аргументом. Вывод — сырой NDJSON в обычном логе сессии;
-`HeadlessStreamScanner` (`reader.rs`) на лету перехватывает `init` (`conversation_id` у `agy` /
-`session_id` у Claude → сразу пишет `agent_session_id` в `Session` и задание без ожидания
-discovery) и события начала/конца хода (`Event::Submit` / `Event::TurnEnd` в `turn.rs`).
-`Request::Input` пишет в stdin. Агент без эха своих входных строк (`AgentCaps::echoes_input` = false,
-сейчас `agy`) получает эхо от демона: `Session::queue_echo` копит строку, `record_output` вставляет её
-только на границе строки, перед следующим выводом агента (и первое сообщение задания тоже).
-Управляющие запросы (`Request::Control`) — только при `AgentCaps::control_requests` (Claude).
-Разрешения: у Claude `--permission-prompt-tool stdio`, вопрос
-`can_use_tool` кладёт `request_id` в `Session::asks` и даёт `Event::Prompt` в `turn.rs` (сессия
-ждёт); `Request::AnswerPermission` пишет ответ CLI (`allow`/`deny`, объект как есть) в stdin одним
-`control_response` и снимает ожидание — ровно один раз, на отменённый (`control_cancel_request`)
-или уже отвеченный вопрос демон отказывает. Свои управляющие запросы к CLI идут одним путём
-`Request::Control` → `Manager::control`: демон пропускает только подтипы из `CONTROL_SUBTYPES`
-(каждый сначала проверен живым прогоном), даёт запросу свой `request_id`, ждёт `control_response`
-с тем же id (`Session::replies`, до 10 с) и возвращает его `response` клиенту. Сейчас там `interrupt`,
-`initialize` (можно слать в любой момент и повторно), `set_model`, `set_permission_mode`,
-`get_context_usage`, `rewind_files`; новый — строка в списке.
-`interrupt`: CLI обрывает ход (`result` с `error_during_execution`), сам отменяет свои вопросы,
-процесс и сессия остаются. Хуки Claude работают и тут: busy/idle в `turn.rs` идут как
-у PTY. Одна беседа агента (`agent_session_id`) — один процесс: CLI сам замка не берёт и при двух
-`--resume` молча ветвит transcript, поэтому `spawn_session` отказывает, если этот id уже запущен в
-другой сессии (PTY или headless). Форк (`fork_from`) с `Assignment::fork_at` добавляет к шаблону профиля
-`--resume-session-at <uuid>` (только Claude): беседа до этого сообщения включительно, проверено
-живым прогоном. Лента headless-сессии (`Session::feed`, `core::feed::Stream`) строится из всего лога при первом
-`Attach { feed: true }` и дальше кормится выводом под замком лога, так что снимок и подписка
-видят одни байты; хранит последние `FEED_ITEMS` (2000) элементов. Исследование: `reports/GUI клиент поверх Claude Code.md`.
+**Headless (experimental)** — `Assignment.headless`, for agents with `AgentCaps::headless` (Claude and
+`agy`). Same path, except `PtyChild::spawn_pipes`: `sh -c` in its own session (`setsid`), stdin/stdout
+are pipes, stderr goes to `logs/<name>.stderr` and line-by-line into output as
+`{"type":"protoagent_stderr","text":…}` (`feed::stderr_line`, at line boundaries, like input echo):
+the feed renders it as a Notice — for instance, Claude ignores `permissions.allow` in an untrusted
+directory; Claude also gets `CLAUDE_CODE_ENTRYPOINT=sdk-protoagent`. Flags from
+`AgentKind::headless_interactive_args` are appended to the command (for Claude: `-p --input-format
+stream-json --output-format stream-json --verbose --replay-user-messages --include-partial-messages
+--permission-prompt-tool stdio`; for `agy`: `--input-format stream-json --output-format
+stream-json`); the assignment's first message is sent to stdin as a single NDJSON line
+(`AgentKind::headless_user_message`) rather than an argument. Output is raw NDJSON in the regular
+session log; `HeadlessStreamScanner` (`reader.rs`) intercepts `init` on the fly (`conversation_id` for
+`agy` / `session_id` for Claude → immediately writes `agent_session_id` to `Session` and the
+assignment without waiting for discovery) as well as turn start/end events (`Event::Submit` /
+`Event::TurnEnd` in `turn.rs`). `Request::Input` writes to stdin. An agent that does not echo its
+own input lines (`AgentCaps::echoes_input` = false, currently `agy`) gets echo from the daemon:
+`Session::queue_echo` buffers the line, and `record_output` inserts it only at a line boundary,
+before the next agent output (including the initial assignment message). Control requests
+(`Request::Control`) require `AgentCaps::control_requests` (Claude). Permissions: for Claude with
+`--permission-prompt-tool stdio`, a `can_use_tool` prompt puts `request_id` into `Session::asks` and
+emits `Event::Prompt` in `turn.rs` (session waits); `Request::AnswerPermission` writes the CLI reply
+(`allow`/`deny`, object verbatim) to stdin as a single `control_response` and clears the wait — at
+most once; the daemon rejects a cancelled (`control_cancel_request`) or already-answered prompt.
+Outbound control requests to the CLI go through one path, `Request::Control` → `Manager::control`:
+the daemon forwards only subtypes in `CONTROL_SUBTYPES` (each verified with a live run first),
+assigns its own `request_id`, waits for a `control_response` with the same id (`Session::replies`, up
+to 10 s), and returns its `response` to the client. Currently supported: `interrupt`, `initialize`
+(can be sent at any time and repeatedly), `set_model`, `set_permission_mode`, `get_context_usage`,
+`rewind_files`; adding a new one is one entry in the list. `interrupt`: the CLI aborts the turn
+(`result` with `error_during_execution`) and cancels its own prompts, while the process and session
+stay alive. Claude hooks work here too: busy/idle in `turn.rs` behave just like in PTY. One agent
+conversation (`agent_session_id`) — one process: the CLI itself takes no lock and silently forks the
+transcript on two `--resume` calls, so `spawn_session` rejects if that id is already running in
+another session (PTY or headless). Fork (`fork_from`) with `Assignment::fork_at` adds
+`--resume-session-at <uuid>` to the profile template (Claude only): conversation up to and including
+that message, verified with a live run. The headless session feed (`Session::feed`,
+`core::feed::Stream`) is built from the entire log on the first `Attach { feed: true }` and
+subsequently fed by output under the log lock, so snapshot and subscription see the exact same
+bytes; keeps the last `FEED_ITEMS` (2000) items.
 
 ```
-ensure: running → как есть; stopped → старт с O_APPEND (лог/история НЕ стирается),
-        resume тем же agent session id, если агент его сохранил
+ensure: running → as-is; stopped → start with O_APPEND (log/history are NOT erased),
+        resume with the same agent session id if the agent saved it
 ```
 
-Статусы: `running | stopped | failed | restarting`.
+Statuses: `running | stopped | failed | restarting`.
 
-**Halt** (`Request::Halt`, `Manager::halt`): «остановить всю работу». `on` — файл
-`<home>/halted` пишется под `spawn_lock`, все running-сессии гасятся параллельно; пока файл
-есть, `spawn_session` отказывает любому запуску (create, ensure/open, restart, resume-on-start,
-шаги конвейера, перенос). Файл переживает перезапуск демона. `off` — файл удаляется.
-Клиенты видят флаг в `Health::halted`; смена флага двигает `projects_gen`.
+**Halt** (`Request::Halt`, `Manager::halt`): "stop all work". `on` — file `<home>/halted` is written
+under `spawn_lock`, all running sessions are stopped in parallel; while the file exists,
+`spawn_session` rejects any launch (create, ensure/open, restart, resume-on-start, pipeline steps,
+move). The file survives daemon restarts. `off` — the file is deleted. Clients see the flag in
+`Health::halted`; toggling the flag bumps `projects_gen`.
 
-## Старт и остановка демона
+## Daemon Startup and Shutdown
 
-- `ensure_home` (приватный дом) → `flock daemon.lock` (второй демон не стартует)
-  → живой сокет = отказ, мёртвый удаляется → `sys::become_subreaper()` (Linux:
-  `PR_SET_CHILD_SUBREAPER`; на macOS subreaper нет — см. macos.md).
-- `sessions.json`: всё `running` → `stopped`, экран восстанавливается из хвоста
-  лога (512КБ); после bind — resume-on-start в отдельном потоке.
-- SIGTERM/SIGINT: снимок с `running` пишется, дальнейший persist отключён,
-  все сессии гасятся параллельно, сокет удаляется → следующий старт их поднимет.
+- `ensure_home` (private home) → `flock daemon.lock` (a second daemon will not start)
+  → live socket = error, stale socket is removed → `sys::become_subreaper()` (Linux:
+  `PR_SET_CHILD_SUBREAPER`; macOS has no subreaper — see macos.md).
+- `sessions.json`: all `running` → `stopped`, screen is restored from the log tail
+  (512KB); after bind — resume-on-start in a separate thread.
+- SIGTERM/SIGINT: snapshot with `running` is written, further persistence is disabled,
+  all sessions are stopped in parallel, socket is removed → the next startup will bring them back up.
 
-## Изоляция (см. PLAN 4.5)
+## Isolation (see PLAN 4.5)
 
-- Subreaper — внуки репарентятся к демону, reaper их собирает.
-- Бюджеты профиля — обёртка команды (`core::budgets::wrap_command`):
-  `systemd-run --user --scope` (memory+pids делегированы) → `prlimit --nproc`
-  → без лимитов. Режим — в health: `budget_mode: cgroup|prlimit|none`.
-- Отстающий подписчик: в очереди > `LAG_LIMIT` (4МБ) → отцепляется, сокет
-  закрывается; клиент переподключается с cursor (Gap + хвост). Продюсер не ждёт.
-- Запланировано: OOM-статус по `memory.events`, `cpu.weight`, runaway-детект.
+- Subreaper — orphaned grandchildren are reparented to the daemon and reaped by the reaper.
+- Profile budgets — command wrapper (`core::budgets::wrap_command`):
+  `systemd-run --user --scope` (memory+pids delegated) → `prlimit --nproc`
+  → unlimited. Mode is reported in health: `budget_mode: cgroup|prlimit|none`.
+- Lagging subscriber: queue > `LAG_LIMIT` (4MB) → detached, socket closed;
+  client reconnects with cursor (Gap + tail). Producer never waits.
+- Planned: OOM status via `memory.events`, `cpu.weight`, runaway detection.
 
 ## Persistence
 
-- `sessions.json` — формат v1 (заморожен), атомарно (tmp+rename) при каждой
-  мутации; повреждённый файл откладывается в `.bad`, не перезаписывается.
-- Политика resume: по умолчанию auto; `PROTOAGENT_RESUME_ON_START=manual`
-  отключает. Задание удалено → сессия не поднимается.
+- `sessions.json` — v1 format (frozen), written atomically (tmp+rename) on every
+  mutation; a corrupted file is moved aside to `.bad` and never overwritten.
+- Resume policy: `auto` by default; `PROTOAGENT_RESUME_ON_START=manual`
+  disables it. Assignment deleted → session is not restarted.
 
-## Ожидание пользователя
+## Waiting for User
 
-«Ждёт» ставят BEL, OSC 9/99/777, **OSC 7501** (Program Status Protocol) в выводе агента и хуки
-агента; снимают ввод пользователя, конец хода, OSC 7501 и хуки. На probe `ESC ] 7501 ; ?` демон
-отвечает в PTY строкой возможностей (`extract::OSC7501_REPLY`), а `state=working|blocked|done|idle|error|clear`
-маппит в `turn::Event` (`reader.rs`) — так работают `agy` (`AGY_CLI_OSC7501=on`), Claude Code ≥ 2.1.295
-и любые будущие агенты с поддержкой OSC 7501. Единственный владелец состояния — `Turn` (`turn.rs`): сигналы приходят в него событиями
-(`Session::on_turn`), а поля `SessionInfo.idle` / `idle_since` / `waiting_since` / `waiting_msg`
-нигде не хранятся — их заполняет проекция `Turn::project` в каждом `snapshot()`. Ожидания лежат по
-спрашивающему: промпт главного агента закрывает конец его хода (`Stop`); промпт сабагента
-(`agent_id`) — его `SubagentStop`, `PermissionDenied` или ответ пользователя; тиммейт
-(`worker_permission_prompt`) и фоновый агент (`agent_needs_input`) — только ответ. Хуки Claude
-вызывают `protoagent hook`: CLI пересылает JSON хука как есть (`Request::Hook`), смысл читает
-адаптер `hooks.rs`; демону без `Hook` CLI шлёт старый `Notify`. Журнал событий — строки `[turn]`
-в логе демона.
-Сессии демон кладёт `PROTOAGENT_SESSION=<name>` в окружение: по нему `notify` и
-`handoff` находят свою сессию. Экран сессии без attach — запрос `screen` (последние строки
-стилизованным текстом, размер сетки не меняется).
+"Waiting" is set by BEL, OSC 9/99/777, **OSC 7501** (Program Status Protocol) in agent output, and
+agent hooks; it is cleared by user input, turn end, OSC 7501, and hooks. On probe `ESC ] 7501 ; ?`,
+the daemon replies to the PTY with the capabilities string (`extract::OSC7501_REPLY`) and maps
+`state=working|blocked|done|idle|error|clear` to `turn::Event` (`reader.rs`) — this is how `agy`
+(`AGY_CLI_OSC7501=on`), Claude Code ≥ 2.1.295, and any future OSC 7501-capable agents work. The sole
+owner of state is `Turn` (`turn.rs`): signals arrive as events (`Session::on_turn`), while
+`SessionInfo.idle` / `idle_since` / `waiting_since` / `waiting_msg` are not stored anywhere — they
+are populated by the `Turn::project` projection in every `snapshot()`. Pending prompts are keyed by
+the requester: the main agent's prompt is closed by its turn end (`Stop`); a subagent's prompt
+(`agent_id`) by its `SubagentStop`, `PermissionDenied`, or user reply; a teammate
+(`worker_permission_prompt`) and background agent (`agent_needs_input`) only by a reply. Claude
+hooks invoke `protoagent hook`: the CLI forwards the hook JSON verbatim (`Request::Hook`), and the
+`hooks.rs` adapter interprets it; for a daemon without `Hook`, the CLI sends the legacy `Notify`.
+The event log consists of `[turn]` lines in the daemon log.
+The daemon puts `PROTOAGENT_SESSION=<name>` into the session's environment: `notify` and
+`handoff` use it to find their session. Session screen without attach — the `screen` request
+(last lines as styled text; grid size is unchanged).
 
 ## Health API
 
-`health()` → `pid`, `budget_mode`, `sessions`, `zombies` (лидеры сессий в
-состоянии Z), `daemon_rss_kb`. Метрики на сессию (`rss_kb`, `peak_kb`, `pids`,
-`cpu_ms`, `cpu_pct`, `disk_*`, `shmem_kb`, `scope`, `tmp_*`, `out_bytes`) —
-в `SessionInfo` ответа `list` / `watch`. Нагрузка всей машины — запрос `machine`. Показывается в UI.
+`health()` → `pid`, `budget_mode`, `sessions`, `zombies` (session leaders in
+Z state), `daemon_rss_kb`. Per-session metrics (`rss_kb`, `peak_kb`, `pids`,
+`cpu_ms`, `cpu_pct`, `disk_*`, `shmem_kb`, `scope`, `tmp_*`, `out_bytes`) are
+in `SessionInfo` of `list` / `watch` responses. Machine-wide load is the `machine` request.
+Displayed in the UI.
 
-## Тесты
+## Tests
 
-- Unit (в src): log (хвост, cursor через ротации), screen (snapshot), registry, fs (чтение,
-  листинг, мутации, создание проекта),
-  manager (`build_command`).
-- `crates/daemon/tests/`: `e2e.rs` (жизненный цикл, echo, resume, attach по
+- Unit (in src): log (tail, cursor across rotations), screen (snapshot), registry, fs (read,
+  listing, mutations, project creation), manager (`build_command`).
+- `crates/daemon/tests/`: `e2e.rs` (lifecycle, echo, resume, attach by
   cursor), `assignments.rs`, `assignment_worktree.rs`, `projects.rs`, `roles.rs`, `watch.rs`,
   `error_codes.rs`, `attach_modes.rs`, `attach_lag.rs`, `daemon_lock.rs`, `damaged_state.rs`,
   `reaper_own_children.rs`, `waiting.rs` (notify), `screen.rs`, `machine.rs`, `github.rs`,
-  `github_no_token.rs`, `node_tunnel.rs`, `pipeline.rs` и `run_steps.rs` (pipelines),
+  `github_no_token.rs`, `node_tunnel.rs`, `pipeline.rs`, and `run_steps.rs` (pipelines),
   `throughput.rs` (ignored).
-- Инварианты 4.5.7: `inv_flood.rs` (1ГБ вывода → RSS в бюджете), `inv_slow_client.rs`,
-  `inv_kill9.rs` (зомби 0), `inv_daemon_kill9.rs` (рестарт + resume),
-  `inv_many_sessions.rs` (100 сессий), `inv_runaway_cpu.rs`.
-  `inv_flood`, `inv_many_sessions` и `inv_slow_client` тяжёлые — `#[ignore]`, в обычный
-  `cargo test --workspace` не входят; их запускают `scripts/ci.sh` / `scripts/ci-linux.sh` или
+- 4.5.7 invariants: `inv_flood.rs` (1GB output → RSS within budget), `inv_slow_client.rs`,
+  `inv_kill9.rs` (0 zombies), `inv_daemon_kill9.rs` (restart + resume),
+  `inv_many_sessions.rs` (100 sessions), `inv_runaway_cpu.rs`.
+  `inv_flood`, `inv_many_sessions`, and `inv_slow_client` are heavy — `#[ignore]`, excluded from
+  regular `cargo test --workspace`; they are run by `scripts/ci.sh` / `scripts/ci-linux.sh` or
   `cargo test -p protoagent-daemon --test inv_flood --test inv_many_sessions --test inv_slow_client -- --ignored`.
-- Soak 30 минут — не автоматизирован.
+- 30-minute soak — not automated.
 
-## Перф-бюджеты
+## Perf Budgets
 
-| Метрика | Цель |
+| Metric | Target |
 |---|---|
-| keystroke → PTY write | < 1мс |
-| PTY chunk → подписчики | < 5мс (`throughput.rs` меряет поток до клиента) |
-| RSS демона, 10 активных сессий | < 80 МБ (`inv_many_sessions.rs`, `inv_flood.rs`) |
-| CPU при 3 стримящих сессиях | < 3% ядра (теста нет) |
+| keystroke → PTY write | < 1ms |
+| PTY chunk → subscribers | < 5ms (`throughput.rs` measures the stream up to the client) |
+| daemon RSS, 10 active sessions | < 80 MB (`inv_many_sessions.rs`, `inv_flood.rs`) |
+| CPU with 3 streaming sessions | < 3% of a core (no test) |

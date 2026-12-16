@@ -332,7 +332,7 @@ input:invalid { border-color: var(--err); }
 .app.offline .tree, .app.offline .page .tbl { opacity: .5; }
 .toast { position: absolute; z-index: 8; right: var(--s4); bottom: var(--s4); background: var(--overlay); border: 1px solid var(--line-2); border-radius: var(--r-l); padding: var(--s2) var(--s3); box-shadow: 0 12px 30px rgba(0,0,0,.5); display: flex; gap: var(--s2); align-items: center; }
 <style>
-/* ── fleet additions: tokens only, nothing new in :root (docs/ui/FLEET-DESIGN.md § Компоненты) ── */
+/* ── fleet additions: tokens only, nothing new in :root (docs/ui/FLEET-DESIGN.md § Components) ── */
 /* NodeHeader: the top level of the rail tree, one per machine */
 .ngrp { display: grid; gap: 0; }
 .ngrp + .ngrp { border-top: 1px solid var(--line); padding-top: var(--s2); }
@@ -437,17 +437,17 @@ input:invalid { border-color: var(--err); }
     { id: 'ios', node: 'mac', name: 'cancore-ios', path: '/Users/mike/dev/cancore-ios' },
   ];
   const sessions = [
-    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', cpu: 3, ram: '2.3 GB' },
-    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', cpu: 412, ram: '176 MB' },
-    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'ready', age: '1h', why: 'PR #47 review required', agent: 'claude', branch: 'pa/warp-latency', cpu: 0, ram: '96 MB' },
-    { id: 'ssh', pid: 'general', name: 'Почему не стартует ssh-agent', st: 'err', age: '40s', why: 'Exited with code 1 after 40s', agent: 'claude', branch: '~', cpu: 0, ram: '—' },
-    { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB' },
-    { id: 'idx', pid: 'meta', name: 'Индексы для отчётов', st: 'run', age: '4m', why: 'Bash cargo test -p reports', agent: 'opencode', branch: 'pa/report-indexes', cpu: 1840, ram: '3.1 GB' },
-    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', cpu: 22, ram: '310 MB' },
-    { id: 'vm', pid: 'xyro', name: 'Обновить viem до 2.21', st: 'ready', age: '25m', why: 'PR #212 approved', agent: 'claude', branch: 'pa/viem-2-21', cpu: 0, ram: '88 MB' },
-    { id: 'ft', pid: 'ml', name: 'LoRA для ранжировщика', st: 'run', age: '2h', why: 'python train.py --epochs 4 · epoch 3/4', agent: 'claude', branch: 'pa/ranker-lora', cpu: 2100, ram: '96 GB' },
-    { id: 'ev', pid: 'ml', name: 'Оценка на holdout', st: 'wait', age: '9m', why: 'Какой порог брать: 0.42 или 0.5?', agent: 'claude', branch: 'pa/holdout-eval', cpu: 0, ram: '1.2 GB' },
-    { id: 'xc', pid: 'ios', name: 'Сборка под Xcode 17', st: 'done', age: '1d', why: 'No changes', agent: 'claude', branch: 'main', cpu: 0, ram: '—' },
+    { id: 'cc', pid: 'protoagent', name: 'Terminal command center', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', cpu: 3, ram: '2.3 GB' },
+    { id: 'rc', pid: 'protoagent', name: 'Resource cost tracking', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', cpu: 412, ram: '176 MB' },
+    { id: 'wp', pid: 'protoagent', name: 'Typing latency in Warp', st: 'ready', age: '1h', why: 'PR #47 review required', agent: 'claude', branch: 'pa/warp-latency', cpu: 0, ram: '96 MB' },
+    { id: 'ssh', pid: 'general', name: 'Why ssh-agent fails to start', st: 'err', age: '40s', why: 'Exited with code 1 after 40s', agent: 'claude', branch: '~', cpu: 0, ram: '—' },
+    { id: 'mg', pid: 'meta', name: 'Events schema migration', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB' },
+    { id: 'idx', pid: 'meta', name: 'Report indexes', st: 'run', age: '4m', why: 'Bash cargo test -p reports', agent: 'opencode', branch: 'pa/report-indexes', cpu: 1840, ram: '3.1 GB' },
+    { id: 'au', pid: 'meta', name: 'Team PR audit', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', cpu: 22, ram: '310 MB' },
+    { id: 'vm', pid: 'xyro', name: 'Upgrade viem to 2.21', st: 'ready', age: '25m', why: 'PR #212 approved', agent: 'claude', branch: 'pa/viem-2-21', cpu: 0, ram: '88 MB' },
+    { id: 'ft', pid: 'ml', name: 'LoRA for ranker', st: 'run', age: '2h', why: 'python train.py --epochs 4 · epoch 3/4', agent: 'claude', branch: 'pa/ranker-lora', cpu: 2100, ram: '96 GB' },
+    { id: 'ev', pid: 'ml', name: 'Holdout evaluation', st: 'wait', age: '9m', why: 'Which threshold should we use: 0.42 or 0.5?', agent: 'claude', branch: 'pa/holdout-eval', cpu: 0, ram: '1.2 GB' },
+    { id: 'xc', pid: 'ios', name: 'Xcode 17 build', st: 'done', age: '1d', why: 'No changes', agent: 'claude', branch: 'main', cpu: 0, ram: '—' },
   ];
   const node = id => nodes.find(n => n.id === id);
   const proj = id => projects.find(p => p.id === id);
@@ -548,8 +548,8 @@ input:invalid { border-color: var(--err); }
   }
 
   // ── terminal: one local pane, one remote pane; the remote one says where it runs ──
-  const TERM_L = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Теперь прогоню тесты и clippy по UI.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
-  const TERM_R = '<span class="g">● Bash(python train.py --epochs 4 --lora-r 16)</span>\n  ⎿  epoch 1/4  loss 0.412  ndcg@10 0.611\n     epoch 2/4  loss 0.338  ndcg@10 0.648\n     epoch 3/4  loss 0.301  ndcg@10 0.667\n\n● Третья эпоха лучше на 2 п.п. по ndcg@10. Жду четвёртую,\n  потом сравню с базовой моделью на holdout.\n\n<span class="o">✻ Training… (1h 52m · GPU 0–3 at 97%)</span>';
+  const TERM_L = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Now I\'ll run tests and clippy on UI.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const TERM_R = '<span class="g">● Bash(python train.py --epochs 4 --lora-r 16)</span>\n  ⎿  epoch 1/4  loss 0.412  ndcg@10 0.611\n     epoch 2/4  loss 0.338  ndcg@10 0.648\n     epoch 3/4  loss 0.301  ndcg@10 0.667\n\n● Epoch 3 is 2 pp better on ndcg@10. Waiting for the fourth,\n  then I\'ll compare against the baseline model on holdout.\n\n<span class="o">✻ Training… (1h 52m · GPU 0–3 at 97%)</span>';
   function renderTerm() {
     const a = sessions.find(s => s.id === 'cc'), b = sessions.find(s => s.id === 'ft'), n = nodeOf(b);
     const drop = st.view === 'drop';

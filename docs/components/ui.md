@@ -1,144 +1,144 @@
-# Компонент: `ui` — нативный дашборд (iced)
+# Component: `ui` — Native Dashboard (iced)
 
-Milestone: M3 (дашборд) / M4 (терминал) / M6 (fleet-рельс, план)
-Зависимости: iced 0.14 (wgpu, canvas, advanced, tokio), alacritty_terminal, swash
-(растр глифов терминала), arboard (буфер обмена), rfd (диалог папки на macOS), crossbeam-channel,
-tokio, core, protocol, sys (ссылки, уведомления); диалог папки на Linux — `zenity`
+Milestone: M3 (dashboard) / M4 (terminal) / M6 (fleet-rail, planned)
+Dependencies: iced 0.14 (wgpu, canvas, advanced, tokio), alacritty_terminal, swash
+(terminal glyph rasterization), arboard (clipboard), rfd (folder dialog on macOS), crossbeam-channel,
+tokio, core, protocol, sys (links, notifications); folder dialog on Linux — `zenity`
 
-## Назначение
+## Purpose
 
-Нативное окно уровня Warp: без DOM, GPU-рендер, keyboard-first. Один процесс
-на окно (изоляция 4.5.1) — краш UI не трогает сессии.
+Warp-level native window: no DOM, GPU rendering, keyboard-first. One process
+per window (isolation 4.5.1) — a UI crash does not affect sessions.
 
-Проекты, задания, артефакты, профили и роли UI получает у демона (`projects` / `project`), а не
-из файлов; перезагружает их, когда сдвинулся `projects_gen` в watch-потоке (protocol.md), см.
-fleet.md, этап 2. Каждая нода (`nodes.json`) — свой `NodeView` в `App.nodes` и свой демон через
-SSH-туннель; отказ ноды гасит только её карточки.
-Ветки сессий и статус GitHub тоже считает демон своим `git` и своим токеном: ветки — в
-`project`, PR/issue — запрос `github` раз в Tick (`app/gh.rs`), Merge и CI-лог — `github_pr` /
-`github_merge` / `github_ci_log` (`app/prs.rs`); см. fleet.md, этап 3. Своего GitHub-клиента и
-фолбэков на файлы у UI нет (убраны на этапе 4): демон недоступен — виды держат последний ответ
-и показывают «демон недоступен».
+UI fetches projects, assignments, artifacts, profiles, and roles from the daemon (`projects` / `project`), not
+from files; reloads them when `projects_gen` advances in the watch stream (protocol.md), see
+fleet.md, stage 2. Each node (`nodes.json`) has its own `NodeView` in `App.nodes` and its own daemon over an
+SSH tunnel; a node failure dims only its cards.
+Session branches and GitHub status are also computed by the daemon using its own `git` and token: branches in
+`project`, PRs/issues via a `github` request once per Tick (`app/gh.rs`), Merge and CI log via `github_pr` /
+`github_merge` / `github_ci_log` (`app/prs.rs`); see fleet.md, stage 3. UI has no GitHub client of its own and
+no file fallbacks (removed in stage 4): when the daemon is unreachable, views keep the last response
+and show "daemon unreachable".
 
-## Каркас (layout)
+## Layout
 
 ```
 ┌───────────────────────────────────────────────────────────┐
-│ header: logo · палитра (Ctrl+P) · [+ Terminal] · [Add project] · ↻ UI · ⚙ · ● daemon │
+│ header: logo · palette (Ctrl+P) · [+ Terminal] · [Add project] · ↻ UI · ⚙ · ● daemon │
 ├──────────┬────────────────────────────────┬───────────────┤
-│ рельс    │ центр:                          │ инспектор:    │
-│ ноды     │  home: карточки проектов        │  artifacts    │
-│ проекты  │  проект: таблица сессий +       │  resources    │
-│ сессии   │    история разговоров агента    │  activity     │
-│          │  терминалы: вкладки × сплиты    │               │
+│ rail     │ center:                         │ inspector:    │
+│ nodes    │  home: project cards            │  artifacts    │
+│ projects │  project: session table +       │  resources    │
+│ sessions │    agent conversation history   │  activity     │
+│          │  terminals: tabs × splits       │               │
 └──────────┴────────────────────────────────┴───────────────┘
 ```
 
-- Экраны: `Screen { Home, Project(ProjectKey), Terminal, Prs(ProjectKey, SessionKey),
-  Settings(SettingsPage), Node(NodeId), Run(ProjectKey, run_id) }`; вкладки проекта —
+- Screens: `Screen { Home, Project(ProjectKey), Terminal, Prs(ProjectKey, SessionKey),
+  Settings(SettingsPage), Node(NodeId), Run(ProjectKey, run_id) }`; project tabs —
   `ProjectTab { Sessions, Roles, Pipelines, History }`;
-  вкладки и панели терминалов — в
-  `Workspace` (`workspace.rs`, `pane_grid`): одна сессия — не больше чем в одной панели;
-  закрыть панель = отсоединиться, агент живёт в демоне.
-- Рельс и инспектор сворачиваются (Ctrl+B / Ctrl+I), ширина тянется мышью; сессии в
-  рельсе переставляются перетаскиванием.
-- Вид окна (экран, вкладки, раскладка, ширины, порядок, плотность, масштаб) —
-  `~/.protoagent/ui.json`, восстанавливается при старте (каждой вкладке — ensure).
-- Темы через токены (`theme.rs`): тёмная палитра, плотности compact/comfortable,
-  масштаб UI (по умолчанию 1.15, в настройках).
+  terminal tabs and panes — in
+  `Workspace` (`workspace.rs`, `pane_grid`): one session in at most one pane;
+  closing a pane = detach, agent keeps running in the daemon.
+- Rail and inspector collapse (Ctrl+B / Ctrl+I), width is mouse-draggable; sessions in the
+  rail can be reordered by dragging.
+- Window state (screen, tabs, layout, widths, order, density, scale) —
+  `~/.protoagent/ui.json`, restored at startup (ensure for every tab).
+- Themes via tokens (`theme.rs`): dark palette, compact/comfortable densities,
+  UI scale (default 1.15, in settings).
 
-## Модель (Elm-архитектура iced)
+## Model (iced Elm Architecture)
 
 `main.rs`: `Screen`, `Msg`, `App`, `update`/`view`/`subscription`. `App::handle`
-раскидывает `Msg` по доменным обработчикам в `app/*.rs`: `daemon` (Tick, список сессий,
-старт/рестарт демона), `view` (панели, плотность, вкладки инспектора), `keys` (ввод: клавиши
-действий из `keys_table`, остальное — в терминал), `nav` (Home/проект/папка), `sessions`
-(создание, adopt/fork разговора, stop/restart/pin/delete, бюджет), `term`
-(вывод/ввод/копирование), `panes` (вкладки, сплиты, фокус), `palette`, `modal`, `window`
-(буфер обмена, URL, рестарт UI, скриншоты), `gh` (статус GitHub от ноды, `Gh`), `prs` (экран
-PR, `PrsUi`), `roles` (вкладка и редактор ролей), `runs` (вкладка Pipelines и экран run,
-`RunsUi`), `fleet` (ноды: опрос, экран ноды, диалоги добавления — с полем Name — и удаления,
-`FleetUi`), `layout`, `drag` (перетаскивание в рельсе), `subscription`, `ui_state` (`ui.json`).
-Очередь и peek — `handle_queue` в `views/queue.rs`.
+dispatches `Msg` to domain handlers in `app/*.rs`: `daemon` (Tick, session list,
+daemon start/restart), `view` (panels, density, inspector tabs), `keys` (input: action keys
+from `keys_table`, the rest goes to terminal), `nav` (Home/project/folder), `sessions`
+(creation, conversation adopt/fork, stop/restart/pin/delete, budget), `term`
+(output/input/copy), `panes` (tabs, splits, focus), `palette`, `modal`, `window`
+(clipboard, URL, UI restart, screenshots), `gh` (GitHub status from node, `Gh`), `prs` (PR
+screen, `PrsUi`), `roles` (roles tab and editor), `runs` (Pipelines tab and run screen,
+`RunsUi`), `fleet` (nodes: polling, node screen, add — with Name field — and remove dialogs,
+`FleetUi`), `layout`, `drag` (rail drag-and-drop), `subscription`, `ui_state` (`ui.json`).
+Queue and peek — `handle_queue` in `views/queue.rs`.
 
-Сгруппированные части состояния — своя структура и свой `Msg`:
+Grouped state slices — own struct and own `Msg`:
 
-| Состояние | Сообщение | Обработчик |
+| State | Message | Handler |
 |---|---|---|
-| `App.prefs: persist::Prefs` (настройки, ключи верхнего уровня `ui.json`) | `Msg::Pref(PrefMsg)` | `Prefs::update` — видит только `Prefs`; `ui.json` пишет `App::update` после него |
-| `App.drag: RailDrag` (перенос и hover в рельсе; порядок проектов — `project_order`; порядок сессий держит нода (`assignment_order`), `App::order` — копия до её ответа) | `Msg::Drag(DragMsg)` | `App::handle_drag` (`app/drag.rs`) |
+| `App.prefs: persist::Prefs` (settings, top-level keys of `ui.json`) | `Msg::Pref(PrefMsg)` | `Prefs::update` — sees only `Prefs`; `App::update` writes `ui.json` right after |
+| `App.drag: RailDrag` (rail drag and hover; project order — `project_order`; session order is held by the node (`assignment_order`), `App::order` is a copy until its response) | `Msg::Drag(DragMsg)` | `App::handle_drag` (`app/drag.rs`) |
 
-Так же сгруппированы `Layout`, `PrsUi`, `RolesUi`, `QueueUi`, `RunsUi`, `FleetUi`; узлы и
-проекты адресуются типизированными ключами `NodeId` / `ProjectKey` / `SessionKey` (`ids.rs`), к
-демону любой ноды UI ходит только через `daemon.rs` (`Daemon::for_node`).
+Similarly grouped: `Layout`, `PrsUi`, `RolesUi`, `QueueUi`, `RunsUi`, `FleetUi`; nodes and
+projects are addressed via typed keys `NodeId` / `ProjectKey` / `SessionKey` (`ids.rs`), and UI communicates
+with any node's daemon only through `daemon.rs` (`Daemon::for_node`).
 
-Pipelines: вкладка Pipelines проекта, экран run (граф шагов, панель шага, действия
-approve/reject/…; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`); ответ
-`untrusted` на старт — окно подтверждения команд. Модель и запросы — pipeline.md.
+Pipelines: project Pipelines tab, run screen (step graph, step panel, approve/reject/…
+actions; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`); `untrusted`
+response on start — command confirmation dialog. Model and requests — pipeline.md.
 
-Уведомления (`notify.rs`): сессия завершилась/упала, закончила ход или начала ждать пользователя
-(`waiting_since` от демона); отправка — `protoagent_sys::notify`.
+Notifications (`notify.rs`): session exited/failed, finished a turn, or started waiting for the user
+(`waiting_since` from daemon); sent via `protoagent_sys::notify`.
 
-- IO — через `Task::perform` и потоки воркеров; в UI-поток только готовые `Msg`.
-  Никаких блокирующих вызовов в update/view.
-- Список сессий демон пушит (`watch`-поток, реконнект через 1.5с). Tick — раз в 2с в фокусе и
-  раз в 10с в фоне: GitHub, хвост инспектора, peek; проекты (`data::load_home`) — по сдвигу
-  `projects_gen`, плюс страховочная перезагрузка раз в 15 тиков в фокусе (`app/daemon.rs`);
-  доступный демон без `projects_gen` — каждый Tick; недоступный узел не опрашивается (его watch
-  при переподключении присылает поколение), а watch-поток шлёт «узел недоступен» раз за сбой.
-- Каждый открытый терминал — свой воркер-поток (`termworker.rs`): attach, разбор вывода
-  вне UI-потока, ввод/resize в PTY, реконнект по cursor (см. terminal.md). Воркер — машина
-  фаз `Phase`: `Attach` → `Stream` → (`Backoff` → `Attach`) / `Exited` (ждёт клавишу) /
-  `Gone` (сессия удалена — панель закрывается) / `Done` (подписка закрыта); каждая фаза
-  возвращает следующую, `worker_loop` их диспатчит.
-- Демон на старой сборке: `core::client::daemon::connect_fresh`; рестарт — кнопкой в шапке.
+- IO — via `Task::perform` and worker threads; only ready `Msg` values enter the UI thread.
+  No blocking calls in update/view.
+- Session list is pushed by the daemon (`watch` stream, reconnect after 1.5s). Tick — every 2s when focused and
+  every 10s in background: GitHub, inspector tail, peek; projects (`data::load_home`) — on `projects_gen`
+  bump, plus a fallback reload every 15 ticks when focused (`app/daemon.rs`);
+  a reachable daemon without `projects_gen` — every Tick; an unreachable node is not polled (its watch
+  sends the generation on reconnect), and the watch stream emits "node unreachable" once per failure.
+- Each open terminal has its own worker thread (`termworker.rs`): attach, output parsing
+  off the UI thread, input/resize to PTY, reconnect by cursor (see terminal.md). Worker is a `Phase`
+  state machine: `Attach` → `Stream` → (`Backoff` → `Attach`) / `Exited` (waits for key) /
+  `Gone` (session deleted — pane closes) / `Done` (subscription closed); each phase
+  returns the next, `worker_loop` dispatches them.
+- Daemon on an older build: `core::client::daemon::connect_fresh`; restart — via header button.
 
-## Командная палитра
+## Command Palette
 
-- Список `Item {section, label, msg}` собирается из состояния (`app/palette.rs`).
-- Поиск — подстрока в названии или секции (fuzzy — не сделан).
-- Секции: Nodes, Attention (failed/oom — первыми, restart), Screens, Actions (new terminal,
-  add project, sync, copy id, pin, restart daemon), Sessions, Earlier (разговоры агента
-  в папке без задания → adopt), View.
+- List `Item {section, label, msg}` is built from state (`app/palette.rs`).
+- Search — substring match in label or section (fuzzy — not implemented).
+- Sections: Nodes, Attention (failed/oom — first, restart), Screens, Actions (new terminal,
+  add project, sync, copy id, pin, restart daemon), Sessions, Earlier (agent conversations
+  in folder without assignment → adopt), View.
 
-## Диалог папки и ссылки
+## Folder Dialog and Links
 
-Linux: `zenity --file-selection --directory` в `spawn_blocking` — не блокирует UI. Нет
-zenity — ошибка в событиях. macOS: NSOpenPanel через `rfd` (macos.md). Ссылки —
+Linux: `zenity --file-selection --directory` in `spawn_blocking` — does not block UI. Missing
+zenity — error in events. macOS: NSOpenPanel via `rfd` (macos.md). Links —
 `protoagent_sys::open_url` (`xdg-open` / `open`).
 
-## Стиль/шрифт
+## Style/Font
 
-- Бандл JetBrains Mono Regular/Bold/Italic (include_bytes), он же шрифт по умолчанию.
-- Токены цвета/spacing — `theme.rs`.
-- Пустые состояния и статусы-доты — как в прототипе.
+- Bundled JetBrains Mono Regular/Bold/Italic (include_bytes), also the default font.
+- Color/spacing tokens — `theme.rs`.
+- Empty states and status dots — as in the prototype.
 
-## Производительность
+## Performance
 
-- Терминал рисуется своим GPU-виджетом (см. terminal-render.md); скрытая панель не
-  будит UI.
-- Данные проектов — по `projects_gen` (см. выше); статусы — по пушу демона.
-- Профайлер: `PROTOAGENT_UI_PROF=1`; трассировка ввода: `PROTOAGENT_UI_DEBUG=1`;
-  снимок окна: `PROTOAGENT_UI_SHOT` (пишет PPM), состояние перед снимком — `PROTOAGENT_UI_SHOT_DO`
-  (список в `app/window.rs`).
-- Регрессия скриншотов: `scripts/ui-shots.sh [--out DIR] [--compare PREV_DIR]` — фикстура
-  (два проекта, сессии фейкового агента `[detect] kind = "none"`) во временном
-  `PROTOAGENT_HOME`, ~15 экранов в PNG (`ui-shots/` по умолчанию, не коммитится); `--compare`
-  печатает, какие экраны и на сколько пикселей отличаются (маска: «daemon · N MB» в верхней
-  панели), код выхода 1 при отличиях. На Linux окно рисуется в приватном
-  `gnome-shell --headless` (нужны `gnome-shell`, `dbus-run-session`), рабочий стол не трогается;
-  на macOS — в текущей сессии. Нужен `python3`.
+- Terminal is rendered by its own GPU widget (see terminal-render.md); a hidden pane does not
+  wake the UI.
+- Project data — via `projects_gen` (see above); statuses — via daemon push.
+- Profiler: `PROTOAGENT_UI_PROF=1`; input trace: `PROTOAGENT_UI_DEBUG=1`;
+  window screenshot: `PROTOAGENT_UI_SHOT` (writes PPM), pre-shot state — `PROTOAGENT_UI_SHOT_DO`
+  (list in `app/window.rs`).
+- Screenshot regression: `scripts/ui-shots.sh [--out DIR] [--compare PREV_DIR]` — fixture
+  (two projects, fake agent sessions `[detect] kind = "none"`) in a temporary
+  `PROTOAGENT_HOME`, ~15 screens as PNG (`ui-shots/` by default, untracked); `--compare`
+  prints which screens differ and by how many pixels (mask: "daemon · N MB" in the top
+  bar), exit code 1 on diffs. On Linux the window renders inside a private
+  `gnome-shell --headless` (requires `gnome-shell`, `dbus-run-session`), leaving the desktop untouched;
+  on macOS — in the current session. Requires `python3`.
 
-## Тесты
+## Tests
 
-- Unit (`main.rs`): палитра, тогглы и вкладки, навигация Home/Project/Terminal, модалки,
-  Apply бюджета в проектный слой; таблица хоткеев (`app/keys.rs`); раскладка вкладок
+- Unit (`main.rs`): palette, toggles and tabs, Home/Project/Terminal navigation, modals,
+  Apply budget to project layer; hotkey table (`app/keys.rs`); tab layout
   (`workspace.rs`); ui.json (`data.rs`).
-- Терминал: ввод, sync output, выделение, мышь, атлас, boxdraw (`termw*`).
+- Terminal: input, sync output, selection, mouse, atlas, boxdraw (`termw*`).
 - A large unit-test module lives next to its file as `<name>_tests.rs`
   (`#[cfg(test)] #[path = "<name>_tests.rs"] mod tests;`), as `workspace_tests.rs` does.
   `main.rs` tests: `main_tests.rs` + `main_tests/` (`tests` — handlers, `view_bench`, `snapshots` +
   `snapshots/` by screen: `terminal`, `screens`, `files`, `remote`).
-- `tests/pure_modules.rs`: модули, чей doc обещает «no iced» (`model`, `pipeline_view`,
-  `files_model`, `views/adapt`), не используют iced; новый такой модуль — в список `PURE`.
-- Ручная приёмка M3: полный цикл без консоли (см. PLAN).
+- `tests/pure_modules.rs`: modules whose doc promises "no iced" (`model`, `pipeline_view`,
+  `files_model`, `views/adapt`), do not use iced; add any new such module to the `PURE` list.
+- Manual M3 acceptance: full cycle without console (see PLAN).

@@ -1,138 +1,138 @@
-# Компонент: `terminal` — встроенный терминал (iced-виджет)
+# Component: `terminal` — Embedded Terminal (iced Widget)
 
-Milestone: M4. Самый сложный компонент — здесь живёт «ощущение Warp».
-Зависимости: alacritty_terminal (VT-парсер + сетка), iced 0.14 (`shader`-виджет на wgpu +
-canvas-оверлей), swash (растр глифов в атлас), arboard; ввод — xterm-последовательности
+Milestone: M4. Most complex component — this is where the "Warp feel" lives.
+Dependencies: alacritty_terminal (VT parser + grid), iced 0.14 (`shader` widget on wgpu +
+canvas overlay), swash (glyph rasterization to atlas), arboard; input — xterm sequences
 
-Код: `crates/ui/src/termw.rs` (фасад), `termw/shared.rs` (`TermShared`, подача вывода), `termw/widget.rs` (виджет, мышь/выделение/ссылки), `termw/metrics.rs` (шрифт и размер ячейки),
-`termw/frame.rs` (снимок видимых ячеек и стилизованные строки для кадра), `termw/gpu.rs`
-(рендер; в `termw/gpu/`: `encode.rs`, атлас `atlas.rs`, шейдер `pipeline.rs`), `termw/boxdraw.rs` (рамки/блоки), `termw/input.rs` (клавиши),
-`termworker.rs` (поток панели).
+Code: `crates/ui/src/termw.rs` (facade), `termw/shared.rs` (`TermShared`, output feeding), `termw/widget.rs` (widget, mouse/selection/links), `termw/metrics.rs` (font and cell size),
+`termw/frame.rs` (snapshot of visible cells and styled lines for a frame), `termw/gpu.rs`
+(renderer; in `termw/gpu/`: `encode.rs`, atlas `atlas.rs`, shader `pipeline.rs`), `termw/boxdraw.rs` (box/block drawing), `termw/input.rs` (keys),
+`termworker.rs` (pane thread).
 
-## Назначение
+## Purpose
 
-Эмбед реального терминала (opencode/claude — полноэкранные TUI с альтернативным
-экраном, мышью, truecolor) внутрь окна приложения. Требования: 60fps под
-потоком вывода, корректная перерисовка после reconnect, честный ввод.
+Embed a real terminal (opencode/claude — full-screen TUIs with alternate
+screen, mouse, truecolor) inside the application window. Requirements: 60fps under
+output streams, clean redraw after reconnect, faithful input.
 
-## Архитектура: три потока данных
+## Architecture: Three Data Flows
 
 ```
-daemon attach-стрим ──► воркер панели (поток): pump → TermShared.feed (кусками по 128КБ)
-                        │  alacritty Processor → Term — мутация grid вне UI-потока
-                        ▼
-                 коалесцирование: Msg::TermOutput не чаще 8мс; скрытая панель — без сообщения
-                        │
-                        ▼
-              iced view(): gpu::Grid (shader) рисует сетку; canvas сверху — ввод,
-              ссылка под Ctrl, скроллбар
+daemon attach-stream ──► pane worker (thread): pump → TermShared.feed (in 128KB chunks)
+                         │  alacritty Processor → Term — grid mutation off the UI thread
+                         ▼
+                  coalescing: Msg::TermOutput at most every 8ms; hidden pane — no message
+                         │
+                         ▼
+              iced view(): gpu::Grid (shader) draws the grid; canvas on top — input,
+              Ctrl-hover link, scrollbar
 ```
 
-Рендер — GPU: атлас глифов, instanced-отрисовка фонов, декораций, глифов и курсора;
-рамки, блоки и powerline — процедурно по размеру ячейки. Как сделано, решения и
-замеры — [`terminal-render.md`](terminal-render.md).
+Rendering — GPU: glyph atlas, instanced rendering of backgrounds, decorations, glyphs, and cursor;
+borders, blocks, and powerline — procedural based on cell size. Implementation details, decisions, and
+benchmarks — [`terminal-render.md`](terminal-render.md).
 
-Synchronized output (DEC 2026): BSU…ESU применяется целиком; без ESU — показ по
-дедлайну 150мс (`SyncTimer`, воркер ждёт и его).
+Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — displayed after a
+150ms deadline (`SyncTimer`, worker waits for it too).
 
-## Перерисовка и reconnect (фикс «поехало»)
+## Redraw and Reconnect (Fixing Garbled Layout)
 
-1. attach (cursor 0) → демон шлёт снимок экрана (`daemon/screen.rs`: режимы, история,
-   ячейки, курсор — escape-последовательностями) → `feed`; сразу шлётся текущий размер
-2. `tail_end` → **SIGWINCH-пинг-понг**: resize(cols, rows-1) → 120мс → resize(cols, rows)
-   → TUI перерисовывается под текущий размер
-3. дальше — живой поток. Обрыв → реконнект через 1.5с с cursor (докачка хвоста); `Gap`
-   (отстали / лог ротирован) → `TermShared` пересоздаётся, приходит снимок
-4. агент завершился → шапка «press any key to resume»: клавиша → ensure → resume;
-   сессию удалили → панель закрывается сама
+1. attach (cursor 0) → daemon sends screen snapshot (`daemon/screen.rs`: modes, history,
+   cells, cursor — as escape sequences) → `feed`; current size is sent immediately
+2. `tail_end` → **SIGWINCH ping-pong**: resize(cols, rows-1) → 120ms → resize(cols, rows)
+   → TUI redraws for the current size
+3. next — live stream. Disconnect → reconnect after 1.5s with cursor (catch-up tail); `Gap`
+   (fell behind / log rotated) → `TermShared` is recreated, snapshot arrives
+4. agent exited → header "press any key to resume": key → ensure → resume;
+   session deleted → pane closes automatically
 
-## Ввод
+## Input
 
-- Клавиатура: iced key event → xterm-последовательность (`termw/input.rs`: Ctrl-буквы,
+- Keyboard: iced key event → xterm sequence (`termw/input.rs`: Ctrl-letters,
   arrows, F-keys, Shift+Tab; DECCKM — `app_cursor_keys`) → `TermCmd::Input` → PTY.
-  Вставка — с bracketed paste, если TUI включил.
-- Мышь: если TUI включил mouse mode — события в SGR/X10 (`mouse_report`); Shift — обойти
-  и выделять локально. Колесо: TUI с мышью → ему; alternate screen без мыши (less/man) →
-  стрелки; иначе — локальный скроллбэк. Ctrl+колесо — шаг из настроек.
-- Выделение мышью (двойной/тройной клик — слово/строка) сразу копируется в буфер обмена
-  (`TermWidgetMsg::Selected`); Ctrl+Shift+C/V — копировать/вставить; Ctrl+клик — открыть
-  ссылку (OSC 8 и URL в тексте).
-- Фокус: клик по панели делает её активной; `Ctrl-Shift` и `Alt`+стрелки остаются
-  приложению (хоткеи `app/keys.rs`), прочее уходит в PTY (`Ctrl-]` тоже; detach по нему — только
-  в CLI `attach`; в окне закрыть панель = Ctrl+Shift+W).
-- Курсор: форма по DECSCUSR, мигание — пока окно в фокусе и был недавний ввод.
-- IME — не сделан (план).
+  Paste — with bracketed paste if enabled by the TUI.
+- Mouse: if TUI enabled mouse mode — events in SGR/X10 (`mouse_report`); Shift — bypass
+  and select locally. Wheel: TUI with mouse → forwarded to it; alternate screen without mouse (less/man) →
+  arrow keys; otherwise — local scrollback. Ctrl+wheel — step from settings.
+- Mouse selection (double/triple click — word/line) is immediately copied to clipboard
+  (`TermWidgetMsg::Selected`); Ctrl+Shift+C/V — copy/paste; Ctrl+click — open
+  link (OSC 8 and inline URLs).
+- Focus: clicking a pane makes it active; `Ctrl-Shift` and `Alt`+arrows stay with
+  the application (hotkeys `app/keys.rs`), everything else goes to PTY (`Ctrl-]` too; detach via it is only
+  in CLI `attach`; in the window, close pane = Ctrl+Shift+W).
+- Cursor: shape per DECSCUSR, blinking — while window is focused and there was recent input.
+- IME — not implemented (planned).
 
 ## Resize
 
-- `fit` по размеру области виджета → cols/rows по метрикам ячейки → `term.resize` +
-  `pending_pty`; воркер отправляет `Resize` в PTY на следующем цикле (без отдельного
-  debounce). Крошечные промежуточные размеры (< 240×120) игнорируются — не режем историю.
+- `fit` to widget area size → cols/rows by cell metrics → `term.resize` +
+  `pending_pty`; worker sends `Resize` to PTY on the next cycle (no separate
+  debounce). Tiny intermediate sizes (< 240×120) are ignored — avoids truncating history.
 
-## Скроллбэк
+## Scrollback
 
-- Локальная история alacritty grid: `SCROLLBACK` = 10К строк; при attach заполняется из
-  снимка демона. Полная история — в логе демона (`protoagent log`); подгрузка
-  глубже по запросу (M6 cursor) — план.
+- Local alacritty grid history: `SCROLLBACK` = 10K lines; populated from daemon
+  snapshot on attach. Full history — in the daemon log (`protoagent log`); deeper
+  on-demand loading (M6 cursor) — planned.
 
-## Перф-бюджет
+## Performance Budget
 
-| Метрика | Цель |
+| Metric | Target |
 |---|---|
-| Парсинг потока | 100 МБ/с на ядро (alacritty vte — известная цифра) |
-| Кадр при потоке вывода | < 8мс (атлас: глиф растрится один раз, кадр = перезаливка инстансов) |
-| Латентность keystroke→echo | < 30мс визуально (первая порция после тишины — сразу) |
-| Память виджета | < 50 МБ при 200×50 + 10К scrollback |
+| Stream parsing | 100 MB/s per core (alacritty vte — known figure) |
+| Frame under output stream | < 8ms (atlas: glyph rasterized once, frame = instance re-upload) |
+| Keystroke→echo latency | < 30ms visual (first chunk after idle — immediate) |
+| Widget memory | < 50 MB at 200×50 + 10K scrollback |
 
-Замеры по фазам — в `terminal-render.md` §9. Профайлер: `PROTOAGENT_UI_PROF=1`.
+Phase benchmarks — in `terminal-render.md` §9. Profiler: `PROTOAGENT_UI_PROF=1`.
 
-## Тесты
+## Tests
 
-- Unit: клавиши → байты, app-cursor и paste (`termw/input.rs`); sync output, ссылки
-  (в т.ч. перенесённые), выделение, mouse reports, 256-палитра (`termw.rs`); кадр GPU —
-  фоны/глифы/подчёркивание/курсор (`termw/gpu/tests.rs`); boxdraw-маски.
-- Снимок экрана демона → replay (`daemon/screen.rs`).
-- Perf-тест (500МБ вывода `yes`-подобного агента) — не автоматизирован.
-- Ручная приёмка M4: opencode/claude полный цикл (PLAN DoD).
+- Unit: keys → bytes, app-cursor and paste (`termw/input.rs`); sync output, links
+  (including wrapped), selection, mouse reports, 256-palette (`termw.rs`); GPU frame —
+  backgrounds/glyphs/underline/cursor (`termw/gpu/tests.rs`); boxdraw masks.
+- Daemon screen snapshot → replay (`daemon/screen.rs`).
+- Perf test (500MB output from a `yes`-like agent) — not automated.
+- Manual M4 acceptance: opencode/claude full cycle (PLAN DoD).
 
-## Лента headless-сессии
+## Headless Session Feed
 
-Панель headless-сессии (`App::shows_feed`: `Assignment.headless` и `AgentCaps::headless` — Claude
-и `agy`; у каждого свой диалект разбора в `core::feed`, у agy — `feed/agy.rs`) рисует
-`views/feed.rs` вместо сетки. Байты идут тем же воркером; `TermShared::feed` (свой mutex, разбор не держит замок сетки) собирает из целых
-строк, начинающихся с `{`, `core::feed::Feed` через `core::feed::Stream` (тот же разбор, что в
-демоне; `reset` очищает её вместе с сеткой). Пока сессия неизвестна, кормятся и лента, и сетка;
-потом `TermShared::feed_view` оставляет только то, что панель показывает. Сырые клавиши в такую панель не идут
-(`handle_key`): ввод — строка внизу, Enter шлёт сообщение одной строкой NDJSON через
-`TermCmd::Send`. В отличие от клавиш `Input`, сообщение не теряется: воркер держит его в
-`outbox`, пока живой attach его не примет. Если агент вышел, сообщение будит сессию, а после
-`failed` ждёт Restart. Недоступный узел и разрыв связи его тоже не сбрасывают. Карточка вопроса: Allow (`updatedInput` как есть), Always (плюс
-`permission_suggestions` CLI без изменений, под кнопками сказано, что сохранится), Deny (если в строке
-ввода есть текст — «Deny, tell Claude»: текст уходит Claude как `message` отказа), Stop (отказ с
-`interrupt:true`, ход прерывается) — всё через `Request::AnswerPermission`. Edit до Allow: Edit
-(`new_string`), Write (`content`), NotebookEdit (`new_source`), ExitPlanMode (`plan`). AskUserQuestion — карточка «Claude asks»: варианты кнопками (`TermScreen::picks`,
-при `multiSelect` клик переключает), Answer появляется, когда выбран ответ на каждый вопрос, и шлёт
-`allow` с `updatedInput.answers` (текст вопроса → метка, несколько через запятую; форма из `sdk-tools.d.ts`). Отвеченный или отменённый вопрос — одна тихая строка.
-Рисуются последние 200 элементов (вид пересобирается каждый кадр). При открытии панели UI просит
-`Attach { feed: true }`, и демон шлёт headless-сессии одну строку-снимок своей ленты
-(`core::feed::SNAPSHOT`, последние 2000 элементов) и недописанную строку вместо сырого лога;
-старый демон шлёт хвост лога до 16 МБ (`HEADLESS_TAIL`), и лента собирается из него. Нажатый ответ
-прячет кнопки до ответа демона (`TermScreen::answered`), отказ возвращает их. Пока ход идёт или
-ждёт ответа, рядом с Send есть Stop (`interrupt` через `Request::Control`). Над строкой ввода — модель и режим разрешений (выпадающие списки: модели из ответа
-`initialize` при первом открытии, выбор шлёт `set_model` / `set_permission_mode` через
-`Request::Control`) и заполненность контекста из последнего `result` (`Feed::context`).
-Ответ печатается по мере генерации (`--include-partial-messages`: `text_delta` копятся в
-`Feed::partial` до полного сообщения; потоки субагентов не показываются). Отправленное сообщение
-помечено «queued», пока CLI не повторил его эхом (`TermScreen::queued`; эхо приходит, когда
-агент берётся за сообщение, а не при получении).
-Дифф Edit/MultiEdit построчный (`core::feed::line_diff`: общие начало и конец, середина по LCS;
-неизменённые строки серые). У вопроса об Edit/Write есть Edit: предложенный текст (`new_string` /
-`content`) правится в редакторе карточки (`TermScreen::editing`) и уходит в `updatedInput` вместо
-исходного; для MultiEdit правка не предлагается.
-У сообщения пользователя — Fork: новая сессия (`SessionMsg::ForkAt`, агент, режим и запуск
-источника) с беседой до этого сообщения включительно (`NewAssignment::fork_at` →
-`--resume-session-at`); источник работает дальше. И Undo files: `rewind_files` с `dry_run` говорит, какие файлы
-вернутся (+/−), Restore возвращает их к состоянию до сообщения (`TermScreen::rewind`); беседа
-не откатывается. Демон запускает headless Claude с `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`.
-Удачный tool-вызов свёрнут в строку,
-идущий и упавший открыты; клик переключает (`TermScreen::toggled`).
+The headless session pane (`App::shows_feed`: `Assignment.headless` and `AgentCaps::headless` — Claude
+and `agy`; each has its own parsing dialect in `core::feed`, for agy — `feed/agy.rs`) renders
+`views/feed.rs` instead of the grid. Bytes arrive via the same worker; `TermShared::feed` (own mutex, parsing does not hold the grid lock) builds
+`core::feed::Feed` from complete lines starting with `{` via `core::feed::Stream` (same parser as in
+the daemon; `reset` clears it along with the grid). While the session type is unknown, both the feed and the grid are fed;
+afterwards `TermShared::feed_view` keeps only what the pane displays. Raw keystrokes do not go into such a pane
+(`handle_key`): input is a bottom bar, Enter sends a single-line NDJSON message via
+`TermCmd::Send`. Unlike `Input` keys, the message is not lost: the worker holds it in
+`outbox` until a live attach accepts it. If the agent has exited, the message wakes the session, and after
+`failed` it waits for Restart. An unreachable node or connection drop does not discard it either. Question card: Allow (`updatedInput` as is), Always (plus
+CLI `permission_suggestions` unchanged, caption under buttons explains what will be saved), Deny (if the input
+bar has text — "Deny, tell Claude": text is sent to Claude as denial `message`), Stop (denial with
+`interrupt:true`, turn is interrupted) — all via `Request::AnswerPermission`. Edit before Allow: Edit
+(`new_string`), Write (`content`), NotebookEdit (`new_source`), ExitPlanMode (`plan`). AskUserQuestion — "Claude asks" card: options as buttons (`TermScreen::picks`,
+with `multiSelect` click toggles), Answer appears once an answer is selected for every question, and sends
+`allow` with `updatedInput.answers` (question text → label, multiple comma-separated; shape from `sdk-tools.d.ts`). An answered or cancelled question — one quiet line.
+The last 200 items are rendered (view is rebuilt every frame). When opening the pane, UI requests
+`Attach { feed: true }`, and the daemon sends a headless session a single snapshot line of its feed
+(`core::feed::SNAPSHOT`, last 2000 items) and an incomplete line instead of raw log;
+an old daemon sends log tail up to 16 MB (`HEADLESS_TAIL`), and the feed is built from it. Clicking an answer
+hides the buttons until the daemon responds (`TermScreen::answered`), failure restores them. While a turn is running or
+waiting for an answer, Stop sits next to Send (`interrupt` via `Request::Control`). Above the input bar — model and permission mode (dropdowns: models from the
+`initialize` response on first open, selection sends `set_model` / `set_permission_mode` via
+`Request::Control`) and context usage from the last `result` (`Feed::context`).
+The response is printed as it generates (`--include-partial-messages`: `text_delta` accumulates in
+`Feed::partial` until the complete message; subagent streams are not shown). A sent message
+is marked "queued" until the CLI echoes it back (`TermScreen::queued`; the echo arrives when the
+agent picks up the message, not upon receipt).
+Edit/MultiEdit diff is line-based (`core::feed::line_diff`: common prefix and suffix, middle by LCS;
+unchanged lines are gray). An Edit/Write question has Edit: the proposed text (`new_string` /
+`content`) can be edited in the card editor (`TermScreen::editing`) and sent in `updatedInput` instead of
+the original; editing is not offered for MultiEdit.
+A user message has Fork: a new session (`SessionMsg::ForkAt`, source agent, mode, and launch config)
+with conversation up to and including this message (`NewAssignment::fork_at` →
+`--resume-session-at`); the source continues running. And Undo files: `rewind_files` with `dry_run` reports which files
+will revert (+/−), Restore reverts them to the state before the message (`TermScreen::rewind`); the conversation
+is not rolled back. The daemon launches headless Claude with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`.
+A succeeded tool call is collapsed into a single line,
+running and failed ones are expanded; click toggles (`TermScreen::toggled`).

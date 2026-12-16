@@ -226,10 +226,10 @@ button:focus-visible { outline: 1px solid var(--blue); outline-offset: 1px; }
       <button class="ritem active" data-screen="project"><span class="dot running"></span><span class="nm">protoagent</span><span class="n">2/2</span></button>
       <button class="ritem"><span class="dot"></span><span class="nm">xyro</span></button>
       <div class="h4" style="margin-top:10px">Sessions · protoagent</div>
-      <button class="ritem active" data-screen="terminal"><span class="dot working"></span><span class="nm">Командный центр для терминала и сессий Claude</span></button>
-      <button class="ritem"><span class="dot running"></span><span class="nm">Отслеживание затрат ресурсов по claude</span></button>
-      <button class="ritem"><span class="dot running"></span><span class="nm">Задержка при наборе</span><span class="side">in Warp</span></button>
-      <button class="ritem"><span class="dot running"></span><span class="nm">Запуск приложения</span><span class="side">in another…</span></button>
+      <button class="ritem active" data-screen="terminal"><span class="dot working"></span><span class="nm">Command center for terminal and Claude sessions</span></button>
+      <button class="ritem"><span class="dot running"></span><span class="nm">Tracking resource usage for claude</span></button>
+      <button class="ritem"><span class="dot running"></span><span class="nm">Typing latency</span><span class="side">in Warp</span></button>
+      <button class="ritem"><span class="dot running"></span><span class="nm">Launching the app</span><span class="side">in another…</span></button>
     </nav>
 
     <main class="main">
@@ -288,43 +288,43 @@ button:focus-visible { outline: 1px solid var(--blue); outline-offset: 1px; }
         </div>
         <div class="sect"><span class="h4">Agent sessions in this folder</span><span>· from claude/opencode stores · Open resumes it here · Fork continues a live one as a copy</span></div>
         <div class="tbl hist">
-          <div class="tr"><span><span class="tag">claude</span></span><span>Задержка при наборе текста в Warp</span><span class="faint">7e5555eb-651b…</span><span style="color:var(--green)"><span class="dot running"></span> in Warp</span><span><button class="btn">Fork</button></span></div>
-          <div class="tr"><span><span class="tag">claude</span></span><span>Запуск приложения</span><span class="faint">49ebcef2-7fdd…</span><span style="color:var(--green)"><span class="dot running"></span> in another terminal</span><span><button class="btn">Fork</button></span></div>
-          <div class="tr"><span><span class="tag">claude</span></span><span>Конфликт в PR protoagent #6</span><span class="faint">12e6243b-fd43…</span><span class="dim">yesterday</span><span><button class="btn primary">Open</button></span></div>
-          <div class="tr"><span><span class="tag">claude</span></span><span>Дублирование сессий при спаме</span><span class="faint">55bcb339-73f4…</span><span class="dim">yesterday</span><span><button class="btn primary">Open</button></span></div>
-          <div class="tr"><span><span class="tag">claude</span></span><span>Замена видеокарты на RTX 3090</span><span class="faint">6aef6230-5acc…</span><span class="dim">2 days ago</span><span><button class="btn primary">Open</button></span></div>
-          <div class="tr"><span><span class="tag">opencode</span></span><span>Проверка</span><span class="faint">ses_e978b3a54…</span><span class="dim">2 days ago</span><span><button class="btn primary">Open</button></span></div>
+          <div class="tr"><span><span class="tag">claude</span></span><span>Typing latency in Warp</span><span class="faint">7e5555eb-651b…</span><span style="color:var(--green)"><span class="dot running"></span> in Warp</span><span><button class="btn">Fork</button></span></div>
+          <div class="tr"><span><span class="tag">claude</span></span><span>Launching the app</span><span class="faint">49ebcef2-7fdd…</span><span style="color:var(--green)"><span class="dot running"></span> in another terminal</span><span><button class="btn">Fork</button></span></div>
+          <div class="tr"><span><span class="tag">claude</span></span><span>Conflict in PR protoagent #6</span><span class="faint">12e6243b-fd43…</span><span class="dim">yesterday</span><span><button class="btn primary">Open</button></span></div>
+          <div class="tr"><span><span class="tag">claude</span></span><span>Duplicate sessions on spam</span><span class="faint">55bcb339-73f4…</span><span class="dim">yesterday</span><span><button class="btn primary">Open</button></span></div>
+          <div class="tr"><span><span class="tag">claude</span></span><span>Replacing GPU with RTX 3090</span><span class="faint">6aef6230-5acc…</span><span class="dim">2 days ago</span><span><button class="btn primary">Open</button></span></div>
+          <div class="tr"><span><span class="tag">opencode</span></span><span>Check</span><span class="faint">ses_e978b3a54…</span><span class="dim">2 days ago</span><span><button class="btn primary">Open</button></span></div>
           <div class="tr"><span><span class="tag">opencode</span></span><span>Update command request</span><span class="faint">ses_e96951c71…</span><span class="dim">3 days ago</span><span><button class="btn primary">Open</button></span></div>
         </div>
       </section>
 
       <!-- TERMINAL -->
       <section class="pane" data-view="terminal">
-        <div class="phead"><span class="dot working"></span><span class="ttl">Командный центр для терминала и</span><span class="dim">protoagent</span>
+        <div class="phead"><span class="dot working"></span><span class="ttl">Command center for terminal and</span><span class="dim">protoagent</span>
           <span class="st"><span>◔ 792%</span><span>▤ 2.8 GB</span><span>⇅ 112.7 MB / 1.6 GB</span></span>
           <span class="icons"><button class="btn ghost">⚑</button><button class="btn ghost">↻</button><button class="btn ghost">❐</button><button class="btn ghost">◫</button><button class="btn ghost">⊟</button><button class="btn ghost">✕</button></span></div>
 <pre class="term">
   <span class="g">Searched for 1 pattern, ran 4 shell commands</span>
 
-● Задача по-прежнему актуальна: на текущем <span class="lk">main</span> (7580197, после PR #46) сбора ссылок из
-  файла истории Claude нет. Я только смотрел код, ничего не менял.
+● The issue is still valid: on current <span class="lk">main</span> (7580197, after PR #46), links are not collected from
+  the Claude history file. I only inspected the code and made no changes.
 
-  Как ссылки собираются сейчас:
-  - <span class="b">Источник один — вывод в терминале.</span> Демон собирает только настоящие гиперссылки из
-    вывода (<span class="lk">crates/core/src/extract.rs</span>) и складывает их в <span class="lk">&lt;id&gt;.extracted.json</span>.
-  - <span class="b">Старая история.</span> При запуске сессии демон один раз прочитывает последние 16 МБ её
-    лога (<span class="lk">crates/daemon/src/manager.rs:464</span>).
-  - <span class="b">Неактивная сессия.</span> Её никто не запускает, поэтому новые ссылки у неё не появляются.
-  - <span class="b">Изменённые файлы</span> не собираются вообще.
+  How links are collected right now:
+  - <span class="b">Single source — terminal output.</span> The daemon only collects real hyperlinks from
+    output (<span class="lk">crates/core/src/extract.rs</span>) and stores them in <span class="lk">&lt;id&gt;.extracted.json</span>.
+  - <span class="b">Old history.</span> When starting a session, the daemon reads the last 16 MB of its
+    log once (<span class="lk">crates/daemon/src/manager.rs:464</span>).
+  - <span class="b">Inactive session.</span> Nothing runs it, so no new links appear for it.
+  - <span class="b">Modified files</span> are not collected at all.
 
 <span class="g">✻</span> <span class="g">Cooked for 18s · done 10:56 AM</span>
-<span class="inp">❯ делай в отдельном ворктри и сделай пр</span>
+<span class="inp">❯ do it in a separate worktree and open a pr</span>
   <span class="g">Ran 2 shell commands</span>
 
-● Worktree готов, <span class="lk">main</span> на 7580197. Переношу код в worktree, добавляю тип «файл» в
-  фильтр карточек.
+● Worktree is ready, <span class="lk">main</span> is at 7580197. Moving code to the worktree, adding the "file" type to
+  the card filter.
 
-  Переношу код в worktree, добавляю тип «файл» в фильтр · <span class="g">1m 3s</span>
+  Moving code to worktree, adding "file" type to filter · <span class="g">1m 3s</span>
   <span class="g">└ $ cd /home/mike/projects/mike/protoagent-transcript &amp;&amp; cargo fmt --all &amp;&amp; ls</span>
 
 <span class="or">✻ Lollygagging…</span> <span class="g">(3m 17s · ↓ 4.7k tokens)</span>
@@ -336,7 +336,7 @@ button:focus-visible { outline: 1px solid var(--blue); outline-offset: 1px; }
     </main>
 
     <aside class="insp">
-      <div class="ictx"><b>Командный центр для терминала и сессий Claude</b><span class="dim" style="display:flex;gap:8px;align-items:center">protoagent <span class="tag">claude</span></span></div>
+      <div class="ictx"><b>Command center for terminal and Claude sessions</b><span class="dim" style="display:flex;gap:8px;align-items:center">protoagent <span class="tag">claude</span></span></div>
       <div class="itabs"><button data-tab="artifacts" class="on">Artifacts</button><button data-tab="resources">Resources</button><button data-tab="events">Events</button></div>
 
       <div class="ipane" data-ipane="artifacts">

@@ -1,103 +1,103 @@
-# Карта проекта (для агентов и людей)
+# Project Map (for Agents and Humans)
 
-Точка входа: прочитай этот файл, затем [`ARCHITECTURE.md`](ARCHITECTURE.md) (правила разработки).
-Дальше открывай только тот документ и те файлы, которые нужны задаче.
-Документы в `docs/` первичны по отношению к коду: поменял поведение — поправь документ в том же PR.
+Entry point: read this file, then [`ARCHITECTURE.md`](ARCHITECTURE.md) (development rules).
+Beyond that, open only the document and files needed for your task.
+Docs in `docs/` are authoritative over the code: if you change behavior, update the doc in the same PR.
 
-## Что это
+## What It Is
 
-Нативное приложение (Rust, Linux + macOS) для управления сессиями CLI-агентов (Claude Code,
-opencode): демон держит PTY-сессии, клиенты (окно iced, CLI) — виды поверх unix-сокета.
-Поверх — конвейеры шагов (агент → проверка → решение человека) и план «фабрики» (тикет → PR → мёрж).
+A native application (Rust, Linux + macOS) for managing CLI agent sessions (Claude Code,
+opencode): the daemon owns PTY sessions, and clients (iced window, CLI) are views over a unix socket.
+On top of that sit step pipelines (agent → check → human decision) and the "factory" plan (ticket → PR → merge).
 
-## Крейты
+## Crates
 
-| Крейт | Бинарь | Роль | Документ |
+| Crate | Binary | Role | Doc |
 |---|---|---|---|
-| `crates/protocol` | — | wire-протокол v2: фрейминг, `enum Request`, блокирующий клиент | `components/protocol.md` |
-| `crates/core` | — | хранилища, профили, детект session id, экстракция, бюджеты, конвейеры (чистая логика), GitHub, клиент демона/нод | `components/core.md` |
-| `crates/daemon` | `protoagentd` | супервизор сессий: PTY, реестр, reaper/watchdog, сервер, движок конвейеров | `components/daemon.md` |
-| `crates/cli` | `protoagent` | clap-клиент для скриптов и терминального attach | `components/cli.md` |
-| `crates/sys` | — | весь OS-зависимый код (`linux.rs`, `macos.rs`) | `components/macos.md` |
-| `crates/ui` | `protoagent-ui` | дашборд iced + GPU-терминал | `components/ui.md`, `components/terminal.md` |
+| `crates/protocol` | — | wire protocol v2: framing, `enum Request`, blocking client | `components/protocol.md` |
+| `crates/core` | — | stores, profiles, session id detection, extraction, budgets, pipelines (pure logic), GitHub, daemon/node client | `components/core.md` |
+| `crates/daemon` | `protoagentd` | session supervisor: PTY, registry, reaper/watchdog, server, pipeline engine | `components/daemon.md` |
+| `crates/cli` | `protoagent` | clap client for scripts and terminal attach | `components/cli.md` |
+| `crates/sys` | — | all OS-specific code (`linux.rs`, `macos.rs`) | `components/macos.md` |
+| `crates/ui` | `protoagent-ui` | iced dashboard + GPU terminal | `components/ui.md`, `components/terminal.md` |
 
-Направление зависимостей: `sys` ← `protocol` ← `core` ← {`daemon`, `cli`, `ui`}. Клиенты не
-зависят от `daemon`.
+Dependency direction: `sys` ← `protocol` ← `core` ← {`daemon`, `cli`, `ui`}. Clients do not
+depend on `daemon`.
 
-## Где что лежит в коде
+## Where Code Lives
 
 **core** (`crates/core/src/`)
-- `store.rs` — файлы заданий, индекс, recents; `project.rs` — снимок проектов для клиентов
-- `agent.rs` — семейства CLI-агентов (`AgentKind`) и их доменные возможности (`AgentCaps`)
-- `profiles.rs` — профили агентов (TOML, слои); `roles.rs` — роли проекта (`roles.json`)
-- `detect/` — детект agent session id, история и живые сессии (`claude`, `agy`, `opencode`, `live`); `extract.rs` — артефакты из вывода (ANSI-strip + regex + OSC 8/9/99/777/7501)
-- `activity/` — транскрипты Claude и `agy` ходами и заметными шагами (вкладка Activity); `summary.rs` — резюме сессии от Haiku
-- `budgets.rs` — cgroups/prlimit; `stats.rs` — учёт ресурсов; `time.rs`, `paths.rs`, `menu.rs`
-- `pipeline/` — `spec.rs` (TOML конвейера), `run.rs` (`run.json`), `next.rs` (чистая функция
-  перехода), `trust.rs` (доверие командам), `metrics.rs`
-- `github/` — `auth`, `query` (пакетный GraphQL + кэш), `status`, `poller`, `actions` (merge, лог CI), `target`
-- `favicon.rs` — иконки сайтов для строк ссылок (кэш `~/.protoagent/favicons/`)
-- `feed.rs` — лента headless-сессии Claude: строки stream-json → `Item` (сообщения, tool-вызовы, вопросы о разрешениях, конец хода); одна функция для живого потока и перечитанного лога
-- `linear.rs` — статус задач Linear по ссылкам-артефактам (ключ — `LINEAR_API_KEY` в `<проект>/.env.proto`)
-- `client/` — `daemon.rs` (подключение к свежему демону), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH-туннель), `moves.rs` (перенос сессии между нодами)
+- `store.rs` — assignment files, index, recents; `project.rs` — project snapshot for clients
+- `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
+- `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`)
+- `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `opencode`, `live`); `extract.rs` — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
+- `activity/` — Claude and `agy` transcripts by turns and notable steps (Activity tab); `summary.rs` — Haiku session summaries
+- `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
+- `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`), `next.rs` (pure transition
+  function), `trust.rs` (command trust), `metrics.rs`
+- `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `actions` (merge, CI log), `target`
+- `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
+- `feed.rs` — Claude headless session feed: stream-json lines → `Item` (messages, tool calls, permission questions, end of turn); single function for live stream and re-read log
+- `linear.rs` — Linear issue status from artifact links (key — `LINEAR_API_KEY` in `<project>/.env.proto`)
+- `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes)
 
 **daemon** (`crates/daemon/src/`)
-- `server.rs` — коннекты и запросы; `server/dispatch.rs` — разбор управляющего запроса по доменам (сессии, fs, задания, проекты, GitHub/Linear, конвейеры, перенос): каждый обработчик отвечает на свои варианты `Request` и возвращает чужие; `fs.rs` — файловые хелперы файлового браузера и выбора проекта (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — реестр сессий (порядок локов в doc-комментарии `Registry`, для локов `Session` проверяется в debug через `lock_order.rs`); `turn.rs` — занят / idle / ждёт: единственный владелец состояния, `SessionInfo` — его проекция; `hooks.rs` — JSON хуков агента → события `turn.rs`
-- `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, метрики)
-- `assignments.rs` — единственный писатель файлов заданий; `pipelines.rs` — движок конвейеров; `moves.rs` — перенос сессии (пакет, распаковка); `summarizer.rs` — очередь резюме сессий
-- `hub.rs` — fanout подписчикам; `log.rs` — ротируемый лог; `screen.rs` — зеркало экрана; `pty.rs` (PTY или pipes headless-сессии)
+- `server.rs` — connections and requests; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events
+- `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, metrics)
+- `assignments.rs` — sole writer of assignment files; `pipelines.rs` — pipeline engine; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
+- `hub.rs` — subscriber fanout; `log.rs` — rotating log; `screen.rs` — screen mirror; `pty.rs` (PTY or headless session pipes)
 
 **ui** (`crates/ui/src/`)
-- `main.rs`, `app/` — `App::handle` по доменам (`sessions` + `sessions/` (`moving` — перенос на другую ноду, `spawn` — создание, adopt, ensure), `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` + `handlers/` (`node`, `new_session`, `projects`, `dialog`) — `FleetMsg` по диалогам, `queries`, `new_project`), `files` + `files/` (`state`, `handler` — `FilesMsg`, `helpers`, `editor` + `editor/` (`tabs`, `load`, `edit`, `disk`, `view` — обработчики `EditorMsg` по областям) — вкладки редактора, preview-вкладки, автообновление и Markdown-превью, `diff` — построчный diff конфликтов и Git, `lsp` — опциональные локальные LSP-серверы, `validate` — live-диагностика JSON/JSONC/TOML/YAML и форматирование, `tests`), `keys` (`KeysUi` — таблица клавиш, перенастройка, зажатые модификаторы) + `keys/dispatch` (нажатие → действие), `launch` (`LaunchUi` — агент и настройки запуска), `panes`, `term` + `term/` (`feed_compose`, `feed_control`, `feed_cards` — сообщения ленты; `clipboard`, `requests`), `subscription`, `ui_state` …)
-- `views/` — экраны (`home`, `project` + `project/runs` (прогоны в таблице сессий), `rail`, `files` + `files/` (`chrome`, `listing`, `menu`, `search`), `files_editor` + `files_editor/` (`tabs`, `toolbar`, `body`, `status`), `inspector/`, `prs`, `run`, `queue` + `queue/state` (`QueueMsg`, `QueueUi`, обработчик), `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — данные → view-модели (без iced)
-- `files_model.rs` — чистая модель файлового браузера (без iced): LRU-кэш каталогов, генерации загрузки, сортировка/фильтр, мультивыбор, плоское дерево, цепочка Miller-колонок и утилиты определения синтаксиса / бинарников / относительных путей Markdown
-- `diff_model.rs` — чистая модель diff (без iced): unified/split-паринг, word-level emphasis, парсинг `git diff` и вычисление diff строк (переиспользуется в headless feed и редакторе файлов)
-- `components/` — библиотека B4 (StateMark, SessionRow, PrRow, PipelineGraph, `diff` — общий рендер Unified/Split diff с подсветкой синтаксиса и word-level emphasis, `markdown` + `markdown/` (`highlight`, `parse`, `render`) — GFM-рендер с таблицами, интерактивными чекбоксами, outline, diff-блоками, SVG-картинками и подсветкой `syntect`/`two-face`, primitives, text — подписи, `fit`, `count` «N file/files»)
-- `theme.rs` — токены дизайн-системы; `model.rs` — модель состояний B4; `keys_table.rs` + `keys_table/` (`action` — действия и контексты, `chord` — аккорды, `keymap` — активная таблица и конфиг) — таблица клавиш
-- `daemon.rs` — единственное место, где UI открывает коннект к демону (`Daemon::for_node`)
-- `termw.rs` + `termw/` (`metrics`, `shared`, `widget`, `gpu` + `gpu/` (`encode`, `atlas`, `pipeline`), `frame`, `boxdraw`, `input`, `color`, `prof`), `termworker.rs` — терминал; `workspace.rs` + `workspace/` (`ops` — открыть/переместить/закрыть/раскладка, `persist` — ui.json) — вкладки × панели; `strip.rs` — геометрия ленты вкладок (ширина имён, пиксельная прокрутка при переполнении); `app/windows.rs` — окна ОС (главное и окна групп, `iced::daemon`); `arrange.rs` — команды раскладки групп (пресеты, ровные размеры, фокус и перенос вкладки)
-- `views/feed/` (`mod`, `items` — сообщения, `tool`, `permission` — карточки вопросов, `explore`, `init` — модели и команды из `initialize`, `composer` — строка ввода, `diff`, `highlight`, `markdown`) — лента headless-сессии Claude вместо терминала: сообщения, tool-вызовы с диффом, карточки разрешений (Allow / Always / Deny → `AnswerPermission`), строка ввода, Stop хода (`interrupt` через `Control`); данные — `TermShared::feed` (`core::feed`) из того же потока вывода
-- `app/pr_viewer.rs` + `app/pr_viewer/` (`browse`, `review`, `agent`), `views/pr_viewer.rs` + `views/pr_viewer/` (`chrome`, `overview`, `files`, `checks`, `commits`) — встроенный PR Viewer: вкладка `:pr:<owner>/<repo>#<n>` в `Workspace` (diff, обсуждение, CI, действия ревью); спецификация — `components/pr-viewer.md`
-- `modal.rs` + `modal/` (`session`, `project`, `launch`) — модалки: тела по экранам, ящик роли и запуск сессии
-- `persist.rs` — `ui.json`; `ids.rs` — типизированные ключи `NodeId`/`ProjectKey`/`SessionKey`
-- `examples/b4/` — галерея компонентов
+- `main.rs`, `app/` — `App::handle` by domain (`sessions` + `sessions/` (`moving` — move to another node, `spawn` — create, adopt, ensure), `nav`, `prs`, `runs`, `roles`, `fleet` + `fleet/` (`state`, `handlers` + `handlers/` (`node`, `new_session`, `projects`, `dialog`) — `FleetMsg` by dialog, `queries`, `new_project`), `files` + `files/` (`state`, `handler` — `FilesMsg`, `helpers`, `editor` + `editor/` (`tabs`, `load`, `edit`, `disk`, `view` — `EditorMsg` handlers by area) — editor tabs, preview tabs, auto-reload and Markdown preview, `diff` — line-by-line conflict and Git diff, `lsp` — optional local LSP servers, `validate` — live JSON/JSONC/TOML/YAML diagnostics and formatting, `tests`), `keys` (`KeysUi` — key table, rebinding, held modifiers) + `keys/dispatch` (keypress → action), `launch` (`LaunchUi` — agent and launch settings), `panes`, `term` + `term/` (`feed_compose`, `feed_control`, `feed_cards` — feed messages; `clipboard`, `requests`), `subscription`, `ui_state` …)
+- `views/` — screens (`home`, `project` + `project/runs` (runs in the sessions table), `rail`, `files` + `files/` (`chrome`, `listing`, `menu`, `search`), `files_editor` + `files_editor/` (`tabs`, `toolbar`, `body`, `status`), `inspector/`, `prs`, `run`, `queue` + `queue/state` (`QueueMsg`, `QueueUi`, handler), `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — data → view models (no iced)
+- `files_model.rs` — pure file browser model (no iced): LRU directory cache, load generations, sort/filter, multi-select, flat tree, Miller-column chain, and syntax / binary / relative Markdown path utilities
+- `diff_model.rs` — pure diff model (no iced): unified/split pairing, word-level emphasis, `git diff` parsing, and line diff computation (reused by headless feed and file editor)
+- `components/` — B4 library (StateMark, SessionRow, PrRow, PipelineGraph, `diff` — shared Unified/Split diff renderer with syntax highlighting and word-level emphasis, `markdown` + `markdown/` (`highlight`, `parse`, `render`) — GFM renderer with tables, interactive checkboxes, outline, diff blocks, SVG images, and `syntect`/`two-face` highlighting, primitives, text — labels, `fit`, `count` "N file/files")
+- `theme.rs` — design-system tokens; `model.rs` — B4 state model; `keys_table.rs` + `keys_table/` (`action` — actions and contexts, `chord` — chords, `keymap` — active table and config) — key table
+- `daemon.rs` — the only place where UI opens a connection to the daemon (`Daemon::for_node`)
+- `termw.rs` + `termw/` (`metrics`, `shared`, `widget`, `gpu` + `gpu/` (`encode`, `atlas`, `pipeline`), `frame`, `boxdraw`, `input`, `color`, `prof`), `termworker.rs` — terminal; `workspace.rs` + `workspace/` (`ops` — open/move/close/layout, `persist` — ui.json) — tabs × panes; `strip.rs` — tab strip geometry (name widths, pixel scrolling on overflow); `app/windows.rs` — OS windows (main and group windows, `iced::daemon`); `arrange.rs` — group layout commands (presets, equal sizes, focus, and moving tabs)
+- `views/feed/` (`mod`, `items` — messages, `tool`, `permission` — question cards, `explore`, `init` — models and commands from `initialize`, `composer` — input bar, `diff`, `highlight`, `markdown`) — Claude headless session feed instead of a terminal: messages, tool calls with diffs, permission cards (Allow / Always / Deny → `AnswerPermission`), input bar, turn Stop (`interrupt` via `Control`); data comes from `TermShared::feed` (`core::feed`) over the same output stream
+- `app/pr_viewer.rs` + `app/pr_viewer/` (`browse`, `review`, `agent`), `views/pr_viewer.rs` + `views/pr_viewer/` (`chrome`, `overview`, `files`, `checks`, `commits`) — built-in PR Viewer: tab `:pr:<owner>/<repo>#<n>` in `Workspace` (diff, discussion, CI, review actions); spec — `components/pr-viewer.md`
+- `modal.rs` + `modal/` (`session`, `project`, `launch`) — modals: bodies per screen, role drawer, and session launch
+- `persist.rs` — `ui.json`; `ids.rs` — typed keys `NodeId`/`ProjectKey`/`SessionKey`
+- `examples/b4/` — component gallery
 
-**Тесты**: `crates/*/tests/`; инварианты изоляции — `crates/daemon/tests/inv_*.rs`; фикстуры — `crates/core/tests/fixtures`.
+**Tests**: `crates/*/tests/`; isolation invariants — `crates/daemon/tests/inv_*.rs`; fixtures — `crates/core/tests/fixtures`.
 
-## Документы по темам
+## Docs by Topic
 
-| Тема | Документ |
+| Topic | Doc |
 |---|---|
-| Установка и быстрый старт (англ. / рус.) | `../README.md`, `../README.ru.md` |
-| Видение, принципы, спецификация, форматы данных, milestones | `PLAN.md` |
-| Правила разработки (сводно) | `ARCHITECTURE.md` |
-| Фабрика (план) | `FACTORY.md` |
-| Протокол, демон, core, CLI | `components/{protocol,daemon,core,cli}.md` |
-| UI: устройство кода | `components/ui.md` |
-| UI: экраны и ТЗ | `ui/SPEC.md` |
-| UI: дизайн-система (обязательна для кода) | `ui/SYSTEM.md`, эталон `ui/mockup/b4.html` |
-| UI: правила iced, решения редизайна | `ui/REDESIGN.md` |
-| Терминал и его GPU-рендер | `components/terminal.md`, `components/terminal-render.md` |
-| Клавиши | `components/keys.md` |
-| Удалённые ноды (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
-| macOS, крейт `sys` | `components/macos.md` |
+| Installation and quick start | `../README.md` |
+| Vision, principles, specification, data formats, milestones | `PLAN.md` |
+| Development rules (summary) | `ARCHITECTURE.md` |
+| Factory (plan) | `FACTORY.md` |
+| Protocol, daemon, core, CLI | `components/{protocol,daemon,core,cli}.md` |
+| UI: code architecture | `components/ui.md` |
+| UI: screens and spec | `ui/SPEC.md` |
+| UI: design system (mandatory for code) | `ui/SYSTEM.md`, reference `ui/mockup/b4.html` |
+| UI: iced rules, redesign decisions | `ui/REDESIGN.md` |
+| Terminal and its GPU renderer | `components/terminal.md`, `components/terminal-render.md` |
+| Keys | `components/keys.md` |
+| Remote nodes (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
+| macOS, `sys` crate | `components/macos.md` |
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
-| Конвейеры | `components/pipeline.md` |
-| Верификация, оркестрация (планы) | `components/verification.md`, `components/orchestration.md` |
-| Исследования | `research/` (сигналы, права, структурный вывод, рендер, `research/code-factory.md` — фабрика кода и мультиагентные воркфлоу) |
+| Pipelines | `components/pipeline.md` |
+| Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
+| Research | `research/` (signals, permissions, structured output, renderer, `research/code-factory.md` — code factory and multi-agent workflows) |
 
-## Команды
+## Commands
 
 ```sh
-./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, сборка без sqlite, тяжёлые инварианты
-cargo test --workspace               # быстрый прогон (тяжёлые инварианты #[ignore])
-./scripts/ci-linux.sh                # те же шаги на Linux в Docker (с мака)
-scripts/ui-shots.sh --out /tmp/a     # скриншоты экранов; --compare /tmp/a — дифф пикселей
-./scripts/install.sh                 # release-сборка и установка
-cargo deny check                     # лицензии, advisories, дубли версий, источники (deny.toml; нужна сеть)
+./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, build without sqlite, heavy invariants
+cargo test --workspace               # quick run (heavy invariants #[ignore])
+./scripts/ci-linux.sh                # same steps on Linux in Docker (from macOS)
+scripts/ui-shots.sh --out /tmp/a     # screen screenshots; --compare /tmp/a — pixel diff
+./scripts/install.sh                 # release build and install
+cargo deny check                     # licenses, advisories, duplicate versions, sources (deny.toml; needs network)
 ```
 
-`cargo deny check` не входит в CI: проверка advisories тянет базу RustSec из сети, и новое advisory
-роняет сборку без изменений в коде. Запускать вручную (`cargo install cargo-deny --locked`).
+`cargo deny check` is not part of CI: advisory checks pull the RustSec database from the network, and a new advisory
+breaks the build without code changes. Run manually (`cargo install cargo-deny --locked`).
 
-GitHub Actions (`.github/workflows/ci.yml`) запускает `fmt`, `clippy --all-targets`, `cargo test --workspace`, а также clippy `protoagent-core --no-default-features` и `cargo test -p protoagent-cli` (сборка без `sqlite`) на Linux и macOS.
+GitHub Actions (`.github/workflows/ci.yml`) runs `fmt`, `clippy --all-targets`, `cargo test --workspace`, as well as clippy `protoagent-core --no-default-features` and `cargo test -p protoagent-cli` (build without `sqlite`) on Linux and macOS.

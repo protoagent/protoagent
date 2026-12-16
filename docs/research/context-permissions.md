@@ -1,64 +1,64 @@
-# Ресерч: контекст проекта при вводе и разрешения только на выбранное (2026-11-13)
+# Research: Project Context on Input and Scoped Permissions for Selected Items (2026-11-13)
 
-Откуда: желание, чтобы при вводе (запуск сессии, задача конвейера, промпт роли) подсказывались
-доступные роли и команды проекта, а выбор сразу давал разрешение — и только на него. Проверено
-пробными запусками `claude -p` на Claude Code 2.1.310 (Haiku, ~$0.03), в пробной папке с
-`.claude/commands`, `.claude/skills`, `.claude/agents`. Помечено **[проверено]** — видели в
-запуске; **[гипотеза]** — надо проверить. Связано с `research/structured-output.md` §2 (headless).
+Origin: wanting the input bar (session launch, pipeline task, role prompt) to autocomplete
+available project roles and commands, and having a selection immediately grant permission — and only for that item. Verified
+with test runs of `claude -p` on Claude Code 2.1.310 (Haiku, ~$0.03), in a test folder with
+`.claude/commands`, `.claude/skills`, `.claude/agents`. Marked **[verified]** — observed in a
+run; **[hypothesis]** — needs verification. Related to `research/structured-output.md` §2 (headless).
 
-## 1. Откуда брать контекст
+## 1. Where to Get Context
 
-| Что | Источник | Статус |
+| What | Source | Status |
 |---|---|---|
-| Роли protoagent | `roles.json`, уже в снимке проекта от демона (`core/src/roles.rs`) | есть в коде |
-| Slash-команды, скиллы, агенты, инструменты, MCP | `system/init` headless-запуска в папке проекта | **[проверено]** |
-| Описания для подсказки | шапки файлов: `.claude/commands/*.md` (`description`), `.claude/skills/*/SKILL.md`, `.claude/agents/*.md` — в проекте и `~/.claude` | в `init` только имена |
+| protoagent roles | `roles.json`, already in the daemon's project snapshot (`core/src/roles.rs`) | in code |
+| Slash commands, skills, agents, tools, MCP | `system/init` of a headless run in the project folder | **[verified]** |
+| Descriptions for autocomplete | file frontmatter: `.claude/commands/*.md` (`description`), `.claude/skills/*/SKILL.md`, `.claude/agents/*.md` — in project and `~/.claude` | `init` only has names |
 
-Бесплатный запрос контекста:
+Free context query:
 
 ```sh
-claude -p "/cost" --output-format stream-json --verbose   # в папке проекта
+claude -p "/cost" --output-format stream-json --verbose   # in the project folder
 ```
 
-- `init` приходит только после первого сообщения: процесс со `--input-format stream-json` без
-  сообщения висит. **[проверено]**
-- `/cost` модель не вызывает: `total_cost_usd: 0`, `num_turns: 0`, `duration_api_ms: 0`. ~0,9 с,
-  `init` ~5 КБ. **[проверено]**
-- `init` полон: `slash_commands` (проект, пользователь, плагины, встроенные — 80 в пробе),
-  `skills`, `agents` (встроенные и свои, напр. `reviewer` из `.claude/agents`), `tools`,
-  `mcp_servers`; интерактивные встроенные команды отдельно — `terminal_slash_commands`
-  (`doctor`, `color`, `focus`, `reload-plugins`). **[проверено]**
-- Встроенных интерактивных команд в списке нет совсем: `/login`, `/resume`, `/permissions`,
+- `init` arrives only after the first message: a process with `--input-format stream-json` and no
+  message hangs. **[verified]**
+- `/cost` does not invoke the model: `total_cost_usd: 0`, `num_turns: 0`, `duration_api_ms: 0`. ~0.9 s,
+  `init` ~5 KB. **[verified]**
+- `init` is complete: `slash_commands` (project, user, plugins, built-in — 80 in the test),
+  `skills`, `agents` (built-in and custom, e.g., `reviewer` from `.claude/agents`), `tools`,
+  `mcp_servers`; interactive built-in commands separately — `terminal_slash_commands`
+  (`doctor`, `color`, `focus`, `reload-plugins`). **[verified]**
+- Interactive-only built-in commands are absent from the list altogether: `/login`, `/resume`, `/permissions`,
   `/hooks`, `/memory`, `/status`, `/help`, `/plan`, `/rewind`, `/export`, `/add-dir`, `/ide`.
-  Их заменяют флаги запуска: `--model`, `--allowedTools`/`--permission-mode`, `--add-dir`,
-  `--resume`, `--permission-mode plan`. **[проверено]**
+  They are replaced by launch flags: `--model`, `--allowedTools`/`--permission-mode`, `--add-dir`,
+  `--resume`, `--permission-mode plan`. **[verified]**
 
-Для protoagent: демон делает этот запрос в папке проекта, кэширует и обновляет при изменении
-файлов в `.claude/` (проект и `~/.claude`); UI получает список вместе с ролями.
+For protoagent: the daemon runs this query in the project folder, caches it, and refreshes when
+files in `.claude/` change (project and `~/.claude`); the UI receives the list alongside roles.
 
-## 2. Slash-команды без интерфейса
+## 2. Non-Interactive Slash Commands
 
-| Команды | Работают в `-p` | Проба |
+| Commands | Work in `-p` | Test |
 |---|---|---|
-| Свои (`.claude/commands/*.md`) | да, с аргументами | `/magic 42` → `MAGIC-42` **[проверено]** |
-| Скиллы | да | `/greet` → ответ скилла **[проверено]** |
-| Встроенные без интерфейса | да | `/cost` ответил; в списке `/compact`, `/clear`, `/init`, `/model`, `/effort`, `/context`, `/usage`, `/mcp`, `/config` |
-| Встроенные интерактивные | нет | см. выше |
+| Custom (`.claude/commands/*.md`) | yes, with arguments | `/magic 42` → `MAGIC-42` **[verified]** |
+| Skills | yes | `/greet` → skill response **[verified]** |
+| Non-interactive built-ins | yes | `/cost` answered; list includes `/compact`, `/clear`, `/init`, `/model`, `/effort`, `/context`, `/usage`, `/mcp`, `/config` |
+| Interactive built-ins | no | see above |
 
-Промпт и есть команда: `claude -p "/code-review high"`; в конвейере — поле `prompt` шага.
+The prompt itself is the command: `claude -p "/code-review high"`; in a pipeline — the step's `prompt` field.
 
-## 3. Разрешение только на выбранное
+## 3. Permission Only for What Was Selected
 
-Сессия запускается с `--permission-mode dontAsk`: всё, что не разрешено заранее, отклоняется без
-вопроса. Разрешения выдаются точечно:
+The session launches with `--permission-mode dontAsk`: anything not pre-authorized is rejected without
+prompting. Permissions are granted narrowly:
 
-| Выбрано | Чем выдаётся | Проба |
+| Selected | How It Is Granted | Test |
 |---|---|---|
-| Slash-команда | `allowed-tools:` в шапке | `/when` с `allowed-tools: Bash(python3:*)` → `42`; без поля → отказ; та же просьба текстом → отказ **[проверено]** |
-| Скилл | `allowed-tools:` в `SKILL.md` | `/calc` → `42`; `/calc-bare` → отказ **[проверено]** |
-| Роль protoagent | `--allowedTools` в args роли | механизм уже есть: так шаг конвейера получает `Bash(protoagent handoff:*)` |
+| Slash command | `allowed-tools:` in frontmatter | `/when` with `allowed-tools: Bash(python3:*)` → `42`; without the field → denied; same request in plain text → denied **[verified]** |
+| Skill | `allowed-tools:` in `SKILL.md` | `/calc` → `42`; `/calc-bare` → denied **[verified]** |
+| protoagent role | `--allowedTools` in role args | mechanism already exists: that's how a pipeline step gets `Bash(protoagent handoff:*)` |
 
-Пример шапки команды:
+Example command frontmatter:
 
 ```markdown
 ---
@@ -68,40 +68,40 @@ allowed-tools: Bash(python3:*)
 Run exactly `python3 -c "print(41+1)"` with Bash and reply with its output only.
 ```
 
-Оговорки:
-- Сам вызов скилла (`Skill`) разрешения не требует: модель может вызвать любой скилл, а то, что
-  внутри требует разрешения, ограничено его `allowed-tools`. **[проверено]**
-- Команды только на чтение (`date`) Claude разрешает сам даже в `dontAsk`. **[проверено]**
-- Команда без `allowed-tools` в `dontAsk` не сделает ничего, что требует разрешения: поле нужно
-  прописать у используемых команд (у ролей проекта — `/issue-loop`, `/pr-merger`, …).
-- Составная команда (`a && b | c`) проверяется по частям: разрешённой должна быть каждая (отказ
-  `subcommandResults` в эксперименте с headless-шагом). **[проверено]**
-- Разрешение команды действует только на её ход: в той же сессии (`--input-format stream-json`)
-  `/when` выполнил `python3`, а следующая просьба запустить `python3` текстом получила отказ.
-  **[проверено]**
-- `--disallowedTools=Skill(greet)` запрещает скилл **модели** (отказ `Skill`), правило на другой
-  скилл ему не мешает; набранный человеком `/greet` всё равно выполняется; скилл остаётся в
-  списке `init`. То есть так ограничивают самостоятельные вызовы модели, а не человека.
-  **[проверено]**
-- Ловушка: `--allowedTools` вариативный и съедает позиционный промпт — писать `--allowedTools=…`
-  или ставить промпт до флагов (так делает `cmd_suffix`). **[проверено]**
+Caveats:
+- Invoking a skill (`Skill`) itself requires no permission: the model can invoke any skill, while what
+  requires permission inside is bounded by its `allowed-tools`. **[verified]**
+- Read-only commands (`date`) are allowed by Claude itself even in `dontAsk`. **[verified]**
+- A command without `allowed-tools` in `dontAsk` cannot do anything requiring permission: the field must
+  be set on the commands used (for project roles — `/issue-loop`, `/pr-merger`, …).
+- A compound command (`a && b | c`) is checked piece by piece: every subcommand must be allowed (rejection
+  `subcommandResults` in the headless-step experiment). **[verified]**
+- A command's permission applies only to its turn: in the same session (`--input-format stream-json`),
+  `/when` ran `python3`, while a subsequent plain-text request to run `python3` was denied.
+  **[verified]**
+- `--disallowedTools=Skill(greet)` forbids the skill **to the model** (`Skill` denied), while a rule for another
+  skill does not affect it; a human-typed `/greet` still runs; the skill remains in the
+  `init` list. So this restricts autonomous model calls, not human invocations.
+  **[verified]**
+- Gotcha: `--allowedTools` is variadic and eats a positional prompt — write `--allowedTools=…`
+  or place the prompt before flags (which is what `cmd_suffix` does). **[verified]**
 
-Другие инструменты разрешений, по строгости: `.claude/settings.json` проекта
-(`permissions.allow`/`deny`, действует и без интерфейса, хранится в репозитории);
+Other permission tools, in order of strictness: project `.claude/settings.json`
+(`permissions.allow`/`deny`, works headlessly as well, stored in the repo);
 `--permission-mode` (`acceptEdits`, `dontAsk`, `plan`, `auto`, `manual`, `bypassPermissions` —
-из `--help`; в `auto` обычная команда — `python3 -c` — прошла без вопроса, а `rm -rf <папка>/*`
-остановила встроенная проверка безопасности `safetyCheck`, та же, что срабатывает и в
-`bypassPermissions`, — она не особенность `auto` **[проверено]**); `--permission-prompts host` с `--permission-prompt-tool` —
-вопрос уходит своему обработчику (будущий мост к гейту protoagent).
+from `--help`; in `auto` a normal command — `python3 -c` — passed without prompting, while `rm -rf <dir>/*`
+was stopped by the built-in `safetyCheck`, the same one that triggers in
+`bypassPermissions` — it is not specific to `auto` **[verified]**); `--permission-prompts host` with `--permission-prompt-tool` —
+the prompt goes to a custom handler (future bridge to protoagent's gate).
 
-## 4. Как это ложится на protoagent
+## 4. How This Maps to protoagent
 
-1. **Контекст:** демон отдаёт по проекту роли и `init` (команды, скиллы, агенты) с описаниями из
-   шапок; кэш по проекту, обновление при изменении `.claude/`.
-2. **Ввод:** в поле ввода на `/` — команды и скиллы с описаниями, на `@` — роли и агенты; выбор
-   вставляет `/команда аргументы` (живая сессия — в PTY, headless — в промпт).
-3. **Разрешения:** такие сессии получают `--permission-mode dontAsk`; разрешают только шапки
-   выбранных команд и скиллов и args роли.
+1. **Context:** the daemon serves per-project roles and `init` (commands, skills, agents) with descriptions from
+   frontmatter; cached per project, refreshed when `.claude/` changes.
+2. **Input:** in the input bar, `/` shows commands and skills with descriptions, `@` shows roles and agents; selection
+   inserts `/command args` (live session — into PTY, headless — into prompt).
+3. **Permissions:** such sessions get `--permission-mode dontAsk`; only the frontmatter of
+   selected commands and skills and the role's args grant permissions.
 
-Порядок: сначала запрос контекста у демона с кэшем, потом подсказка в поле ввода, потом
-`dontAsk` для сессий.
+Order: first the cached context query in the daemon, then autocomplete in the input bar, then
+`dontAsk` for sessions.
