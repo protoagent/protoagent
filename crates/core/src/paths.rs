@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent` (resolved in `protocol::client::home`,
+/// protoagent home: `PROTOAGENT_HOME` or `~/.protoagent` (resolved in `protocol::client::home`,
 /// which the client side needs without core). Binaries call it once at startup.
 pub fn home() -> PathBuf {
     protoagent_protocol::client::home()
@@ -30,7 +30,7 @@ pub fn logs_dir(home: &Path) -> PathBuf {
     home.join("logs")
 }
 
-/// Все файлы истории вывода сессии: активный лог, ротированные сегменты, старый `.deleted`,
+/// All output history files for a session: active log, rotated segments, old `.deleted`,
 /// the `.dropped` byte count of deleted segments.
 pub fn session_logs(logs: &Path, id: &str) -> Vec<PathBuf> {
     let mut v = vec![
@@ -135,12 +135,12 @@ pub fn agy_transcript_path(id: &str) -> PathBuf {
         .join("transcript.jsonl")
 }
 
-/// Атомарная запись файла (tmp + rename).
+/// Atomic file write (tmp + rename).
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // уникальный tmp: параллельные писатели одного файла не мешают друг другу
+    // unique tmp: concurrent writers to the same file do not interfere with each other
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();

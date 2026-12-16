@@ -1,21 +1,21 @@
-//! Бюджеты ресурсов (4.5.2): парсинг размеров, детект режима, обёртка запуска.
+//! Resource budgets (4.5.2): size parsing, mode detection, launch wrapper.
 
 use crate::profiles::Budgets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetMode {
-    /// systemd-run --user --scope доступен — полноценные cgroup-бюджеты.
+    /// `systemd-run --user --scope` is available — full cgroup budgets.
     Cgroup,
-    /// Fallback: prlimit (только pids).
+    /// Fallback: prlimit (pids only).
     Prlimit,
-    /// Ничего недоступно — лимиты не применяются (учёт по sid остаётся).
+    /// Nothing available — no limits applied (session tracking by sid remains).
     None,
 }
 
 pub fn detect_mode() -> BudgetMode {
     static MODE: std::sync::OnceLock<BudgetMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        // cgroup: контроллеры memory+pids в нашем виде и systemd-run на месте
+        // cgroup: memory+pids controllers available in our view and systemd-run present
         let ctl = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
         let has_memory = ctl.split_whitespace().any(|c| c == "memory");
         let has_pids = ctl.split_whitespace().any(|c| c == "pids");
@@ -47,7 +47,7 @@ fn which(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// "2G" | "512M" | "1024K" | "none" → байты (None = без лимита).
+/// "2G" | "512M" | "1024K" | "none" -> bytes (None = unlimited).
 pub fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim().to_uppercase();
     if s == "NONE" || s.is_empty() {
@@ -65,7 +65,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
     num.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
-/// Обёртка командной строки под бюджет (для sh -c).
+/// Command-line wrapper for budget enforcement (for `sh -c`).
 pub fn wrap_command(cmd: &str, budgets: &Budgets) -> String {
     match detect_mode() {
         BudgetMode::Cgroup => {
@@ -82,7 +82,7 @@ pub fn wrap_command(cmd: &str, budgets: &Budgets) -> String {
             if let Some(pids) = budgets.pids_max {
                 props.push(format!("-p PIDsMax={pids}"));
             }
-            // scope и без лимитов: своя cgroup — точный учёт ресурсов сессии
+            // scope even without limits: own cgroup gives accurate session resource accounting
             format!(
                 "systemd-run --user --scope -q {} sh -c {}",
                 props.join(" "),

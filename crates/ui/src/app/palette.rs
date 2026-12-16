@@ -60,7 +60,7 @@ impl App {
         let mut items = Vec::new();
         let general = data::general_path();
 
-        // Attention: failed/oom-killed — первыми
+        // Attention: failed/oom-killed first
         self.palette_attention(&mut items);
         self.palette_screens(&mut items);
         let here = self
@@ -68,9 +68,9 @@ impl App {
             .unwrap_or_else(|| ProjectKey::local(general.clone()));
         self.palette_new_terminals(&mut items, &here);
         self.palette_actions(&mut items);
-        // все сессии загруженных проектов → терминал
+        // all sessions of loaded projects → terminal
         self.palette_sessions(&mut items);
-        // разговоры агентов текущего проекта, ещё без задания
+        // agent conversations in the current project without an assignment yet
         self.palette_earlier(&mut items, &here);
         // open editor tabs and cached files in the current browser directory (Quick Open)
         self.palette_files(&mut items);
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(app.palette.sel, 1);
         let _ = app.update(Msg::Palette(PaletteMsg::Move(100)));
         let n = app.palette.shown.len();
-        assert_eq!(app.palette.sel, n - 1, "не выходит за список");
+        assert_eq!(app.palette.sel, n - 1, "stays within the list");
         let _ = app.update(Msg::Palette(PaletteMsg::Close));
         assert!(!app.palette.open);
     }

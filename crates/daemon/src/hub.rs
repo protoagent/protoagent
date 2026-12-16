@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Событие подписчику (attach-клиенту).
+/// Event sent to a subscriber (attach client).
 #[derive(Debug, Clone)]
 pub enum HubEvent {
     /// one buffer per PTY read, shared by every subscriber
@@ -15,8 +15,8 @@ pub enum HubEvent {
     Size(u16, u16),
 }
 
-/// Развёртка вывода сессии подписчикам с политикой drop+gap (4.5.3):
-/// продюсер никогда не ждёт; отставший клиент получает Gap.
+/// Fans out session output to subscribers with a drop+gap policy (4.5.3):
+/// the producer never blocks; a lagging client receives Gap.
 #[derive(Default)]
 pub struct Hub {
     subs: Mutex<HashMap<u64, Sub>>,

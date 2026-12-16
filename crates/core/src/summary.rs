@@ -26,11 +26,12 @@ const DIGEST_MAX: usize = 30_000;
 
 /// Checked on the owner's sessions (`research/context-permissions.md` era): without the last
 /// sentence the model invented PR states the feed does not have.
-const PROMPT: &str = "Ниже лента одной сессии агента-программиста: ходы по порядку, у каждого \
-промпт пользователя, заметные шаги и первая строка ответа агента. Напиши резюме по-русски: \
-одно-два коротких предложения, всего не длиннее 150 символов — о чём сессия и на чём \
-остановились сейчас. Утверждай только то, что прямо есть в ленте: статус PR (слит или нет) \
-называй, только если он там написан. Без вступлений, без markdown, без номеров коммитов.\n\n";
+const PROMPT: &str =
+    "Below is the activity feed of a single coding-agent session: turns in order, each \
+with the user prompt, notable steps, and the first line of the agent's answer. Write a summary \
+in English: one or two short sentences, no longer than 150 characters total — what the session is \
+about and where it currently stands. State only what is directly in the feed: only mention PR \
+status (merged or not) if it is written there. No preamble, no markdown, no commit hashes.\n\n";
 
 /// A summary as stored in `<id>.summary.json` and sent in the project snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -97,9 +98,9 @@ pub fn digest(a: &Activity) -> String {
     let mut out = Vec::new();
     for t in &a.turns {
         let who = match t.from {
-            Origin::Person => "Пользователь",
-            Origin::Command => "Команда",
-            Origin::Task => "Фоновая задача",
+            Origin::Person => "User",
+            Origin::Command => "Command",
+            Origin::Task => "Background task",
         };
         out.push(format!(
             "[{}] {who}: {}",
@@ -119,23 +120,23 @@ pub fn digest(a: &Activity) -> String {
                 Step::Ask {
                     question, answer, ..
                 } => out.push(format!(
-                    "  Вопрос: {question} → {}",
-                    answer.as_deref().unwrap_or("ждёт ответа")
+                    "  Question: {question} → {}",
+                    answer.as_deref().unwrap_or("awaiting answer")
                 )),
                 Step::Command {
                     text, failed: true, ..
-                } => out.push(format!("  Упала команда: {text}")),
-                Step::Agent { text } => out.push(format!("  Субагент: {text}")),
-                Step::Denied { text, .. } => out.push(format!("  Отказ: {text}")),
-                Step::Interrupted => out.push("  Остановлено пользователем".into()),
+                } => out.push(format!("  Command failed: {text}")),
+                Step::Agent { text } => out.push(format!("  Subagent: {text}")),
+                Step::Denied { text, .. } => out.push(format!("  Denied: {text}")),
+                Step::Interrupted => out.push("  Interrupted by user".into()),
                 _ => {}
             }
         }
         if !files.is_empty() {
-            out.push(format!("  Правки: {}", files.join(", ")));
+            out.push(format!("  Edits: {}", files.join(", ")));
         }
         if let Some(a) = &t.answer {
-            out.push(format!("  Ответ: {a}"));
+            out.push(format!("  Answer: {a}"));
         }
     }
     let text = out.join("\n");
@@ -346,7 +347,7 @@ mod tests {
         };
         assert_eq!(
             digest(&a),
-            "[11-15T10:20] Пользователь: fix it\n  PR #7 created\n  Правки: a.rs\n  Ответ: done"
+            "[11-15T10:20] User: fix it\n  PR #7 created\n  Edits: a.rs\n  Answer: done"
         );
     }
 
@@ -366,7 +367,7 @@ mod tests {
             "cut at a turn's start: {}",
             &d[..40]
         );
-        assert!(d.ends_with("промпт 1999\n  Ответ: ок"));
+        assert!(d.ends_with("промпт 1999\n  Answer: ок"));
     }
 
     #[test]

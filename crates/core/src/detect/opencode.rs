@@ -68,7 +68,7 @@ pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
         return Vec::new();
     };
     let _ = conn.execute_batch("PRAGMA busy_timeout=2000");
-    // дочерние (subagent) и архивные — не разговоры пользователя
+    // child (subagent) and archived sessions are not user conversations
     let q = "SELECT id, COALESCE(title, ''), time_updated FROM session \
              WHERE directory = ?1 AND parent_id IS NULL AND time_archived IS NULL";
     let Ok(mut stmt) = conn.prepare(q) else {

@@ -33,8 +33,8 @@ impl Session {
     /// PTY output → log, screen and subscribers; true if it rang the bell.
     /// Headless sessions carry NDJSON, not VT100 escapes, so they skip `Screen`.
     fn record_output(&self, data: &[u8]) -> bool {
-        // лог и broadcast под одним локом: attach читает
-        // хвост и подписывается атомарно — без дыр и дублей
+        // log and broadcast under the same lock: attach reads
+        // the tail and subscribes atomically — no gaps or duplicates
         let mut log = self.log.lock().unwrap();
         if self.headless {
             // the user's lines the agent does not echo go in before its next whole line
@@ -202,7 +202,7 @@ impl HeadlessStreamScanner {
 }
 
 impl Manager {
-    /// Reader: PTY → лог/hub/экстракция; EOF → финализация.
+    /// Reader: PTY → log/hub/extraction; EOF → finalization.
     pub(super) fn spawn_reader(
         &self,
         session: &Arc<Session>,
@@ -389,7 +389,7 @@ impl Manager {
                     .unwrap_or(-1);
                 let started = session.snapshot().started_at;
                 session.finalize(code);
-                reg.persist(); // stopped/failed не поднимаются при следующем старте
+                reg.persist(); // stopped/failed sessions are not resumed on the next start
                 let _ = protoagent_core::stats::append_run(
                     &session.stats_path,
                     &protoagent_core::stats::Run {

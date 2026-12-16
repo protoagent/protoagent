@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Профиль агента: как запустить, resume-ить, детектить session id.
-/// Данные, не код: встроенные claude/opencode — TOML в бинаре,
-/// переопределения — `~/.protoagent/agents.d/` и `<проект>/.protoagent/agents.d/`.
+/// Agent profile: how to launch, resume, and detect session id.
+/// Data, not code: built-in claude/opencode profiles are TOML in the binary,
+/// overrides live in `~/.protoagent/agents.d/` and `<project>/.protoagent/agents.d/`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Profile {
     pub name: String,
@@ -14,7 +14,7 @@ pub struct Profile {
     pub launch: String,
     #[serde(default)]
     pub resume: String,
-    /// продолжить чужой (живой) разговор копией с новым id; пусто — не умеет
+    /// fork another (live) conversation into a copy with a new id; empty = unsupported
     #[serde(default)]
     pub fork: String,
     #[serde(default)]
@@ -53,7 +53,7 @@ pub struct DetectCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Budgets {
-    /// "none" | "2G" | "512M" | bytes. none = режим наблюдения (учёт без лимита).
+    /// "none" | "2G" | "512M" | bytes. none = observe mode (accounting without limit).
     #[serde(default)]
     pub memory_max: Option<String>,
     #[serde(default)]
@@ -223,20 +223,20 @@ impl Profile {
         Ok(())
     }
 
-    /// Профиль сам назначает id новой сессии (`{session_id}` в launch) —
-    /// клиент генерирует UUID до запуска, детект не нужен.
+    /// Profile assigns the new session id itself (`{session_id}` in launch) —
+    /// the client generates a UUID before launch, no discovery needed.
     pub fn preassigned_id(&self) -> Option<String> {
         self.launch
             .contains("{session_id}")
             .then(crate::store::new_uuid)
     }
 
-    /// Запуск новой сессии; session_id нужен, если профиль его назначает.
+    /// Launch a new session; session_id is needed if the profile assigns it.
     pub fn launch_cmd(&self, session_id: &str) -> String {
         fill(&self.launch, session_id)
     }
 
-    /// Форк разговора `from` (новый id найдёт discovery). None — профиль не умеет.
+    /// Fork conversation `from` (discovery finds the new id). None = profile does not support it.
     pub fn fork_cmd(&self, from: &str) -> Option<String> {
         (!self.fork.is_empty() && !from.is_empty()).then(|| fill(&self.fork, from))
     }
@@ -249,7 +249,7 @@ impl Profile {
     }
 }
 
-/// session_id приходит из файлов/сокета — в `sh -c` только в кавычках.
+/// session_id comes from files/socket — must be quoted for `sh -c`.
 fn fill(template: &str, session_id: &str) -> String {
     template
         .replace("{session_id}", &crate::budgets::shell_quote(session_id))
@@ -314,8 +314,8 @@ pub fn expand_tilde(s: &str) -> String {
     s.to_string()
 }
 
-/// Загрузка профилей: builtin ← home agents.d ← project agents.d.
-/// Возвращает (профили, предупреждения по невалидным файлам).
+/// Load profiles: builtin <- home agents.d <- project agents.d.
+/// Returns (profiles, warnings for invalid files).
 pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Vec<String>) {
     let mut profiles: Vec<Profile> = Vec::new();
     let mut warnings = Vec::new();
@@ -330,7 +330,7 @@ pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Ve
     if let Some(d) = project_dir {
         let pd = d.join(".protoagent").join("agents.d");
         if pd != dirs[0] {
-            dirs.push(pd); // проект = $HOME: это и есть домашний слой
+            dirs.push(pd); // project == $HOME: that is already the home layer
         }
     }
     for (layer, dir) in dirs.into_iter().enumerate() {
@@ -351,8 +351,8 @@ pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Ve
                     continue;
                 }
             };
-            // проектный слой (чужой репозиторий) не может подменить команды
-            // известного профиля — только наложить budgets/extract или добавить новый
+            // project layer (an untrusted repo) cannot replace commands of a known
+            // profile — only overlay budgets/extract or add a new profile
             let name = toml::from_str::<toml::Value>(&content)
                 .ok()
                 .and_then(|v| v.get("name")?.as_str().map(String::from));
@@ -387,7 +387,7 @@ pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Ve
     (profiles, warnings)
 }
 
-/// Наложение проектного слоя на известный профиль: только безопасные поля.
+/// Project-layer overlay onto a known profile: safe fields only.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overlay {
@@ -416,7 +416,7 @@ impl Overlay {
     }
 }
 
-/// Бюджет в проектный слой (`agents.d/budget-<agent>.toml`) — «Apply» в UI.
+/// Write a budget into the project layer (`agents.d/budget-<agent>.toml`) — "Apply" in UI.
 pub fn write_project_budget(
     project_dir: &str,
     agent: &str,

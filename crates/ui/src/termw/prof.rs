@@ -1,4 +1,4 @@
-//! Замеры рендера: `PROTOAGENT_UI_PROF=1` → сводка в stderr раз в секунду.
+//! Render profiling: `PROTOAGENT_UI_PROF=1` → summary printed to stderr once per second.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -30,24 +30,24 @@ struct Win {
     max_gap_us: u64,
     key: Option<Instant>,
     key_lat_us: Vec<u64>,
-    /// кадр до текущего и последний кадр с новым содержимым
+    /// previous frame and the last frame with new content
     prev_draw: Option<Instant>,
     last_changed: Option<Instant>,
-    /// интервалы между соседними кадрами, оба с новым содержимым: при сплошном
-    /// потоке это полное время кадра — view, раскладка, prepare/render iced, а не только draw
+    /// intervals between consecutive frames that both had new content: under a steady stream
+    /// this is the full frame time — view, layout, and iced prepare/render, not just draw
     busy_us: Vec<u64>,
 }
 static WIN: Mutex<Option<Win>> = Mutex::new(None);
 /// Pane draws closer than this to the frame's first draw belong to that frame.
 const SAME_FRAME: std::time::Duration = std::time::Duration::from_millis(4);
 
-/// с первого вызова (начало main)
+/// elapsed since the first call (start of main)
 pub fn since_start() -> std::time::Duration {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed()
 }
 
-/// замер фоновой задачи UI (Tick: load_home, refresh_state)
+/// times a background UI task (Tick: load_home, refresh_state)
 pub fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
     let t = Instant::now();
     let r = f();
@@ -68,7 +68,7 @@ pub fn add(c: &AtomicU64, since: Instant) {
     }
 }
 
-/// пересборка дерева виджетов окна (`App::view`) — на каждое сообщение
+/// rebuilds the window widget tree (`App::view`) — runs on every message
 pub fn view(since: Instant) {
     if on() {
         add(&VIEW_NS, since);
@@ -76,7 +76,7 @@ pub fn view(since: Instant) {
     }
 }
 
-/// нажатие ушло в PTY — ждём первый кадр с новым содержимым
+/// key press sent to the PTY — waiting for the first frame with new content
 pub fn key() {
     if on() {
         if let Some(w) = WIN.lock().unwrap().as_mut() {
@@ -85,7 +85,7 @@ pub fn key() {
     }
 }
 
-/// кадр, в котором содержимое изменилось: закрывает замер клавиша → кадр
+/// frame whose content changed: closes the key → frame latency sample
 pub fn changed(now: Instant) {
     if !on() {
         return;

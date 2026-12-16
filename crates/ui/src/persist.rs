@@ -12,7 +12,7 @@ pub enum SavedScreen {
     Project {
         path: String,
     },
-    /// экран терминалов; `path`/`id` — формат до вкладок (одна сессия)
+    /// terminals screen; `path`/`id` is the pre-tabs format (single session)
     Terminal {
         #[serde(default)]
         path: String,
@@ -21,7 +21,7 @@ pub enum SavedScreen {
     },
 }
 
-/// Раскладка панелей вкладки (дерево сплитов pane_grid).
+/// Tab pane layout (pane_grid split tree).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedNode {
@@ -53,7 +53,7 @@ pub enum SavedNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub layout: SavedNode,
-    /// сессия активной панели
+    /// active pane's session
     #[serde(default)]
     pub focus: String,
     /// the node of `focus`; empty for the local one
@@ -64,7 +64,7 @@ pub struct SavedTab {
     pub window: bool,
 }
 
-/// `~/.protoagent/ui.json`: где был пользователь и вид окна.
+/// `~/.protoagent/ui.json`: where the user left off and window layout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -75,12 +75,12 @@ pub struct UiState {
     pub inspector_open: bool,
     #[serde(default = "default_agent")]
     pub new_agent: String,
-    /// открытые терминалы: вкладки с панелями
+    /// open terminals: tabs with panes
     #[serde(default)]
     pub tabs: Vec<SavedTab>,
     #[serde(default)]
     pub active_tab: usize,
-    /// настройки запуска новых сессий claude
+    /// launch settings for new claude sessions
     #[serde(default)]
     pub launch: LaunchOpts,
     #[serde(default = "default_rail_w")]
@@ -108,7 +108,7 @@ pub struct UiState {
     pub files_tabs: Vec<SavedFileTab>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub files_active_tab: usize,
-    /// ручной порядок сессий в левой панели: путь проекта → id
+    /// manual session order in the left rail: project path → id
     #[serde(default)]
     pub order: HashMap<String, Vec<String>>,
     /// manual project order in the rail and on Home (paths)
@@ -138,7 +138,7 @@ pub struct UiState {
 /// and saving cannot forget a field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Prefs {
-    /// масштаб интерфейса (окно настроек)
+    /// UI scale (Settings window)
     #[serde(default = "default_scale")]
     pub scale: f64,
     /// terminal font size, px (independent of `scale`)
@@ -156,7 +156,7 @@ pub struct Prefs {
         skip_serializing_if = "is_default_feed_width"
     )]
     pub feed_width: f32,
-    /// строк за щелчок колеса с зажатым Ctrl (окно настроек)
+    /// lines per wheel notch with Ctrl held (Settings window)
     #[serde(default = "default_ctrl_scroll")]
     pub ctrl_scroll: u32,
     #[serde(default)]
@@ -532,18 +532,18 @@ pub fn is_claude(agent: &str) -> bool {
     protoagent_core::agent::AgentKind::from_name(agent) == protoagent_core::agent::AgentKind::Claude
 }
 
-/// Настройки запуска claude (кнопка ⚙ у «New session»).
+/// Claude launch settings (⚙ button next to "New session").
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchOpts {
     /// ui.json written before `Perm` has `bypass: true|false` here
     #[serde(default, alias = "bypass", deserialize_with = "perm_or_bypass")]
     pub perm: Perm,
-    /// пусто — модель/effort по умолчанию агента
+    /// empty — agent's default model/effort
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub effort: String,
-    /// начальный контекст — первое сообщение агенту
+    /// initial context — first message sent to the agent
     #[serde(default)]
     pub prompt: String,
     /// each new session gets its own git worktree (not a claude flag: applies to every agent)

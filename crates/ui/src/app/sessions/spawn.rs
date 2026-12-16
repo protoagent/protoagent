@@ -81,10 +81,10 @@ pub(crate) fn new_adhoc_session(
     Ok((a.id, a.workdir))
 }
 
-/// Задание для существующего разговора агента: имя — из его заголовка.
-/// Тот же session id уже привязан → открываем существующее задание.
-/// `fork` — разговор живой в другом приложении: новое задание продолжает его
-/// копией (`claude --resume … --fork-session`), оригинал не трогается.
+/// Assignment for an existing agent conversation: name comes from its title.
+/// Same session id already attached → open the existing assignment.
+/// `fork` — conversation is live in another app: the new assignment continues it
+/// as a copy (`claude --resume … --fork-session`), leaving the original untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adopt_session(
     d: &Daemon,
@@ -108,9 +108,9 @@ pub(crate) fn adopt_session(
         name: adopt_name(agent, sid, title, fork),
         unique_name: true,
         agent: agent.to_string(),
-        // у форка свой id — его найдёт discovery демона и запишет сюда
+        // a fork gets its own id — daemon discovery will find and record it here
         agent_session_id: if fork { String::new() } else { sid.to_string() },
-        // роль назначает пользователь (Pin), открытый разговор — без роли
+        // role is assigned by the user (Pin); an open conversation starts without a role
         adhoc: true,
         args,
         mem_max,
@@ -142,7 +142,7 @@ pub(crate) fn adopt_name(agent: &str, sid: &str, title: &str, fork: bool) -> Str
     }
 }
 
-/// ensure сессии; id, назначенный демоном, записывается в задание.
+/// Ensures the session exists; the daemon-assigned id is recorded on the assignment.
 pub(crate) fn ensure_and_record(d: &Daemon, workdir: &str, key: &str) -> anyhow::Result<()> {
     protoagent_core::client::daemon::open_assignment(&mut d.connect_or_start()?, workdir, key)?;
     Ok(())

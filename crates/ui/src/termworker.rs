@@ -18,7 +18,7 @@ pub enum TermCmd {
     /// A whole message (a feed's stream-json line), unlike `Input`'s keys never dropped: the
     /// worker holds it until a live attach takes it, resuming an exited session for it.
     Send(Vec<u8>),
-    /// разбудить воркер: появился pending_pty (resize)
+    /// Wake the worker: `pending_pty` (resize) is set.
     Wake,
     /// The node's session push says this session runs again: an exited pane reattaches.
     Recheck,
@@ -97,7 +97,7 @@ fn cmd_label(cmd: &TermCmd) -> String {
     }
 }
 
-/// Состояние подключения терминала (шапка экрана).
+/// Terminal connection status (shown in the screen header).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Conn {
     Connecting,
@@ -137,8 +137,8 @@ fn session_gone(attached: bool, waited: std::time::Duration) -> bool {
 /// Pause before the next attempt after a lost or refused connection.
 const RECONNECT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-// UI будим не чаще FRAME: на поток вывода — ~120 пересборок окна в секунду, а не на каждую порцию;
-// первая порция после тишины (эхо клавиши) уходит сразу
+// Wake the UI at most once per FRAME (~120 window rebuilds/sec under heavy output, not per chunk);
+// the first chunk after idle (key echo) is sent immediately.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Idle wait of a worker with nothing to do. A closed pane wakes it at once: the
@@ -204,7 +204,7 @@ enum Phase {
 /// any other error retries after `RECONNECT`.
 fn attach_failed(not_found: bool, attached: bool, waited: std::time::Duration) -> Phase {
     match not_found {
-        // сессию удалили (из CLI, другим окном) — панель закрывается сама
+        // Session was deleted (via CLI or another window) — close the pane.
         true if session_gone(attached, waited) => Phase::Gone,
         true => Phase::Backoff(std::time::Duration::from_millis(100)),
         false => Phase::Backoff(RECONNECT),
@@ -258,7 +258,7 @@ fn on_gap(restoring: &mut Option<(u64, bool)>, shared: &Mutex<TermShared>) {
     shared.lock().unwrap().reset();
 }
 
-/// Поток: attach к сессии демона, вывод → UI, ввод/resize → PTY, реконнект с cursor.
+/// Worker thread: attach to the daemon session, output → UI, input/resize → PTY, reconnect by cursor.
 fn worker_loop(
     daemon: Daemon,
     key: SessionKey,
@@ -285,7 +285,7 @@ fn worker_loop(
     let mut phase = Phase::Attach;
     loop {
         phase = match phase {
-            // подписка снята (ушли с экрана/открыли другую сессию) → tx закрыт → выходим
+            // Subscription dropped (left the screen or opened another session) → tx closed → exit.
             Phase::Attach if w.tx.is_closed() => return,
             Phase::Attach => w.attach(),
             Phase::Stream(stream, t_attach) => w.stream(stream, t_attach),
@@ -341,7 +341,7 @@ impl Worker {
 
     fn stream(&mut self, mut stream: AttachStream, t_attach: std::time::Instant) -> Phase {
         let (key, shared, tx) = (&self.key, &self.shared, &self.tx);
-        // новый коннект — PTY должен узнать актуальный размер
+        // Fresh connection — send the current size to the PTY.
         let (c, r) = shared.lock().unwrap().want();
         let _ = stream.send_resize(c, r);
         let mut fed = 0usize;
@@ -368,7 +368,7 @@ impl Worker {
                     // attached: the session runs, a push saying so has nothing to add
                     Ok(TermCmd::Wake | TermCmd::Recheck) => {}
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    // иначе wait_ready возвращался бы сразу — холостой цикл
+                    // Otherwise wait_ready would return immediately, causing a busy loop.
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return Phase::Done,
                 }
             }
@@ -379,11 +379,11 @@ impl Worker {
             if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
                 let _ = stream.send_resize(c, r);
             }
-            // весь накопленный вывод — одним сообщением: один redraw вместо N
+            // Batch all queued output into one message: one redraw instead of N.
             out.clear();
             let r = stream.pump_with(|data| out.extend_from_slice(data));
-            // разбор здесь, а не в UI-потоке: реплей лога (мегабайты) не морозит окно;
-            // кусками — отрисовка не ждёт lock весь реплей
+            // Parse here rather than on the UI thread so megabyte log replays don't freeze the window;
+            // feed in chunks so rendering doesn't wait on the lock for the whole replay.
             if !out.is_empty() {
                 fed += out.len();
                 termw::feed_chunks(shared, &out);
@@ -454,14 +454,14 @@ impl Worker {
                 (s.visible, s.sync_deadline())
             };
             if dirty && last_sent.elapsed() >= FRAME {
-                // скрытая панель: содержимое уже в TermShared, нарисуется при показе
+                // Hidden pane: contents are already in TermShared and will render when shown.
                 if visible {
                     send_output(tx, key);
                 }
                 dirty = false;
                 last_sent = std::time::Instant::now();
             }
-            // спим до ввода или вывода — без опроса; таймаут — чтобы заметить закрытие подписки
+            // Sleep until input or output without polling; timeout detects subscription close.
             let frame_left = dirty.then(|| FRAME.saturating_sub(last_sent.elapsed()));
             let until_sync =
                 deadline.map(|t| t.saturating_duration_since(std::time::Instant::now()));

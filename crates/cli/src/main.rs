@@ -8,7 +8,7 @@ use std::path::Path;
 #[command(
     name = "protoagent",
     version = protoagent_protocol::VERSION,
-    about = "менеджер сессий агентной разработки"
+    about = "agentic development session manager"
 )]
 struct Cli {
     /// talk to the daemon of this node (`protoagent node ls`) through its SSH tunnel
@@ -24,14 +24,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// инициализировать проект в текущей папке
+    /// initialize a project in the current directory
     Init {
         #[arg(short = 'n', long)]
         name: Option<String>,
         #[arg(short = 'd', long)]
         description: Option<String>,
     },
-    /// создать задание и запустить агента
+    /// create an assignment and start an agent
     New {
         #[arg(short = 'a', long, default_value = "claude")]
         agent: String,
@@ -48,30 +48,30 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["agent", "worktree"])]
         role: Option<String>,
     },
-    /// открыть задание (ensure + attach)
+    /// open an assignment (ensure + attach)
     Open {
         name: String,
         #[arg(long)]
         no_attach: bool,
     },
-    /// подключиться к живому выводу сессии (raw-режим)
+    /// attach to live session output (raw mode)
     Attach { name: String },
-    /// список заданий
+    /// list assignments
     Ls {
         #[arg(short = 'a', long)]
         all: bool,
         #[arg(long)]
         json: bool,
     },
-    /// удалить задание
+    /// remove an assignment
     Rm { name: String },
-    /// привязать agent session id вручную
+    /// bind agent session id manually
     SetId { name: String, session_id: String },
-    /// напечатать agent session id
+    /// print agent session id
     Id { name: String },
-    /// поток вывода сессии (без raw-режима)
+    /// stream session output (without raw mode)
     Log { name: String },
-    /// послать сигнал группе процессов сессии
+    /// send a signal to the session process group
     Signal {
         name: String,
         #[arg(default_value_t = 15)]
@@ -139,9 +139,9 @@ enum Cmd {
     /// print this machine's daemon socket and protocol version as JSON (run by `node add`
     /// over ssh); starts the daemon if needed
     NodeInfo,
-    /// запустить демон
+    /// start the daemon
     Daemon {
-        /// перезапустить работающий демон (сессии поднимутся через resume)
+        /// restart the running daemon (sessions resume automatically)
         #[arg(long)]
         restart: bool,
     },
@@ -437,8 +437,8 @@ fn connect_with_daemon_autostart() -> Result<Connection> {
     let (conn, build) = connect_fresh()?;
     if build == DaemonBuild::Stale {
         eprintln!(
-            "[protoagent] демон запущен со старого бинаря; `protoagent daemon --restart` \
-             обновит его (сессии поднимутся через resume)"
+            "[protoagent] daemon is running an older binary; `protoagent daemon --restart` \
+             will update it (running sessions will resume)"
         );
     }
     Ok(conn)
@@ -771,7 +771,7 @@ fn new(
         protoagent_protocol::NewAssignment {
             name,
             agent: agent.clone(),
-            // как в UI по умолчанию: claude/agy без запросов разрешений
+            // match UI default: claude/agy without permission prompts
             args: match caps.permissions.filter(|_| caps.default_bypass) {
                 Some(p) => vec![p.bypass.into()],
                 None => Vec::new(),
@@ -780,7 +780,7 @@ fn new(
             ..Default::default()
         }
     };
-    // без назначенного id его найдёт демон (discovery в фоне)
+    // without an explicit id, the daemon finds it via background discovery
     let a = protoagent_core::client::daemon::new_assignment(&mut conn, &workdir, spec, true, None)?;
     println!("launched {agent} session \"{}\" ({})", a.name, a.id);
     if let Some(r) = &role {
@@ -918,7 +918,7 @@ fn log(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
     let mut stdout = std::io::stdout();
     loop {
         if stream.pump(&mut stdout)?.is_some() {
-            break; // сессия завершилась
+            break; // session ended
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
@@ -961,7 +961,7 @@ fn daemon(restart: bool) -> Result<()> {
         println!("daemon restarted; running sessions resume");
         return Ok(());
     }
-    // демон — отдельный бинарь protoagentd (рядом с cli)
+    // the daemon is a separate protoagentd binary (next to the cli)
     let daemon_bin = protoagent_protocol::client::sibling_bin("protoagentd")?;
     std::process::Command::new(daemon_bin).status()?;
     Ok(())
@@ -983,14 +983,14 @@ fn run_attach(assignment_id: &str) -> Result<()> {
                 if k.modifiers.contains(KeyModifiers::CONTROL)
                     && k.modifiers.contains(KeyModifiers::SHIFT)
                 {
-                    continue; // оставляем копирование приложению? v1: пропускаем
+                    continue; // leave copy to the terminal app? v1: ignore
                 }
                 let msg: Option<AttachInput> = match k.code {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         Some(AttachInput::Data(vec![0x03]))
                     }
                     KeyCode::Char(']') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        None // detach сигнал
+                        None // detach signal
                     }
                     KeyCode::Char(c) => {
                         if k.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1034,7 +1034,7 @@ fn run_attach(assignment_id: &str) -> Result<()> {
     let result = attach_loop(assignment_id, stream, &rx);
 
     crossterm::terminal::disable_raw_mode()?;
-    println!("\r\n[protoagent] detached — сессия продолжает работать в фоне");
+    println!("\r\n[protoagent] detached — session continues running in the background");
     result
 }
 
@@ -1069,22 +1069,22 @@ fn attach_loop(
                     let _ = stream.send_resize(c, r);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                // поток ввода завершился — это Ctrl-]
+                // input stream closed — Ctrl-] pressed
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
         match stream.pump(&mut stdout) {
             Ok(Some(AttachEvent::Status { status, exit_code })) => {
-                println!("\r\n[protoagent] сессия: {status} (код {exit_code})");
+                println!("\r\n[protoagent] session: {status} (exit code {exit_code})");
                 return Ok(());
             }
-            // курсор протух — дальше полный хвост: чистим экран
+            // cursor expired — full tail follows: clear screen
             Ok(Some(AttachEvent::Gap { .. })) => {
                 let _ = std::io::Write::write_all(&mut stdout, b"\x1b[2J\x1b[H");
             }
             Ok(Some(AttachEvent::Size { cols, rows })) => pty = (cols, rows),
             Ok(_) => {}
-            // разрыв (отстали от потока / рестарт демона) — реконнект с cursor
+            // disconnected (fell behind stream / daemon restart) — reconnect from cursor
             Err(_) => match reattach(assignment_id, stream.cursor, rx) {
                 Some(s) => {
                     stream = s;
@@ -1099,13 +1099,13 @@ fn attach_loop(
     }
 }
 
-/// Переподключение с того же места; None — Ctrl-] во время ожидания.
+/// Reconnect from the same cursor; returns None if Ctrl-] was pressed while waiting.
 fn reattach(
     assignment_id: &str,
     cursor: u64,
     rx: &std::sync::mpsc::Receiver<AttachInput>,
 ) -> Option<protoagent_protocol::client::AttachStream> {
-    print!("\r\n[protoagent] соединение потеряно — переподключаюсь…\r\n");
+    print!("\r\n[protoagent] connection lost — reconnecting…\r\n");
     loop {
         let attached =
             connect_with_daemon_autostart().and_then(|mut c| c.attach_at(assignment_id, cursor));

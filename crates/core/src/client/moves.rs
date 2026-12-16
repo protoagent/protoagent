@@ -1,6 +1,6 @@
 //! Moving a session from one node to another through the client: export on the source, copy
 //! the package file by file, import on the target, then mark the source. Daemons never talk to
-//! each other (docs/components/fleet.md, "Перенос сессии").
+//! each other (docs/components/fleet.md, "Session transfer").
 
 use crate::store::Assignment;
 use anyhow::Result;

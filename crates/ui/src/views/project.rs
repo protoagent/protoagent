@@ -742,7 +742,7 @@ fn color_dots<'a>(session: &SessionKey, current: Option<u8>) -> El<'a> {
     container(r).padding([SP1, SP2]).into()
 }
 
-/// Подпись сессии: заголовок разговора (или имя) и, у роли, её имя второй строкой.
+/// Session label: conversation title (or name) and, for a role, its name on a second line.
 pub(crate) fn session_label(p: &ProjectState, a: &Assignment) -> (String, Option<String>) {
     let title = Some(&a.title)
         .filter(|t| !t.is_empty())

@@ -56,14 +56,14 @@ impl Dimensions for Dim {
     }
 }
 
-/// Ссылка под курсором при зажатом Ctrl: куски (строка вьюпорта, [start, end)).
+/// Link under the cursor while Ctrl is held: segments as (viewport row, [start, end)).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub segments: Vec<(usize, usize, usize)>,
     pub url: String,
 }
 
-/// Общее состояние терминала (UI-поток и view через Arc<Mutex>).
+/// Shared terminal state (accessed by the UI thread and view via Arc<Mutex>).
 pub struct TermShared {
     pub term: Term<Clip>,
     clip: Clip,
@@ -73,14 +73,14 @@ pub struct TermShared {
     pub dim: Dim,
     /// the size this pane's area holds; differs from `dim` while another client owns the PTY
     want: (u16, u16),
-    /// размер, который view насчитал по границам виджета; воркер отправляет его в PTY
+    /// size computed by the view from widget bounds; the worker sends it to the PTY
     pub pending_pty: Option<(u16, u16)>,
-    /// поколение содержимого: меняется — кэш сетки перерисовывается
+    /// content generation: when it changes, the grid cache is redrawn
     pub gen: u64,
-    /// панель в фокусе: сплошной курсор (иначе — контур)
+    /// pane is focused: solid cursor (otherwise hollow outline)
     pub focused: bool,
     pub hover_link: Option<Link>,
-    /// панель на экране; вывод скрытой не будит UI (окно пересобирается и рисует кадр впустую)
+    /// pane is on screen; output on a hidden pane does not wake the UI (rebuilding and drawing would be wasted)
     pub visible: bool,
     /// the output read as stream-json: a headless session's view (`views::feed`) shows it
     /// instead of the grid. Kept for every pane, so it is whole whenever the view asks. Its
@@ -172,8 +172,8 @@ impl TermShared {
     /// call changed the size: the view wakes the worker once per resize, not on every layout
     /// while the worker cannot take `pending_pty` (Backoff, exited).
     pub fn fit(&mut self, width: f32, height: f32) -> bool {
-        // промежуточная раскладка (окно ещё не получило размер) даёт крошки —
-        // сжатие сетки до 10 колонок необратимо обрезало бы историю
+        // an intermediate layout (before the window has its size) produces tiny bounds —
+        // shrinking the grid to 10 columns would irreversibly truncate scrollback
         if width < 240.0 || height < 120.0 {
             return false;
         }
@@ -317,7 +317,7 @@ impl TermShared {
         self.touch();
     }
 
-    /// Выделенный текст (Ctrl+Shift+C).
+    /// Selected text (Ctrl+Shift+C).
     pub fn selection_text(&self) -> Option<String> {
         self.term.selection_to_string().filter(|s| !s.is_empty())
     }
@@ -336,8 +336,8 @@ impl TermShared {
                 .contains(Flags::WRAPLINE)
     }
 
-    /// Логическая строка вокруг `row` (перенесённые экранные строки склеены):
-    /// текст + (строка, колонка) каждого символа.
+    /// Logical line around `row` (wrapped screen rows joined):
+    /// text + (row, col) of each character.
     fn logical_line(&self, row: usize) -> (String, Vec<(usize, usize)>) {
         let mut first = row;
         while first > 0 && self.wraps(first - 1) {
@@ -405,7 +405,7 @@ impl TermShared {
         })
     }
 
-    /// URL под ячейкой (row, col) — целиком, даже если перенесён на следующие строки.
+    /// Full URL under cell (row, col), even if wrapped across multiple rows.
     pub fn link_at(&self, row: usize, col: usize) -> Option<Link> {
         if row >= self.dim.rows {
             return None;
@@ -415,7 +415,7 @@ impl TermShared {
         }
         let (s, pos) = self.logical_line(row);
         url_spans(&s).into_iter().find_map(|(a, b)| {
-            // байтовые границы → индексы символов → (строка, колонка)
+            // byte boundaries → char indices → (row, col)
             let ca = s[..a].chars().count();
             let cb = s[..b].chars().count();
             let cells = &pos[ca..cb];

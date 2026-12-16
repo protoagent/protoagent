@@ -439,7 +439,7 @@ fn navigation_home_project_terminal() {
         true,
     )));
     assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
-    // фоновое обновление не уводит с экрана
+    // background refresh does not leave the current screen
     let _ = app.update(Msg::Nav(NavMsg::Home));
     let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
         state("/p", vec![adhoc("a1")]),
@@ -453,13 +453,9 @@ fn navigation_home_project_terminal() {
     assert_eq!(app.screen, Screen::Terminal);
     assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
     assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
-    assert_eq!(
-        app.ui_state().tabs.len(),
-        1,
-        "вкладка сохраняется в ui.json"
-    );
+    assert_eq!(app.ui_state().tabs.len(), 1, "tab is persisted in ui.json");
     let _ = app.update(Msg::Nav(NavMsg::Home));
-    assert!(!app.ws.is_empty(), "терминалы живут во вкладках");
+    assert!(!app.ws.is_empty(), "terminals live in tabs");
     let _ = app.update(Msg::Pane(PaneMsg::Close(None)));
     assert!(app.ws.is_empty());
 }
@@ -480,7 +476,7 @@ fn modals_open_and_close() {
         app.fields.name, "a1",
         "the name is prefilled without the agent prefix"
     );
-    // пустое имя — модалка остаётся
+    // blank name keeps the modal open
     let _ = app.update(Msg::Session(SessionMsg::Pin {
         project: ProjectKey::local("/p"),
         session: SessionKey::local("a1"),
@@ -495,7 +491,7 @@ fn modals_open_and_close() {
     assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
     let _ = app.update(Msg::Modal(ModalMsg::Close));
     assert!(app.modal.is_none());
-    // папка без .protoagent → модалка инициализации, имя из папки
+    // directory without .protoagent → init modal, name derived from folder
     let dir = std::env::temp_dir().join(format!("pa-ui-init-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let _ = app.update(Msg::Nav(NavMsg::OpenProject(ProjectKey::local(

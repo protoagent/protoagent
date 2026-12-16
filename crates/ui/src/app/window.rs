@@ -123,7 +123,7 @@ impl App {
             }
 
             WindowMsg::ShotNow => {
-                // PROTOAGENT_UI_SHOT_DO: состояние перед снимком (палитра, вкладка, модалка)
+                // PROTOAGENT_UI_SHOT_DO: state before taking the screenshot (palette, tab, modal)
                 // the specs name the local node's paths and ids; `@<node>:<path>` a node's
                 let pre = match std::env::var("PROTOAGENT_UI_SHOT_DO").as_deref() {
                     Ok("palette") => Task::done(Msg::Palette(PaletteMsg::Open)),
@@ -230,7 +230,7 @@ impl App {
                         }))
                     }
                     Ok("select") => {
-                        // выделение строки 2 и подсветка ссылки строки 4 (как Ctrl+наведение)
+                        // select line 2 and highlight the link on line 4 (as Ctrl+hover)
                         if let Some(t) = self.ws.focused() {
                             let mut sh = t.shared.lock().unwrap();
                             sh.select_span(2, 2, 30);
@@ -285,7 +285,7 @@ impl App {
                     }
                     _ => Task::none(),
                 };
-                // снимок — после перерисовки с новым состоянием
+                // take screenshot after redrawing with the new state
                 pre.chain(Task::perform(
                     async {
                         let ms = std::env::var("PROTOAGENT_UI_SHOT_WAIT")
@@ -299,7 +299,7 @@ impl App {
             }
             WindowMsg::RestartUi => {
                 self.save_ui();
-                // новый процесс поднимет вкладки из ui.json; агенты живут в демоне
+                // the new process restores tabs from ui.json; agents live in the daemon
                 match std::env::current_exe().and_then(|exe| {
                     use std::os::unix::process::CommandExt;
                     std::process::Command::new(installed(exe))
@@ -355,7 +355,7 @@ fn installed(exe: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 
-/// RGBA-снимок окна → PPM (P6) без зависимостей; конвертируется в PNG снаружи.
+/// Window RGBA screenshot → dependency-free PPM (P6); converted to PNG externally.
 fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let (w, h) = (s.size.width as usize, s.size.height as usize);
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();

@@ -1,7 +1,7 @@
-//! Встроенный терминал: alacritty_terminal (VT-парсер + сетка), рендер на GPU (`gpu`).
+//! Embedded terminal: alacritty_terminal (VT parser + grid), GPU rendering (`gpu`).
 //!
-//! «Ощущение Warp»: выделение мышью и копирование, мышь в TUI (SGR/X10),
-//! Ctrl+клик по ссылке, курсор по DECSCUSR с миганием, скроллбар истории.
+//! "Warp feel": mouse selection and copy, mouse reporting in TUI (SGR/X10),
+//! Ctrl+click on links, blinking DECSCUSR cursor, scrollback scrollbar.
 //! The grid, cursor and decorations are drawn by `gpu::Grid`; the canvas widget stacked on
 //! top handles input and draws only the hover link and the scrollbar.
 

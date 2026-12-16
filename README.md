@@ -7,8 +7,7 @@ views over a unix socket. Sessions outlive the window: close it, reopen it, and 
 live session with its output history. On top of sessions: pipelines of steps
 (agent → check → human decision) and remote nodes over SSH.
 
-Written in Rust. GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist fonts are under SIL OFL 1.1). The design docs in [`docs/`](docs/) are in Russian;
-[README.ru.md](README.ru.md) is the longer Russian readme.
+Written in Rust. GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist fonts are under SIL OFL 1.1).
 
 ## Platforms
 
@@ -77,7 +76,7 @@ protoagent open demo             # or: start it if it is stopped, then attach
 runs the agent in a new git worktree on branch `pa/<name>`. See `protoagent --help` for the rest
 (`log`, `rm`, `pipelines`, `run`, `node`, `move`, …).
 
-## Documentation (Russian)
+## Documentation
 
 - [`docs/INDEX.md`](docs/INDEX.md): map of crates, modules and docs; start here.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): development rules.

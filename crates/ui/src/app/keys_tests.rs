@@ -205,7 +205,7 @@ fn search_key_closes_the_palette() {
     assert!(task.units() > 0);
 }
 
-/// A Russian layout: Ctrl T is still a new terminal, Ctrl+С still reaches the agent as ^C,
+/// A Russian layout: Ctrl T is still a new terminal, Ctrl+C still reaches the agent as ^C,
 /// and plain Cyrillic is typed as is.
 #[test]
 fn a_russian_layout_keeps_the_keys() {
@@ -225,7 +225,7 @@ fn a_russian_layout_keeps_the_keys() {
     assert_eq!(hit("е", Code::KeyT, ctrl), Some(Action::NewTerminal));
     assert_eq!(hit("В", Code::KeyD, cs), Some(Action::SplitRight));
     assert_eq!(hit("с", Code::KeyC, ctrl), None);
-    // Ctrl+С goes to the agent with the C key's control byte
+    // Ctrl+C goes to the agent with the C key's control byte
     let mode = Default::default();
     let latin = keys_table::latin_key(&ch("с"), Physical::Code(Code::KeyC));
     let c = latin.expect("Cyrillic с is on the C key");

@@ -1,6 +1,6 @@
-//! Терминалы окна: группы (pane_grid), у каждой свои вкладки, как editor groups в VS Code.
-//! Одна сессия открыта не больше чем в одной панели; закрыть панель —
-//! только отсоединиться: агент продолжает работать в демоне.
+//! Window terminals: groups (`pane_grid`), each with its own tabs like editor groups in VS Code.
+//! A session is open in at most one pane; closing a pane
+//! only detaches: the agent keeps running in the daemon.
 
 use crate::persist::{SavedNode, SavedTab};
 use crate::{Conn, NodeId, ProjectKey, SessionKey};

@@ -5,13 +5,13 @@ use crate::*;
 /// Rail drag messages, `Msg::Drag`: press on a row, enter others, release.
 #[derive(Debug, Clone)]
 pub enum DragMsg {
-    /// перетаскивание сессии в левой панели: нажали / отпустили над сессией
+    /// session drag in the rail: pressed / released over a session
     SessPress(SessionKey),
     SessRelease {
         project: ProjectKey,
         session: SessionKey,
     },
-    /// курсор вошёл на сессию (во время переноса — сразу меняем местами)
+    /// cursor entered a session (during drag, swap immediately)
     SessEnter {
         project: ProjectKey,
         session: SessionKey,
@@ -27,7 +27,7 @@ pub enum DragMsg {
 #[derive(Debug, Default)]
 pub struct RailDrag {
     pub sess: Option<SessionKey>,
-    /// за этот перенос порядок уже менялся (тогда отпускание — не клик)
+    /// order already changed during this drag (so release is not a click)
     pub sess_moved: bool,
     /// project header being dragged, the header under the cursor (drop goes before it)
     pub proj: Option<ProjectKey>,

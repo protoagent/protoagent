@@ -1,4 +1,4 @@
-//! Блокирующий клиент протокола (CLI и UI).
+//! Blocking protocol client (CLI and UI).
 //!
 //! Blocking client for the daemon socket. Connect with [`connect_or_spawn`] (or
 //! [`Connection::connect`]), then use the typed methods or [`Connection::call`].
@@ -24,7 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Дом protoagent: `PROTOAGENT_HOME` или `~/.protoagent`.
+/// Protoagent home directory: `PROTOAGENT_HOME` or `~/.protoagent`.
 /// The one resolver of the home (`core::paths::home` delegates here). Binaries call it once at
 /// startup and pass the result down; tests pass their own temp dir instead of setting the env.
 pub fn home() -> PathBuf {
@@ -78,7 +78,7 @@ pub fn write_daemon_pid(pid: i32) -> std::io::Result<()> {
     std::fs::write(daemon_pid_file(), format!("{pid}\n{line}\n"))
 }
 
-/// pid живого демона из daemon.pid.
+/// PID of the live daemon from `daemon.pid`.
 pub fn daemon_pid() -> Option<i32> {
     let pid: i32 = std::fs::read_to_string(daemon_pid_file())
         .ok()?
@@ -87,13 +87,13 @@ pub fn daemon_pid() -> Option<i32> {
         .trim()
         .parse()
         .ok()?;
-    // зомби (вышел, но родитель ещё не собрал) — уже не демон
+    // zombie (exited, not yet reaped by parent) — no longer a live daemon
     protoagent_sys::proc_info(pid)
         .filter(|p| !p.zombie)
         .map(|p| p.pid)
 }
 
-/// Демон работает на старом коде: его бинарь с тех пор заменили (пересборка, install).
+/// Returns true if the daemon runs older code (its binary was replaced by a rebuild or install).
 pub fn daemon_stale() -> bool {
     let sibling = sibling_bin("protoagentd").ok();
     daemon_pid().is_some()
@@ -129,8 +129,8 @@ pub fn sibling_bin(name: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(exe.with_file_name(name))
 }
 
-/// Запуск protoagentd, лежащего рядом с текущим бинарём (cli/ui).
-/// Своя группа процессов — закрытие терминала/окна демон не задевает.
+/// Spawns `protoagentd` located next to the current binary (cli/ui).
+/// Uses its own process group so closing the terminal or window does not kill the daemon.
 pub fn spawn_daemon() -> Result<()> {
     use std::os::unix::process::CommandExt;
     let daemon_bin = sibling_bin("protoagentd")?;
@@ -142,7 +142,7 @@ pub fn spawn_daemon() -> Result<()> {
         .open(home.join("daemon.err"))?;
     let mut cmd = std::process::Command::new(&daemon_bin);
     for k in super::foreign_session_vars() {
-        cmd.env_remove(k); // демон, поднятый из агента, не должен нести его маркеры
+        cmd.env_remove(k); // a daemon spawned from an agent must not inherit its session markers
     }
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -151,12 +151,12 @@ pub fn spawn_daemon() -> Result<()> {
         .process_group(0)
         .spawn()
         .with_context(|| format!("spawn {}", daemon_bin.display()))?;
-    // мы родитель: соберём код выхода, иначе после рестарта висит зомби
+    // we are the parent: reap the exit status so it does not linger as a zombie
     std::thread::spawn(move || child.wait());
     Ok(())
 }
 
-/// Подключение к демону; нет демона — поднимаем и ждём до 4с.
+/// Connects to the daemon, spawning it and waiting up to 4s if not running.
 pub fn connect_or_spawn() -> Result<Connection> {
     if Connection::available() {
         return Connection::connect();
@@ -171,12 +171,12 @@ pub fn connect_or_spawn() -> Result<Connection> {
     bail!("daemon did not start (see ~/.protoagent/daemon.err)")
 }
 
-/// Перезапуск демона: SIGTERM → он сохраняет running-сессии и гасит агентов →
-/// новый демон поднимает их через resume (тот же session id, история в логе).
+/// Restarts the daemon: SIGTERM → it persists running sessions and stops agents →
+/// the new daemon resumes them (same session id, output history in log).
 pub fn restart_daemon() -> Result<Connection> {
     if let Some(pid) = daemon_pid() {
         let _ = protoagent_sys::send_sigterm(pid);
-        // старые версии гасят сессии по одной, до 8с на каждую
+        // older versions stop sessions sequentially, up to 8s each
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while daemon_pid() == Some(pid) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -185,7 +185,7 @@ pub fn restart_daemon() -> Result<Connection> {
             bail!("daemon {pid} did not stop in 60s");
         }
     }
-    // старый демон не удаляет сокет при выходе — иначе available() был бы ложно true
+    // older daemons do not remove the socket on exit, which would make available() falsely return true
     let _ = std::fs::remove_file(sock_path());
     connect_or_spawn()
 }
@@ -281,7 +281,7 @@ impl Connection {
             let (_bin, payload) = read_frame(&mut self.stream)?;
             let resp: Response = match serde_json::from_slice(&payload) {
                 Ok(r) => r,
-                Err(_) => continue, // неизвестные события игнорируем
+                Err(_) => continue, // ignore unknown events
             };
             // id 0: the daemon could not parse the request (an action an old daemon does not
             // know); requests on a connection are sequential, so it answers this one
@@ -355,7 +355,7 @@ impl Connection {
         Self::data(resp)
     }
 
-    /// Новая сессия — форк разговора `from` (он может быть открыт где-то ещё).
+    /// Creates a new session by forking conversation `from` (which may be open elsewhere).
     pub fn fork(
         &mut self,
         name: &str,
@@ -832,8 +832,8 @@ impl Connection {
         self.attach_at(name, 0)
     }
 
-    /// Attach: ack + хвост истории в очередь; затем reader-поток на сокет.
-    /// Attach с cursor: daemon пришлёт вывод после after_off (или Gap+tail).
+    /// Attach: queues the ack and history tail, then spawns a socket reader thread.
+    /// With a cursor, the daemon sends output after `after_off` (or `Gap` + full tail).
     ///
     /// The connection becomes a dedicated attach stream: no more requests can be sent on it.
     pub fn attach_at(&mut self, name: &str, after_off: u64) -> Result<AttachStream> {
@@ -899,7 +899,7 @@ impl Connection {
     }
 }
 
-/// Событие attach-коннекта (JSON-фрейм с тегом `type`); None — не событие.
+/// Parses an attach connection event (JSON frame tagged with `type`); `None` if not an event.
 fn parse_event(payload: &[u8]) -> Option<AttachEvent> {
     serde_json::from_slice(payload).ok()
 }
@@ -913,7 +913,7 @@ pub enum AttachFrame {
     Event(AttachEvent),
 }
 
-/// События attach: вывод пишется в `sink` (обычно stdout), события возвращаются.
+/// Attach stream consumer: writes output to `sink` (typically stdout) and returns events.
 ///
 /// Returned by [`Connection::attach`]; `cursor` is the daemon log offset to pass to
 /// [`Connection::attach_at`] when reconnecting.
@@ -924,7 +924,7 @@ pub struct AttachStream {
 }
 
 impl AttachStream {
-    /// Неблокирующий опрос. Вывод → sink; события → Ok(Some).
+    /// Non-blocking poll. Writes output to `sink`; returns events as `Ok(Some)`.
     pub fn pump<W: Write>(&mut self, sink: &mut W) -> Result<Option<AttachEvent>> {
         self.drain(|data| {
             sink.write_all(data)?;
@@ -933,7 +933,7 @@ impl AttachStream {
         })
     }
 
-    /// Неблокирующий опрос с выводом через колбэк (для UI-воркеров).
+    /// Non-blocking poll delivering output through a callback (for UI workers).
     pub fn pump_with(&mut self, mut on_output: impl FnMut(&[u8])) -> Result<Option<AttachEvent>> {
         self.drain(|data| {
             on_output(data);
@@ -962,7 +962,7 @@ impl AttachStream {
         }
     }
 
-    /// Хвост считался до tail_end — после него курсор = позиция в логе демона.
+    /// History tail was read up to `TailEnd`, after which `cursor` tracks the daemon log offset.
     fn track(&mut self, ev: AttachEvent) -> AttachEvent {
         if let AttachEvent::TailEnd { offset } = ev {
             self.cursor = offset;
@@ -970,7 +970,7 @@ impl AttachStream {
         ev
     }
 
-    /// Блокирует, пока не придёт кадр attach или сообщение в `other` (ничего не забирает).
+    /// Blocks until an attach frame arrives or `other` has a message (does not consume either).
     pub fn wait_ready<T>(&self, other: &Receiver<T>, timeout: std::time::Duration) {
         let mut sel = crossbeam_channel::Select::new();
         sel.recv(&self.rx);

@@ -1,5 +1,5 @@
-//! Отставший attach-клиент: хаб его отцепляет — демон обязан закрыть сокет,
-//! иначе клиент ждёт данных вечно (терминал в UI замирает до перезапуска).
+//! Lagging attach client: when the hub drops it, the daemon must close the socket;
+//! otherwise the client waits for data forever (the UI terminal freezes until restart).
 
 mod common;
 
@@ -37,7 +37,7 @@ fn lagging_attach_client_gets_eof() {
 
     common::listen(&manager, &home.join("daemon.sock"));
 
-    // сырой клиент: AttachStream читает сокет фоновым потоком и отстать не может
+    // raw client: AttachStream reads the socket on a background thread and cannot lag behind
     let mut s = UnixStream::connect(home.join("daemon.sock")).unwrap();
     let hello = Hello {
         proto: protoagent_protocol::PROTO_VERSION,
@@ -67,13 +67,13 @@ fn lagging_attach_client_gets_eof() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // теперь читаем: после буфера обязан прийти EOF, а не тишина
+    // now read: EOF must arrive after the buffered data, not silence
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let eof = loop {
         assert!(
             Instant::now() < deadline,
-            "нет EOF: клиент завис бы навсегда"
+            "no EOF: client would hang forever"
         );
         match read_frame(&mut s) {
             Ok(_) => continue,
@@ -93,7 +93,7 @@ fn lagging_attach_client_gets_eof() {
             Err(_) => break true,
         }
     };
-    assert!(eof, "демон отцепил клиента, но не закрыл сокет");
+    assert!(eof, "daemon dropped the client without closing the socket");
     let mut rest = Vec::new();
     let _ = s.read_to_end(&mut rest);
     manager.stop("flood").unwrap();

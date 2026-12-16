@@ -57,8 +57,8 @@ fn step_wraps_and_starts_at_the_ends() {
 #[test]
 fn adopt_names() {
     assert_eq!(
-        adopt_name("opencode", "ses_1", " Проверка работы ", false),
-        "Проверка работы"
+        adopt_name("opencode", "ses_1", " Check work ", false),
+        "Check work"
     );
     assert_eq!(adopt_name("claude", "s", "Plan", true), "Plan · fork");
     assert_eq!(

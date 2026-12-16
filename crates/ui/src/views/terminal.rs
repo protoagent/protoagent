@@ -21,7 +21,7 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
         return loading();
     };
 
-    // ——— группы ———
+    // ——— groups ———
     let grid = iced::widget::pane_grid(&groups.grid, move |pane, grp, _maximized| {
         let focused = pane == groups.focus;
         let pane = At { win, pane };
@@ -696,7 +696,7 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Терминал панели: ввод идёт прямо в TUI агента.
+/// Pane terminal: input goes directly to the agent TUI.
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let feed = app.shows_feed(&t.session);
     // the worker feeds only what the pane shows, once the app knows the session: before the
@@ -723,7 +723,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             None => body,
         };
     }
-    // сетка подгоняется под реальную область виджета; размер уходит в PTY через воркер
+    // fit the grid to the actual widget area; size is sent to the PTY via the worker
     let shared = Arc::clone(&t.shared);
     let id = t.session.clone();
     let ctrl_scroll = app.prefs.ctrl_scroll;
@@ -740,7 +740,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         })
         .width(Length::Fill)
         .height(Length::Fill);
-        // canvas по умолчанию 100×100 px — растягиваем на всю область
+        // canvas defaults to 100×100 px — stretch to fill the area
         let canvas: El = iced::Element::new(
             iced::widget::canvas(TerminalWidget::new(
                 Arc::clone(&shared),

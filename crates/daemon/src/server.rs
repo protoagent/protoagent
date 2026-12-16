@@ -14,10 +14,11 @@ use std::sync::Arc;
 mod dispatch;
 use dispatch::dispatch;
 
-/// Эксклюзивная блокировка «я — демон этого дома» на всё время жизни процесса.
-/// Проверки сокета мало: при рестарте окно и CLI могут поднять демон
-/// одновременно — оба не видят сокета, второй отбирает его у первого, и первый
-/// остаётся сиротой со своими копиями агентов. flock снимается ядром и при падении.
+/// Exclusive "I am this home's daemon" lock for the process lifetime.
+/// Checking the socket alone is not enough: on restart the window and CLI can start
+/// a daemon at the same time — neither sees the socket, the second steals it from the
+/// first, and the first is left orphaned with its own copies of agents. flock is released
+/// by the kernel even on crash.
 pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -38,11 +39,11 @@ pub fn run() -> anyhow::Result<()> {
     // the env is read once here; everything below gets this home explicitly
     let home = protoagent_core::paths::home();
     protoagent_core::paths::ensure_home(&home)?;
-    // до любых действий с сокетом и sessions.json
+    // before any operations on the socket or sessions.json
     let _lock = acquire_lock(&home.join("daemon.lock"))?;
     let sock = protoagent_core::paths::daemon_sock(&home);
-    // живой демон уже слушает — не отбираем у него сокет (его сессии стали бы
-    // недоступны); мёртвый сокет-файл — убираем
+    // a live daemon is already listening — do not steal its socket (its sessions would
+    // become unreachable); remove a stale socket file
     if UnixStream::connect(&sock).is_ok() {
         anyhow::bail!("daemon already running on {}", sock.display());
     }
@@ -51,7 +52,7 @@ pub fn run() -> anyhow::Result<()> {
     // orphaned agent processes are re-parented to the daemon, so the reaper collects them
     protoagent_sys::become_subreaper()?;
     let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
-    // миграция логов старого именования (.log.0 → .log)
+    // migrate logs from the old naming (.log.0 → .log)
     if let Ok(entries) = std::fs::read_dir(&manager.reg.logs_dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -68,7 +69,7 @@ pub fn run() -> anyhow::Result<()> {
     prime_cpu();
     let listener = UnixListener::bind(&sock)?;
     {
-        // после bind: клиенты уже могут подключаться, ensure сериализован
+        // after bind: clients can already connect, ensure is serialized
         let manager = Arc::clone(&manager);
         // the engine starts after resume: it reopens only what resume leaves to it (§4)
         std::thread::spawn(move || {
@@ -94,7 +95,7 @@ pub fn run() -> anyhow::Result<()> {
             .expect("signals");
             if let Some(sig) = signals.forever().next() {
                 dinfo!("daemon", "signal {sig}, stopping sessions");
-                // снимок с running → следующий старт поднимет их (resume-on-start)
+                // snapshot with running → the next start will resume them (resume-on-start)
                 manager.reg.persist_now();
                 manager.shutdown.store(true, Ordering::SeqCst);
                 std::thread::scope(|scope| {
@@ -226,14 +227,14 @@ fn serve_with_timeout(
     let _ = r.set_read_timeout(None);
     let _ = w.set_write_timeout(None);
 
-    // запросы
+    // requests
     loop {
         let (binary, payload) = match read_frame(&mut r) {
             Ok(x) => x,
-            Err(_) => return, // клиент отключился
+            Err(_) => return, // client disconnected
         };
         if binary {
-            return; // бинарные фреймы только от attach-клиентов на attach-коннекте
+            return; // binary frames only from attach clients on an attach connection
         }
         let wire: WireRequest = match serde_json::from_slice(&payload) {
             Ok(x) => x,
@@ -265,7 +266,7 @@ fn serve_with_timeout(
             if !ok {
                 continue;
             }
-            // attach-коннект становится выделенным
+            // attach connection becomes dedicated
             attach_stream(&manager, &mut r, &mut w, name, *after_off, *feed);
             return;
         }
@@ -398,7 +399,7 @@ fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
     }
 }
 
-/// Потоковая передача сессии: tail → tail_end → live. Ввод от клиента → PTY.
+/// Session streaming: tail → tail_end → live. Client input → PTY.
 ///
 /// Phases, in wire order: the replay (`Gap`, tail frames, `tail_end`), the status of a
 /// session that is already over, then live output with client input on its own thread,
@@ -425,8 +426,8 @@ fn attach_stream(
         }
     };
 
-    // Хвост, позиция и подписка — под локом лога: ридер сессии пишет лог и
-    // делает broadcast под ним же, поэтому между хвостом и live нет дыр/дублей.
+    // Tail, position, and subscription are under the log lock: the session reader writes the
+    // log and broadcasts under the same lock, so there are no gaps/duplicates between tail and live.
     // a stopped session shows the daemon's screen, not the raw log: the log was drawn for sizes
     // the pane no longer has, and replayed at another width its redraws overlap
     let stopped = session.status() == Status::Stopped;
@@ -472,9 +473,9 @@ fn attach_stream(
     }
 
     session.hub.unsubscribe(sub_id);
-    // input-поток висит в read_frame, а r/w закроются только после join — без shutdown
-    // взаимная блокировка: хаб отцепил отставшего клиента, клиент ждёт данных вечно.
-    // EOF → клиент переподключается с cursor и получает Gap + хвост.
+    // the input thread is blocked in read_frame, and r/w close only after join — without shutdown
+    // that would deadlock: the hub dropped a lagging client, and the client waits for data forever.
+    // EOF → client reconnects with cursor and receives Gap + tail.
     let _ = r.shutdown(std::net::Shutdown::Both);
     let _ = input_thread.join();
 }

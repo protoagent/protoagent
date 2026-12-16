@@ -24,17 +24,17 @@ pub struct Stats {
     pub runs: Vec<Run>,
 }
 
-/// Ресурсы деревьев процессов по session id: агент — лидер своей сессии
-/// (setsid), его шеллы/сборки/dev-серверы наследуют sid. Один проход по процессам на все сессии.
+/// Process-tree resource usage by session id: an agent is its session leader
+/// (setsid), and its shells/builds/dev-servers inherit sid. One pass over processes for all sessions.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
-    /// RAM, КБ: сумма RSS по sid; в cgroup — anon+shmem (как считает лимит ядра)
+    /// RAM in KB: sum of RSS by sid; in cgroup — anon+shmem (matching kernel limit accounting)
     pub rss_kb: u64,
-    /// tmpfs (/tmp, /dev/shm), заряженный на cgroup сессии, КБ; по sid не видно — 0
+    /// tmpfs (/tmp, /dev/shm) charged to the session's cgroup, KB; not visible by sid -> 0
     pub shmem_kb: u64,
     pub pids: u64,
     pub cpu_ms: u64,
-    /// байты с/на диск
+    /// bytes read/written from/to disk
     pub disk_read: u64,
     pub disk_write: u64,
 }
@@ -63,7 +63,7 @@ impl From<&protoagent_sys::ProcInfo> for Usage {
     }
 }
 
-/// Значение `key: N` / `key N` из файлов cgroup.
+/// Parse `key: N` / `key N` value from cgroup files.
 fn kv_u64(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| {
         let (k, v) = l.split_once([':', ' '])?;
@@ -88,8 +88,8 @@ pub fn usage_by_session(
     out
 }
 
-/// Собственный systemd-scope процесса (`run-*.scope`), если он не общий с нами:
-/// без обёртки ребёнок живёт в cgroup демона, и мерить её — мерить всех.
+/// Process's own systemd scope (`run-*.scope`), if not shared with us:
+/// without the wrapper the child lives in the daemon's cgroup, and measuring it would measure everyone.
 pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
     // systemd scopes are Linux only: elsewhere the `/proc` reads below fail every call
     if !protoagent_sys::HAS_PROCFS {
@@ -105,15 +105,15 @@ pub fn own_scope(pid: i32) -> Option<std::path::PathBuf> {
     };
     let mine = cg("self");
     let scoped = |p: &str| cg(p).filter(|c| c.ends_with(".scope") && Some(c) != mine.as_ref());
-    // лидер — внешний `sh -c` в cgroup демона; в scope уходит его ребёнок (systemd-run)
+    // leader is the outer `sh -c` in the daemon's cgroup; its child (systemd-run) enters the scope
     let children =
         std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
     let path = scoped(&pid.to_string()).or_else(|| children.split_whitespace().find_map(scoped))?;
     Some(std::path::PathBuf::from(format!("/sys/fs/cgroup{path}")))
 }
 
-/// Ресурсы cgroup: ловит и потомков, ушедших через setsid (MCP-серверы, docker),
-/// и tmpfs-файлы сессии; cpu.stat копит время уже умерших процессов.
+/// cgroup resources: catches descendants that escaped via setsid (MCP servers, docker)
+/// and session tmpfs files; cpu.stat also accumulates time of already-exited processes.
 pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
     let mem = std::fs::read_to_string(cg.join("memory.stat")).ok()?;
     let procs = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap_or_default();
@@ -135,7 +135,7 @@ pub fn cgroup_usage(cg: &std::path::Path) -> Option<Usage> {
     Some(u)
 }
 
-/// Временная папка сессии Claude Code: `$TMPDIR/claude-<uid>/<cwd, не-алфанум → '-'>/<session id>`.
+/// Claude Code session temp directory: `$TMPDIR/claude-<uid>/<cwd, non-alnum -> '-'>/<session id>`.
 pub fn claude_tmp_dir(cwd: &str, session_id: &str) -> std::path::PathBuf {
     let uid = protoagent_sys::uid();
     std::env::temp_dir()
@@ -228,7 +228,7 @@ pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
     LoopScan::of(transcript).active(idle)
 }
 
-/// Размер дерева файлов (байты), симлинки не раскрываются.
+/// Total size of a file tree (bytes); symlinks are not followed.
 pub fn dir_size(path: &std::path::Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(path) else {
         return 0;

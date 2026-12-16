@@ -23,7 +23,7 @@ pub use agy::{
 pub use claude::{claude_dir, claude_transcript};
 pub use live::live_sessions;
 
-/// Снимок состояния хранилища агента до запуска — чтобы найти НОВЫЙ session id.
+/// Snapshot of the agent's store before launch — used to find the NEW session id.
 #[derive(Debug, Clone, Default)]
 pub struct Marker {
     pub kind: String,
@@ -34,24 +34,24 @@ pub struct Marker {
     pub known: Vec<String>,
 }
 
-/// Разговор агента, найденный в его хранилище (не обязательно наш).
+/// Agent conversation found in its store (not necessarily ours).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSession {
     pub id: String,
     pub title: String,
-    /// unix-секунды последней активности
+    /// unix seconds of last activity
     pub updated: i64,
     /// number of user turns/requests in the conversation (0 if unknown)
     pub turns: u32,
-    /// разговор открыт в живом процессе — вторую копию открывать нельзя (только Fork)
+    /// conversation is open in a live process — cannot open a second copy (Fork only)
     pub busy: bool,
-    /// где он открыт: «Warp», «VS Code», …
+    /// where it is open: "Warp", "VS Code", …
     pub live_in: Option<String>,
 }
 
-/// Есть ли у агента сохранённая сессия с этим id (можно ли resume).
-/// Для назначенного заранее id (claude --session-id) файла нет, пока
-/// пользователь ничего не написал — тогда запускать launch, а не resume.
+/// Whether the agent has a saved session with this id (whether resume is possible).
+/// For a preassigned id (`claude --session-id`) there is no file until the user writes
+/// something — in that case run launch, not resume.
 pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::session_exists(profile, workdir, session_id),
@@ -84,7 +84,7 @@ pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     }
 }
 
-/// Поиск нового session id после запуска. Poll с таймаутом.
+/// Search for a new session id after launch. Poll with timeout.
 pub fn discover(
     profile: &Profile,
     workdir: &str,
@@ -163,7 +163,7 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
     }
 }
 
-/// Разговоры агента для `workdir`, свежие первыми. Ошибки/дрейф схемы — пустой список.
+/// Agent conversations for `workdir`, newest first. Returns empty list on errors/schema drift.
 pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let mut out = match profile.detect.kind {
         DetectKind::FileGlob => claude::list_sessions(profile, workdir),
@@ -185,7 +185,7 @@ pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
             s.live_in = Some(host.clone());
         }
     }
-    // живые — первыми, затем свежие
+    // live sessions first, then newest
     out.sort_by_key(|a| std::cmp::Reverse((a.live_in.is_some(), a.updated)));
     out
 }

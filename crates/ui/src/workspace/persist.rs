@@ -71,10 +71,10 @@ impl Workspace {
         }
     }
 
-    /// Восстановить группы; `valid(node, path, id)` отсекает удалённые задания.
+    /// Restore groups; `valid(node, path, id)` filters out deleted assignments.
     /// The first restorable tab entry gives the layout; the panes of later ones (ui.json of
     /// before groups kept a tab per session) join the focused group as tabs. `active` names
-    /// the entry whose focus comes forward. Возвращает открытые сессии — для ensure.
+    /// the entry whose focus comes forward. Returns opened sessions for ensure.
     pub fn restore(
         &mut self,
         saved: &[SavedTab],
@@ -166,7 +166,7 @@ impl Workspace {
                 b,
             } => {
                 let (a, b) = (self.config(a, valid, opened), self.config(b, valid, opened));
-                // одна сторона пропала (задание удалено) — остаётся другая
+                // One side is gone (assignment deleted) — keep the other.
                 match (a, b) {
                     (Some(a), Some(b)) => Some(Configuration::Split {
                         axis: if *vertical {

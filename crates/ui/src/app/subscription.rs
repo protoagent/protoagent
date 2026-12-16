@@ -77,9 +77,9 @@ impl App {
                     (Some(id) == main).then_some(Msg::Layout(LayoutMsg::WindowResized(size.width)))
                 }),
             iced::window::close_requests().map(|id| Msg::Window(WindowMsg::CloseRequested(id))),
-            // on_key_press отдаёт клавишу без Shift — для ввода нужен modified_key
+            // on_key_press emits the key without Shift — text input needs modified_key
             iced::event::listen_with(|e, status, _| key_msg(e, status)),
-            // терминал не захватывает ModifiersChanged (Status::Ignored) — событие дойдёт
+            // the terminal does not capture ModifiersChanged (Status::Ignored), so the event still arrives
             iced::event::listen_with(|e, _, id| match e {
                 iced::Event::Window(iced::window::Event::Focused) => {
                     Some(Msg::Window(WindowMsg::Focused(id)))

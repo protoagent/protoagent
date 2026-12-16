@@ -1,7 +1,7 @@
 //! A Mac app started from Finder or the Dock gets launchd's environment: PATH without
 //! Homebrew or nvm, no LANG, none of the keys exported in `.zshrc`. The daemon and the agents
 //! it starts inherit the UI's environment, so the UI takes the user's interactive login shell
-//! environment once, before anything starts (`components/macos.md`, "Окружение из Finder").
+//! environment once, before anything starts (`components/macos.md`, "Environment from Finder").
 
 /// Printed before `env -0`: what an rc file prints on startup is cut off with it.
 const MARK: &str = "__protoagent_env__";

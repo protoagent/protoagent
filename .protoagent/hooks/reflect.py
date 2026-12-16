@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop hook for loop roles: a pass ends only after its final message has a `Рефлексия:` line."""
+"""Stop hook for loop roles: a pass ends only after its final message has a `Reflection:` line."""
 import json
 import sys
 
@@ -25,9 +25,9 @@ try:
 except (KeyError, OSError):
     sys.exit(0)  # no transcript: never block on our own failure
 
-if "Рефлексия:" not in last:
+if "Reflection:" not in last:
     print(json.dumps({
         "decision": "block",
         "reason": "Run the Reflection section of your skill, then end the final message with "
-                  "`Рефлексия: <lesson, or \"нового урока нет\" and why>`.",
+                  "`Reflection: <lesson, or \"no new lesson\" and why>`.",
     }, ensure_ascii=False))
